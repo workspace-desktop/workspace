@@ -88,7 +88,9 @@ THESHELL_WAYLAND_DISPLAY=wayland-1 ./demo-crash-isolation.sh
 
 ## Known gaps (next pass)
 
-- **No interactive window move/resize** — grabs were intentionally dropped for M0;
-  windows can't be dragged. (Re-addable from smallvil's `grabs/`.)
-- **No resize reflow** — resizing the nested winit window doesn't re-lay-out apps.
+- **No output-resize reflow** — resizing the nested winit window updates the
+  output mode and re-arranges layer surfaces (the bar re-spans), but existing app
+  windows are not repositioned to stay on-screen.
 - **No theming** (M0 non-goal §5); single output; fixed 4 workspaces.
+
+(Window move/resize by the titlebar/edges works; the bar is clickable.)
