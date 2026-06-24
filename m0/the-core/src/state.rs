@@ -156,11 +156,13 @@ impl TheCore {
         // Bounded wait so a hung/slow session bus can't block compositor startup
         // indefinitely (an absent bus fails fast and returns Err immediately).
         match bus::spawn(shared, cmd_tx).recv_timeout(std::time::Duration::from_secs(5)) {
-            Ok(conn) => Some(conn),
+            Ok(Ok(conn)) => Some(conn),
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "shell bus failed to start; the Core runs without D-Bus");
+                None
+            }
             Err(_) => {
-                tracing::warn!(
-                    "shell bus unavailable (no/slow session bus?); the Core runs without D-Bus"
-                );
+                tracing::warn!("shell bus did not start in time; the Core runs without D-Bus");
                 None
             }
         }

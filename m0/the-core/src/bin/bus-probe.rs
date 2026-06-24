@@ -62,10 +62,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Bus -> probe command channel (lives on this thread).
     let (cmd_tx, cmd_channel) = channel::<DbusCmd>();
 
-    // Start the bus on its own thread; wait for the live connection.
-    let conn = bus::spawn(shared.clone(), cmd_tx)
-        .recv()
-        .map_err(|_| "shell bus failed to start (is a session bus available?)")?;
+    // Start the bus on its own thread; wait for the startup outcome.
+    let conn = match bus::spawn(shared.clone(), cmd_tx).recv() {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(e)) => return Err(format!("shell bus failed to start: {e}").into()),
+        Err(_) => return Err("shell bus thread died before publishing a connection".into()),
+    };
     tracing::info!("probe: bus is up; driving it from a calloop loop");
 
     let mut event_loop: EventLoop<ProbeState> = EventLoop::try_new()?;

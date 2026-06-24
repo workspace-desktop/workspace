@@ -25,8 +25,6 @@ use zbus::blocking::{Connection, Proxy};
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::OwnedValue;
 
-const TEST_NAME: &str = "org.theshell.CoreContractTest";
-
 /// Stand-in for the compositor: single source of truth for the active workspace.
 struct Driver {
     count: u32,
@@ -49,13 +47,20 @@ fn shell_bus_contract_roundtrip() {
     let shared = SharedState::new(0, workspaces.clone());
     let (cmd_tx, cmd_channel) = channel::<DbusCmd>();
 
-    // Bring up the bus on its own thread; skip the test if there is no session bus.
-    let conn = match bus::spawn_named(TEST_NAME, shared.clone(), cmd_tx).recv() {
-        Ok(c) => c,
-        Err(_) => {
-            eprintln!("no session bus available; skipping bus contract test");
-            return;
-        }
+    // Skip only when there is genuinely no session bus; any other startup failure
+    // is a real regression and must fail the test (not silently "skip").
+    if zbus::blocking::Connection::session().is_err() {
+        eprintln!("no session bus available; skipping bus contract test");
+        return;
+    }
+    // Unique per-run name so concurrent runs / leaked instances can't collide on
+    // name acquisition and produce a spurious failure.
+    let test_name = format!("org.theshell.CoreContractTest.p{}", std::process::id());
+
+    let conn = match bus::spawn_named(test_name.clone(), shared.clone(), cmd_tx).recv() {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(e)) => panic!("shell bus failed to start under {test_name}: {e}"),
+        Err(_) => panic!("shell bus thread died before publishing a connection"),
     };
 
     // Drive Activate commands on a calloop loop in a background thread.
@@ -89,12 +94,12 @@ fn shell_bus_contract_roundtrip() {
     let client = Connection::session().expect("client session bus");
     let ws = Proxy::new(
         &client,
-        TEST_NAME,
+        test_name.as_str(),
         WORKSPACES_PATH,
         "org.theshell.Workspaces1",
     )
     .unwrap();
-    let core = Proxy::new(&client, TEST_NAME, CORE_PATH, "org.theshell.Core1").unwrap();
+    let core = Proxy::new(&client, test_name.as_str(), CORE_PATH, "org.theshell.Core1").unwrap();
 
     // Initial property value.
     let active0: u32 = ws.get_property("ActiveWorkspace").unwrap();
@@ -134,7 +139,7 @@ fn shell_bus_contract_roundtrip() {
     // (caching) proxy would keep the stale initial value, which is fine because
     // live consumers like bar.js use ActiveChanged, not the property.
     let ws_live = ProxyBuilder::<Proxy>::new(&client)
-        .destination(TEST_NAME)
+        .destination(test_name.as_str())
         .unwrap()
         .path(WORKSPACES_PATH)
         .unwrap()

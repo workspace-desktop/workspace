@@ -78,9 +78,12 @@ impl TheCore {
                             Some(window.toplevel().unwrap().wl_surface().clone()),
                             serial,
                         );
-                        self.space.elements().for_each(|window| {
-                            window.toplevel().unwrap().send_pending_configure();
-                        });
+                        // Mark the clicked window active and the rest inactive
+                        // (set_focus does not touch xdg_toplevel.activated).
+                        for w in self.space.elements() {
+                            w.set_activated(w == &window);
+                            w.toplevel().unwrap().send_pending_configure();
+                        }
                     } else if self.surface_under(pointer.current_location()).is_none() {
                         // Clicked truly empty space (not a layer surface like the
                         // bar): deactivate windows and drop keyboard focus.

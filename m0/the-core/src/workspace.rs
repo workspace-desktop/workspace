@@ -7,6 +7,7 @@
 //! acceptance criterion 6.
 
 use smithay::desktop::Window;
+use smithay::input::pointer::MotionEvent;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Point, SERIAL_COUNTER};
 
@@ -56,6 +57,25 @@ impl TheCore {
         let serial = SERIAL_COUNTER.next_serial();
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(self, Option::<WlSurface>::None, serial);
+        }
+
+        // The pointer may still target a now-hidden surface; re-evaluate what it
+        // is over (at its current location) so a stationary cursor's next
+        // click/scroll doesn't land on an unmapped window.
+        if let Some(pointer) = self.seat.get_pointer() {
+            let location = pointer.current_location();
+            let under = self.surface_under(location);
+            let time = self.start_time.elapsed().as_millis() as u32;
+            pointer.motion(
+                self,
+                under,
+                &MotionEvent {
+                    location,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                },
+            );
+            pointer.frame(self);
         }
 
         self.active_workspace = target;

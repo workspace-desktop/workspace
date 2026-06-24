@@ -142,40 +142,44 @@ impl Workspaces1 {
 
 /// Build and serve the bus on a dedicated background thread under the well-known
 /// name [`BUS_NAME`]. See [`spawn_named`].
-pub fn spawn(shared: Arc<SharedState>, cmd_tx: Sender<DbusCmd>) -> mpsc::Receiver<Connection> {
-    spawn_named(BUS_NAME, shared, cmd_tx)
+pub fn spawn(
+    shared: Arc<SharedState>,
+    cmd_tx: Sender<DbusCmd>,
+) -> mpsc::Receiver<zbus::Result<Connection>> {
+    spawn_named(BUS_NAME.to_string(), shared, cmd_tx)
 }
 
 /// Build and serve the bus on a dedicated background thread under `name`.
 ///
-/// Returns a receiver that yields one live [`Connection`] once the bus is up
-/// (so the compositor can emit signals). The background thread parks to keep the
-/// connection — and thus the service — alive; dropping the connection tears the
-/// service down. If building fails (e.g. no session bus), the sender is dropped
-/// and `recv()` returns `Err`.
+/// Returns a receiver that yields exactly one startup outcome: `Ok(Connection)`
+/// once the bus is up (so the compositor can emit signals), or `Err` carrying the
+/// actual zbus error (no session bus, name already owned, export failure, ...) —
+/// so callers report the real reason instead of guessing "no session bus". On
+/// success the thread parks to keep the connection — and thus the service —
+/// alive; dropping the connection tears the service down.
 ///
-/// `name` is parameterised so integration tests can use a private well-known
-/// name and not collide with a real Core on the session bus.
+/// `name` is parameterised (and owned) so integration tests can use a private,
+/// per-run well-known name and not collide with a real Core on the session bus.
 pub fn spawn_named(
-    name: &'static str,
+    name: String,
     shared: Arc<SharedState>,
     cmd_tx: Sender<DbusCmd>,
-) -> mpsc::Receiver<Connection> {
+) -> mpsc::Receiver<zbus::Result<Connection>> {
     let (conn_tx, conn_rx) = mpsc::channel();
 
     std::thread::Builder::new()
         .name("the-core-shellbus".into())
-        .spawn(move || match build(name, shared, cmd_tx) {
+        .spawn(move || match build(name.clone(), shared, cmd_tx) {
             Ok(conn) => {
                 // Hand a clone to the compositor for signal emission, then keep
                 // the original alive forever.
-                if conn_tx.send(conn.clone()).is_err() {
+                if conn_tx.send(Ok(conn.clone())).is_err() {
                     tracing::warn!("shell bus: nobody is listening for the connection");
                 }
                 if let Err(e) = emit_ready(&conn) {
                     tracing::warn!(error = %e, "shell bus: failed to emit Ready");
                 }
-                tracing::info!(name, "shell bus: serving");
+                tracing::info!(%name, "shell bus: serving");
                 // Park in a loop: thread::park() may wake spuriously, and we must
                 // keep `conn` alive for the life of the process (dropping it tears
                 // the service down).
@@ -184,8 +188,8 @@ pub fn spawn_named(
                 }
             }
             Err(e) => {
-                tracing::error!(error = %e, "shell bus: failed to start (no session bus?)");
-                // conn_tx drops here -> recv() on the compositor side gets Err.
+                tracing::error!(%name, error = %e, "shell bus: failed to start");
+                let _ = conn_tx.send(Err(e));
             }
         })
         .expect("failed to spawn the shell-bus thread");
@@ -194,7 +198,7 @@ pub fn spawn_named(
 }
 
 fn build(
-    name: &'static str,
+    name: String,
     shared: Arc<SharedState>,
     cmd_tx: Sender<DbusCmd>,
 ) -> zbus::Result<Connection> {

@@ -320,7 +320,11 @@ pub fn handle_commit(popups: &mut PopupManager, space: &Space<Window>, surface: 
         match popup {
             PopupKind::Xdg(ref xdg) => {
                 if !xdg.is_initial_configure_sent() {
-                    xdg.send_configure().expect("initial configure failed");
+                    // Log instead of panicking: a misbehaving client must not be
+                    // able to bring the whole compositor down.
+                    if let Err(err) = xdg.send_configure() {
+                        tracing::warn!(?err, "popup initial configure failed");
+                    }
                 }
             }
             PopupKind::InputMethod(ref _input_method) => {}
