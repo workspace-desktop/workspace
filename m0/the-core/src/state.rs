@@ -147,11 +147,13 @@ impl TheCore {
             })
             .expect("failed to insert the shell-bus command channel");
 
-        match bus::spawn(shared, cmd_tx).recv() {
+        // Bounded wait so a hung/slow session bus can't block compositor startup
+        // indefinitely (an absent bus fails fast and returns Err immediately).
+        match bus::spawn(shared, cmd_tx).recv_timeout(std::time::Duration::from_secs(5)) {
             Ok(conn) => Some(conn),
             Err(_) => {
                 tracing::warn!(
-                    "shell bus unavailable (no session bus?); the Core runs without D-Bus"
+                    "shell bus unavailable (no/slow session bus?); the Core runs without D-Bus"
                 );
                 None
             }

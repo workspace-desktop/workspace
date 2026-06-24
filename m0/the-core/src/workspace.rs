@@ -8,7 +8,7 @@
 
 use smithay::desktop::Window;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Point, SERIAL_COUNTER};
+use smithay::utils::{IsAlive, Logical, Point, SERIAL_COUNTER};
 
 use crate::bus;
 use crate::state::TheCore;
@@ -42,10 +42,14 @@ impl TheCore {
         }
         self.stash[self.active_workspace] = current;
 
-        // Restore the target workspace's windows at their previous locations.
+        // Restore the target workspace's windows at their previous locations,
+        // skipping any that died while stashed (belt-and-suspenders alongside
+        // toplevel_destroyed reaping).
         let restore = std::mem::take(&mut self.stash[target]);
         for (w, loc) in restore {
-            self.space.map_element(w, loc, false);
+            if w.alive() {
+                self.space.map_element(w, loc, false);
+            }
         }
 
         // Keyboard focus may have pointed at a now-unmapped window; clear it.
@@ -62,6 +66,22 @@ impl TheCore {
             if let Err(e) = bus::emit_active_changed(conn, target as u32) {
                 tracing::warn!(error = %e, "failed to emit ActiveChanged");
             }
+        }
+    }
+
+    /// Remove a destroyed toplevel's window from the active space and from every
+    /// inactive-workspace stash, matched by its surface.
+    pub fn remove_window(&mut self, surface: &WlSurface) {
+        let window = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+            .cloned();
+        if let Some(window) = window {
+            self.space.unmap_elem(&window);
+        }
+        for slot in &mut self.stash {
+            slot.retain(|(w, _)| w.toplevel().is_some_and(|t| t.wl_surface() != surface));
         }
     }
 }

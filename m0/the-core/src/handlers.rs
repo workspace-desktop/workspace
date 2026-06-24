@@ -128,6 +128,14 @@ impl XdgShellHandler for TheCore {
         let _ = self.popups.track_popup(PopupKind::Xdg(surface));
     }
 
+    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        // Reap the window from the active space AND every inactive-workspace
+        // stash. Space::refresh() only reaps the active space, so without this a
+        // window closed while on another workspace would linger (and be re-mapped
+        // dead on the next switch).
+        self.remove_window(surface.wl_surface());
+    }
+
     fn reposition_request(
         &mut self,
         surface: PopupSurface,
