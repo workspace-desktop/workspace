@@ -16,6 +16,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 CORE_PID=$!
 echo "[supervisor] the-core started (pid $CORE_PID)"
 
+# Tear the Core down when the supervisor exits (so Ctrl-C cleans up everything).
+trap 'kill "$CORE_PID" 2>/dev/null' EXIT INT TERM
+
 # 2. Point clients at the Core's Wayland socket.
 export WAYLAND_DISPLAY="${THESHELL_WAYLAND_DISPLAY:-wayland-1}"
 export GDK_BACKEND=wayland

@@ -4,6 +4,9 @@ version = "0.0.0"
 edition = "2021"
 rust-version = "1.85"
 publish = false
+# The crate ships two binaries (the-core, bus-probe); make `cargo run` (used by
+# dev-supervisor.sh) unambiguously launch the compositor.
+default-run = "the-core"
 
 # M0 proof-of-concept compositor. Start from Smithay's `smallvil` example, then
 # lift the wlr-layer-shell wiring from `anvil` (anvil/src/shell/mod.rs).
