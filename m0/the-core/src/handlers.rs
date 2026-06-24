@@ -5,15 +5,19 @@
 
 use smithay::{
     backend::renderer::utils::on_commit_buffer_handler,
-    delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
-    delegate_xdg_shell,
-    desktop::{PopupKind, PopupManager, Space, Window},
+    delegate_compositor, delegate_data_device, delegate_layer_shell, delegate_output,
+    delegate_seat, delegate_shm, delegate_xdg_shell,
+    desktop::{
+        layer_map_for_output, LayerSurface, PopupKind, PopupManager, Space, Window,
+        WindowSurfaceType,
+    },
     input::{Seat, SeatHandler, SeatState},
+    output::Output,
     reexports::wayland_server::{
-        protocol::{wl_buffer, wl_seat, wl_surface::WlSurface},
+        protocol::{wl_buffer, wl_output::WlOutput, wl_seat, wl_surface::WlSurface},
         Client, Resource,
     },
-    utils::Serial,
+    utils::{Logical, Rectangle, Serial},
     wayland::{
         buffer::BufferHandler,
         compositor::{
@@ -28,9 +32,15 @@ use smithay::{
             },
             SelectionHandler,
         },
-        shell::xdg::{
-            PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
-            XdgToplevelSurfaceData,
+        shell::{
+            wlr_layer::{
+                Layer, LayerSurface as WlrLayerSurface, LayerSurfaceData, WlrLayerShellHandler,
+                WlrLayerShellState,
+            },
+            xdg::{
+                PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+                XdgToplevelSurfaceData,
+            },
         },
         shm::{ShmHandler, ShmState},
     },
@@ -70,6 +80,7 @@ impl CompositorHandler for TheCore {
         }
 
         handle_commit(&mut self.popups, &self.space, surface);
+        self.handle_layer_commit(surface);
     }
 }
 
@@ -97,7 +108,14 @@ impl XdgShellHandler for TheCore {
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         let window = Window::new_wayland_window(surface);
-        self.space.map_element(window, (0, 0), false);
+        // Place the new window inside the area not claimed by exclusive layer
+        // surfaces (the bar), and advertise that area as its bounds, so it does
+        // not overlap the bar (acceptance criterion 3).
+        let geo = self.non_exclusive_geometry();
+        window.toplevel().unwrap().with_pending_state(|state| {
+            state.bounds = Some(geo.size);
+        });
+        self.space.map_element(window, geo.loc, false);
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
@@ -159,6 +177,107 @@ impl TheCore {
         popup.with_pending_state(|state| {
             state.geometry = state.positioner.get_unconstrained_geometry(target);
         });
+    }
+
+    /// The (first) output's area not covered by exclusive layer surfaces, in
+    /// global logical coordinates. Falls back to a default if there is no output.
+    fn non_exclusive_geometry(&self) -> Rectangle<i32, Logical> {
+        self.space
+            .outputs()
+            .next()
+            .and_then(|o| {
+                let geo = self.space.output_geometry(o)?;
+                let zone = layer_map_for_output(o).non_exclusive_zone();
+                Some(Rectangle::new(geo.loc + zone.loc, zone.size))
+            })
+            .unwrap_or_else(|| Rectangle::from_size((800, 600).into()))
+    }
+}
+
+//
+// wlr-layer-shell (the bar, and any other anchored surfaces)
+//
+
+impl WlrLayerShellHandler for TheCore {
+    fn shell_state(&mut self) -> &mut WlrLayerShellState {
+        &mut self.layer_shell_state
+    }
+
+    fn new_layer_surface(
+        &mut self,
+        surface: WlrLayerSurface,
+        wl_output: Option<WlOutput>,
+        _layer: Layer,
+        namespace: String,
+    ) {
+        let output = wl_output
+            .as_ref()
+            .and_then(Output::from_resource)
+            .or_else(|| self.space.outputs().next().cloned());
+        let Some(output) = output else {
+            tracing::warn!("layer surface created but the Core has no output");
+            return;
+        };
+        tracing::info!(%namespace, ?_layer, "mapping layer surface");
+        let mut map = layer_map_for_output(&output);
+        if let Err(err) = map.map_layer(&LayerSurface::new(surface, namespace)) {
+            tracing::warn!(?err, "failed to map layer surface");
+        }
+    }
+
+    fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
+        if let Some((mut map, layer)) = self.space.outputs().find_map(|o| {
+            let map = layer_map_for_output(o);
+            let layer = map
+                .layers()
+                .find(|&layer| layer.layer_surface() == &surface)
+                .cloned();
+            layer.map(|layer| (map, layer))
+        }) {
+            map.unmap_layer(&layer);
+        }
+    }
+}
+
+delegate_layer_shell!(TheCore);
+
+impl TheCore {
+    /// On a layer surface commit, (re)arrange the output's layer map (honouring
+    /// anchors + exclusive zones) and send the initial configure once. Mirrors
+    /// anvil's `ensure_initial_configure` for layer surfaces.
+    fn handle_layer_commit(&mut self, surface: &WlSurface) {
+        let Some(output) = self
+            .space
+            .outputs()
+            .find(|o| {
+                layer_map_for_output(o)
+                    .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+                    .is_some()
+            })
+            .cloned()
+        else {
+            return;
+        };
+
+        let mut map = layer_map_for_output(&output);
+        // Arrange before the initial configure so the client's requested size is
+        // respected and the exclusive zone is accounted for.
+        map.arrange();
+
+        let initial_configure_sent = with_states(surface, |states| {
+            states
+                .data_map
+                .get::<LayerSurfaceData>()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .initial_configure_sent
+        });
+        if !initial_configure_sent {
+            if let Some(layer) = map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL) {
+                layer.layer_surface().send_configure();
+            }
+        }
     }
 }
 

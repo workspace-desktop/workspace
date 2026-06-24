@@ -37,3 +37,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [features]
 # Enable for headless/CI logic tests (DummyRenderer + virtual Output), no GPU.
 ci-headless = []
+
+[dev-dependencies]
+# A real Wayland client, used by the `list-globals` probe and protocol tests to
+# assert what the Core advertises (e.g. zwlr_layer_shell_v1). Pinned to the same
+# 0.31 line Smithay's server side uses.
+wayland-client = "0.31"

@@ -19,6 +19,28 @@ echo "[supervisor] the-core started (pid $CORE_PID)"
 # 2. Point clients at the Core's Wayland socket.
 export WAYLAND_DISPLAY="${THESHELL_WAYLAND_DISPLAY:-wayland-1}"
 export GDK_BACKEND=wayland
+
+# GTK4 client requirements when running nested under the Core:
+#  - GSK_RENDERER=gl: GTK4's default Vulkan renderer crashes nested with
+#    VK_ERROR_SURFACE_LOST_KHR; the GL (or cairo) renderer works.
+#  - LD_PRELOAD of libgtk4-layer-shell: gtk4-layer-shell must be loaded before
+#    libwayland-client, otherwise its GDK hook isn't installed and
+#    LayerShell.is_supported() returns false (the bar then exits with FATAL).
+#    Language bindings (GJS) can't control link order, so we preload it.
+export GSK_RENDERER="${GSK_RENDERER:-gl}"
+GTK4_LAYER_SHELL_LIB="$(
+    for c in /usr/lib/libgtk4-layer-shell.so.0 /usr/lib*/libgtk4-layer-shell.so.0 \
+             /usr/lib/x86_64-linux-gnu/libgtk4-layer-shell.so.0; do
+        [ -e "$c" ] && { echo "$c"; break; }
+    done
+)"
+if [ -n "$GTK4_LAYER_SHELL_LIB" ]; then
+    export LD_PRELOAD="${GTK4_LAYER_SHELL_LIB}${LD_PRELOAD:+:$LD_PRELOAD}"
+else
+    echo "[supervisor] WARNING: libgtk4-layer-shell.so.0 not found; the bar may report"
+    echo "             'compositor does not support wlr-layer-shell'. Install gtk4-layer-shell."
+fi
+
 sleep 2  # give the Core time to create its socket + claim the bus name
 
 # 3. Keep the bar alive while the Core runs; restart it on exit/crash.
