@@ -1,0 +1,290 @@
+//! Window-placement **policy**, layered over the authoritative
+//! [`Space<Window>`](smithay::desktop::Space).
+//!
+//! The compositor keeps `Space<Window>` as the single source of truth for what is
+//! mapped, where, and in what z-order — rendering, hit-testing
+//! ([`TheCore::surface_under`](crate::state::TheCore::surface_under)), popup root
+//! lookups and the commit-handler root walk all read it directly. This module adds
+//! a thin [`Layout`] trait that owns *placement policy only*: it decides where a
+//! window goes and pushes that decision onto the `Space` via `map_element` (and,
+//! for engine-authoritative modes, an xdg `configure`). It never becomes a second
+//! source of truth.
+//!
+//! Phase 0 lands the full trait + type surface (no behaviour change). Phase 1
+//! lands [`floating::Floating`], a behaviour-identical re-expression of today's
+//! direct `new_toplevel`/move/resize handling. Later phases add tiling, mixed and
+//! rows behind the same seam; their hooks (`gutters`, `drop_target`,
+//! `resize_gutter`, …) exist here now so the trait is stable, but only Floating
+//! is wired in this milestone.
+
+pub mod floating;
+
+use std::cell::RefCell;
+
+use smithay::desktop::{Space, Window};
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge;
+use smithay::utils::{Logical, Point, Rectangle};
+use smithay::wayland::compositor::with_states;
+
+/// Stable id minted at map time ([`handlers::new_toplevel`](crate::handlers)).
+/// Survives workspace and mode switches; keys window identity for snapshot/restore
+/// and the configure-diff cache that prevents configure storms once `arrange()`
+/// runs frequently. (graft: Design 3)
+pub type WinId = u64;
+
+/// Internal split-boundary / node id inside a tiling tree.
+pub type NodeId = u64;
+
+/// Split axis for a tiling node.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Orientation {
+    Horizontal,
+    Vertical,
+}
+
+/// How a window is currently placed by its workspace's layout.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Placement {
+    /// Client owns its geometry; the layout never reconfigures it.
+    Floating,
+    /// Engine-authoritative; the window is the leaf `NodeId` of the tiling tree.
+    Tiled(NodeId),
+}
+
+/// Per-window state stored in the toplevel surface's Smithay
+/// [`UserDataMap`](smithay::utils::user_data::UserDataMap) via `with_states` +
+/// `RefCell` — the exact mechanism `grabs/resize_grab.rs` uses for its resize
+/// state. (graft: Design 2)
+#[derive(Clone, Copy, Debug)]
+pub struct WindowState {
+    pub id: WinId,
+    pub placement: Placement,
+    /// Last floating rect, so tiled<->floating toggles & drag-out don't jump.
+    pub floating_geo: Rectangle<i32, Logical>,
+}
+
+/// The bounded area a layout may use, with a baked-in scroll offset so niri Rows
+/// is "the same arrange minus a horizontal scroll". (graft: Design 3)
+#[derive(Clone, Copy, Debug)]
+pub struct LayoutArea {
+    /// Output area minus exclusive layer-shell zones (the bar), global logical.
+    pub rect: Rectangle<i32, Logical>,
+    /// `0,0` for static layouts; Rows pans this.
+    pub scroll: Point<f64, Logical>,
+}
+
+/// What a non-client pointer press should start. A closed funnel: grabs never call
+/// `space.map_element` directly for tiled windows. (graft: Design 3 discipline)
+pub enum PointerAction {
+    /// Floating drag / tear-out.
+    Move { window: Window },
+    /// Floating edge resize.
+    ResizeWindow { window: Window, edges: ResizeEdge },
+    /// Tiling split-ratio drag.
+    ResizeGutter { gutter: NodeId },
+    /// Fall through to the caller's existing raise + focus behaviour.
+    None,
+}
+
+/// Which side/quadrant of a tile a drag is over. (graft: Design 2 5-zone model)
+#[derive(Clone, Copy, Debug)]
+pub enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Center,
+}
+
+/// Resolved drop intent for a live drag. (graft: Design 2)
+#[derive(Clone, Copy, Debug)]
+pub enum DropZone {
+    /// Quarter of a leaf: split that leaf on `side`.
+    SplitLeaf { leaf: NodeId, side: Side },
+    /// Center of a leaf: swap the two windows.
+    Swap { leaf: NodeId },
+    /// Drag-out / floating drop.
+    Float,
+    /// First tiled window into an empty tree.
+    IntoEmpty,
+}
+
+/// Where the layout wants a window to be this frame. The integration layer turns
+/// this into `space.map_element(loc)` + (for tiled) `with_pending_state(size)`.
+#[derive(Clone, Copy, Debug)]
+pub struct Placed {
+    pub id: WinId,
+    pub geo: Rectangle<i32, Logical>,
+    pub z: i32,
+}
+
+/// Chrome the layout wants drawn + hit-tested this frame (gutters, drop pill).
+#[derive(Clone, Copy, Debug)]
+pub struct Gutter {
+    pub rect: Rectangle<i32, Logical>,
+    pub axis: Orientation,
+    pub node: NodeId,
+}
+
+/// Snapshot for lossless workspace-migration / mode-swap. (graft: Design 3 WinId)
+pub struct LayoutSnapshot {
+    pub items: Vec<(WinId, Rectangle<i32, Logical>, Placement)>,
+}
+
+/// Placement strategy for one workspace. Object-safe, so it lives behind a
+/// `Box<dyn Layout>` and can be hot-swapped per workspace.
+pub trait Layout {
+    /// Stable human-readable mode name (`"floating"`, `"tiled"`, …).
+    fn name(&self) -> &'static str;
+
+    /// A new toplevel appeared: decide its slot, record it, map it onto `space`.
+    /// Floating reproduces today's `new_toplevel` exactly.
+    fn map_new(&mut self, space: &mut Space<Window>, area: LayoutArea, window: Window);
+
+    /// Forget a window (closed / migrated). For tiling: remove the leaf, collapse a
+    /// now-single-child split into its parent, and renormalize sizes. (graft:
+    /// Design 2) The caller still owns `Space::unmap_elem`.
+    fn forget(&mut self, window: &Window);
+
+    /// Recompute geometry for `area` and apply it: `space.map_element(loc)` for
+    /// every managed window, and for **tiled** windows push an xdg size via
+    /// `with_pending_state` + `send_pending_configure` ONLY when the target geo
+    /// changed vs the configure cache (graft: Design 3 diff). Tiled =
+    /// engine-authoritative; floating = no-op.
+    fn arrange(&mut self, space: &mut Space<Window>, area: LayoutArea);
+
+    /// Gutter hit-rects derived from the last `arrange` (for `ResizeGutter` and the
+    /// cursor shape). Empty for layouts without gutters.
+    fn gutters(&self) -> &[Gutter] {
+        &[]
+    }
+
+    /// Hit-test a press: gutter? window-edge? window? -> [`PointerAction`].
+    fn pointer_action(
+        &mut self,
+        space: &Space<Window>,
+        area: LayoutArea,
+        pos: Point<f64, Logical>,
+    ) -> PointerAction;
+
+    /// Live drop-zone during a `Move` drag (the translucent pill rect to render).
+    fn drop_target(
+        &self,
+        _space: &Space<Window>,
+        _area: LayoutArea,
+        _pos: Point<f64, Logical>,
+    ) -> Option<(DropZone, Rectangle<i32, Logical>)> {
+        None
+    }
+
+    /// A `Move` grab ended at `pos`: re-tile into a drop zone, swap, or float. The
+    /// caller calls `arrange()` afterwards.
+    fn drag_end(
+        &mut self,
+        space: &mut Space<Window>,
+        area: LayoutArea,
+        window: &Window,
+        pos: Point<f64, Logical>,
+    );
+
+    /// Adjust a split ratio from a gutter drag; the next `arrange` re-flows.
+    fn resize_gutter(&mut self, area: LayoutArea, gutter: NodeId, pos: Point<f64, Logical>);
+
+    /// Whether this mode permits free-floating windows (pure Tiled = false).
+    /// (graft: Design 2)
+    fn allows_floating(&self) -> bool {
+        true
+    }
+
+    /// Lossless migration / mode-swap.
+    fn snapshot(&self, space: &Space<Window>) -> LayoutSnapshot;
+}
+
+/// One workspace: its placement strategy plus, while it is INACTIVE, the windows
+/// it owns with their last-known location. The ACTIVE workspace keeps its windows
+/// in [`TheCore::space`](crate::state::TheCore::space) instead, so the `Space`
+/// stays authoritative for everything on screen.
+pub struct Workspace {
+    pub layout: Box<dyn Layout>,
+    /// Windows of this workspace while it is INACTIVE, with last-known location.
+    pub stashed: Vec<(Window, Point<i32, Logical>)>,
+}
+
+impl Workspace {
+    /// A fresh Floating workspace with no stashed windows (the M0 default).
+    pub fn new_floating() -> Self {
+        Self {
+            layout: Box::new(floating::Floating),
+            stashed: Vec::new(),
+        }
+    }
+}
+
+/// The layout modes a workspace can be in. Only [`Floating`](LayoutKind::Floating)
+/// is constructible in this milestone; the rest land in later phases.
+pub enum LayoutKind {
+    Floating,
+    Tiled,
+    Mixed,
+    Rows,
+}
+
+/// Build a boxed layout of `kind`, re-absorbing the windows described by `snap`
+/// into `area`. Only Floating is implemented in this milestone; the others fall
+/// back to Floating so a mis-set kind degrades to today's behaviour rather than
+/// panicking.
+pub fn build(kind: LayoutKind, _snap: LayoutSnapshot, _area: LayoutArea) -> Box<dyn Layout> {
+    match kind {
+        LayoutKind::Floating | LayoutKind::Tiled | LayoutKind::Mixed | LayoutKind::Rows => {
+            Box::new(floating::Floating)
+        }
+    }
+}
+
+//
+// Per-window state, stored on the toplevel surface's UserDataMap.
+//
+// Same `with_states` + `RefCell` mechanism `grabs/resize_grab.rs` uses for its
+// resize state — no new `unsafe`, no separate registry to keep in sync with the
+// Space.
+//
+
+/// A monotonic source of [`WinId`]s. The compositor owns one of these.
+#[derive(Debug, Default)]
+pub struct WinIdAllocator(u64);
+
+impl WinIdAllocator {
+    /// Mint the next stable window id.
+    pub fn mint(&mut self) -> WinId {
+        self.0 += 1;
+        self.0
+    }
+}
+
+/// Initialise the per-window [`WindowState`] on `window`'s toplevel surface if it
+/// has none yet, then return a copy. Mirrors `ResizeSurfaceState::with`.
+pub fn init_window_state(window: &Window, id: WinId, floating_geo: Rectangle<i32, Logical>) {
+    let Some(toplevel) = window.toplevel() else {
+        return;
+    };
+    with_states(toplevel.wl_surface(), |states| {
+        states.data_map.insert_if_missing(|| {
+            RefCell::new(WindowState {
+                id,
+                placement: Placement::Floating,
+                floating_geo,
+            })
+        });
+    });
+}
+
+/// Read the per-window [`WindowState`], if one has been minted for `window`.
+pub fn window_state(window: &Window) -> Option<WindowState> {
+    let toplevel = window.toplevel()?;
+    with_states(toplevel.wl_surface(), |states| {
+        states
+            .data_map
+            .get::<RefCell<WindowState>>()
+            .map(|cell| *cell.borrow())
+    })
+}

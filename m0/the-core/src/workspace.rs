@@ -29,7 +29,9 @@ impl TheCore {
             return;
         }
 
-        // Stash the current active workspace's windows with their locations.
+        // Stash the current active workspace's windows with their locations into
+        // its Workspace. The active workspace keeps its windows in `space`; an
+        // inactive one keeps them in `stashed`.
         let windows: Vec<Window> = self.space.elements().cloned().collect();
         let current: Vec<(Window, Point<i32, Logical>)> = windows
             .into_iter()
@@ -41,17 +43,23 @@ impl TheCore {
         for (w, _) in &current {
             self.space.unmap_elem(w);
         }
-        self.stash[self.active_workspace] = current;
+        self.workspaces[self.active_workspace].stashed = current;
 
         // Restore the target workspace's windows at their previous locations,
         // skipping any that died while stashed (belt-and-suspenders alongside
         // toplevel_destroyed reaping).
-        let restore = std::mem::take(&mut self.stash[target]);
+        let restore = std::mem::take(&mut self.workspaces[target].stashed);
         for (w, loc) in restore {
             if w.alive() {
                 self.space.map_element(w, loc, false);
             }
         }
+
+        // Let the target workspace's layout reflow on entry. Floating's arrange is
+        // a no-op (clients own their geometry), so this is behaviour-neutral today;
+        // tiling/rows modes re-flow here in later phases.
+        self.active_workspace = target;
+        self.with_layout(|layout, space, area| layout.arrange(space, area));
 
         // Keyboard focus may have pointed at a now-unmapped window; clear it.
         let serial = SERIAL_COUNTER.next_serial();
@@ -78,7 +86,6 @@ impl TheCore {
             pointer.frame(self);
         }
 
-        self.active_workspace = target;
         self.shared.set_active(target as u32);
         tracing::info!(active = target, "workspace activated");
 
@@ -98,10 +105,16 @@ impl TheCore {
             .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
             .cloned();
         if let Some(window) = window {
+            // Let the active layout forget it (Floating: no-op), then unmap from the
+            // authoritative Space exactly as before.
+            self.with_layout(|layout, _space, _area| layout.forget(&window));
             self.space.unmap_elem(&window);
         }
-        for slot in &mut self.stash {
-            slot.retain(|(w, _)| w.toplevel().is_some_and(|t| t.wl_surface() != surface));
+        // Reap from every inactive workspace's stash too (Space::refresh only reaps
+        // the active space — M0.6 stashed-window reaping).
+        for ws in &mut self.workspaces {
+            ws.stashed
+                .retain(|(w, _)| w.toplevel().is_some_and(|t| t.wl_surface() != surface));
         }
     }
 }

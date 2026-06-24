@@ -10,6 +10,7 @@
 //! - [`state`]    — compositor state, Wayland socket/display sources, the seat.
 //! - [`handlers`] — protocol handlers and `delegate_*!` wiring.
 //! - [`input`]    — keyboard/pointer routing.
+//! - [`layout`]   — per-workspace window-placement policy over the `Space`.
 //! - [`winit`]    — the nested winit backend and render loop.
 //! - [`bus`]      — the `zbus` <-> `calloop` Shell Bus bridge.
 
@@ -17,6 +18,7 @@ pub mod bus;
 pub mod grabs;
 pub mod handlers;
 pub mod input;
+pub mod layout;
 pub mod state;
 pub mod winit;
 pub mod workspace;

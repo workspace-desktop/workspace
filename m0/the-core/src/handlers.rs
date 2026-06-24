@@ -118,17 +118,20 @@ impl XdgShellHandler for TheCore {
         let window = Window::new_wayland_window(surface);
         // Place the new window inside the area not claimed by exclusive layer
         // surfaces (the bar), and advertise that area as its bounds, so it does
-        // not overlap the bar (acceptance criterion 3).
+        // not overlap the bar (acceptance criterion 3). The Floating layout's
+        // `map_new` reproduces exactly the old direct bounds + map_element.
         let geo = self.non_exclusive_geometry();
-        window.toplevel().unwrap().with_pending_state(|state| {
-            state.bounds = Some(geo.size);
-        });
+        // Mint the stable WinId + per-window state on the toplevel surface's
+        // UserDataMap (same with_states/RefCell mechanism as resize_grab.rs).
+        let id = self.win_ids.mint();
+        crate::layout::init_window_state(&window, id, geo);
         tracing::info!(
             at = ?geo.loc,
             size = ?geo.size,
+            win = id,
             "placing window in the non-exclusive zone"
         );
-        self.space.map_element(window, geo.loc, false);
+        self.with_layout(|layout, space, area| layout.map_new(space, area, window));
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
@@ -288,7 +291,7 @@ impl TheCore {
 
     /// The (first) output's area not covered by exclusive layer surfaces, in
     /// global logical coordinates. Falls back to a default if there is no output.
-    fn non_exclusive_geometry(&self) -> Rectangle<i32, Logical> {
+    pub(crate) fn non_exclusive_geometry(&self) -> Rectangle<i32, Logical> {
         self.space
             .outputs()
             .next()

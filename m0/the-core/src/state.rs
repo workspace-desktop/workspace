@@ -40,6 +40,7 @@ use smithay::{
 use zbus::blocking::Connection;
 
 use crate::bus::{self, DbusCmd, SharedState};
+use crate::layout::{Layout, LayoutArea, WinIdAllocator, Workspace};
 use crate::workspace::WORKSPACE_COUNT;
 use crate::CalloopData;
 
@@ -50,16 +51,22 @@ pub struct TheCore {
     pub display_handle: DisplayHandle,
 
     /// Desktop helper for the **active** workspace: its windows (and the output)
-    /// are mapped onto this plane. Inactive workspaces' windows live in [`Self::stash`].
+    /// are mapped onto this plane. Inactive workspaces' windows live in their
+    /// [`Workspace::stashed`](crate::layout::Workspace::stashed).
     pub space: Space<Window>,
     pub loop_signal: LoopSignal,
 
     // Minimal in-memory workspace state (no dynamic-workspace policy in M0).
     /// Index of the active workspace (`0..WORKSPACE_COUNT`).
     pub active_workspace: usize,
-    /// Windows of the inactive workspaces, with their last location. Indexed by
-    /// workspace; the active workspace's slot is empty (its windows are in `space`).
-    pub stash: Vec<Vec<(Window, Point<i32, Logical>)>>,
+    /// The fixed set of workspaces. Each owns its placement [`Layout`] and, while
+    /// inactive, its stashed windows; the ACTIVE workspace keeps its windows in
+    /// [`Self::space`] instead (so the `Space` stays authoritative for what is on
+    /// screen). Indexed by workspace.
+    pub workspaces: Vec<Workspace>,
+    /// Monotonic allocator for the stable [`WinId`](crate::layout::WinId) minted
+    /// at `new_toplevel`.
+    pub win_ids: WinIdAllocator,
     /// Lock-free snapshot the bus thread reads (active workspace, workspace ids).
     pub shared: Arc<SharedState>,
     /// Live connection to the session bus, used to emit signals (e.g. `ActiveChanged`).
@@ -104,9 +111,12 @@ impl TheCore {
         let loop_signal = event_loop.get_signal();
 
         // Minimal workspace state: WORKSPACE_COUNT workspaces, ids 0..N, active 0.
+        // Each defaults to a Floating layout (today's behaviour).
         let workspace_ids: Vec<u32> = (0..WORKSPACE_COUNT as u32).collect();
         let shared = SharedState::new(0, workspace_ids);
-        let stash = (0..WORKSPACE_COUNT).map(|_| Vec::new()).collect();
+        let workspaces = (0..WORKSPACE_COUNT)
+            .map(|_| Workspace::new_floating())
+            .collect();
 
         // Start the Shell Bus and bridge it onto this calloop loop. Bus method
         // calls arrive as DbusCmd on the channel and are applied here, on the
@@ -119,7 +129,8 @@ impl TheCore {
             space,
             loop_signal,
             active_workspace: 0,
-            stash,
+            workspaces,
+            win_ids: WinIdAllocator::default(),
             shared,
             dbus_conn,
             socket_name,
@@ -264,6 +275,36 @@ impl TheCore {
             .layer_under(WlrLayer::Bottom, pos - output_geo.loc.to_f64())
             .or_else(|| layers.layer_under(WlrLayer::Background, pos - output_geo.loc.to_f64()))
             .and_then(&layer_surface_under)
+    }
+
+    /// The bounded area the active layout may use this frame: the non-exclusive
+    /// zone (output minus the bar) with a zero scroll offset (static layouts).
+    pub fn area(&self) -> LayoutArea {
+        LayoutArea {
+            rect: self.non_exclusive_geometry(),
+            scroll: (0.0, 0.0).into(),
+        }
+    }
+
+    /// Borrow-safe access to the ACTIVE workspace's layout.
+    ///
+    /// The layout and [`Self::space`] cannot both be borrowed mutably at once
+    /// (they are sibling fields, but the trait methods need `&mut Space`), so we
+    /// take the boxed layout out, run `f` with `&mut self.space`, then put it back.
+    /// The `Box` move is cheap and the placeholder is zero-sized.
+    pub fn with_layout<R>(
+        &mut self,
+        f: impl FnOnce(&mut dyn Layout, &mut Space<Window>, LayoutArea) -> R,
+    ) -> R {
+        let area = self.area();
+        let idx = self.active_workspace;
+        let mut layout = std::mem::replace(
+            &mut self.workspaces[idx].layout,
+            Box::new(crate::layout::floating::Floating),
+        );
+        let r = f(&mut *layout, &mut self.space, area);
+        self.workspaces[idx].layout = layout;
+        r
     }
 }
 
