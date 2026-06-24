@@ -81,7 +81,9 @@ impl TheCore {
                         self.space.elements().for_each(|window| {
                             window.toplevel().unwrap().send_pending_configure();
                         });
-                    } else {
+                    } else if self.surface_under(pointer.current_location()).is_none() {
+                        // Clicked truly empty space (not a layer surface like the
+                        // bar): deactivate windows and drop keyboard focus.
                         self.space.elements().for_each(|window| {
                             window.set_activated(false);
                             window.toplevel().unwrap().send_pending_configure();
