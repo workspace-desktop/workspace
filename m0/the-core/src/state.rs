@@ -1,0 +1,280 @@
+//! Compositor state and Wayland listener wiring.
+//!
+//! This is the smallvil `Smallvil` state, renamed and trimmed for M0. It owns the
+//! Smithay protocol-state objects, the desktop [`Space`] (where windows live), the
+//! seat, and the listening Wayland socket.
+
+use std::{ffi::OsString, sync::Arc};
+
+use smithay::{
+    desktop::{
+        layer_map_for_output, LayerSurface as WlrDesktopLayerSurface, PopupManager, Space, Window,
+        WindowSurfaceType,
+    },
+    input::{Seat, SeatState},
+    reexports::{
+        calloop::{
+            channel::{channel, Event},
+            generic::Generic,
+            EventLoop, Interest, LoopSignal, Mode, PostAction,
+        },
+        wayland_server::{
+            backend::{ClientData, ClientId, DisconnectReason},
+            protocol::wl_surface::WlSurface,
+            Display, DisplayHandle,
+        },
+    },
+    utils::{Logical, Point},
+    wayland::{
+        compositor::{CompositorClientState, CompositorState},
+        output::OutputManagerState,
+        selection::data_device::DataDeviceState,
+        shell::{
+            wlr_layer::{Layer as WlrLayer, WlrLayerShellState},
+            xdg::XdgShellState,
+        },
+        shm::ShmState,
+        socket::ListeningSocketSource,
+    },
+};
+use zbus::blocking::Connection;
+
+use crate::bus::{self, DbusCmd, SharedState};
+use crate::workspace::WORKSPACE_COUNT;
+use crate::CalloopData;
+
+/// The whole compositor state, owned on the single calloop thread.
+pub struct TheCore {
+    pub start_time: std::time::Instant,
+    pub socket_name: OsString,
+    pub display_handle: DisplayHandle,
+
+    /// Desktop helper for the **active** workspace: its windows (and the output)
+    /// are mapped onto this plane. Inactive workspaces' windows live in [`Self::stash`].
+    pub space: Space<Window>,
+    pub loop_signal: LoopSignal,
+
+    // Minimal in-memory workspace state (no dynamic-workspace policy in M0).
+    /// Index of the active workspace (`0..WORKSPACE_COUNT`).
+    pub active_workspace: usize,
+    /// Windows of the inactive workspaces, with their last location. Indexed by
+    /// workspace; the active workspace's slot is empty (its windows are in `space`).
+    pub stash: Vec<Vec<(Window, Point<i32, Logical>)>>,
+    /// Lock-free snapshot the bus thread reads (active workspace, workspace ids).
+    pub shared: Arc<SharedState>,
+    /// Live connection to the session bus, used to emit signals (e.g. `ActiveChanged`).
+    /// `None` if no session bus was available at startup.
+    pub dbus_conn: Option<Connection>,
+
+    // Smithay protocol state.
+    pub compositor_state: CompositorState,
+    pub xdg_shell_state: XdgShellState,
+    pub layer_shell_state: WlrLayerShellState,
+    pub shm_state: ShmState,
+    pub output_manager_state: OutputManagerState,
+    pub seat_state: SeatState<TheCore>,
+    pub data_device_state: DataDeviceState,
+    pub popups: PopupManager,
+
+    pub seat: Seat<Self>,
+}
+
+impl TheCore {
+    pub fn new(event_loop: &mut EventLoop<CalloopData>, display: Display<Self>) -> Self {
+        let start_time = std::time::Instant::now();
+        let dh = display.handle();
+
+        let compositor_state = CompositorState::new::<Self>(&dh);
+        let xdg_shell_state = XdgShellState::new::<Self>(&dh);
+        let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
+        let shm_state = ShmState::new::<Self>(&dh, vec![]);
+        let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
+        let mut seat_state = SeatState::new();
+        let data_device_state = DataDeviceState::new::<Self>(&dh);
+        let popups = PopupManager::default();
+
+        // One seat with a keyboard and pointer. M0 assumes both are always
+        // present (no hot-plug tracking).
+        let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "winit");
+        seat.add_keyboard(Default::default(), 200, 25).unwrap();
+        seat.add_pointer();
+
+        let space = Space::default();
+        let socket_name = Self::init_wayland_listener(display, event_loop);
+        let loop_signal = event_loop.get_signal();
+
+        // Minimal workspace state: WORKSPACE_COUNT workspaces, ids 0..N, active 0.
+        let workspace_ids: Vec<u32> = (0..WORKSPACE_COUNT as u32).collect();
+        let shared = SharedState::new(0, workspace_ids);
+        let stash = (0..WORKSPACE_COUNT).map(|_| Vec::new()).collect();
+
+        // Start the Shell Bus and bridge it onto this calloop loop. Bus method
+        // calls arrive as DbusCmd on the channel and are applied here, on the
+        // compositor thread; the returned connection lets us emit signals.
+        let dbus_conn = Self::init_shell_bus(event_loop, shared.clone());
+
+        Self {
+            start_time,
+            display_handle: dh,
+            space,
+            loop_signal,
+            active_workspace: 0,
+            stash,
+            shared,
+            dbus_conn,
+            socket_name,
+            compositor_state,
+            xdg_shell_state,
+            layer_shell_state,
+            shm_state,
+            output_manager_state,
+            seat_state,
+            data_device_state,
+            popups,
+            seat,
+        }
+    }
+
+    /// Spawn the Shell Bus on its own thread and insert its command channel into
+    /// the event loop. Returns the live connection (for emitting signals), or
+    /// `None` if no session bus is available (the compositor still runs).
+    fn init_shell_bus(
+        event_loop: &mut EventLoop<CalloopData>,
+        shared: Arc<SharedState>,
+    ) -> Option<Connection> {
+        let (cmd_tx, cmd_channel) = channel::<DbusCmd>();
+
+        event_loop
+            .handle()
+            .insert_source(cmd_channel, |event, _, data| {
+                if let Event::Msg(DbusCmd::Activate(id)) = event {
+                    data.state.activate_workspace(id);
+                }
+            })
+            .expect("failed to insert the shell-bus command channel");
+
+        // Bounded wait so a hung/slow session bus can't block compositor startup
+        // indefinitely (an absent bus fails fast and returns Err immediately).
+        match bus::spawn(shared, cmd_tx).recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(Ok(conn)) => Some(conn),
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "shell bus failed to start; the Core runs without D-Bus");
+                None
+            }
+            Err(_) => {
+                tracing::warn!("shell bus did not start in time; the Core runs without D-Bus");
+                None
+            }
+        }
+    }
+
+    /// Create the listening Wayland socket and wire both it and the display into
+    /// calloop. New clients are inserted into the display from the socket
+    /// callback; client requests are dispatched from the display source.
+    fn init_wayland_listener(
+        display: Display<TheCore>,
+        event_loop: &mut EventLoop<CalloopData>,
+    ) -> OsString {
+        let listening_socket = ListeningSocketSource::new_auto().unwrap();
+        let socket_name = listening_socket.socket_name().to_os_string();
+        let loop_handle = event_loop.handle();
+
+        loop_handle
+            .insert_source(listening_socket, move |client_stream, _, data| {
+                // Log and continue rather than panicking the whole compositor if a
+                // single client can't be inserted.
+                if let Err(err) = data
+                    .display_handle
+                    .insert_client(client_stream, Arc::new(ClientState::default()))
+                {
+                    tracing::warn!(?err, "failed to insert a new wayland client");
+                }
+            })
+            .expect("failed to init the wayland socket source");
+
+        loop_handle
+            .insert_source(
+                Generic::new(display, Interest::READ, Mode::Level),
+                |_, display, data| {
+                    // SAFETY: we never drop the `Display` for the lifetime of the
+                    // loop; this is the canonical Smithay dispatch pattern (see
+                    // smallvil/anvil). Not a borrow-checker workaround.
+                    unsafe {
+                        display.get_mut().dispatch_clients(&mut data.state).unwrap();
+                    }
+                    Ok(PostAction::Continue)
+                },
+            )
+            .expect("failed to init the wayland display source");
+
+        socket_name
+    }
+
+    /// The surface (and its global location) under a given point, used for
+    /// pointer focus. Hit-tests in the same z-order the output is composited:
+    /// Overlay/Top layer surfaces (the bar) above windows, then windows, then
+    /// Bottom/Background layer surfaces. Without the layer-surface checks the bar
+    /// would render but never receive pointer input. Mirrors anvil.
+    pub fn surface_under(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        let output = self.space.outputs().find(|o| {
+            self.space
+                .output_geometry(o)
+                .is_some_and(|geo| geo.contains(pos.to_i32_round()))
+        })?;
+        let output_geo = self.space.output_geometry(output)?;
+        let layers = layer_map_for_output(output);
+
+        let layer_surface_under = |layer: &WlrDesktopLayerSurface| {
+            let layer_loc = layers.layer_geometry(layer)?.loc;
+            layer
+                .surface_under(
+                    pos - output_geo.loc.to_f64() - layer_loc.to_f64(),
+                    WindowSurfaceType::ALL,
+                )
+                .map(|(s, p)| (s, (p + layer_loc + output_geo.loc).to_f64()))
+        };
+
+        // Overlay/Top layers sit above app windows.
+        if let Some(found) = layers
+            .layer_under(WlrLayer::Overlay, pos - output_geo.loc.to_f64())
+            .or_else(|| layers.layer_under(WlrLayer::Top, pos - output_geo.loc.to_f64()))
+            .and_then(&layer_surface_under)
+        {
+            return Some(found);
+        }
+
+        // App windows.
+        if let Some(found) = self
+            .space
+            .element_under(pos)
+            .and_then(|(window, location)| {
+                window
+                    .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
+                    .map(|(s, p)| (s, (p + location).to_f64()))
+            })
+        {
+            return Some(found);
+        }
+
+        // Bottom/Background layers sit below app windows.
+        layers
+            .layer_under(WlrLayer::Bottom, pos - output_geo.loc.to_f64())
+            .or_else(|| layers.layer_under(WlrLayer::Background, pos - output_geo.loc.to_f64()))
+            .and_then(&layer_surface_under)
+    }
+}
+
+/// Per-client data. Smithay requires the compositor's per-client state to be
+/// reachable via [`ClientData`].
+#[derive(Default)]
+pub struct ClientState {
+    pub compositor_state: CompositorClientState,
+}
+
+impl ClientData for ClientState {
+    fn initialized(&self, _client_id: ClientId) {}
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}

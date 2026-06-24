@@ -1,0 +1,163 @@
+//! Integration test for the Shell-Bus contract (M0.4).
+//!
+//! Proves the whole `zbus` <-> `calloop` bridge and both bus directions
+//! (acceptance criteria 5 & 6) in-process, with **no compositor / no Wayland**:
+//! a calloop loop stands in for the compositor (applies `Activate`, emits
+//! `ActiveChanged`), and a zbus client proxy drives the contract.
+//!
+//! Uses a private well-known name so it never collides with a real Core on the
+//! session bus. Skips (passes) gracefully if no session bus is available — zbus
+//! needs `DBUS_SESSION_BUS_ADDRESS`; in headless CI wrap `cargo test` in
+//! `dbus-run-session -- cargo test`.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use smithay::reexports::calloop::{
+    channel::{channel, Event},
+    EventLoop,
+};
+use the_core::bus::{self, DbusCmd, SharedState, CORE_PATH, WORKSPACES_PATH};
+use zbus::blocking::proxy::Builder as ProxyBuilder;
+use zbus::blocking::{Connection, Proxy};
+use zbus::proxy::CacheProperties;
+use zbus::zvariant::OwnedValue;
+
+/// Stand-in for the compositor: single source of truth for the active workspace.
+struct Driver {
+    count: u32,
+    shared: Arc<SharedState>,
+    conn: Connection,
+}
+
+impl Driver {
+    fn activate(&mut self, requested: u32) {
+        let new = requested % self.count;
+        self.shared.set_active(new);
+        let _ = bus::emit_active_changed(&self.conn, new);
+    }
+}
+
+#[test]
+fn shell_bus_contract_roundtrip() {
+    let workspaces = vec![0u32, 1, 2, 3];
+    let count = workspaces.len() as u32;
+    let shared = SharedState::new(0, workspaces.clone());
+    let (cmd_tx, cmd_channel) = channel::<DbusCmd>();
+
+    // Skip only when there is genuinely no session bus; any other startup failure
+    // is a real regression and must fail the test (not silently "skip").
+    if zbus::blocking::Connection::session().is_err() {
+        eprintln!("no session bus available; skipping bus contract test");
+        return;
+    }
+    // Unique per-run name so concurrent runs / leaked instances can't collide on
+    // name acquisition and produce a spurious failure.
+    let test_name = format!("org.theshell.CoreContractTest.p{}", std::process::id());
+
+    let conn = match bus::spawn_named(test_name.clone(), shared.clone(), cmd_tx).recv() {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(e)) => panic!("shell bus failed to start under {test_name}: {e}"),
+        Err(_) => panic!("shell bus thread died before publishing a connection"),
+    };
+
+    // Drive Activate commands on a calloop loop in a background thread.
+    let running = Arc::new(AtomicBool::new(true));
+    let running_thread = running.clone();
+    let shared_drv = shared.clone();
+    let conn_drv = conn.clone();
+    let driver = std::thread::spawn(move || {
+        let mut event_loop: EventLoop<Driver> = EventLoop::try_new().unwrap();
+        event_loop
+            .handle()
+            .insert_source(cmd_channel, |event, _, st: &mut Driver| {
+                if let Event::Msg(DbusCmd::Activate(id)) = event {
+                    st.activate(id);
+                }
+            })
+            .unwrap();
+        let mut st = Driver {
+            count,
+            shared: shared_drv,
+            conn: conn_drv,
+        };
+        while running_thread.load(Ordering::SeqCst) {
+            event_loop
+                .dispatch(Some(Duration::from_millis(20)), &mut st)
+                .unwrap();
+        }
+    });
+
+    // ---- Client side ----
+    let client = Connection::session().expect("client session bus");
+    let ws = Proxy::new(
+        &client,
+        test_name.as_str(),
+        WORKSPACES_PATH,
+        "org.theshell.Workspaces1",
+    )
+    .unwrap();
+    let core = Proxy::new(&client, test_name.as_str(), CORE_PATH, "org.theshell.Core1").unwrap();
+
+    // Initial property value.
+    let active0: u32 = ws.get_property("ActiveWorkspace").unwrap();
+    assert_eq!(active0, 0, "initial ActiveWorkspace");
+
+    // Subscribe to ActiveChanged before triggering it.
+    let mut signals = ws.receive_signal("ActiveChanged").unwrap();
+
+    // Write path: Activate(2).
+    ws.call::<_, _, ()>("Activate", &2u32).unwrap();
+
+    // Signal arrives carrying the new id.
+    let msg = signals.next().expect("ActiveChanged signal");
+    let sig_id: u32 = msg.body().deserialize().unwrap();
+    assert_eq!(sig_id, 2, "ActiveChanged payload");
+
+    // Read path: GetSnapshot reflects the change live. This is exactly what
+    // bar.js reads, and a method call is never client-cached. Poll briefly to
+    // absorb the bus -> calloop -> emit hop.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let snap = loop {
+        let snap: HashMap<String, OwnedValue> = core.call("GetSnapshot", &()).unwrap();
+        let a = u32::try_from(snap["active_workspace"].try_clone().unwrap()).unwrap();
+        if a == 2 {
+            break snap;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "GetSnapshot active_workspace did not update to 2"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(snap.contains_key("workspaces"), "snapshot has workspaces");
+
+    // The ActiveWorkspace property is also live when caching is disabled (it is
+    // declared EmitsChangedSignal=false; clients must re-fetch). A default
+    // (caching) proxy would keep the stale initial value, which is fine because
+    // live consumers like bar.js use ActiveChanged, not the property.
+    let ws_live = ProxyBuilder::<Proxy>::new(&client)
+        .destination(test_name.as_str())
+        .unwrap()
+        .path(WORKSPACES_PATH)
+        .unwrap()
+        .interface("org.theshell.Workspaces1")
+        .unwrap()
+        .cache_properties(CacheProperties::No)
+        .build()
+        .unwrap();
+    let active_live: u32 = ws_live.get_property("ActiveWorkspace").unwrap();
+    assert_eq!(active_live, 2, "live (uncached) ActiveWorkspace");
+
+    // Wrap-around: Activate(count) -> 0.
+    ws.call::<_, _, ()>("Activate", &count).unwrap();
+    let msg = signals.next().expect("ActiveChanged signal (wrap)");
+    let sig_id: u32 = msg.body().deserialize().unwrap();
+    assert_eq!(sig_id, 0, "wrap-around to 0");
+
+    // Teardown.
+    running.store(false, Ordering::SeqCst);
+    driver.join().unwrap();
+}

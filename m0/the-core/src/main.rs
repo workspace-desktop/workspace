@@ -1,0 +1,22 @@
+//! the-core binary entry point. All logic lives in the library crate
+//! (`the_core`); this is a thin shell so the modules can also be reached from the
+//! isolation probe (`src/bin/bus-probe.rs`) and integration tests (`tests/`).
+//!
+//! Run nested inside an existing Wayland/X11 session:
+//! ```text
+//! cargo run -- --winit
+//! ```
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Ok(env_filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    } else {
+        tracing_subscriber::fmt().init();
+    }
+
+    if let Err(e) = the_core::run() {
+        eprintln!("the-core: {e}");
+        std::process::exit(2);
+    }
+    Ok(())
+}

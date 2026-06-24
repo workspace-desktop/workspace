@@ -1,0 +1,482 @@
+//! Protocol handler implementations and `delegate_*!` wiring.
+//!
+//! M0.1 covers compositor, shm, xdg-shell, seat, data-device and output. Later
+//! sub-milestones extend this file with the `wlr-layer-shell` handler.
+
+use smithay::{
+    backend::renderer::utils::on_commit_buffer_handler,
+    delegate_compositor, delegate_data_device, delegate_layer_shell, delegate_output,
+    delegate_seat, delegate_shm, delegate_xdg_shell,
+    desktop::{
+        layer_map_for_output, LayerSurface, PopupKind, PopupManager, Space, Window,
+        WindowSurfaceType,
+    },
+    input::{
+        pointer::{Focus, GrabStartData as PointerGrabStartData},
+        Seat, SeatHandler, SeatState,
+    },
+    output::Output,
+    reexports::{
+        wayland_protocols::xdg::shell::server::xdg_toplevel,
+        wayland_server::{
+            protocol::{wl_buffer, wl_output::WlOutput, wl_seat, wl_surface::WlSurface},
+            Client, Resource,
+        },
+    },
+    utils::{Logical, Rectangle, Serial},
+    wayland::{
+        buffer::BufferHandler,
+        compositor::{
+            get_parent, is_sync_subsurface, with_states, CompositorClientState, CompositorHandler,
+            CompositorState,
+        },
+        output::OutputHandler,
+        selection::{
+            data_device::{
+                set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState,
+                ServerDndGrabHandler,
+            },
+            SelectionHandler,
+        },
+        shell::{
+            wlr_layer::{
+                Layer, LayerSurface as WlrLayerSurface, LayerSurfaceData, WlrLayerShellHandler,
+                WlrLayerShellState,
+            },
+            xdg::{
+                PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+                XdgToplevelSurfaceData,
+            },
+        },
+        shm::{ShmHandler, ShmState},
+    },
+};
+
+use crate::grabs::{resize_grab, MoveSurfaceGrab, ResizeSurfaceGrab};
+use crate::state::{ClientState, TheCore};
+
+//
+// Compositor + buffers + shm
+//
+
+impl CompositorHandler for TheCore {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor_state
+    }
+
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        &client.get_data::<ClientState>().unwrap().compositor_state
+    }
+
+    fn commit(&mut self, surface: &WlSurface) {
+        on_commit_buffer_handler::<Self>(surface);
+
+        if !is_sync_subsurface(surface) {
+            // Walk up to the root surface and let its window update its state.
+            let mut root = surface.clone();
+            while let Some(parent) = get_parent(&root) {
+                root = parent;
+            }
+            if let Some(window) = self
+                .space
+                .elements()
+                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+            {
+                window.on_commit();
+            }
+        }
+
+        handle_commit(&mut self.popups, &self.space, surface);
+        resize_grab::handle_commit(&mut self.space, surface);
+        self.handle_layer_commit(surface);
+    }
+}
+
+impl BufferHandler for TheCore {
+    fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {}
+}
+
+impl ShmHandler for TheCore {
+    fn shm_state(&self) -> &ShmState {
+        &self.shm_state
+    }
+}
+
+delegate_compositor!(TheCore);
+delegate_shm!(TheCore);
+
+//
+// Xdg shell (application windows)
+//
+
+impl XdgShellHandler for TheCore {
+    fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+        &mut self.xdg_shell_state
+    }
+
+    fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        let window = Window::new_wayland_window(surface);
+        // Place the new window inside the area not claimed by exclusive layer
+        // surfaces (the bar), and advertise that area as its bounds, so it does
+        // not overlap the bar (acceptance criterion 3).
+        let geo = self.non_exclusive_geometry();
+        window.toplevel().unwrap().with_pending_state(|state| {
+            state.bounds = Some(geo.size);
+        });
+        tracing::info!(
+            at = ?geo.loc,
+            size = ?geo.size,
+            "placing window in the non-exclusive zone"
+        );
+        self.space.map_element(window, geo.loc, false);
+    }
+
+    fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
+        self.unconstrain_popup(&surface);
+        let _ = self.popups.track_popup(PopupKind::Xdg(surface));
+    }
+
+    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        // Reap the window from the active space AND every inactive-workspace
+        // stash. Space::refresh() only reaps the active space, so without this a
+        // window closed while on another workspace would linger (and be re-mapped
+        // dead on the next switch).
+        self.remove_window(surface.wl_surface());
+    }
+
+    fn reposition_request(
+        &mut self,
+        surface: PopupSurface,
+        positioner: PositionerState,
+        token: u32,
+    ) {
+        surface.with_pending_state(|state| {
+            state.geometry = positioner.get_geometry();
+            state.positioner = positioner;
+        });
+        self.unconstrain_popup(&surface);
+        surface.send_repositioned(token);
+    }
+
+    fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        let seat = Seat::from_resource(&seat).unwrap();
+        let wl_surface = surface.wl_surface();
+
+        if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
+            let pointer = seat.get_pointer().unwrap();
+            let Some(window) = self
+                .space
+                .elements()
+                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == wl_surface))
+                .cloned()
+            else {
+                return;
+            };
+            let Some(initial_window_location) = self.space.element_location(&window) else {
+                return;
+            };
+
+            let grab = MoveSurfaceGrab {
+                start_data,
+                window,
+                initial_window_location,
+            };
+            pointer.set_grab(self, grab, serial, Focus::Clear);
+        }
+    }
+
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        seat: wl_seat::WlSeat,
+        serial: Serial,
+        edges: xdg_toplevel::ResizeEdge,
+    ) {
+        let seat = Seat::from_resource(&seat).unwrap();
+        let wl_surface = surface.wl_surface();
+
+        if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
+            let pointer = seat.get_pointer().unwrap();
+            let Some(window) = self
+                .space
+                .elements()
+                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == wl_surface))
+                .cloned()
+            else {
+                return;
+            };
+            let Some(initial_window_location) = self.space.element_location(&window) else {
+                return;
+            };
+            let initial_window_size = window.geometry().size;
+
+            surface.with_pending_state(|state| {
+                state.states.set(xdg_toplevel::State::Resizing);
+            });
+            surface.send_pending_configure();
+
+            let grab = ResizeSurfaceGrab::start(
+                start_data,
+                window,
+                edges.into(),
+                Rectangle::new(initial_window_location, initial_window_size),
+            );
+            pointer.set_grab(self, grab, serial, Focus::Clear);
+        }
+    }
+
+    fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
+        // M0: no interactive popup grabs.
+    }
+}
+
+delegate_xdg_shell!(TheCore);
+
+/// Only allow a move/resize grab if the client has a current pointer grab from a
+/// matching click (mirrors smallvil).
+fn check_grab(
+    seat: &Seat<TheCore>,
+    surface: &WlSurface,
+    serial: Serial,
+) -> Option<PointerGrabStartData<TheCore>> {
+    let pointer = seat.get_pointer()?;
+    if !pointer.has_grab(serial) {
+        return None;
+    }
+    let start_data = pointer.grab_start_data()?;
+    let (focus, _) = start_data.focus.as_ref()?;
+    if !focus.id().same_client_as(&surface.id()) {
+        return None;
+    }
+    Some(start_data)
+}
+
+impl TheCore {
+    /// Reposition a popup so it stays inside its output. Mirrors smallvil.
+    fn unconstrain_popup(&self, popup: &PopupSurface) {
+        use smithay::desktop::{find_popup_root_surface, get_popup_toplevel_coords};
+
+        let Ok(root) = find_popup_root_surface(&PopupKind::Xdg(popup.clone())) else {
+            return;
+        };
+        let Some(window) = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+        else {
+            return;
+        };
+
+        let Some(output) = self.space.outputs().next() else {
+            return;
+        };
+        let Some(output_geo) = self.space.output_geometry(output) else {
+            return;
+        };
+        let Some(window_geo) = self.space.element_geometry(window) else {
+            return;
+        };
+
+        let mut target = output_geo;
+        target.loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
+        target.loc -= window_geo.loc;
+
+        popup.with_pending_state(|state| {
+            state.geometry = state.positioner.get_unconstrained_geometry(target);
+        });
+    }
+
+    /// The (first) output's area not covered by exclusive layer surfaces, in
+    /// global logical coordinates. Falls back to a default if there is no output.
+    fn non_exclusive_geometry(&self) -> Rectangle<i32, Logical> {
+        self.space
+            .outputs()
+            .next()
+            .and_then(|o| {
+                let geo = self.space.output_geometry(o)?;
+                let zone = layer_map_for_output(o).non_exclusive_zone();
+                Some(Rectangle::new(geo.loc + zone.loc, zone.size))
+            })
+            .unwrap_or_else(|| Rectangle::from_size((800, 600).into()))
+    }
+}
+
+//
+// wlr-layer-shell (the bar, and any other anchored surfaces)
+//
+
+impl WlrLayerShellHandler for TheCore {
+    fn shell_state(&mut self) -> &mut WlrLayerShellState {
+        &mut self.layer_shell_state
+    }
+
+    fn new_layer_surface(
+        &mut self,
+        surface: WlrLayerSurface,
+        wl_output: Option<WlOutput>,
+        _layer: Layer,
+        namespace: String,
+    ) {
+        let output = wl_output
+            .as_ref()
+            .and_then(Output::from_resource)
+            .or_else(|| self.space.outputs().next().cloned());
+        let Some(output) = output else {
+            tracing::warn!("layer surface created but the Core has no output");
+            return;
+        };
+        tracing::info!(%namespace, ?_layer, "mapping layer surface");
+        let mut map = layer_map_for_output(&output);
+        if let Err(err) = map.map_layer(&LayerSurface::new(surface, namespace)) {
+            tracing::warn!(?err, "failed to map layer surface");
+        }
+    }
+
+    fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
+        if let Some((mut map, layer)) = self.space.outputs().find_map(|o| {
+            let map = layer_map_for_output(o);
+            let layer = map
+                .layers()
+                .find(|&layer| layer.layer_surface() == &surface)
+                .cloned();
+            layer.map(|layer| (map, layer))
+        }) {
+            map.unmap_layer(&layer);
+        }
+    }
+}
+
+delegate_layer_shell!(TheCore);
+
+impl TheCore {
+    /// On a layer surface commit, (re)arrange the output's layer map (honouring
+    /// anchors + exclusive zones) and send the initial configure once. Mirrors
+    /// anvil's `ensure_initial_configure` for layer surfaces.
+    fn handle_layer_commit(&mut self, surface: &WlSurface) {
+        let Some(output) = self
+            .space
+            .outputs()
+            .find(|o| {
+                layer_map_for_output(o)
+                    .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+                    .is_some()
+            })
+            .cloned()
+        else {
+            return;
+        };
+
+        let mut map = layer_map_for_output(&output);
+        // Arrange before the initial configure so the client's requested size is
+        // respected and the exclusive zone is accounted for.
+        map.arrange();
+
+        let initial_configure_sent = with_states(surface, |states| {
+            states
+                .data_map
+                .get::<LayerSurfaceData>()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .initial_configure_sent
+        });
+        if !initial_configure_sent {
+            if let Some(layer) = map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL) {
+                layer.layer_surface().send_configure();
+            }
+        }
+    }
+}
+
+/// Send initial configures on commit, for both toplevels and popups.
+pub fn handle_commit(popups: &mut PopupManager, space: &Space<Window>, surface: &WlSurface) {
+    if let Some(window) = space
+        .elements()
+        .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+        .cloned()
+    {
+        let initial_configure_sent = with_states(surface, |states| {
+            states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .initial_configure_sent
+        });
+        if !initial_configure_sent {
+            window.toplevel().unwrap().send_configure();
+        }
+    }
+
+    popups.commit(surface);
+    if let Some(popup) = popups.find_popup(surface) {
+        match popup {
+            PopupKind::Xdg(ref xdg) => {
+                if !xdg.is_initial_configure_sent() {
+                    // Log instead of panicking: a misbehaving client must not be
+                    // able to bring the whole compositor down.
+                    if let Err(err) = xdg.send_configure() {
+                        tracing::warn!(?err, "popup initial configure failed");
+                    }
+                }
+            }
+            PopupKind::InputMethod(ref _input_method) => {}
+        }
+    }
+}
+
+//
+// Seat / input focus
+//
+
+impl SeatHandler for TheCore {
+    type KeyboardFocus = WlSurface;
+    type PointerFocus = WlSurface;
+    type TouchFocus = WlSurface;
+
+    fn seat_state(&mut self) -> &mut SeatState<TheCore> {
+        &mut self.seat_state
+    }
+
+    fn cursor_image(
+        &mut self,
+        _seat: &Seat<Self>,
+        _image: smithay::input::pointer::CursorImageStatus,
+    ) {
+    }
+
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        let dh = &self.display_handle;
+        let client = focused.and_then(|s| dh.get_client(s.id()).ok());
+        set_data_device_focus(dh, seat, client);
+    }
+}
+
+delegate_seat!(TheCore);
+
+//
+// Data device (clipboard / DnD plumbing)
+//
+
+impl SelectionHandler for TheCore {
+    type SelectionUserData = ();
+}
+
+impl DataDeviceHandler for TheCore {
+    fn data_device_state(&self) -> &DataDeviceState {
+        &self.data_device_state
+    }
+}
+
+impl ClientDndGrabHandler for TheCore {}
+impl ServerDndGrabHandler for TheCore {}
+
+delegate_data_device!(TheCore);
+
+//
+// Output
+//
+
+impl OutputHandler for TheCore {}
+delegate_output!(TheCore);
