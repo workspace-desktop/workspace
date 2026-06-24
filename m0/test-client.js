@@ -8,9 +8,15 @@
 //     gjs -m m0/test-client.js
 //
 import Gtk from 'gi://Gtk?version=4.0';
+import Gio from 'gi://Gio';
 import system from 'system';
 
-const app = new Gtk.Application({ application_id: 'org.theshell.TestClient' });
+// NON_UNIQUE so a second instance opens its own window under the Core instead of
+// remoting activation to the first process.
+const app = new Gtk.Application({
+    application_id: 'org.theshell.TestClient',
+    flags: Gio.ApplicationFlags.NON_UNIQUE,
+});
 app.connect('activate', () => {
     const win = new Gtk.ApplicationWindow({ application: app, title: 'the-core test client' });
     win.set_default_size(480, 320);

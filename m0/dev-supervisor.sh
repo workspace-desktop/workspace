@@ -11,8 +11,12 @@
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
-# 1. Launch the Core (winit backend, nested inside your current session).
-( cd "$HERE/the-core" && cargo run -- --winit ) &
+# 1. Build, then launch the Core (winit backend, nested inside your session).
+# Run the binary directly rather than via `cargo run` so $! is the-core itself,
+# not a wrapper subshell/cargo — otherwise the trap below would leave the-core
+# running orphaned.
+( cd "$HERE/the-core" && cargo build ) || { echo "[supervisor] build failed"; exit 1; }
+"$HERE/the-core/target/debug/the-core" --winit &
 CORE_PID=$!
 echo "[supervisor] the-core started (pid $CORE_PID)"
 

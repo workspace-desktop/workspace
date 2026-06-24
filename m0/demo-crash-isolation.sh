@@ -38,6 +38,8 @@ echo "==> starting the Core (socket $SOCK)"
 ( cd "$HERE/the-core" && exec ./target/debug/the-core --winit ) >/tmp/m0-core.log 2>&1 &
 CORE_PID=$!
 for _ in $(seq 1 50); do busctl --user status org.theshell.Core >/dev/null 2>&1 && break; sleep 0.2; done
+busctl --user status org.theshell.Core >/dev/null 2>&1 || {
+    echo "FAIL: the Core's bus name never appeared (see /tmp/m0-core.log)"; exit 1; }
 
 echo "==> opening a persistent test app"
 cat >/tmp/m0-test-app.js <<'JS'
@@ -60,7 +62,9 @@ echo "    snapshot before: $before"
 echo "==> starting the bar, then KILL -9 it"
 env "${client_env[@]}" gjs -m "$HERE/the-bar/bar.js" >/dev/null 2>&1 &
 sleep 2
-kill -9 "$(gjs_pid the-bar)"; sleep 1
+bar_pid="$(gjs_pid the-bar)"
+[ -n "$bar_pid" ] || { echo "FAIL: the bar did not start"; exit 1; }
+kill -9 "$bar_pid"; sleep 1
 
 ok=1
 kill -0 "$CORE_PID" 2>/dev/null && echo "    [PASS] Core survived"        || { echo "    [FAIL] Core died"; ok=0; }

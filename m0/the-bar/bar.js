@@ -99,7 +99,8 @@ app.connect('activate', () => {
         }
         const [snap] = res; // a{sv} -> { key: GLib.Variant }
         const active = snap['active_workspace'];
-        if (active) setWs(active.deepUnpack());
+        // Check presence, not truthiness — workspace 0 is valid.
+        if (active !== undefined) setWs(active.deepUnpack());
     });
 
     const ws = WorkspacesProxy(Gio.DBus.session, BUS_NAME, WS_PATH);
