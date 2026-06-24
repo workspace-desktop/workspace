@@ -1,0 +1,225 @@
+//! The minimal "Shell Bus" — the `zbus` <-> `calloop` bridge.
+//!
+//! This is the riskiest seam in M0 (`m0-plan.md` §10.1), so it is written to be
+//! used **in isolation** (see `src/bin/bus-probe.rs`) before being wired into the
+//! compositor.
+//!
+//! ## Threading model (the niri pattern; brief §3.3)
+//! - The compositor runs single-threaded on `calloop`; its `LoopHandle` is **not
+//!   `Send`**, so no compositor state crosses threads.
+//! - `zbus` runs its own executor on a **background thread** (it builds a
+//!   [`zbus::blocking::Connection`] there).
+//! - **Bus -> compositor** (method calls like `Activate`): the D-Bus method
+//!   handler only sends a [`DbusCmd`] down a [`calloop::channel`]; the compositor
+//!   applies it on its own thread.
+//! - **Compositor -> bus** (signals like `ActiveChanged`): the compositor holds a
+//!   clone of the (cheap, `Arc`-backed) [`Connection`] and calls
+//!   [`emit_active_changed`], which reaches the object server and fires the signal.
+//! - Read paths (`GetSnapshot`, the `ActiveWorkspace` property) are served on the
+//!   bus thread from a lock-free [`SharedState`] snapshot the compositor keeps
+//!   up to date. The compositor stays the single source of truth.
+//!
+//! All zbus specifics (the `#[zbus::interface]` macro, `a{sv}` =
+//! `HashMap<String, OwnedValue>`, `SignalEmitter`, the
+//! `object_server().interface::<_, I>(path)?` emit path) were verified against
+//! zbus 5.16.0.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::sync::Arc;
+
+use smithay::reexports::calloop::channel::Sender;
+use zbus::blocking::Connection;
+use zbus::object_server::SignalEmitter;
+use zbus::zvariant::{OwnedValue, Value};
+
+/// The well-known bus name the Core owns (placeholder namespace per the brief).
+pub const BUS_NAME: &str = "org.theshell.Core";
+pub const CORE_PATH: &str = "/org/theshell/Core";
+pub const WORKSPACES_PATH: &str = "/org/theshell/Workspaces";
+
+/// Commands the bus thread marshals to the compositor thread.
+#[derive(Debug, Clone)]
+pub enum DbusCmd {
+    /// A client asked to activate workspace `id` (`Workspaces1.Activate`).
+    Activate(u32),
+}
+
+/// Lock-free snapshot the compositor keeps current so the bus thread can serve
+/// reads (`GetSnapshot`, `ActiveWorkspace`) without touching compositor state.
+pub struct SharedState {
+    active: AtomicU32,
+    /// Fixed set of workspace ids for M0 (no dynamic-workspace policy yet).
+    pub workspaces: Vec<u32>,
+}
+
+impl SharedState {
+    pub fn new(active: u32, workspaces: Vec<u32>) -> Arc<Self> {
+        Arc::new(Self {
+            active: AtomicU32::new(active),
+            workspaces,
+        })
+    }
+
+    pub fn active(&self) -> u32 {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    /// Called by the compositor (single writer) after it applies a switch.
+    pub fn set_active(&self, id: u32) {
+        self.active.store(id, Ordering::SeqCst);
+    }
+}
+
+fn to_fdo<E: std::fmt::Display>(e: E) -> zbus::fdo::Error {
+    zbus::fdo::Error::Failed(e.to_string())
+}
+
+//
+// org.theshell.Core1 @ /org/theshell/Core
+//
+
+struct Core1 {
+    shared: Arc<SharedState>,
+}
+
+#[zbus::interface(name = "org.theshell.Core1")]
+impl Core1 {
+    /// Returns `a{sv}` with at least `{ active_workspace: u, workspaces: au }`.
+    async fn get_snapshot(&self) -> zbus::fdo::Result<HashMap<String, OwnedValue>> {
+        let mut map: HashMap<String, OwnedValue> = HashMap::new();
+        map.insert(
+            "active_workspace".to_string(),
+            OwnedValue::try_from(Value::from(self.shared.active())).map_err(to_fdo)?,
+        );
+        map.insert(
+            "workspaces".to_string(),
+            OwnedValue::try_from(Value::from(self.shared.workspaces.clone())).map_err(to_fdo)?,
+        );
+        Ok(map)
+    }
+
+    /// Emitted once the Core's bus is up and serving.
+    #[zbus(signal)]
+    async fn ready(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+}
+
+//
+// org.theshell.Workspaces1 @ /org/theshell/Workspaces
+//
+
+struct Workspaces1 {
+    shared: Arc<SharedState>,
+    cmd_tx: Sender<DbusCmd>,
+}
+
+#[zbus::interface(name = "org.theshell.Workspaces1")]
+impl Workspaces1 {
+    /// Read-only property `ActiveWorkspace: u`.
+    ///
+    /// The value is derived from compositor state, not an internal field, so it
+    /// is declared `EmitsChangedSignal=false`: clients must re-fetch rather than
+    /// cache (live updates come via the `ActiveChanged` signal). Without this,
+    /// zbus's default property caching would hand clients a stale value, since we
+    /// never emit `PropertiesChanged` for it.
+    #[zbus(property(emits_changed_signal = "false"))]
+    fn active_workspace(&self) -> u32 {
+        self.shared.active()
+    }
+
+    /// `Activate(u id)` — marshal to the compositor; it decides the real new
+    /// active workspace and emits `ActiveChanged`.
+    async fn activate(&self, id: u32) -> zbus::fdo::Result<()> {
+        self.cmd_tx.send(DbusCmd::Activate(id)).map_err(to_fdo)?;
+        Ok(())
+    }
+
+    /// `ActiveChanged(u id)` — fired by the compositor via [`emit_active_changed`].
+    #[zbus(signal)]
+    async fn active_changed(emitter: &SignalEmitter<'_>, id: u32) -> zbus::Result<()>;
+}
+
+/// Build and serve the bus on a dedicated background thread under the well-known
+/// name [`BUS_NAME`]. See [`spawn_named`].
+pub fn spawn(shared: Arc<SharedState>, cmd_tx: Sender<DbusCmd>) -> mpsc::Receiver<Connection> {
+    spawn_named(BUS_NAME, shared, cmd_tx)
+}
+
+/// Build and serve the bus on a dedicated background thread under `name`.
+///
+/// Returns a receiver that yields one live [`Connection`] once the bus is up
+/// (so the compositor can emit signals). The background thread parks to keep the
+/// connection — and thus the service — alive; dropping the connection tears the
+/// service down. If building fails (e.g. no session bus), the sender is dropped
+/// and `recv()` returns `Err`.
+///
+/// `name` is parameterised so integration tests can use a private well-known
+/// name and not collide with a real Core on the session bus.
+pub fn spawn_named(
+    name: &'static str,
+    shared: Arc<SharedState>,
+    cmd_tx: Sender<DbusCmd>,
+) -> mpsc::Receiver<Connection> {
+    let (conn_tx, conn_rx) = mpsc::channel();
+
+    std::thread::Builder::new()
+        .name("the-core-shellbus".into())
+        .spawn(move || match build(name, shared, cmd_tx) {
+            Ok(conn) => {
+                // Hand a clone to the compositor for signal emission, then keep
+                // the original alive forever.
+                if conn_tx.send(conn.clone()).is_err() {
+                    tracing::warn!("shell bus: nobody is listening for the connection");
+                }
+                if let Err(e) = emit_ready(&conn) {
+                    tracing::warn!(error = %e, "shell bus: failed to emit Ready");
+                }
+                tracing::info!(name, "shell bus: serving");
+                std::thread::park();
+                drop(conn);
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "shell bus: failed to start (no session bus?)");
+                // conn_tx drops here -> recv() on the compositor side gets Err.
+            }
+        })
+        .expect("failed to spawn the shell-bus thread");
+
+    conn_rx
+}
+
+fn build(
+    name: &'static str,
+    shared: Arc<SharedState>,
+    cmd_tx: Sender<DbusCmd>,
+) -> zbus::Result<Connection> {
+    zbus::blocking::connection::Builder::session()?
+        .name(name)?
+        .serve_at(
+            CORE_PATH,
+            Core1 {
+                shared: shared.clone(),
+            },
+        )?
+        .serve_at(WORKSPACES_PATH, Workspaces1 { shared, cmd_tx })?
+        .build()
+}
+
+/// Emit `org.theshell.Core1.Ready` from outside a handler.
+pub fn emit_ready(conn: &Connection) -> zbus::Result<()> {
+    let object_server = conn.object_server();
+    let iface = object_server.interface::<_, Core1>(CORE_PATH)?;
+    zbus::block_on(Core1::ready(iface.signal_emitter()))
+}
+
+/// Emit `org.theshell.Workspaces1.ActiveChanged(id)` from outside a handler
+/// (i.e. from the compositor thread, after it applies a workspace switch).
+///
+/// Note: `zbus::block_on` briefly blocks the calling thread until the signal is
+/// queued. Fine for M0; revisit if it ever stalls the compositor loop.
+pub fn emit_active_changed(conn: &Connection, id: u32) -> zbus::Result<()> {
+    let object_server = conn.object_server();
+    let iface = object_server.interface::<_, Workspaces1>(WORKSPACES_PATH)?;
+    zbus::block_on(Workspaces1::active_changed(iface.signal_emitter(), id))
+}
