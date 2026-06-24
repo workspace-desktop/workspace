@@ -34,8 +34,9 @@ cd the-core && cargo run -- --winit
 WAYLAND_DISPLAY=wayland-1 GDK_BACKEND=wayland GSK_RENDERER=gl \
   LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so.0 gjs -m the-bar/bar.js
 
-# Terminal 3 — any xdg-shell app as a test client:
-WAYLAND_DISPLAY=wayland-1 GDK_BACKEND=wayland GSK_RENDERER=gl gtk4-demo   # or foot, etc.
+# Terminal 3 — a test client (the bundled one, or any GTK4 app you have):
+WAYLAND_DISPLAY=wayland-1 GDK_BACKEND=wayland GSK_RENDERER=gl gjs -m test-client.js
+# e.g. also works: gnome-calculator, nautilus, foot, weston-terminal
 ```
 
 ### Client requirements (GTK4 nested under the Core)
