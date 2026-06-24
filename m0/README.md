@@ -79,22 +79,16 @@ THESHELL_WAYLAND_DISPLAY=wayland-1 ./demo-crash-isolation.sh
 | 3 | External layer-shell bar, anchored, exclusive zone | ✅ |
 | 4 | GJS + GTK4 + gtk4-layer-shell path works | ✅ |
 | 5 | Bus read path (live `ActiveChanged` / `GetSnapshot`) | ✅ |
-| 6 | Bus write path (`Activate` switches workspace) | ⚠️ bus mechanism ✅ (busctl/test); **bar button not clickable yet** — see Known gaps |
+| 6 | Bus write path (`Activate` switches workspace) | ✅ (bar button now clickable + D-Bus) |
 | 7 | Crash isolation + supervisor restart + late-join | ✅ |
 | 8 | (stretch) hot-reload loop | ✅ |
 
 > TTY/DRM backend (criterion 1's "on a TTY") is intentionally a later milestone
 > (`m0-plan.md` §5/§10.4); all functional work is on the winit backend.
 
-## Known gaps (surfaced by visual testing — next pass / M1)
+## Known gaps (next pass)
 
-- **Input is not routed to layer surfaces (real bug).** `src/input.rs`
-  (`surface_under` + pointer/keyboard focus) only considers windows in the `Space`,
-  not `layer_map_for_output`, so **the bar is not clickable**. The `Activate` write
-  path is proven over D-Bus (`busctl`, the integration test), but you can't yet
-  trigger it by clicking the bar's button. Fix: include layer surfaces in
-  pointer/keyboard focus (as anvil does).
 - **No interactive window move/resize** — grabs were intentionally dropped for M0;
-  windows can't be dragged.
+  windows can't be dragged. (Re-addable from smallvil's `grabs/`.)
 - **No resize reflow** — resizing the nested winit window doesn't re-lay-out apps.
 - **No theming** (M0 non-goal §5); single output; fixed 4 workspaces.
