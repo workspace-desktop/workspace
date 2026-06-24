@@ -1,0 +1,39 @@
+[package]
+name = "the-core"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+# M0 proof-of-concept compositor. Start from Smithay's `smallvil` example, then
+# lift the wlr-layer-shell wiring from `anvil` (anvil/src/shell/mod.rs).
+#
+# NOTE: verify the exact Smithay feature-flag names against smithay 0.7.0's own
+# Cargo.toml and enable only what you use. Likely set:
+#   desktop, wayland_frontend, backend_winit, backend_egl, renderer_gl,
+#   renderer_pixman (software/headless), renderer_test (DummyRenderer for CI).
+
+[dependencies]
+smithay = { version = "0.7.0", default-features = false, features = [
+    "desktop",
+    "wayland_frontend",
+    "backend_winit",
+    "backend_egl",
+    "renderer_gl",
+    "renderer_pixman",
+] }
+
+# Event loop (Smithay re-exports calloop, but we use channels/executor directly).
+calloop = { version = "0.14.4", features = ["executor", "futures-io", "signals"] }
+
+# D-Bus service for the Shell Bus. zbus runs its own executor on a background
+# thread; marshal calls back to the compositor thread via calloop::channel.
+zbus = "5.16"
+async-io = "2"
+
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[features]
+# Enable for headless/CI logic tests (DummyRenderer + virtual Output), no GPU.
+ci-headless = []
