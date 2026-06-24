@@ -60,9 +60,6 @@ pub fn init_winit(
 
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
 
-    // Clients (including the bar) must target *this* socket, not the host's.
-    std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
-
     event_loop
         .handle()
         .insert_source(winit, move |event, _, data| {
@@ -111,14 +108,19 @@ pub fn init_winit(
                     backend.submit(Some(&[damage])).unwrap();
 
                     // Tell clients we drew their frame, so they animate/continue.
+                    // Both app windows AND layer surfaces (the bar) need frame
+                    // callbacks — GTK4 paces its render loop on them.
+                    let now = state.start_time.elapsed();
                     state.space.elements().for_each(|window| {
-                        window.send_frame(
-                            &output,
-                            state.start_time.elapsed(),
-                            Some(Duration::ZERO),
-                            |_, _| Some(output.clone()),
-                        )
+                        window.send_frame(&output, now, Some(Duration::ZERO), |_, _| {
+                            Some(output.clone())
+                        })
                     });
+                    for layer in smithay::desktop::layer_map_for_output(&output).layers() {
+                        layer.send_frame(&output, now, Some(Duration::ZERO), |_, _| {
+                            Some(output.clone())
+                        });
+                    }
 
                     state.space.refresh();
                     state.popups.cleanup();

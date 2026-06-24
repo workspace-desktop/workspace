@@ -176,8 +176,12 @@ pub fn spawn_named(
                     tracing::warn!(error = %e, "shell bus: failed to emit Ready");
                 }
                 tracing::info!(name, "shell bus: serving");
-                std::thread::park();
-                drop(conn);
+                // Park in a loop: thread::park() may wake spuriously, and we must
+                // keep `conn` alive for the life of the process (dropping it tears
+                // the service down).
+                loop {
+                    std::thread::park();
+                }
             }
             Err(e) => {
                 tracing::error!(error = %e, "shell bus: failed to start (no session bus?)");

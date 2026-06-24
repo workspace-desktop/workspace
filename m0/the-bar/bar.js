@@ -89,14 +89,18 @@ app.connect('activate', () => {
     let currentWs = 0;
     const setWs = (id) => { currentWs = id; wsLabel.label = `ws ${id}`; };
 
-    try {
-        const core = CoreProxy(Gio.DBus.session, BUS_NAME, CORE_PATH);
-        const [snap] = core.GetSnapshotSync(); // a{sv} -> { key: GLib.Variant }
+    // Seed the active-workspace label asynchronously so a slow Core can't block
+    // the GTK main loop / first paint. Live updates arrive via ActiveChanged.
+    const core = CoreProxy(Gio.DBus.session, BUS_NAME, CORE_PATH);
+    core.GetSnapshotRemote((res, err) => {
+        if (err) {
+            logError(err, 'the-bar: GetSnapshot failed (Core not up yet?)');
+            return;
+        }
+        const [snap] = res; // a{sv} -> { key: GLib.Variant }
         const active = snap['active_workspace'];
         if (active) setWs(active.deepUnpack());
-    } catch (e) {
-        logError(e, 'the-bar: GetSnapshot failed (Core not up yet?)');
-    }
+    });
 
     const ws = WorkspacesProxy(Gio.DBus.session, BUS_NAME, WS_PATH);
     ws.connectSignal('ActiveChanged', (_proxy, _sender, [id]) => setWs(id));

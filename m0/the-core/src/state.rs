@@ -7,7 +7,10 @@
 use std::{ffi::OsString, sync::Arc};
 
 use smithay::{
-    desktop::{PopupManager, Space, Window, WindowSurfaceType},
+    desktop::{
+        layer_map_for_output, LayerSurface as WlrDesktopLayerSurface, PopupManager, Space, Window,
+        WindowSurfaceType,
+    },
     input::{Seat, SeatState},
     reexports::{
         calloop::{
@@ -26,7 +29,10 @@ use smithay::{
         compositor::{CompositorClientState, CompositorState},
         output::OutputManagerState,
         selection::data_device::DataDeviceState,
-        shell::{wlr_layer::WlrLayerShellState, xdg::XdgShellState},
+        shell::{
+            wlr_layer::{Layer as WlrLayer, WlrLayerShellState},
+            xdg::XdgShellState,
+        },
         shm::ShmState,
         socket::ListeningSocketSource,
     },
@@ -173,9 +179,14 @@ impl TheCore {
 
         loop_handle
             .insert_source(listening_socket, move |client_stream, _, data| {
-                data.display_handle
+                // Log and continue rather than panicking the whole compositor if a
+                // single client can't be inserted.
+                if let Err(err) = data
+                    .display_handle
                     .insert_client(client_stream, Arc::new(ClientState::default()))
-                    .unwrap();
+                {
+                    tracing::warn!(?err, "failed to insert a new wayland client");
+                }
             })
             .expect("failed to init the wayland socket source");
 
@@ -197,18 +208,60 @@ impl TheCore {
         socket_name
     }
 
-    /// The surface (and its location) under a given point, used for pointer focus.
+    /// The surface (and its global location) under a given point, used for
+    /// pointer focus. Hit-tests in the same z-order the output is composited:
+    /// Overlay/Top layer surfaces (the bar) above windows, then windows, then
+    /// Bottom/Background layer surfaces. Without the layer-surface checks the bar
+    /// would render but never receive pointer input. Mirrors anvil.
     pub fn surface_under(
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        self.space
+        let output = self.space.outputs().find(|o| {
+            self.space
+                .output_geometry(o)
+                .is_some_and(|geo| geo.contains(pos.to_i32_round()))
+        })?;
+        let output_geo = self.space.output_geometry(output)?;
+        let layers = layer_map_for_output(output);
+
+        let layer_surface_under = |layer: &WlrDesktopLayerSurface| {
+            let layer_loc = layers.layer_geometry(layer)?.loc;
+            layer
+                .surface_under(
+                    pos - output_geo.loc.to_f64() - layer_loc.to_f64(),
+                    WindowSurfaceType::ALL,
+                )
+                .map(|(s, p)| (s, (p + layer_loc + output_geo.loc).to_f64()))
+        };
+
+        // Overlay/Top layers sit above app windows.
+        if let Some(found) = layers
+            .layer_under(WlrLayer::Overlay, pos - output_geo.loc.to_f64())
+            .or_else(|| layers.layer_under(WlrLayer::Top, pos - output_geo.loc.to_f64()))
+            .and_then(&layer_surface_under)
+        {
+            return Some(found);
+        }
+
+        // App windows.
+        if let Some(found) = self
+            .space
             .element_under(pos)
             .and_then(|(window, location)| {
                 window
                     .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
                     .map(|(s, p)| (s, (p + location).to_f64()))
             })
+        {
+            return Some(found);
+        }
+
+        // Bottom/Background layers sit below app windows.
+        layers
+            .layer_under(WlrLayer::Bottom, pos - output_geo.loc.to_f64())
+            .or_else(|| layers.layer_under(WlrLayer::Background, pos - output_geo.loc.to_f64()))
+            .and_then(&layer_surface_under)
     }
 }
 
