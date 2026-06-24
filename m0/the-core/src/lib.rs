@@ -18,6 +18,7 @@ pub mod handlers;
 pub mod input;
 pub mod state;
 pub mod winit;
+pub mod workspace;
 
 use smithay::reexports::{
     calloop::EventLoop,
