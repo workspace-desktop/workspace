@@ -115,6 +115,11 @@ impl XdgShellHandler for TheCore {
         window.toplevel().unwrap().with_pending_state(|state| {
             state.bounds = Some(geo.size);
         });
+        tracing::info!(
+            at = ?geo.loc,
+            size = ?geo.size,
+            "placing window in the non-exclusive zone"
+        );
         self.space.map_element(window, geo.loc, false);
     }
 
