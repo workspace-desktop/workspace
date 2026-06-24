@@ -11,11 +11,17 @@ use smithay::{
         layer_map_for_output, LayerSurface, PopupKind, PopupManager, Space, Window,
         WindowSurfaceType,
     },
-    input::{Seat, SeatHandler, SeatState},
+    input::{
+        pointer::{Focus, GrabStartData as PointerGrabStartData},
+        Seat, SeatHandler, SeatState,
+    },
     output::Output,
-    reexports::wayland_server::{
-        protocol::{wl_buffer, wl_output::WlOutput, wl_seat, wl_surface::WlSurface},
-        Client, Resource,
+    reexports::{
+        wayland_protocols::xdg::shell::server::xdg_toplevel,
+        wayland_server::{
+            protocol::{wl_buffer, wl_output::WlOutput, wl_seat, wl_surface::WlSurface},
+            Client, Resource,
+        },
     },
     utils::{Logical, Rectangle, Serial},
     wayland::{
@@ -46,6 +52,7 @@ use smithay::{
     },
 };
 
+use crate::grabs::{resize_grab, MoveSurfaceGrab, ResizeSurfaceGrab};
 use crate::state::{ClientState, TheCore};
 
 //
@@ -80,6 +87,7 @@ impl CompositorHandler for TheCore {
         }
 
         handle_commit(&mut self.popups, &self.space, surface);
+        resize_grab::handle_commit(&mut self.space, surface);
         self.handle_layer_commit(surface);
     }
 }
@@ -150,12 +158,98 @@ impl XdgShellHandler for TheCore {
         surface.send_repositioned(token);
     }
 
+    fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        let seat = Seat::from_resource(&seat).unwrap();
+        let wl_surface = surface.wl_surface();
+
+        if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
+            let pointer = seat.get_pointer().unwrap();
+            let Some(window) = self
+                .space
+                .elements()
+                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == wl_surface))
+                .cloned()
+            else {
+                return;
+            };
+            let Some(initial_window_location) = self.space.element_location(&window) else {
+                return;
+            };
+
+            let grab = MoveSurfaceGrab {
+                start_data,
+                window,
+                initial_window_location,
+            };
+            pointer.set_grab(self, grab, serial, Focus::Clear);
+        }
+    }
+
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        seat: wl_seat::WlSeat,
+        serial: Serial,
+        edges: xdg_toplevel::ResizeEdge,
+    ) {
+        let seat = Seat::from_resource(&seat).unwrap();
+        let wl_surface = surface.wl_surface();
+
+        if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
+            let pointer = seat.get_pointer().unwrap();
+            let Some(window) = self
+                .space
+                .elements()
+                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == wl_surface))
+                .cloned()
+            else {
+                return;
+            };
+            let Some(initial_window_location) = self.space.element_location(&window) else {
+                return;
+            };
+            let initial_window_size = window.geometry().size;
+
+            surface.with_pending_state(|state| {
+                state.states.set(xdg_toplevel::State::Resizing);
+            });
+            surface.send_pending_configure();
+
+            let grab = ResizeSurfaceGrab::start(
+                start_data,
+                window,
+                edges.into(),
+                Rectangle::new(initial_window_location, initial_window_size),
+            );
+            pointer.set_grab(self, grab, serial, Focus::Clear);
+        }
+    }
+
     fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
         // M0: no interactive popup grabs.
     }
 }
 
 delegate_xdg_shell!(TheCore);
+
+/// Only allow a move/resize grab if the client has a current pointer grab from a
+/// matching click (mirrors smallvil).
+fn check_grab(
+    seat: &Seat<TheCore>,
+    surface: &WlSurface,
+    serial: Serial,
+) -> Option<PointerGrabStartData<TheCore>> {
+    let pointer = seat.get_pointer()?;
+    if !pointer.has_grab(serial) {
+        return None;
+    }
+    let start_data = pointer.grab_start_data()?;
+    let (focus, _) = start_data.focus.as_ref()?;
+    if !focus.id().same_client_as(&surface.id()) {
+        return None;
+    }
+    Some(start_data)
+}
 
 impl TheCore {
     /// Reposition a popup so it stays inside its output. Mirrors smallvil.

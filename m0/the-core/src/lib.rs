@@ -14,6 +14,7 @@
 //! - [`bus`]      — the `zbus` <-> `calloop` Shell Bus bridge.
 
 pub mod bus;
+pub mod grabs;
 pub mod handlers;
 pub mod input;
 pub mod state;

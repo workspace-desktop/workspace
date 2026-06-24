@@ -1712,6 +1712,7 @@ name = "the-core"
 version = "0.0.0"
 dependencies = [
  "async-io",
+ "bitflags 2.13.0",
  "calloop 0.14.4",
  "smithay",
  "tracing",

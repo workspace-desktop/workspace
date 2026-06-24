@@ -34,6 +34,9 @@ calloop = { version = "0.14.4", features = ["executor", "futures-io", "signals"]
 zbus = "5.16"
 async-io = "2"
 
+# Used by the interactive resize grab's ResizeEdge (matches smithay's bitflags).
+bitflags = "2"
+
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
