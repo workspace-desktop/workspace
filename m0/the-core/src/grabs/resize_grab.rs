@@ -140,6 +140,11 @@ impl PointerGrab<TheCore> for ResizeSurfaceGrab {
         });
 
         xdg.send_pending_configure();
+
+        // The client repaints on the configure above (which queues a redraw via
+        // commit), but queue here too so the resize is visible promptly under the
+        // on-demand redraw scheme.
+        data.queue_redraw();
     }
 
     fn relative_motion(

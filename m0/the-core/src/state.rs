@@ -4,7 +4,7 @@
 //! Smithay protocol-state objects, the desktop [`Space`] (where windows live), the
 //! seat, and the listening Wayland socket.
 
-use std::{ffi::OsString, sync::Arc};
+use std::{ffi::OsString, rc::Rc, sync::Arc, time::Duration};
 
 use smithay::{
     desktop::{
@@ -16,7 +16,8 @@ use smithay::{
         calloop::{
             channel::{channel, Event},
             generic::Generic,
-            EventLoop, Interest, LoopSignal, Mode, PostAction,
+            timer::{TimeoutAction, Timer},
+            EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction,
         },
         wayland_server::{
             backend::{ClientData, ClientId, DisconnectReason},
@@ -56,6 +57,24 @@ pub struct TheCore {
     pub space: Space<Window>,
     pub loop_signal: LoopSignal,
 
+    /// True once damage exists and a frame is owed; cleared at the top of the
+    /// [`WinitEvent::Redraw`](crate::winit) handler. When false the winit backend
+    /// idles (no busy-loop redraw). See [`Self::queue_redraw`].
+    pub redraw_queued: bool,
+    /// Records a redraw requested *during* an in-progress render (e.g. a client
+    /// commits while we are mid-frame) so it is not lost; re-armed after that
+    /// render completes.
+    pub redraw_followup: bool,
+    /// Handle used to arm the one-shot redraw [`Timer`] from `commit()` (and the
+    /// other damage sources) without re-entering the winit event source.
+    pub loop_handle: LoopHandle<'static, CalloopData>,
+    /// Type-erased "ask the nested winit window to redraw" callback, installed by
+    /// [`init_winit`](crate::winit::init_winit). `None` until the backend is up
+    /// (e.g. in the bus-probe / tests, which never start winit), so
+    /// [`Self::queue_redraw`] is a harmless no-op there. `Rc`-backed: shared with
+    /// the winit source, both run on the single calloop thread.
+    pub winit_redraw: Option<Rc<dyn Fn()>>,
+
     // Minimal in-memory workspace state (no dynamic-workspace policy in M0).
     /// Index of the active workspace (`0..WORKSPACE_COUNT`).
     pub active_workspace: usize,
@@ -87,9 +106,12 @@ pub struct TheCore {
 }
 
 impl TheCore {
-    pub fn new(event_loop: &mut EventLoop<CalloopData>, display: Display<Self>) -> Self {
+    pub fn new(event_loop: &mut EventLoop<'static, CalloopData>, display: Display<Self>) -> Self {
         let start_time = std::time::Instant::now();
         let dh = display.handle();
+        // Captured before `event_loop` is borrowed for the socket/bus sources; the
+        // redraw Timer is armed through this from commit() and friends.
+        let loop_handle = event_loop.handle();
 
         let compositor_state = CompositorState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
@@ -128,6 +150,10 @@ impl TheCore {
             display_handle: dh,
             space,
             loop_signal,
+            redraw_queued: false,
+            redraw_followup: false,
+            loop_handle,
+            winit_redraw: None,
             active_workspace: 0,
             workspaces,
             win_ids: WinIdAllocator::default(),
@@ -150,7 +176,7 @@ impl TheCore {
     /// the event loop. Returns the live connection (for emitting signals), or
     /// `None` if no session bus is available (the compositor still runs).
     fn init_shell_bus(
-        event_loop: &mut EventLoop<CalloopData>,
+        event_loop: &mut EventLoop<'static, CalloopData>,
         shared: Arc<SharedState>,
     ) -> Option<Connection> {
         let (cmd_tx, cmd_channel) = channel::<DbusCmd>();
@@ -184,7 +210,7 @@ impl TheCore {
     /// callback; client requests are dispatched from the display source.
     fn init_wayland_listener(
         display: Display<TheCore>,
-        event_loop: &mut EventLoop<CalloopData>,
+        event_loop: &mut EventLoop<'static, CalloopData>,
     ) -> OsString {
         let listening_socket = ListeningSocketSource::new_auto().unwrap();
         let socket_name = listening_socket.socket_name().to_os_string();
@@ -306,7 +332,40 @@ impl TheCore {
         self.workspaces[idx].layout = layout;
         r
     }
+
+    /// Turn "damage exists" into "exactly one upcoming [`WinitEvent::Redraw`]".
+    ///
+    /// Called from every on-screen damage source (client commit, resize, the
+    /// move/resize grabs, workspace switch, layer (un)map). Idempotent: if a
+    /// redraw is already armed it just records a follow-up and returns; otherwise
+    /// it arms a one-shot ~60 Hz [`Timer`] that asks the nested winit window to
+    /// redraw once. When nothing is queued the backend idles (this is what kills
+    /// the old busy-loop). A no-op before the winit backend is up (probe/tests).
+    pub fn queue_redraw(&mut self) {
+        if self.winit_redraw.is_none() {
+            return;
+        }
+        if self.redraw_queued {
+            self.redraw_followup = true;
+            return;
+        }
+        self.redraw_queued = true;
+
+        let timer = Timer::from_duration(FRAME_INTERVAL);
+        let _ = self
+            .loop_handle
+            .insert_source(timer, move |_deadline, _, data| {
+                if let Some(request_redraw) = &data.state.winit_redraw {
+                    request_redraw();
+                }
+                TimeoutAction::Drop // one-shot
+            });
+    }
 }
+
+/// One frame at ~60 Hz. The redraw [`Timer`] coalesces all damage accrued within
+/// a frame into a single [`WinitEvent::Redraw`](crate::winit).
+const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
 /// Per-client data. Smithay requires the compositor's per-client state to be
 /// reachable via [`ClientData`].

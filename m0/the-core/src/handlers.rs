@@ -89,6 +89,11 @@ impl CompositorHandler for TheCore {
         handle_commit(&mut self.popups, &self.space, surface);
         resize_grab::handle_commit(&mut self.space, surface);
         self.handle_layer_commit(surface);
+
+        // A client committed new content => damage to paint. On-demand redraw:
+        // no commit, no frame (the damage tracker may still find nothing and skip
+        // the swap, e.g. a sync-subsurface-only commit).
+        self.queue_redraw();
     }
 }
 
@@ -333,6 +338,9 @@ impl WlrLayerShellHandler for TheCore {
         if let Err(err) = map.map_layer(&LayerSurface::new(surface, namespace)) {
             tracing::warn!(?err, "failed to map layer surface");
         }
+        drop(map);
+        // A new anchored surface (e.g. the bar) changes the scene: repaint.
+        self.queue_redraw();
     }
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
@@ -346,6 +354,8 @@ impl WlrLayerShellHandler for TheCore {
         }) {
             map.unmap_layer(&layer);
         }
+        // An anchored surface went away: repaint to fill where it was.
+        self.queue_redraw();
     }
 }
 
