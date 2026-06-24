@@ -9,9 +9,11 @@
 > Companion to `shell-specification.md`. **No code yet** (cloud instance) — this
 > is the interface design.
 >
-> **Decisions reflected here:** Core in **wlroots (C)**, components in **GJS +
-> GTK4** (roll-our-own framework on `gtk4-layer-shell`). Bus namespace
-> `org.theshell` is a **placeholder** — rename once the project is named.
+> **Decisions reflected here:** Core in **Rust + Smithay**, components in **GJS +
+> GTK4** (roll-our-own framework on `gtk4-layer-shell`). The Core's language
+> never crosses this contract — the bus is D-Bus, so a Rust Core and GJS
+> components compose with zero friction. Bus namespace `org.theshell` is a
+> **placeholder** — rename once the project is named.
 
 ---
 
