@@ -29,6 +29,10 @@ pub struct DragTileGrab {
     pub initial_window_location: Point<i32, Logical>,
     /// Cursor location at the latest motion, used as the drop point on release.
     pub last_location: Point<f64, Logical>,
+    /// Set when the grab ends via a real button release (an intentional drop) vs a
+    /// programmatic cancel (e.g. a workspace switch mid-drag). A cancel must only
+    /// snap back, not apply a drop at the now-stale cursor.
+    pub released: bool,
 }
 
 impl PointerGrab<TheCore> for DragTileGrab {
@@ -71,9 +75,11 @@ impl PointerGrab<TheCore> for DragTileGrab {
     ) {
         handle.button(data, event);
         if !handle.current_pressed().contains(&BTN_LEFT) {
-            // Release the grab; the drop teardown runs in `unset` (so it also runs
-            // on a cancelled drag). Only after the grab is gone do we refresh pointer
-            // focus — doing it inside the teardown would re-enter this grab's motion.
+            // A real release: mark it so `unset` applies the drop (vs a cancel, which
+            // only snaps back). Release the grab; the teardown runs in `unset`. Only
+            // after the grab is gone do we refresh pointer focus — doing it inside the
+            // teardown would re-enter this grab's motion.
+            self.released = true;
             handle.unset_grab(self, data, event.serial, event.time, true);
             data.refresh_pointer_focus();
         }
@@ -169,14 +175,21 @@ impl PointerGrab<TheCore> for DragTileGrab {
     }
 
     fn unset(&mut self, data: &mut TheCore) {
-        // Runs on a normal release AND a programmatic cancel (e.g. a workspace
-        // switch mid-drag), so a tiled window is never left floated where the last
-        // motion put it. First undo the transient drag position (restore the
-        // pre-drag tile location) so a snap-back is correct even when arrange's diff
-        // skips an unchanged tile; then apply the drop zone / re-tile, which moves it
-        // again if the geometry actually changed.
+        // Runs on a normal release AND a programmatic cancel (e.g. a workspace switch
+        // mid-drag), so a tiled window is never left floated where the last motion
+        // put it. First undo the transient drag position (restore the pre-drag tile
+        // location) — this alone is the snap-back, correct even when arrange's diff
+        // would skip an unchanged tile.
         data.space
             .map_element(self.window.clone(), self.initial_window_location, false);
-        data.end_drag_tile(&self.window, self.last_location);
+        if self.released {
+            // Intentional drop: apply the drop zone / re-tile (moves it again if the
+            // geometry actually changed).
+            data.end_drag_tile(&self.window, self.last_location);
+        } else {
+            // Cancelled: snap back ONLY — do not classify the stale cursor as a drop
+            // and rearrange the workspace.
+            data.queue_redraw();
+        }
     }
 }
