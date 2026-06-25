@@ -30,20 +30,9 @@ impl TheCore {
             return;
         }
 
-        // Cancel any in-flight pointer grab (interactive move/resize). Otherwise
-        // the grab keeps map_element'ing the dragged window on the next motion and
-        // it would "follow" the pointer into the new workspace. unset_grab runs the
-        // grab's `unset` and clears pointer focus; the dragged window is already in
-        // `space`, so the stash loop below captures it normally. get_pointer()
-        // returns a cheap Arc-backed clone, so holding it across unset_grab(self,..)
-        // does not conflict with the &mut self borrow.
-        if let Some(pointer) = self.seat.get_pointer() {
-            if pointer.is_grabbed() {
-                let serial = SERIAL_COUNTER.next_serial();
-                let time = self.start_time.elapsed().as_millis() as u32;
-                pointer.unset_grab(self, serial, time);
-            }
-        }
+        // Cancel any in-flight pointer grab (interactive move/resize) so the
+        // dragged window can't "follow" the pointer into the new workspace.
+        self.cancel_pointer_grab();
 
         // Stash the current active workspace's windows with their locations into
         // its Workspace. The active workspace keeps its windows in `space`; an
@@ -164,6 +153,10 @@ impl TheCore {
         let area = self.area();
 
         if idx == self.active_workspace {
+            // Cancel any in-flight grab first: rebuilding + arranging the active
+            // layout while a MoveSurfaceGrab is live would let the grab keep
+            // map_element'ing the window out of its newly-assigned tile.
+            self.cancel_pointer_grab();
             // Snapshot the live layout (reads self.space), then build + install +
             // arrange. with_layout takes the boxed layout out and restores it, so
             // we capture the snapshot inside it and swap the box afterwards.
@@ -190,6 +183,20 @@ impl TheCore {
         }
 
         tracing::info!(idx, mode = self.workspaces[idx].layout.name(), "layout set");
+    }
+
+    /// Cancel any in-flight interactive pointer grab (move/resize). `unset_grab`
+    /// runs the grab's `unset` (which finishes a resize cleanly) and clears pointer
+    /// focus. `get_pointer()` returns a cheap `Arc`-backed clone, so holding it
+    /// across `unset_grab(self, ..)` doesn't conflict with the `&mut self` borrow.
+    fn cancel_pointer_grab(&mut self) {
+        if let Some(pointer) = self.seat.get_pointer() {
+            if pointer.is_grabbed() {
+                let serial = SERIAL_COUNTER.next_serial();
+                let time = self.start_time.elapsed().as_millis() as u32;
+                pointer.unset_grab(self, serial, time);
+            }
+        }
     }
 
     /// Remove a destroyed toplevel's window from the active space and from every

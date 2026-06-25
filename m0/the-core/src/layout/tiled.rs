@@ -105,11 +105,14 @@ impl Tree {
             return leaf_id;
         };
 
-        // Resolve the leaf we're splitting beside: the focused window's leaf if it
-        // exists, else the last-inserted leaf, else the root.
+        // Resolve the LEAF we're splitting beside: the focused window's leaf if it
+        // exists, else any leaf descendant of root. Never fall back to `root`
+        // itself when it is a Split — that would wrap the whole layout in a new
+        // 50/50 split and steal half the workspace from every existing window.
         let target = focus
             .and_then(|w| self.leaves.get(&w).copied())
             .filter(|&id| id != leaf_id)
+            .or_else(|| self.first_leaf_under(root))
             .unwrap_or(root);
 
         match self.parent_of(target) {
@@ -166,6 +169,15 @@ impl Tree {
         }
 
         leaf_id
+    }
+
+    /// The first leaf at or below `id` (depth-first). Used as the insertion target
+    /// when there is no valid focus, so we never split beside an interior `Split`.
+    fn first_leaf_under(&self, id: NodeId) -> Option<NodeId> {
+        match self.nodes.get(&id)? {
+            Node::Leaf { .. } => Some(id),
+            Node::Split { children, .. } => children.iter().find_map(|&c| self.first_leaf_under(c)),
+        }
     }
 
     /// Find `(parent_split_id, index_in_parent)` for `id`, or `None` if `id` is
@@ -732,6 +744,25 @@ mod tests {
             }
         }
         false
+    }
+
+    #[test]
+    fn insert_without_focus_does_not_steal_half() {
+        // Two windows -> root is a Split[leaf, leaf].
+        let mut t = tiled_with(2);
+        // Insert a third with NO focus. Regression: it must NOT fall back to the
+        // root Split and wrap the whole tree in a 50/50 split (which would hand the
+        // new window half the workspace). It should land beside a leaf -> three
+        // ~equal columns.
+        t.tree.insert(3, None);
+        let rects = t.compute(area(1200, 800));
+        assert_eq!(rects.len(), 3, "all three windows present");
+        let max_w = rects.iter().map(|(_, r)| r.size.w).max().unwrap();
+        assert!(
+            max_w < 500,
+            "focus=None must not give any window ~half the workspace (max width {max_w}; thirds of 1200 ≈ 400)"
+        );
+        assert!(!overlaps_any(&rects), "tiled rects must not overlap");
     }
 
     // (a) One window fills the whole area minus the outer gap margin.
