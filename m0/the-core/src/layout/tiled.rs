@@ -51,6 +51,29 @@ const DEFAULT_ORIENTATION: Orientation = Orientation::Horizontal;
 /// 4px gap between tiles is comfortably clickable.
 const GUTTER_GRAB_SLOP: i32 = 6;
 
+/// Fraction of the work-area width the FIRST window keeps in the spiral/dwindle
+/// strategies (dwm's `mfact`; 0.5 = a clean first half-split).
+const MFACT: f32 = 0.5;
+
+/// How a [`Tiled`] layout turns its window set into rects. `Bsp` is the editable
+/// n-ary tree (today's default, the only resizable one); the rest are stateless
+/// "dynamic" layouts computed purely from the ordered window list (dwm-style), so
+/// they have fixed ratios and no draggable gutters.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TilingStrategy {
+    /// Binary space partition — the editable, gutter-resizable n-ary tree.
+    #[default]
+    Bsp,
+    /// Equal cells along the wider axis ("all in a row").
+    Rows,
+    /// Every window fills the work area; the topmost is visible (dwm `monocle`).
+    Monocle,
+    /// Fibonacci spiral — regions wind around the centre (dwm `spiral`, s=0).
+    Spiral,
+    /// Fibonacci dwindle — regions cascade toward a corner (dwm `dwindle`, s=1).
+    Dwindle,
+}
+
 /// A node in the tiling [`Tree`]. Either an interior `Split` with N children and
 /// N matching `sizes` weights, or a `Leaf` holding one window's [`WinId`].
 #[derive(Clone, Debug, PartialEq)]
@@ -181,6 +204,28 @@ impl Tree {
         match self.nodes.get(&id)? {
             Node::Leaf { .. } => Some(id),
             Node::Split { children, .. } => children.iter().find_map(|&c| self.first_leaf_under(c)),
+        }
+    }
+
+    /// All leaf `WinId`s in depth-first (left-to-right visual) order — the ordered
+    /// window list the non-BSP [`TilingStrategy`]s tile over.
+    fn collect_leaves(&self) -> Vec<WinId> {
+        let mut out = Vec::with_capacity(self.leaves.len());
+        if let Some(root) = self.root {
+            self.collect_leaves_into(root, &mut out);
+        }
+        out
+    }
+
+    fn collect_leaves_into(&self, id: NodeId, out: &mut Vec<WinId>) {
+        match self.nodes.get(&id) {
+            Some(Node::Leaf { win }) => out.push(*win),
+            Some(Node::Split { children, .. }) => {
+                for &c in children {
+                    self.collect_leaves_into(c, out);
+                }
+            }
+            None => {}
         }
     }
 
@@ -456,6 +501,114 @@ fn gap_cell(
     Rectangle::new(loc, size)
 }
 
+// ---- Dynamic (non-BSP) strategies: pure `(area, ordered ids) -> rects` ----
+// These return ungapped rects that exactly tile `area`; `compute` applies the GAP
+// as a uniform half-inset per tile. Each is directly unit-testable.
+
+/// "All in a row": `n` equal cells along the work area's WIDER axis (columns on a
+/// landscape output, rows on a portrait one). The last cell absorbs the rounding
+/// remainder so the area is exactly covered.
+fn rows(area: Rectangle<i32, Logical>, ids: &[WinId]) -> Vec<(WinId, Rectangle<i32, Logical>)> {
+    let n = ids.len();
+    let horizontal = area.size.w >= area.size.h;
+    let span = if horizontal { area.size.w } else { area.size.h } as i64;
+    let start = if horizontal { area.loc.x } else { area.loc.y };
+    let mut out = Vec::with_capacity(n);
+    let mut prev = start;
+    for (i, &id) in ids.iter().enumerate() {
+        let edge = if i + 1 == n {
+            start + span as i32
+        } else {
+            start + (((i as i64 + 1) * span) / n as i64) as i32
+        };
+        let len = edge - prev;
+        let rect = if horizontal {
+            Rectangle::new(
+                Point::from((prev, area.loc.y)),
+                Size::from((len, area.size.h)),
+            )
+        } else {
+            Rectangle::new(
+                Point::from((area.loc.x, prev)),
+                Size::from((area.size.w, len)),
+            )
+        };
+        out.push((id, rect));
+        prev = edge;
+    }
+    out
+}
+
+/// "All in a stack" / monocle: every window fills the whole work area. Only the
+/// topmost (last-mapped) is visible; switching between them is a future keybind.
+fn monocle(area: Rectangle<i32, Logical>, ids: &[WinId]) -> Vec<(WinId, Rectangle<i32, Logical>)> {
+    ids.iter().map(|&id| (id, area)).collect()
+}
+
+/// Fibonacci spiral / dwindle (a direct port of dwm's `fibonacci(s)`; `dwindle`
+/// = the `s == 1` case cascading to a corner, spiral = `s == 0` winding around the
+/// centre). Each window bisects the remaining region, alternating split axis; the
+/// first keeps `mfact` of the width.
+fn fib(
+    area: Rectangle<i32, Logical>,
+    ids: &[WinId],
+    mfact: f32,
+    dwindle: bool,
+) -> Vec<(WinId, Rectangle<i32, Logical>)> {
+    let n = ids.len();
+    let mut out = Vec::with_capacity(n);
+    let s = dwindle; // dwm: s == 1 -> dwindle, s == 0 -> spiral
+    let ww = area.size.w;
+    let wy = area.loc.y;
+    let (mut nx, mut ny, mut nw, mut nh) = (area.loc.x, area.loc.y, area.size.w, area.size.h);
+    for (i, &id) in ids.iter().enumerate() {
+        if i < n - 1 {
+            if i % 2 == 1 {
+                nh /= 2;
+            } else {
+                nw /= 2;
+            }
+            if i % 4 == 2 && !s {
+                nx += nw;
+            } else if i % 4 == 3 && !s {
+                ny += nh;
+            }
+        }
+        match i % 4 {
+            0 => {
+                if s {
+                    ny += nh;
+                } else {
+                    ny -= nh;
+                }
+            }
+            1 => nx += nw,
+            2 => ny += nh,
+            3 => {
+                if s {
+                    nx += nw;
+                } else {
+                    nx -= nw;
+                }
+            }
+            _ => unreachable!(),
+        }
+        if i == 0 {
+            if n != 1 {
+                nw = (ww as f32 * mfact) as i32;
+            }
+            ny = wy;
+        } else if i == 1 {
+            nw = ww - nw;
+        }
+        out.push((
+            id,
+            Rectangle::new(Point::from((nx, ny)), Size::from((nw.max(1), nh.max(1)))),
+        ));
+    }
+    out
+}
+
 /// Engine-authoritative tiling layout. Owns the [`Tree`] and a per-window
 /// configure cache; the `Space` is downstream of both.
 #[derive(Default)]
@@ -468,22 +621,40 @@ pub struct Tiled {
     /// Most-recently-mapped window, used as the split anchor for the next
     /// `map_new` ("split the focused/last leaf").
     last_focus: Option<WinId>,
-    /// Gutter hit-rects from the last [`arrange`](Tiled::arrange) (Phase 3 acts on
-    /// these; here they are computed but inert).
+    /// How the window set is turned into rects. `Bsp` uses the editable `tree`;
+    /// the others compute purely from the ordered leaf list (fixed ratios).
+    strategy: TilingStrategy,
+    /// Gutter hit-rects from the last [`arrange`](Tiled::arrange). Only the `Bsp`
+    /// strategy produces these (the others have no draggable boundaries).
     gutters: Vec<Gutter>,
 }
 
 impl Tiled {
-    /// A fresh, empty tiled layout.
+    /// A fresh, empty BSP tiled layout.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Re-absorb the windows described by `snap` as tiled leaves, in snapshot
+    /// A fresh, empty layout using `strategy`.
+    pub fn with_strategy(strategy: TilingStrategy) -> Self {
+        Self {
+            strategy,
+            ..Self::default()
+        }
+    }
+
+    /// Re-absorb the windows described by `snap` as tiled leaves (BSP), in snapshot
     /// order. Used by [`build`](super::build) when a workspace is switched *to*
     /// Tiled so existing windows are tiled rather than dropped.
     pub fn from_snapshot(snap: &LayoutSnapshot) -> Self {
-        let mut t = Self::new();
+        Self::from_snapshot_with(snap, TilingStrategy::Bsp)
+    }
+
+    /// Like [`from_snapshot`](Self::from_snapshot) but selecting `strategy`. The
+    /// `tree` is still built the same way (it holds the ordered window set); the
+    /// non-BSP strategies just read its leaf list instead of its split structure.
+    pub fn from_snapshot_with(snap: &LayoutSnapshot, strategy: TilingStrategy) -> Self {
+        let mut t = Self::with_strategy(strategy);
         for (id, _geo, _placement) in &snap.items {
             t.tree.insert(*id, t.last_focus);
             t.last_focus = Some(*id);
@@ -494,7 +665,27 @@ impl Tiled {
     /// Pure geometry pass: the rect every managed window should occupy in `area`.
     /// `arrange` applies this to the `Space`; the tests assert on it directly.
     fn compute(&self, area: Rectangle<i32, Logical>) -> Vec<(WinId, Rectangle<i32, Logical>)> {
-        layout_tree(&self.tree, area)
+        // BSP reads the editable tree (and applies the gap as it recurses); the
+        // dynamic strategies tile the ordered leaf list and get the gap applied as
+        // a uniform half-inset per tile afterwards.
+        if self.strategy == TilingStrategy::Bsp {
+            return layout_tree(&self.tree, area);
+        }
+        let ids = self.tree.collect_leaves();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let raw = match self.strategy {
+            TilingStrategy::Rows => rows(area, &ids),
+            TilingStrategy::Monocle => monocle(area, &ids),
+            TilingStrategy::Spiral => fib(area, &ids, MFACT, false),
+            TilingStrategy::Dwindle => fib(area, &ids, MFACT, true),
+            TilingStrategy::Bsp => unreachable!("handled above"),
+        };
+        raw.into_iter()
+            .map(|(id, r)| (id, inset(r, GAP / 2)))
+            .filter(|(_, r)| r.size.w > 0 && r.size.h > 0)
+            .collect()
     }
 
     /// The gutter under `pos` (its hit-rect grown by `slop` px), if any — the
@@ -584,8 +775,14 @@ impl Layout for Tiled {
 
         let computed = self.compute(area.rect);
 
-        // Recompute gutter chrome (inert in Phase 2, but kept truthful).
-        self.gutters = gutters_for(&self.tree, area.rect);
+        // Recompute gutter chrome. Only BSP has draggable boundaries; the dynamic
+        // strategies are fixed-ratio, so they expose no gutters (a press there
+        // falls through to focus, not resize).
+        self.gutters = if self.strategy == TilingStrategy::Bsp {
+            gutters_for(&self.tree, area.rect)
+        } else {
+            Vec::new()
+        };
 
         // Resolve WinId -> Window once up front (Space is the source of truth for
         // what's actually mapped; a leaf with no live window is simply skipped).
@@ -1115,5 +1312,117 @@ mod tests {
         );
         assert!(width_of(&after, 1) > width_of(&before, 1), "win1 grew");
         assert!(width_of(&after, 2) < width_of(&before, 2), "win2 shrank");
+    }
+
+    // ---- Feature A: preset (non-BSP) tiling strategies ----
+
+    fn ids(n: WinId) -> Vec<WinId> {
+        (1..=n).collect()
+    }
+
+    #[test]
+    fn rows_makes_equal_cells_along_the_wider_axis_and_tiles_exactly() {
+        let a = area(1000, 600); // landscape → equal columns
+        let r = rows(a, &ids(4));
+        assert_eq!(r.len(), 4);
+        assert!(!overlaps_any(&r));
+        assert_eq!(
+            covered(&r),
+            1000 * 600,
+            "columns must cover the area exactly"
+        );
+        for (_, rect) in &r {
+            assert_eq!(rect.size.h, 600, "each column is full height");
+            assert!((rect.size.w - 250).abs() <= 1, "columns are ~equal width");
+        }
+    }
+
+    #[test]
+    fn rows_stacks_when_portrait() {
+        let a = area(600, 1000); // portrait → split along the taller axis (rows)
+        let r = rows(a, &ids(3));
+        assert_eq!(r.len(), 3);
+        assert!(!overlaps_any(&r));
+        assert_eq!(covered(&r), 600 * 1000);
+        for (_, rect) in &r {
+            assert_eq!(rect.size.w, 600, "each row is full width");
+        }
+    }
+
+    #[test]
+    fn monocle_gives_every_window_the_whole_area() {
+        let a = area(800, 600);
+        let m = monocle(a, &ids(3));
+        assert_eq!(m.len(), 3);
+        assert!(m.iter().all(|(_, r)| *r == a), "all windows fill the area");
+    }
+
+    #[test]
+    fn dwindle_tiles_exactly_and_areas_decay() {
+        let a = area(1000, 800);
+        let f = fib(a, &ids(4), 0.5, true);
+        assert_eq!(f.len(), 4);
+        assert!(!overlaps_any(&f), "dwindle tiles must not overlap");
+        assert_eq!(
+            covered(&f),
+            1000 * 800,
+            "dwindle must cover the area exactly"
+        );
+        let areas: Vec<i64> = f
+            .iter()
+            .map(|(_, r)| r.size.w as i64 * r.size.h as i64)
+            .collect();
+        for w in areas.windows(2) {
+            assert!(w[0] >= w[1], "each region is no larger than the previous");
+        }
+        assert!(
+            areas[0] > areas[3],
+            "the first window is much larger than the last"
+        );
+    }
+
+    #[test]
+    fn spiral_tiles_exactly_without_overlap() {
+        let a = area(1200, 800);
+        let f = fib(a, &ids(5), 0.5, false);
+        assert_eq!(f.len(), 5);
+        assert!(!overlaps_any(&f), "spiral tiles must not overlap");
+        assert_eq!(
+            covered(&f),
+            1200 * 800,
+            "spiral must cover the area exactly"
+        );
+    }
+
+    #[test]
+    fn single_window_fills_the_area_in_every_strategy() {
+        let a = area(900, 700);
+        assert_eq!(rows(a, &ids(1))[0].1, a);
+        assert_eq!(monocle(a, &ids(1))[0].1, a);
+        assert_eq!(fib(a, &ids(1), 0.5, true)[0].1, a);
+        assert_eq!(fib(a, &ids(1), 0.5, false)[0].1, a);
+    }
+
+    #[test]
+    fn compute_dispatches_on_strategy_and_gaps_tiles() {
+        // Via the real compute() path (collect_leaves → strategy fn → GAP inset).
+        let mut t = tiled_with(3);
+        t.strategy = TilingStrategy::Rows;
+        let r = t.compute(area(1000, 600));
+        assert_eq!(r.len(), 3);
+        assert!(!overlaps_any(&r));
+        // Gapped, so strictly inside the area and not exactly covering it.
+        assert!(covered(&r) < 1000 * 600);
+        assert!(r.iter().all(|(_, rect)| rect.size.w > 0 && rect.size.h > 0));
+    }
+
+    #[test]
+    fn monocle_compute_keeps_all_windows_but_gutters_stay_empty() {
+        let mut t = tiled_with(3);
+        t.strategy = TilingStrategy::Monocle;
+        let r = t.compute(area(800, 600));
+        assert_eq!(r.len(), 3, "monocle still tracks every window");
+        // Non-BSP strategies expose no gutters → no accidental resize zones.
+        assert!(t.gutter_under(Point::from((400.0, 300.0)), 6).is_none());
     }
 }

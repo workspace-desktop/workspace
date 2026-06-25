@@ -239,9 +239,17 @@ impl Workspace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayoutKind {
     Floating,
+    /// Editable BSP tiling (the resizable n-ary tree).
     Tiled,
-    Mixed,
+    /// Equal cells along the wider axis ("all in a row").
     Rows,
+    /// Every window fills the work area; topmost visible (monocle / "all in a stack").
+    Monocle,
+    /// Fibonacci spiral.
+    Spiral,
+    /// Fibonacci dwindle (cascades to a corner).
+    Dwindle,
+    Mixed,
 }
 
 impl LayoutKind {
@@ -255,7 +263,12 @@ impl LayoutKind {
     pub fn from_mode(mode: &str) -> Option<Self> {
         match mode.to_ascii_lowercase().as_str() {
             "floating" => Some(Self::Floating),
-            "tiled" => Some(Self::Tiled),
+            "tiled" | "bsp" => Some(Self::Tiled),
+            "rows" | "row" => Some(Self::Rows),
+            "monocle" | "stack" => Some(Self::Monocle),
+            "spiral" => Some(Self::Spiral),
+            "dwindle" => Some(Self::Dwindle),
+            // "mixed" is intentionally not yet accepted (not implemented).
             _ => None,
         }
     }
@@ -266,9 +279,18 @@ impl LayoutKind {
 /// Floating so a mis-set kind degrades to today's behaviour rather than
 /// panicking. The caller `arrange`s the result on the active workspace.
 pub fn build(kind: LayoutKind, snap: LayoutSnapshot, _area: LayoutArea) -> Box<dyn Layout> {
-    match kind {
-        LayoutKind::Tiled => Box::new(tiled::Tiled::from_snapshot(&snap)),
-        LayoutKind::Floating | LayoutKind::Mixed | LayoutKind::Rows => Box::new(floating::Floating),
+    use tiled::TilingStrategy as S;
+    let strategy = match kind {
+        LayoutKind::Tiled => Some(S::Bsp),
+        LayoutKind::Rows => Some(S::Rows),
+        LayoutKind::Monocle => Some(S::Monocle),
+        LayoutKind::Spiral => Some(S::Spiral),
+        LayoutKind::Dwindle => Some(S::Dwindle),
+        LayoutKind::Floating | LayoutKind::Mixed => None,
+    };
+    match strategy {
+        Some(strategy) => Box::new(tiled::Tiled::from_snapshot_with(&snap, strategy)),
+        None => Box::new(floating::Floating),
     }
 }
 
