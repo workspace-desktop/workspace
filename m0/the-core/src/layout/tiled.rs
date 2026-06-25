@@ -298,10 +298,17 @@ impl Tree {
     /// gap's non-adjacent siblings are untouched.
     fn resize_boundary(&mut self, split: NodeId, boundary: usize, delta_fraction: f32) {
         const MIN_FRACTION: f32 = 0.05;
+        // Reject a NaN/inf delta (would persist NaN weights and poison every future
+        // layout) before touching anything.
+        if !delta_fraction.is_finite() {
+            return;
+        }
         let Some(Node::Split { sizes, .. }) = self.nodes.get_mut(&split) else {
             return;
         };
-        if boundary + 1 >= sizes.len() {
+        // Need two adjacent children at `boundary`; the `len() < 2` guard also
+        // keeps `len() - 1` from underflowing and `boundary + 1` from overflowing.
+        if sizes.len() < 2 || boundary >= sizes.len() - 1 {
             return;
         }
         let total: f32 = sizes.iter().sum();
@@ -750,7 +757,9 @@ fn gutters_node(tree: &Tree, id: NodeId, area: Rectangle<i32, Logical>, out: &mu
             )
         };
         // The strip between this child and the next.
-        if i + 1 < children.len() {
+        // `span` is the divisor when a grab turns a pixel drag into a fraction, so
+        // never emit a gutter for a degenerate (<= 0) span.
+        if i + 1 < children.len() && span > 0 {
             let g = if horizontal {
                 Rectangle::new(
                     Point::from((edge - GAP / 2, area.loc.y)),
