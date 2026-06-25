@@ -171,7 +171,12 @@ impl PointerGrab<TheCore> for DragTileGrab {
     fn unset(&mut self, data: &mut TheCore) {
         // Runs on a normal release AND a programmatic cancel (e.g. a workspace
         // switch mid-drag), so a tiled window is never left floated where the last
-        // motion put it: apply the drop zone under the cursor or snap it back.
+        // motion put it. First undo the transient drag position (restore the
+        // pre-drag tile location) so a snap-back is correct even when arrange's diff
+        // skips an unchanged tile; then apply the drop zone / re-tile, which moves it
+        // again if the geometry actually changed.
+        data.space
+            .map_element(self.window.clone(), self.initial_window_location, false);
         data.end_drag_tile(&self.window, self.last_location);
     }
 }

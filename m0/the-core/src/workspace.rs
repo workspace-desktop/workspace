@@ -206,23 +206,22 @@ impl TheCore {
 
     /// Finish a tiled-window drag at `pos`: apply the drop (re-tile / swap, or
     /// nothing for a snap-back), then re-arrange so the window lands in its tile.
-    /// The grab free-positioned the window in the `Space` while dragging, so its
-    /// configure-cache entry is invalidated to force the re-map even on a snap-back.
     /// Driven by [`DragTileGrab::unset`](crate::grabs::DragTileGrab) so it runs on
     /// both a normal drop and a cancelled drag (e.g. a workspace switch mid-drag) —
     /// the window is never left floated.
+    ///
+    /// The grab restores the window to its pre-drag `Space` position before calling
+    /// this, so a no-op snap-back is already correct even though `arrange`'s diff
+    /// would skip an unchanged tile; a real re-tile changes the geometry and
+    /// `arrange` re-maps it. (No layout-specific cache hook required.)
     ///
     /// Deliberately does NOT refresh pointer focus: it's invoked from inside the
     /// grab's teardown, where a synthetic `pointer.motion` would re-enter the (still
     /// being torn down) grab's `motion` and re-float the window. The caller refreshes
     /// focus after the grab is fully gone.
     pub fn end_drag_tile(&mut self, window: &Window, pos: Point<f64, Logical>) {
-        let dragged = layout::window_state(window).map(|s| s.id);
         self.with_layout(|layout, space, area| {
             layout.drag_end(space, area, window, pos);
-            if let Some(id) = dragged {
-                layout.invalidate_window(id);
-            }
             layout.arrange(space, area);
         });
         self.queue_redraw();
