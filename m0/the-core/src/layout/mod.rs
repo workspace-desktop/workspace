@@ -236,12 +236,14 @@ impl LayoutKind {
     /// Parse the D-Bus `SetLayout` mode string (`"floating"` / `"tiled"`),
     /// case-insensitively. Returns `None` for an unknown mode so the bus handler
     /// can reject it rather than silently picking a default.
+    /// Only the **implemented** modes are accepted; `"mixed"`/`"rows"` are
+    /// deliberately rejected (→ `InvalidArgs`) until their phases land, rather than
+    /// being accepted and then silently degraded to Floating by [`build`]. Add
+    /// them here once `build` actually constructs them.
     pub fn from_mode(mode: &str) -> Option<Self> {
         match mode.to_ascii_lowercase().as_str() {
             "floating" => Some(Self::Floating),
             "tiled" => Some(Self::Tiled),
-            "mixed" => Some(Self::Mixed),
-            "rows" => Some(Self::Rows),
             _ => None,
         }
     }
