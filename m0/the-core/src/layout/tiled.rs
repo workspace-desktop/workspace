@@ -503,9 +503,16 @@ impl Tiled {
     /// live drag is the remaining (input-driven) half of Phase 3.
     pub fn gutter_under(&self, pos: Point<f64, Logical>, slop: i32) -> Option<Gutter> {
         let p = pos.to_i32_round();
+        // With narrow nested tiles, slop-expanded gutters can overlap; pick the
+        // NEAREST gutter (perpendicular distance to its centre line) rather than the
+        // first in the list, so a click resolves to the closest boundary.
         self.gutters
             .iter()
-            .find(|g| inset(g.rect, -slop).contains(p))
+            .filter(|g| inset(g.rect, -slop).contains(p))
+            .min_by_key(|g| match g.axis {
+                Orientation::Horizontal => (p.x - (g.rect.loc.x + g.rect.size.w / 2)).abs(),
+                Orientation::Vertical => (p.y - (g.rect.loc.y + g.rect.size.h / 2)).abs(),
+            })
             .copied()
     }
 

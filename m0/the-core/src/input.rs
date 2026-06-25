@@ -37,16 +37,22 @@ impl TheCore {
                     serial,
                     time,
                     |state, mods, keysym| {
-                        // Super+T toggles the active workspace tiled/floating. Intercept
-                        // both edges so the client never sees the 't'; act on press only.
-                        if mods.logo && keysym.modified_sym().raw() == keysyms::KEY_t {
-                            if pressed {
+                        // Super+T toggles the active workspace tiled/floating. Act on
+                        // press; swallow the matching release too (tracked via
+                        // pending_super_t_release) so the client never sees an unmatched
+                        // key-up even if the user releases Super before T.
+                        let is_t = keysym.modified_sym().raw() == keysyms::KEY_t;
+                        if pressed {
+                            if mods.logo && is_t {
+                                state.pending_super_t_release = true;
                                 state.toggle_active_tiling();
+                                return FilterResult::Intercept(());
                             }
-                            FilterResult::Intercept(())
-                        } else {
-                            FilterResult::Forward
+                        } else if is_t && state.pending_super_t_release {
+                            state.pending_super_t_release = false;
+                            return FilterResult::Intercept(());
                         }
+                        FilterResult::Forward
                     },
                 );
             }
@@ -83,12 +89,20 @@ impl TheCore {
                 let button_state = event.state();
 
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
+                    // BTN_LEFT from linux/input-event-codes.h.
+                    const BTN_LEFT: u32 = 0x110;
                     let loc = pointer.current_location();
-                    // Tiling: a press on a gutter starts a split-resize grab instead
-                    // of focusing a window. Floating returns Move (ignored here), so
-                    // only ResizeGutter diverts.
-                    let action = self
-                        .with_layout(|layout, space, area| layout.pointer_action(space, area, loc));
+                    // Tiling: a LEFT press on a gutter starts a split-resize grab
+                    // instead of focusing a window. (The grab only lives while left is
+                    // held, so don't start it for other buttons.) Floating returns Move
+                    // (ignored here), so only ResizeGutter diverts.
+                    let action = if button == BTN_LEFT {
+                        self.with_layout(|layout, space, area| {
+                            layout.pointer_action(space, area, loc)
+                        })
+                    } else {
+                        PointerAction::None
+                    };
                     if let PointerAction::ResizeGutter { gutter } = action {
                         let start_data = PointerGrabStartData {
                             focus: None,
