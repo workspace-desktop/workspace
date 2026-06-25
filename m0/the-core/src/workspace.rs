@@ -133,11 +133,8 @@ impl TheCore {
     /// The live D-Bus hook behind `Workspaces1.SetLayout`.
     ///
     /// Snapshot windows -> [`build`](crate::layout::build) the new layout ->
-    /// re-absorb -> arrange. To keep a `floating -> tiled -> floating` round-trip
-    /// from scrambling positions, each window's current geometry is saved to its
-    /// `WindowState.floating_geo` when leaving a floating layout and restored from
-    /// it when entering `Floating`. Works whether the workspace is active (its
-    /// windows live in [`TheCore::space`]) or inactive (its windows are in
+    /// re-absorb -> arrange. Works whether the workspace is active (its windows
+    /// live in [`TheCore::space`]) or inactive (its windows are in
     /// [`Workspace::stashed`](crate::layout::Workspace::stashed)):
     ///
     /// - **Inactive**: snapshot from the stash directly (the old layout can't read
@@ -147,6 +144,14 @@ impl TheCore {
     /// - **Active**: snapshot via the live layout (it reads `space`), build,
     ///   install, then arrange immediately so the change is visible.
     ///
+    /// NOTE: switching layouts re-absorbs windows at their *current* positions;
+    /// it does not yet remember/restore per-window floating geometry, size, or
+    /// `Placement` across mode swaps (so `tiled -> floating` leaves windows where
+    /// they were tiled). Faithful float/tile position+size+placement memory needs
+    /// continuous tracking (updating on every move, not just at switch time) and
+    /// lands with Phase 5 / Mixed mode, where toggling a single window between
+    /// tiled and floating is a first-class interaction.
+    ///
     /// Out-of-range `idx` is ignored (no panic on a stray bus call).
     pub fn set_workspace_layout(&mut self, idx: usize, kind: LayoutKind) {
         if idx >= WORKSPACE_COUNT {
@@ -155,61 +160,21 @@ impl TheCore {
         }
         let area = self.area();
 
-        let entering_floating = matches!(kind, LayoutKind::Floating);
-        // Whether the OUTGOING layout is one where windows are user-positioned, so
-        // their current geometry is worth remembering as the "floating" geometry.
-        let leaving_floating = self.workspaces[idx].layout.allows_floating();
-
         if idx == self.active_workspace {
             // Cancel any in-flight grab first: rebuilding + arranging the active
             // layout while a MoveSurfaceGrab is live would let the grab keep
             // map_element'ing the window out of its newly-assigned tile.
             self.cancel_pointer_grab();
-
-            // Remember where each window is before leaving a floating layout, so a
-            // later switch back to Floating restores it (not its tiled position).
-            if leaving_floating {
-                let positions: Vec<(Window, Rectangle<i32, Logical>)> = self
-                    .space
-                    .elements()
-                    .map(|w| {
-                        let loc = self.space.element_location(w).unwrap_or_default();
-                        (w.clone(), Rectangle::new(loc, w.geometry().size))
-                    })
-                    .collect();
-                for (w, geo) in &positions {
-                    layout::set_floating_geo(w, *geo);
-                }
-            }
-
-            // Snapshot the live layout (reads self.space), then build + install.
+            // Snapshot the live layout (reads self.space), then build + install +
+            // arrange. with_layout takes the boxed layout out and restores it, so
+            // we capture the snapshot inside it and swap the box afterwards.
             let snap = self.with_layout(|layout, space, _area| layout.snapshot(space));
             self.workspaces[idx].layout = layout::build(kind, snap, area);
-
-            // Entering Floating: restore each window to its remembered floating geo
-            // (Floating's arrange is a no-op, so place them here).
-            if entering_floating {
-                let restore: Vec<(Window, Point<i32, Logical>)> = self
-                    .space
-                    .elements()
-                    .filter_map(|w| Some((w.clone(), layout::window_state(w)?.floating_geo.loc)))
-                    .collect();
-                for (w, loc) in restore {
-                    self.space.map_element(w, loc, false);
-                }
-            }
-
             self.with_layout(|layout, space, area| layout.arrange(space, area));
             self.queue_redraw();
         } else {
-            // Inactive: windows are stashed (in no Space). Remember/restore floating
-            // positions on the stash directly.
-            if leaving_floating {
-                let stashed = self.workspaces[idx].stashed.clone();
-                for (w, loc) in &stashed {
-                    layout::set_floating_geo(w, Rectangle::new(*loc, w.geometry().size));
-                }
-            }
+            // Inactive: windows are stashed (in no Space). Build the snapshot from
+            // the stash + each window's per-window WinId.
             let items = self.workspaces[idx]
                 .stashed
                 .iter()
@@ -221,13 +186,6 @@ impl TheCore {
                 .collect();
             let snap = LayoutSnapshot { items };
             self.workspaces[idx].layout = layout::build(kind, snap, area);
-            if entering_floating {
-                for (w, loc) in &mut self.workspaces[idx].stashed {
-                    if let Some(st) = layout::window_state(w) {
-                        *loc = st.floating_geo.loc;
-                    }
-                }
-            }
             // No arrange now: activate_workspace arranges the target on entry.
         }
 
@@ -258,9 +216,12 @@ impl TheCore {
             .cloned();
         if let Some(window) = window {
             // Let the active layout forget it (Floating: no-op), then unmap from the
-            // authoritative Space exactly as before.
+            // authoritative Space, then re-arrange so the survivors fill the freed
+            // space (tiled reflow; Floating's arrange is a no-op).
             self.with_layout(|layout, _space, _area| layout.forget(&window));
             self.space.unmap_elem(&window);
+            self.with_layout(|layout, space, area| layout.arrange(space, area));
+            self.queue_redraw();
         }
         // Reap from every inactive workspace's stash too (Space::refresh only reaps
         // the active space — M0.6 stashed-window reaping). Each reaped window is

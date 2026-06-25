@@ -27,7 +27,7 @@
 //! "configure-everything-every-frame" arrange would cause once tiling runs on
 //! every map/unmap/output-resize.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use smithay::desktop::{Space, Window};
 use smithay::utils::{Logical, Point, Rectangle, Size};
@@ -273,6 +273,22 @@ impl Tree {
     fn len(&self) -> usize {
         self.leaves.len()
     }
+
+    /// Drop every leaf whose window is not in `live`, collapsing single-child
+    /// splits as it goes. `forget` normally removes a leaf on `toplevel_destroyed`,
+    /// but this keeps the tree honest if a window vanishes without it — otherwise a
+    /// dead leaf would keep reserving tile space in `compute`.
+    fn retain_leaves(&mut self, live: &HashSet<WinId>) {
+        let dead: Vec<WinId> = self
+            .leaves
+            .keys()
+            .copied()
+            .filter(|w| !live.contains(w))
+            .collect();
+        for w in dead {
+            self.remove(w);
+        }
+    }
 }
 
 /// Pure geometry: walk `tree` over `area`, emitting one rect per leaf. Each leaf
@@ -497,6 +513,14 @@ impl Layout for Tiled {
     }
 
     fn arrange(&mut self, space: &mut Space<Window>, area: LayoutArea) {
+        // Drop any leaves whose window is no longer mapped before laying out, so a
+        // window that vanished without forget() can't keep reserving a tile.
+        let live: HashSet<WinId> = space
+            .elements()
+            .filter_map(|w| Some(window_state(w)?.id))
+            .collect();
+        self.tree.retain_leaves(&live);
+
         let computed = self.compute(area.rect);
 
         // Recompute gutter chrome (inert in Phase 2, but kept truthful).

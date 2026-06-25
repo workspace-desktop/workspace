@@ -322,17 +322,3 @@ pub fn set_placement(window: &Window, placement: Placement) {
         }
     });
 }
-
-/// Remember a window's last **floating** geometry, so a later switch back to a
-/// floating layout can restore where the user had it (rather than leaving it at
-/// the tiled position). No-op if no [`WindowState`] has been minted yet.
-pub fn set_floating_geo(window: &Window, geo: Rectangle<i32, Logical>) {
-    let Some(toplevel) = window.toplevel() else {
-        return;
-    };
-    with_states(toplevel.wl_surface(), |states| {
-        if let Some(cell) = states.data_map.get::<RefCell<WindowState>>() {
-            cell.borrow_mut().floating_geo = geo;
-        }
-    });
-}
