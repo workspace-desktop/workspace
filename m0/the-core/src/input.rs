@@ -6,16 +6,20 @@
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-        KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+        KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
     },
     input::{
-        keyboard::FilterResult,
-        pointer::{AxisFrame, ButtonEvent, MotionEvent},
+        keyboard::{keysyms, FilterResult},
+        pointer::{
+            AxisFrame, ButtonEvent, Focus, GrabStartData as PointerGrabStartData, MotionEvent,
+        },
     },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::SERIAL_COUNTER,
 };
 
+use crate::grabs::GutterResizeGrab;
+use crate::layout::PointerAction;
 use crate::state::TheCore;
 
 impl TheCore {
@@ -24,6 +28,7 @@ impl TheCore {
             InputEvent::Keyboard { event, .. } => {
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = Event::time_msec(&event);
+                let pressed = event.state() == KeyState::Pressed;
 
                 self.seat.get_keyboard().unwrap().input::<(), _>(
                     self,
@@ -31,7 +36,18 @@ impl TheCore {
                     event.state(),
                     serial,
                     time,
-                    |_, _, _| FilterResult::Forward,
+                    |state, mods, keysym| {
+                        // Super+T toggles the active workspace tiled/floating. Intercept
+                        // both edges so the client never sees the 't'; act on press only.
+                        if mods.logo && keysym.modified_sym().raw() == keysyms::KEY_t {
+                            if pressed {
+                                state.toggle_active_tiling();
+                            }
+                            FilterResult::Intercept(())
+                        } else {
+                            FilterResult::Forward
+                        }
+                    },
                 );
             }
             InputEvent::PointerMotion { .. } => {}
@@ -67,10 +83,26 @@ impl TheCore {
                 let button_state = event.state();
 
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
-                    if let Some((window, _loc)) = self
-                        .space
-                        .element_under(pointer.current_location())
-                        .map(|(w, l)| (w.clone(), l))
+                    let loc = pointer.current_location();
+                    // Tiling: a press on a gutter starts a split-resize grab instead
+                    // of focusing a window. Floating returns Move (ignored here), so
+                    // only ResizeGutter diverts.
+                    let action = self
+                        .with_layout(|layout, space, area| layout.pointer_action(space, area, loc));
+                    if let PointerAction::ResizeGutter { gutter } = action {
+                        let start_data = PointerGrabStartData {
+                            focus: None,
+                            button,
+                            location: loc,
+                        };
+                        pointer.set_grab(
+                            self,
+                            GutterResizeGrab::new(start_data, gutter, loc),
+                            serial,
+                            Focus::Clear,
+                        );
+                    } else if let Some((window, _loc)) =
+                        self.space.element_under(loc).map(|(w, l)| (w.clone(), l))
                     {
                         self.space.raise_element(&window, true);
                         keyboard.set_focus(
@@ -84,7 +116,7 @@ impl TheCore {
                             w.set_activated(w == &window);
                             w.toplevel().unwrap().send_pending_configure();
                         }
-                    } else if self.surface_under(pointer.current_location()).is_none() {
+                    } else if self.surface_under(loc).is_none() {
                         // Clicked truly empty space (not a layer surface like the
                         // bar): deactivate windows and drop keyboard focus.
                         self.space.elements().for_each(|window| {

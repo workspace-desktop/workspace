@@ -47,6 +47,10 @@ const GAP: i32 = 4;
 /// side-by-side (the new window opens to the right of the focused one).
 const DEFAULT_ORIENTATION: Orientation = Orientation::Horizontal;
 
+/// Extra px around a gutter's `GAP`-wide strip that still counts as a grab, so the
+/// 4px gap between tiles is comfortably clickable.
+const GUTTER_GRAB_SLOP: i32 = 6;
+
 /// A node in the tiling [`Tree`]. Either an interior `Split` with N children and
 /// N matching `sizes` weights, or a `Leaf` holding one window's [`WinId`].
 #[derive(Clone, Debug, PartialEq)]
@@ -627,11 +631,14 @@ impl Layout for Tiled {
         _area: LayoutArea,
         pos: Point<f64, Logical>,
     ) -> PointerAction {
-        // Phase 2: resolve the window under the cursor for the input seam, but
-        // take no tiling action yet (gutter drags / tear-out are Phase 3/4). The
-        // caller falls through to its existing raise + focus behaviour.
+        // A press on a gutter starts a split-resize; the caller turns this into a
+        // GutterResizeGrab. Otherwise fall through to its raise + focus behaviour
+        // (tear-out is Phase 4).
         let _ = space.element_under(pos);
-        PointerAction::None
+        match self.gutter_under(pos, GUTTER_GRAB_SLOP) {
+            Some(gutter) => PointerAction::ResizeGutter { gutter },
+            None => PointerAction::None,
+        }
     }
 
     fn drop_target(

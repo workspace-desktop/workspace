@@ -81,8 +81,9 @@ pub enum PointerAction {
     Move { window: Window },
     /// Floating edge resize.
     ResizeWindow { window: Window, edges: ResizeEdge },
-    /// Tiling split-ratio drag.
-    ResizeGutter { gutter: NodeId },
+    /// Tiling split-ratio drag: the [`Gutter`] (split + boundary + span) the press
+    /// landed on, enough for a grab to resize it without re-querying the layout.
+    ResizeGutter { gutter: Gutter },
     /// Fall through to the caller's existing raise + focus behaviour.
     None,
 }
