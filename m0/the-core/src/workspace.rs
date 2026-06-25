@@ -154,10 +154,18 @@ impl TheCore {
             self.space.unmap_elem(&window);
         }
         // Reap from every inactive workspace's stash too (Space::refresh only reaps
-        // the active space — M0.6 stashed-window reaping).
+        // the active space — M0.6 stashed-window reaping). Each reaped window is
+        // forgotten by ITS workspace's layout first, so a non-floating layout
+        // doesn't retain dead per-window state.
         for ws in &mut self.workspaces {
-            ws.stashed
-                .retain(|(w, _)| w.toplevel().is_some_and(|t| t.wl_surface() != surface));
+            let stashed = std::mem::take(&mut ws.stashed);
+            for (w, loc) in stashed {
+                if w.toplevel().is_some_and(|t| t.wl_surface() == surface) {
+                    ws.layout.forget(&w);
+                } else {
+                    ws.stashed.push((w, loc));
+                }
+            }
         }
     }
 }

@@ -61,10 +61,6 @@ pub struct TheCore {
     /// [`WinitEvent::Redraw`](crate::winit) handler. When false the winit backend
     /// idles (no busy-loop redraw). See [`Self::queue_redraw`].
     pub redraw_queued: bool,
-    /// Records a redraw requested *during* an in-progress render (e.g. a client
-    /// commits while we are mid-frame) so it is not lost; re-armed after that
-    /// render completes.
-    pub redraw_followup: bool,
     /// Handle used to arm the one-shot redraw [`Timer`] from `commit()` (and the
     /// other damage sources) without re-entering the winit event source.
     pub loop_handle: LoopHandle<'static, CalloopData>,
@@ -151,7 +147,6 @@ impl TheCore {
             space,
             loop_signal,
             redraw_queued: false,
-            redraw_followup: false,
             loop_handle,
             winit_redraw: None,
             active_workspace: 0,
@@ -317,49 +312,72 @@ impl TheCore {
     /// The layout and [`Self::space`] cannot both be borrowed mutably at once
     /// (they are sibling fields, but the trait methods need `&mut Space`), so we
     /// take the boxed layout out, run `f` with `&mut self.space`, then put it back.
-    /// The `Box` move is cheap and the placeholder is zero-sized.
+    /// A drop guard restores the real layout even if `f` panics — otherwise
+    /// unwinding would leave the zero-sized placeholder `Floating` in its place and
+    /// silently lose the workspace's layout state.
     pub fn with_layout<R>(
         &mut self,
         f: impl FnOnce(&mut dyn Layout, &mut Space<Window>, LayoutArea) -> R,
     ) -> R {
         let area = self.area();
         let idx = self.active_workspace;
-        let mut layout = std::mem::replace(
-            &mut self.workspaces[idx].layout,
-            Box::new(crate::layout::floating::Floating),
-        );
-        let r = f(&mut *layout, &mut self.space, area);
-        self.workspaces[idx].layout = layout;
-        r
+
+        // Disjoint field borrows: the guard owns the layout slot, `f` gets the space.
+        let space = &mut self.space;
+        let slot = &mut self.workspaces[idx].layout;
+
+        /// Restores the taken layout into its slot on drop (normal return or panic).
+        struct Restore<'a> {
+            slot: &'a mut Box<dyn Layout>,
+            layout: Option<Box<dyn Layout>>,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                if let Some(layout) = self.layout.take() {
+                    *self.slot = layout;
+                }
+            }
+        }
+
+        let taken = std::mem::replace(slot, Box::new(crate::layout::floating::Floating));
+        let mut guard = Restore {
+            slot,
+            layout: Some(taken),
+        };
+        let layout = guard.layout.as_deref_mut().expect("layout taken above");
+        f(layout, space, area)
     }
 
     /// Turn "damage exists" into "exactly one upcoming [`WinitEvent::Redraw`]".
     ///
     /// Called from every on-screen damage source (client commit, resize, the
     /// move/resize grabs, workspace switch, layer (un)map). Idempotent: if a
-    /// redraw is already armed it just records a follow-up and returns; otherwise
-    /// it arms a one-shot ~60 Hz [`Timer`] that asks the nested winit window to
-    /// redraw once. When nothing is queued the backend idles (this is what kills
-    /// the old busy-loop). A no-op before the winit backend is up (probe/tests).
+    /// redraw is already armed it returns; otherwise it arms a one-shot ~60 Hz
+    /// [`Timer`] that asks the nested winit window to redraw once. When nothing is
+    /// queued the backend idles (this is what kills the old busy-loop). A no-op
+    /// before the winit backend is up (probe/tests).
     pub fn queue_redraw(&mut self) {
-        if self.winit_redraw.is_none() {
-            return;
-        }
-        if self.redraw_queued {
-            self.redraw_followup = true;
+        if self.winit_redraw.is_none() || self.redraw_queued {
             return;
         }
         self.redraw_queued = true;
 
         let timer = Timer::from_duration(FRAME_INTERVAL);
-        let _ = self
+        if let Err(err) = self
             .loop_handle
             .insert_source(timer, move |_deadline, _, data| {
                 if let Some(request_redraw) = &data.state.winit_redraw {
                     request_redraw();
                 }
                 TimeoutAction::Drop // one-shot
-            });
+            })
+        {
+            // If the Timer can't be inserted, re-open the gate so a later
+            // queue_redraw() retries — otherwise redraw_queued stays stuck true and
+            // the compositor would never repaint again.
+            tracing::error!(%err, "failed to schedule a redraw");
+            self.redraw_queued = false;
+        }
     }
 }
 

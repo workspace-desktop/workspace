@@ -106,11 +106,10 @@ pub fn init_winit(
                 }
                 WinitEvent::Input(event) => state.process_input_event(event),
                 WinitEvent::Redraw => {
-                    // Clear the flags BEFORE rendering: any commit (or other damage
-                    // source) that lands during this render calls queue_redraw()
-                    // and re-arms the Timer cleanly for the next frame.
+                    // Clear the gate BEFORE rendering so the next damage source
+                    // (the calloop loop is single-threaded, so it can only be a
+                    // *later* dispatch) re-arms the Timer cleanly for the next frame.
                     state.redraw_queued = false;
-                    state.redraw_followup = false;
 
                     let mut backend = backend.borrow_mut();
                     // buffer_age feeds the damage tracker so it can reuse the
@@ -167,13 +166,9 @@ pub fn init_winit(
                     let _ = display.flush_clients();
 
                     // NO unconditional request_redraw here (that was the busy loop).
-                    // If a commit landed during this render, queue_redraw() already
-                    // armed the next Timer. redraw_followup covers a queue_redraw
-                    // that observed redraw_queued briefly true at the top.
-                    if state.redraw_followup {
-                        state.redraw_followup = false;
-                        state.queue_redraw();
-                    }
+                    // Damage that arrives later (a future dispatch — the loop is
+                    // single-threaded, so nothing runs *during* this render) calls
+                    // queue_redraw() and arms the next Timer on its own.
                 }
                 WinitEvent::CloseRequested => {
                     state.loop_signal.stop();
