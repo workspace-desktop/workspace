@@ -253,13 +253,13 @@ pub enum LayoutKind {
 }
 
 impl LayoutKind {
-    /// Parse the D-Bus `SetLayout` mode string (`"floating"` / `"tiled"`),
-    /// case-insensitively. Returns `None` for an unknown mode so the bus handler
-    /// can reject it rather than silently picking a default.
-    /// Only the **implemented** modes are accepted; `"mixed"`/`"rows"` are
-    /// deliberately rejected (→ `InvalidArgs`) until their phases land, rather than
-    /// being accepted and then silently degraded to Floating by [`build`]. Add
-    /// them here once `build` actually constructs them.
+    /// Parse the D-Bus `SetLayout` mode string, case-insensitively. Accepts the
+    /// implemented modes — `"floating"`, `"tiled"`/`"bsp"`, `"rows"`/`"row"`,
+    /// `"monocle"`/`"stack"`, `"spiral"`, `"dwindle"` — and returns `None` for
+    /// anything else so the bus handler rejects it (→ `InvalidArgs`) rather than
+    /// silently picking a default. `"mixed"` is intentionally still rejected until
+    /// it's implemented (so it can't be accepted and then degraded to Floating by
+    /// [`build`]).
     pub fn from_mode(mode: &str) -> Option<Self> {
         match mode.to_ascii_lowercase().as_str() {
             "floating" => Some(Self::Floating),

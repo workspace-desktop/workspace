@@ -683,9 +683,25 @@ impl Tiled {
             TilingStrategy::Bsp => unreachable!("handled above"),
         };
         raw.into_iter()
-            .map(|(id, r)| (id, inset(r, GAP / 2)))
-            .filter(|(_, r)| r.size.w > 0 && r.size.h > 0)
+            .map(|(id, r)| {
+                // Gap each tile, but never drop one: on a degenerate (overcrowded)
+                // output a 0-px tile is clamped to 1px so the window still gets new
+                // geometry rather than going stale at an old position.
+                let r = inset(r, GAP / 2);
+                let size = Size::from((r.size.w.max(1), r.size.h.max(1)));
+                (id, Rectangle::new(r.loc, size))
+            })
             .collect()
+    }
+
+    /// Gutter hit-rects for the current strategy: only BSP has draggable split
+    /// boundaries; the dynamic strategies are fixed-ratio, so they have none.
+    fn recompute_gutters(&self, area: Rectangle<i32, Logical>) -> Vec<Gutter> {
+        if self.strategy == TilingStrategy::Bsp {
+            gutters_for(&self.tree, area)
+        } else {
+            Vec::new()
+        }
     }
 
     /// The gutter under `pos` (its hit-rect grown by `slop` px), if any — the
@@ -778,11 +794,7 @@ impl Layout for Tiled {
         // Recompute gutter chrome. Only BSP has draggable boundaries; the dynamic
         // strategies are fixed-ratio, so they expose no gutters (a press there
         // falls through to focus, not resize).
-        self.gutters = if self.strategy == TilingStrategy::Bsp {
-            gutters_for(&self.tree, area.rect)
-        } else {
-            Vec::new()
-        };
+        self.gutters = self.recompute_gutters(area.rect);
 
         // Resolve WinId -> Window once up front (Space is the source of truth for
         // what's actually mapped; a leaf with no live window is simply skipped).
@@ -1417,12 +1429,49 @@ mod tests {
     }
 
     #[test]
-    fn monocle_compute_keeps_all_windows_but_gutters_stay_empty() {
+    fn monocle_compute_keeps_every_window() {
         let mut t = tiled_with(3);
         t.strategy = TilingStrategy::Monocle;
         let r = t.compute(area(800, 600));
         assert_eq!(r.len(), 3, "monocle still tracks every window");
-        // Non-BSP strategies expose no gutters → no accidental resize zones.
-        assert!(t.gutter_under(Point::from((400.0, 300.0)), 6).is_none());
+    }
+
+    #[test]
+    fn overcrowded_rows_still_places_every_window() {
+        // More windows than pixels along the split axis: every window must still
+        // get a (clamped ≥1px) tile via compute(), never dropped to a stale spot.
+        let mut t = Tiled::with_strategy(TilingStrategy::Rows);
+        for id in 1..=20u64 {
+            t.tree.insert(id, t.last_focus);
+            t.last_focus = Some(id);
+        }
+        let r = t.compute(area(10, 400)); // 10px wide, 20 windows
+        assert_eq!(r.len(), 20, "every window still gets geometry");
+        assert!(r
+            .iter()
+            .all(|(_, rect)| rect.size.w >= 1 && rect.size.h >= 1));
+    }
+
+    #[test]
+    fn only_bsp_exposes_gutters() {
+        let mut t = tiled_with(2); // two tiles → BSP has the boundary between them
+        assert!(
+            !t.recompute_gutters(area(1000, 800)).is_empty(),
+            "BSP must expose the split boundary as a gutter"
+        );
+        // The fixed-ratio strategies have no draggable boundaries, so a press there
+        // can't start a resize (it falls through to focus).
+        for s in [
+            TilingStrategy::Rows,
+            TilingStrategy::Monocle,
+            TilingStrategy::Spiral,
+            TilingStrategy::Dwindle,
+        ] {
+            t.strategy = s;
+            assert!(
+                t.recompute_gutters(area(1000, 800)).is_empty(),
+                "{s:?} must expose no gutters"
+            );
+        }
     }
 }
