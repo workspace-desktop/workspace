@@ -204,6 +204,24 @@ impl TheCore {
         self.queue_redraw();
     }
 
+    /// Finish a tiled-window drag at `pos`: apply the drop (re-tile / swap, or
+    /// nothing for a snap-back), then re-arrange so the window lands in its tile.
+    /// The grab free-positioned the window in the `Space` while dragging, so its
+    /// configure-cache entry is invalidated to force the re-map even on a snap-back.
+    /// Driven by [`DragTileGrab`](crate::grabs::DragTileGrab).
+    pub fn end_drag_tile(&mut self, window: &Window, pos: Point<f64, Logical>) {
+        let dragged = layout::window_state(window).map(|s| s.id);
+        self.with_layout(|layout, space, area| {
+            layout.drag_end(space, area, window, pos);
+            if let Some(id) = dragged {
+                layout.invalidate_window(id);
+            }
+            layout.arrange(space, area);
+        });
+        self.queue_redraw();
+        self.refresh_pointer_focus();
+    }
+
     /// Cancel any in-flight interactive pointer grab (move/resize). `unset_grab`
     /// runs the grab's `unset` (which finishes a resize cleanly) and clears pointer
     /// focus. `get_pointer()` returns a cheap `Arc`-backed clone, so holding it

@@ -1,0 +1,170 @@
+//! Interactive drag-to-tile grab: drag a *tiled* window by its titlebar.
+//!
+//! Like [`MoveSurfaceGrab`](super::MoveSurfaceGrab) the window follows the cursor
+//! while dragging (visual feedback), but on release it does NOT stay where dropped —
+//! [`TheCore::end_drag_tile`] applies the drop zone under the cursor (split beside /
+//! swap with the target tile) or, if there's no valid target, snaps the window back
+//! to its tile. This is the grab the tiling `move_request` routes to instead of
+//! `MoveSurfaceGrab`.
+
+use crate::TheCore;
+use smithay::{
+    desktop::Window,
+    input::pointer::{
+        AxisFrame, ButtonEvent, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
+        GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
+        GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData as PointerGrabStartData,
+        MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
+    },
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    utils::{Logical, Point},
+};
+
+/// BTN_LEFT from linux/input-event-codes.h.
+const BTN_LEFT: u32 = 0x110;
+
+pub struct DragTileGrab {
+    pub start_data: PointerGrabStartData<TheCore>,
+    pub window: Window,
+    pub initial_window_location: Point<i32, Logical>,
+    /// Cursor location at the latest motion, used as the drop point on release.
+    pub last_location: Point<f64, Logical>,
+}
+
+impl PointerGrab<TheCore> for DragTileGrab {
+    fn motion(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        _focus: Option<(WlSurface, Point<f64, Logical>)>,
+        event: &MotionEvent,
+    ) {
+        // No client has pointer focus during the grab.
+        handle.motion(data, None, event);
+
+        // Follow the cursor so the drag is visible; the engine re-tiles / snaps back
+        // on release (end_drag_tile) — this free position is transient.
+        let delta = event.location - self.start_data.location;
+        let new_location = self.initial_window_location.to_f64() + delta;
+        data.space
+            .map_element(self.window.clone(), new_location.to_i32_round(), true);
+        self.last_location = event.location;
+
+        data.queue_redraw();
+    }
+
+    fn relative_motion(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        focus: Option<(WlSurface, Point<f64, Logical>)>,
+        event: &RelativeMotionEvent,
+    ) {
+        handle.relative_motion(data, focus, event);
+    }
+
+    fn button(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        event: &ButtonEvent,
+    ) {
+        handle.button(data, event);
+        if !handle.current_pressed().contains(&BTN_LEFT) {
+            // Dropped: apply the drop zone (or snap back), then release the grab.
+            data.end_drag_tile(&self.window, self.last_location);
+            handle.unset_grab(self, data, event.serial, event.time, true);
+        }
+    }
+
+    fn axis(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        details: AxisFrame,
+    ) {
+        handle.axis(data, details);
+    }
+
+    fn frame(&mut self, data: &mut TheCore, handle: &mut PointerInnerHandle<'_, TheCore>) {
+        handle.frame(data);
+    }
+
+    fn gesture_swipe_begin(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        event: &GestureSwipeBeginEvent,
+    ) {
+        handle.gesture_swipe_begin(data, event);
+    }
+
+    fn gesture_swipe_update(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        event: &GestureSwipeUpdateEvent,
+    ) {
+        handle.gesture_swipe_update(data, event);
+    }
+
+    fn gesture_swipe_end(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        event: &GestureSwipeEndEvent,
+    ) {
+        handle.gesture_swipe_end(data, event);
+    }
+
+    fn gesture_pinch_begin(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        event: &GesturePinchBeginEvent,
+    ) {
+        handle.gesture_pinch_begin(data, event);
+    }
+
+    fn gesture_pinch_update(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        event: &GesturePinchUpdateEvent,
+    ) {
+        handle.gesture_pinch_update(data, event);
+    }
+
+    fn gesture_pinch_end(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        event: &GesturePinchEndEvent,
+    ) {
+        handle.gesture_pinch_end(data, event);
+    }
+
+    fn gesture_hold_begin(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        event: &GestureHoldBeginEvent,
+    ) {
+        handle.gesture_hold_begin(data, event);
+    }
+
+    fn gesture_hold_end(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        event: &GestureHoldEndEvent,
+    ) {
+        handle.gesture_hold_end(data, event);
+    }
+
+    fn start_data(&self) -> &PointerGrabStartData<TheCore> {
+        &self.start_data
+    }
+
+    fn unset(&mut self, _data: &mut TheCore) {}
+}

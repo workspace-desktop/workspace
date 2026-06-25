@@ -198,6 +198,12 @@ pub trait Layout {
         pos: Point<f64, Logical>,
     );
 
+    /// Drop `win` from any internal placement cache (e.g. the tiled configure-diff
+    /// cache) so the next `arrange` re-places it even when its computed geometry is
+    /// unchanged. Needed after a grab free-positions a window in the `Space` (a
+    /// pure snap-back), where the diff would otherwise skip it. Default no-op.
+    fn invalidate_window(&mut self, _win: WinId) {}
+
     /// Adjust a split ratio from a gutter drag by `delta_fraction` (a fraction of
     /// the gutter's parent-split span, signed along [`Gutter::axis`]); the next
     /// `arrange` re-flows. No-op for layouts without gutters.

@@ -52,7 +52,7 @@ use smithay::{
     },
 };
 
-use crate::grabs::{resize_grab, MoveSurfaceGrab, ResizeSurfaceGrab};
+use crate::grabs::{resize_grab, DragTileGrab, MoveSurfaceGrab, ResizeSurfaceGrab};
 use crate::state::{ClientState, TheCore};
 
 //
@@ -184,12 +184,29 @@ impl XdgShellHandler for TheCore {
                 return;
             };
 
-            let grab = MoveSurfaceGrab {
-                start_data,
-                window,
-                initial_window_location,
-            };
-            pointer.set_grab(self, grab, serial, Focus::Clear);
+            // In a tiling layout the engine is authoritative: route the drag through
+            // DragTileGrab, which re-tiles/swaps at the drop zone or snaps the window
+            // back on release (instead of leaving it floated where it was dropped).
+            // Floating layouts keep the plain MoveSurfaceGrab.
+            let tiling = !self.workspaces[self.active_workspace]
+                .layout
+                .allows_floating();
+            if tiling {
+                let grab = DragTileGrab {
+                    start_data,
+                    window,
+                    initial_window_location,
+                    last_location: pointer.current_location(),
+                };
+                pointer.set_grab(self, grab, serial, Focus::Clear);
+            } else {
+                let grab = MoveSurfaceGrab {
+                    start_data,
+                    window,
+                    initial_window_location,
+                };
+                pointer.set_grab(self, grab, serial, Focus::Clear);
+            }
         }
     }
 

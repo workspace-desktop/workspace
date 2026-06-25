@@ -993,6 +993,13 @@ impl Layout for Tiled {
         // the surviving tiles are reflowed by the arrange that follows.
     }
 
+    fn invalidate_window(&mut self, win: WinId) {
+        // Drop the cached configured geometry so the next `arrange` re-maps this
+        // window even if its tile geometry is unchanged (a snap-back after a grab
+        // free-positioned it in the Space).
+        self.configured.remove(&win);
+    }
+
     fn arrange(&mut self, space: &mut Space<Window>, area: LayoutArea) {
         // Drop any leaves whose window is no longer mapped before laying out, so a
         // window that vanished without forget() can't keep reserving a tile.
