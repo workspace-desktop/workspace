@@ -34,7 +34,7 @@ use smithay::utils::{Logical, Point, Rectangle, Size};
 
 use super::{
     set_placement, window_state, DropZone, Gutter, Layout, LayoutArea, LayoutSnapshot, NodeId,
-    Orientation, Placement, PointerAction, WinId,
+    Orientation, Placement, PointerAction, Side, WinId,
 };
 
 /// Inset applied around and between tiles, in logical pixels. A single knob: it
@@ -376,6 +376,98 @@ impl Tree {
         sizes[boundary] = new_a;
         sizes[boundary + 1] = combined - new_a;
     }
+
+    /// The window a leaf node holds (`None` if `id` isn't a leaf).
+    fn win_of(&self, id: NodeId) -> Option<WinId> {
+        match self.nodes.get(&id)? {
+            Node::Leaf { win } => Some(*win),
+            _ => None,
+        }
+    }
+
+    /// Replace leaf `target` in-place with a 2-child split of `target` and a fresh
+    /// leaf for `new_win`, placing `new_win` on `side` of `target`. Left/Right →
+    /// side-by-side (horizontal split); Top/Bottom → stacked (vertical split). The
+    /// drag-to-tile cousin of [`insert`](Self::insert)'s replace-with-split arms.
+    fn split_leaf(&mut self, target: NodeId, new_win: WinId, side: Side) {
+        let new_leaf = self.mint();
+        self.nodes.insert(new_leaf, Node::Leaf { win: new_win });
+        self.leaves.insert(new_win, new_leaf);
+
+        let orientation = match side {
+            Side::Left | Side::Right => Orientation::Horizontal,
+            Side::Top | Side::Bottom => Orientation::Vertical,
+            Side::Center => DEFAULT_ORIENTATION,
+        };
+        // new_win goes BEFORE target for Left/Top, AFTER for Right/Bottom/Center.
+        let children = match side {
+            Side::Left | Side::Top => vec![new_leaf, target],
+            _ => vec![target, new_leaf],
+        };
+
+        // Resolve target's parent BEFORE inserting the new split. `parent_of` scans
+        // every node, so if the split (which already lists `target` as a child) were
+        // in `nodes` first, the scan could return the split itself — splicing it into
+        // its own children (a cycle) or skipping the root promotion. Same ordering
+        // discipline as `insert`.
+        let parent = self.parent_of(target);
+
+        let split = self.mint();
+        self.nodes.insert(
+            split,
+            Node::Split {
+                orientation,
+                children,
+                sizes: vec![1.0, 1.0],
+            },
+        );
+
+        match parent {
+            Some((parent, idx)) => {
+                if let Some(Node::Split { children, .. }) = self.nodes.get_mut(&parent) {
+                    children[idx] = split;
+                }
+            }
+            None => self.root = Some(split),
+        }
+    }
+
+    /// Move `dragged` next to leaf `target`, on `side`: pull it out of its current
+    /// spot (collapsing as needed) then split `target` with it. No-op if `dragged`
+    /// isn't managed or `target` vanished.
+    fn relocate(&mut self, dragged: WinId, target: NodeId, side: Side) {
+        if !self.leaves.contains_key(&dragged) {
+            return;
+        }
+        self.remove(dragged);
+        // `remove` only ever reparents `target` (collapse keeps the leaf node), so
+        // its NodeId stays valid — but guard against the degenerate empty-tree case.
+        if self.nodes.contains_key(&target) {
+            self.split_leaf(target, dragged, side);
+        } else {
+            self.insert(dragged, None);
+        }
+    }
+
+    /// Swap the positions of windows `a` and `b` by exchanging the `WinId`s their
+    /// leaf nodes hold (the tree structure is untouched). No-op if either is absent.
+    fn swap(&mut self, a: WinId, b: WinId) {
+        let (Some(la), Some(lb)) = (self.leaves.get(&a).copied(), self.leaves.get(&b).copied())
+        else {
+            return;
+        };
+        if la == lb {
+            return;
+        }
+        if let Some(Node::Leaf { win }) = self.nodes.get_mut(&la) {
+            *win = b;
+        }
+        if let Some(Node::Leaf { win }) = self.nodes.get_mut(&lb) {
+            *win = a;
+        }
+        self.leaves.insert(a, lb);
+        self.leaves.insert(b, la);
+    }
 }
 
 /// Pure geometry: walk `tree` over `area`, emitting one rect per leaf. Each leaf
@@ -609,6 +701,68 @@ fn fib(
     out
 }
 
+/// 5-zone classification of `p` within tile `rect`: an `EDGE`-wide band on each
+/// side means "split the leaf there"; the middle means "swap". Returns the
+/// [`DropZone`] and the half/whole-rect preview the overlay highlights.
+fn classify_zone(
+    leaf: NodeId,
+    rect: Rectangle<i32, Logical>,
+    p: Point<i32, Logical>,
+) -> (DropZone, Rectangle<i32, Logical>) {
+    const EDGE: f32 = 0.25;
+    let fx = (p.x - rect.loc.x) as f32 / rect.size.w.max(1) as f32;
+    let fy = (p.y - rect.loc.y) as f32 / rect.size.h.max(1) as f32;
+    let (dl, dr, dt, db) = (fx, 1.0 - fx, fy, 1.0 - fy);
+    let nearest = dl.min(dr).min(dt).min(db);
+    let half_w = rect.size.w / 2;
+    let half_h = rect.size.h / 2;
+    if nearest >= EDGE {
+        (DropZone::Swap { leaf }, rect)
+    } else if nearest == dl {
+        let preview = Rectangle::new(rect.loc, Size::from((half_w, rect.size.h)));
+        (
+            DropZone::SplitLeaf {
+                leaf,
+                side: Side::Left,
+            },
+            preview,
+        )
+    } else if nearest == dr {
+        let preview = Rectangle::new(
+            Point::from((rect.loc.x + rect.size.w - half_w, rect.loc.y)),
+            Size::from((half_w, rect.size.h)),
+        );
+        (
+            DropZone::SplitLeaf {
+                leaf,
+                side: Side::Right,
+            },
+            preview,
+        )
+    } else if nearest == dt {
+        let preview = Rectangle::new(rect.loc, Size::from((rect.size.w, half_h)));
+        (
+            DropZone::SplitLeaf {
+                leaf,
+                side: Side::Top,
+            },
+            preview,
+        )
+    } else {
+        let preview = Rectangle::new(
+            Point::from((rect.loc.x, rect.loc.y + rect.size.h - half_h)),
+            Size::from((rect.size.w, half_h)),
+        );
+        (
+            DropZone::SplitLeaf {
+                leaf,
+                side: Side::Bottom,
+            },
+            preview,
+        )
+    }
+}
+
 /// Engine-authoritative tiling layout. Owns the [`Tree`] and a per-window
 /// configure cache; the `Space` is downstream of both.
 #[derive(Default)]
@@ -697,6 +851,60 @@ impl Tiled {
                 (id, Rectangle::new(r.loc, size))
             })
             .collect()
+    }
+
+    /// Classify a drag drop at `pos` into a [`DropZone`] plus the rect an overlay
+    /// should preview. Pure (reads the computed tile rects). Only the editable BSP
+    /// strategy has a tree to drop into; the fixed-ratio strategies return `None`
+    /// (a drag there just snaps back on release).
+    fn classify_drop(
+        &self,
+        area: Rectangle<i32, Logical>,
+        pos: Point<f64, Logical>,
+    ) -> Option<(DropZone, Rectangle<i32, Logical>)> {
+        if self.strategy != TilingStrategy::Bsp {
+            return None;
+        }
+        let p = pos.to_i32_round();
+        let computed = self.compute(area);
+        if computed.is_empty() {
+            // Only a release INSIDE the empty workspace seeds it; a drop outside the
+            // work area is ignored (snap back), not captured.
+            return area.contains(p).then_some((DropZone::IntoEmpty, area));
+        }
+        let (win, rect) = computed.iter().find(|(_, r)| r.contains(p))?;
+        let leaf = *self.tree.leaves.get(win)?;
+        Some(classify_zone(leaf, *rect, p))
+    }
+
+    /// Apply a resolved [`DropZone`] for the `dragged` window to the tree (the next
+    /// `arrange` reflows). Dropping onto the dragged window's own tile, or onto an
+    /// `IntoEmpty`/`Float` zone in pure tiling, is a no-op — the window snaps back.
+    fn apply_drop(&mut self, dragged: WinId, zone: DropZone) {
+        match zone {
+            DropZone::SplitLeaf { leaf, side } => {
+                if self.tree.win_of(leaf) != Some(dragged) {
+                    self.tree.relocate(dragged, leaf, side);
+                }
+            }
+            DropZone::Swap { leaf } => {
+                if let Some(target) = self.tree.win_of(leaf) {
+                    if target != dragged {
+                        self.tree.swap(dragged, target);
+                    }
+                }
+            }
+            DropZone::IntoEmpty => {
+                // Drop into an empty tiled workspace: insert as the first leaf. (If
+                // the dragged window is already managed — a same-workspace drag,
+                // where the tree can't be empty — this is a no-op snap-back.)
+                if !self.tree.leaves.contains_key(&dragged) {
+                    self.tree.insert(dragged, None);
+                }
+            }
+            // Float-out belongs to Mixed mode; in pure tiling it snaps back.
+            DropZone::Float => {}
+        }
     }
 
     /// Gutter hit-rects for the current strategy: only BSP has draggable split
@@ -865,21 +1073,37 @@ impl Layout for Tiled {
     fn drop_target(
         &self,
         _space: &Space<Window>,
-        _area: LayoutArea,
-        _pos: Point<f64, Logical>,
+        area: LayoutArea,
+        pos: Point<f64, Logical>,
     ) -> Option<(DropZone, Rectangle<i32, Logical>)> {
-        // Drag-to-tile is Phase 4.
-        None
+        self.classify_drop(area.rect, pos)
     }
 
     fn drag_end(
         &mut self,
-        _space: &mut Space<Window>,
-        _area: LayoutArea,
-        _window: &Window,
-        _pos: Point<f64, Logical>,
+        space: &mut Space<Window>,
+        area: LayoutArea,
+        window: &Window,
+        pos: Point<f64, Logical>,
     ) {
-        // No interactive drag in Phase 2.
+        let Some(dragged) = window_state(window).map(|s| s.id) else {
+            return;
+        };
+        if let Some((zone, _preview)) = self.classify_drop(area.rect, pos) {
+            self.apply_drop(dragged, zone);
+            // relocate mints a new leaf and swap exchanges WinIds between leaves, so
+            // the windows' stored Placement::Tiled(leaf) ids would be stale — re-sync
+            // each managed window to the leaf it now occupies.
+            for window in space.elements() {
+                if let Some(id) = window_state(window).map(|s| s.id) {
+                    if let Some(&leaf) = self.tree.leaves.get(&id) {
+                        set_placement(window, Placement::Tiled(leaf));
+                    }
+                }
+            }
+        }
+        // No zone (or unmanaged window) → nothing changes; the caller's `arrange`
+        // snaps the window back to its tile.
     }
 
     fn resize_gutter(&mut self, gutter: &Gutter, delta_fraction: f32) {
@@ -1484,6 +1708,231 @@ mod tests {
                 t.recompute_gutters(area(1000, 800)).is_empty(),
                 "{s:?} must expose no gutters"
             );
+        }
+    }
+
+    // ---- Feature B: drag-to-tile drop zones + tree mutation (pure cores) ----
+
+    #[test]
+    fn classify_zone_picks_the_nearest_edge_else_swaps() {
+        let r = area(1000, 800);
+        let side = |x, y| classify_zone(1, r, Point::from((x, y))).0;
+        assert!(matches!(
+            side(50, 400),
+            DropZone::SplitLeaf {
+                side: Side::Left,
+                ..
+            }
+        ));
+        assert!(matches!(
+            side(950, 400),
+            DropZone::SplitLeaf {
+                side: Side::Right,
+                ..
+            }
+        ));
+        assert!(matches!(
+            side(500, 40),
+            DropZone::SplitLeaf {
+                side: Side::Top,
+                ..
+            }
+        ));
+        assert!(matches!(
+            side(500, 760),
+            DropZone::SplitLeaf {
+                side: Side::Bottom,
+                ..
+            }
+        ));
+        assert!(matches!(side(500, 400), DropZone::Swap { .. }));
+        // Left preview = left half of the rect.
+        let (_, prev) = classify_zone(1, r, Point::from((50, 400)));
+        assert_eq!(
+            prev,
+            Rectangle::new(Point::from((0, 0)), Size::from((500, 800)))
+        );
+    }
+
+    #[test]
+    fn drop_split_relocates_dragged_beside_target() {
+        // win1 | win2 | win3 (BSP columns); drag win1 onto win3's RIGHT edge.
+        let mut t = tiled_with(3);
+        let a = area(1200, 800);
+        let win3 = *t.compute(a).iter().find(|(w, _)| *w == 3).unwrap();
+        let p = Point::from((
+            (win3.1.loc.x + win3.1.size.w - 10) as f64,
+            (win3.1.loc.y + 400) as f64,
+        ));
+        let (zone, _) = t.classify_drop(a, p).unwrap();
+        assert!(matches!(
+            zone,
+            DropZone::SplitLeaf {
+                side: Side::Right,
+                ..
+            }
+        ));
+        t.apply_drop(1, zone);
+        assert_wellformed(&t);
+        let after = t.compute(a);
+        assert_eq!(after.len(), 3, "still three windows after the move");
+        let x = |id| after.iter().find(|(w, _)| *w == id).unwrap().1.loc.x;
+        assert!(x(1) > x(2) && x(1) > x(3), "win1 moved to the far right");
+    }
+
+    #[test]
+    fn drop_center_swaps_windows() {
+        let mut t = tiled_with(2); // win1 | win2
+        let a = area(1000, 800);
+        let r1 = *t.compute(a).iter().find(|(w, _)| *w == 1).unwrap();
+        let before_x1 = r1.1.loc.x;
+        let center = Point::from((
+            (r1.1.loc.x + r1.1.size.w / 2) as f64,
+            (r1.1.loc.y + r1.1.size.h / 2) as f64,
+        ));
+        let (zone, _) = t.classify_drop(a, center).unwrap();
+        assert!(matches!(zone, DropZone::Swap { .. }));
+        t.apply_drop(2, zone); // drag win2 onto win1's centre → swap
+        let after = t.compute(a);
+        let x2 = after.iter().find(|(w, _)| *w == 2).unwrap().1.loc.x;
+        assert_eq!(x2, before_x1, "win2 took win1's (left) slot");
+    }
+
+    #[test]
+    fn self_drop_is_a_noop_snap_back() {
+        let mut t = tiled_with(2);
+        let a = area(1000, 800);
+        let before = t.compute(a);
+        let r1 = before.iter().find(|(w, _)| *w == 1).unwrap().1;
+        let center = Point::from((
+            (r1.loc.x + r1.size.w / 2) as f64,
+            (r1.loc.y + r1.size.h / 2) as f64,
+        ));
+        let (zone, _) = t.classify_drop(a, center).unwrap();
+        t.apply_drop(1, zone); // drag win1 onto its own tile → no-op
+        assert_eq!(
+            before,
+            t.compute(a),
+            "dropping a window on itself changes nothing"
+        );
+    }
+
+    #[test]
+    fn empty_tree_drop_is_into_empty_only_inside_the_area() {
+        let t = Tiled::new();
+        let a = area(1000, 800);
+        // Inside → IntoEmpty.
+        let (zone, prev) = t.classify_drop(a, Point::from((500.0, 400.0))).unwrap();
+        assert!(matches!(zone, DropZone::IntoEmpty));
+        assert_eq!(prev, a);
+        // Outside the work area → no drop (released off-screen, snap back/ignore).
+        assert!(t.classify_drop(a, Point::from((1500.0, 400.0))).is_none());
+        assert!(t.classify_drop(a, Point::from((-20.0, 400.0))).is_none());
+    }
+
+    #[test]
+    fn into_empty_inserts_the_dragged_window() {
+        // A window not yet in the tree dropped onto an empty tiled workspace becomes
+        // its first leaf (not a no-op snap-back).
+        let mut t = Tiled::new();
+        t.apply_drop(7, DropZone::IntoEmpty);
+        let r = t.compute(area(1000, 800));
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].0, 7);
+    }
+
+    #[test]
+    fn preset_strategies_have_no_drop_zones() {
+        let mut t = tiled_with(3);
+        for s in [
+            TilingStrategy::Rows,
+            TilingStrategy::Monocle,
+            TilingStrategy::Spiral,
+            TilingStrategy::Dwindle,
+        ] {
+            t.strategy = s;
+            assert!(
+                t.classify_drop(area(1000, 800), Point::from((500.0, 400.0)))
+                    .is_none(),
+                "{s:?} exposes no drop zones (a drag there snaps back)"
+            );
+        }
+    }
+
+    /// Assert the tree is a proper tree: every node reachable from the root exactly
+    /// once (no cycles / shared subtrees), every leaf's `WinId` matching the reverse
+    /// index, and the reachable leaf count equalling the index size. Catches the
+    /// `split_leaf` ordering corruption (cycle → "reached twice"; orphan → leaf-count
+    /// mismatch) structurally, not by HashMap-iteration luck.
+    fn assert_wellformed(t: &Tiled) {
+        fn walk(tree: &Tree, id: NodeId, seen: &mut HashSet<NodeId>, leaves: &mut usize) {
+            assert!(
+                seen.insert(id),
+                "node {id} reached twice — cycle or shared subtree"
+            );
+            match tree.nodes.get(&id) {
+                Some(Node::Leaf { win }) => {
+                    *leaves += 1;
+                    assert_eq!(
+                        tree.leaves.get(win),
+                        Some(&id),
+                        "reverse index wrong for win {win}"
+                    );
+                }
+                Some(Node::Split {
+                    children, sizes, ..
+                }) => {
+                    assert_eq!(
+                        children.len(),
+                        sizes.len(),
+                        "children/sizes length mismatch"
+                    );
+                    for &c in children {
+                        walk(tree, c, seen, leaves);
+                    }
+                }
+                None => panic!("dangling node id {id}"),
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut leaves = 0;
+        if let Some(root) = t.tree.root {
+            walk(&t.tree, root, &mut seen, &mut leaves);
+        }
+        assert_eq!(
+            leaves,
+            t.tree.leaves.len(),
+            "{leaves} reachable leaves but the index holds {}",
+            t.tree.leaves.len()
+        );
+    }
+
+    #[test]
+    fn repeated_drops_keep_the_tree_wellformed() {
+        // Stress split_leaf/relocate across sides + targets; the tree must stay a
+        // valid tree and keep all four windows after every drop (regression guard
+        // for the split_leaf parent-resolution-order bug).
+        let mut t = tiled_with(4);
+        let a = area(1200, 800);
+        assert_wellformed(&t);
+        let drops = [
+            (1u64, Side::Right),
+            (4, Side::Top),
+            (2, Side::Bottom),
+            (3, Side::Left),
+        ];
+        for (dragged, side) in drops {
+            let target_win = (1..=4).find(|w| *w != dragged).unwrap();
+            let target_leaf = *t.tree.leaves.get(&target_win).unwrap();
+            t.apply_drop(
+                dragged,
+                DropZone::SplitLeaf {
+                    leaf: target_leaf,
+                    side,
+                },
+            );
+            assert_wellformed(&t);
+            assert_eq!(t.compute(a).len(), 4, "all four windows still present");
         }
     }
 }
