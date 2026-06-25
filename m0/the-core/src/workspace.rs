@@ -208,7 +208,14 @@ impl TheCore {
     /// nothing for a snap-back), then re-arrange so the window lands in its tile.
     /// The grab free-positioned the window in the `Space` while dragging, so its
     /// configure-cache entry is invalidated to force the re-map even on a snap-back.
-    /// Driven by [`DragTileGrab`](crate::grabs::DragTileGrab).
+    /// Driven by [`DragTileGrab::unset`](crate::grabs::DragTileGrab) so it runs on
+    /// both a normal drop and a cancelled drag (e.g. a workspace switch mid-drag) —
+    /// the window is never left floated.
+    ///
+    /// Deliberately does NOT refresh pointer focus: it's invoked from inside the
+    /// grab's teardown, where a synthetic `pointer.motion` would re-enter the (still
+    /// being torn down) grab's `motion` and re-float the window. The caller refreshes
+    /// focus after the grab is fully gone.
     pub fn end_drag_tile(&mut self, window: &Window, pos: Point<f64, Logical>) {
         let dragged = layout::window_state(window).map(|s| s.id);
         self.with_layout(|layout, space, area| {
@@ -219,7 +226,6 @@ impl TheCore {
             layout.arrange(space, area);
         });
         self.queue_redraw();
-        self.refresh_pointer_focus();
     }
 
     /// Cancel any in-flight interactive pointer grab (move/resize). `unset_grab`
@@ -239,7 +245,7 @@ impl TheCore {
     /// Re-evaluate what surface the pointer is over at its current location and
     /// deliver a synthetic motion, so a stationary cursor's focus stays correct
     /// after windows move/hide (workspace switch, layout change).
-    fn refresh_pointer_focus(&mut self) {
+    pub(crate) fn refresh_pointer_focus(&mut self) {
         if let Some(pointer) = self.seat.get_pointer() {
             let location = pointer.current_location();
             let under = self.surface_under(location);

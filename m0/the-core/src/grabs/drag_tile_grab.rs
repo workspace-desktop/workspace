@@ -71,9 +71,11 @@ impl PointerGrab<TheCore> for DragTileGrab {
     ) {
         handle.button(data, event);
         if !handle.current_pressed().contains(&BTN_LEFT) {
-            // Dropped: apply the drop zone (or snap back), then release the grab.
-            data.end_drag_tile(&self.window, self.last_location);
+            // Release the grab; the drop teardown runs in `unset` (so it also runs
+            // on a cancelled drag). Only after the grab is gone do we refresh pointer
+            // focus — doing it inside the teardown would re-enter this grab's motion.
             handle.unset_grab(self, data, event.serial, event.time, true);
+            data.refresh_pointer_focus();
         }
     }
 
@@ -166,5 +168,10 @@ impl PointerGrab<TheCore> for DragTileGrab {
         &self.start_data
     }
 
-    fn unset(&mut self, _data: &mut TheCore) {}
+    fn unset(&mut self, data: &mut TheCore) {
+        // Runs on a normal release AND a programmatic cancel (e.g. a workspace
+        // switch mid-drag), so a tiled window is never left floated where the last
+        // motion put it: apply the drop zone under the cursor or snap it back.
+        data.end_drag_tile(&self.window, self.last_location);
+    }
 }
