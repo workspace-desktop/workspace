@@ -35,6 +35,10 @@ impl PointerGrab<TheCore> for MoveSurfaceGrab {
         let new_location = self.initial_window_location.to_f64() + delta;
         data.space
             .map_element(self.window.clone(), new_location.to_i32_round(), true);
+
+        // The dragged window moved without a client commit: repaint so the drag
+        // is visible under the on-demand redraw scheme.
+        data.queue_redraw();
     }
 
     fn relative_motion(

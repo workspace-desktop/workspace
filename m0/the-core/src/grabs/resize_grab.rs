@@ -140,6 +140,11 @@ impl PointerGrab<TheCore> for ResizeSurfaceGrab {
         });
 
         xdg.send_pending_configure();
+
+        // The client repaints on the configure above (which queues a redraw via
+        // commit), but queue here too so the resize is visible promptly under the
+        // on-demand redraw scheme.
+        data.queue_redraw();
     }
 
     fn relative_motion(
@@ -163,23 +168,11 @@ impl PointerGrab<TheCore> for ResizeSurfaceGrab {
         // BTN_LEFT from linux/input-event-codes.h.
         const BTN_LEFT: u32 = 0x110;
         if !handle.current_pressed().contains(&BTN_LEFT) {
-            // No more buttons are pressed, release the grab.
+            // No more buttons are pressed, release the grab. The resize teardown
+            // (clear Resizing, send the final configure, record WaitingForLastCommit)
+            // lives in `unset` so it runs here AND when the grab is cancelled
+            // programmatically (e.g. a workspace switch mid-resize).
             handle.unset_grab(self, data, event.serial, event.time, true);
-
-            let xdg = self.window.toplevel().unwrap();
-            xdg.with_pending_state(|state| {
-                state.states.unset(xdg_toplevel::State::Resizing);
-                state.size = Some(self.last_window_size);
-            });
-
-            xdg.send_pending_configure();
-
-            ResizeSurfaceState::with(xdg.wl_surface(), |state| {
-                *state = ResizeSurfaceState::WaitingForLastCommit {
-                    edges: self.edges,
-                    initial_rect: self.initial_rect,
-                };
-            });
         }
     }
 
@@ -272,7 +265,25 @@ impl PointerGrab<TheCore> for ResizeSurfaceGrab {
         &self.start_data
     }
 
-    fn unset(&mut self, _data: &mut TheCore) {}
+    fn unset(&mut self, _data: &mut TheCore) {
+        // Finish the resize on BOTH the normal button-release path and a
+        // programmatic unset_grab (e.g. cancelling on a workspace switch), so the
+        // client is never left stuck in xdg_toplevel::State::Resizing.
+        let Some(xdg) = self.window.toplevel() else {
+            return;
+        };
+        xdg.with_pending_state(|state| {
+            state.states.unset(xdg_toplevel::State::Resizing);
+            state.size = Some(self.last_window_size);
+        });
+        xdg.send_pending_configure();
+        ResizeSurfaceState::with(xdg.wl_surface(), |state| {
+            *state = ResizeSurfaceState::WaitingForLastCommit {
+                edges: self.edges,
+                initial_rect: self.initial_rect,
+            };
+        });
+    }
 }
 
 /// State of the resize operation, stored on the `WlSurface` and accessed via

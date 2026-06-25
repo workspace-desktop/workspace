@@ -1,0 +1,113 @@
+//! Floating layout — today's behaviour, behind the [`Layout`] trait.
+//!
+//! This is a pure refactor: it holds no extra state (the `Space` *is* the floating
+//! model), and every method reproduces what the compositor did directly before the
+//! trait existed:
+//!
+//! - [`map_new`](Floating::map_new) == the old `handlers::new_toplevel`: advertise
+//!   the non-exclusive area as the toplevel `bounds`, then `map_element` at the
+//!   area's origin.
+//! - [`arrange`](Floating::arrange) is a no-op — floating clients own their
+//!   geometry.
+//! - [`forget`](Floating::forget) is a no-op — the caller already unmaps from the
+//!   `Space` (and reaps stashes) exactly as `toplevel_destroyed` did before.
+//! - Move/resize keep flowing through the existing xdg `move_request`/
+//!   `resize_request` grabs; [`pointer_action`](Floating::pointer_action) just
+//!   resolves the window under the cursor so the input seam can exist without
+//!   changing observable behaviour.
+
+use smithay::desktop::{Space, Window};
+use smithay::utils::{Logical, Point, Rectangle};
+
+use super::{DropZone, Layout, LayoutArea, LayoutSnapshot, Placement, PointerAction};
+
+/// Today's behaviour behind the trait. Zero-sized; the `Space` is the model.
+#[derive(Default)]
+pub struct Floating;
+
+impl Layout for Floating {
+    fn name(&self) -> &'static str {
+        "floating"
+    }
+
+    fn map_new(&mut self, space: &mut Space<Window>, area: LayoutArea, window: Window) {
+        // Bit-for-bit the old new_toplevel: advertise the non-exclusive area as
+        // bounds (so the window does not overlap the bar) and map at its origin.
+        if let Some(toplevel) = window.toplevel() {
+            toplevel.with_pending_state(|state| {
+                state.bounds = Some(area.rect.size);
+            });
+        }
+        space.map_element(window, area.rect.loc, false);
+    }
+
+    fn forget(&mut self, _window: &Window) {
+        // The Space unmap (and inactive-workspace stash reaping) is done by the
+        // caller — see TheCore::remove_window — exactly as before.
+    }
+
+    fn arrange(&mut self, _space: &mut Space<Window>, _area: LayoutArea) {
+        // Floating windows are user-positioned; nothing to recompute.
+    }
+
+    fn pointer_action(
+        &mut self,
+        space: &Space<Window>,
+        _area: LayoutArea,
+        pos: Point<f64, Logical>,
+    ) -> PointerAction {
+        // Floating move/resize is client-initiated (xdg move_request /
+        // resize_request → the existing grabs), so we only resolve the window
+        // under the cursor here. The caller decides whether to act on it; today it
+        // does not, preserving behaviour.
+        match space.element_under(pos) {
+            Some((window, _loc)) => PointerAction::Move {
+                window: window.clone(),
+            },
+            None => PointerAction::None,
+        }
+    }
+
+    fn drop_target(
+        &self,
+        _space: &Space<Window>,
+        _area: LayoutArea,
+        _pos: Point<f64, Logical>,
+    ) -> Option<(DropZone, Rectangle<i32, Logical>)> {
+        // No drop zones when floating.
+        None
+    }
+
+    fn drag_end(
+        &mut self,
+        _space: &mut Space<Window>,
+        _area: LayoutArea,
+        _window: &Window,
+        _pos: Point<f64, Logical>,
+    ) {
+        // The window was already positioned live by MoveSurfaceGrab; leave it where
+        // it was dropped (today's behaviour).
+    }
+
+    fn resize_gutter(
+        &mut self,
+        _area: LayoutArea,
+        _gutter: super::NodeId,
+        _pos: Point<f64, Logical>,
+    ) {
+        // No gutters in a floating layout.
+    }
+
+    fn snapshot(&self, space: &Space<Window>) -> LayoutSnapshot {
+        let items = space
+            .elements()
+            .filter_map(|w| {
+                let id = super::window_state(w)?.id;
+                let loc = space.element_location(w).unwrap_or_default();
+                let geo = Rectangle::new(loc, w.geometry().size);
+                Some((id, geo, Placement::Floating))
+            })
+            .collect();
+        LayoutSnapshot { items }
+    }
+}

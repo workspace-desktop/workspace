@@ -29,7 +29,24 @@ impl TheCore {
             return;
         }
 
-        // Stash the current active workspace's windows with their locations.
+        // Cancel any in-flight pointer grab (interactive move/resize). Otherwise
+        // the grab keeps map_element'ing the dragged window on the next motion and
+        // it would "follow" the pointer into the new workspace. unset_grab runs the
+        // grab's `unset` and clears pointer focus; the dragged window is already in
+        // `space`, so the stash loop below captures it normally. get_pointer()
+        // returns a cheap Arc-backed clone, so holding it across unset_grab(self,..)
+        // does not conflict with the &mut self borrow.
+        if let Some(pointer) = self.seat.get_pointer() {
+            if pointer.is_grabbed() {
+                let serial = SERIAL_COUNTER.next_serial();
+                let time = self.start_time.elapsed().as_millis() as u32;
+                pointer.unset_grab(self, serial, time);
+            }
+        }
+
+        // Stash the current active workspace's windows with their locations into
+        // its Workspace. The active workspace keeps its windows in `space`; an
+        // inactive one keeps them in `stashed`.
         let windows: Vec<Window> = self.space.elements().cloned().collect();
         let current: Vec<(Window, Point<i32, Logical>)> = windows
             .into_iter()
@@ -39,24 +56,54 @@ impl TheCore {
             })
             .collect();
         for (w, _) in &current {
+            // Deactivate while stashed so a client that repaints off-screen does
+            // not render itself focused (set_focus does not touch
+            // xdg_toplevel.activated). Mirrors input.rs click-to-focus.
+            w.set_activated(false);
+            if let Some(t) = w.toplevel() {
+                t.send_pending_configure();
+            }
             self.space.unmap_elem(w);
         }
-        self.stash[self.active_workspace] = current;
+        self.workspaces[self.active_workspace].stashed = current;
 
         // Restore the target workspace's windows at their previous locations,
         // skipping any that died while stashed (belt-and-suspenders alongside
         // toplevel_destroyed reaping).
-        let restore = std::mem::take(&mut self.stash[target]);
+        let restore = std::mem::take(&mut self.workspaces[target].stashed);
         for (w, loc) in restore {
             if w.alive() {
                 self.space.map_element(w, loc, false);
             }
         }
 
-        // Keyboard focus may have pointed at a now-unmapped window; clear it.
+        // Let the target workspace's layout reflow on entry. Floating's arrange is
+        // a no-op (clients own their geometry), so this is behaviour-neutral today;
+        // tiling/rows modes re-flow here in later phases.
+        self.active_workspace = target;
+        self.with_layout(|layout, space, area| layout.arrange(space, area));
+
+        // Activate the topmost restored window (space.elements() yields
+        // back-to-front z-order, so the last element is on top) and give it
+        // keyboard focus; configure the rest inactive. Mirrors input.rs
+        // click-to-focus. When the target workspace is empty, `top` is None and
+        // focus is set to None — preserving the old clear-on-empty behaviour.
+        // Clone `top` + the focus surface up front so the &mut self in
+        // keyboard.set_focus does not conflict with borrowing self.space.
+        let top = self.space.elements().last().cloned();
         let serial = SERIAL_COUNTER.next_serial();
+        for w in self.space.elements() {
+            w.set_activated(Some(w) == top.as_ref());
+            if let Some(t) = w.toplevel() {
+                t.send_pending_configure();
+            }
+        }
         if let Some(keyboard) = self.seat.get_keyboard() {
-            keyboard.set_focus(self, Option::<WlSurface>::None, serial);
+            let focus = top
+                .as_ref()
+                .and_then(|w| w.toplevel())
+                .map(|t| t.wl_surface().clone());
+            keyboard.set_focus(self, focus, serial);
         }
 
         // The pointer may still target a now-hidden surface; re-evaluate what it
@@ -78,7 +125,10 @@ impl TheCore {
             pointer.frame(self);
         }
 
-        self.active_workspace = target;
+        // The visible window set changed (stash swapped) without any client
+        // commit: schedule a repaint under the on-demand redraw scheme.
+        self.queue_redraw();
+
         self.shared.set_active(target as u32);
         tracing::info!(active = target, "workspace activated");
 
@@ -98,10 +148,24 @@ impl TheCore {
             .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
             .cloned();
         if let Some(window) = window {
+            // Let the active layout forget it (Floating: no-op), then unmap from the
+            // authoritative Space exactly as before.
+            self.with_layout(|layout, _space, _area| layout.forget(&window));
             self.space.unmap_elem(&window);
         }
-        for slot in &mut self.stash {
-            slot.retain(|(w, _)| w.toplevel().is_some_and(|t| t.wl_surface() != surface));
+        // Reap from every inactive workspace's stash too (Space::refresh only reaps
+        // the active space — M0.6 stashed-window reaping). Each reaped window is
+        // forgotten by ITS workspace's layout first, so a non-floating layout
+        // doesn't retain dead per-window state.
+        for ws in &mut self.workspaces {
+            let stashed = std::mem::take(&mut ws.stashed);
+            for (w, loc) in stashed {
+                if w.toplevel().is_some_and(|t| t.wl_surface() == surface) {
+                    ws.layout.forget(&w);
+                } else {
+                    ws.stashed.push((w, loc));
+                }
+            }
         }
     }
 }

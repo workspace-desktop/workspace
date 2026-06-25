@@ -7,7 +7,7 @@
 //! so the bar will appear here once layer-shell is wired in M0.2 — no change to
 //! this file is needed for that.
 
-use std::time::Duration;
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use smithay::{
     backend::{
@@ -17,24 +17,40 @@ use smithay::{
         },
         winit::{self, WinitEvent},
     },
+    desktop::space::render_output,
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::calloop::EventLoop,
-    utils::{Rectangle, Transform},
+    utils::Transform,
 };
 
 use crate::{CalloopData, TheCore};
 
 pub fn init_winit(
-    event_loop: &mut EventLoop<CalloopData>,
+    event_loop: &mut EventLoop<'static, CalloopData>,
     data: &mut CalloopData,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let display_handle = &mut data.display_handle;
     let state = &mut data.state;
 
-    let (mut backend, winit) = winit::init::<GlesRenderer>()?;
+    let (backend, winit) = winit::init::<GlesRenderer>()?;
+    // The backend owns the nested window. It is shared (single calloop thread, so
+    // `Rc<RefCell>` is sound and the borrows never overlap) between the winit
+    // event source — which borrows it mutably to render each frame — and the
+    // `winit_redraw` callback below, which borrows it briefly to ask the window
+    // for a redraw. The public smithay API only exposes `&WinitWindow` (no owned
+    // `Arc`), and winit's `Window` is not `Clone`, so sharing the whole backend is
+    // the way to reach `request_redraw()` from the detached redraw Timer.
+    let backend = Rc::new(RefCell::new(backend));
+
+    // Install the type-erased "ask the window to redraw" callback that
+    // `TheCore::queue_redraw` drives through the Timer.
+    let redraw_backend = Rc::clone(&backend);
+    state.winit_redraw = Some(Rc::new(move || {
+        redraw_backend.borrow().window().request_redraw();
+    }));
 
     let mode = Mode {
-        size: backend.window_size(),
+        size: backend.borrow().window_size(),
         refresh: 60_000,
     };
 
@@ -60,6 +76,12 @@ pub fn init_winit(
 
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
 
+    // Becomes true after the first `bind()`. Until then the EGL surface has never
+    // been made current, so querying its buffer age returns BAD_SURFACE (logged at
+    // ERROR by smithay even though we swallow the value) — so skip the query on the
+    // first frame and pass age 0 (full repaint), which is correct anyway.
+    let mut bound_once = false;
+
     event_loop
         .handle()
         .insert_source(winit, move |event, _, data| {
@@ -79,54 +101,74 @@ pub fn init_winit(
                     );
                     // Re-arrange layer surfaces (exclusive zones) for the new size.
                     smithay::desktop::layer_map_for_output(&output).arrange();
+                    // The output geometry changed: repaint at the next frame.
+                    state.queue_redraw();
                 }
                 WinitEvent::Input(event) => state.process_input_event(event),
                 WinitEvent::Redraw => {
-                    let size = backend.window_size();
-                    let damage = Rectangle::from_size(size);
+                    // Clear the gate BEFORE rendering so the next damage source
+                    // (the calloop loop is single-threaded, so it can only be a
+                    // *later* dispatch) re-arms the Timer cleanly for the next frame.
+                    state.redraw_queued = false;
 
-                    {
+                    let mut backend = backend.borrow_mut();
+                    // buffer_age feeds the damage tracker so it can reuse the
+                    // previous buffer's contents (only meaningful once bound — see
+                    // `bound_once`). On the very first frame pass 0 (full repaint).
+                    let age = if bound_once {
+                        backend.buffer_age().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let render_result = {
                         let (renderer, mut framebuffer) = backend.bind().unwrap();
-                        smithay::desktop::space::render_output::<
-                            _,
-                            WaylandSurfaceRenderElement<GlesRenderer>,
-                            _,
-                            _,
-                        >(
+                        bound_once = true;
+                        render_output::<_, WaylandSurfaceRenderElement<GlesRenderer>, _, _>(
                             &output,
                             renderer,
                             &mut framebuffer,
                             1.0,
-                            0,
+                            age,
                             [&state.space],
                             &[],
                             &mut damage_tracker,
                             [0.1, 0.1, 0.1, 1.0],
                         )
-                        .unwrap();
-                    }
-                    backend.submit(Some(&[damage])).unwrap();
+                        .unwrap()
+                    };
 
-                    // Tell clients we drew their frame, so they animate/continue.
-                    // Both app windows AND layer surfaces (the bar) need frame
-                    // callbacks — GTK4 paces its render loop on them.
-                    let now = state.start_time.elapsed();
-                    state.space.elements().for_each(|window| {
-                        window.send_frame(&output, now, Some(Duration::ZERO), |_, _| {
-                            Some(output.clone())
-                        })
-                    });
-                    for layer in smithay::desktop::layer_map_for_output(&output).layers() {
-                        layer.send_frame(&output, now, Some(Duration::ZERO), |_, _| {
-                            Some(output.clone())
+                    // `damage == None` means the OutputDamageTracker found nothing
+                    // to repaint (RenderOutputResult::skipped): don't swap buffers
+                    // and don't send frame callbacks — a client that did not commit
+                    // gets no callback, which is exactly the desired idle behaviour.
+                    if let Some(damage) = render_result.damage {
+                        backend.submit(Some(damage)).unwrap();
+
+                        // Tell clients we drew their frame, so they animate/continue.
+                        // Both app windows AND layer surfaces (the bar) need frame
+                        // callbacks — GTK4 paces its render loop on them.
+                        let now = state.start_time.elapsed();
+                        state.space.elements().for_each(|window| {
+                            window.send_frame(&output, now, Some(Duration::ZERO), |_, _| {
+                                Some(output.clone())
+                            })
                         });
+                        for layer in smithay::desktop::layer_map_for_output(&output).layers() {
+                            layer.send_frame(&output, now, Some(Duration::ZERO), |_, _| {
+                                Some(output.clone())
+                            });
+                        }
                     }
+                    drop(backend);
 
                     state.space.refresh();
                     state.popups.cleanup();
                     let _ = display.flush_clients();
 
-                    backend.window().request_redraw();
+                    // NO unconditional request_redraw here (that was the busy loop).
+                    // Damage that arrives later (a future dispatch — the loop is
+                    // single-threaded, so nothing runs *during* this render) calls
+                    // queue_redraw() and arms the next Timer on its own.
                 }
                 WinitEvent::CloseRequested => {
                     state.loop_signal.stop();
@@ -134,6 +176,9 @@ pub fn init_winit(
                 _ => (),
             }
         })?;
+
+    // Kick the first frame so the initial output (and any early clients) paints.
+    data.state.queue_redraw();
 
     Ok(())
 }

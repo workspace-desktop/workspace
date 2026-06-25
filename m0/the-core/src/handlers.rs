@@ -89,6 +89,11 @@ impl CompositorHandler for TheCore {
         handle_commit(&mut self.popups, &self.space, surface);
         resize_grab::handle_commit(&mut self.space, surface);
         self.handle_layer_commit(surface);
+
+        // A client committed new content => damage to paint. On-demand redraw:
+        // no commit, no frame (the damage tracker may still find nothing and skip
+        // the swap, e.g. a sync-subsurface-only commit).
+        self.queue_redraw();
     }
 }
 
@@ -118,17 +123,20 @@ impl XdgShellHandler for TheCore {
         let window = Window::new_wayland_window(surface);
         // Place the new window inside the area not claimed by exclusive layer
         // surfaces (the bar), and advertise that area as its bounds, so it does
-        // not overlap the bar (acceptance criterion 3).
+        // not overlap the bar (acceptance criterion 3). The Floating layout's
+        // `map_new` reproduces exactly the old direct bounds + map_element.
         let geo = self.non_exclusive_geometry();
-        window.toplevel().unwrap().with_pending_state(|state| {
-            state.bounds = Some(geo.size);
-        });
+        // Mint the stable WinId + per-window state on the toplevel surface's
+        // UserDataMap (same with_states/RefCell mechanism as resize_grab.rs).
+        let id = self.win_ids.mint();
+        crate::layout::init_window_state(&window, id, geo);
         tracing::info!(
             at = ?geo.loc,
             size = ?geo.size,
+            win = id,
             "placing window in the non-exclusive zone"
         );
-        self.space.map_element(window, geo.loc, false);
+        self.with_layout(|layout, space, area| layout.map_new(space, area, window));
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
@@ -288,7 +296,7 @@ impl TheCore {
 
     /// The (first) output's area not covered by exclusive layer surfaces, in
     /// global logical coordinates. Falls back to a default if there is no output.
-    fn non_exclusive_geometry(&self) -> Rectangle<i32, Logical> {
+    pub(crate) fn non_exclusive_geometry(&self) -> Rectangle<i32, Logical> {
         self.space
             .outputs()
             .next()
@@ -330,6 +338,9 @@ impl WlrLayerShellHandler for TheCore {
         if let Err(err) = map.map_layer(&LayerSurface::new(surface, namespace)) {
             tracing::warn!(?err, "failed to map layer surface");
         }
+        drop(map);
+        // A new anchored surface (e.g. the bar) changes the scene: repaint.
+        self.queue_redraw();
     }
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
@@ -343,6 +354,8 @@ impl WlrLayerShellHandler for TheCore {
         }) {
             map.unmap_layer(&layer);
         }
+        // An anchored surface went away: repaint to fill where it was.
+        self.queue_redraw();
     }
 }
 

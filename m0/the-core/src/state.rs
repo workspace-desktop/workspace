@@ -4,7 +4,7 @@
 //! Smithay protocol-state objects, the desktop [`Space`] (where windows live), the
 //! seat, and the listening Wayland socket.
 
-use std::{ffi::OsString, sync::Arc};
+use std::{ffi::OsString, rc::Rc, sync::Arc, time::Duration};
 
 use smithay::{
     desktop::{
@@ -16,7 +16,8 @@ use smithay::{
         calloop::{
             channel::{channel, Event},
             generic::Generic,
-            EventLoop, Interest, LoopSignal, Mode, PostAction,
+            timer::{TimeoutAction, Timer},
+            EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction,
         },
         wayland_server::{
             backend::{ClientData, ClientId, DisconnectReason},
@@ -40,6 +41,7 @@ use smithay::{
 use zbus::blocking::Connection;
 
 use crate::bus::{self, DbusCmd, SharedState};
+use crate::layout::{Layout, LayoutArea, WinIdAllocator, Workspace};
 use crate::workspace::WORKSPACE_COUNT;
 use crate::CalloopData;
 
@@ -50,16 +52,36 @@ pub struct TheCore {
     pub display_handle: DisplayHandle,
 
     /// Desktop helper for the **active** workspace: its windows (and the output)
-    /// are mapped onto this plane. Inactive workspaces' windows live in [`Self::stash`].
+    /// are mapped onto this plane. Inactive workspaces' windows live in their
+    /// [`Workspace::stashed`](crate::layout::Workspace::stashed).
     pub space: Space<Window>,
     pub loop_signal: LoopSignal,
+
+    /// True once damage exists and a frame is owed; cleared at the top of the
+    /// [`WinitEvent::Redraw`](crate::winit) handler. When false the winit backend
+    /// idles (no busy-loop redraw). See [`Self::queue_redraw`].
+    pub redraw_queued: bool,
+    /// Handle used to arm the one-shot redraw [`Timer`] from `commit()` (and the
+    /// other damage sources) without re-entering the winit event source.
+    pub loop_handle: LoopHandle<'static, CalloopData>,
+    /// Type-erased "ask the nested winit window to redraw" callback, installed by
+    /// [`init_winit`](crate::winit::init_winit). `None` until the backend is up
+    /// (e.g. in the bus-probe / tests, which never start winit), so
+    /// [`Self::queue_redraw`] is a harmless no-op there. `Rc`-backed: shared with
+    /// the winit source, both run on the single calloop thread.
+    pub winit_redraw: Option<Rc<dyn Fn()>>,
 
     // Minimal in-memory workspace state (no dynamic-workspace policy in M0).
     /// Index of the active workspace (`0..WORKSPACE_COUNT`).
     pub active_workspace: usize,
-    /// Windows of the inactive workspaces, with their last location. Indexed by
-    /// workspace; the active workspace's slot is empty (its windows are in `space`).
-    pub stash: Vec<Vec<(Window, Point<i32, Logical>)>>,
+    /// The fixed set of workspaces. Each owns its placement [`Layout`] and, while
+    /// inactive, its stashed windows; the ACTIVE workspace keeps its windows in
+    /// [`Self::space`] instead (so the `Space` stays authoritative for what is on
+    /// screen). Indexed by workspace.
+    pub workspaces: Vec<Workspace>,
+    /// Monotonic allocator for the stable [`WinId`](crate::layout::WinId) minted
+    /// at `new_toplevel`.
+    pub win_ids: WinIdAllocator,
     /// Lock-free snapshot the bus thread reads (active workspace, workspace ids).
     pub shared: Arc<SharedState>,
     /// Live connection to the session bus, used to emit signals (e.g. `ActiveChanged`).
@@ -80,9 +102,12 @@ pub struct TheCore {
 }
 
 impl TheCore {
-    pub fn new(event_loop: &mut EventLoop<CalloopData>, display: Display<Self>) -> Self {
+    pub fn new(event_loop: &mut EventLoop<'static, CalloopData>, display: Display<Self>) -> Self {
         let start_time = std::time::Instant::now();
         let dh = display.handle();
+        // Captured before `event_loop` is borrowed for the socket/bus sources; the
+        // redraw Timer is armed through this from commit() and friends.
+        let loop_handle = event_loop.handle();
 
         let compositor_state = CompositorState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
@@ -104,9 +129,12 @@ impl TheCore {
         let loop_signal = event_loop.get_signal();
 
         // Minimal workspace state: WORKSPACE_COUNT workspaces, ids 0..N, active 0.
+        // Each defaults to a Floating layout (today's behaviour).
         let workspace_ids: Vec<u32> = (0..WORKSPACE_COUNT as u32).collect();
         let shared = SharedState::new(0, workspace_ids);
-        let stash = (0..WORKSPACE_COUNT).map(|_| Vec::new()).collect();
+        let workspaces = (0..WORKSPACE_COUNT)
+            .map(|_| Workspace::new_floating())
+            .collect();
 
         // Start the Shell Bus and bridge it onto this calloop loop. Bus method
         // calls arrive as DbusCmd on the channel and are applied here, on the
@@ -118,8 +146,12 @@ impl TheCore {
             display_handle: dh,
             space,
             loop_signal,
+            redraw_queued: false,
+            loop_handle,
+            winit_redraw: None,
             active_workspace: 0,
-            stash,
+            workspaces,
+            win_ids: WinIdAllocator::default(),
             shared,
             dbus_conn,
             socket_name,
@@ -139,7 +171,7 @@ impl TheCore {
     /// the event loop. Returns the live connection (for emitting signals), or
     /// `None` if no session bus is available (the compositor still runs).
     fn init_shell_bus(
-        event_loop: &mut EventLoop<CalloopData>,
+        event_loop: &mut EventLoop<'static, CalloopData>,
         shared: Arc<SharedState>,
     ) -> Option<Connection> {
         let (cmd_tx, cmd_channel) = channel::<DbusCmd>();
@@ -173,7 +205,7 @@ impl TheCore {
     /// callback; client requests are dispatched from the display source.
     fn init_wayland_listener(
         display: Display<TheCore>,
-        event_loop: &mut EventLoop<CalloopData>,
+        event_loop: &mut EventLoop<'static, CalloopData>,
     ) -> OsString {
         let listening_socket = ListeningSocketSource::new_auto().unwrap();
         let socket_name = listening_socket.socket_name().to_os_string();
@@ -265,7 +297,93 @@ impl TheCore {
             .or_else(|| layers.layer_under(WlrLayer::Background, pos - output_geo.loc.to_f64()))
             .and_then(&layer_surface_under)
     }
+
+    /// The bounded area the active layout may use this frame: the non-exclusive
+    /// zone (output minus the bar) with a zero scroll offset (static layouts).
+    pub fn area(&self) -> LayoutArea {
+        LayoutArea {
+            rect: self.non_exclusive_geometry(),
+            scroll: (0.0, 0.0).into(),
+        }
+    }
+
+    /// Borrow-safe access to the ACTIVE workspace's layout.
+    ///
+    /// The layout and [`Self::space`] cannot both be borrowed mutably at once
+    /// (they are sibling fields, but the trait methods need `&mut Space`), so we
+    /// take the boxed layout out, run `f` with `&mut self.space`, then put it back.
+    /// A drop guard restores the real layout even if `f` panics — otherwise
+    /// unwinding would leave the zero-sized placeholder `Floating` in its place and
+    /// silently lose the workspace's layout state.
+    pub fn with_layout<R>(
+        &mut self,
+        f: impl FnOnce(&mut dyn Layout, &mut Space<Window>, LayoutArea) -> R,
+    ) -> R {
+        let area = self.area();
+        let idx = self.active_workspace;
+
+        // Disjoint field borrows: the guard owns the layout slot, `f` gets the space.
+        let space = &mut self.space;
+        let slot = &mut self.workspaces[idx].layout;
+
+        /// Restores the taken layout into its slot on drop (normal return or panic).
+        struct Restore<'a> {
+            slot: &'a mut Box<dyn Layout>,
+            layout: Option<Box<dyn Layout>>,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                if let Some(layout) = self.layout.take() {
+                    *self.slot = layout;
+                }
+            }
+        }
+
+        let taken = std::mem::replace(slot, Box::new(crate::layout::floating::Floating));
+        let mut guard = Restore {
+            slot,
+            layout: Some(taken),
+        };
+        let layout = guard.layout.as_deref_mut().expect("layout taken above");
+        f(layout, space, area)
+    }
+
+    /// Turn "damage exists" into "exactly one upcoming [`WinitEvent::Redraw`]".
+    ///
+    /// Called from every on-screen damage source (client commit, resize, the
+    /// move/resize grabs, workspace switch, layer (un)map). Idempotent: if a
+    /// redraw is already armed it returns; otherwise it arms a one-shot ~60 Hz
+    /// [`Timer`] that asks the nested winit window to redraw once. When nothing is
+    /// queued the backend idles (this is what kills the old busy-loop). A no-op
+    /// before the winit backend is up (probe/tests).
+    pub fn queue_redraw(&mut self) {
+        if self.winit_redraw.is_none() || self.redraw_queued {
+            return;
+        }
+        self.redraw_queued = true;
+
+        let timer = Timer::from_duration(FRAME_INTERVAL);
+        if let Err(err) = self
+            .loop_handle
+            .insert_source(timer, move |_deadline, _, data| {
+                if let Some(request_redraw) = &data.state.winit_redraw {
+                    request_redraw();
+                }
+                TimeoutAction::Drop // one-shot
+            })
+        {
+            // If the Timer can't be inserted, re-open the gate so a later
+            // queue_redraw() retries — otherwise redraw_queued stays stuck true and
+            // the compositor would never repaint again.
+            tracing::error!(%err, "failed to schedule a redraw");
+            self.redraw_queued = false;
+        }
+    }
 }
+
+/// One frame at ~60 Hz. The redraw [`Timer`] coalesces all damage accrued within
+/// a frame into a single [`WinitEvent::Redraw`](crate::winit).
+const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
 /// Per-client data. Smithay requires the compositor's per-client state to be
 /// reachable via [`ClientData`].
