@@ -865,11 +865,13 @@ impl Tiled {
         if self.strategy != TilingStrategy::Bsp {
             return None;
         }
+        let p = pos.to_i32_round();
         let computed = self.compute(area);
         if computed.is_empty() {
-            return Some((DropZone::IntoEmpty, area));
+            // Only a release INSIDE the empty workspace seeds it; a drop outside the
+            // work area is ignored (snap back), not captured.
+            return area.contains(p).then_some((DropZone::IntoEmpty, area));
         }
-        let p = pos.to_i32_round();
         let (win, rect) = computed.iter().find(|(_, r)| r.contains(p))?;
         let leaf = *self.tree.leaves.get(win)?;
         Some(classify_zone(leaf, *rect, p))
@@ -1816,13 +1818,16 @@ mod tests {
     }
 
     #[test]
-    fn empty_tree_drop_is_into_empty() {
+    fn empty_tree_drop_is_into_empty_only_inside_the_area() {
         let t = Tiled::new();
-        let (zone, prev) = t
-            .classify_drop(area(1000, 800), Point::from((500.0, 400.0)))
-            .unwrap();
+        let a = area(1000, 800);
+        // Inside → IntoEmpty.
+        let (zone, prev) = t.classify_drop(a, Point::from((500.0, 400.0))).unwrap();
         assert!(matches!(zone, DropZone::IntoEmpty));
-        assert_eq!(prev, area(1000, 800));
+        assert_eq!(prev, a);
+        // Outside the work area → no drop (released off-screen, snap back/ignore).
+        assert!(t.classify_drop(a, Point::from((1500.0, 400.0))).is_none());
+        assert!(t.classify_drop(a, Point::from((-20.0, 400.0))).is_none());
     }
 
     #[test]
