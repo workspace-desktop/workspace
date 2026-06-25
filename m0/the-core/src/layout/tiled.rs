@@ -682,6 +682,11 @@ impl Tiled {
             TilingStrategy::Dwindle => fib(area, &ids, MFACT, true),
             TilingStrategy::Bsp => unreachable!("handled above"),
         };
+        // Monocle stacks windows that each fill the WHOLE work area — no inter-tile
+        // gap applies (they don't sit beside each other), so return them as-is.
+        if self.strategy == TilingStrategy::Monocle {
+            return raw;
+        }
         raw.into_iter()
             .map(|(id, r)| {
                 // Gap each tile, but never drop one: on a degenerate (overcrowded)
@@ -1429,11 +1434,18 @@ mod tests {
     }
 
     #[test]
-    fn monocle_compute_keeps_every_window() {
+    fn monocle_compute_fills_the_whole_area_with_no_gap() {
         let mut t = tiled_with(3);
         t.strategy = TilingStrategy::Monocle;
-        let r = t.compute(area(800, 600));
+        let a = area(800, 600);
+        let r = t.compute(a);
         assert_eq!(r.len(), 3, "monocle still tracks every window");
+        // The contract is "every window fills the work area" — compute must NOT
+        // shrink them with the inter-tile gap inset (regression: Macroscope High).
+        assert!(
+            r.iter().all(|(_, rect)| *rect == a),
+            "monocle windows must fill the whole work area, got {r:?}"
+        );
     }
 
     #[test]
