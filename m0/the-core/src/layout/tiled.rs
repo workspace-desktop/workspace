@@ -404,6 +404,14 @@ impl Tree {
             Side::Left | Side::Top => vec![new_leaf, target],
             _ => vec![target, new_leaf],
         };
+
+        // Resolve target's parent BEFORE inserting the new split. `parent_of` scans
+        // every node, so if the split (which already lists `target` as a child) were
+        // in `nodes` first, the scan could return the split itself — splicing it into
+        // its own children (a cycle) or skipping the root promotion. Same ordering
+        // discipline as `insert`.
+        let parent = self.parent_of(target);
+
         let split = self.mint();
         self.nodes.insert(
             split,
@@ -414,7 +422,7 @@ impl Tree {
             },
         );
 
-        match self.parent_of(target) {
+        match parent {
             Some((parent, idx)) => {
                 if let Some(Node::Split { children, .. }) = self.nodes.get_mut(&parent) {
                     children[idx] = split;
@@ -1744,6 +1752,7 @@ mod tests {
             }
         ));
         t.apply_drop(1, zone);
+        assert_wellformed(&t);
         let after = t.compute(a);
         assert_eq!(after.len(), 3, "still three windows after the move");
         let x = |id| after.iter().find(|(w, _)| *w == id).unwrap().1.loc.x;
@@ -1812,6 +1821,83 @@ mod tests {
                     .is_none(),
                 "{s:?} exposes no drop zones (a drag there snaps back)"
             );
+        }
+    }
+
+    /// Assert the tree is a proper tree: every node reachable from the root exactly
+    /// once (no cycles / shared subtrees), every leaf's `WinId` matching the reverse
+    /// index, and the reachable leaf count equalling the index size. Catches the
+    /// `split_leaf` ordering corruption (cycle → "reached twice"; orphan → leaf-count
+    /// mismatch) structurally, not by HashMap-iteration luck.
+    fn assert_wellformed(t: &Tiled) {
+        fn walk(tree: &Tree, id: NodeId, seen: &mut HashSet<NodeId>, leaves: &mut usize) {
+            assert!(
+                seen.insert(id),
+                "node {id} reached twice — cycle or shared subtree"
+            );
+            match tree.nodes.get(&id) {
+                Some(Node::Leaf { win }) => {
+                    *leaves += 1;
+                    assert_eq!(
+                        tree.leaves.get(win),
+                        Some(&id),
+                        "reverse index wrong for win {win}"
+                    );
+                }
+                Some(Node::Split {
+                    children, sizes, ..
+                }) => {
+                    assert_eq!(
+                        children.len(),
+                        sizes.len(),
+                        "children/sizes length mismatch"
+                    );
+                    for &c in children {
+                        walk(tree, c, seen, leaves);
+                    }
+                }
+                None => panic!("dangling node id {id}"),
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut leaves = 0;
+        if let Some(root) = t.tree.root {
+            walk(&t.tree, root, &mut seen, &mut leaves);
+        }
+        assert_eq!(
+            leaves,
+            t.tree.leaves.len(),
+            "{leaves} reachable leaves but the index holds {}",
+            t.tree.leaves.len()
+        );
+    }
+
+    #[test]
+    fn repeated_drops_keep_the_tree_wellformed() {
+        // Stress split_leaf/relocate across sides + targets; the tree must stay a
+        // valid tree and keep all four windows after every drop (regression guard
+        // for the split_leaf parent-resolution-order bug).
+        let mut t = tiled_with(4);
+        let a = area(1200, 800);
+        assert_wellformed(&t);
+        let drops = [
+            (1u64, Side::Right),
+            (4, Side::Top),
+            (2, Side::Bottom),
+            (3, Side::Left),
+        ];
+        for (dragged, side) in drops {
+            let target_win = (1..=4).find(|w| *w != dragged).unwrap();
+            let target_leaf = *t.tree.leaves.get(&target_win).unwrap();
+            t.apply_drop(
+                dragged,
+                DropZone::SplitLeaf {
+                    leaf: target_leaf,
+                    side,
+                },
+            );
+            assert_wellformed(&t);
+            assert_eq!(t.compute(a).len(), 4, "all four windows still present");
         }
     }
 }
