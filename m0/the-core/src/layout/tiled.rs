@@ -892,7 +892,16 @@ impl Tiled {
                     }
                 }
             }
-            DropZone::IntoEmpty | DropZone::Float => {}
+            DropZone::IntoEmpty => {
+                // Drop into an empty tiled workspace: insert as the first leaf. (If
+                // the dragged window is already managed — a same-workspace drag,
+                // where the tree can't be empty — this is a no-op snap-back.)
+                if !self.tree.leaves.contains_key(&dragged) {
+                    self.tree.insert(dragged, None);
+                }
+            }
+            // Float-out belongs to Mixed mode; in pure tiling it snaps back.
+            DropZone::Float => {}
         }
     }
 
@@ -1070,7 +1079,7 @@ impl Layout for Tiled {
 
     fn drag_end(
         &mut self,
-        _space: &mut Space<Window>,
+        space: &mut Space<Window>,
         area: LayoutArea,
         window: &Window,
         pos: Point<f64, Logical>,
@@ -1080,6 +1089,16 @@ impl Layout for Tiled {
         };
         if let Some((zone, _preview)) = self.classify_drop(area.rect, pos) {
             self.apply_drop(dragged, zone);
+            // relocate mints a new leaf and swap exchanges WinIds between leaves, so
+            // the windows' stored Placement::Tiled(leaf) ids would be stale — re-sync
+            // each managed window to the leaf it now occupies.
+            for window in space.elements() {
+                if let Some(id) = window_state(window).map(|s| s.id) {
+                    if let Some(&leaf) = self.tree.leaves.get(&id) {
+                        set_placement(window, Placement::Tiled(leaf));
+                    }
+                }
+            }
         }
         // No zone (or unmanaged window) → nothing changes; the caller's `arrange`
         // snaps the window back to its tile.
@@ -1804,6 +1823,17 @@ mod tests {
             .unwrap();
         assert!(matches!(zone, DropZone::IntoEmpty));
         assert_eq!(prev, area(1000, 800));
+    }
+
+    #[test]
+    fn into_empty_inserts_the_dragged_window() {
+        // A window not yet in the tree dropped onto an empty tiled workspace becomes
+        // its first leaf (not a no-op snap-back).
+        let mut t = Tiled::new();
+        t.apply_drop(7, DropZone::IntoEmpty);
+        let r = t.compute(area(1000, 800));
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].0, 7);
     }
 
     #[test]
