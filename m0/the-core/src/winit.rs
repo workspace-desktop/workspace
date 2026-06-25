@@ -76,6 +76,12 @@ pub fn init_winit(
 
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
 
+    // Becomes true after the first `bind()`. Until then the EGL surface has never
+    // been made current, so querying its buffer age returns BAD_SURFACE (logged at
+    // ERROR by smithay even though we swallow the value) — so skip the query on the
+    // first frame and pass age 0 (full repaint), which is correct anyway.
+    let mut bound_once = false;
+
     event_loop
         .handle()
         .insert_source(winit, move |event, _, data| {
@@ -108,10 +114,16 @@ pub fn init_winit(
 
                     let mut backend = backend.borrow_mut();
                     // buffer_age feeds the damage tracker so it can reuse the
-                    // previous buffer's contents (only meaningful once bound).
-                    let age = backend.buffer_age().unwrap_or(0);
+                    // previous buffer's contents (only meaningful once bound — see
+                    // `bound_once`). On the very first frame pass 0 (full repaint).
+                    let age = if bound_once {
+                        backend.buffer_age().unwrap_or(0)
+                    } else {
+                        0
+                    };
                     let render_result = {
                         let (renderer, mut framebuffer) = backend.bind().unwrap();
+                        bound_once = true;
                         render_output::<_, WaylandSurfaceRenderElement<GlesRenderer>, _, _>(
                             &output,
                             renderer,
