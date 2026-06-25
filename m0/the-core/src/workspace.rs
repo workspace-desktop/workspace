@@ -96,24 +96,10 @@ impl TheCore {
             keyboard.set_focus(self, focus, serial);
         }
 
-        // The pointer may still target a now-hidden surface; re-evaluate what it
-        // is over (at its current location) so a stationary cursor's next
-        // click/scroll doesn't land on an unmapped window.
-        if let Some(pointer) = self.seat.get_pointer() {
-            let location = pointer.current_location();
-            let under = self.surface_under(location);
-            let time = self.start_time.elapsed().as_millis() as u32;
-            pointer.motion(
-                self,
-                under,
-                &MotionEvent {
-                    location,
-                    serial: SERIAL_COUNTER.next_serial(),
-                    time,
-                },
-            );
-            pointer.frame(self);
-        }
+        // The pointer may now be over a different surface (windows moved/hid);
+        // re-evaluate at the current cursor so a stationary cursor's next
+        // click/scroll doesn't land on the pre-switch surface.
+        self.refresh_pointer_focus();
 
         // The visible window set changed (stash swapped) without any client
         // commit: schedule a repaint under the on-demand redraw scheme.
@@ -172,6 +158,8 @@ impl TheCore {
             self.workspaces[idx].layout = layout::build(kind, snap, area);
             self.with_layout(|layout, space, area| layout.arrange(space, area));
             self.queue_redraw();
+            // Tiles moved under a possibly-stationary cursor — refresh focus.
+            self.refresh_pointer_focus();
         } else {
             // Inactive: windows are stashed (in no Space). Build the snapshot from
             // the stash + each window's per-window WinId.
@@ -203,6 +191,27 @@ impl TheCore {
                 let time = self.start_time.elapsed().as_millis() as u32;
                 pointer.unset_grab(self, serial, time);
             }
+        }
+    }
+
+    /// Re-evaluate what surface the pointer is over at its current location and
+    /// deliver a synthetic motion, so a stationary cursor's focus stays correct
+    /// after windows move/hide (workspace switch, layout change).
+    fn refresh_pointer_focus(&mut self) {
+        if let Some(pointer) = self.seat.get_pointer() {
+            let location = pointer.current_location();
+            let under = self.surface_under(location);
+            let time = self.start_time.elapsed().as_millis() as u32;
+            pointer.motion(
+                self,
+                under,
+                &MotionEvent {
+                    location,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                },
+            );
+            pointer.frame(self);
         }
     }
 

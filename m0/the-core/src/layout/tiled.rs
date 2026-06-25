@@ -542,24 +542,27 @@ impl Layout for Tiled {
                 "tiled arrange"
             );
         }
-        let changed_ids: std::collections::HashSet<WinId> =
-            changed.iter().map(|&(id, _)| id).collect();
+        let changed_ids: HashSet<WinId> = changed.iter().map(|&(id, _)| id).collect();
 
+        // Only re-map + configure the tiles whose geometry actually CHANGED.
+        // Re-mapping an unchanged window is not free: Smithay's `map_element`
+        // removes and re-inserts the element at the top of the stack, so mapping
+        // every tile every arrange would rewrite z-order to traversal order and
+        // make `space.elements().last()` (used for focus) wrong. Skipping the
+        // no-op map keeps z-order — and is also the configure-storm guard.
         for (id, geo) in computed {
+            if !changed_ids.contains(&id) {
+                continue;
+            }
             let Some(window) = by_id.get(&id) else {
                 continue;
             };
-            // Always re-map (cheap; keeps the Space origin authoritative), but
-            // only push an xdg size + configure when the geometry actually
-            // changed — that is the configure-storm guard.
             space.map_element(window.clone(), geo.loc, false);
-            if changed_ids.contains(&id) {
-                if let Some(toplevel) = window.toplevel() {
-                    toplevel.with_pending_state(|state| {
-                        state.size = Some(geo.size);
-                    });
-                    toplevel.send_pending_configure();
-                }
+            if let Some(toplevel) = window.toplevel() {
+                toplevel.with_pending_state(|state| {
+                    state.size = Some(geo.size);
+                });
+                toplevel.send_pending_configure();
             }
         }
     }
