@@ -179,8 +179,13 @@ impl TheCore {
         event_loop
             .handle()
             .insert_source(cmd_channel, |event, _, data| {
-                if let Event::Msg(DbusCmd::Activate(id)) = event {
-                    data.state.activate_workspace(id);
+                if let Event::Msg(cmd) = event {
+                    match cmd {
+                        DbusCmd::Activate(id) => data.state.activate_workspace(id),
+                        DbusCmd::SetLayout { workspace, kind } => {
+                            data.state.set_workspace_layout(workspace as usize, kind)
+                        }
+                    }
                 }
             })
             .expect("failed to insert the shell-bus command channel");

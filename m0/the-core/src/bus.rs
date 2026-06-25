@@ -44,6 +44,12 @@ pub const WORKSPACES_PATH: &str = "/org/theshell/Workspaces";
 pub enum DbusCmd {
     /// A client asked to activate workspace `id` (`Workspaces1.Activate`).
     Activate(u32),
+    /// A client asked to switch workspace `workspace`'s layout mode
+    /// (`Workspaces1.SetLayout`). `kind` is the parsed mode.
+    SetLayout {
+        workspace: u32,
+        kind: crate::layout::LayoutKind,
+    },
 }
 
 /// Lock-free snapshot the compositor keeps current so the bus thread can serve
@@ -132,6 +138,22 @@ impl Workspaces1 {
     /// active workspace and emits `ActiveChanged`.
     async fn activate(&self, id: u32) -> zbus::fdo::Result<()> {
         self.cmd_tx.send(DbusCmd::Activate(id)).map_err(to_fdo)?;
+        Ok(())
+    }
+
+    /// `SetLayout(u workspace, s mode)` — switch a workspace's layout mode.
+    /// `mode` is one of `"floating"`, `"tiled"` (later: `"mixed"`, `"rows"`); an
+    /// unknown mode is rejected with `InvalidArgs`. Like `Activate`, the call only
+    /// marshals a [`DbusCmd`] to the compositor thread, which applies it.
+    async fn set_layout(&self, workspace: u32, mode: &str) -> zbus::fdo::Result<()> {
+        let kind = crate::layout::LayoutKind::from_mode(mode).ok_or_else(|| {
+            zbus::fdo::Error::InvalidArgs(format!(
+                "unknown layout mode '{mode}' (expected floating|tiled)"
+            ))
+        })?;
+        self.cmd_tx
+            .send(DbusCmd::SetLayout { workspace, kind })
+            .map_err(to_fdo)?;
         Ok(())
     }
 

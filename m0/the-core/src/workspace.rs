@@ -9,9 +9,10 @@
 use smithay::desktop::Window;
 use smithay::input::pointer::MotionEvent;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{IsAlive, Logical, Point, SERIAL_COUNTER};
+use smithay::utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER};
 
 use crate::bus;
+use crate::layout::{self, LayoutKind, LayoutSnapshot};
 use crate::state::TheCore;
 
 /// Fixed number of workspaces in M0 (plan §5: "a fixed set of, say, 4").
@@ -137,6 +138,58 @@ impl TheCore {
                 tracing::warn!(error = %e, "failed to emit ActiveChanged");
             }
         }
+    }
+
+    /// Swap workspace `idx`'s layout to `kind`, re-absorbing its existing windows
+    /// losslessly. The live D-Bus hook behind `Workspaces1.SetLayout`.
+    ///
+    /// Snapshot windows -> [`build`](crate::layout::build) the new layout ->
+    /// re-absorb -> arrange. Works whether the workspace is active (its windows
+    /// live in [`TheCore::space`]) or inactive (its windows are in
+    /// [`Workspace::stashed`](crate::layout::Workspace::stashed)):
+    ///
+    /// - **Inactive**: snapshot from the stash directly (the old layout can't read
+    ///   them — they're in no `Space`), build, install. The next
+    ///   [`activate_workspace`](Self::activate_workspace) already arranges on
+    ///   entry, so no immediate arrange is needed.
+    /// - **Active**: snapshot via the live layout (it reads `space`), build,
+    ///   install, then arrange immediately so the change is visible.
+    ///
+    /// Out-of-range `idx` is ignored (no panic on a stray bus call).
+    pub fn set_workspace_layout(&mut self, idx: usize, kind: LayoutKind) {
+        if idx >= WORKSPACE_COUNT {
+            tracing::warn!(idx, "SetLayout: workspace index out of range");
+            return;
+        }
+        let area = self.area();
+
+        if idx == self.active_workspace {
+            // Snapshot the live layout (reads self.space), then build + install +
+            // arrange. with_layout takes the boxed layout out and restores it, so
+            // we capture the snapshot inside it and swap the box afterwards.
+            let snap = self.with_layout(|layout, space, _area| layout.snapshot(space));
+            self.workspaces[idx].layout = layout::build(kind, snap, area);
+            self.with_layout(|layout, space, area| layout.arrange(space, area));
+            self.queue_redraw();
+        } else {
+            // Inactive: windows are stashed (in no Space). Build the snapshot from
+            // the stash + each window's per-window WinId, restoring its last-known
+            // geometry as the floating fallback.
+            let items = self.workspaces[idx]
+                .stashed
+                .iter()
+                .filter_map(|(w, loc)| {
+                    let st = layout::window_state(w)?;
+                    let geo = Rectangle::new(*loc, w.geometry().size);
+                    Some((st.id, geo, st.placement))
+                })
+                .collect();
+            let snap = LayoutSnapshot { items };
+            self.workspaces[idx].layout = layout::build(kind, snap, area);
+            // No arrange now: activate_workspace arranges the target on entry.
+        }
+
+        tracing::info!(idx, mode = self.workspaces[idx].layout.name(), "layout set");
     }
 
     /// Remove a destroyed toplevel's window from the active space and from every
