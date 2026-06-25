@@ -89,15 +89,6 @@ impl Layout for Floating {
         // it was dropped (today's behaviour).
     }
 
-    fn resize_gutter(
-        &mut self,
-        _area: LayoutArea,
-        _gutter: super::NodeId,
-        _pos: Point<f64, Logical>,
-    ) {
-        // No gutters in a floating layout.
-    }
-
     fn snapshot(&self, space: &Space<Window>) -> LayoutSnapshot {
         let items = space
             .elements()
