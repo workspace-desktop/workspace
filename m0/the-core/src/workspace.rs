@@ -9,9 +9,10 @@
 use smithay::desktop::Window;
 use smithay::input::pointer::MotionEvent;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{IsAlive, Logical, Point, SERIAL_COUNTER};
+use smithay::utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER};
 
 use crate::bus;
+use crate::layout::{self, LayoutKind, LayoutSnapshot};
 use crate::state::TheCore;
 
 /// Fixed number of workspaces in M0 (plan §5: "a fixed set of, say, 4").
@@ -29,20 +30,9 @@ impl TheCore {
             return;
         }
 
-        // Cancel any in-flight pointer grab (interactive move/resize). Otherwise
-        // the grab keeps map_element'ing the dragged window on the next motion and
-        // it would "follow" the pointer into the new workspace. unset_grab runs the
-        // grab's `unset` and clears pointer focus; the dragged window is already in
-        // `space`, so the stash loop below captures it normally. get_pointer()
-        // returns a cheap Arc-backed clone, so holding it across unset_grab(self,..)
-        // does not conflict with the &mut self borrow.
-        if let Some(pointer) = self.seat.get_pointer() {
-            if pointer.is_grabbed() {
-                let serial = SERIAL_COUNTER.next_serial();
-                let time = self.start_time.elapsed().as_millis() as u32;
-                pointer.unset_grab(self, serial, time);
-            }
-        }
+        // Cancel any in-flight pointer grab (interactive move/resize) so the
+        // dragged window can't "follow" the pointer into the new workspace.
+        self.cancel_pointer_grab();
 
         // Stash the current active workspace's windows with their locations into
         // its Workspace. The active workspace keeps its windows in `space`; an
@@ -106,24 +96,10 @@ impl TheCore {
             keyboard.set_focus(self, focus, serial);
         }
 
-        // The pointer may still target a now-hidden surface; re-evaluate what it
-        // is over (at its current location) so a stationary cursor's next
-        // click/scroll doesn't land on an unmapped window.
-        if let Some(pointer) = self.seat.get_pointer() {
-            let location = pointer.current_location();
-            let under = self.surface_under(location);
-            let time = self.start_time.elapsed().as_millis() as u32;
-            pointer.motion(
-                self,
-                under,
-                &MotionEvent {
-                    location,
-                    serial: SERIAL_COUNTER.next_serial(),
-                    time,
-                },
-            );
-            pointer.frame(self);
-        }
+        // The pointer may now be over a different surface (windows moved/hid);
+        // re-evaluate at the current cursor so a stationary cursor's next
+        // click/scroll doesn't land on the pre-switch surface.
+        self.refresh_pointer_focus();
 
         // The visible window set changed (stash swapped) without any client
         // commit: schedule a repaint under the on-demand redraw scheme.
@@ -139,6 +115,106 @@ impl TheCore {
         }
     }
 
+    /// Swap workspace `idx`'s layout to `kind`, re-absorbing its existing windows.
+    /// The live D-Bus hook behind `Workspaces1.SetLayout`.
+    ///
+    /// Snapshot windows -> [`build`](crate::layout::build) the new layout ->
+    /// re-absorb -> arrange. Works whether the workspace is active (its windows
+    /// live in [`TheCore::space`]) or inactive (its windows are in
+    /// [`Workspace::stashed`](crate::layout::Workspace::stashed)):
+    ///
+    /// - **Inactive**: snapshot from the stash directly (the old layout can't read
+    ///   them — they're in no `Space`), build, install. The next
+    ///   [`activate_workspace`](Self::activate_workspace) already arranges on
+    ///   entry, so no immediate arrange is needed.
+    /// - **Active**: snapshot via the live layout (it reads `space`), build,
+    ///   install, then arrange immediately so the change is visible.
+    ///
+    /// NOTE: switching layouts re-absorbs windows at their *current* positions;
+    /// it does not yet remember/restore per-window floating geometry, size, or
+    /// `Placement` across mode swaps (so `tiled -> floating` leaves windows where
+    /// they were tiled). Faithful float/tile position+size+placement memory needs
+    /// continuous tracking (updating on every move, not just at switch time) and
+    /// lands with Phase 5 / Mixed mode, where toggling a single window between
+    /// tiled and floating is a first-class interaction.
+    ///
+    /// Out-of-range `idx` is ignored (no panic on a stray bus call).
+    pub fn set_workspace_layout(&mut self, idx: usize, kind: LayoutKind) {
+        if idx >= WORKSPACE_COUNT {
+            tracing::warn!(idx, "SetLayout: workspace index out of range");
+            return;
+        }
+        let area = self.area();
+
+        if idx == self.active_workspace {
+            // Cancel any in-flight grab first: rebuilding + arranging the active
+            // layout while a MoveSurfaceGrab is live would let the grab keep
+            // map_element'ing the window out of its newly-assigned tile.
+            self.cancel_pointer_grab();
+            // Snapshot the live layout (reads self.space), then build + install +
+            // arrange. with_layout takes the boxed layout out and restores it, so
+            // we capture the snapshot inside it and swap the box afterwards.
+            let snap = self.with_layout(|layout, space, _area| layout.snapshot(space));
+            self.workspaces[idx].layout = layout::build(kind, snap, area);
+            self.with_layout(|layout, space, area| layout.arrange(space, area));
+            self.queue_redraw();
+            // Tiles moved under a possibly-stationary cursor — refresh focus.
+            self.refresh_pointer_focus();
+        } else {
+            // Inactive: windows are stashed (in no Space). Build the snapshot from
+            // the stash + each window's per-window WinId.
+            let items = self.workspaces[idx]
+                .stashed
+                .iter()
+                .filter_map(|(w, loc)| {
+                    let st = layout::window_state(w)?;
+                    let geo = Rectangle::new(*loc, w.geometry().size);
+                    Some((st.id, geo, st.placement))
+                })
+                .collect();
+            let snap = LayoutSnapshot { items };
+            self.workspaces[idx].layout = layout::build(kind, snap, area);
+            // No arrange now: activate_workspace arranges the target on entry.
+        }
+
+        tracing::info!(idx, mode = self.workspaces[idx].layout.name(), "layout set");
+    }
+
+    /// Cancel any in-flight interactive pointer grab (move/resize). `unset_grab`
+    /// runs the grab's `unset` (which finishes a resize cleanly) and clears pointer
+    /// focus. `get_pointer()` returns a cheap `Arc`-backed clone, so holding it
+    /// across `unset_grab(self, ..)` doesn't conflict with the `&mut self` borrow.
+    fn cancel_pointer_grab(&mut self) {
+        if let Some(pointer) = self.seat.get_pointer() {
+            if pointer.is_grabbed() {
+                let serial = SERIAL_COUNTER.next_serial();
+                let time = self.start_time.elapsed().as_millis() as u32;
+                pointer.unset_grab(self, serial, time);
+            }
+        }
+    }
+
+    /// Re-evaluate what surface the pointer is over at its current location and
+    /// deliver a synthetic motion, so a stationary cursor's focus stays correct
+    /// after windows move/hide (workspace switch, layout change).
+    fn refresh_pointer_focus(&mut self) {
+        if let Some(pointer) = self.seat.get_pointer() {
+            let location = pointer.current_location();
+            let under = self.surface_under(location);
+            let time = self.start_time.elapsed().as_millis() as u32;
+            pointer.motion(
+                self,
+                under,
+                &MotionEvent {
+                    location,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                },
+            );
+            pointer.frame(self);
+        }
+    }
+
     /// Remove a destroyed toplevel's window from the active space and from every
     /// inactive-workspace stash, matched by its surface.
     pub fn remove_window(&mut self, surface: &WlSurface) {
@@ -149,9 +225,12 @@ impl TheCore {
             .cloned();
         if let Some(window) = window {
             // Let the active layout forget it (Floating: no-op), then unmap from the
-            // authoritative Space exactly as before.
+            // authoritative Space, then re-arrange so the survivors fill the freed
+            // space (tiled reflow; Floating's arrange is a no-op).
             self.with_layout(|layout, _space, _area| layout.forget(&window));
             self.space.unmap_elem(&window);
+            self.with_layout(|layout, space, area| layout.arrange(space, area));
+            self.queue_redraw();
         }
         // Reap from every inactive workspace's stash too (Space::refresh only reaps
         // the active space — M0.6 stashed-window reaping). Each reaped window is

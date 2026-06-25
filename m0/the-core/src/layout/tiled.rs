@@ -1,0 +1,978 @@
+//! Tiled layout — engine-authoritative n-ary tiling, behind the [`Layout`] trait.
+//!
+//! Unlike [`Floating`](super::floating::Floating), where the `Space` *is* the
+//! model and clients own their geometry, Tiled is **authoritative**: it owns a
+//! COSMIC-shaped n-ary [`Tree`] of [`Split`](Node::Split)/[`Leaf`](Node::Leaf)
+//! nodes, decides every managed window's rect, and pushes that size onto the
+//! client via an xdg `configure`. The window obeys; it does not negotiate.
+//!
+//! ## Why the tree is keyed by [`WinId`], not [`Window`]
+//! The whole geometry pipeline is structured to be **unit-testable without a
+//! `Display` or a `Window`**:
+//!
+//! - The tree stores only [`WinId`]s in its leaves and mints [`NodeId`]s
+//!   internally.
+//! - [`Tiled::compute`] is a pure function `area -> Vec<(WinId, Rectangle)>`: it
+//!   walks the tree and lays out rects with a fixed [`GAP`] gutter, touching no
+//!   compositor state.
+//! - [`Tiled::diff`] is the pure configure-diff: given the freshly computed
+//!   rects it returns only the ones whose geometry *changed* vs the per-window
+//!   cache, which is exactly what must be re-`configure`d.
+//!
+//! [`Tiled::arrange`] is then the only method that touches the live `Space`: it
+//! calls `compute`, resolves each `WinId` back to its `Window` via the per-window
+//! [`WindowState`](super::WindowState) on the surface's `UserDataMap`, maps it at
+//! the computed origin, and sends a pending configure **only** for the windows
+//! `diff` flagged as changed — avoiding the configure storms a naive
+//! "configure-everything-every-frame" arrange would cause once tiling runs on
+//! every map/unmap/output-resize.
+
+use std::collections::{HashMap, HashSet};
+
+use smithay::desktop::{Space, Window};
+use smithay::utils::{Logical, Point, Rectangle, Size};
+
+use super::{
+    set_placement, window_state, DropZone, Gutter, Layout, LayoutArea, LayoutSnapshot, NodeId,
+    Orientation, Placement, PointerAction, WinId,
+};
+
+/// Inset applied around and between tiles, in logical pixels. A single knob: it
+/// is subtracted as a half-gap on every interior edge of every leaf, so adjacent
+/// tiles end up `GAP` px apart and the outermost tiles sit `GAP / 2` from the
+/// work-area edge. Bumping this is the only change needed to retune spacing.
+const GAP: i32 = 4;
+
+/// Default split axis for a freshly created two-window split. Horizontal =
+/// side-by-side (the new window opens to the right of the focused one).
+const DEFAULT_ORIENTATION: Orientation = Orientation::Horizontal;
+
+/// A node in the tiling [`Tree`]. Either an interior `Split` with N children and
+/// N matching `sizes` weights, or a `Leaf` holding one window's [`WinId`].
+#[derive(Clone, Debug, PartialEq)]
+enum Node {
+    /// Interior node: `children` laid out along `orientation`, each taking a
+    /// fraction `sizes[i] / sum(sizes)` of the span. `children.len() ==
+    /// sizes.len()` is an invariant maintained by every mutator.
+    Split {
+        orientation: Orientation,
+        children: Vec<NodeId>,
+        sizes: Vec<f32>,
+    },
+    /// A managed window.
+    Leaf { win: WinId },
+}
+
+/// COSMIC-shaped n-ary tiling tree, keyed entirely by [`WinId`] / [`NodeId`] so
+/// it is pure and unit-testable without any compositor objects.
+#[derive(Debug, Default)]
+struct Tree {
+    nodes: HashMap<NodeId, Node>,
+    /// Reverse index `WinId -> leaf NodeId`, kept in sync with the `Leaf` nodes
+    /// so `forget`/lookup are O(1).
+    leaves: HashMap<WinId, NodeId>,
+    root: Option<NodeId>,
+    /// Monotonic [`NodeId`] source, minted internally (never reused, so stale
+    /// `Placement::Tiled(node)` ids can't alias a new node).
+    next_id: NodeId,
+}
+
+impl Tree {
+    fn mint(&mut self) -> NodeId {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    /// Insert `win` as a new leaf next to the *focused* leaf (or, if the tree is
+    /// empty, as the root). Returns the new leaf's [`NodeId`].
+    ///
+    /// Policy (matches the brief): split the focused leaf, or append to the root
+    /// split. Concretely:
+    /// - empty tree -> `win` becomes the root leaf.
+    /// - root is a leaf -> wrap it and `win` in a fresh `DEFAULT_ORIENTATION`
+    ///   split (the classic 50/50 first split).
+    /// - focused leaf's parent is a split with the default orientation -> append
+    ///   `win` as another equal-weight child of that split (n-ary growth).
+    /// - otherwise -> replace the focused leaf in-place with a new split of
+    ///   `[focused, win]`.
+    fn insert(&mut self, win: WinId, focus: Option<WinId>) -> NodeId {
+        let leaf_id = self.mint();
+        self.nodes.insert(leaf_id, Node::Leaf { win });
+        self.leaves.insert(win, leaf_id);
+
+        let Some(root) = self.root else {
+            self.root = Some(leaf_id);
+            return leaf_id;
+        };
+
+        // Resolve the LEAF we're splitting beside: the focused window's leaf if it
+        // exists, else any leaf descendant of root. Never fall back to `root`
+        // itself when it is a Split — that would wrap the whole layout in a new
+        // 50/50 split and steal half the workspace from every existing window.
+        let target = focus
+            .and_then(|w| self.leaves.get(&w).copied())
+            .filter(|&id| id != leaf_id)
+            .or_else(|| self.first_leaf_under(root))
+            .unwrap_or(root);
+
+        match self.parent_of(target) {
+            // Target's parent is a default-orientation split: grow it n-ary by
+            // appending an equal-weight child.
+            Some((parent, _idx))
+                if matches!(
+                    self.nodes.get(&parent),
+                    Some(Node::Split { orientation, .. }) if *orientation == DEFAULT_ORIENTATION
+                ) =>
+            {
+                if let Some(Node::Split {
+                    children, sizes, ..
+                }) = self.nodes.get_mut(&parent)
+                {
+                    let equal = if sizes.is_empty() {
+                        1.0
+                    } else {
+                        sizes.iter().sum::<f32>() / sizes.len() as f32
+                    };
+                    children.push(leaf_id);
+                    sizes.push(equal);
+                }
+            }
+            // Target is the root leaf (no parent): wrap root + new leaf in a split.
+            None => {
+                let split = self.mint();
+                self.nodes.insert(
+                    split,
+                    Node::Split {
+                        orientation: DEFAULT_ORIENTATION,
+                        children: vec![target, leaf_id],
+                        sizes: vec![1.0, 1.0],
+                    },
+                );
+                self.root = Some(split);
+            }
+            // Target sits inside a split of a different orientation: replace it
+            // in-place with a nested split of [target, new].
+            Some((parent, idx)) => {
+                let split = self.mint();
+                self.nodes.insert(
+                    split,
+                    Node::Split {
+                        orientation: DEFAULT_ORIENTATION,
+                        children: vec![target, leaf_id],
+                        sizes: vec![1.0, 1.0],
+                    },
+                );
+                if let Some(Node::Split { children, .. }) = self.nodes.get_mut(&parent) {
+                    children[idx] = split;
+                }
+            }
+        }
+
+        leaf_id
+    }
+
+    /// The first leaf at or below `id` (depth-first). Used as the insertion target
+    /// when there is no valid focus, so we never split beside an interior `Split`.
+    fn first_leaf_under(&self, id: NodeId) -> Option<NodeId> {
+        match self.nodes.get(&id)? {
+            Node::Leaf { .. } => Some(id),
+            Node::Split { children, .. } => children.iter().find_map(|&c| self.first_leaf_under(c)),
+        }
+    }
+
+    /// Find `(parent_split_id, index_in_parent)` for `id`, or `None` if `id` is
+    /// the root (or absent).
+    fn parent_of(&self, id: NodeId) -> Option<(NodeId, usize)> {
+        for (&nid, node) in &self.nodes {
+            if let Node::Split { children, .. } = node {
+                if let Some(idx) = children.iter().position(|&c| c == id) {
+                    return Some((nid, idx));
+                }
+            }
+        }
+        None
+    }
+
+    /// Remove `win`'s leaf, collapsing a now-single-child split into its parent
+    /// and renormalising the surviving siblings' sizes. No-op if `win` is absent.
+    fn remove(&mut self, win: WinId) {
+        let Some(leaf_id) = self.leaves.remove(&win) else {
+            return;
+        };
+        self.nodes.remove(&leaf_id);
+
+        let Some((parent, idx)) = self.parent_of(leaf_id) else {
+            // The leaf was the root.
+            self.root = None;
+            return;
+        };
+
+        // Drop the child + its size weight from the parent split.
+        if let Some(Node::Split {
+            children, sizes, ..
+        }) = self.nodes.get_mut(&parent)
+        {
+            children.remove(idx);
+            sizes.remove(idx);
+        }
+
+        self.collapse(parent);
+    }
+
+    /// If `split` now has exactly one child, splice that child up into `split`'s
+    /// own slot (or promote it to root) and drop the redundant split node. Then
+    /// renormalise whatever split now holds the survivors.
+    fn collapse(&mut self, split: NodeId) {
+        let Some(Node::Split { children, .. }) = self.nodes.get(&split) else {
+            return;
+        };
+
+        if children.len() == 1 {
+            let only = children[0];
+            match self.parent_of(split) {
+                Some((grandparent, gidx)) => {
+                    if let Some(Node::Split { children, .. }) = self.nodes.get_mut(&grandparent) {
+                        children[gidx] = only;
+                    }
+                    self.nodes.remove(&split);
+                    // The grandparent's child set is unchanged in length, only one
+                    // slot was rewired, so its sizes stay valid — nothing to
+                    // renormalise there.
+                }
+                None => {
+                    // `split` was the root: its lone child becomes the new root.
+                    self.root = Some(only);
+                    self.nodes.remove(&split);
+                }
+            }
+        } else {
+            self.normalize(split);
+        }
+    }
+
+    /// Rescale a split's `sizes` so they sum to the child count (mean 1.0),
+    /// preserving relative proportions. Keeps weights from drifting toward zero
+    /// across many add/remove cycles. No-op for non-splits or zero-sum weights.
+    fn normalize(&mut self, split: NodeId) {
+        if let Some(Node::Split {
+            children, sizes, ..
+        }) = self.nodes.get_mut(&split)
+        {
+            debug_assert_eq!(children.len(), sizes.len());
+            let total: f32 = sizes.iter().sum();
+            if total > 0.0 {
+                let scale = children.len() as f32 / total;
+                for s in sizes.iter_mut() {
+                    *s *= scale;
+                }
+            }
+        }
+    }
+
+    /// The number of managed leaves.
+    fn len(&self) -> usize {
+        self.leaves.len()
+    }
+
+    /// Drop every leaf whose window is not in `live`, collapsing single-child
+    /// splits as it goes. `forget` normally removes a leaf on `toplevel_destroyed`,
+    /// but this keeps the tree honest if a window vanishes without it — otherwise a
+    /// dead leaf would keep reserving tile space in `compute`.
+    fn retain_leaves(&mut self, live: &HashSet<WinId>) {
+        let dead: Vec<WinId> = self
+            .leaves
+            .keys()
+            .copied()
+            .filter(|w| !live.contains(w))
+            .collect();
+        for w in dead {
+            self.remove(w);
+        }
+    }
+}
+
+/// Pure geometry: walk `tree` over `area`, emitting one rect per leaf. Each leaf
+/// rect is the node's slice of its parent's span, inset by [`GAP`]. Recursive,
+/// allocation-light, and entirely free of compositor state — the unit tests
+/// exercise this directly.
+fn layout_tree(
+    tree: &Tree,
+    area: Rectangle<i32, Logical>,
+) -> Vec<(WinId, Rectangle<i32, Logical>)> {
+    let mut out = Vec::with_capacity(tree.len());
+    if let Some(root) = tree.root {
+        // Outer margin: inset the whole work area by half a gap so the outermost
+        // tiles sit GAP/2 from the edge (mirroring the GAP between interior tiles).
+        layout_node(tree, root, inset(area, GAP / 2), &mut out);
+    }
+    out
+}
+
+/// Recursively lay out `id` into `area`, appending leaf rects to `out`.
+fn layout_node(
+    tree: &Tree,
+    id: NodeId,
+    area: Rectangle<i32, Logical>,
+    out: &mut Vec<(WinId, Rectangle<i32, Logical>)>,
+) {
+    match tree.nodes.get(&id) {
+        Some(Node::Leaf { win }) => out.push((*win, area)),
+        Some(Node::Split {
+            orientation,
+            children,
+            sizes,
+        }) => {
+            let total: f32 = sizes.iter().sum();
+            if total <= 0.0 || children.is_empty() {
+                return;
+            }
+            let horizontal = *orientation == Orientation::Horizontal;
+            let span = if horizontal { area.size.w } else { area.size.h };
+            let start = if horizontal { area.loc.x } else { area.loc.y };
+
+            // Distribute `span` across children by weight. Accumulate the
+            // floating cursor and round each boundary, so the children exactly
+            // tile the parent with no 1px gap/overlap from independent rounding
+            // (the last child absorbs any remainder).
+            let mut acc = 0.0_f32;
+            let mut prev_edge = start;
+            for (i, (&child, &w)) in children.iter().zip(sizes).enumerate() {
+                acc += w;
+                let edge = if i + 1 == children.len() {
+                    start + span
+                } else {
+                    start + ((acc / total) * span as f32).round() as i32
+                };
+                let len = edge - prev_edge;
+                let cell = if horizontal {
+                    Rectangle::new(
+                        Point::from((prev_edge, area.loc.y)),
+                        Size::from((len, area.size.h)),
+                    )
+                } else {
+                    Rectangle::new(
+                        Point::from((area.loc.x, prev_edge)),
+                        Size::from((area.size.w, len)),
+                    )
+                };
+                // Inset interior boundaries by half a gap each so neighbours end
+                // up GAP px apart (the shared edge contributes GAP/2 from each).
+                layout_node(
+                    tree,
+                    child,
+                    gap_cell(cell, i, children.len(), horizontal),
+                    out,
+                );
+                prev_edge = edge;
+            }
+        }
+        None => {}
+    }
+}
+
+/// Inset a rect uniformly by `by` px on all sides (clamped to non-negative size).
+fn inset(rect: Rectangle<i32, Logical>, by: i32) -> Rectangle<i32, Logical> {
+    let w = (rect.size.w - 2 * by).max(0);
+    let h = (rect.size.h - 2 * by).max(0);
+    Rectangle::new(
+        Point::from((rect.loc.x + by, rect.loc.y + by)),
+        Size::from((w, h)),
+    )
+}
+
+/// Inset a child cell's *interior* edges by `GAP / 2` so adjacent siblings end up
+/// `GAP` px apart. The first/last child along the split axis keep their outer
+/// edge flush (the outer margin is already applied once at the root in
+/// [`layout_tree`]); only shared boundaries are gapped.
+fn gap_cell(
+    cell: Rectangle<i32, Logical>,
+    idx: usize,
+    count: usize,
+    horizontal: bool,
+) -> Rectangle<i32, Logical> {
+    let half = GAP / 2;
+    let (mut loc, mut size) = (cell.loc, cell.size);
+    if horizontal {
+        if idx > 0 {
+            loc.x += half;
+            size.w -= half;
+        }
+        if idx + 1 < count {
+            size.w -= half;
+        }
+    } else {
+        if idx > 0 {
+            loc.y += half;
+            size.h -= half;
+        }
+        if idx + 1 < count {
+            size.h -= half;
+        }
+    }
+    size.w = size.w.max(0);
+    size.h = size.h.max(0);
+    Rectangle::new(loc, size)
+}
+
+/// Engine-authoritative tiling layout. Owns the [`Tree`] and a per-window
+/// configure cache; the `Space` is downstream of both.
+#[derive(Default)]
+pub struct Tiled {
+    tree: Tree,
+    /// Last geometry we configured each window to, keyed by [`WinId`]. The
+    /// configure-diff cache: [`arrange`](Tiled::arrange) only re-`configure`s a
+    /// window whose target rect differs from this, preventing configure storms.
+    configured: HashMap<WinId, Rectangle<i32, Logical>>,
+    /// Most-recently-mapped window, used as the split anchor for the next
+    /// `map_new` ("split the focused/last leaf").
+    last_focus: Option<WinId>,
+    /// Gutter hit-rects from the last [`arrange`](Tiled::arrange) (Phase 3 acts on
+    /// these; here they are computed but inert).
+    gutters: Vec<Gutter>,
+}
+
+impl Tiled {
+    /// A fresh, empty tiled layout.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Re-absorb the windows described by `snap` as tiled leaves, in snapshot
+    /// order. Used by [`build`](super::build) when a workspace is switched *to*
+    /// Tiled so existing windows are tiled rather than dropped.
+    pub fn from_snapshot(snap: &LayoutSnapshot) -> Self {
+        let mut t = Self::new();
+        for (id, _geo, _placement) in &snap.items {
+            t.tree.insert(*id, t.last_focus);
+            t.last_focus = Some(*id);
+        }
+        t
+    }
+
+    /// Pure geometry pass: the rect every managed window should occupy in `area`.
+    /// `arrange` applies this to the `Space`; the tests assert on it directly.
+    fn compute(&self, area: Rectangle<i32, Logical>) -> Vec<(WinId, Rectangle<i32, Logical>)> {
+        layout_tree(&self.tree, area)
+    }
+
+    /// Pure configure-diff: of the freshly `compute`d rects, return only those
+    /// that changed vs the cache, and update the cache to match. The returned set
+    /// is exactly the windows that must be re-`configure`d this `arrange`.
+    fn diff(
+        &mut self,
+        computed: &[(WinId, Rectangle<i32, Logical>)],
+    ) -> Vec<(WinId, Rectangle<i32, Logical>)> {
+        let mut changed = Vec::new();
+        for &(id, geo) in computed {
+            if self.configured.get(&id) != Some(&geo) {
+                self.configured.insert(id, geo);
+                changed.push((id, geo));
+            }
+        }
+        // Drop cache entries for windows no longer in the tree, so a WinId reused
+        // for a future window can't match a stale rect.
+        let live: std::collections::HashSet<WinId> = computed.iter().map(|&(id, _)| id).collect();
+        self.configured.retain(|id, _| live.contains(id));
+        changed
+    }
+}
+
+impl Layout for Tiled {
+    fn name(&self) -> &'static str {
+        "tiled"
+    }
+
+    fn map_new(&mut self, space: &mut Space<Window>, area: LayoutArea, window: Window) {
+        let Some(id) = window_state(&window).map(|s| s.id) else {
+            // No WinId minted: fall back to a plain placement so the window is at
+            // least mapped (should not happen — new_toplevel always mints first).
+            space.map_element(window, area.rect.loc, false);
+            return;
+        };
+
+        let node = self.tree.insert(id, self.last_focus);
+        self.last_focus = Some(id);
+        set_placement(&window, Placement::Tiled(node));
+
+        // Map first so the window is in the Space; arrange() then reconciles every
+        // tile's geometry (including this one) and configures the changed ones.
+        space.map_element(window, area.rect.loc, true);
+        self.arrange(space, area);
+    }
+
+    fn forget(&mut self, window: &Window) {
+        if let Some(id) = window_state(window).map(|s| s.id) {
+            self.tree.remove(id);
+            self.configured.remove(&id);
+            if self.last_focus == Some(id) {
+                self.last_focus = None;
+            }
+        }
+        // The caller still owns Space::unmap_elem (see TheCore::remove_window);
+        // the surviving tiles are reflowed by the arrange that follows.
+    }
+
+    fn arrange(&mut self, space: &mut Space<Window>, area: LayoutArea) {
+        // Drop any leaves whose window is no longer mapped before laying out, so a
+        // window that vanished without forget() can't keep reserving a tile.
+        let live: HashSet<WinId> = space
+            .elements()
+            .filter_map(|w| Some(window_state(w)?.id))
+            .collect();
+        self.tree.retain_leaves(&live);
+
+        let computed = self.compute(area.rect);
+
+        // Recompute gutter chrome (inert in Phase 2, but kept truthful).
+        self.gutters = gutters_for(&self.tree, area.rect);
+
+        // Resolve WinId -> Window once up front (Space is the source of truth for
+        // what's actually mapped; a leaf with no live window is simply skipped).
+        let by_id: HashMap<WinId, Window> = space
+            .elements()
+            .filter_map(|w| Some((window_state(w)?.id, w.clone())))
+            .collect();
+
+        let changed = self.diff(&computed);
+        if !changed.is_empty() {
+            tracing::info!(
+                tiles = computed.len(),
+                reconfigured = changed.len(),
+                rects = ?changed,
+                "tiled arrange"
+            );
+        }
+        let changed_ids: HashSet<WinId> = changed.iter().map(|&(id, _)| id).collect();
+
+        // Only re-map + configure the tiles whose geometry actually CHANGED.
+        // Re-mapping an unchanged window is not free: Smithay's `map_element`
+        // removes and re-inserts the element at the top of the stack, so mapping
+        // every tile every arrange would rewrite z-order to traversal order and
+        // make `space.elements().last()` (used for focus) wrong. Skipping the
+        // no-op map keeps z-order — and is also the configure-storm guard.
+        for (id, geo) in computed {
+            if !changed_ids.contains(&id) {
+                continue;
+            }
+            let Some(window) = by_id.get(&id) else {
+                continue;
+            };
+            space.map_element(window.clone(), geo.loc, false);
+            if let Some(toplevel) = window.toplevel() {
+                toplevel.with_pending_state(|state| {
+                    state.size = Some(geo.size);
+                });
+                toplevel.send_pending_configure();
+            }
+        }
+    }
+
+    fn gutters(&self) -> &[Gutter] {
+        &self.gutters
+    }
+
+    fn pointer_action(
+        &mut self,
+        space: &Space<Window>,
+        _area: LayoutArea,
+        pos: Point<f64, Logical>,
+    ) -> PointerAction {
+        // Phase 2: resolve the window under the cursor for the input seam, but
+        // take no tiling action yet (gutter drags / tear-out are Phase 3/4). The
+        // caller falls through to its existing raise + focus behaviour.
+        let _ = space.element_under(pos);
+        PointerAction::None
+    }
+
+    fn drop_target(
+        &self,
+        _space: &Space<Window>,
+        _area: LayoutArea,
+        _pos: Point<f64, Logical>,
+    ) -> Option<(DropZone, Rectangle<i32, Logical>)> {
+        // Drag-to-tile is Phase 4.
+        None
+    }
+
+    fn drag_end(
+        &mut self,
+        _space: &mut Space<Window>,
+        _area: LayoutArea,
+        _window: &Window,
+        _pos: Point<f64, Logical>,
+    ) {
+        // No interactive drag in Phase 2.
+    }
+
+    fn resize_gutter(&mut self, _area: LayoutArea, _gutter: NodeId, _pos: Point<f64, Logical>) {
+        // Gutter resize is Phase 3.
+    }
+
+    fn allows_floating(&self) -> bool {
+        // Pure Tiled tiles everything.
+        false
+    }
+
+    fn snapshot(&self, space: &Space<Window>) -> LayoutSnapshot {
+        // Emit one item per tiled leaf, in tree order, with its current Space
+        // geometry so a switch away from Tiled can restore positions.
+        let mut items = Vec::with_capacity(self.tree.len());
+        if let Some(root) = self.tree.root {
+            collect_leaves(&self.tree, root, &mut items, space);
+        }
+        LayoutSnapshot { items }
+    }
+}
+
+/// In-order leaf walk feeding [`Tiled::snapshot`].
+fn collect_leaves(
+    tree: &Tree,
+    id: NodeId,
+    items: &mut Vec<(WinId, Rectangle<i32, Logical>, Placement)>,
+    space: &Space<Window>,
+) {
+    match tree.nodes.get(&id) {
+        Some(Node::Leaf { win }) => {
+            let geo = space
+                .elements()
+                .find(|w| window_state(w).is_some_and(|s| s.id == *win))
+                .map(|w| {
+                    let loc = space.element_location(w).unwrap_or_default();
+                    Rectangle::new(loc, w.geometry().size)
+                })
+                .unwrap_or_default();
+            items.push((*win, geo, Placement::Tiled(id)));
+        }
+        Some(Node::Split { children, .. }) => {
+            for &c in children {
+                collect_leaves(tree, c, items, space);
+            }
+        }
+        None => {}
+    }
+}
+
+/// Build gutter hit-rects (the draggable strips between siblings) for the current
+/// tree. Inert in Phase 2 — returned for completeness so Phase 3 can hit-test
+/// them without changing the trait.
+fn gutters_for(tree: &Tree, area: Rectangle<i32, Logical>) -> Vec<Gutter> {
+    let mut out = Vec::new();
+    if let Some(root) = tree.root {
+        gutters_node(tree, root, inset(area, GAP / 2), &mut out);
+    }
+    out
+}
+
+fn gutters_node(tree: &Tree, id: NodeId, area: Rectangle<i32, Logical>, out: &mut Vec<Gutter>) {
+    let Some(Node::Split {
+        orientation,
+        children,
+        sizes,
+    }) = tree.nodes.get(&id)
+    else {
+        return;
+    };
+    let total: f32 = sizes.iter().sum();
+    if total <= 0.0 || children.is_empty() {
+        return;
+    }
+    let horizontal = *orientation == Orientation::Horizontal;
+    let span = if horizontal { area.size.w } else { area.size.h };
+    let start = if horizontal { area.loc.x } else { area.loc.y };
+
+    let mut acc = 0.0_f32;
+    let mut prev_edge = start;
+    for (i, (&child, &w)) in children.iter().zip(sizes).enumerate() {
+        acc += w;
+        let edge = if i + 1 == children.len() {
+            start + span
+        } else {
+            start + ((acc / total) * span as f32).round() as i32
+        };
+        let len = edge - prev_edge;
+        let cell = if horizontal {
+            Rectangle::new(
+                Point::from((prev_edge, area.loc.y)),
+                Size::from((len, area.size.h)),
+            )
+        } else {
+            Rectangle::new(
+                Point::from((area.loc.x, prev_edge)),
+                Size::from((area.size.w, len)),
+            )
+        };
+        // The strip between this child and the next.
+        if i + 1 < children.len() {
+            let g = if horizontal {
+                Rectangle::new(
+                    Point::from((edge - GAP / 2, area.loc.y)),
+                    Size::from((GAP, area.size.h)),
+                )
+            } else {
+                Rectangle::new(
+                    Point::from((area.loc.x, edge - GAP / 2)),
+                    Size::from((area.size.w, GAP)),
+                )
+            };
+            out.push(Gutter {
+                rect: g,
+                axis: *orientation,
+                node: id,
+            });
+        }
+        gutters_node(
+            tree,
+            child,
+            gap_cell(cell, i, children.len(), horizontal),
+            out,
+        );
+        prev_edge = edge;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area(w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new(Point::from((0, 0)), Size::from((w, h)))
+    }
+
+    /// Build a Tiled with `n` windows inserted in order (WinIds 1..=n), each
+    /// splitting beside the previous — the exact sequence `map_new` produces.
+    fn tiled_with(n: u64) -> Tiled {
+        let mut t = Tiled::new();
+        for id in 1..=n {
+            t.tree.insert(id, t.last_focus);
+            t.last_focus = Some(id);
+        }
+        t
+    }
+
+    /// Total pixel area covered by a set of rects (no double-counting assumed;
+    /// paired with the no-overlap check below).
+    fn covered(rects: &[(WinId, Rectangle<i32, Logical>)]) -> i64 {
+        rects
+            .iter()
+            .map(|(_, r)| r.size.w as i64 * r.size.h as i64)
+            .sum()
+    }
+
+    fn overlaps_any(rects: &[(WinId, Rectangle<i32, Logical>)]) -> bool {
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                if rects[i]
+                    .1
+                    .intersection(rects[j].1)
+                    .is_some_and(|x| x.size.w > 0 && x.size.h > 0)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn insert_without_focus_does_not_steal_half() {
+        // Two windows -> root is a Split[leaf, leaf].
+        let mut t = tiled_with(2);
+        // Insert a third with NO focus. Regression: it must NOT fall back to the
+        // root Split and wrap the whole tree in a 50/50 split (which would hand the
+        // new window half the workspace). It should land beside a leaf -> three
+        // ~equal columns.
+        t.tree.insert(3, None);
+        let rects = t.compute(area(1200, 800));
+        assert_eq!(rects.len(), 3, "all three windows present");
+        let max_w = rects.iter().map(|(_, r)| r.size.w).max().unwrap();
+        assert!(
+            max_w < 500,
+            "focus=None must not give any window ~half the workspace (max width {max_w}; thirds of 1200 ≈ 400)"
+        );
+        assert!(!overlaps_any(&rects), "tiled rects must not overlap");
+    }
+
+    // (a) One window fills the whole area minus the outer gap margin.
+    #[test]
+    fn one_window_fills_area_minus_gaps() {
+        let t = tiled_with(1);
+        let rects = t.compute(area(1000, 800));
+        assert_eq!(rects.len(), 1);
+        let (win, r) = rects[0];
+        assert_eq!(win, 1);
+        // Single leaf == root inset by GAP/2 on every side.
+        assert_eq!(r.loc, Point::from((GAP / 2, GAP / 2)));
+        assert_eq!(r.size, Size::from((1000 - GAP, 800 - GAP)));
+    }
+
+    // (b) Two windows split 50/50 along the default (horizontal) orientation.
+    #[test]
+    fn two_windows_split_50_50() {
+        let t = tiled_with(2);
+        let mut rects = t.compute(area(1000, 800));
+        rects.sort_by_key(|(_, r)| r.loc.x);
+        assert_eq!(rects.len(), 2);
+
+        // Work area after the outer margin: x in [2, 998], width 996; the shared
+        // boundary is at the midpoint (2 + 996/2 = 500), each side then loses
+        // GAP/2 (=2) at the shared edge.
+        let (_, left) = rects[0];
+        let (_, right) = rects[1];
+        // Left: from x=2 to the gutter (500 - 2).
+        assert_eq!(left.loc, Point::from((2, 2)));
+        assert_eq!(left.size, Size::from((500 - 2 - 2, 800 - 4)));
+        // Right: from (500 + 2) to 998.
+        assert_eq!(right.loc, Point::from((500 + 2, 2)));
+        assert_eq!(right.size, Size::from((998 - (500 + 2), 800 - 4)));
+        // Equal halves.
+        assert_eq!(left.size.w, right.size.w);
+        // GAP px between them.
+        assert_eq!(right.loc.x - (left.loc.x + left.size.w), GAP);
+        assert!(!overlaps_any(&rects));
+    }
+
+    // (c) Three windows tile without overlap and union-cover the work area.
+    #[test]
+    fn three_windows_no_overlap_cover() {
+        let t = tiled_with(3);
+        let rects = t.compute(area(1200, 800));
+        assert_eq!(rects.len(), 3);
+        assert!(!overlaps_any(&rects));
+
+        // They should span the full work area along x (first starts at the inset
+        // margin, last ends at the inset right edge) and share full height.
+        let mut by_x = rects.clone();
+        by_x.sort_by_key(|(_, r)| r.loc.x);
+        assert_eq!(by_x[0].1.loc.x, GAP / 2);
+        let last = by_x.last().unwrap().1;
+        assert_eq!(last.loc.x + last.size.w, 1200 - GAP / 2);
+        for (_, r) in &rects {
+            assert_eq!(r.loc.y, GAP / 2);
+            assert_eq!(r.size.h, 800 - GAP);
+        }
+    }
+
+    // (d) Closing the middle of 3 reflows the survivors to fill the area.
+    #[test]
+    fn closing_middle_reflows_survivors() {
+        let mut t = tiled_with(3);
+        // Window 2 is the middle child of the root split.
+        t.tree.remove(2);
+        let rects = t.compute(area(1200, 800));
+        assert_eq!(rects.len(), 2);
+        let ids: Vec<WinId> = rects.iter().map(|(id, _)| *id).collect();
+        assert!(ids.contains(&1) && ids.contains(&3) && !ids.contains(&2));
+        assert!(!overlaps_any(&rects));
+        // Survivors still cover the full width.
+        let mut by_x = rects.clone();
+        by_x.sort_by_key(|(_, r)| r.loc.x);
+        assert_eq!(by_x[0].1.loc.x, GAP / 2);
+        let last = by_x.last().unwrap().1;
+        assert_eq!(last.loc.x + last.size.w, 1200 - GAP / 2);
+    }
+
+    // (e) A single-child split collapses on removal (tree shape, not just geo).
+    #[test]
+    fn single_child_split_collapses() {
+        let mut t = tiled_with(2);
+        // Root is a split of [leaf1, leaf2]. Removing one must collapse the split
+        // so the root becomes the surviving leaf directly (no orphan split node).
+        t.tree.remove(1);
+        match t.tree.root.and_then(|r| t.tree.nodes.get(&r)) {
+            Some(Node::Leaf { win }) => assert_eq!(*win, 2),
+            other => panic!("expected root to collapse to a Leaf, got {other:?}"),
+        }
+        // Exactly one node remains (the leaf); the split was reaped.
+        assert_eq!(t.tree.nodes.len(), 1);
+        assert_eq!(t.tree.len(), 1);
+
+        // And it now fills the area minus gaps, like a fresh single window.
+        let rects = t.compute(area(1000, 800));
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].1.size, Size::from((1000 - GAP, 800 - GAP)));
+    }
+
+    // (f) Output-resize re-flows proportionally (same tree, different area).
+    #[test]
+    fn output_resize_reflows_proportionally() {
+        let t = tiled_with(2);
+        let small = t.compute(area(1000, 800));
+        let large = t.compute(area(2000, 800));
+
+        let mut s = small.clone();
+        s.sort_by_key(|(_, r)| r.loc.x);
+        let mut l = large.clone();
+        l.sort_by_key(|(_, r)| r.loc.x);
+
+        // Still 50/50 after the resize: each side's width roughly doubles.
+        assert_eq!(s[0].1.size.w, s[1].1.size.w);
+        assert_eq!(l[0].1.size.w, l[1].1.size.w);
+        assert!(l[0].1.size.w > s[0].1.size.w);
+        // Full-width coverage at the new size.
+        assert_eq!(l[0].1.loc.x, GAP / 2);
+        assert_eq!(l[1].1.loc.x + l[1].1.size.w, 2000 - GAP / 2);
+        assert!(!overlaps_any(&large));
+    }
+
+    // (g) Configure-diff cache: arranging twice with the same area yields no
+    //     second configure (tested at the compute/diff level, no Space needed).
+    #[test]
+    fn configure_diff_suppresses_second_pass() {
+        let mut t = tiled_with(2);
+        let a = area(1000, 800);
+
+        let first = t.compute(a);
+        let changed1 = t.diff(&first);
+        // First pass: both windows are newly configured.
+        assert_eq!(changed1.len(), 2);
+
+        let second = t.compute(a);
+        let changed2 = t.diff(&second);
+        // Second identical pass: nothing changed -> no configures.
+        assert!(
+            changed2.is_empty(),
+            "expected no re-configures, got {changed2:?}"
+        );
+
+        // A real change (resize) re-configures everyone again.
+        let third = t.compute(area(1600, 800));
+        let changed3 = t.diff(&third);
+        assert_eq!(changed3.len(), 2);
+    }
+
+    // Extra: the diff cache forgets windows removed from the tree, so a recycled
+    // WinId can't match a stale rect.
+    #[test]
+    fn diff_cache_drops_removed_windows() {
+        let mut t = tiled_with(2);
+        let a = area(1000, 800);
+        let _ = t.diff(&t.compute(a));
+        assert_eq!(t.configured.len(), 2);
+
+        t.tree.remove(2);
+        // Re-diff with only window 1 present; the cache must shrink to it.
+        let changed = t.diff(&t.compute(a));
+        assert_eq!(t.configured.len(), 1);
+        assert!(t.configured.contains_key(&1));
+        // Window 1's rect grew (now fills the area), so it re-configures.
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].0, 1);
+    }
+
+    // Extra: from_snapshot rebuilds an equivalent tree (used by SetLayout).
+    #[test]
+    fn from_snapshot_tiles_all_items() {
+        let snap = LayoutSnapshot {
+            items: vec![
+                (1, area(0, 0), Placement::Floating),
+                (2, area(0, 0), Placement::Floating),
+                (3, area(0, 0), Placement::Floating),
+            ],
+        };
+        let t = Tiled::from_snapshot(&snap);
+        let rects = t.compute(area(1200, 800));
+        assert_eq!(rects.len(), 3);
+        assert!(!overlaps_any(&rects));
+        assert!(covered(&rects) > 0);
+    }
+}

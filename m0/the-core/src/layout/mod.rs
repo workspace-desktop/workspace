@@ -18,6 +18,7 @@
 //! is wired in this milestone.
 
 pub mod floating;
+pub mod tiled;
 
 use std::cell::RefCell;
 
@@ -220,8 +221,10 @@ impl Workspace {
     }
 }
 
-/// The layout modes a workspace can be in. Only [`Floating`](LayoutKind::Floating)
-/// is constructible in this milestone; the rest land in later phases.
+/// The layout modes a workspace can be in. [`Floating`](LayoutKind::Floating) and
+/// [`Tiled`](LayoutKind::Tiled) are constructible; `Mixed`/`Rows` land in later
+/// phases (and currently degrade to Floating in [`build`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayoutKind {
     Floating,
     Tiled,
@@ -229,15 +232,31 @@ pub enum LayoutKind {
     Rows,
 }
 
-/// Build a boxed layout of `kind`, re-absorbing the windows described by `snap`
-/// into `area`. Only Floating is implemented in this milestone; the others fall
-/// back to Floating so a mis-set kind degrades to today's behaviour rather than
-/// panicking.
-pub fn build(kind: LayoutKind, _snap: LayoutSnapshot, _area: LayoutArea) -> Box<dyn Layout> {
-    match kind {
-        LayoutKind::Floating | LayoutKind::Tiled | LayoutKind::Mixed | LayoutKind::Rows => {
-            Box::new(floating::Floating)
+impl LayoutKind {
+    /// Parse the D-Bus `SetLayout` mode string (`"floating"` / `"tiled"`),
+    /// case-insensitively. Returns `None` for an unknown mode so the bus handler
+    /// can reject it rather than silently picking a default.
+    /// Only the **implemented** modes are accepted; `"mixed"`/`"rows"` are
+    /// deliberately rejected (→ `InvalidArgs`) until their phases land, rather than
+    /// being accepted and then silently degraded to Floating by [`build`]. Add
+    /// them here once `build` actually constructs them.
+    pub fn from_mode(mode: &str) -> Option<Self> {
+        match mode.to_ascii_lowercase().as_str() {
+            "floating" => Some(Self::Floating),
+            "tiled" => Some(Self::Tiled),
+            _ => None,
         }
+    }
+}
+
+/// Build a boxed layout of `kind`, re-absorbing the windows described by `snap`
+/// into `area`. Floating and Tiled are implemented; Mixed/Rows fall back to
+/// Floating so a mis-set kind degrades to today's behaviour rather than
+/// panicking. The caller `arrange`s the result on the active workspace.
+pub fn build(kind: LayoutKind, snap: LayoutSnapshot, _area: LayoutArea) -> Box<dyn Layout> {
+    match kind {
+        LayoutKind::Tiled => Box::new(tiled::Tiled::from_snapshot(&snap)),
+        LayoutKind::Floating | LayoutKind::Mixed | LayoutKind::Rows => Box::new(floating::Floating),
     }
 }
 
@@ -287,4 +306,19 @@ pub fn window_state(window: &Window) -> Option<WindowState> {
             .get::<RefCell<WindowState>>()
             .map(|cell| *cell.borrow())
     })
+}
+
+/// Update a window's [`Placement`] in place. Used by the tiling layout to record
+/// `Placement::Tiled(node)` (or to restore `Floating` on a mode swap). No-op if
+/// no [`WindowState`] has been minted yet (same `with_states`/`RefCell` path as
+/// [`window_state`]).
+pub fn set_placement(window: &Window, placement: Placement) {
+    let Some(toplevel) = window.toplevel() else {
+        return;
+    };
+    with_states(toplevel.wl_surface(), |states| {
+        if let Some(cell) = states.data_map.get::<RefCell<WindowState>>() {
+            cell.borrow_mut().placement = placement;
+        }
+    });
 }
