@@ -81,8 +81,9 @@ pub enum PointerAction {
     Move { window: Window },
     /// Floating edge resize.
     ResizeWindow { window: Window, edges: ResizeEdge },
-    /// Tiling split-ratio drag.
-    ResizeGutter { gutter: NodeId },
+    /// Tiling split-ratio drag: the [`Gutter`] (split + boundary + span) the press
+    /// landed on, enough for a grab to resize it without re-querying the layout.
+    ResizeGutter { gutter: Gutter },
     /// Fall through to the caller's existing raise + focus behaviour.
     None,
 }
@@ -122,9 +123,18 @@ pub struct Placed {
 /// Chrome the layout wants drawn + hit-tested this frame (gutters, drop pill).
 #[derive(Clone, Copy, Debug)]
 pub struct Gutter {
+    /// The hit-test strip between two adjacent tiles.
     pub rect: Rectangle<i32, Logical>,
+    /// Axis the parent split lays its children along (the gutter resizes along it).
     pub axis: Orientation,
+    /// The parent `Split` node this gutter belongs to.
     pub node: NodeId,
+    /// Index of the gap within the split: the boundary between `children[boundary]`
+    /// and `children[boundary + 1]`. Identifies which split ratio a drag adjusts.
+    pub boundary: usize,
+    /// Length (px) of the parent split along [`Self::axis`], so a pointer pixel
+    /// delta can be converted to a fraction of the split when resizing.
+    pub span: i32,
 }
 
 /// Snapshot for lossless workspace-migration / mode-swap. (graft: Design 3 WinId)
@@ -188,8 +198,10 @@ pub trait Layout {
         pos: Point<f64, Logical>,
     );
 
-    /// Adjust a split ratio from a gutter drag; the next `arrange` re-flows.
-    fn resize_gutter(&mut self, area: LayoutArea, gutter: NodeId, pos: Point<f64, Logical>);
+    /// Adjust a split ratio from a gutter drag by `delta_fraction` (a fraction of
+    /// the gutter's parent-split span, signed along [`Gutter::axis`]); the next
+    /// `arrange` re-flows. No-op for layouts without gutters.
+    fn resize_gutter(&mut self, _gutter: &Gutter, _delta_fraction: f32) {}
 
     /// Whether this mode permits free-floating windows (pure Tiled = false).
     /// (graft: Design 2)

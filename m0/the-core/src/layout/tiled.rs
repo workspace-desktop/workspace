@@ -47,6 +47,10 @@ const GAP: i32 = 4;
 /// side-by-side (the new window opens to the right of the focused one).
 const DEFAULT_ORIENTATION: Orientation = Orientation::Horizontal;
 
+/// Extra px around a gutter's `GAP`-wide strip that still counts as a grab, so the
+/// 4px gap between tiles is comfortably clickable.
+const GUTTER_GRAB_SLOP: i32 = 6;
+
 /// A node in the tiling [`Tree`]. Either an interior `Split` with N children and
 /// N matching `sizes` weights, or a `Leaf` holding one window's [`WinId`].
 #[derive(Clone, Debug, PartialEq)]
@@ -289,6 +293,44 @@ impl Tree {
             self.remove(w);
         }
     }
+
+    /// Move the split ratio at `split`'s `boundary` gap (between `children[boundary]`
+    /// and `children[boundary + 1]`) by `delta_fraction` of the split's total span:
+    /// the boundary edge shifts by exactly `delta_fraction * span`. The two adjacent
+    /// children's combined weight is preserved (so other children don't move), and
+    /// neither is allowed below [`MIN_FRACTION`] of the split. Other splits and the
+    /// gap's non-adjacent siblings are untouched.
+    fn resize_boundary(&mut self, split: NodeId, boundary: usize, delta_fraction: f32) {
+        const MIN_FRACTION: f32 = 0.05;
+        // Reject a NaN/inf delta (would persist NaN weights and poison every future
+        // layout) before touching anything.
+        if !delta_fraction.is_finite() {
+            return;
+        }
+        let Some(Node::Split { sizes, .. }) = self.nodes.get_mut(&split) else {
+            return;
+        };
+        // Need two adjacent children at `boundary`; the `len() < 2` guard also
+        // keeps `len() - 1` from underflowing and `boundary + 1` from overflowing.
+        if sizes.len() < 2 || boundary >= sizes.len() - 1 {
+            return;
+        }
+        let total: f32 = sizes.iter().sum();
+        if total <= 0.0 {
+            return;
+        }
+        let min = MIN_FRACTION * total;
+        let combined = sizes[boundary] + sizes[boundary + 1];
+        // If the pair is already smaller than two minimums, just halve it; otherwise
+        // clamp the moved child into [min, combined - min] (a valid range there).
+        let new_a = if combined <= 2.0 * min {
+            combined * 0.5
+        } else {
+            (sizes[boundary] + delta_fraction * total).clamp(min, combined - min)
+        };
+        sizes[boundary] = new_a;
+        sizes[boundary + 1] = combined - new_a;
+    }
 }
 
 /// Pure geometry: walk `tree` over `area`, emitting one rect per leaf. Each leaf
@@ -455,6 +497,25 @@ impl Tiled {
         layout_tree(&self.tree, area)
     }
 
+    /// The gutter under `pos` (its hit-rect grown by `slop` px), if any — the
+    /// boundary a press at `pos` would start resizing. Reads the gutters from the
+    /// last [`arrange`](Tiled::arrange). The interactive grab that turns this into a
+    /// live drag is the remaining (input-driven) half of Phase 3.
+    pub fn gutter_under(&self, pos: Point<f64, Logical>, slop: i32) -> Option<Gutter> {
+        let p = pos.to_i32_round();
+        // With narrow nested tiles, slop-expanded gutters can overlap; pick the
+        // NEAREST gutter (perpendicular distance to its centre line) rather than the
+        // first in the list, so a click resolves to the closest boundary.
+        self.gutters
+            .iter()
+            .filter(|g| inset(g.rect, -slop).contains(p))
+            .min_by_key(|g| match g.axis {
+                Orientation::Horizontal => (p.x - (g.rect.loc.x + g.rect.size.w / 2)).abs(),
+                Orientation::Vertical => (p.y - (g.rect.loc.y + g.rect.size.h / 2)).abs(),
+            })
+            .copied()
+    }
+
     /// Pure configure-diff: of the freshly `compute`d rects, return only those
     /// that changed vs the cache, and update the cache to match. The returned set
     /// is exactly the windows that must be re-`configure`d this `arrange`.
@@ -577,11 +638,14 @@ impl Layout for Tiled {
         _area: LayoutArea,
         pos: Point<f64, Logical>,
     ) -> PointerAction {
-        // Phase 2: resolve the window under the cursor for the input seam, but
-        // take no tiling action yet (gutter drags / tear-out are Phase 3/4). The
-        // caller falls through to its existing raise + focus behaviour.
+        // A press on a gutter starts a split-resize; the caller turns this into a
+        // GutterResizeGrab. Otherwise fall through to its raise + focus behaviour
+        // (tear-out is Phase 4).
         let _ = space.element_under(pos);
-        PointerAction::None
+        match self.gutter_under(pos, GUTTER_GRAB_SLOP) {
+            Some(gutter) => PointerAction::ResizeGutter { gutter },
+            None => PointerAction::None,
+        }
     }
 
     fn drop_target(
@@ -604,8 +668,13 @@ impl Layout for Tiled {
         // No interactive drag in Phase 2.
     }
 
-    fn resize_gutter(&mut self, _area: LayoutArea, _gutter: NodeId, _pos: Point<f64, Logical>) {
-        // Gutter resize is Phase 3.
+    fn resize_gutter(&mut self, gutter: &Gutter, delta_fraction: f32) {
+        // Shift the split ratio at this gutter's boundary; the next arrange reflows.
+        // The pointer grab that drives this (turning a pixel drag into
+        // delta_fraction = drag_px / gutter.span) lands with the interactive part
+        // of Phase 3.
+        self.tree
+            .resize_boundary(gutter.node, gutter.boundary, delta_fraction);
     }
 
     fn allows_floating(&self) -> bool {
@@ -702,7 +771,9 @@ fn gutters_node(tree: &Tree, id: NodeId, area: Rectangle<i32, Logical>, out: &mu
             )
         };
         // The strip between this child and the next.
-        if i + 1 < children.len() {
+        // `span` is the divisor when a grab turns a pixel drag into a fraction, so
+        // never emit a gutter for a degenerate (<= 0) span.
+        if i + 1 < children.len() && span > 0 {
             let g = if horizontal {
                 Rectangle::new(
                     Point::from((edge - GAP / 2, area.loc.y)),
@@ -718,6 +789,8 @@ fn gutters_node(tree: &Tree, id: NodeId, area: Rectangle<i32, Logical>, out: &mu
                 rect: g,
                 axis: *orientation,
                 node: id,
+                boundary: i,
+                span,
             });
         }
         gutters_node(
@@ -974,5 +1047,73 @@ mod tests {
         assert_eq!(rects.len(), 3);
         assert!(!overlaps_any(&rects));
         assert!(covered(&rects) > 0);
+    }
+
+    // ---- Phase 3 (headless half): gutter hit-test + split-resize math ----
+
+    fn width_of(rects: &[(WinId, Rectangle<i32, Logical>)], id: WinId) -> i32 {
+        rects.iter().find(|(i, _)| *i == id).unwrap().1.size.w
+    }
+
+    #[test]
+    fn gutter_hit_test_finds_the_boundary() {
+        let mut t = tiled_with(2); // win1 | win2, vertical boundary at x≈500
+        t.gutters = gutters_for(&t.tree, area(1000, 800));
+        // On the centre strip -> hits the single gutter (boundary 0).
+        let g = t.gutter_under(Point::from((500.0, 400.0)), 6);
+        assert!(g.is_some(), "the centre boundary should hit a gutter");
+        let g = g.unwrap();
+        assert_eq!(g.boundary, 0);
+        assert_eq!(g.axis, Orientation::Horizontal);
+        assert_eq!(g.span, 1000 - GAP); // span is the split area minus the outer half-gaps
+                                        // Deep inside the left tile is not a gutter.
+        assert!(t.gutter_under(Point::from((120.0, 400.0)), 6).is_none());
+    }
+
+    #[test]
+    fn resize_boundary_shifts_the_ratio_one_to_one() {
+        let mut t = tiled_with(2);
+        let split = t.tree.root.unwrap();
+        let before = t.compute(area(1000, 800));
+        // Move the boundary right by 20% of the span.
+        t.tree.resize_boundary(split, 0, 0.2);
+        let after = t.compute(area(1000, 800));
+        // Left grew ~200px, right shrank ~200px; combined width unchanged.
+        assert!(width_of(&after, 1) >= width_of(&before, 1) + 180);
+        assert!(width_of(&after, 2) <= width_of(&before, 2) - 180);
+        assert_eq!(
+            width_of(&before, 1) + width_of(&before, 2),
+            width_of(&after, 1) + width_of(&after, 2),
+            "the two tiles' combined width is preserved",
+        );
+    }
+
+    #[test]
+    fn resize_boundary_clamps_to_a_minimum() {
+        let mut t = tiled_with(2);
+        let split = t.tree.root.unwrap();
+        t.tree.resize_boundary(split, 0, 5.0); // absurd overshoot
+        let after = t.compute(area(1000, 800));
+        assert!(
+            width_of(&after, 2) > 20,
+            "the shrunk tile keeps a minimum width, got {}",
+            width_of(&after, 2)
+        );
+    }
+
+    #[test]
+    fn resize_first_boundary_leaves_non_adjacent_tile_alone() {
+        let mut t = tiled_with(3); // win1 | win2 | win3 (one 3-child split)
+        let split = t.tree.root.unwrap();
+        let before = t.compute(area(1200, 800));
+        t.tree.resize_boundary(split, 0, 0.1); // boundary between win1 and win2
+        let after = t.compute(area(1200, 800));
+        assert_eq!(
+            width_of(&after, 3),
+            width_of(&before, 3),
+            "win3 isn't adjacent to boundary 0 — it must not move",
+        );
+        assert!(width_of(&after, 1) > width_of(&before, 1), "win1 grew");
+        assert!(width_of(&after, 2) < width_of(&before, 2), "win2 shrank");
     }
 }

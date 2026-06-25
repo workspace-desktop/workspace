@@ -180,6 +180,30 @@ impl TheCore {
         tracing::info!(idx, mode = self.workspaces[idx].layout.name(), "layout set");
     }
 
+    /// Toggle the active workspace between Tiled and Floating. Bound to Super+T so
+    /// the tiling can be exercised without a D-Bus call.
+    pub fn toggle_active_tiling(&mut self) {
+        let idx = self.active_workspace;
+        let next = if self.workspaces[idx].layout.name() == "tiled" {
+            LayoutKind::Floating
+        } else {
+            LayoutKind::Tiled
+        };
+        self.set_workspace_layout(idx, next);
+    }
+
+    /// Apply a gutter drag to the active layout: nudge the split ratio, then
+    /// re-arrange so the change is visible. Driven by [`GutterResizeGrab`]; routes
+    /// through [`Layout::resize_gutter`] so the engine stays authoritative.
+    ///
+    /// [`GutterResizeGrab`]: crate::grabs::GutterResizeGrab
+    /// [`Layout::resize_gutter`]: crate::layout::Layout::resize_gutter
+    pub fn resize_active_gutter(&mut self, gutter: &layout::Gutter, delta_fraction: f32) {
+        self.with_layout(|layout, _space, _area| layout.resize_gutter(gutter, delta_fraction));
+        self.with_layout(|layout, space, area| layout.arrange(space, area));
+        self.queue_redraw();
+    }
+
     /// Cancel any in-flight interactive pointer grab (move/resize). `unset_grab`
     /// runs the grab's `unset` (which finishes a resize cleanly) and clears pointer
     /// focus. `get_pointer()` returns a cheap `Arc`-backed clone, so holding it
