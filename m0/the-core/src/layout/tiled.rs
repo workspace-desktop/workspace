@@ -520,28 +520,36 @@ impl Tree {
         }
     }
 
-    /// Swap the positions of windows `a` and `b` by exchanging the `WinId`s their
-    /// leaf nodes hold (the tree structure is untouched). No-op if either is absent.
     /// Stack `dragged` onto terminal node `target` (a leaf becomes a 2-window stack;
     /// an existing stack gains a member). `dragged` is pulled out of its current spot
     /// first, and becomes the active (front) tab. No-op if `dragged` isn't managed or
-    /// `target` is a split.
+    /// `target` isn't a terminal (leaf/stack) tile.
     fn stack_onto(&mut self, target: NodeId, dragged: WinId) {
         if !self.leaves.contains_key(&dragged) {
             return;
         }
-        // `target` is a Leaf or Stack (a terminal); removing `dragged` elsewhere
-        // only collapses splits, never deletes `target`.
+        // Validate `target` is a terminal BEFORE removing `dragged` — otherwise a
+        // split/missing target would leave `dragged` evicted from the tree (lost).
+        let existing = match self.nodes.get(&target) {
+            Some(Node::Stack { .. }) => None,
+            Some(Node::Leaf { win }) => Some(*win),
+            _ => return, // a split (or gone) — can't stack onto it
+        };
+        if existing == Some(dragged) {
+            return; // already the (only) window of this target
+        }
+
+        // Safe now: removing `dragged` elsewhere only collapses splits, never deletes
+        // a different terminal `target`.
         self.remove(dragged);
-        match self.nodes.get(&target) {
-            Some(Node::Stack { .. }) => {
+        match existing {
+            None => {
                 if let Some(Node::Stack { wins, active }) = self.nodes.get_mut(&target) {
                     wins.push(dragged);
                     *active = wins.len() - 1;
                 }
             }
-            Some(Node::Leaf { win }) => {
-                let existing = *win;
+            Some(existing) => {
                 self.nodes.insert(
                     target,
                     Node::Stack {
@@ -550,7 +558,6 @@ impl Tree {
                     },
                 );
             }
-            _ => return, // target is a split (or gone) — can't stack onto it
         }
         self.leaves.insert(dragged, target);
     }
@@ -1006,10 +1013,9 @@ impl Tiled {
             }
             DropZone::Swap { leaf } => {
                 // Centre drop = stack the dragged window onto the target's tile
-                // (COSMIC behaviour). No-op if it's the dragged window's own tile.
-                if self.tree.win_of(leaf) != Some(dragged) {
-                    self.tree.stack_onto(leaf, dragged);
-                }
+                // (COSMIC behaviour). stack_onto no-ops on a non-terminal target or
+                // the dragged window's own tile.
+                self.tree.stack_onto(leaf, dragged);
             }
             DropZone::IntoEmpty => {
                 // Drop into an empty tiled workspace: insert as the first leaf. (If
@@ -2130,6 +2136,21 @@ mod tests {
             r.iter().all(|(_, rr)| *rr == rect0),
             "stack shares one rect"
         );
+    }
+
+    #[test]
+    fn stack_onto_split_target_is_a_noop_and_keeps_dragged() {
+        // Regression: stack_onto must validate the target BEFORE evicting `dragged`,
+        // or a non-terminal (split) target would lose the window entirely.
+        let mut t = tiled_with(3);
+        let a = area(1200, 800);
+        let root = t.tree.root.unwrap(); // root is a Split with 3 children
+        assert!(matches!(t.tree.nodes.get(&root), Some(Node::Split { .. })));
+        t.tree.stack_onto(root, 2); // target is a split → no-op
+        assert_wellformed(&t);
+        let r = t.compute(a);
+        assert_eq!(r.len(), 3, "all three windows survive");
+        assert!(r.iter().any(|(w, _)| *w == 2), "dragged win2 not lost");
     }
 
     #[test]
