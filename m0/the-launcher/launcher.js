@@ -1,0 +1,232 @@
+#!/usr/bin/env -S gjs -m
+//
+// the-launcher — a minimal app launcher for the shell.
+//
+// Lists every installed application: native .desktop apps, Flatpak and Snap (all of
+// which export .desktop into XDG_DATA_DIRS, so Gio.AppInfo sees them) PLUS AppImages
+// dropped in ~/Applications (which have no .desktop, so we scan for them). Shows a
+// text list you can filter by typing, navigate with Up/Down, and launch with Enter
+// or a click. Escape closes it.
+//
+// Run inside the Core's session (overlay layer-shell surface):
+//   WAYLAND_DISPLAY=wayland-1 GDK_BACKEND=wayland GSK_RENDERER=gl \
+//     LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so.0 gjs -m launcher.js
+//
+// Headless check (no window — prints the discovered apps and exits):
+//   gjs -m launcher.js --list
+//
+import Gtk from 'gi://Gtk?version=4.0';
+import Gdk from 'gi://Gdk?version=4.0';
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+import system from 'system';
+
+// ---- Discovery -------------------------------------------------------------
+
+// Classify by how the .desktop's command launches it (for the list label only).
+function classify(commandline) {
+    if (!commandline) return 'app';
+    if (commandline.includes('flatpak run')) return 'flatpak';
+    if (commandline.includes('snap run') || commandline.includes('/snap/')) return 'snap';
+    return 'native';
+}
+
+// All XDG-visible apps (native + Flatpak + Snap), filtered to the ones meant to be
+// shown, then AppImages in ~/Applications. Returns [{ name, kind, launch() }].
+function discoverApps() {
+    const apps = [];
+
+    for (const info of Gio.AppInfo.get_all()) {
+        if (!info.should_show()) continue; // honours NoDisplay / Hidden / OnlyShowIn
+        const cmd = info.get_commandline();
+        apps.push({
+            name: info.get_name() || info.get_id(),
+            kind: classify(cmd),
+            launch: () => info.launch([], null),
+        });
+    }
+
+    const home = GLib.get_home_dir();
+    const appsDir = Gio.File.new_for_path(`${home}/Applications`);
+    if (appsDir.query_exists(null)) {
+        const en = appsDir.enumerate_children(
+            'standard::name,standard::type',
+            Gio.FileQueryInfoFlags.NONE,
+            null,
+        );
+        let fi;
+        while ((fi = en.next_file(null)) !== null) {
+            if (fi.get_file_type() === Gio.FileType.DIRECTORY) continue;
+            const name = fi.get_name();
+            // Only actual AppImages — not every executable in the folder (scripts,
+            // binaries) which would be mislabelled and clutter the list.
+            if (!name.toLowerCase().endsWith('.appimage')) continue;
+            const path = `${home}/Applications/${name}`;
+            apps.push({
+                name: name.replace(/\.AppImage$/i, ''),
+                kind: 'appimage',
+                launch: () => {
+                    // chmod SYNCHRONOUSLY and check its exit status, so a failure
+                    // (missing/permission) throws here and the caller keeps the UI
+                    // open instead of closing on a no-op. Then spawn the AppImage
+                    // (spawn_async throws if the binary itself can't be started).
+                    const [, , , status] = GLib.spawn_sync(
+                        null,
+                        ['chmod', '+x', path],
+                        null,
+                        GLib.SpawnFlags.SEARCH_PATH,
+                        null,
+                    );
+                    GLib.spawn_check_exit_status(status);
+                    GLib.spawn_async(
+                        null,
+                        [path],
+                        null,
+                        GLib.SpawnFlags.DO_NOT_REAP_CHILD,
+                        null,
+                    );
+                    return true;
+                },
+            });
+        }
+    }
+
+    // De-dupe by name+kind (so a native and a Flatpak build of the same app both
+    // stay — only true duplicates are dropped) and sort case-insensitively.
+    const seen = new Set();
+    return apps
+        .filter((a) => {
+            const key = `${a.name}\0${a.kind}`;
+            return seen.has(key) ? false : (seen.add(key), true);
+        })
+        .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+}
+
+// ---- Headless mode ---------------------------------------------------------
+
+if (ARGV.includes('--list')) {
+    const apps = discoverApps();
+    for (const a of apps) print(`${a.kind.padEnd(8)} ${a.name}`);
+    print(`\n${apps.length} apps`);
+    system.exit(0);
+}
+
+// Lazy-load gtk4-layer-shell only for the UI path (NOT --list), so the headless
+// listing works on systems without the layer-shell typelib. null => plain window.
+const LayerShell = await import('gi://Gtk4LayerShell')
+    .then((m) => m.default)
+    .catch(() => null);
+
+// ---- UI --------------------------------------------------------------------
+
+const app = new Gtk.Application({
+    application_id: 'org.theshell.Launcher',
+    flags: Gio.ApplicationFlags.NON_UNIQUE,
+});
+
+app.connect('activate', () => {
+    const apps = discoverApps();
+
+    const win = new Gtk.ApplicationWindow({ application: app, title: 'Applications' });
+
+    // Layer-shell: an overlay surface, centred, that takes keyboard focus so Up/Down/
+    // Enter/typing work. If the compositor has no wlr-layer-shell (e.g. run directly
+    // on the host for testing), is_supported() is false and we just show a normal
+    // window.
+    if (LayerShell && LayerShell.is_supported()) {
+        LayerShell.init_for_window(win);
+        LayerShell.set_namespace(win, 'theshell-launcher');
+        LayerShell.set_layer(win, LayerShell.Layer.OVERLAY);
+        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE);
+    }
+
+    win.set_default_size(480, 560);
+
+    const root = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL,
+        margin_top: 12,
+        margin_bottom: 12,
+        margin_start: 12,
+        margin_end: 12,
+        spacing: 8,
+    });
+
+    const search = new Gtk.SearchEntry({ placeholder_text: 'Type to filter…' });
+    root.append(search);
+
+    const list = new Gtk.ListBox({ selection_mode: Gtk.SelectionMode.SINGLE });
+    const scroller = new Gtk.ScrolledWindow({ vexpand: true });
+    scroller.set_child(list);
+    root.append(scroller);
+
+    // One row per app; stash the app object on the row for activation.
+    const rows = [];
+    for (const a of apps) {
+        const row = new Gtk.ListBoxRow();
+        row._app = a;
+        const label = new Gtk.Label({
+            // Escape the app name: it comes from .desktop/filenames and can contain
+            // <, >, & which would otherwise be parsed as (broken) Pango markup. `kind`
+            // is one of our fixed tags, so it's safe.
+            label: `${GLib.markup_escape_text(a.name, -1)}    <span alpha="55%">${a.kind}</span>`,
+            use_markup: true,
+            xalign: 0,
+            margin_top: 6,
+            margin_bottom: 6,
+            margin_start: 8,
+            margin_end: 8,
+        });
+        row.set_child(label);
+        list.append(row);
+        rows.push(row);
+    }
+
+    const launch = (row) => {
+        if (!row || !row._app) return;
+        try {
+            row._app.launch();
+            app.quit(); // only close once something actually started
+        } catch (e) {
+            logError(e, `the-launcher: failed to launch ${row._app.name}`);
+            // Stay open so the user can pick another app.
+        }
+    };
+
+    list.connect('row-activated', (_l, row) => launch(row));
+
+    // Type-to-filter: capture keystrokes into the search entry from anywhere in the
+    // window, filter the list, and keep a visible row selected so Enter works.
+    const term = () => search.get_text().toLowerCase();
+    list.set_filter_func((row) => row._app.name.toLowerCase().includes(term()));
+    search.set_key_capture_widget(win);
+    const selectFirstVisible = () => {
+        const first = rows.find((r) => r.get_mapped() && r.get_child_visible() !== false && r.is_visible());
+        // Fallback: first row whose filter passes.
+        const r = first || rows.find((row) => row._app.name.toLowerCase().includes(term()));
+        if (r) list.select_row(r);
+    };
+    search.connect('search-changed', () => {
+        list.invalidate_filter();
+        selectFirstVisible();
+    });
+    // Enter in the search entry launches the current selection.
+    search.connect('activate', () => launch(list.get_selected_row()));
+
+    // Escape closes the launcher.
+    const keys = new Gtk.EventControllerKey();
+    keys.connect('key-pressed', (_c, keyval) => {
+        if (keyval === Gdk.KEY_Escape) {
+            app.quit();
+            return true;
+        }
+        return false;
+    });
+    win.add_controller(keys);
+
+    if (rows.length) list.select_row(rows[0]);
+
+    win.set_child(root);
+    win.present();
+});
+
+app.run([programInvocationName].concat(ARGV));
