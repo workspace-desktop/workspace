@@ -7,6 +7,7 @@
 use std::{ffi::OsString, rc::Rc, sync::Arc, time::Duration};
 
 use smithay::{
+    backend::renderer::element::solid::SolidColorBuffer,
     desktop::{
         layer_map_for_output, LayerSurface as WlrDesktopLayerSurface, PopupManager, Space, Window,
         WindowSurfaceType,
@@ -25,7 +26,7 @@ use smithay::{
             Display, DisplayHandle,
         },
     },
-    utils::{Logical, Point},
+    utils::{Logical, Point, Rectangle},
     wayland::{
         compositor::{CompositorClientState, CompositorState},
         output::OutputManagerState,
@@ -41,7 +42,7 @@ use smithay::{
 use zbus::blocking::Connection;
 
 use crate::bus::{self, DbusCmd, SharedState};
-use crate::layout::{Layout, LayoutArea, WinIdAllocator, Workspace};
+use crate::layout::{DropZone, Layout, LayoutArea, WinIdAllocator, Workspace};
 use crate::workspace::WORKSPACE_COUNT;
 use crate::CalloopData;
 
@@ -66,6 +67,13 @@ pub struct TheCore {
     /// re-enters the PointerHandle). The input handler refreshes after the current
     /// pointer dispatch returns. See [[smithay-pointer-grab-reentrancy]].
     pub needs_pointer_refresh: bool,
+    /// Live drag-to-tile preview: the drop zone + the rect to highlight, set by
+    /// [`DragTileGrab`](crate::grabs::DragTileGrab) on each motion and cleared on
+    /// release. Rendered as a translucent pill over the scene.
+    pub drag_preview: Option<(DropZone, Rectangle<i32, Logical>)>,
+    /// Persistent solid-color buffer backing the drop pill — reused across frames so
+    /// its render-element id is stable for damage tracking.
+    pub drop_pill: SolidColorBuffer,
     /// True between intercepting a `Super+T` press and its matching `t` release, so
     /// the release is swallowed too even if the user lets go of Super first (the
     /// client must not see an unmatched key-up). See [`crate::input`].
@@ -157,6 +165,8 @@ impl TheCore {
             loop_signal,
             redraw_queued: false,
             needs_pointer_refresh: false,
+            drag_preview: None,
+            drop_pill: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 0.0]),
             pending_super_t_release: false,
             loop_handle,
             winit_redraw: None,
@@ -320,6 +330,24 @@ impl TheCore {
         LayoutArea {
             rect: self.non_exclusive_geometry(),
             scroll: (0.0, 0.0).into(),
+        }
+    }
+
+    /// Recompute the drag-to-tile preview for a cursor at `pos` (the active layout's
+    /// [`drop_target`](crate::layout::Layout::drop_target)) and request a repaint.
+    /// Driven by [`DragTileGrab`](crate::grabs::DragTileGrab) on each motion.
+    pub fn update_drag_preview(&mut self, pos: Point<f64, Logical>) {
+        let preview = self.with_layout(|layout, space, area| layout.drop_target(space, area, pos));
+        if preview != self.drag_preview {
+            self.drag_preview = preview;
+            self.queue_redraw();
+        }
+    }
+
+    /// Clear the drag preview (drop / cancel) and repaint if one was showing.
+    pub fn clear_drag_preview(&mut self) {
+        if self.drag_preview.take().is_some() {
+            self.queue_redraw();
         }
     }
 

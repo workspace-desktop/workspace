@@ -11,10 +11,7 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use smithay::{
     backend::{
-        renderer::{
-            damage::OutputDamageTracker, element::surface::WaylandSurfaceRenderElement,
-            gles::GlesRenderer,
-        },
+        renderer::{damage::OutputDamageTracker, gles::GlesRenderer},
         winit::{self, WinitEvent},
     },
     desktop::space::render_output,
@@ -111,6 +108,15 @@ pub fn init_winit(
                     // *later* dispatch) re-arms the Timer cleanly for the next frame.
                     state.redraw_queued = false;
 
+                    // Gather scene overlays (drag drop pill, future extension actors)
+                    // BEFORE borrowing the space — building them mutates the pill
+                    // buffer; the returned elements own their data.
+                    let overlays = crate::overlay::drop_pill_elements::<GlesRenderer>(
+                        state.drag_preview,
+                        &mut state.drop_pill,
+                        1.0,
+                    );
+
                     let mut backend = backend.borrow_mut();
                     // buffer_age feeds the damage tracker so it can reuse the
                     // previous buffer's contents (only meaningful once bound — see
@@ -123,14 +129,14 @@ pub fn init_winit(
                     let render_result = {
                         let (renderer, mut framebuffer) = backend.bind().unwrap();
                         bound_once = true;
-                        render_output::<_, WaylandSurfaceRenderElement<GlesRenderer>, _, _>(
+                        render_output::<_, crate::overlay::OverlayElement<GlesRenderer>, _, _>(
                             &output,
                             renderer,
                             &mut framebuffer,
                             1.0,
                             age,
                             [&state.space],
-                            &[],
+                            &overlays,
                             &mut damage_tracker,
                             [0.1, 0.1, 0.1, 1.0],
                         )

@@ -57,6 +57,10 @@ impl PointerGrab<TheCore> for DragTileGrab {
             .map_element(self.window.clone(), new_location.to_i32_round(), true);
         self.last_location = event.location;
 
+        // Update the drop-zone preview pill under the cursor (no-op repaint if the
+        // zone is unchanged).
+        data.update_drag_preview(event.location);
+
         data.queue_redraw();
     }
 
@@ -203,5 +207,8 @@ impl PointerGrab<TheCore> for DragTileGrab {
             // and rearrange the workspace.
             data.queue_redraw();
         }
+
+        // Drag is over — remove the preview pill.
+        data.clear_drag_preview();
     }
 }
