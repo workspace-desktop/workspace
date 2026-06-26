@@ -19,7 +19,6 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
-import LayerShell from 'gi://Gtk4LayerShell';
 import system from 'system';
 
 // ---- Discovery -------------------------------------------------------------
@@ -83,10 +82,14 @@ function discoverApps() {
         }
     }
 
-    // De-dupe by display name (keep first) and sort case-insensitively.
+    // De-dupe by name+kind (so a native and a Flatpak build of the same app both
+    // stay — only true duplicates are dropped) and sort case-insensitively.
     const seen = new Set();
     return apps
-        .filter((a) => (seen.has(a.name) ? false : (seen.add(a.name), true)))
+        .filter((a) => {
+            const key = `${a.name}\0${a.kind}`;
+            return seen.has(key) ? false : (seen.add(key), true);
+        })
         .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
 }
 
@@ -98,6 +101,12 @@ if (ARGV.includes('--list')) {
     print(`\n${apps.length} apps`);
     system.exit(0);
 }
+
+// Lazy-load gtk4-layer-shell only for the UI path (NOT --list), so the headless
+// listing works on systems without the layer-shell typelib. null => plain window.
+const LayerShell = await import('gi://Gtk4LayerShell')
+    .then((m) => m.default)
+    .catch(() => null);
 
 // ---- UI --------------------------------------------------------------------
 
@@ -115,7 +124,7 @@ app.connect('activate', () => {
     // Enter/typing work. If the compositor has no wlr-layer-shell (e.g. run directly
     // on the host for testing), is_supported() is false and we just show a normal
     // window.
-    if (LayerShell.is_supported()) {
+    if (LayerShell && LayerShell.is_supported()) {
         LayerShell.init_for_window(win);
         LayerShell.set_namespace(win, 'theshell-launcher');
         LayerShell.set_layer(win, LayerShell.Layer.OVERLAY);
@@ -167,10 +176,11 @@ app.connect('activate', () => {
         if (!row || !row._app) return;
         try {
             row._app.launch();
+            app.quit(); // only close once something actually started
         } catch (e) {
             logError(e, `the-launcher: failed to launch ${row._app.name}`);
+            // Stay open so the user can pick another app.
         }
-        app.quit();
     };
 
     list.connect('row-activated', (_l, row) => launch(row));
