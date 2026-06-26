@@ -220,13 +220,11 @@ impl TheCore {
     /// being torn down) grab's `motion` and re-float the window. The caller refreshes
     /// focus after the grab is fully gone.
     pub fn end_drag_tile(&mut self, window: &Window, pos: Point<f64, Logical>) {
-        tracing::info!(?pos, "end_drag_tile: begin");
         self.with_layout(|layout, space, area| {
             layout.drag_end(space, area, window, pos);
             layout.arrange(space, area);
         });
         self.queue_redraw();
-        tracing::info!("end_drag_tile: done");
     }
 
     /// Cancel any in-flight interactive pointer grab (move/resize). `unset_grab`

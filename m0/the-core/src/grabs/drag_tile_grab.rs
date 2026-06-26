@@ -177,11 +177,6 @@ impl PointerGrab<TheCore> for DragTileGrab {
     }
 
     fn unset(&mut self, data: &mut TheCore) {
-        tracing::info!(
-            released = self.released,
-            ?self.last_location,
-            "DragTileGrab: unset (teardown)"
-        );
         // Runs on a normal release AND a programmatic cancel (e.g. a workspace switch
         // mid-drag), so a tiled window is never left floated where the last motion
         // put it. First undo the transient drag position (restore the pre-drag tile
