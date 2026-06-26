@@ -195,10 +195,10 @@ pub trait Layout {
     }
 
     /// A press at `pos` landed on a tab: switch that stack's active window. Returns
-    /// `true` if a tab was hit (caller re-arranges + skips its focus handling).
-    /// Default: no tabs, no hit.
-    fn click_tab(&mut self, _pos: Point<f64, Logical>) -> bool {
-        false
+    /// the now-active `WinId` (so the caller can re-arrange + focus it), or `None` if
+    /// no tab was hit. Default: no tabs.
+    fn click_tab(&mut self, _pos: Point<f64, Logical>) -> Option<WinId> {
+        None
     }
 
     /// Hit-test a press: gutter? window-edge? window? -> [`PointerAction`].

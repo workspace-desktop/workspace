@@ -98,6 +98,14 @@ pub fn tab_bar_elements<R: ImportMem>(
     buffers: &mut HashMap<WinId, SolidColorBuffer>,
     scale: f64,
 ) -> Vec<OverlayElement<R>> {
+    // Drop cached buffers for windows that are no longer tabs (closed/unstacked) so
+    // the cache can't grow unbounded — WinIds are never reused.
+    let live: std::collections::HashSet<WinId> = bars
+        .iter()
+        .flat_map(|b| b.tabs.iter().map(|t| t.win))
+        .collect();
+    buffers.retain(|win, _| live.contains(win));
+
     let scale = Scale::from(scale);
     let mut out = Vec::new();
     for bar in bars {

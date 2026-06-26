@@ -1245,21 +1245,17 @@ impl Layout for Tiled {
         &self.tabs
     }
 
-    fn click_tab(&mut self, pos: Point<f64, Logical>) -> bool {
+    fn click_tab(&mut self, pos: Point<f64, Logical>) -> Option<WinId> {
         let p = pos.to_i32_round();
         // Find the tab segment under the cursor and switch the stack to it.
-        let hit = self.tabs.iter().find_map(|bar| {
+        let (node, idx, win) = self.tabs.iter().find_map(|bar| {
             bar.tabs
                 .iter()
                 .position(|t| t.rect.contains(p))
-                .map(|idx| (bar.node, idx))
-        });
-        if let Some((node, idx)) = hit {
-            self.tree.set_active(node, idx);
-            true
-        } else {
-            false
-        }
+                .map(|idx| (bar.node, idx, bar.tabs[idx].win))
+        })?;
+        self.tree.set_active(node, idx);
+        Some(win)
     }
 
     fn pointer_action(
@@ -2274,10 +2270,10 @@ mod tests {
             (seg1.rect.loc.x + seg1.rect.size.w / 2) as f64,
             (seg1.rect.loc.y + TAB_BAR_H / 2) as f64,
         ));
-        assert!(t.click_tab(p), "a tab was hit");
+        assert_eq!(t.click_tab(p), Some(1), "win1 tab hit → win1 now active");
         assert_eq!(t.compute(a).last().unwrap().0, 1, "win1 now active/on top");
         // A click outside any tab strip is not a hit.
-        assert!(!t.click_tab(Point::from((10.0, 700.0))));
+        assert_eq!(t.click_tab(Point::from((10.0, 700.0))), None);
     }
 
     #[test]
