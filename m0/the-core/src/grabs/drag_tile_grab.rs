@@ -33,6 +33,9 @@ pub struct DragTileGrab {
     /// programmatic cancel (e.g. a workspace switch mid-drag). A cancel must only
     /// snap back, not apply a drop at the now-stale cursor.
     pub released: bool,
+    /// One-shot guard: `unset` mutates the layout, so it must apply at most once even
+    /// if the teardown is reached more than once.
+    pub applied: bool,
 }
 
 impl PointerGrab<TheCore> for DragTileGrab {
@@ -177,6 +180,13 @@ impl PointerGrab<TheCore> for DragTileGrab {
     }
 
     fn unset(&mut self, data: &mut TheCore) {
+        // One-shot: this teardown mutates the layout, so never apply it twice (unlike
+        // MoveSurfaceGrab's empty unset, re-entrant teardown here would re-arrange).
+        if self.applied {
+            return;
+        }
+        self.applied = true;
+
         // Runs on a normal release AND a programmatic cancel (e.g. a workspace switch
         // mid-drag), so a tiled window is never left floated where the last motion
         // put it. First undo the transient drag position (restore the pre-drag tile

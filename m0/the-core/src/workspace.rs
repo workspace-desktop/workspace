@@ -225,6 +225,9 @@ impl TheCore {
             layout.arrange(space, area);
         });
         self.queue_redraw();
+        // Tiles moved under a possibly-stationary cursor, but we're inside the grab's
+        // pointer dispatch — defer the focus refresh to after it returns.
+        self.needs_pointer_refresh = true;
     }
 
     /// Cancel any in-flight interactive pointer grab (move/resize). `unset_grab`

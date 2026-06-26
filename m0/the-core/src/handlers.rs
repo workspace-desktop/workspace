@@ -198,6 +198,7 @@ impl XdgShellHandler for TheCore {
                     initial_window_location,
                     last_location: pointer.current_location(),
                     released: false,
+                    applied: false,
                 };
                 pointer.set_grab(self, grab, serial, Focus::Clear);
             } else {

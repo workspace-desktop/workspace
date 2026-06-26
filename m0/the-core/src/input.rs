@@ -151,6 +151,16 @@ impl TheCore {
                     },
                 );
                 pointer.frame(self);
+
+                // A grab teardown during the button dispatch (e.g. a drag drop) moved
+                // tiles under the cursor but couldn't refresh focus itself without
+                // re-entering the PointerHandle. The dispatch has now returned, so it's
+                // safe to refresh — otherwise a click/scroll right after a drop, with
+                // no motion, would target the pre-drop (empty) focus.
+                if self.needs_pointer_refresh {
+                    self.needs_pointer_refresh = false;
+                    self.refresh_pointer_focus();
+                }
             }
             InputEvent::PointerAxis { event, .. } => {
                 let source = event.source();

@@ -1185,12 +1185,25 @@ fn collect_leaves(
 fn gutters_for(tree: &Tree, area: Rectangle<i32, Logical>) -> Vec<Gutter> {
     let mut out = Vec::new();
     if let Some(root) = tree.root {
-        gutters_node(tree, root, inset(area, GAP / 2), &mut out);
+        gutters_node(tree, root, inset(area, GAP / 2), &mut out, 0);
     }
     out
 }
 
-fn gutters_node(tree: &Tree, id: NodeId, area: Rectangle<i32, Logical>, out: &mut Vec<Gutter>) {
+fn gutters_node(
+    tree: &Tree,
+    id: NodeId,
+    area: Rectangle<i32, Logical>,
+    out: &mut Vec<Gutter>,
+    depth: u32,
+) {
+    if depth > MAX_TREE_DEPTH {
+        tracing::error!(
+            id,
+            "gutters_node: tree too deep — cyclic/corrupt tree, bailing"
+        );
+        return;
+    }
     let Some(Node::Split {
         orientation,
         children,
@@ -1256,6 +1269,7 @@ fn gutters_node(tree: &Tree, id: NodeId, area: Rectangle<i32, Logical>, out: &mu
             child,
             gap_cell(cell, i, children.len(), horizontal),
             out,
+            depth + 1,
         );
         prev_edge = edge;
     }
