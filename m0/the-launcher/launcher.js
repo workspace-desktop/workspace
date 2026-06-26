@@ -66,12 +66,21 @@ function discoverApps() {
                 name: name.replace(/\.AppImage$/i, ''),
                 kind: 'appimage',
                 launch: () => {
-                    // chmod +x THEN exec, ordered in a single shell so the file is
-                    // executable before it runs (a separate async chmod would race).
-                    const q = GLib.shell_quote(path);
+                    // chmod SYNCHRONOUSLY and check its exit status, so a failure
+                    // (missing/permission) throws here and the caller keeps the UI
+                    // open instead of closing on a no-op. Then spawn the AppImage
+                    // (spawn_async throws if the binary itself can't be started).
+                    const [, , , status] = GLib.spawn_sync(
+                        null,
+                        ['chmod', '+x', path],
+                        null,
+                        GLib.SpawnFlags.SEARCH_PATH,
+                        null,
+                    );
+                    GLib.spawn_check_exit_status(status);
                     GLib.spawn_async(
                         null,
-                        ['/bin/sh', '-c', `chmod +x ${q} && exec ${q}`],
+                        [path],
                         null,
                         GLib.SpawnFlags.DO_NOT_REAP_CHILD,
                         null,
