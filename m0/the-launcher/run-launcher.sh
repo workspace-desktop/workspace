@@ -6,11 +6,14 @@
 # Bind this to a key in your environment, or just run it.
 set -euo pipefail
 
-export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
+# Target the Core's socket (default wayland-1) via a DEDICATED var, so the ambient
+# WAYLAND_DISPLAY (the host's, e.g. wayland-0, in a host terminal) doesn't shadow it
+# and send the launcher to the host instead of the Core.
+export WAYLAND_DISPLAY="${CORE_WAYLAND_DISPLAY:-wayland-1}"
 export GDK_BACKEND=wayland
 export GSK_RENDERER=gl
-# Soname only — let the dynamic linker resolve it from the standard library paths
-# (the path differs by distro, e.g. /usr/lib vs /usr/lib/x86_64-linux-gnu).
-export LD_PRELOAD="${LD_PRELOAD:-libgtk4-layer-shell.so.0}"
+# PREPEND the layer-shell lib (soname only — the dynamic linker resolves it from the
+# standard paths, which differ by distro), preserving any existing LD_PRELOAD.
+export LD_PRELOAD="libgtk4-layer-shell.so.0${LD_PRELOAD:+:${LD_PRELOAD}}"
 
 exec gjs -m "$(dirname "$(readlink -f "$0")")/launcher.js" "$@"

@@ -20,8 +20,9 @@ Inside the running Core (overlay layer-shell surface, takes keyboard focus):
 ./run-launcher.sh
 ```
 
-`run-launcher.sh` sets the Wayland socket (`WAYLAND_DISPLAY`, default `wayland-1`)
-and the GTK4 + `gtk4-layer-shell` env the shell needs. Bind it to a key, or run it.
+`run-launcher.sh` points at the Core's socket (`CORE_WAYLAND_DISPLAY`, default
+`wayland-1` — set it if the Core listens elsewhere) and sets the GTK4 +
+`gtk4-layer-shell` env the shell needs. Bind it to a key, or run it.
 
 ## Headless check
 
