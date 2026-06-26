@@ -192,6 +192,10 @@ impl XdgShellHandler for TheCore {
                 .layout
                 .allows_floating();
             if tiling {
+                tracing::info!(
+                    ?initial_window_location,
+                    "move_request: starting DragTileGrab"
+                );
                 let grab = DragTileGrab {
                     start_data,
                     window,

@@ -212,17 +212,24 @@ impl Tree {
     fn collect_leaves(&self) -> Vec<WinId> {
         let mut out = Vec::with_capacity(self.leaves.len());
         if let Some(root) = self.root {
-            self.collect_leaves_into(root, &mut out);
+            self.collect_leaves_into(root, &mut out, 0);
         }
         out
     }
 
-    fn collect_leaves_into(&self, id: NodeId, out: &mut Vec<WinId>) {
+    fn collect_leaves_into(&self, id: NodeId, out: &mut Vec<WinId>, depth: u32) {
+        if depth > MAX_TREE_DEPTH {
+            tracing::error!(
+                id,
+                "collect_leaves: tree too deep — cyclic/corrupt tree, bailing"
+            );
+            return;
+        }
         match self.nodes.get(&id) {
             Some(Node::Leaf { win }) => out.push(*win),
             Some(Node::Split { children, .. }) => {
                 for &c in children {
-                    self.collect_leaves_into(c, out);
+                    self.collect_leaves_into(c, out, depth + 1);
                 }
             }
             None => {}
@@ -482,18 +489,30 @@ fn layout_tree(
     if let Some(root) = tree.root {
         // Outer margin: inset the whole work area by half a gap so the outermost
         // tiles sit GAP/2 from the edge (mirroring the GAP between interior tiles).
-        layout_node(tree, root, inset(area, GAP / 2), &mut out);
+        layout_node(tree, root, inset(area, GAP / 2), &mut out, 0);
     }
     out
 }
 
 /// Recursively lay out `id` into `area`, appending leaf rects to `out`.
+/// Max tree depth walked before bailing — a broken (cyclic) tree must never hard-
+/// freeze the compositor's single event-loop thread. Far above any real layout.
+const MAX_TREE_DEPTH: u32 = 256;
+
 fn layout_node(
     tree: &Tree,
     id: NodeId,
     area: Rectangle<i32, Logical>,
     out: &mut Vec<(WinId, Rectangle<i32, Logical>)>,
+    depth: u32,
 ) {
+    if depth > MAX_TREE_DEPTH {
+        tracing::error!(
+            id,
+            "layout_node: tree too deep — cyclic/corrupt tree, bailing"
+        );
+        return;
+    }
     match tree.nodes.get(&id) {
         Some(Node::Leaf { win }) => out.push((*win, area)),
         Some(Node::Split {
@@ -541,6 +560,7 @@ fn layout_node(
                     child,
                     gap_cell(cell, i, children.len(), horizontal),
                     out,
+                    depth + 1,
                 );
                 prev_edge = edge;
             }
