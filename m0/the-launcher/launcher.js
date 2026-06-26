@@ -51,7 +51,7 @@ function discoverApps() {
     const appsDir = Gio.File.new_for_path(`${home}/Applications`);
     if (appsDir.query_exists(null)) {
         const en = appsDir.enumerate_children(
-            'standard::name,standard::type,access::can-execute',
+            'standard::name,standard::type',
             Gio.FileQueryInfoFlags.NONE,
             null,
         );
@@ -59,9 +59,9 @@ function discoverApps() {
         while ((fi = en.next_file(null)) !== null) {
             if (fi.get_file_type() === Gio.FileType.DIRECTORY) continue;
             const name = fi.get_name();
-            const isAppImage = name.toLowerCase().endsWith('.appimage');
-            const canExec = fi.get_attribute_boolean('access::can-execute');
-            if (!isAppImage && !canExec) continue;
+            // Only actual AppImages — not every executable in the folder (scripts,
+            // binaries) which would be mislabelled and clutter the list.
+            if (!name.toLowerCase().endsWith('.appimage')) continue;
             const path = `${home}/Applications/${name}`;
             apps.push({
                 name: name.replace(/\.AppImage$/i, ''),
@@ -147,7 +147,10 @@ app.connect('activate', () => {
         const row = new Gtk.ListBoxRow();
         row._app = a;
         const label = new Gtk.Label({
-            label: `${a.name}    <span alpha="55%">${a.kind}</span>`,
+            // Escape the app name: it comes from .desktop/filenames and can contain
+            // <, >, & which would otherwise be parsed as (broken) Pango markup. `kind`
+            // is one of our fixed tags, so it's safe.
+            label: `${GLib.markup_escape_text(a.name, -1)}    <span alpha="55%">${a.kind}</span>`,
             use_markup: true,
             xalign: 0,
             margin_top: 6,
