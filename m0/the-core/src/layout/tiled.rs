@@ -530,14 +530,20 @@ impl Tree {
         }
         // Validate `target` is a terminal BEFORE removing `dragged` — otherwise a
         // split/missing target would leave `dragged` evicted from the tree (lost).
+        // Also bail if `dragged` is ALREADY in this target (its own leaf, or already
+        // a tab of this stack): removing then re-adding could collapse the stack and
+        // lose the window.
         let existing = match self.nodes.get(&target) {
-            Some(Node::Stack { .. }) => None,
+            Some(Node::Stack { wins, .. }) => {
+                if wins.contains(&dragged) {
+                    return;
+                }
+                None
+            }
+            Some(Node::Leaf { win }) if *win == dragged => return,
             Some(Node::Leaf { win }) => Some(*win),
             _ => return, // a split (or gone) — can't stack onto it
         };
-        if existing == Some(dragged) {
-            return; // already the (only) window of this target
-        }
 
         // Safe now: removing `dragged` elsewhere only collapses splits, never deletes
         // a different terminal `target`.
@@ -2151,6 +2157,21 @@ mod tests {
         let r = t.compute(a);
         assert_eq!(r.len(), 3, "all three windows survive");
         assert!(r.iter().any(|(w, _)| *w == 2), "dragged win2 not lost");
+    }
+
+    #[test]
+    fn stack_onto_own_stack_is_a_noop() {
+        // Regression: centre-drop a tab onto its OWN stack tile must not pop-then-
+        // lose it (the pop could collapse a 2-stack to a leaf, dropping the re-add).
+        let mut t = tiled_with(2);
+        let leaf1 = *t.tree.leaves.get(&1).unwrap();
+        t.tree.stack_onto(leaf1, 2); // stack [1,2]
+        let node = *t.tree.leaves.get(&2).unwrap();
+        t.tree.stack_onto(node, 2); // drop win2 onto its own stack → no-op
+        assert_wellformed(&t);
+        let r = t.compute(area(1000, 800));
+        assert_eq!(r.len(), 2, "both windows still stacked");
+        assert!(r.iter().any(|(w, _)| *w == 2), "win2 not lost");
     }
 
     #[test]
