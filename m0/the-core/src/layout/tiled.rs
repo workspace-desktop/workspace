@@ -201,9 +201,22 @@ impl Tree {
     /// The first leaf at or below `id` (depth-first). Used as the insertion target
     /// when there is no valid focus, so we never split beside an interior `Split`.
     fn first_leaf_under(&self, id: NodeId) -> Option<NodeId> {
+        self.first_leaf_under_depth(id, 0)
+    }
+
+    fn first_leaf_under_depth(&self, id: NodeId, depth: u32) -> Option<NodeId> {
+        if depth > MAX_TREE_DEPTH {
+            tracing::error!(
+                id,
+                "first_leaf_under: tree too deep — cyclic/corrupt, bailing"
+            );
+            return None;
+        }
         match self.nodes.get(&id)? {
             Node::Leaf { .. } => Some(id),
-            Node::Split { children, .. } => children.iter().find_map(|&c| self.first_leaf_under(c)),
+            Node::Split { children, .. } => children
+                .iter()
+                .find_map(|&c| self.first_leaf_under_depth(c, depth + 1)),
         }
     }
 
@@ -1145,7 +1158,7 @@ impl Layout for Tiled {
         // geometry so a switch away from Tiled can restore positions.
         let mut items = Vec::with_capacity(self.tree.len());
         if let Some(root) = self.tree.root {
-            collect_leaves(&self.tree, root, &mut items, space);
+            collect_leaves(&self.tree, root, &mut items, space, 0);
         }
         LayoutSnapshot { items }
     }
@@ -1157,7 +1170,15 @@ fn collect_leaves(
     id: NodeId,
     items: &mut Vec<(WinId, Rectangle<i32, Logical>, Placement)>,
     space: &Space<Window>,
+    depth: u32,
 ) {
+    if depth > MAX_TREE_DEPTH {
+        tracing::error!(
+            id,
+            "collect_leaves(snapshot): tree too deep — cyclic/corrupt, bailing"
+        );
+        return;
+    }
     match tree.nodes.get(&id) {
         Some(Node::Leaf { win }) => {
             let geo = space
@@ -1172,7 +1193,7 @@ fn collect_leaves(
         }
         Some(Node::Split { children, .. }) => {
             for &c in children {
-                collect_leaves(tree, c, items, space);
+                collect_leaves(tree, c, items, space, depth + 1);
             }
         }
         None => {}
