@@ -347,7 +347,10 @@ impl TheCore {
             // pill merely follows the cursor within the same zone).
             let zone = preview.map(|(z, _)| z);
             let prev_zone = self.drag_preview.map(|(z, _)| z);
-            if zone.is_some() && zone != prev_zone {
+            if zone.is_none() {
+                // Cursor left every drop zone (over a gap): no pill, no animation clock.
+                self.drag_preview_since = None;
+            } else if zone != prev_zone {
                 self.drag_preview_since = Some(self.start_time.elapsed());
             }
             self.drag_preview = preview;
