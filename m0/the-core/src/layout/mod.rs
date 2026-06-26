@@ -89,7 +89,7 @@ pub enum PointerAction {
 }
 
 /// Which side/quadrant of a tile a drag is over. (graft: Design 2 5-zone model)
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Left,
     Right,
@@ -99,7 +99,7 @@ pub enum Side {
 }
 
 /// Resolved drop intent for a live drag. (graft: Design 2)
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropZone {
     /// Quarter of a leaf: split that leaf on `side`.
     SplitLeaf { leaf: NodeId, side: Side },
