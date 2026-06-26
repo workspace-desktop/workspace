@@ -92,6 +92,28 @@ impl TheCore {
                     // BTN_LEFT from linux/input-event-codes.h.
                     const BTN_LEFT: u32 = 0x110;
                     let loc = pointer.current_location();
+
+                    // A LEFT press on a stack tab switches that stack's active window.
+                    let tab_hit = button == BTN_LEFT
+                        && self.with_layout(|layout, _, _| layout.click_tab(loc));
+                    if tab_hit {
+                        self.with_layout(|layout, space, area| layout.arrange(space, area));
+                        self.queue_redraw();
+                        self.refresh_pointer_focus();
+                        // Still deliver the button so the seat state stays consistent.
+                        pointer.button(
+                            self,
+                            &ButtonEvent {
+                                button,
+                                state: button_state,
+                                serial,
+                                time: event.time_msec(),
+                            },
+                        );
+                        pointer.frame(self);
+                        return;
+                    }
+
                     // Tiling: a LEFT press on a gutter starts a split-resize grab
                     // instead of focusing a window. (The grab only lives while left is
                     // held, so don't start it for other buttons.) Floating returns Move

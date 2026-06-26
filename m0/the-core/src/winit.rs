@@ -119,15 +119,21 @@ pub fn init_winit(
                         })
                         .unwrap_or(1.0);
 
-                    // Gather scene overlays (drag drop pill, future extension actors)
-                    // BEFORE borrowing the space — building them mutates the pill
-                    // buffer; the returned elements own their data.
-                    let overlays = crate::overlay::drop_pill_elements::<GlesRenderer>(
+                    // Gather scene overlays (drag drop pill, stack tab strips, future
+                    // extension actors) BEFORE borrowing the space — building them
+                    // mutates the buffers; the returned elements own their data.
+                    let mut overlays = crate::overlay::drop_pill_elements::<GlesRenderer>(
                         state.drag_preview,
                         &mut state.drop_pill,
                         1.0,
                         progress,
                     );
+                    let tab_bars = state.with_layout(|layout, _, _| layout.tab_bars().to_vec());
+                    overlays.extend(crate::overlay::tab_bar_elements::<GlesRenderer>(
+                        &tab_bars,
+                        &mut state.tab_buffers,
+                        1.0,
+                    ));
 
                     let mut backend = backend.borrow_mut();
                     // buffer_age feeds the damage tracker so it can reuse the

@@ -21,8 +21,9 @@ use smithay::backend::renderer::element::{
 };
 use smithay::backend::renderer::ImportMem;
 use smithay::utils::{Logical, Rectangle, Scale};
+use std::collections::HashMap;
 
-use crate::layout::DropZone;
+use crate::layout::{DropZone, TabBar, WinId};
 
 render_elements! {
     pub OverlayElement<R> where R: ImportMem;
@@ -82,6 +83,41 @@ pub fn drop_pill_elements<R: ImportMem>(
     let loc = rect.loc.to_physical_precise_round(scale);
     let elem = SolidColorRenderElement::from_buffer(buffer, loc, scale, alpha, Kind::Unspecified);
     vec![OverlayElement::Solid(elem)]
+}
+
+/// Active-tab accent fill and the dimmer inactive-tab fill (opaque chrome).
+const TAB_ACTIVE: [f32; 4] = [0.30, 0.55, 1.00, 1.0];
+const TAB_INACTIVE: [f32; 4] = [0.18, 0.18, 0.20, 1.0];
+
+/// Build the stack tab-strip overlays: one solid segment per tab, the active one
+/// accented. `buffers` is a caller-owned per-window cache so each tab's render
+/// element keeps a STABLE id across frames (HashMap key = window, so it's immune to
+/// tree-iteration order) — required for correct damage tracking. No text yet.
+pub fn tab_bar_elements<R: ImportMem>(
+    bars: &[TabBar],
+    buffers: &mut HashMap<WinId, SolidColorBuffer>,
+    scale: f64,
+) -> Vec<OverlayElement<R>> {
+    let scale = Scale::from(scale);
+    let mut out = Vec::new();
+    for bar in bars {
+        for tab in &bar.tabs {
+            let color = if tab.active { TAB_ACTIVE } else { TAB_INACTIVE };
+            let buf = buffers
+                .entry(tab.win)
+                .or_insert_with(|| SolidColorBuffer::new((0, 0), color));
+            buf.update(tab.rect.size, color);
+            let loc = tab.rect.loc.to_physical_precise_round(scale);
+            out.push(OverlayElement::Solid(SolidColorRenderElement::from_buffer(
+                buf,
+                loc,
+                scale,
+                1.0,
+                Kind::Unspecified,
+            )));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

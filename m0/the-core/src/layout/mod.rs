@@ -137,6 +137,24 @@ pub struct Gutter {
     pub span: i32,
 }
 
+/// A stack's tab strip (drawn as chrome + hit-tested for tab clicks).
+#[derive(Clone, Debug)]
+pub struct TabBar {
+    /// The stack tree node this strip belongs to.
+    pub node: NodeId,
+    /// One segment per stacked window, left to right.
+    pub tabs: Vec<TabSegment>,
+}
+
+/// One tab within a [`TabBar`].
+#[derive(Clone, Copy, Debug)]
+pub struct TabSegment {
+    pub rect: Rectangle<i32, Logical>,
+    pub win: WinId,
+    /// True for the currently-shown window of the stack.
+    pub active: bool,
+}
+
 /// Snapshot for lossless workspace-migration / mode-swap. (graft: Design 3 WinId)
 pub struct LayoutSnapshot {
     pub items: Vec<(WinId, Rectangle<i32, Logical>, Placement)>,
@@ -168,6 +186,19 @@ pub trait Layout {
     /// cursor shape). Empty for layouts without gutters.
     fn gutters(&self) -> &[Gutter] {
         &[]
+    }
+
+    /// Stack tab strips from the last `arrange` (drawn as chrome). Empty for layouts
+    /// without stacks.
+    fn tab_bars(&self) -> &[TabBar] {
+        &[]
+    }
+
+    /// A press at `pos` landed on a tab: switch that stack's active window. Returns
+    /// `true` if a tab was hit (caller re-arranges + skips its focus handling).
+    /// Default: no tabs, no hit.
+    fn click_tab(&mut self, _pos: Point<f64, Logical>) -> bool {
+        false
     }
 
     /// Hit-test a press: gutter? window-edge? window? -> [`PointerAction`].
