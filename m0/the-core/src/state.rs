@@ -71,6 +71,9 @@ pub struct TheCore {
     /// [`DragTileGrab`](crate::grabs::DragTileGrab) on each motion and cleared on
     /// release. Rendered as a translucent pill over the scene.
     pub drag_preview: Option<(DropZone, Rectangle<i32, Logical>)>,
+    /// `start_time`-relative instant the current preview ZONE appeared, for the
+    /// pill's fade/scale-in animation. Reset when the drop zone changes.
+    pub drag_preview_since: Option<std::time::Duration>,
     /// Persistent solid-color buffer backing the drop pill — reused across frames so
     /// its render-element id is stable for damage tracking.
     pub drop_pill: SolidColorBuffer,
@@ -166,6 +169,7 @@ impl TheCore {
             redraw_queued: false,
             needs_pointer_refresh: false,
             drag_preview: None,
+            drag_preview_since: None,
             drop_pill: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 0.0]),
             pending_super_t_release: false,
             loop_handle,
@@ -339,6 +343,16 @@ impl TheCore {
     pub fn update_drag_preview(&mut self, pos: Point<f64, Logical>) {
         let preview = self.with_layout(|layout, space, area| layout.drop_target(space, area, pos));
         if preview != self.drag_preview {
+            // Restart the fade/scale-in only when the drop ZONE changes (not when the
+            // pill merely follows the cursor within the same zone).
+            let zone = preview.map(|(z, _)| z);
+            let prev_zone = self.drag_preview.map(|(z, _)| z);
+            if zone.is_none() {
+                // Cursor left every drop zone (over a gap): no pill, no animation clock.
+                self.drag_preview_since = None;
+            } else if zone != prev_zone {
+                self.drag_preview_since = Some(self.start_time.elapsed());
+            }
             self.drag_preview = preview;
             self.queue_redraw();
         }
@@ -346,6 +360,7 @@ impl TheCore {
 
     /// Clear the drag preview (drop / cancel) and repaint if one was showing.
     pub fn clear_drag_preview(&mut self) {
+        self.drag_preview_since = None;
         if self.drag_preview.take().is_some() {
             self.queue_redraw();
         }
