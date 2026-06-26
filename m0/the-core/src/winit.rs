@@ -108,6 +108,17 @@ pub fn init_winit(
                     // *later* dispatch) re-arms the Timer cleanly for the next frame.
                     state.redraw_queued = false;
 
+                    // Animation progress for overlays (0..1 over ANIM_DURATION since
+                    // the preview zone appeared); 1.0 = no animation in flight.
+                    const ANIM_DURATION: Duration = Duration::from_millis(120);
+                    let progress = state
+                        .drag_preview_since
+                        .map(|since| {
+                            let elapsed = state.start_time.elapsed().saturating_sub(since);
+                            (elapsed.as_secs_f32() / ANIM_DURATION.as_secs_f32()).min(1.0)
+                        })
+                        .unwrap_or(1.0);
+
                     // Gather scene overlays (drag drop pill, future extension actors)
                     // BEFORE borrowing the space — building them mutates the pill
                     // buffer; the returned elements own their data.
@@ -115,6 +126,7 @@ pub fn init_winit(
                         state.drag_preview,
                         &mut state.drop_pill,
                         1.0,
+                        progress,
                     );
 
                     let mut backend = backend.borrow_mut();
@@ -175,6 +187,13 @@ pub fn init_winit(
                     // Damage that arrives later (a future dispatch — the loop is
                     // single-threaded, so nothing runs *during* this render) calls
                     // queue_redraw() and arms the next Timer on its own.
+                    //
+                    // EXCEPTION: an overlay animation in flight needs to keep
+                    // painting until it settles. This self-terminates at progress
+                    // >= 1.0, so it's a bounded burst, not the old busy loop.
+                    if progress < 1.0 && state.drag_preview.is_some() {
+                        state.queue_redraw();
+                    }
                 }
                 WinitEvent::CloseRequested => {
                     state.loop_signal.stop();

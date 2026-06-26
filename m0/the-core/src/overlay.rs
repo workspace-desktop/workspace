@@ -29,20 +29,48 @@ render_elements! {
     Solid = SolidColorRenderElement,
 }
 
-/// Translucency of overlay fills (a pill is a hint, not opaque chrome).
+/// Translucency of overlay fills at full progress (a pill is a hint, not opaque).
 const OVERLAY_ALPHA: f32 = 0.40;
+/// Pill scale at the start of the appear animation (grows to 1.0).
+const APPEAR_SCALE: f32 = 0.92;
 
-/// Build the drop-pill overlay for the current drag preview, if any. Reuses the
-/// caller-owned `buffer` so the render element's id stays stable across frames
-/// (correct damage tracking for a moving pill). `scale` is the output scale.
+/// Ease-out cubic on `t` in `[0, 1]` — fast then settling, the standard "appear"
+/// curve. A reusable building block for any [`OverlayElement`] animation.
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+/// Shrink `rect` toward its own centre by `factor` (`1.0` = identity). Used to grow
+/// the pill in from a slightly smaller size.
+fn scaled_about_center(rect: Rectangle<i32, Logical>, factor: f32) -> Rectangle<i32, Logical> {
+    let nw = (rect.size.w as f32 * factor).round() as i32;
+    let nh = (rect.size.h as f32 * factor).round() as i32;
+    let dx = (rect.size.w - nw) / 2;
+    let dy = (rect.size.h - nh) / 2;
+    Rectangle::new(
+        (rect.loc.x + dx, rect.loc.y + dy).into(),
+        (nw.max(1), nh.max(1)).into(),
+    )
+}
+
+/// Build the drop-pill overlay for the current drag preview, if any, at animation
+/// `progress` in `[0, 1]` (the pill fades + scales in). Reuses the caller-owned
+/// `buffer` so the render element's id stays stable across frames (correct damage
+/// tracking for a moving pill). `scale` is the output scale.
 pub fn drop_pill_elements<R: ImportMem>(
     preview: Option<(DropZone, Rectangle<i32, Logical>)>,
     buffer: &mut SolidColorBuffer,
     scale: f64,
+    progress: f32,
 ) -> Vec<OverlayElement<R>> {
     let Some((zone, rect)) = preview else {
         return Vec::new();
     };
+    let t = ease_out_cubic(progress);
+    let alpha = OVERLAY_ALPHA * t;
+    let rect = scaled_about_center(rect, APPEAR_SCALE + (1.0 - APPEAR_SCALE) * t);
+
     // Colour by intent: split/move = blue, swap = green. (Alpha applied below.)
     let color = match zone {
         DropZone::Swap { .. } => [0.25, 0.85, 0.45, 1.0],
@@ -52,7 +80,49 @@ pub fn drop_pill_elements<R: ImportMem>(
 
     let scale = Scale::from(scale);
     let loc = rect.loc.to_physical_precise_round(scale);
-    let elem =
-        SolidColorRenderElement::from_buffer(buffer, loc, scale, OVERLAY_ALPHA, Kind::Unspecified);
+    let elem = SolidColorRenderElement::from_buffer(buffer, loc, scale, alpha, Kind::Unspecified);
     vec![OverlayElement::Solid(elem)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    #[test]
+    fn ease_out_cubic_endpoints_and_monotonic() {
+        assert!(ease_out_cubic(0.0).abs() < 1e-6);
+        assert!((ease_out_cubic(1.0) - 1.0).abs() < 1e-6);
+        // clamps out-of-range
+        assert_eq!(ease_out_cubic(-1.0), 0.0);
+        assert_eq!(ease_out_cubic(2.0), 1.0);
+        // monotonic non-decreasing
+        let mut prev = 0.0;
+        for i in 0..=10 {
+            let v = ease_out_cubic(i as f32 / 10.0);
+            assert!(v >= prev - 1e-6, "not monotonic at {i}");
+            prev = v;
+        }
+        // ease-OUT: past the halfway value by t=0.5
+        assert!(ease_out_cubic(0.5) > 0.5);
+    }
+
+    #[test]
+    fn scaled_about_center_identity_and_shrink() {
+        let r = rect(100, 50, 200, 80);
+        assert_eq!(scaled_about_center(r, 1.0), r, "factor 1.0 is identity");
+        let s = scaled_about_center(r, 0.5);
+        // same centre (±1px rounding), strictly smaller, inside the original
+        let c0 = (r.loc.x + r.size.w / 2, r.loc.y + r.size.h / 2);
+        let c1 = (s.loc.x + s.size.w / 2, s.loc.y + s.size.h / 2);
+        assert!(
+            (c0.0 - c1.0).abs() <= 1 && (c0.1 - c1.1).abs() <= 1,
+            "centre preserved"
+        );
+        assert!(s.size.w < r.size.w && s.size.h < r.size.h, "shrunk");
+        assert!(s.loc.x >= r.loc.x && s.loc.y >= r.loc.y, "stays inside");
+    }
 }
