@@ -67,13 +67,14 @@ function discoverApps() {
                 name: name.replace(/\.AppImage$/i, ''),
                 kind: 'appimage',
                 launch: () => {
-                    // Make sure it's executable, then spawn detached.
-                    GLib.spawn_command_line_async(`chmod +x ${GLib.shell_quote(path)}`);
+                    // chmod +x THEN exec, ordered in a single shell so the file is
+                    // executable before it runs (a separate async chmod would race).
+                    const q = GLib.shell_quote(path);
                     GLib.spawn_async(
                         null,
-                        [path],
+                        ['/bin/sh', '-c', `chmod +x ${q} && exec ${q}`],
                         null,
-                        GLib.SpawnFlags.SEARCH_PATH | GLib.SpawnFlags.DO_NOT_REAP_CHILD,
+                        GLib.SpawnFlags.DO_NOT_REAP_CHILD,
                         null,
                     );
                     return true;
