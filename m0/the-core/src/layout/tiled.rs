@@ -51,6 +51,10 @@ const DEFAULT_ORIENTATION: Orientation = Orientation::Horizontal;
 /// 4px gap between tiles is comfortably clickable.
 const GUTTER_GRAB_SLOP: i32 = 6;
 
+/// Height (px) of a stack's tab strip, reserved at the top of the tile; the active
+/// window fills the rest.
+const TAB_BAR_H: i32 = 28;
+
 /// Fraction of the work-area width the FIRST window keeps in the spiral/dwindle
 /// strategies (dwm's `mfact`; 0.5 = a clean first half-split).
 const MFACT: f32 = 0.5;
@@ -88,6 +92,11 @@ enum Node {
     },
     /// A managed window.
     Leaf { win: WinId },
+    /// A stack of windows sharing one tile (browser-tab style). Only `wins[active]`
+    /// shows (in the tile under a tab strip); the others are hidden. Invariant:
+    /// `wins.len() >= 2` and `active < wins.len()` — a 1-window stack collapses back
+    /// to a [`Leaf`].
+    Stack { wins: Vec<WinId>, active: usize },
 }
 
 /// COSMIC-shaped n-ary tiling tree, keyed entirely by [`WinId`] / [`NodeId`] so
@@ -213,7 +222,8 @@ impl Tree {
             return None;
         }
         match self.nodes.get(&id)? {
-            Node::Leaf { .. } => Some(id),
+            // A Stack is a terminal tile too — a valid thing to split beside.
+            Node::Leaf { .. } | Node::Stack { .. } => Some(id),
             Node::Split { children, .. } => children
                 .iter()
                 .find_map(|&c| self.first_leaf_under_depth(c, depth + 1)),
@@ -240,6 +250,12 @@ impl Tree {
         }
         match self.nodes.get(&id) {
             Some(Node::Leaf { win }) => out.push(*win),
+            // A stack is one slot for the dynamic strategies — its active window.
+            Some(Node::Stack { wins, active }) => {
+                if let Some(w) = wins.get(*active) {
+                    out.push(*w);
+                }
+            }
             Some(Node::Split { children, .. }) => {
                 for &c in children {
                     self.collect_leaves_into(c, out, depth + 1);
@@ -262,21 +278,55 @@ impl Tree {
         None
     }
 
-    /// Remove `win`'s leaf, collapsing a now-single-child split into its parent
-    /// and renormalising the surviving siblings' sizes. No-op if `win` is absent.
+    /// Remove `win`. If it lives in a [`Stack`](Node::Stack), pop it from the stack
+    /// (collapsing the stack back to a [`Leaf`](Node::Leaf) when one window remains);
+    /// otherwise drop its leaf node and collapse a now-single-child split. No-op if
+    /// `win` is absent.
     fn remove(&mut self, win: WinId) {
-        let Some(leaf_id) = self.leaves.remove(&win) else {
+        let Some(node_id) = self.leaves.remove(&win) else {
             return;
         };
-        self.nodes.remove(&leaf_id);
 
-        let Some((parent, idx)) = self.parent_of(leaf_id) else {
-            // The leaf was the root.
+        // Stacked window: pop it from the stack rather than deleting the node.
+        if matches!(self.nodes.get(&node_id), Some(Node::Stack { .. })) {
+            let mut collapse_to = None;
+            let mut empty = false;
+            if let Some(Node::Stack { wins, active }) = self.nodes.get_mut(&node_id) {
+                if let Some(pos) = wins.iter().position(|&w| w == win) {
+                    wins.remove(pos);
+                }
+                if *active >= wins.len() {
+                    *active = wins.len().saturating_sub(1);
+                }
+                match wins.len() {
+                    0 => empty = true,
+                    1 => collapse_to = Some(wins[0]),
+                    _ => {}
+                }
+            }
+            if let Some(only) = collapse_to {
+                // One window left: a stack of one is just a leaf. The survivor's
+                // leaves entry already points at this node id, so it stays valid.
+                self.nodes.insert(node_id, Node::Leaf { win: only });
+            } else if empty {
+                self.nodes.remove(&node_id);
+                self.detach_from_parent(node_id);
+            }
+            return;
+        }
+
+        // Plain leaf: remove the node and collapse its parent.
+        self.nodes.remove(&node_id);
+        self.detach_from_parent(node_id);
+    }
+
+    /// Unlink `node` from its parent split (dropping the matching size weight) and
+    /// collapse that split; or clear the root if `node` was it.
+    fn detach_from_parent(&mut self, node: NodeId) {
+        let Some((parent, idx)) = self.parent_of(node) else {
             self.root = None;
             return;
         };
-
-        // Drop the child + its size weight from the parent split.
         if let Some(Node::Split {
             children, sizes, ..
         }) = self.nodes.get_mut(&parent)
@@ -284,7 +334,6 @@ impl Tree {
             children.remove(idx);
             sizes.remove(idx);
         }
-
         self.collapse(parent);
     }
 
@@ -397,11 +446,13 @@ impl Tree {
         sizes[boundary + 1] = combined - new_a;
     }
 
-    /// The window a leaf node holds (`None` if `id` isn't a leaf).
+    /// The window a terminal node represents — a leaf's window, or a stack's active
+    /// window. `None` for a split.
     fn win_of(&self, id: NodeId) -> Option<WinId> {
         match self.nodes.get(&id)? {
             Node::Leaf { win } => Some(*win),
-            _ => None,
+            Node::Stack { wins, active } => wins.get(*active).copied(),
+            Node::Split { .. } => None,
         }
     }
 
@@ -471,22 +522,37 @@ impl Tree {
 
     /// Swap the positions of windows `a` and `b` by exchanging the `WinId`s their
     /// leaf nodes hold (the tree structure is untouched). No-op if either is absent.
-    fn swap(&mut self, a: WinId, b: WinId) {
-        let (Some(la), Some(lb)) = (self.leaves.get(&a).copied(), self.leaves.get(&b).copied())
-        else {
+    /// Stack `dragged` onto terminal node `target` (a leaf becomes a 2-window stack;
+    /// an existing stack gains a member). `dragged` is pulled out of its current spot
+    /// first, and becomes the active (front) tab. No-op if `dragged` isn't managed or
+    /// `target` is a split.
+    fn stack_onto(&mut self, target: NodeId, dragged: WinId) {
+        if !self.leaves.contains_key(&dragged) {
             return;
-        };
-        if la == lb {
-            return;
         }
-        if let Some(Node::Leaf { win }) = self.nodes.get_mut(&la) {
-            *win = b;
+        // `target` is a Leaf or Stack (a terminal); removing `dragged` elsewhere
+        // only collapses splits, never deletes `target`.
+        self.remove(dragged);
+        match self.nodes.get(&target) {
+            Some(Node::Stack { .. }) => {
+                if let Some(Node::Stack { wins, active }) = self.nodes.get_mut(&target) {
+                    wins.push(dragged);
+                    *active = wins.len() - 1;
+                }
+            }
+            Some(Node::Leaf { win }) => {
+                let existing = *win;
+                self.nodes.insert(
+                    target,
+                    Node::Stack {
+                        wins: vec![existing, dragged],
+                        active: 1,
+                    },
+                );
+            }
+            _ => return, // target is a split (or gone) — can't stack onto it
         }
-        if let Some(Node::Leaf { win }) = self.nodes.get_mut(&lb) {
-            *win = a;
-        }
-        self.leaves.insert(a, lb);
-        self.leaves.insert(b, la);
+        self.leaves.insert(dragged, target);
     }
 }
 
@@ -528,6 +594,24 @@ fn layout_node(
     }
     match tree.nodes.get(&id) {
         Some(Node::Leaf { win }) => out.push((*win, area)),
+        // All stacked windows occupy the same content rect (the tile below the tab
+        // strip); the ACTIVE one is emitted LAST so it maps on top and covers the
+        // rest (monocle-style — no unmap needed, so the Window handles survive and
+        // retain_leaves still sees every member). The tab strip is drawn as chrome.
+        Some(Node::Stack { wins, active }) => {
+            let content = Rectangle::new(
+                (area.loc.x, area.loc.y + TAB_BAR_H).into(),
+                (area.size.w, (area.size.h - TAB_BAR_H).max(1)).into(),
+            );
+            for (i, &w) in wins.iter().enumerate() {
+                if i != *active {
+                    out.push((w, content));
+                }
+            }
+            if let Some(&w) = wins.get(*active) {
+                out.push((w, content));
+            }
+        }
         Some(Node::Split {
             orientation,
             children,
@@ -921,10 +1005,10 @@ impl Tiled {
                 }
             }
             DropZone::Swap { leaf } => {
-                if let Some(target) = self.tree.win_of(leaf) {
-                    if target != dragged {
-                        self.tree.swap(dragged, target);
-                    }
+                // Centre drop = stack the dragged window onto the target's tile
+                // (COSMIC behaviour). No-op if it's the dragged window's own tile.
+                if self.tree.win_of(leaf) != Some(dragged) {
+                    self.tree.stack_onto(leaf, dragged);
                 }
             }
             DropZone::IntoEmpty => {
@@ -1179,17 +1263,28 @@ fn collect_leaves(
         );
         return;
     }
+    let geo_of = |win: WinId| {
+        space
+            .elements()
+            .find(|w| window_state(w).is_some_and(|s| s.id == win))
+            .map(|w| {
+                Rectangle::new(
+                    space.element_location(w).unwrap_or_default(),
+                    w.geometry().size,
+                )
+            })
+            .unwrap_or_default()
+    };
     match tree.nodes.get(&id) {
         Some(Node::Leaf { win }) => {
-            let geo = space
-                .elements()
-                .find(|w| window_state(w).is_some_and(|s| s.id == *win))
-                .map(|w| {
-                    let loc = space.element_location(w).unwrap_or_default();
-                    Rectangle::new(loc, w.geometry().size)
-                })
-                .unwrap_or_default();
-            items.push((*win, geo, Placement::Tiled(id)));
+            items.push((*win, geo_of(*win), Placement::Tiled(id)));
+        }
+        // Emit EVERY stacked window (hidden ones too) so a mode switch keeps them;
+        // inactive ones aren't mapped, so their geo falls back to default.
+        Some(Node::Stack { wins, .. }) => {
+            for &win in wins {
+                items.push((win, geo_of(win), Placement::Tiled(id)));
+            }
         }
         Some(Node::Split { children, .. }) => {
             for &c in children {
@@ -1836,21 +1931,31 @@ mod tests {
     }
 
     #[test]
-    fn drop_center_swaps_windows() {
+    fn drop_center_stacks_windows() {
         let mut t = tiled_with(2); // win1 | win2
         let a = area(1000, 800);
         let r1 = *t.compute(a).iter().find(|(w, _)| *w == 1).unwrap();
-        let before_x1 = r1.1.loc.x;
         let center = Point::from((
             (r1.1.loc.x + r1.1.size.w / 2) as f64,
             (r1.1.loc.y + r1.1.size.h / 2) as f64,
         ));
         let (zone, _) = t.classify_drop(a, center).unwrap();
         assert!(matches!(zone, DropZone::Swap { .. }));
-        t.apply_drop(2, zone); // drag win2 onto win1's centre → swap
+        t.apply_drop(2, zone); // drag win2 onto win1's centre → stack
+        assert_wellformed(&t);
+        // win1 + win2 now share one tile (both at the same content rect), with win2
+        // (dragged) active/on top. The other tile is gone — one stacked slot.
         let after = t.compute(a);
-        let x2 = after.iter().find(|(w, _)| *w == 2).unwrap().1.loc.x;
-        assert_eq!(x2, before_x1, "win2 took win1's (left) slot");
+        assert_eq!(after.len(), 2, "both windows present (stacked)");
+        let r2 = after.iter().find(|(w, _)| *w == 2).unwrap().1;
+        let other = after.iter().find(|(w, _)| *w == 1).unwrap().1;
+        assert_eq!(r2, other, "stacked windows share the same content rect");
+        // Active window (win2) is emitted last → on top.
+        assert_eq!(
+            after.last().unwrap().0,
+            2,
+            "dragged window is the active tab"
+        );
     }
 
     #[test]
@@ -1934,6 +2039,18 @@ mod tests {
                         "reverse index wrong for win {win}"
                     );
                 }
+                Some(Node::Stack { wins, active }) => {
+                    assert!(wins.len() >= 2, "a stack must hold >= 2 windows");
+                    assert!(*active < wins.len(), "stack active index out of range");
+                    for win in wins {
+                        *leaves += 1;
+                        assert_eq!(
+                            tree.leaves.get(win),
+                            Some(&id),
+                            "reverse index wrong for stacked win {win}"
+                        );
+                    }
+                }
                 Some(Node::Split {
                     children, sizes, ..
                 }) => {
@@ -1989,5 +2106,58 @@ mod tests {
             assert_wellformed(&t);
             assert_eq!(t.compute(a).len(), 4, "all four windows still present");
         }
+    }
+
+    // ---- Window stacking ----
+
+    #[test]
+    fn stack_onto_builds_and_grows_a_stack() {
+        let mut t = tiled_with(3); // win1 | win2 | win3
+        let a = area(1200, 800);
+        let leaf1 = *t.tree.leaves.get(&1).unwrap();
+        t.tree.stack_onto(leaf1, 2); // leaf -> 2-stack [1,2]
+        assert_wellformed(&t);
+        let node = *t.tree.leaves.get(&1).unwrap();
+        t.tree.stack_onto(node, 3); // grow -> [1,2,3]
+        assert_wellformed(&t);
+        // One tile now holds all three at the same content rect; active (last
+        // stacked = win3) is emitted last.
+        let r = t.compute(a);
+        assert_eq!(r.len(), 3);
+        assert_eq!(r.last().unwrap().0, 3, "most-recently-stacked is active");
+        let rect0 = r[0].1;
+        assert!(
+            r.iter().all(|(_, rr)| *rr == rect0),
+            "stack shares one rect"
+        );
+    }
+
+    #[test]
+    fn removing_stacked_window_collapses_to_leaf_then_empties() {
+        let mut t = tiled_with(2);
+        let leaf1 = *t.tree.leaves.get(&1).unwrap();
+        t.tree.stack_onto(leaf1, 2); // stack [1,2]
+        assert_wellformed(&t);
+        t.tree.remove(2); // -> collapses to a plain leaf (win1)
+        assert_wellformed(&t);
+        let r = t.compute(area(1000, 800));
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].0, 1, "survivor is win1 as a leaf");
+        t.tree.remove(1);
+        assert!(t.compute(area(1000, 800)).is_empty(), "now empty");
+    }
+
+    #[test]
+    fn retain_leaves_reaps_a_stacked_window() {
+        let mut t = tiled_with(2);
+        let leaf1 = *t.tree.leaves.get(&1).unwrap();
+        t.tree.stack_onto(leaf1, 2);
+        // win2 vanished without forget(): only win1 is live.
+        let live: HashSet<WinId> = [1u64].into_iter().collect();
+        t.tree.retain_leaves(&live);
+        assert_wellformed(&t);
+        let r = t.compute(area(1000, 800));
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].0, 1);
     }
 }
