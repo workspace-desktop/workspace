@@ -76,12 +76,14 @@ impl PointerGrab<TheCore> for DragTileGrab {
         handle.button(data, event);
         if !handle.current_pressed().contains(&BTN_LEFT) {
             // A real release: mark it so `unset` applies the drop (vs a cancel, which
-            // only snaps back). Release the grab; the teardown runs in `unset`. Only
-            // after the grab is gone do we refresh pointer focus — doing it inside the
-            // teardown would re-enter this grab's motion.
+            // only snaps back), then release the grab; the teardown runs in `unset`.
+            //
+            // Do NOT touch the pointer here (no refresh_pointer_focus): this runs
+            // inside `pointer.button()` dispatch, so calling `pointer.motion()` would
+            // re-enter the RefCell-backed PointerHandle and freeze the event loop.
+            // Pointer focus self-corrects on the next real motion event.
             self.released = true;
             handle.unset_grab(self, data, event.serial, event.time, true);
-            data.refresh_pointer_focus();
         }
     }
 
