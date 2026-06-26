@@ -98,6 +98,9 @@ pub fn init_winit(
                     );
                     // Re-arrange layer surfaces (exclusive zones) for the new size.
                     smithay::desktop::layer_map_for_output(&output).arrange();
+                    // Reflow the active tiling layout (tiles, gutters AND tab strips
+                    // are all derived from the work area, which just changed).
+                    state.with_layout(|layout, space, area| layout.arrange(space, area));
                     // The output geometry changed: repaint at the next frame.
                     state.queue_redraw();
                 }
