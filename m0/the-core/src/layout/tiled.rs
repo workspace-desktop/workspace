@@ -201,9 +201,22 @@ impl Tree {
     /// The first leaf at or below `id` (depth-first). Used as the insertion target
     /// when there is no valid focus, so we never split beside an interior `Split`.
     fn first_leaf_under(&self, id: NodeId) -> Option<NodeId> {
+        self.first_leaf_under_depth(id, 0)
+    }
+
+    fn first_leaf_under_depth(&self, id: NodeId, depth: u32) -> Option<NodeId> {
+        if depth > MAX_TREE_DEPTH {
+            tracing::error!(
+                id,
+                "first_leaf_under: tree too deep — cyclic/corrupt, bailing"
+            );
+            return None;
+        }
         match self.nodes.get(&id)? {
             Node::Leaf { .. } => Some(id),
-            Node::Split { children, .. } => children.iter().find_map(|&c| self.first_leaf_under(c)),
+            Node::Split { children, .. } => children
+                .iter()
+                .find_map(|&c| self.first_leaf_under_depth(c, depth + 1)),
         }
     }
 
@@ -212,17 +225,24 @@ impl Tree {
     fn collect_leaves(&self) -> Vec<WinId> {
         let mut out = Vec::with_capacity(self.leaves.len());
         if let Some(root) = self.root {
-            self.collect_leaves_into(root, &mut out);
+            self.collect_leaves_into(root, &mut out, 0);
         }
         out
     }
 
-    fn collect_leaves_into(&self, id: NodeId, out: &mut Vec<WinId>) {
+    fn collect_leaves_into(&self, id: NodeId, out: &mut Vec<WinId>, depth: u32) {
+        if depth > MAX_TREE_DEPTH {
+            tracing::error!(
+                id,
+                "collect_leaves: tree too deep — cyclic/corrupt tree, bailing"
+            );
+            return;
+        }
         match self.nodes.get(&id) {
             Some(Node::Leaf { win }) => out.push(*win),
             Some(Node::Split { children, .. }) => {
                 for &c in children {
-                    self.collect_leaves_into(c, out);
+                    self.collect_leaves_into(c, out, depth + 1);
                 }
             }
             None => {}
@@ -482,18 +502,30 @@ fn layout_tree(
     if let Some(root) = tree.root {
         // Outer margin: inset the whole work area by half a gap so the outermost
         // tiles sit GAP/2 from the edge (mirroring the GAP between interior tiles).
-        layout_node(tree, root, inset(area, GAP / 2), &mut out);
+        layout_node(tree, root, inset(area, GAP / 2), &mut out, 0);
     }
     out
 }
 
 /// Recursively lay out `id` into `area`, appending leaf rects to `out`.
+/// Max tree depth walked before bailing — a broken (cyclic) tree must never hard-
+/// freeze the compositor's single event-loop thread. Far above any real layout.
+const MAX_TREE_DEPTH: u32 = 256;
+
 fn layout_node(
     tree: &Tree,
     id: NodeId,
     area: Rectangle<i32, Logical>,
     out: &mut Vec<(WinId, Rectangle<i32, Logical>)>,
+    depth: u32,
 ) {
+    if depth > MAX_TREE_DEPTH {
+        tracing::error!(
+            id,
+            "layout_node: tree too deep — cyclic/corrupt tree, bailing"
+        );
+        return;
+    }
     match tree.nodes.get(&id) {
         Some(Node::Leaf { win }) => out.push((*win, area)),
         Some(Node::Split {
@@ -541,6 +573,7 @@ fn layout_node(
                     child,
                     gap_cell(cell, i, children.len(), horizontal),
                     out,
+                    depth + 1,
                 );
                 prev_edge = edge;
             }
@@ -1125,7 +1158,7 @@ impl Layout for Tiled {
         // geometry so a switch away from Tiled can restore positions.
         let mut items = Vec::with_capacity(self.tree.len());
         if let Some(root) = self.tree.root {
-            collect_leaves(&self.tree, root, &mut items, space);
+            collect_leaves(&self.tree, root, &mut items, space, 0);
         }
         LayoutSnapshot { items }
     }
@@ -1137,7 +1170,15 @@ fn collect_leaves(
     id: NodeId,
     items: &mut Vec<(WinId, Rectangle<i32, Logical>, Placement)>,
     space: &Space<Window>,
+    depth: u32,
 ) {
+    if depth > MAX_TREE_DEPTH {
+        tracing::error!(
+            id,
+            "collect_leaves(snapshot): tree too deep — cyclic/corrupt, bailing"
+        );
+        return;
+    }
     match tree.nodes.get(&id) {
         Some(Node::Leaf { win }) => {
             let geo = space
@@ -1152,7 +1193,7 @@ fn collect_leaves(
         }
         Some(Node::Split { children, .. }) => {
             for &c in children {
-                collect_leaves(tree, c, items, space);
+                collect_leaves(tree, c, items, space, depth + 1);
             }
         }
         None => {}
@@ -1165,12 +1206,25 @@ fn collect_leaves(
 fn gutters_for(tree: &Tree, area: Rectangle<i32, Logical>) -> Vec<Gutter> {
     let mut out = Vec::new();
     if let Some(root) = tree.root {
-        gutters_node(tree, root, inset(area, GAP / 2), &mut out);
+        gutters_node(tree, root, inset(area, GAP / 2), &mut out, 0);
     }
     out
 }
 
-fn gutters_node(tree: &Tree, id: NodeId, area: Rectangle<i32, Logical>, out: &mut Vec<Gutter>) {
+fn gutters_node(
+    tree: &Tree,
+    id: NodeId,
+    area: Rectangle<i32, Logical>,
+    out: &mut Vec<Gutter>,
+    depth: u32,
+) {
+    if depth > MAX_TREE_DEPTH {
+        tracing::error!(
+            id,
+            "gutters_node: tree too deep — cyclic/corrupt tree, bailing"
+        );
+        return;
+    }
     let Some(Node::Split {
         orientation,
         children,
@@ -1236,6 +1290,7 @@ fn gutters_node(tree: &Tree, id: NodeId, area: Rectangle<i32, Logical>, out: &mu
             child,
             gap_cell(cell, i, children.len(), horizontal),
             out,
+            depth + 1,
         );
         prev_edge = edge;
     }

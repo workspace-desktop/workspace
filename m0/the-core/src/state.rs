@@ -61,6 +61,11 @@ pub struct TheCore {
     /// [`WinitEvent::Redraw`](crate::winit) handler. When false the winit backend
     /// idles (no busy-loop redraw). See [`Self::queue_redraw`].
     pub redraw_queued: bool,
+    /// Set when a grab teardown changed which surface is under the cursor but
+    /// couldn't refresh pointer focus itself (doing so inside the grab callback
+    /// re-enters the PointerHandle). The input handler refreshes after the current
+    /// pointer dispatch returns. See [[smithay-pointer-grab-reentrancy]].
+    pub needs_pointer_refresh: bool,
     /// True between intercepting a `Super+T` press and its matching `t` release, so
     /// the release is swallowed too even if the user lets go of Super first (the
     /// client must not see an unmatched key-up). See [`crate::input`].
@@ -151,6 +156,7 @@ impl TheCore {
             space,
             loop_signal,
             redraw_queued: false,
+            needs_pointer_refresh: false,
             pending_super_t_release: false,
             loop_handle,
             winit_redraw: None,

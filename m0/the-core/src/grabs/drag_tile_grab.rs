@@ -1,0 +1,207 @@
+//! Interactive drag-to-tile grab: drag a *tiled* window by its titlebar.
+//!
+//! Like [`MoveSurfaceGrab`](super::MoveSurfaceGrab) the window follows the cursor
+//! while dragging (visual feedback), but on release it does NOT stay where dropped —
+//! [`TheCore::end_drag_tile`] applies the drop zone under the cursor (split beside /
+//! swap with the target tile) or, if there's no valid target, snaps the window back
+//! to its tile. This is the grab the tiling `move_request` routes to instead of
+//! `MoveSurfaceGrab`.
+
+use crate::TheCore;
+use smithay::{
+    desktop::Window,
+    input::pointer::{
+        AxisFrame, ButtonEvent, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
+        GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
+        GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData as PointerGrabStartData,
+        MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
+    },
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    utils::{Logical, Point},
+};
+
+/// BTN_LEFT from linux/input-event-codes.h.
+const BTN_LEFT: u32 = 0x110;
+
+pub struct DragTileGrab {
+    pub start_data: PointerGrabStartData<TheCore>,
+    pub window: Window,
+    pub initial_window_location: Point<i32, Logical>,
+    /// Cursor location at the latest motion, used as the drop point on release.
+    pub last_location: Point<f64, Logical>,
+    /// Set when the grab ends via a real button release (an intentional drop) vs a
+    /// programmatic cancel (e.g. a workspace switch mid-drag). A cancel must only
+    /// snap back, not apply a drop at the now-stale cursor.
+    pub released: bool,
+    /// One-shot guard: `unset` mutates the layout, so it must apply at most once even
+    /// if the teardown is reached more than once.
+    pub applied: bool,
+}
+
+impl PointerGrab<TheCore> for DragTileGrab {
+    fn motion(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        _focus: Option<(WlSurface, Point<f64, Logical>)>,
+        event: &MotionEvent,
+    ) {
+        // No client has pointer focus during the grab.
+        handle.motion(data, None, event);
+
+        // Follow the cursor so the drag is visible; the engine re-tiles / snaps back
+        // on release (end_drag_tile) — this free position is transient.
+        let delta = event.location - self.start_data.location;
+        let new_location = self.initial_window_location.to_f64() + delta;
+        data.space
+            .map_element(self.window.clone(), new_location.to_i32_round(), true);
+        self.last_location = event.location;
+
+        data.queue_redraw();
+    }
+
+    fn relative_motion(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        focus: Option<(WlSurface, Point<f64, Logical>)>,
+        event: &RelativeMotionEvent,
+    ) {
+        handle.relative_motion(data, focus, event);
+    }
+
+    fn button(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        event: &ButtonEvent,
+    ) {
+        handle.button(data, event);
+        if !handle.current_pressed().contains(&BTN_LEFT) {
+            // A real release: mark it so `unset` applies the drop (vs a cancel, which
+            // only snaps back), then release the grab; the teardown runs in `unset`.
+            //
+            // Do NOT touch the pointer here (no refresh_pointer_focus): this runs
+            // inside `pointer.button()` dispatch, so calling `pointer.motion()` would
+            // re-enter the RefCell-backed PointerHandle and freeze the event loop.
+            // Pointer focus self-corrects on the next real motion event.
+            self.released = true;
+            handle.unset_grab(self, data, event.serial, event.time, true);
+        }
+    }
+
+    fn axis(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        details: AxisFrame,
+    ) {
+        handle.axis(data, details);
+    }
+
+    fn frame(&mut self, data: &mut TheCore, handle: &mut PointerInnerHandle<'_, TheCore>) {
+        handle.frame(data);
+    }
+
+    fn gesture_swipe_begin(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        event: &GestureSwipeBeginEvent,
+    ) {
+        handle.gesture_swipe_begin(data, event);
+    }
+
+    fn gesture_swipe_update(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        event: &GestureSwipeUpdateEvent,
+    ) {
+        handle.gesture_swipe_update(data, event);
+    }
+
+    fn gesture_swipe_end(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        event: &GestureSwipeEndEvent,
+    ) {
+        handle.gesture_swipe_end(data, event);
+    }
+
+    fn gesture_pinch_begin(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        event: &GesturePinchBeginEvent,
+    ) {
+        handle.gesture_pinch_begin(data, event);
+    }
+
+    fn gesture_pinch_update(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        event: &GesturePinchUpdateEvent,
+    ) {
+        handle.gesture_pinch_update(data, event);
+    }
+
+    fn gesture_pinch_end(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        event: &GesturePinchEndEvent,
+    ) {
+        handle.gesture_pinch_end(data, event);
+    }
+
+    fn gesture_hold_begin(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        event: &GestureHoldBeginEvent,
+    ) {
+        handle.gesture_hold_begin(data, event);
+    }
+
+    fn gesture_hold_end(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut PointerInnerHandle<'_, TheCore>,
+        event: &GestureHoldEndEvent,
+    ) {
+        handle.gesture_hold_end(data, event);
+    }
+
+    fn start_data(&self) -> &PointerGrabStartData<TheCore> {
+        &self.start_data
+    }
+
+    fn unset(&mut self, data: &mut TheCore) {
+        // One-shot: this teardown mutates the layout, so never apply it twice (unlike
+        // MoveSurfaceGrab's empty unset, re-entrant teardown here would re-arrange).
+        if self.applied {
+            return;
+        }
+        self.applied = true;
+
+        // Runs on a normal release AND a programmatic cancel (e.g. a workspace switch
+        // mid-drag), so a tiled window is never left floated where the last motion
+        // put it. First undo the transient drag position (restore the pre-drag tile
+        // location) — this alone is the snap-back, correct even when arrange's diff
+        // would skip an unchanged tile.
+        data.space
+            .map_element(self.window.clone(), self.initial_window_location, false);
+        if self.released {
+            // Intentional drop: apply the drop zone / re-tile (moves it again if the
+            // geometry actually changed).
+            data.end_drag_tile(&self.window, self.last_location);
+        } else {
+            // Cancelled: snap back ONLY — do not classify the stale cursor as a drop
+            // and rearrange the workspace.
+            data.queue_redraw();
+        }
+    }
+}

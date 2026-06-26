@@ -204,6 +204,32 @@ impl TheCore {
         self.queue_redraw();
     }
 
+    /// Finish a tiled-window drag at `pos`: apply the drop (re-tile / swap, or
+    /// nothing for a snap-back), then re-arrange so the window lands in its tile.
+    /// Driven by [`DragTileGrab::unset`](crate::grabs::DragTileGrab) so it runs on
+    /// both a normal drop and a cancelled drag (e.g. a workspace switch mid-drag) —
+    /// the window is never left floated.
+    ///
+    /// The grab restores the window to its pre-drag `Space` position before calling
+    /// this, so a no-op snap-back is already correct even though `arrange`'s diff
+    /// would skip an unchanged tile; a real re-tile changes the geometry and
+    /// `arrange` re-maps it. (No layout-specific cache hook required.)
+    ///
+    /// Deliberately does NOT refresh pointer focus: it's invoked from inside the
+    /// grab's teardown, where a synthetic `pointer.motion` would re-enter the (still
+    /// being torn down) grab's `motion` and re-float the window. The caller refreshes
+    /// focus after the grab is fully gone.
+    pub fn end_drag_tile(&mut self, window: &Window, pos: Point<f64, Logical>) {
+        self.with_layout(|layout, space, area| {
+            layout.drag_end(space, area, window, pos);
+            layout.arrange(space, area);
+        });
+        self.queue_redraw();
+        // Tiles moved under a possibly-stationary cursor, but we're inside the grab's
+        // pointer dispatch — defer the focus refresh to after it returns.
+        self.needs_pointer_refresh = true;
+    }
+
     /// Cancel any in-flight interactive pointer grab (move/resize). `unset_grab`
     /// runs the grab's `unset` (which finishes a resize cleanly) and clears pointer
     /// focus. `get_pointer()` returns a cheap `Arc`-backed clone, so holding it
@@ -221,7 +247,7 @@ impl TheCore {
     /// Re-evaluate what surface the pointer is over at its current location and
     /// deliver a synthetic motion, so a stationary cursor's focus stays correct
     /// after windows move/hide (workspace switch, layout change).
-    fn refresh_pointer_focus(&mut self) {
+    pub(crate) fn refresh_pointer_focus(&mut self) {
         if let Some(pointer) = self.seat.get_pointer() {
             let location = pointer.current_location();
             let under = self.surface_under(location);
