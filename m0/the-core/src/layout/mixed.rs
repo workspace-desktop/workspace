@@ -96,9 +96,14 @@ impl Mixed {
             None => return, // no parent → user-positioned, don't move it
         };
         let size = dialog.geometry().size;
+        // Centre over the parent, then clamp into the work area so a dialog WIDER or
+        // TALLER than its parent near a screen edge can't land partly off-screen.
+        let r = area.rect;
+        let max_x = (r.loc.x + r.size.w - size.w).max(r.loc.x);
+        let max_y = (r.loc.y + r.size.h - size.h).max(r.loc.y);
         let loc = Point::from((
-            over.loc.x + (over.size.w - size.w) / 2,
-            over.loc.y + (over.size.h - size.h) / 2,
+            (over.loc.x + (over.size.w - size.w) / 2).clamp(r.loc.x, max_x),
+            (over.loc.y + (over.size.h - size.h) / 2).clamp(r.loc.y, max_y),
         ));
         space.map_element(dialog.clone(), loc, false);
     }
