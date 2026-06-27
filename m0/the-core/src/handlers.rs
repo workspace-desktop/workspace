@@ -23,7 +23,7 @@ use smithay::{
             Client, Resource,
         },
     },
-    utils::{IsAlive, Logical, Rectangle, Serial, SERIAL_COUNTER},
+    utils::{IsAlive, Logical, Point, Rectangle, Serial, SERIAL_COUNTER},
     wayland::{
         buffer::BufferHandler,
         compositor::{
@@ -174,7 +174,6 @@ impl XdgShellHandler for TheCore {
         let wl_surface = surface.wl_surface();
 
         if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
-            let pointer = seat.get_pointer().unwrap();
             let Some(window) = self
                 .space
                 .elements()
@@ -183,37 +182,7 @@ impl XdgShellHandler for TheCore {
             else {
                 return;
             };
-            let Some(initial_window_location) = self.space.element_location(&window) else {
-                return;
-            };
-
-            // A TILED window is engine-authoritative: route its drag through
-            // DragTileGrab, which re-tiles/swaps at the drop zone or snaps it back on
-            // release. A FLOATING window keeps the plain MoveSurfaceGrab. In Mixed mode
-            // this is per-window, so ask the layout about THIS window specifically.
-            let layout = &self.workspaces[self.active_workspace].layout;
-            let floats = crate::layout::window_state(&window)
-                .map(|s| layout.floats(s.id))
-                .unwrap_or_else(|| layout.allows_floating());
-            let tiling = !floats;
-            if tiling {
-                let grab = DragTileGrab {
-                    start_data,
-                    window,
-                    initial_window_location,
-                    last_location: pointer.current_location(),
-                    released: false,
-                    applied: false,
-                };
-                pointer.set_grab(self, grab, serial, Focus::Clear);
-            } else {
-                let grab = MoveSurfaceGrab {
-                    start_data,
-                    window,
-                    initial_window_location,
-                };
-                pointer.set_grab(self, grab, serial, Focus::Clear);
-            }
+            self.start_window_move(window, start_data, serial);
         }
     }
 
@@ -390,6 +359,85 @@ impl WlrLayerShellHandler for TheCore {
 delegate_layer_shell!(TheCore);
 
 impl TheCore {
+    /// Whether `window` floats in the active layout (per-window in Mixed).
+    fn window_floats(&self, window: &Window) -> bool {
+        let layout = &self.workspaces[self.active_workspace].layout;
+        crate::layout::window_state(window)
+            .map(|s| layout.floats(s.id))
+            .unwrap_or_else(|| layout.allows_floating())
+    }
+
+    /// Start a pointer-driven move of `window`. A TILED window is engine-authoritative
+    /// so it routes through DragTileGrab (re-tile/swap at the drop zone, or snap back);
+    /// a FLOATING window gets the plain MoveSurfaceGrab. Shared by the client move
+    /// request and the Super+left-drag shortcut.
+    pub(crate) fn start_window_move(
+        &mut self,
+        window: Window,
+        start_data: PointerGrabStartData<Self>,
+        serial: Serial,
+    ) {
+        let pointer = self.seat.get_pointer().unwrap();
+        let Some(initial_window_location) = self.space.element_location(&window) else {
+            return;
+        };
+        if self.window_floats(&window) {
+            let grab = MoveSurfaceGrab {
+                start_data,
+                window,
+                initial_window_location,
+            };
+            pointer.set_grab(self, grab, serial, Focus::Clear);
+        } else {
+            let grab = DragTileGrab {
+                start_data,
+                window,
+                initial_window_location,
+                last_location: pointer.current_location(),
+                released: false,
+                applied: false,
+            };
+            pointer.set_grab(self, grab, serial, Focus::Clear);
+        }
+    }
+
+    /// Start a pointer-driven resize of a FLOATING `window` from the corner nearest the
+    /// `cursor`. Tiled windows resize via gutters, so this no-ops (returns false) for
+    /// them. Returns whether a grab was started. Drives the Super+right-drag shortcut.
+    pub(crate) fn start_window_resize(
+        &mut self,
+        window: Window,
+        start_data: PointerGrabStartData<Self>,
+        serial: Serial,
+        cursor: Point<f64, Logical>,
+    ) -> bool {
+        if !self.window_floats(&window) {
+            return false;
+        }
+        let pointer = self.seat.get_pointer().unwrap();
+        let Some(loc) = self.space.element_location(&window) else {
+            return false;
+        };
+        let size = window.geometry().size;
+        // Pick the corner nearest the cursor (split the window at its mid-lines).
+        let mut edges = resize_grab::ResizeEdge::empty();
+        let midx = loc.x as f64 + size.w as f64 / 2.0;
+        let midy = loc.y as f64 + size.h as f64 / 2.0;
+        edges.set(resize_grab::ResizeEdge::RIGHT, cursor.x >= midx);
+        edges.set(resize_grab::ResizeEdge::LEFT, cursor.x < midx);
+        edges.set(resize_grab::ResizeEdge::BOTTOM, cursor.y >= midy);
+        edges.set(resize_grab::ResizeEdge::TOP, cursor.y < midy);
+        if let Some(toplevel) = window.toplevel() {
+            toplevel.with_pending_state(|state| {
+                state.states.set(xdg_toplevel::State::Resizing);
+            });
+            toplevel.send_pending_configure();
+        }
+        let grab = ResizeSurfaceGrab::start(start_data, window, edges, Rectangle::new(loc, size));
+        pointer.set_grab(self, grab, serial, Focus::Clear);
+        true
+    }
+
     /// If the toplevel for `surface` is a tiled window that has become a dialog (its
     /// parent was set after mapping) in a Mixed workspace, float it. Cheap no-op for
     /// non-toplevel surfaces and non-Mixed layouts.
@@ -415,8 +463,12 @@ impl TheCore {
         }
         // Not a fresh float, but a transient dialog re-sizes itself a beat after it
         // floats (we cleared its forced size); re-arrange so it re-centres over its
-        // parent at the settled size. Cheap, and only for parented floats.
-        let transient_float = window.toplevel().and_then(|t| t.parent()).is_some()
+        // parent at the settled size. Cheap, and only for parented floats. Skip while a
+        // pointer grab is live, so a Super+drag move/resize of the dialog isn't fought
+        // by the auto-centre snapping it back.
+        let grabbed = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
+        let transient_float = !grabbed
+            && window.toplevel().and_then(|t| t.parent()).is_some()
             && crate::layout::window_state(&window)
                 .is_some_and(|s| self.workspaces[self.active_workspace].layout.floats(s.id));
         if transient_float {
