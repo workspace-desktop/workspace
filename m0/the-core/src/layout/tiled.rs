@@ -1246,13 +1246,28 @@ impl Layout for Tiled {
     }
 
     fn click_tab(&mut self, pos: Point<f64, Logical>) -> Option<WinId> {
-        let p = pos.to_i32_round();
-        // Find the tab segment under the cursor and switch the stack to it.
+        let p: Point<i32, Logical> = pos.to_i32_round();
+        // Find the stack whose tab strip the cursor is in, then pick a segment by x.
+        // We hit-test the whole contiguous strip band (not each segment's half-open
+        // rect) and clamp to the nearest segment, so a near-miss at a segment boundary
+        // or the strip's right edge still switches tabs instead of falling through to
+        // input's "clicked empty space → deactivate everything" path.
         let (node, idx, win) = self.tabs.iter().find_map(|bar| {
-            bar.tabs
+            let first = bar.tabs.first()?;
+            let last = bar.tabs.last()?;
+            let y0 = first.rect.loc.y;
+            let x0 = first.rect.loc.x;
+            let x1 = last.rect.loc.x + last.rect.size.w;
+            if p.y < y0 || p.y >= y0 + TAB_BAR_H || p.x < x0 || p.x >= x1 {
+                return None;
+            }
+            // Segments are contiguous along x: the last one starting at or before p.x.
+            let idx = bar
+                .tabs
                 .iter()
-                .position(|t| t.rect.contains(p))
-                .map(|idx| (bar.node, idx, bar.tabs[idx].win))
+                .rposition(|t| p.x >= t.rect.loc.x)
+                .unwrap_or(0);
+            Some((bar.node, idx, bar.tabs[idx].win))
         })?;
         self.tree.set_active(node, idx);
         // The activated tab is now the focused leaf: the next `map_new` should
@@ -2277,6 +2292,20 @@ mod tests {
         assert_eq!(t.compute(a).last().unwrap().0, 1, "win1 now active/on top");
         // The clicked tab becomes the focused leaf, so a later split lands beside it.
         assert_eq!(t.last_focus, Some(1), "click_tab updates last_focus");
+        // Near-miss inside the strip still switches (no fall-through to deactivate):
+        // the strip's far right edge resolves to the last segment, not None.
+        let strip = &t.tabs[0];
+        let x1 = strip.tabs.last().unwrap().rect;
+        let edge = Point::from((
+            (x1.loc.x + x1.size.w - 1) as f64,
+            (x1.loc.y + TAB_BAR_H / 2) as f64,
+        ));
+        let last_win = strip.tabs.last().unwrap().win;
+        assert_eq!(
+            t.click_tab(edge),
+            Some(last_win),
+            "right-edge click hits last tab"
+        );
         // A click outside any tab strip is not a hit.
         assert_eq!(t.click_tab(Point::from((10.0, 700.0))), None);
     }
