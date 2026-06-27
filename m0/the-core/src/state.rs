@@ -183,7 +183,7 @@ impl TheCore {
         let workspace_ids: Vec<u32> = (0..WORKSPACE_COUNT as u32).collect();
         let shared = SharedState::new(0, workspace_ids);
         let workspaces = (0..WORKSPACE_COUNT)
-            .map(|_| Workspace::new_floating())
+            .map(|_| Workspace::new_mixed())
             .collect();
 
         // Start the Shell Bus and bridge it onto this calloop loop. Bus method
