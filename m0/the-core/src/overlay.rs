@@ -14,20 +14,24 @@
 //! `MemoryRenderBufferRenderElement`) slot in as new variants without changing the
 //! render call's element type.
 
+use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::{
+    memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
     render_elements,
     solid::{SolidColorBuffer, SolidColorRenderElement},
     Kind,
 };
 use smithay::backend::renderer::ImportMem;
-use smithay::utils::{Logical, Rectangle, Scale};
+use smithay::utils::{Logical, Point, Rectangle, Scale, Transform};
 use std::collections::HashMap;
 
 use crate::layout::{DropZone, TabBar, WinId};
+use crate::text::TextRenderer;
 
 render_elements! {
     pub OverlayElement<R> where R: ImportMem;
     Solid = SolidColorRenderElement,
+    Memory = MemoryRenderBufferRenderElement<R>,
 }
 
 /// Translucency of overlay fills at full progress (a pill is a hint, not opaque).
@@ -123,6 +127,88 @@ pub fn tab_bar_elements<R: ImportMem>(
                 1.0,
                 Kind::Unspecified,
             )));
+        }
+    }
+    out
+}
+
+/// Tab-label text color (light, legible on both the active accent and inactive fill).
+const TAB_LABEL_RGB: [u8; 3] = [235, 235, 240];
+/// Left/right padding inside a tab segment before the label, and the label font size.
+const TAB_LABEL_PAD: i32 = 10;
+const TAB_LABEL_FONT_PX: f32 = 14.0;
+
+/// One cached rasterized label per window: the (title, label width) it was rendered
+/// for, plus the GPU-importable buffer. Re-rasterized only when the title or the
+/// available width changes (not every frame).
+pub type LabelCache = HashMap<WinId, (String, i32, MemoryRenderBuffer)>;
+
+/// Build the stack tab LABEL overlays: one text element per tab, drawn on top of the
+/// solid tab background from [`tab_bar_elements`]. `titles` maps each tab's window to
+/// its current title; `cache` is caller-owned so labels are rasterized only when they
+/// change. Needs the `renderer` (to import the text texture), so unlike the solid
+/// elements this is built inside the render pass.
+pub fn tab_label_elements<R>(
+    renderer: &mut R,
+    bars: &[TabBar],
+    titles: &HashMap<WinId, String>,
+    text: &mut TextRenderer,
+    cache: &mut LabelCache,
+    scale: f64,
+) -> Vec<OverlayElement<R>>
+where
+    R: ImportMem,
+    R::TextureId: Send + Clone + 'static,
+{
+    // Drop cached labels for windows that are no longer tabs.
+    let live: std::collections::HashSet<WinId> = bars
+        .iter()
+        .flat_map(|b| b.tabs.iter().map(|t| t.win))
+        .collect();
+    cache.retain(|win, _| live.contains(win));
+
+    let sscale = Scale::from(scale);
+    let mut out = Vec::new();
+    for bar in bars {
+        for tab in &bar.tabs {
+            let label_w = tab.rect.size.w - TAB_LABEL_PAD * 2;
+            let label_h = tab.rect.size.h;
+            if label_w <= 0 || label_h <= 0 {
+                continue;
+            }
+            let title = titles.get(&tab.win).cloned().unwrap_or_default();
+            // (Re)rasterize only when the title or the available width changed.
+            let stale =
+                !matches!(cache.get(&tab.win), Some((t, w, _)) if t == &title && *w == label_w);
+            if stale {
+                let rgba =
+                    text.rasterize(&title, label_w, label_h, TAB_LABEL_FONT_PX, TAB_LABEL_RGB);
+                let buffer = MemoryRenderBuffer::from_slice(
+                    &rgba,
+                    Fourcc::Abgr8888,
+                    (label_w, label_h),
+                    1,
+                    Transform::Normal,
+                    None,
+                );
+                cache.insert(tab.win, (title, label_w, buffer));
+            }
+            let Some((_, _, buffer)) = cache.get(&tab.win) else {
+                continue;
+            };
+            let loc = Point::<i32, Logical>::from((tab.rect.loc.x + TAB_LABEL_PAD, tab.rect.loc.y))
+                .to_physical_precise_round(sscale);
+            if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                loc,
+                buffer,
+                Some(1.0),
+                None,
+                None,
+                Kind::Unspecified,
+            ) {
+                out.push(OverlayElement::Memory(elem));
+            }
         }
     }
     out

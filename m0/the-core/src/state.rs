@@ -80,6 +80,11 @@ pub struct TheCore {
     /// Per-window persistent solid buffers for stack tab segments, so each tab's
     /// render element keeps a stable id across frames (damage tracking).
     pub tab_buffers: std::collections::HashMap<WinId, SolidColorBuffer>,
+    /// Font system + glyph cache for rendering shell chrome text (stack tab labels).
+    pub text_renderer: crate::text::TextRenderer,
+    /// Per-window cache of rasterized tab labels, re-rendered only when the window's
+    /// title or its tab width changes (see [`crate::overlay::tab_label_elements`]).
+    pub tab_label_cache: crate::overlay::LabelCache,
     /// True between intercepting a `Super+T` press and its matching `t` release, so
     /// the release is swallowed too even if the user lets go of Super first (the
     /// client must not see an unmatched key-up). See [`crate::input`].
@@ -189,6 +194,8 @@ impl TheCore {
             drag_preview_since: None,
             drop_pill: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 0.0]),
             tab_buffers: std::collections::HashMap::new(),
+            text_renderer: crate::text::TextRenderer::new(),
+            tab_label_cache: std::collections::HashMap::new(),
             pending_super_t_release: false,
             pending_super_space_release: false,
             launcher_children: Vec::new(),

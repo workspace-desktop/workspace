@@ -132,11 +132,32 @@ pub fn init_winit(
                         progress,
                     );
                     let tab_bars = state.with_layout(|layout, _, _| layout.tab_bars().to_vec());
-                    overlays.extend(crate::overlay::tab_bar_elements::<GlesRenderer>(
-                        &tab_bars,
-                        &mut state.tab_buffers,
-                        1.0,
-                    ));
+
+                    // Snapshot each window's title for the tab labels (built below,
+                    // once the renderer is bound) — only when there's a stack to label.
+                    let titles: std::collections::HashMap<crate::layout::WinId, String> =
+                        if tab_bars.is_empty() {
+                            std::collections::HashMap::new()
+                        } else {
+                            state
+                                .space
+                                .elements()
+                                .filter_map(|w| {
+                                    let id = crate::layout::window_state(w)?.id;
+                                    let surface = w.toplevel()?.wl_surface().clone();
+                                    let title = smithay::wayland::compositor::with_states(
+                                        &surface,
+                                        |states| {
+                                            states
+                                                .data_map
+                                                .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                                                .and_then(|d| d.lock().unwrap().title.clone())
+                                        },
+                                    );
+                                    Some((id, title.unwrap_or_default()))
+                                })
+                                .collect()
+                        };
 
                     let mut backend = backend.borrow_mut();
                     // buffer_age feeds the damage tracker so it can reuse the
@@ -150,6 +171,23 @@ pub fn init_winit(
                     let render_result = {
                         let (renderer, mut framebuffer) = backend.bind().unwrap();
                         bound_once = true;
+                        // Overlays render front-to-back (index 0 on top), so push the
+                        // tab LABELS before the solid tab BACKGROUNDS — the text must
+                        // sit on top of its segment fill. Labels need the renderer to
+                        // import their text textures, hence built here inside the bind.
+                        overlays.extend(crate::overlay::tab_label_elements(
+                            renderer,
+                            &tab_bars,
+                            &titles,
+                            &mut state.text_renderer,
+                            &mut state.tab_label_cache,
+                            1.0,
+                        ));
+                        overlays.extend(crate::overlay::tab_bar_elements::<GlesRenderer>(
+                            &tab_bars,
+                            &mut state.tab_buffers,
+                            1.0,
+                        ));
                         render_output::<_, crate::overlay::OverlayElement<GlesRenderer>, _, _>(
                             &output,
                             renderer,
