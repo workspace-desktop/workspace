@@ -267,8 +267,10 @@ impl Layout for Mixed {
             return;
         };
         // A manual toggle is a deliberate decision: mark it handled so the per-commit
-        // auto-float check never overrides it (e.g. a dialog the user tiled by hand).
+        // auto-float check never overrides it (e.g. a dialog the user tiled by hand),
+        // and drop any pending auto-centre so it can't re-centre a now-tiled window.
         self.auto_handled.insert(id);
+        self.needs_recenter.remove(&id);
         if self.floating.remove(&id) {
             // float -> tile: hand it back to the tiled layout, which inserts it into
             // the tree (and marks it Placement::Tiled). The next arrange sizes it.

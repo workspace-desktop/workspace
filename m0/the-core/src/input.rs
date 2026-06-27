@@ -155,6 +155,21 @@ impl TheCore {
                             // Started a grab → consume the press. Otherwise (Super+right
                             // on a tiled window) fall through to normal handling.
                             if started {
+                                // Feed the initiating press THROUGH the now-set grab so
+                                // Smithay records it in pressed_buttons; the grab ends on
+                                // this button's release (and survives a second button
+                                // being pressed mid-drag). Focus::Clear keeps the client
+                                // from seeing it.
+                                pointer.button(
+                                    self,
+                                    &ButtonEvent {
+                                        button,
+                                        state: button_state,
+                                        serial,
+                                        time: event.time_msec(),
+                                    },
+                                );
+                                pointer.frame(self);
                                 self.queue_redraw();
                                 return;
                             }
