@@ -107,8 +107,9 @@ impl TheCore {
                 let serial = SERIAL_COUNTER.next_serial();
                 let button = event.button_code();
                 let button_state = event.state();
-                // BTN_LEFT from linux/input-event-codes.h.
+                // BTN_LEFT / BTN_RIGHT from linux/input-event-codes.h.
                 const BTN_LEFT: u32 = 0x110;
+                const BTN_RIGHT: u32 = 0x111;
 
                 // Swallow the left-release that matches a press we consumed as a tab /
                 // detach-button click, so the client never sees a bare mouse-up.
@@ -122,8 +123,6 @@ impl TheCore {
 
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
                     let loc = pointer.current_location();
-                    // BTN_RIGHT from linux/input-event-codes.h.
-                    const BTN_RIGHT: u32 = 0x111;
 
                     // Super+drag a window from anywhere on it: LEFT moves (free-move if
                     // floating, re-tile grab if tiled), RIGHT resizes a floating window
@@ -149,8 +148,7 @@ impl TheCore {
                                 location: loc,
                             };
                             let started = if button == BTN_LEFT {
-                                self.start_window_move(window, start_data, serial);
-                                true
+                                self.start_window_move(window, start_data, serial)
                             } else {
                                 self.start_window_resize(window, start_data, serial, loc)
                             };

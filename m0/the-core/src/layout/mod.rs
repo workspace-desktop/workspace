@@ -302,6 +302,18 @@ pub trait Layout {
         false
     }
 
+    /// One-shot: if `window` is a freshly-floated dialog still awaiting its centre,
+    /// centre it over its parent now that it has settled its natural size, and return
+    /// `true`. Cleared afterwards, so the dialog is then freely movable. Default: no-op.
+    fn settle_recenter(
+        &mut self,
+        _space: &mut Space<Window>,
+        _area: LayoutArea,
+        _window: &Window,
+    ) -> bool {
+        false
+    }
+
     /// Lossless migration / mode-swap.
     fn snapshot(&self, space: &Space<Window>) -> LayoutSnapshot;
 }

@@ -33,6 +33,10 @@ pub struct Mixed {
     /// so the per-commit dialog check never re-floats a window the user manually tiled
     /// with Super+F.
     auto_handled: HashSet<WinId>,
+    /// Freshly-floated dialogs awaiting a one-shot centre over their parent, once they
+    /// settle the natural size they take after we drop their forced tile size. Cleared
+    /// after centring, so the dialog is then freely user-movable (no snap-back).
+    needs_recenter: HashSet<WinId>,
 }
 
 impl Default for Mixed {
@@ -48,6 +52,7 @@ impl Mixed {
             tiled: Tiled::with_strategy(TilingStrategy::Bsp),
             floating: HashSet::new(),
             auto_handled: HashSet::new(),
+            needs_recenter: HashSet::new(),
         }
     }
 
@@ -72,6 +77,7 @@ impl Mixed {
             // EVERY snapshot placement is already-decided — including dialogs the user
             // manually tiled — so the auto-float check must not re-evaluate any of them.
             auto_handled: snap.items.iter().map(|(id, _, _)| *id).collect(),
+            needs_recenter: HashSet::new(),
             floating,
         }
     }
@@ -150,6 +156,7 @@ impl Layout for Mixed {
             if let Some(id) = window_state(&window).map(|s| s.id) {
                 self.floating.insert(id);
                 self.auto_handled.insert(id); // decision made; don't re-float later
+                self.needs_recenter.insert(id); // centre it once it settles
             }
             Self::map_floating(space, area, window);
         } else {
@@ -161,6 +168,7 @@ impl Layout for Mixed {
         if let Some(id) = window_state(window).map(|s| s.id) {
             self.floating.remove(&id);
             self.auto_handled.remove(&id);
+            self.needs_recenter.remove(&id);
         }
         self.tiled.forget(window);
     }
@@ -182,9 +190,6 @@ impl Layout for Mixed {
             // marks the floating ones, and `workspace.rs` snapshots stashed windows
             // from `placement` — a stale Tiled value would silently lose a float.
             set_placement(window, Placement::Floating);
-            // Transient dialogs (those with a parent) stay centred over their parent;
-            // free-floated windows (Super+F, no parent) are left where the user put them.
-            Self::center_over_parent(space, area, window);
         }
         // Floating windows stay ABOVE the tiled ones: `Tiled::arrange` re-maps changed
         // tiles with `map_element`, which re-inserts them at the top of the stack, so
@@ -224,6 +229,7 @@ impl Layout for Mixed {
         self.tiled.forget(window);
         self.floating.insert(id);
         self.auto_handled.insert(id);
+        self.needs_recenter.insert(id); // centre once it settles its natural size
         set_placement(window, Placement::Floating);
         // Drop the forced tile size so the dialog takes its own natural size, and give
         // it the work area as bounds (matching map_floating for a fresh float).
@@ -233,6 +239,24 @@ impl Layout for Mixed {
                 state.size = None;
             });
             toplevel.send_pending_configure();
+        }
+        Self::center_over_parent(space, area, window);
+        true
+    }
+
+    fn settle_recenter(
+        &mut self,
+        space: &mut Space<Window>,
+        area: LayoutArea,
+        window: &Window,
+    ) -> bool {
+        let Some(id) = window_state(window).map(|s| s.id) else {
+            return false;
+        };
+        // One-shot: consume the pending-centre flag and centre once. Removing it here
+        // means later commits (and user drags) leave the dialog where it sits.
+        if !self.needs_recenter.remove(&id) {
+            return false;
         }
         Self::center_over_parent(space, area, window);
         true

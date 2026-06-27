@@ -376,10 +376,10 @@ impl TheCore {
         window: Window,
         start_data: PointerGrabStartData<Self>,
         serial: Serial,
-    ) {
+    ) -> bool {
         let pointer = self.seat.get_pointer().unwrap();
         let Some(initial_window_location) = self.space.element_location(&window) else {
-            return;
+            return false;
         };
         if self.window_floats(&window) {
             let grab = MoveSurfaceGrab {
@@ -399,6 +399,7 @@ impl TheCore {
             };
             pointer.set_grab(self, grab, serial, Focus::Clear);
         }
+        true
     }
 
     /// Start a pointer-driven resize of a FLOATING `window` from the corner nearest the
@@ -461,21 +462,20 @@ impl TheCore {
             self.refresh_pointer_focus();
             return;
         }
-        // Not a fresh float, but a transient dialog re-sizes itself a beat after it
-        // floats (we cleared its forced size); re-arrange so it re-centres over its
-        // parent at the settled size. Cheap, and only for parented floats. Skip while a
-        // pointer grab is live, so a Super+drag move/resize of the dialog isn't fought
-        // by the auto-centre snapping it back.
+        // Not a fresh float, but a just-floated dialog settles its natural size a beat
+        // after we drop its forced size; centre it ONCE then (settle_recenter consumes
+        // its pending flag, so it stays put afterwards and is freely movable). Skip
+        // while a pointer grab is live — a Super+drag mustn't be fought by the centre —
+        // the flag survives, so the next post-grab commit retries it.
         let grabbed = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
-        let transient_float = !grabbed
-            && window.toplevel().and_then(|t| t.parent()).is_some()
-            && crate::layout::window_state(&window)
-                .is_some_and(|s| self.workspaces[self.active_workspace].layout.floats(s.id));
-        if transient_float {
-            self.with_layout(|layout, space, area| layout.arrange(space, area));
-            self.queue_redraw();
-            // The re-centre can move the dialog out from under the cursor too.
-            self.refresh_pointer_focus();
+        if !grabbed {
+            let recentered = self
+                .with_layout(|layout, space, area| layout.settle_recenter(space, area, &window));
+            if recentered {
+                self.queue_redraw();
+                // The centre can move the dialog out from under the cursor.
+                self.refresh_pointer_focus();
+            }
         }
     }
 
