@@ -192,6 +192,28 @@ impl TheCore {
         self.set_workspace_layout(idx, next);
     }
 
+    /// Toggle the keyboard-focused window between tiled and floating (Mixed mode).
+    /// Bound to `Super+F`. A no-op in single-mode layouts (their `toggle_float` is a
+    /// no-op) and when nothing is focused.
+    pub fn toggle_focused_window_float(&mut self) {
+        let keyboard = self.seat.get_keyboard().unwrap();
+        let Some(surface) = keyboard.current_focus() else {
+            return;
+        };
+        let Some(window) = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &surface))
+            .cloned()
+        else {
+            return;
+        };
+        self.with_layout(|layout, space, area| layout.toggle_float(space, area, &window));
+        self.with_layout(|layout, space, area| layout.arrange(space, area));
+        self.queue_redraw();
+        self.refresh_pointer_focus();
+    }
+
     /// Apply a gutter drag to the active layout: nudge the split ratio, then
     /// re-arrange so the change is visible. Driven by [`GutterResizeGrab`]; routes
     /// through [`Layout::resize_gutter`] so the engine stays authoritative.

@@ -44,6 +44,8 @@ impl TheCore {
                         let is_t = keysym.modified_sym().raw() == keysyms::KEY_t;
                         // Super+Space summons the app launcher (a separate process).
                         let is_space = keysym.modified_sym().raw() == keysyms::KEY_space;
+                        // Super+F toggles the focused window tiled<->floating (Mixed).
+                        let is_f = keysym.modified_sym().raw() == keysyms::KEY_f;
                         if pressed {
                             if mods.logo && is_t {
                                 state.pending_super_t_release = true;
@@ -55,11 +57,19 @@ impl TheCore {
                                 state.toggle_launcher();
                                 return FilterResult::Intercept(());
                             }
+                            if mods.logo && is_f {
+                                state.pending_super_f_release = true;
+                                state.toggle_focused_window_float();
+                                return FilterResult::Intercept(());
+                            }
                         } else if is_t && state.pending_super_t_release {
                             state.pending_super_t_release = false;
                             return FilterResult::Intercept(());
                         } else if is_space && state.pending_super_space_release {
                             state.pending_super_space_release = false;
+                            return FilterResult::Intercept(());
+                        } else if is_f && state.pending_super_f_release {
+                            state.pending_super_f_release = false;
                             return FilterResult::Intercept(());
                         }
                         FilterResult::Forward
