@@ -1,0 +1,234 @@
+//! Mixed layout — COSMIC-style float + tile on the SAME workspace (the project's
+//! end-goal default).
+//!
+//! Each window is either **tiled** (managed by an embedded [`Tiled`] tree) or
+//! **floating** (the client owns its geometry, like [`Floating`](super::floating)).
+//! New toplevels tile by default, but **dialogs** (a toplevel with a parent, e.g. a
+//! file picker) and **fixed-size** apps (min == max size) auto-float so they aren't
+//! crammed into a tile they can't fit — which is exactly the size-constraint problem
+//! the tiled-only layout hits.
+//!
+//! Floating windows are simply never inserted into the [`Tiled`] tree, so
+//! `Tiled::arrange` (which tiles its tree) leaves them alone; we position them at map
+//! time and the move/resize grabs own them thereafter — the same division of labour
+//! [`Floating`](super::floating) uses.
+
+use std::collections::HashSet;
+
+use smithay::desktop::{Space, Window};
+use smithay::utils::{Logical, Point, Rectangle};
+
+use super::tiled::{Tiled, TilingStrategy};
+use super::{
+    window_state, DropZone, Gutter, Layout, LayoutArea, LayoutSnapshot, Placement, PointerAction,
+    TabBar, WinId,
+};
+
+/// Float + tile coexistence: a [`Tiled`] tree for the tiled windows, plus the set of
+/// windows that float on top of it.
+pub struct Mixed {
+    tiled: Tiled,
+    floating: HashSet<WinId>,
+}
+
+impl Mixed {
+    /// Re-absorb a snapshot: items marked [`Placement::Floating`] float, the rest tile.
+    pub fn from_snapshot(snap: &LayoutSnapshot) -> Self {
+        let floating: HashSet<WinId> = snap
+            .items
+            .iter()
+            .filter(|(_, _, p)| matches!(p, Placement::Floating))
+            .map(|(id, _, _)| *id)
+            .collect();
+        let tiled_snap = LayoutSnapshot {
+            items: snap
+                .items
+                .iter()
+                .filter(|(id, _, _)| !floating.contains(id))
+                .cloned()
+                .collect(),
+        };
+        Self {
+            tiled: Tiled::from_snapshot_with(&tiled_snap, TilingStrategy::Bsp),
+            floating,
+        }
+    }
+
+    /// Whether a freshly mapped `window` should float rather than tile: it has a
+    /// parent (a dialog/file-picker), or it advertises a fixed size (min == max,
+    /// both set) so it can never be resized into a tile.
+    fn should_float(window: &Window) -> bool {
+        let Some(toplevel) = window.toplevel() else {
+            return false;
+        };
+        if toplevel.parent().is_some() {
+            return true;
+        }
+        smithay::wayland::compositor::with_states(toplevel.wl_surface(), |states| {
+            let mut cached = states
+                .cached_state
+                .get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
+            let c = cached.current();
+            let fixed = |a: i32, b: i32| a > 0 && b > 0 && a == b;
+            fixed(c.min_size.w, c.max_size.w) && fixed(c.min_size.h, c.max_size.h)
+        })
+    }
+
+    /// Map `window` as floating (client owns its geometry): advertise the work area
+    /// as bounds and map at its origin, exactly as [`Floating`](super::floating) does.
+    fn map_floating(space: &mut Space<Window>, area: LayoutArea, window: Window) {
+        if let Some(toplevel) = window.toplevel() {
+            toplevel.with_pending_state(|state| {
+                state.bounds = Some(area.rect.size);
+            });
+        }
+        space.map_element(window, area.rect.loc, false);
+    }
+}
+
+impl Layout for Mixed {
+    fn name(&self) -> &'static str {
+        "mixed"
+    }
+
+    fn map_new(&mut self, space: &mut Space<Window>, area: LayoutArea, window: Window) {
+        if Self::should_float(&window) {
+            if let Some(id) = window_state(&window).map(|s| s.id) {
+                self.floating.insert(id);
+            }
+            Self::map_floating(space, area, window);
+        } else {
+            self.tiled.map_new(space, area, window);
+        }
+    }
+
+    fn forget(&mut self, window: &Window) {
+        if let Some(id) = window_state(window).map(|s| s.id) {
+            self.floating.remove(&id);
+        }
+        self.tiled.forget(window);
+    }
+
+    fn arrange(&mut self, space: &mut Space<Window>, area: LayoutArea) {
+        // Tile the tiled subset; floating windows aren't in the tree, so the tiled
+        // arrange leaves them where the user (or map_new) put them.
+        self.tiled.arrange(space, area);
+    }
+
+    fn allows_floating(&self) -> bool {
+        true
+    }
+
+    fn floats(&self, win: WinId) -> bool {
+        self.floating.contains(&win)
+    }
+
+    // --- chrome + drag: delegate to the tiled subset (floating windows have none) ---
+
+    fn gutters(&self) -> &[Gutter] {
+        self.tiled.gutters()
+    }
+
+    fn tab_bars(&self) -> &[TabBar] {
+        self.tiled.tab_bars()
+    }
+
+    fn tiles(&self) -> Vec<(WinId, Rectangle<i32, Logical>)> {
+        self.tiled.tiles()
+    }
+
+    fn click_tab(&mut self, pos: Point<f64, Logical>) -> Option<WinId> {
+        self.tiled.click_tab(pos)
+    }
+
+    fn tab_detach(&mut self, pos: Point<f64, Logical>) -> Option<WinId> {
+        self.tiled.tab_detach(pos)
+    }
+
+    fn pointer_action(
+        &mut self,
+        space: &Space<Window>,
+        area: LayoutArea,
+        pos: Point<f64, Logical>,
+    ) -> PointerAction {
+        // A press over a floating window starts a free move; otherwise fall through
+        // to the tiled hit-test (gutter resize, else nothing).
+        if let Some((window, _)) = space.element_under(pos) {
+            if window_state(window).is_some_and(|s| self.floating.contains(&s.id)) {
+                return PointerAction::Move {
+                    window: window.clone(),
+                };
+            }
+        }
+        self.tiled.pointer_action(space, area, pos)
+    }
+
+    fn drop_target(
+        &self,
+        space: &Space<Window>,
+        area: LayoutArea,
+        pos: Point<f64, Logical>,
+    ) -> Option<(DropZone, Rectangle<i32, Logical>)> {
+        self.tiled.drop_target(space, area, pos)
+    }
+
+    fn drag_end(
+        &mut self,
+        space: &mut Space<Window>,
+        area: LayoutArea,
+        window: &Window,
+        pos: Point<f64, Logical>,
+    ) {
+        // Only tiled windows drag through DragTileGrab (which calls this); floating
+        // windows use MoveSurfaceGrab and never reach here.
+        self.tiled.drag_end(space, area, window, pos);
+    }
+
+    fn snapshot(&self, space: &Space<Window>) -> LayoutSnapshot {
+        // Report each window's real placement so a later mode-swap re-absorbs it
+        // correctly: floating windows as Floating (with their live geometry), tiled
+        // windows as Tiled (the NodeId is unused on rebuild).
+        let items = space
+            .elements()
+            .filter_map(|w| {
+                let id = window_state(w)?.id;
+                let loc = space.element_location(w).unwrap_or_default();
+                let geo = Rectangle::new(loc, w.geometry().size);
+                let placement = if self.floating.contains(&id) {
+                    Placement::Floating
+                } else {
+                    Placement::Tiled(0)
+                };
+                Some((id, geo, placement))
+            })
+            .collect();
+        LayoutSnapshot { items }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect() -> Rectangle<i32, Logical> {
+        Rectangle::new((0, 0).into(), (100, 100).into())
+    }
+
+    #[test]
+    fn from_snapshot_partitions_float_and_tile() {
+        let snap = LayoutSnapshot {
+            items: vec![
+                (1, rect(), Placement::Tiled(0)),
+                (2, rect(), Placement::Floating),
+                (3, rect(), Placement::Tiled(0)),
+            ],
+        };
+        let m = Mixed::from_snapshot(&snap);
+        assert!(m.floats(2), "win2 floats");
+        assert!(!m.floats(1), "win1 tiles");
+        assert!(!m.floats(3), "win3 tiles");
+        // The tiled subset went into the tree (so it has tiles); floats() is the
+        // per-window source of truth move_request consults.
+        assert!(m.allows_floating(), "mixed permits floating");
+    }
+}

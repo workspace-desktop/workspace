@@ -184,13 +184,15 @@ impl XdgShellHandler for TheCore {
                 return;
             };
 
-            // In a tiling layout the engine is authoritative: route the drag through
-            // DragTileGrab, which re-tiles/swaps at the drop zone or snaps the window
-            // back on release (instead of leaving it floated where it was dropped).
-            // Floating layouts keep the plain MoveSurfaceGrab.
-            let tiling = !self.workspaces[self.active_workspace]
-                .layout
-                .allows_floating();
+            // A TILED window is engine-authoritative: route its drag through
+            // DragTileGrab, which re-tiles/swaps at the drop zone or snaps it back on
+            // release. A FLOATING window keeps the plain MoveSurfaceGrab. In Mixed mode
+            // this is per-window, so ask the layout about THIS window specifically.
+            let layout = &self.workspaces[self.active_workspace].layout;
+            let floats = crate::layout::window_state(&window)
+                .map(|s| layout.floats(s.id))
+                .unwrap_or_else(|| layout.allows_floating());
+            let tiling = !floats;
             if tiling {
                 let grab = DragTileGrab {
                     start_data,

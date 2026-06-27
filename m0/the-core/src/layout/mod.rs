@@ -18,6 +18,7 @@
 //! is wired in this milestone.
 
 pub mod floating;
+pub mod mixed;
 pub mod tiled;
 
 use std::cell::RefCell;
@@ -277,6 +278,13 @@ pub trait Layout {
         true
     }
 
+    /// Whether the SPECIFIC window `win` floats (so its drag uses the free-move grab
+    /// rather than the tiling drag-grab). In single-mode layouts this is the whole
+    /// layout's `allows_floating`; Mixed overrides it per window.
+    fn floats(&self, _win: WinId) -> bool {
+        self.allows_floating()
+    }
+
     /// Lossless migration / mode-swap.
     fn snapshot(&self, space: &Space<Window>) -> LayoutSnapshot;
 }
@@ -336,7 +344,7 @@ impl LayoutKind {
             "monocle" | "stack" => Some(Self::Monocle),
             "spiral" => Some(Self::Spiral),
             "dwindle" => Some(Self::Dwindle),
-            // "mixed" is intentionally not yet accepted (not implemented).
+            "mixed" => Some(Self::Mixed),
             _ => None,
         }
     }
@@ -348,6 +356,9 @@ impl LayoutKind {
 /// panicking. The caller `arrange`s the result on the active workspace.
 pub fn build(kind: LayoutKind, snap: LayoutSnapshot, _area: LayoutArea) -> Box<dyn Layout> {
     use tiled::TilingStrategy as S;
+    if kind == LayoutKind::Mixed {
+        return Box::new(mixed::Mixed::from_snapshot(&snap));
+    }
     let strategy = match kind {
         LayoutKind::Tiled => Some(S::Bsp),
         LayoutKind::Rows => Some(S::Rows),
