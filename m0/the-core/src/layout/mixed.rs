@@ -113,14 +113,26 @@ impl Layout for Mixed {
         // Tile the tiled subset; floating windows aren't in the tree, so the tiled
         // arrange leaves them where the user (or map_new) put them.
         self.tiled.arrange(space, area);
-        // Keep each floating window's WindowState.placement authoritative. The tiled
-        // arrange set Placement::Tiled on the tiled ones, but nothing else marks the
-        // floating ones — and `workspace.rs` snapshots stashed windows from
-        // `placement`, so a stale Tiled value would silently lose a window's float.
-        for window in space.elements() {
-            if window_state(window).is_some_and(|s| self.floating.contains(&s.id)) {
-                set_placement(window, Placement::Floating);
-            }
+
+        // Collect the floating windows in their current bottom-to-top z-order.
+        let floats: Vec<Window> = space
+            .elements()
+            .filter(|w| window_state(w).is_some_and(|s| self.floating.contains(&s.id)))
+            .cloned()
+            .collect();
+        for window in &floats {
+            // Keep each floating window's WindowState.placement authoritative: the
+            // tiled arrange marked the tiled ones Placement::Tiled, but nothing else
+            // marks the floating ones, and `workspace.rs` snapshots stashed windows
+            // from `placement` — a stale Tiled value would silently lose a float.
+            set_placement(window, Placement::Floating);
+        }
+        // Floating windows stay ABOVE the tiled ones: `Tiled::arrange` re-maps changed
+        // tiles with `map_element`, which re-inserts them at the top of the stack, so
+        // a tiled reflow would otherwise cover a floating dialog. Re-raise the floats
+        // (in their existing relative order) back on top.
+        for window in &floats {
+            space.raise_element(window, false);
         }
     }
 
