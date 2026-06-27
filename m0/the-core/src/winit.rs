@@ -133,31 +133,40 @@ pub fn init_winit(
                     );
                     let tab_bars = state.with_layout(|layout, _, _| layout.tab_bars().to_vec());
 
-                    // Snapshot each window's title for the tab labels (built below,
-                    // once the renderer is bound) — only when there's a stack to label.
-                    let titles: std::collections::HashMap<crate::layout::WinId, String> =
-                        if tab_bars.is_empty() {
-                            std::collections::HashMap::new()
-                        } else {
-                            state
-                                .space
-                                .elements()
-                                .filter_map(|w| {
-                                    let id = crate::layout::window_state(w)?.id;
-                                    let surface = w.toplevel()?.wl_surface().clone();
-                                    let title = smithay::wayland::compositor::with_states(
-                                        &surface,
-                                        |states| {
-                                            states
-                                                .data_map
-                                                .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
-                                                .and_then(|d| d.lock().unwrap().title.clone())
-                                        },
-                                    );
-                                    Some((id, title.unwrap_or_default()))
-                                })
-                                .collect()
-                        };
+                    // Snapshot each window's title + app_id for the tab labels/icons
+                    // (built below, once the renderer is bound) — only when there's a
+                    // stack to label.
+                    let mut titles: std::collections::HashMap<crate::layout::WinId, String> =
+                        std::collections::HashMap::new();
+                    let mut app_ids: std::collections::HashMap<crate::layout::WinId, String> =
+                        std::collections::HashMap::new();
+                    if !tab_bars.is_empty() {
+                        for w in state.space.elements() {
+                            let Some(id) = crate::layout::window_state(w).map(|s| s.id) else {
+                                continue;
+                            };
+                            let Some(surface) = w.toplevel().map(|t| t.wl_surface().clone()) else {
+                                continue;
+                            };
+                            let (title, app_id) = smithay::wayland::compositor::with_states(
+                                &surface,
+                                |states| {
+                                    let d = states
+                                        .data_map
+                                        .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>();
+                                    match d {
+                                        Some(d) => {
+                                            let g = d.lock().unwrap();
+                                            (g.title.clone(), g.app_id.clone())
+                                        }
+                                        None => (None, None),
+                                    }
+                                },
+                            );
+                            titles.insert(id, title.unwrap_or_default());
+                            app_ids.insert(id, app_id.unwrap_or_default());
+                        }
+                    }
 
                     let mut backend = backend.borrow_mut();
                     // buffer_age feeds the damage tracker so it can reuse the
@@ -179,9 +188,9 @@ pub fn init_winit(
                             renderer,
                             &tab_bars,
                             &titles,
+                            &app_ids,
                             &mut state.text_renderer,
-                            &mut state.tab_label_cache,
-                            &mut state.tab_detach_glyph,
+                            &mut state.tab_chrome,
                             1.0,
                         ));
                         overlays.extend(crate::overlay::tab_bar_elements::<GlesRenderer>(

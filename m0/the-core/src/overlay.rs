@@ -139,55 +139,151 @@ const TAB_DETACH_RGB: [u8; 3] = [205, 205, 215];
 /// Left/right padding inside a tab segment before the label, and the label font size.
 const TAB_LABEL_PAD: i32 = 10;
 const TAB_LABEL_FONT_PX: f32 = 14.0;
+/// Left pad before the app icon, gap after it, and how much shorter than the strip
+/// the icon is drawn (it sits vertically centred). Minimum label width below which we
+/// drop the icon to keep the title readable.
+const TAB_ICON_PAD: i32 = 6;
+const TAB_ICON_GAP: i32 = 6;
+const TAB_ICON_INSET: i32 = 8;
+const TAB_MIN_LABEL_W: i32 = 24;
 
 /// One cached rasterized label per window: the (title, label width) it was rendered
 /// for, plus the GPU-importable buffer. Re-rasterized only when the title or the
 /// available width changes (not every frame).
 pub type LabelCache = HashMap<WinId, (String, i32, MemoryRenderBuffer)>;
 
-/// Build the stack tab LABEL + detach-button overlays: a title text element per tab,
-/// plus a centred "×" detach button on the right of each segment that's wide enough.
-/// Drawn on top of the solid tab background from [`tab_bar_elements`]. `cache` (per
-/// window) and `detach_glyph` (one shared "×") are caller-owned so text is rasterized
-/// only when it changes. Needs the `renderer` (to import the textures), so unlike the
-/// solid elements this is built inside the render pass.
-#[allow(clippy::too_many_arguments)]
+/// Caller-owned caches for stack tab chrome, so each piece is rasterized/decoded only
+/// when it changes — not every frame. Lives in [`crate::state::TheCore`].
+#[derive(Default)]
+pub struct TabChromeCache {
+    /// Per-window title labels (keyed on title + width).
+    labels: LabelCache,
+    /// The shared "×" detach glyph (same for every tab; built once).
+    detach_glyph: Option<MemoryRenderBuffer>,
+    /// Per-window app icon: the `app_id` AND pixel size it was decoded for, and the
+    /// buffer (`None` = no icon found, cached so we don't re-resolve the icon theme
+    /// every frame). The size is part of the key so a tab-height change re-decodes.
+    icons: HashMap<WinId, (String, i32, Option<MemoryRenderBuffer>)>,
+}
+
+/// Wrap a cached buffer as a Memory overlay element at a logical location.
+fn mem_element<R>(
+    renderer: &mut R,
+    buffer: &MemoryRenderBuffer,
+    loc: Point<i32, Logical>,
+    sscale: Scale<f64>,
+) -> Option<OverlayElement<R>>
+where
+    R: ImportMem,
+    R::TextureId: Send + Clone + 'static,
+{
+    MemoryRenderBufferRenderElement::from_buffer(
+        renderer,
+        loc.to_physical_precise_round(sscale),
+        buffer,
+        Some(1.0),
+        None,
+        None,
+        Kind::Unspecified,
+    )
+    .ok()
+    .map(OverlayElement::Memory)
+}
+
+/// Build the stack tab chrome overlays drawn on top of the solid tab backgrounds from
+/// [`tab_bar_elements`]: per tab an app icon (left), the window title, and a centred
+/// "×" detach button (right) on segments wide enough. `titles`/`app_ids` supply the
+/// per-window text + icon source; `cache` holds the rasterized/decoded results so they
+/// are only rebuilt on change. Needs the `renderer` to import the textures, so unlike
+/// the solid elements this is built inside the render pass.
 pub fn tab_label_elements<R>(
     renderer: &mut R,
     bars: &[TabBar],
     titles: &HashMap<WinId, String>,
+    app_ids: &HashMap<WinId, String>,
     text: &mut TextRenderer,
-    cache: &mut LabelCache,
-    detach_glyph: &mut Option<MemoryRenderBuffer>,
+    cache: &mut TabChromeCache,
     scale: f64,
 ) -> Vec<OverlayElement<R>>
 where
     R: ImportMem,
     R::TextureId: Send + Clone + 'static,
 {
-    // Drop cached labels for windows that are no longer tabs.
+    // Drop cached chrome for windows that are no longer tabs.
     let live: std::collections::HashSet<WinId> = bars
         .iter()
         .flat_map(|b| b.tabs.iter().map(|t| t.win))
         .collect();
-    cache.retain(|win, _| live.contains(win));
+    cache.labels.retain(|win, _| live.contains(win));
+    cache.icons.retain(|win, _| live.contains(win));
 
     let sscale = Scale::from(scale);
     let mut out = Vec::new();
     for bar in bars {
         for tab in &bar.tabs {
             let seg_h = tab.rect.size.h;
-            // The detach button rect (or None if the segment is too narrow) — the same
-            // source of truth `Layout::tab_detach` hit-tests, so drawn == clickable.
+            if seg_h <= 0 {
+                continue;
+            }
+            // The detach button rect (or None if too narrow) — the same source of
+            // truth `Layout::tab_detach` hit-tests, so drawn == clickable.
             let button = crate::layout::tab_detach_button(tab.rect);
             let reserved = if button.is_some() { TAB_DETACH_W } else { 0 };
-            let label_w = tab.rect.size.w - TAB_LABEL_PAD * 2 - reserved;
-            if label_w > 0 && seg_h > 0 {
+            let icon_size = (seg_h - TAB_ICON_INSET).max(1);
+
+            // (Re)decode this window's app icon when its app_id OR the icon size
+            // (derived from the tab height) changes.
+            let app_id = app_ids.get(&tab.win).cloned().unwrap_or_default();
+            if !matches!(cache.icons.get(&tab.win), Some((a, sz, _)) if a == &app_id && *sz == icon_size)
+            {
+                let buf = (!app_id.is_empty())
+                    .then(|| crate::icons::render_app_icon(&app_id, icon_size as u16))
+                    .flatten()
+                    .map(|rgba| {
+                        MemoryRenderBuffer::from_slice(
+                            &rgba,
+                            Fourcc::Abgr8888,
+                            (icon_size, icon_size),
+                            1,
+                            Transform::Normal,
+                            None,
+                        )
+                    });
+                cache.icons.insert(tab.win, (app_id, icon_size, buf));
+            }
+
+            // The icon is shown only if it decoded AND the segment still leaves a
+            // readable label after it. Compute the resulting label box either way.
+            let has_icon = matches!(cache.icons.get(&tab.win), Some((_, _, Some(_))));
+            let icon_advance = TAB_ICON_PAD + icon_size + TAB_ICON_GAP;
+            let label_right = tab.rect.loc.x + tab.rect.size.w - reserved - TAB_LABEL_PAD;
+            let label_left_with_icon = tab.rect.loc.x + icon_advance;
+            let show_icon = has_icon && label_right - label_left_with_icon >= TAB_MIN_LABEL_W;
+
+            let label_left = if show_icon {
+                label_left_with_icon
+            } else {
+                tab.rect.loc.x + TAB_LABEL_PAD
+            };
+            let label_w = label_right - label_left;
+
+            // --- icon ---
+            if show_icon {
+                if let Some((_, _, Some(buffer))) = cache.icons.get(&tab.win) {
+                    let iy = tab.rect.loc.y + (seg_h - icon_size) / 2;
+                    let loc = Point::from((tab.rect.loc.x + TAB_ICON_PAD, iy));
+                    if let Some(e) = mem_element(renderer, buffer, loc, sscale) {
+                        out.push(e);
+                    }
+                }
+            }
+
+            // --- title label ---
+            if label_w > 0 {
                 let title = titles.get(&tab.win).cloned().unwrap_or_default();
                 // (Re)rasterize only when the title or available width changed.
-                let stale =
-                    !matches!(cache.get(&tab.win), Some((t, w, _)) if t == &title && *w == label_w);
-                if stale {
+                if !matches!(cache.labels.get(&tab.win), Some((t, w, _)) if t == &title && *w == label_w)
+                {
                     let rgba = text.rasterize(
                         &title,
                         label_w,
@@ -204,32 +300,19 @@ where
                         Transform::Normal,
                         None,
                     );
-                    cache.insert(tab.win, (title, label_w, buffer));
+                    cache.labels.insert(tab.win, (title, label_w, buffer));
                 }
-                if let Some((_, _, buffer)) = cache.get(&tab.win) {
-                    let loc = Point::<i32, Logical>::from((
-                        tab.rect.loc.x + TAB_LABEL_PAD,
-                        tab.rect.loc.y,
-                    ))
-                    .to_physical_precise_round(sscale);
-                    if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-                        renderer,
-                        loc,
-                        buffer,
-                        Some(1.0),
-                        None,
-                        None,
-                        Kind::Unspecified,
-                    ) {
-                        out.push(OverlayElement::Memory(elem));
+                if let Some((_, _, buffer)) = cache.labels.get(&tab.win) {
+                    let loc = Point::from((label_left, tab.rect.loc.y));
+                    if let Some(e) = mem_element(renderer, buffer, loc, sscale) {
+                        out.push(e);
                     }
                 }
             }
 
-            // Detach "×" button (same glyph for every tab; rasterized once), drawn at
-            // the shared button rect so it lines up exactly with the hit-test.
+            // --- detach "×" button (shared glyph, rasterized once) ---
             if let Some(brect) = button {
-                if detach_glyph.is_none() {
+                if cache.detach_glyph.is_none() {
                     let rgba = text.rasterize(
                         "×",
                         TAB_DETACH_W,
@@ -238,7 +321,7 @@ where
                         TAB_DETACH_RGB,
                         true,
                     );
-                    *detach_glyph = Some(MemoryRenderBuffer::from_slice(
+                    cache.detach_glyph = Some(MemoryRenderBuffer::from_slice(
                         &rgba,
                         Fourcc::Abgr8888,
                         (TAB_DETACH_W, seg_h),
@@ -247,18 +330,9 @@ where
                         None,
                     ));
                 }
-                if let Some(glyph) = detach_glyph.as_ref() {
-                    let loc = brect.loc.to_physical_precise_round(sscale);
-                    if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-                        renderer,
-                        loc,
-                        glyph,
-                        Some(1.0),
-                        None,
-                        None,
-                        Kind::Unspecified,
-                    ) {
-                        out.push(OverlayElement::Memory(elem));
+                if let Some(glyph) = cache.detach_glyph.as_ref() {
+                    if let Some(e) = mem_element(renderer, glyph, brect.loc, sscale) {
+                        out.push(e);
                     }
                 }
             }
