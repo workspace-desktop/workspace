@@ -430,30 +430,18 @@ impl TheCore {
     ///   itself returns `Err` for the same cases as a backstop.
     /// - **Runtime failure** (bad shebang, missing dependency, GJS exception, exit
     ///   before connecting): the launcher inherits the Core's stderr, so its errors
-    ///   print to the Core's terminal immediately; and its non-zero exit status is
-    ///   logged when reaped (below). We do NOT block the single calloop thread
-    ///   waiting on a long-lived GUI process.
+    ///   print to the Core's terminal immediately; its non-zero exit status is also
+    ///   logged when reaped. We do NOT block the single calloop thread waiting on a
+    ///   long-lived GUI process.
     ///
-    /// We keep each spawned [`Child`](std::process::Child) and reap finished ones at
-    /// the next spawn (`try_wait`), so no zombie accumulates while still never
-    /// blocking. `launcher_children` is bounded by the number of launchers running
-    /// at once (normally one).
+    /// We keep each spawned [`Child`](std::process::Child) in `launcher_children` and
+    /// reap finished ones via [`Self::reap_launchers`] — both from a short one-shot
+    /// timer armed right after spawning (so an *immediate* startup failure is logged
+    /// promptly, not deferred) and at the next spawn as a backstop. So no zombie
+    /// accumulates and the Core never blocks. The vec is bounded by the number of
+    /// launchers running at once (normally one).
     pub fn spawn_launcher(&mut self) {
-        // Reap previously-spawned launchers, surfacing any non-zero exit.
-        self.launcher_children
-            .retain_mut(|child| match child.try_wait() {
-                Ok(Some(status)) => {
-                    if !status.success() {
-                        tracing::warn!(?status, "the app launcher exited with an error");
-                    }
-                    false // reaped — drop the handle
-                }
-                Ok(None) => true, // still running — keep tracking it
-                Err(e) => {
-                    tracing::warn!(error = %e, "failed to poll launcher status");
-                    false
-                }
-            });
+        self.reap_launchers(); // clear any finished prior launcher first
 
         let script = std::env::var_os("THESHELL_LAUNCHER").unwrap_or_else(|| {
             concat!(
@@ -484,9 +472,40 @@ impl TheCore {
             .env("CORE_WAYLAND_DISPLAY", &self.socket_name)
             .spawn()
         {
-            Ok(child) => self.launcher_children.push(child),
+            Ok(child) => {
+                self.launcher_children.push(child);
+                // Poll once shortly after spawning so a launcher that dies on startup
+                // (bad shebang, missing dep, startup exception) is reported at roughly
+                // the time it fails rather than only on the next Super+Space. The
+                // backstop reap at the next spawn still covers later exits.
+                let timer = Timer::from_duration(Duration::from_millis(800));
+                let _ = self.loop_handle.insert_source(timer, |_, _, data| {
+                    data.state.reap_launchers();
+                    TimeoutAction::Drop
+                });
+            }
             Err(e) => tracing::warn!(?script, error = %e, "failed to spawn the app launcher"),
         }
+    }
+
+    /// Reap any finished launcher children (non-blocking `try_wait`), logging a
+    /// non-zero exit. Drives both the post-spawn timer and the next-spawn backstop
+    /// in [`Self::spawn_launcher`]; keeps `launcher_children` (and zombies) bounded.
+    pub fn reap_launchers(&mut self) {
+        self.launcher_children
+            .retain_mut(|child| match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        tracing::warn!(?status, "the app launcher exited with an error");
+                    }
+                    false // reaped — drop the handle
+                }
+                Ok(None) => true, // still running — keep tracking it
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to poll launcher status");
+                    false
+                }
+            });
     }
 
     /// Turn "damage exists" into "exactly one upcoming [`WinitEvent::Redraw`]".
