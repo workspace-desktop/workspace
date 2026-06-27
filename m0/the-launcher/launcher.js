@@ -172,9 +172,9 @@ app.connect('activate', () => {
     // launcher at startup and toggles it with SIGUSR1, so Super+Space is instant
     // (no gjs/GTK/app-discovery cost per open — that all happens once, here).
     app.hold();
-    const apps = discoverApps();
 
     let win = null;
+    let apps = null; // discovered below (and lazily on first show as a fallback)
 
     const hideLauncher = () => {
         if (win) {
@@ -188,6 +188,7 @@ app.connect('activate', () => {
             win.present();
             return;
         }
+        if (!apps) apps = discoverApps(); // fallback if a toggle beats the pre-warm
         win = new Gtk.ApplicationWindow({ application: app, title: 'Applications' });
 
         // Layer-shell: an overlay surface, centred, that takes keyboard focus so
@@ -286,17 +287,30 @@ app.connect('activate', () => {
 
         if (rows.length) list.select_row(rows[0]);
 
+        // If the window is closed by the compositor/WM (not via Esc/launch), clear
+        // our ref so the next toggle shows it again instead of trying to hide a
+        // destroyed window. Returning false lets GTK proceed with the destroy.
+        win.connect('close-request', () => {
+            win = null;
+            return false;
+        });
+
         win.set_child(root);
         win.present();
     };
 
-    // The Core sends SIGUSR1 (on Super+Space) to toggle visibility. 10 = SIGUSR1 on
-    // Linux; GJS doesn't expose signal-number constants, so use the literal.
+    // Install the SIGUSR1 handler BEFORE the slow discoverApps() below: the default
+    // disposition for SIGUSR1 is "terminate", so a Super+Space that arrives before
+    // the handler is installed would kill this pre-warmed process. GJS doesn't expose
+    // signal-number constants; 10 = SIGUSR1 on Linux.
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, 10, () => {
         if (win) hideLauncher();
         else showLauncher();
         return GLib.SOURCE_CONTINUE;
     });
+
+    // Pre-warm the app list now so the first show is instant.
+    apps = discoverApps();
 
     // Start hidden when pre-warmed by the Core; otherwise show immediately.
     if (!ARGV.includes('--start-hidden')) showLauncher();

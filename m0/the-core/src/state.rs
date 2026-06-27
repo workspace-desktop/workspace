@@ -437,21 +437,27 @@ impl TheCore {
     /// no launcher is running (it crashed, or pre-warm failed), spawn one visible.
     pub fn toggle_launcher(&mut self) {
         self.reap_launchers();
-        match self.launcher_children.first() {
-            Some(child) => {
-                // SIGUSR1 toggles the resident launcher's window. Shell out to `kill`
-                // (no unsafe, no extra dep); `status()` reaps the short-lived `kill`.
-                let pid = child.id();
-                if let Err(e) = std::process::Command::new("kill")
-                    .arg("-USR1")
-                    .arg(pid.to_string())
-                    .status()
-                {
-                    tracing::warn!(error = %e, "failed to signal the launcher");
-                }
+        if let Some(child) = self.launcher_children.first() {
+            // SIGUSR1 toggles the resident launcher's window. Shell out to `kill` (no
+            // unsafe, no extra dep); `status()` reaps the short-lived `kill`.
+            let pid = child.id();
+            let delivered = std::process::Command::new("kill")
+                .arg("-USR1")
+                .arg(pid.to_string())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if delivered {
+                return;
             }
-            None => self.spawn_launcher(false), // none running: spawn one, shown
+            // `kill` failed (non-zero exit or spawn error) — the launcher exited
+            // between the reap above and the signal, so the pid is gone. Drop the
+            // stale child (so the spawn guard doesn't block) and spawn a fresh one.
+            tracing::warn!(pid, "launcher SIGUSR1 not delivered; respawning");
+            self.reap_launchers();
         }
+        // No launcher running (or the signal failed): spawn one, shown.
+        self.spawn_launcher(false);
     }
 
     /// Spawn the GJS app launcher pointed at this Core's own Wayland socket. It runs
