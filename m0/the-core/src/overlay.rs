@@ -25,7 +25,7 @@ use smithay::backend::renderer::ImportMem;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Transform};
 use std::collections::HashMap;
 
-use crate::layout::{DropZone, TabBar, WinId};
+use crate::layout::{DropZone, TabBar, WinId, TAB_DETACH_W};
 use crate::text::TextRenderer;
 
 render_elements! {
@@ -134,6 +134,8 @@ pub fn tab_bar_elements<R: ImportMem>(
 
 /// Tab-label text color (light, legible on both the active accent and inactive fill).
 const TAB_LABEL_RGB: [u8; 3] = [235, 235, 240];
+/// Dimmer color for the detach ("×") button glyph.
+const TAB_DETACH_RGB: [u8; 3] = [205, 205, 215];
 /// Left/right padding inside a tab segment before the label, and the label font size.
 const TAB_LABEL_PAD: i32 = 10;
 const TAB_LABEL_FONT_PX: f32 = 14.0;
@@ -143,17 +145,20 @@ const TAB_LABEL_FONT_PX: f32 = 14.0;
 /// available width changes (not every frame).
 pub type LabelCache = HashMap<WinId, (String, i32, MemoryRenderBuffer)>;
 
-/// Build the stack tab LABEL overlays: one text element per tab, drawn on top of the
-/// solid tab background from [`tab_bar_elements`]. `titles` maps each tab's window to
-/// its current title; `cache` is caller-owned so labels are rasterized only when they
-/// change. Needs the `renderer` (to import the text texture), so unlike the solid
-/// elements this is built inside the render pass.
+/// Build the stack tab LABEL + detach-button overlays: a title text element per tab,
+/// plus a centred "×" detach button on the right of each segment that's wide enough.
+/// Drawn on top of the solid tab background from [`tab_bar_elements`]. `cache` (per
+/// window) and `detach_glyph` (one shared "×") are caller-owned so text is rasterized
+/// only when it changes. Needs the `renderer` (to import the textures), so unlike the
+/// solid elements this is built inside the render pass.
+#[allow(clippy::too_many_arguments)]
 pub fn tab_label_elements<R>(
     renderer: &mut R,
     bars: &[TabBar],
     titles: &HashMap<WinId, String>,
     text: &mut TextRenderer,
     cache: &mut LabelCache,
+    detach_glyph: &mut Option<MemoryRenderBuffer>,
     scale: f64,
 ) -> Vec<OverlayElement<R>>
 where
@@ -171,43 +176,92 @@ where
     let mut out = Vec::new();
     for bar in bars {
         for tab in &bar.tabs {
-            let label_w = tab.rect.size.w - TAB_LABEL_PAD * 2;
-            let label_h = tab.rect.size.h;
-            if label_w <= 0 || label_h <= 0 {
-                continue;
+            let seg_h = tab.rect.size.h;
+            // Reserve room for the detach button only when the segment is wide enough
+            // to also show some label (matches `Layout::tab_detach`'s hit-test).
+            let has_button = tab.rect.size.w > TAB_DETACH_W + TAB_LABEL_PAD;
+            let reserved = if has_button { TAB_DETACH_W } else { 0 };
+            let label_w = tab.rect.size.w - TAB_LABEL_PAD * 2 - reserved;
+            if label_w > 0 && seg_h > 0 {
+                let title = titles.get(&tab.win).cloned().unwrap_or_default();
+                // (Re)rasterize only when the title or available width changed.
+                let stale =
+                    !matches!(cache.get(&tab.win), Some((t, w, _)) if t == &title && *w == label_w);
+                if stale {
+                    let rgba = text.rasterize(
+                        &title,
+                        label_w,
+                        seg_h,
+                        TAB_LABEL_FONT_PX,
+                        TAB_LABEL_RGB,
+                        false,
+                    );
+                    let buffer = MemoryRenderBuffer::from_slice(
+                        &rgba,
+                        Fourcc::Abgr8888,
+                        (label_w, seg_h),
+                        1,
+                        Transform::Normal,
+                        None,
+                    );
+                    cache.insert(tab.win, (title, label_w, buffer));
+                }
+                if let Some((_, _, buffer)) = cache.get(&tab.win) {
+                    let loc = Point::<i32, Logical>::from((
+                        tab.rect.loc.x + TAB_LABEL_PAD,
+                        tab.rect.loc.y,
+                    ))
+                    .to_physical_precise_round(sscale);
+                    if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                        renderer,
+                        loc,
+                        buffer,
+                        Some(1.0),
+                        None,
+                        None,
+                        Kind::Unspecified,
+                    ) {
+                        out.push(OverlayElement::Memory(elem));
+                    }
+                }
             }
-            let title = titles.get(&tab.win).cloned().unwrap_or_default();
-            // (Re)rasterize only when the title or the available width changed.
-            let stale =
-                !matches!(cache.get(&tab.win), Some((t, w, _)) if t == &title && *w == label_w);
-            if stale {
-                let rgba =
-                    text.rasterize(&title, label_w, label_h, TAB_LABEL_FONT_PX, TAB_LABEL_RGB);
-                let buffer = MemoryRenderBuffer::from_slice(
-                    &rgba,
-                    Fourcc::Abgr8888,
-                    (label_w, label_h),
-                    1,
-                    Transform::Normal,
-                    None,
-                );
-                cache.insert(tab.win, (title, label_w, buffer));
-            }
-            let Some((_, _, buffer)) = cache.get(&tab.win) else {
-                continue;
-            };
-            let loc = Point::<i32, Logical>::from((tab.rect.loc.x + TAB_LABEL_PAD, tab.rect.loc.y))
-                .to_physical_precise_round(sscale);
-            if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-                renderer,
-                loc,
-                buffer,
-                Some(1.0),
-                None,
-                None,
-                Kind::Unspecified,
-            ) {
-                out.push(OverlayElement::Memory(elem));
+
+            // Detach "×" button (same glyph for every tab; rasterized once).
+            if has_button {
+                if detach_glyph.is_none() {
+                    let rgba = text.rasterize(
+                        "×",
+                        TAB_DETACH_W,
+                        seg_h,
+                        TAB_LABEL_FONT_PX,
+                        TAB_DETACH_RGB,
+                        true,
+                    );
+                    *detach_glyph = Some(MemoryRenderBuffer::from_slice(
+                        &rgba,
+                        Fourcc::Abgr8888,
+                        (TAB_DETACH_W, seg_h),
+                        1,
+                        Transform::Normal,
+                        None,
+                    ));
+                }
+                if let Some(glyph) = detach_glyph.as_ref() {
+                    let bx = tab.rect.loc.x + tab.rect.size.w - TAB_DETACH_W;
+                    let loc = Point::<i32, Logical>::from((bx, tab.rect.loc.y))
+                        .to_physical_precise_round(sscale);
+                    if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                        renderer,
+                        loc,
+                        glyph,
+                        Some(1.0),
+                        None,
+                        None,
+                        Kind::Unspecified,
+                    ) {
+                        out.push(OverlayElement::Memory(elem));
+                    }
+                }
             }
         }
     }

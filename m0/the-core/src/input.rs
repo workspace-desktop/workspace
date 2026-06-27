@@ -103,9 +103,14 @@ impl TheCore {
                     const BTN_LEFT: u32 = 0x110;
                     let loc = pointer.current_location();
 
-                    // A LEFT press on a stack tab switches that stack's active window.
+                    // A LEFT press on a stack tab: the detach button pops the window
+                    // out of the stack, otherwise the tab switches the active window.
+                    // Both return the window to focus, so the block below is shared.
+                    // Detach is checked first (its button sits inside the tab).
                     let tab_win = if button == BTN_LEFT {
-                        self.with_layout(|layout, _, _| layout.click_tab(loc))
+                        self.with_layout(|layout, _, _| {
+                            layout.tab_detach(loc).or_else(|| layout.click_tab(loc))
+                        })
                     } else {
                         None
                     };

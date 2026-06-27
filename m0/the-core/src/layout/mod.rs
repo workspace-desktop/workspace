@@ -137,6 +137,11 @@ pub struct Gutter {
     pub span: i32,
 }
 
+/// Width (px) of the detach ("pop out of the stack") button at the right of each tab
+/// segment. Shared by the renderer ([`crate::overlay`]) and the hit-test
+/// ([`Layout::tab_detach`]) so the drawn button and its click target line up.
+pub const TAB_DETACH_W: i32 = 22;
+
 /// A stack's tab strip (drawn as chrome + hit-tested for tab clicks).
 #[derive(Clone, Debug)]
 pub struct TabBar {
@@ -198,6 +203,14 @@ pub trait Layout {
     /// the now-active `WinId` (so the caller can re-arrange + focus it), or `None` if
     /// no tab was hit. Default: no tabs.
     fn click_tab(&mut self, _pos: Point<f64, Logical>) -> Option<WinId> {
+        None
+    }
+
+    /// A press at `pos` landed on a tab's detach button: pop that window out of its
+    /// stack into its own tile. Returns the detached `WinId` (so the caller can
+    /// re-arrange + focus it), or `None` if no detach button was hit. Checked BEFORE
+    /// [`Self::click_tab`] (the button sits inside the tab). Default: no tabs.
+    fn tab_detach(&mut self, _pos: Point<f64, Logical>) -> Option<WinId> {
         None
     }
 

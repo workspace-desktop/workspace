@@ -181,6 +181,7 @@ pub fn init_winit(
                             &titles,
                             &mut state.text_renderer,
                             &mut state.tab_label_cache,
+                            &mut state.tab_detach_glyph,
                             1.0,
                         ));
                         overlays.extend(crate::overlay::tab_bar_elements::<GlesRenderer>(

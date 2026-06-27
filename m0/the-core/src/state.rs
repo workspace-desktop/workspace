@@ -85,6 +85,8 @@ pub struct TheCore {
     /// Per-window cache of rasterized tab labels, re-rendered only when the window's
     /// title or its tab width changes (see [`crate::overlay::tab_label_elements`]).
     pub tab_label_cache: crate::overlay::LabelCache,
+    /// Shared rasterized "×" detach-button glyph, reused for every tab (built once).
+    pub tab_detach_glyph: Option<smithay::backend::renderer::element::memory::MemoryRenderBuffer>,
     /// True between intercepting a `Super+T` press and its matching `t` release, so
     /// the release is swallowed too even if the user lets go of Super first (the
     /// client must not see an unmatched key-up). See [`crate::input`].
@@ -196,6 +198,7 @@ impl TheCore {
             tab_buffers: std::collections::HashMap::new(),
             text_renderer: crate::text::TextRenderer::new(),
             tab_label_cache: std::collections::HashMap::new(),
+            tab_detach_glyph: None,
             pending_super_t_release: false,
             pending_super_space_release: false,
             launcher_children: Vec::new(),

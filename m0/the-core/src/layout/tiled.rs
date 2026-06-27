@@ -568,6 +568,27 @@ impl Tree {
         self.leaves.insert(dragged, target);
     }
 
+    /// Pop `win` out of the stack it lives in, re-inserting it as its own tile beside
+    /// that stack (a vertical split to its right). No-op if `win` isn't stacked.
+    fn detach(&mut self, win: WinId) {
+        let Some(&node_id) = self.leaves.get(&win) else {
+            return;
+        };
+        if !matches!(self.nodes.get(&node_id), Some(Node::Stack { .. })) {
+            return; // only stacked windows can be detached
+        }
+        // `remove` pops it from the stack (collapsing a 2-stack to a leaf), keeping
+        // `node_id` valid — it rewrites the node to a Leaf when one member remains.
+        self.remove(win);
+        if self.nodes.contains_key(&node_id) {
+            self.split_leaf(node_id, win, Side::Right);
+        } else {
+            // The stack somehow emptied (shouldn't happen: a stack always has ≥2):
+            // just re-insert the detached window.
+            self.insert(win, None);
+        }
+    }
+
     /// Make `idx` the active (shown) tab of stack `node`. No-op for non-stacks or an
     /// out-of-range index.
     fn set_active(&mut self, node: NodeId, idx: usize) {
@@ -1272,6 +1293,27 @@ impl Layout for Tiled {
         self.tree.set_active(node, idx);
         // The activated tab is now the focused leaf: the next `map_new` should
         // split beside it, not beside whatever was remembered before the click.
+        self.last_focus = Some(win);
+        Some(win)
+    }
+
+    fn tab_detach(&mut self, pos: Point<f64, Logical>) -> Option<WinId> {
+        let p: Point<i32, Logical> = pos.to_i32_round();
+        // The detach button is the right TAB_DETACH_W px of a segment, shown only when
+        // the segment is wide enough to also fit a label (matches the renderer).
+        let win = self.tabs.iter().find_map(|bar| {
+            bar.tabs.iter().find_map(|t| {
+                if t.rect.size.w <= super::TAB_DETACH_W {
+                    return None;
+                }
+                let bx0 = t.rect.loc.x + t.rect.size.w - super::TAB_DETACH_W;
+                let in_x = p.x >= bx0 && p.x < t.rect.loc.x + t.rect.size.w;
+                let in_y = p.y >= t.rect.loc.y && p.y < t.rect.loc.y + t.rect.size.h;
+                (in_x && in_y).then_some(t.win)
+            })
+        })?;
+        self.tree.detach(win);
+        // The detached window is now its own tile: focus follows it.
         self.last_focus = Some(win);
         Some(win)
     }
@@ -2308,6 +2350,50 @@ mod tests {
         );
         // A click outside any tab strip is not a hit.
         assert_eq!(t.click_tab(Point::from((10.0, 700.0))), None);
+    }
+
+    #[test]
+    fn detach_pops_window_out_of_stack() {
+        let mut t = tiled_with(2);
+        let leaf1 = *t.tree.leaves.get(&1).unwrap();
+        t.tree.stack_onto(leaf1, 2); // stack [1,2] — both share one tile
+        assert_wellformed(&t);
+        let a = area(1000, 800);
+        let stacked = t.compute(a);
+        assert_eq!(stacked.len(), 2);
+        assert_eq!(stacked[0].1, stacked[1].1, "stacked windows share a rect");
+
+        t.tree.detach(2); // pop win2 into its own tile beside the (now-leaf) stack
+        assert_wellformed(&t);
+        let r = t.compute(a);
+        assert_eq!(r.len(), 2);
+        assert_ne!(
+            r[0].1, r[1].1,
+            "detached window no longer shares the stack's rect"
+        );
+        assert!(
+            t.recompute_tabs(a).is_empty(),
+            "the 2-stack collapsed, so there are no tab strips left"
+        );
+    }
+
+    #[test]
+    fn tab_detach_button_hit_pops_out() {
+        let mut t = tiled_with(2);
+        let leaf1 = *t.tree.leaves.get(&1).unwrap();
+        t.tree.stack_onto(leaf1, 2);
+        let a = area(1000, 800);
+        t.tabs = t.recompute_tabs(a);
+        // Click the detach button (right TAB_DETACH_W px) of win1's segment.
+        let seg = *t.tabs[0].tabs.iter().find(|s| s.win == 1).unwrap();
+        let btn = Point::from((
+            (seg.rect.loc.x + seg.rect.size.w - crate::layout::TAB_DETACH_W / 2) as f64,
+            (seg.rect.loc.y + TAB_BAR_H / 2) as f64,
+        ));
+        assert_eq!(t.tab_detach(btn), Some(1), "button hit detaches win1");
+        // The label area (left side) is NOT the button: it switches, not detaches.
+        t.tabs = t.recompute_tabs(a); // rebuild — but the stack is gone now
+        assert!(t.tabs.is_empty(), "stack dissolved after detach");
     }
 
     #[test]
