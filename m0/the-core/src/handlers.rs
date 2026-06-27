@@ -89,6 +89,9 @@ impl CompositorHandler for TheCore {
         handle_commit(&mut self.popups, &self.space, surface);
         resize_grab::handle_commit(&mut self.space, surface);
         self.handle_layer_commit(surface);
+        // A dialog may set its parent AFTER the initial map; in Mixed mode, re-check
+        // on commit and float it if it now qualifies (no-op for other layouts).
+        self.maybe_autofloat(surface);
 
         // A client committed new content => damage to paint. On-demand redraw:
         // no commit, no frame (the damage tracker may still find nothing and skip
@@ -387,6 +390,43 @@ impl WlrLayerShellHandler for TheCore {
 delegate_layer_shell!(TheCore);
 
 impl TheCore {
+    /// If the toplevel for `surface` is a tiled window that has become a dialog (its
+    /// parent was set after mapping) in a Mixed workspace, float it. Cheap no-op for
+    /// non-toplevel surfaces and non-Mixed layouts.
+    fn maybe_autofloat(&mut self, surface: &WlSurface) {
+        let Some(window) = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+            .cloned()
+        else {
+            return;
+        };
+        let floated =
+            self.with_layout(|layout, space, area| layout.autofloat_dialog(space, area, &window));
+        if floated {
+            self.with_layout(|layout, space, area| layout.arrange(space, area));
+            self.space.raise_element(&window, true);
+            self.queue_redraw();
+            // Auto-floating moved the window out from under the cursor; without this a
+            // click/scroll before the next motion would hit the wrong (old) surface.
+            self.refresh_pointer_focus();
+            return;
+        }
+        // Not a fresh float, but a transient dialog re-sizes itself a beat after it
+        // floats (we cleared its forced size); re-arrange so it re-centres over its
+        // parent at the settled size. Cheap, and only for parented floats.
+        let transient_float = window.toplevel().and_then(|t| t.parent()).is_some()
+            && crate::layout::window_state(&window)
+                .is_some_and(|s| self.workspaces[self.active_workspace].layout.floats(s.id));
+        if transient_float {
+            self.with_layout(|layout, space, area| layout.arrange(space, area));
+            self.queue_redraw();
+            // The re-centre can move the dialog out from under the cursor too.
+            self.refresh_pointer_focus();
+        }
+    }
+
     /// On a layer surface commit, (re)arrange the output's layer map (honouring
     /// anchors + exclusive zones) and send the initial configure once. Mirrors
     /// anvil's `ensure_initial_configure` for layer surfaces.

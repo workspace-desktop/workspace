@@ -290,6 +290,18 @@ pub trait Layout {
     /// caller `arrange`s afterwards. Default: no-op (single-mode layouts don't mix).
     fn toggle_float(&mut self, _space: &mut Space<Window>, _area: LayoutArea, _window: &Window) {}
 
+    /// If `window` is currently TILED but now qualifies as a dialog / fixed-size app,
+    /// float it and return `true` (so the caller re-arranges). Called on each commit
+    /// to catch dialogs that set their parent AFTER the initial map. Default: no-op.
+    fn autofloat_dialog(
+        &mut self,
+        _space: &mut Space<Window>,
+        _area: LayoutArea,
+        _window: &Window,
+    ) -> bool {
+        false
+    }
+
     /// Lossless migration / mode-swap.
     fn snapshot(&self, space: &Space<Window>) -> LayoutSnapshot;
 }
