@@ -446,17 +446,14 @@ impl TheCore {
                 .status()
             {
                 Ok(s) if s.success() => return, // toggled the resident launcher
+                // Either failure means the signal didn't land. Drop the stale handle
+                // unconditionally (don't rely on `try_wait` observing the exit) so the
+                // spawn guard below can't block the replacement, then spawn one shown.
                 Ok(_) => {
-                    // `kill` ran but failed: the pid is gone (the launcher exited
-                    // between the reap above and the signal). Reap removes the now-dead
-                    // child so the spawn guard below doesn't block the replacement.
                     tracing::warn!(pid, "launcher SIGUSR1 not delivered (pid gone); respawning");
-                    self.reap_launchers();
+                    self.launcher_children.clear();
                 }
                 Err(e) => {
-                    // Couldn't even run `kill`. The launcher may still be alive but is
-                    // unreachable; drop the handle so the toggle isn't wedged forever
-                    // (every press repeating the same failure) and spawn a fresh one.
                     tracing::warn!(pid, error = %e, "failed to run kill; respawning the launcher");
                     self.launcher_children.clear();
                 }
