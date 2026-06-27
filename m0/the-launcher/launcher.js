@@ -56,7 +56,9 @@ function spawnOnCore(info) {
         icon instanceof Gio.ThemedIcon ? icon.get_names()[0]
         : icon instanceof Gio.FileIcon ? icon.get_file().get_path()
         : null;
-    const desktopPath = info instanceof Gio.DesktopAppInfo ? info.get_filename() : null;
+    // Feature-detect get_filename (DesktopAppInfo) rather than referencing
+    // Gio.DesktopAppInfo, which is deprecated (moved to the GioUnix library).
+    const desktopPath = typeof info.get_filename === 'function' ? info.get_filename() : null;
     const name = info.get_name();
     const stripped = cmd
         .replace(/%%/g, '\x00')
@@ -159,6 +161,10 @@ const LayerShell = await import('gi://Gtk4LayerShell')
     .then((m) => m.default)
     .catch(() => null);
 
+// `GLib.unix_signal_add` is deprecated (moved to the GLibUnix platform library).
+// Lazy-import it here (after the --list early-exit) so headless mode doesn't need it.
+const GLibUnix = (await import('gi://GLibUnix')).default;
+
 // ---- UI --------------------------------------------------------------------
 
 const app = new Gtk.Application({
@@ -167,28 +173,28 @@ const app = new Gtk.Application({
 });
 
 app.connect('activate', () => {
-    // Resident launcher: discover apps once, keep the process alive with no window
-    // (app.hold), and build/tear-down the window on demand. The Core pre-warms one
-    // launcher at startup and toggles it with SIGUSR1, so Super+Space is instant
-    // (no gjs/GTK/app-discovery cost per open — that all happens once, here).
+    // Resident launcher: build the window once, keep the process alive (app.hold),
+    // and SHOW/HIDE it on demand. The Core pre-warms one launcher at startup and
+    // toggles it with SIGUSR1, so Super+Space is instant — the gjs/GTK/app-discovery
+    // cost is paid once, here.
     app.hold();
 
-    let win = null;
-    let apps = null; // discovered below (and lazily on first show as a fallback)
+    let apps = null; // discovered below (lazily on first show as a fallback)
+    let win = null; // built once on first show, then reused
+    let search = null;
+    let list = null;
+    let rows = [];
+
+    const isVisible = () => win !== null && win.get_visible();
 
     const hideLauncher = () => {
-        if (win) {
-            win.destroy(); // a fresh layer surface each show; the process stays resident
-            win = null;
-        }
+        // Hide, do NOT destroy: destroying the resident process's only layer-shell
+        // window tears down the GDK display connection ("Lost connection to Wayland
+        // compositor") and the process exits. set_visible(false) keeps it resident.
+        if (win) win.set_visible(false);
     };
 
-    const showLauncher = () => {
-        if (win) {
-            win.present();
-            return;
-        }
-        if (!apps) apps = discoverApps(); // fallback if a toggle beats the pre-warm
+    const buildWindow = () => {
         win = new Gtk.ApplicationWindow({ application: app, title: 'Applications' });
 
         // Layer-shell: an overlay surface, centred, that takes keyboard focus so
@@ -213,16 +219,16 @@ app.connect('activate', () => {
             spacing: 8,
         });
 
-        const search = new Gtk.SearchEntry({ placeholder_text: 'Type to filter…' });
+        search = new Gtk.SearchEntry({ placeholder_text: 'Type to filter…' });
         root.append(search);
 
-        const list = new Gtk.ListBox({ selection_mode: Gtk.SelectionMode.SINGLE });
+        list = new Gtk.ListBox({ selection_mode: Gtk.SelectionMode.SINGLE });
         const scroller = new Gtk.ScrolledWindow({ vexpand: true });
         scroller.set_child(list);
         root.append(scroller);
 
         // One row per app; stash the app object on the row for activation.
-        const rows = [];
+        rows = [];
         for (const a of apps) {
             const row = new Gtk.ListBoxRow();
             row._app = a;
@@ -274,8 +280,11 @@ app.connect('activate', () => {
         // Enter in the search entry launches the current selection.
         search.connect('activate', () => launch(list.get_selected_row()));
 
-        // Escape hides the launcher (kept resident for the next Super+Space).
+        // Escape hides the launcher. Use the CAPTURE phase so this runs BEFORE the
+        // GtkSearchEntry's built-in Escape handling, which otherwise eats Escape to
+        // clear the search (so Escape did nothing until focus left the entry).
         const keys = new Gtk.EventControllerKey();
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE);
         keys.connect('key-pressed', (_c, keyval) => {
             if (keyval === Gdk.KEY_Escape) {
                 hideLauncher();
@@ -285,26 +294,35 @@ app.connect('activate', () => {
         });
         win.add_controller(keys);
 
-        if (rows.length) list.select_row(rows[0]);
-
-        // If the window is closed by the compositor/WM (not via Esc/launch), clear
-        // our ref so the next toggle shows it again instead of trying to hide a
-        // destroyed window. Returning false lets GTK proceed with the destroy.
+        // A compositor/WM close just hides (keep the window for reuse). Returning true
+        // stops the default destroy, so the resident window survives for next time.
         win.connect('close-request', () => {
-            win = null;
-            return false;
+            hideLauncher();
+            return true;
         });
 
         win.set_child(root);
+    };
+
+    const showLauncher = () => {
+        if (!apps) apps = discoverApps(); // fallback if a toggle beats the pre-warm
+        if (!win) buildWindow();
+        // Fresh filter + first row each show.
+        search.set_text('');
+        list.invalidate_filter();
+        if (rows.length) list.select_row(rows[0]);
+        win.set_visible(true);
         win.present();
+        search.grab_focus();
     };
 
     // Install the SIGUSR1 handler BEFORE the slow discoverApps() below: the default
     // disposition for SIGUSR1 is "terminate", so a Super+Space that arrives before
     // the handler is installed would kill this pre-warmed process. GJS doesn't expose
-    // signal-number constants; 10 = SIGUSR1 on Linux.
-    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, 10, () => {
-        if (win) hideLauncher();
+    // signal-number constants; 10 = SIGUSR1 on Linux. GLibUnix.signal_add replaces the
+    // deprecated GLib.unix_signal_add.
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 10, () => {
+        if (isVisible()) hideLauncher();
         else showLauncher();
         return GLib.SOURCE_CONTINUE;
     });
