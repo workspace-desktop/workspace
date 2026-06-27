@@ -162,8 +162,11 @@ const LayerShell = await import('gi://Gtk4LayerShell')
     .catch(() => null);
 
 // `GLib.unix_signal_add` is deprecated (moved to the GLibUnix platform library).
-// Lazy-import it here (after the --list early-exit) so headless mode doesn't need it.
-const GLibUnix = (await import('gi://GLibUnix')).default;
+// Lazy-import it here (after the --list early-exit) so headless mode doesn't need it;
+// fall back to the (deprecated but working) GLib function if the typelib is absent.
+const GLibUnix = await import('gi://GLibUnix')
+    .then((m) => m.default)
+    .catch(() => ({ signal_add: (...args) => GLib.unix_signal_add(...args) }));
 
 // ---- UI --------------------------------------------------------------------
 
