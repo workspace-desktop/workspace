@@ -144,6 +144,23 @@ impl Layout for Mixed {
         self.floating.contains(&win)
     }
 
+    fn toggle_float(&mut self, space: &mut Space<Window>, area: LayoutArea, window: &Window) {
+        let Some(id) = window_state(window).map(|s| s.id) else {
+            return;
+        };
+        if self.floating.remove(&id) {
+            // float -> tile: hand it back to the tiled layout, which inserts it into
+            // the tree (and marks it Placement::Tiled). The next arrange sizes it.
+            self.tiled.map_new(space, area, window.clone());
+        } else {
+            // tile -> float: drop it from the tree; it keeps its current on-screen
+            // geometry and is now user-positioned (the next arrange leaves it be).
+            self.tiled.forget(window);
+            self.floating.insert(id);
+            set_placement(window, Placement::Floating);
+        }
+    }
+
     // --- chrome + drag: delegate to the tiled subset (floating windows have none) ---
 
     fn gutters(&self) -> &[Gutter] {

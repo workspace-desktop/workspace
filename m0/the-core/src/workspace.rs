@@ -192,6 +192,36 @@ impl TheCore {
         self.set_workspace_layout(idx, next);
     }
 
+    /// Toggle the keyboard-focused window between tiled and floating (Mixed mode).
+    /// Bound to `Super+F`. A no-op in single-mode layouts (their `toggle_float` is a
+    /// no-op) and when nothing is focused.
+    pub fn toggle_focused_window_float(&mut self) {
+        let keyboard = self.seat.get_keyboard().unwrap();
+        let Some(surface) = keyboard.current_focus() else {
+            return;
+        };
+        let Some(window) = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &surface))
+            .cloned()
+        else {
+            return;
+        };
+        // Cancel any in-flight drag first: a live DragTileGrab/MoveSurfaceGrab would
+        // keep acting on the window's OLD role (re-tiling a just-floated window, or
+        // re-mapping a just-tiled one), same as set_workspace_layout does.
+        self.cancel_pointer_grab();
+        self.with_layout(|layout, space, area| layout.toggle_float(space, area, &window));
+        self.with_layout(|layout, space, area| layout.arrange(space, area));
+        // Raise the just-toggled (still-focused) window to the top. arrange re-raises
+        // all floats, so without this a freshly-floated window could sit under an
+        // older overlapping float and be hidden.
+        self.space.raise_element(&window, true);
+        self.queue_redraw();
+        self.refresh_pointer_focus();
+    }
+
     /// Apply a gutter drag to the active layout: nudge the split ratio, then
     /// re-arrange so the change is visible. Driven by [`GutterResizeGrab`]; routes
     /// through [`Layout::resize_gutter`] so the engine stays authoritative.

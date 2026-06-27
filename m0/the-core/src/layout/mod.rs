@@ -285,6 +285,11 @@ pub trait Layout {
         self.allows_floating()
     }
 
+    /// Toggle whether `window` floats or tiles (Mixed mode). A floating window joins
+    /// the tiling tree; a tiled window pops out to float at its current geometry. The
+    /// caller `arrange`s afterwards. Default: no-op (single-mode layouts don't mix).
+    fn toggle_float(&mut self, _space: &mut Space<Window>, _area: LayoutArea, _window: &Window) {}
+
     /// Lossless migration / mode-swap.
     fn snapshot(&self, space: &Space<Window>) -> LayoutSnapshot;
 }
