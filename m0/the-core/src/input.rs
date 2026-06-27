@@ -52,7 +52,7 @@ impl TheCore {
                             }
                             if mods.logo && is_space {
                                 state.pending_super_space_release = true;
-                                state.spawn_launcher();
+                                state.toggle_launcher();
                                 return FilterResult::Intercept(());
                             }
                         } else if is_t && state.pending_super_t_release {

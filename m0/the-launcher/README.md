@@ -14,15 +14,22 @@ It lists:
 
 ## Run
 
-Inside the running Core (overlay layer-shell surface, takes keyboard focus):
+The Core **pre-warms** one launcher at startup (`--start-hidden`) and toggles it
+with **Super+Space** (it sends the resident process `SIGUSR1`). Because the gjs +
+GTK + app-discovery cost is paid once at startup, showing/hiding is instant. Esc or
+launching an app hides it; the process stays resident for the next Super+Space.
+
+To run one by hand inside the Core (overlay layer-shell surface, takes keyboard
+focus):
 
 ```sh
-./run-launcher.sh
+./run-launcher.sh                 # show immediately
+./run-launcher.sh --start-hidden  # stay hidden until SIGUSR1
 ```
 
 `run-launcher.sh` points at the Core's socket (`CORE_WAYLAND_DISPLAY`, default
 `wayland-1` — set it if the Core listens elsewhere) and sets the GTK4 +
-`gtk4-layer-shell` env the shell needs. Bind it to a key, or run it.
+`gtk4-layer-shell` env the shell needs.
 
 ## Headless check
 

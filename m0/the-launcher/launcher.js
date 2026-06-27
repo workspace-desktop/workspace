@@ -167,110 +167,157 @@ const app = new Gtk.Application({
 });
 
 app.connect('activate', () => {
-    const apps = discoverApps();
+    // Resident launcher: discover apps once, keep the process alive with no window
+    // (app.hold), and build/tear-down the window on demand. The Core pre-warms one
+    // launcher at startup and toggles it with SIGUSR1, so Super+Space is instant
+    // (no gjs/GTK/app-discovery cost per open — that all happens once, here).
+    app.hold();
 
-    const win = new Gtk.ApplicationWindow({ application: app, title: 'Applications' });
+    let win = null;
+    let apps = null; // discovered below (and lazily on first show as a fallback)
 
-    // Layer-shell: an overlay surface, centred, that takes keyboard focus so Up/Down/
-    // Enter/typing work. If the compositor has no wlr-layer-shell (e.g. run directly
-    // on the host for testing), is_supported() is false and we just show a normal
-    // window.
-    if (LayerShell && LayerShell.is_supported()) {
-        LayerShell.init_for_window(win);
-        LayerShell.set_namespace(win, 'theshell-launcher');
-        LayerShell.set_layer(win, LayerShell.Layer.OVERLAY);
-        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE);
-    }
+    const hideLauncher = () => {
+        if (win) {
+            win.destroy(); // a fresh layer surface each show; the process stays resident
+            win = null;
+        }
+    };
 
-    win.set_default_size(480, 560);
+    const showLauncher = () => {
+        if (win) {
+            win.present();
+            return;
+        }
+        if (!apps) apps = discoverApps(); // fallback if a toggle beats the pre-warm
+        win = new Gtk.ApplicationWindow({ application: app, title: 'Applications' });
 
-    const root = new Gtk.Box({
-        orientation: Gtk.Orientation.VERTICAL,
-        margin_top: 12,
-        margin_bottom: 12,
-        margin_start: 12,
-        margin_end: 12,
-        spacing: 8,
-    });
+        // Layer-shell: an overlay surface, centred, that takes keyboard focus so
+        // Up/Down/Enter/typing work. If the compositor has no wlr-layer-shell (e.g.
+        // run directly on the host for testing), is_supported() is false and we just
+        // show a normal window.
+        if (LayerShell && LayerShell.is_supported()) {
+            LayerShell.init_for_window(win);
+            LayerShell.set_namespace(win, 'theshell-launcher');
+            LayerShell.set_layer(win, LayerShell.Layer.OVERLAY);
+            LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE);
+        }
 
-    const search = new Gtk.SearchEntry({ placeholder_text: 'Type to filter…' });
-    root.append(search);
+        win.set_default_size(480, 560);
 
-    const list = new Gtk.ListBox({ selection_mode: Gtk.SelectionMode.SINGLE });
-    const scroller = new Gtk.ScrolledWindow({ vexpand: true });
-    scroller.set_child(list);
-    root.append(scroller);
-
-    // One row per app; stash the app object on the row for activation.
-    const rows = [];
-    for (const a of apps) {
-        const row = new Gtk.ListBoxRow();
-        row._app = a;
-        const label = new Gtk.Label({
-            // Escape the app name: it comes from .desktop/filenames and can contain
-            // <, >, & which would otherwise be parsed as (broken) Pango markup. `kind`
-            // is one of our fixed tags, so it's safe.
-            label: `${GLib.markup_escape_text(a.name, -1)}    <span alpha="55%">${a.kind}</span>`,
-            use_markup: true,
-            xalign: 0,
-            margin_top: 6,
-            margin_bottom: 6,
-            margin_start: 8,
-            margin_end: 8,
+        const root = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            margin_top: 12,
+            margin_bottom: 12,
+            margin_start: 12,
+            margin_end: 12,
+            spacing: 8,
         });
-        row.set_child(label);
-        list.append(row);
-        rows.push(row);
-    }
 
-    const launch = (row) => {
-        if (!row || !row._app) return;
-        try {
-            row._app.launch();
-            app.quit(); // only close once something actually started
-        } catch (e) {
-            logError(e, `the-launcher: failed to launch ${row._app.name}`);
-            // Stay open so the user can pick another app.
+        const search = new Gtk.SearchEntry({ placeholder_text: 'Type to filter…' });
+        root.append(search);
+
+        const list = new Gtk.ListBox({ selection_mode: Gtk.SelectionMode.SINGLE });
+        const scroller = new Gtk.ScrolledWindow({ vexpand: true });
+        scroller.set_child(list);
+        root.append(scroller);
+
+        // One row per app; stash the app object on the row for activation.
+        const rows = [];
+        for (const a of apps) {
+            const row = new Gtk.ListBoxRow();
+            row._app = a;
+            const label = new Gtk.Label({
+                // Escape the app name: it comes from .desktop/filenames and can contain
+                // <, >, & which would otherwise be parsed as (broken) Pango markup.
+                // `kind` is one of our fixed tags, so it's safe.
+                label: `${GLib.markup_escape_text(a.name, -1)}    <span alpha="55%">${a.kind}</span>`,
+                use_markup: true,
+                xalign: 0,
+                margin_top: 6,
+                margin_bottom: 6,
+                margin_start: 8,
+                margin_end: 8,
+            });
+            row.set_child(label);
+            list.append(row);
+            rows.push(row);
         }
+
+        const launch = (row) => {
+            if (!row || !row._app) return;
+            try {
+                row._app.launch();
+                hideLauncher(); // hide once something started; the process stays resident
+            } catch (e) {
+                logError(e, `the-launcher: failed to launch ${row._app.name}`);
+                // Stay open so the user can pick another app.
+            }
+        };
+
+        list.connect('row-activated', (_l, row) => launch(row));
+
+        // Type-to-filter: capture keystrokes into the search entry from anywhere in
+        // the window, filter the list, and keep a visible row selected so Enter works.
+        const term = () => search.get_text().toLowerCase();
+        list.set_filter_func((row) => row._app.name.toLowerCase().includes(term()));
+        search.set_key_capture_widget(win);
+        const selectFirstVisible = () => {
+            const first = rows.find((r) => r.get_mapped() && r.get_child_visible() !== false && r.is_visible());
+            // Fallback: first row whose filter passes.
+            const r = first || rows.find((row) => row._app.name.toLowerCase().includes(term()));
+            if (r) list.select_row(r);
+        };
+        search.connect('search-changed', () => {
+            list.invalidate_filter();
+            selectFirstVisible();
+        });
+        // Enter in the search entry launches the current selection.
+        search.connect('activate', () => launch(list.get_selected_row()));
+
+        // Escape hides the launcher (kept resident for the next Super+Space).
+        const keys = new Gtk.EventControllerKey();
+        keys.connect('key-pressed', (_c, keyval) => {
+            if (keyval === Gdk.KEY_Escape) {
+                hideLauncher();
+                return true;
+            }
+            return false;
+        });
+        win.add_controller(keys);
+
+        if (rows.length) list.select_row(rows[0]);
+
+        // If the window is closed by the compositor/WM (not via Esc/launch), clear
+        // our ref so the next toggle shows it again instead of trying to hide a
+        // destroyed window. Returning false lets GTK proceed with the destroy.
+        win.connect('close-request', () => {
+            win = null;
+            return false;
+        });
+
+        win.set_child(root);
+        win.present();
     };
 
-    list.connect('row-activated', (_l, row) => launch(row));
-
-    // Type-to-filter: capture keystrokes into the search entry from anywhere in the
-    // window, filter the list, and keep a visible row selected so Enter works.
-    const term = () => search.get_text().toLowerCase();
-    list.set_filter_func((row) => row._app.name.toLowerCase().includes(term()));
-    search.set_key_capture_widget(win);
-    const selectFirstVisible = () => {
-        const first = rows.find((r) => r.get_mapped() && r.get_child_visible() !== false && r.is_visible());
-        // Fallback: first row whose filter passes.
-        const r = first || rows.find((row) => row._app.name.toLowerCase().includes(term()));
-        if (r) list.select_row(r);
-    };
-    search.connect('search-changed', () => {
-        list.invalidate_filter();
-        selectFirstVisible();
+    // Install the SIGUSR1 handler BEFORE the slow discoverApps() below: the default
+    // disposition for SIGUSR1 is "terminate", so a Super+Space that arrives before
+    // the handler is installed would kill this pre-warmed process. GJS doesn't expose
+    // signal-number constants; 10 = SIGUSR1 on Linux.
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, 10, () => {
+        if (win) hideLauncher();
+        else showLauncher();
+        return GLib.SOURCE_CONTINUE;
     });
-    // Enter in the search entry launches the current selection.
-    search.connect('activate', () => launch(list.get_selected_row()));
 
-    // Escape closes the launcher.
-    const keys = new Gtk.EventControllerKey();
-    keys.connect('key-pressed', (_c, keyval) => {
-        if (keyval === Gdk.KEY_Escape) {
-            app.quit();
-            return true;
-        }
-        return false;
-    });
-    win.add_controller(keys);
+    // Pre-warm the app list now so the first show is instant.
+    apps = discoverApps();
 
-    if (rows.length) list.select_row(rows[0]);
-
-    win.set_child(root);
-    win.present();
+    // Start hidden when pre-warmed by the Core; otherwise show immediately.
+    if (!ARGV.includes('--start-hidden')) showLauncher();
 });
 
-// `programInvocationName` is not a global in ESM (`gjs -m`); it lives on the
-// `system` module (already imported above). `ARGV` is still a global here.
-app.run([system.programInvocationName].concat(ARGV));
+// Run with only the program name — our flags (`--list`, `--start-hidden`) are read
+// from ARGV directly, so don't forward them to GApplication (it would try to parse
+// `--start-hidden` as an option and could suppress `activate`). `programInvocationName`
+// is not an ESM global; it lives on the already-imported `system` module.
+app.run([system.programInvocationName]);

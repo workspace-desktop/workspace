@@ -77,6 +77,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         "the-core is up — point clients at this WAYLAND_DISPLAY"
     );
 
+    // Pre-warm the app launcher (hidden) so the first Super+Space is instant — it
+    // just toggles this resident process rather than cold-starting gjs+GTK.
+    data.state.spawn_launcher(true);
+
     event_loop.run(None, &mut data, move |data| {
         // Flush queued protocol events (e.g. layer-surface / xdg configures) to
         // clients after every dispatch cycle. Under on-demand redraw a frame may
