@@ -34,7 +34,7 @@ use smithay::utils::{Logical, Point, Rectangle, Size};
 
 use super::{
     set_placement, window_state, DropZone, Gutter, Layout, LayoutArea, LayoutSnapshot, NodeId,
-    Orientation, Placement, PointerAction, Side, WinId,
+    Orientation, Placement, PointerAction, Side, TabBar, TabSegment, WinId,
 };
 
 /// Inset applied around and between tiles, in logical pixels. A single knob: it
@@ -567,6 +567,16 @@ impl Tree {
         }
         self.leaves.insert(dragged, target);
     }
+
+    /// Make `idx` the active (shown) tab of stack `node`. No-op for non-stacks or an
+    /// out-of-range index.
+    fn set_active(&mut self, node: NodeId, idx: usize) {
+        if let Some(Node::Stack { wins, active }) = self.nodes.get_mut(&node) {
+            if idx < wins.len() {
+                *active = idx;
+            }
+        }
+    }
 }
 
 /// Pure geometry: walk `tree` over `area`, emitting one rect per leaf. Each leaf
@@ -911,6 +921,8 @@ pub struct Tiled {
     /// Gutter hit-rects from the last [`arrange`](Tiled::arrange). Only the `Bsp`
     /// strategy produces these (the others have no draggable boundaries).
     gutters: Vec<Gutter>,
+    /// Stack tab strips from the last [`arrange`](Tiled::arrange) (drawn + clicked).
+    tabs: Vec<TabBar>,
 }
 
 impl Tiled {
@@ -1046,6 +1058,51 @@ impl Tiled {
         }
     }
 
+    /// Tab strips for every stack, derived from the computed layout: a stack's tab
+    /// strip sits in the `TAB_BAR_H` band directly above its (shared) content rect,
+    /// split into equal segments. Only BSP has stacks. Pure.
+    fn recompute_tabs(&self, area: Rectangle<i32, Logical>) -> Vec<TabBar> {
+        if self.strategy != TilingStrategy::Bsp {
+            return Vec::new();
+        }
+        let rect_of: HashMap<WinId, Rectangle<i32, Logical>> =
+            layout_tree(&self.tree, area).into_iter().collect();
+        let mut out = Vec::new();
+        for (&node, n) in &self.tree.nodes {
+            let Node::Stack { wins, active } = n else {
+                continue;
+            };
+            // Any member's content rect locates the strip (they all share it).
+            let Some(content) = wins.iter().find_map(|w| rect_of.get(w).copied()) else {
+                continue;
+            };
+            let strip_x = content.loc.x;
+            let strip_y = content.loc.y - TAB_BAR_H;
+            let width = content.size.w;
+            let count = wins.len() as i32;
+            let mut tabs = Vec::with_capacity(wins.len());
+            let mut prev = strip_x;
+            for (i, &win) in wins.iter().enumerate() {
+                let edge = if i + 1 == wins.len() {
+                    strip_x + width
+                } else {
+                    strip_x + ((i as i32 + 1) * width) / count
+                };
+                tabs.push(TabSegment {
+                    rect: Rectangle::new(
+                        (prev, strip_y).into(),
+                        ((edge - prev).max(0), TAB_BAR_H).into(),
+                    ),
+                    win,
+                    active: i == *active,
+                });
+                prev = edge;
+            }
+            out.push(TabBar { node, tabs });
+        }
+        out
+    }
+
     /// The gutter under `pos` (its hit-rect grown by `slop` px), if any — the
     /// boundary a press at `pos` would start resizing. Reads the gutters from the
     /// last [`arrange`](Tiled::arrange). The interactive grab that turns this into a
@@ -1137,6 +1194,7 @@ impl Layout for Tiled {
         // strategies are fixed-ratio, so they expose no gutters (a press there
         // falls through to focus, not resize).
         self.gutters = self.recompute_gutters(area.rect);
+        self.tabs = self.recompute_tabs(area.rect);
 
         // Resolve WinId -> Window once up front (Space is the source of truth for
         // what's actually mapped; a leaf with no live window is simply skipped).
@@ -1181,6 +1239,26 @@ impl Layout for Tiled {
 
     fn gutters(&self) -> &[Gutter] {
         &self.gutters
+    }
+
+    fn tab_bars(&self) -> &[TabBar] {
+        &self.tabs
+    }
+
+    fn click_tab(&mut self, pos: Point<f64, Logical>) -> Option<WinId> {
+        let p = pos.to_i32_round();
+        // Find the tab segment under the cursor and switch the stack to it.
+        let (node, idx, win) = self.tabs.iter().find_map(|bar| {
+            bar.tabs
+                .iter()
+                .position(|t| t.rect.contains(p))
+                .map(|idx| (bar.node, idx, bar.tabs[idx].win))
+        })?;
+        self.tree.set_active(node, idx);
+        // The activated tab is now the focused leaf: the next `map_new` should
+        // split beside it, not beside whatever was remembered before the click.
+        self.last_focus = Some(win);
+        Some(win)
     }
 
     fn pointer_action(
@@ -2157,6 +2235,50 @@ mod tests {
         let r = t.compute(a);
         assert_eq!(r.len(), 3, "all three windows survive");
         assert!(r.iter().any(|(w, _)| *w == 2), "dragged win2 not lost");
+    }
+
+    #[test]
+    fn tab_bars_one_strip_per_stack_segments_cover_width() {
+        let mut t = tiled_with(2);
+        let leaf1 = *t.tree.leaves.get(&1).unwrap();
+        t.tree.stack_onto(leaf1, 2); // [1,2] active=win2
+        let a = area(1000, 800);
+        let bars = t.recompute_tabs(a);
+        assert_eq!(bars.len(), 1, "one tab strip for the one stack");
+        let bar = &bars[0];
+        assert_eq!(bar.tabs.len(), 2);
+        // Active flag matches the stack (win2 active).
+        assert!(bar.tabs.iter().find(|s| s.win == 2).unwrap().active);
+        assert!(!bar.tabs.iter().find(|s| s.win == 1).unwrap().active);
+        // Strip sits in the TAB_BAR_H band above the (shared) content rect.
+        let content = t.compute(a).iter().find(|(w, _)| *w == 1).unwrap().1;
+        assert_eq!(bar.tabs[0].rect.loc.y, content.loc.y - TAB_BAR_H);
+        assert!(bar.tabs.iter().all(|s| s.rect.size.h == TAB_BAR_H));
+        // Segments tile the strip width with no overlap and full coverage.
+        let total: i32 = bar.tabs.iter().map(|s| s.rect.size.w).sum();
+        assert_eq!(total, content.size.w, "tabs cover the strip width exactly");
+        assert_eq!(bar.tabs[0].rect.loc.x, content.loc.x);
+    }
+
+    #[test]
+    fn click_tab_switches_active_window() {
+        let mut t = tiled_with(2);
+        let leaf1 = *t.tree.leaves.get(&1).unwrap();
+        t.tree.stack_onto(leaf1, 2); // active = win2 (last stacked)
+        let a = area(1000, 800);
+        t.tabs = t.recompute_tabs(a);
+        // Click the win1 tab → win1 becomes active (emitted last in compute).
+        let seg1 = *t.tabs[0].tabs.iter().find(|s| s.win == 1).unwrap();
+        let p = Point::from((
+            (seg1.rect.loc.x + seg1.rect.size.w / 2) as f64,
+            (seg1.rect.loc.y + TAB_BAR_H / 2) as f64,
+        ));
+        assert_eq!(t.click_tab(p), Some(1), "win1 tab hit → win1 now active");
+        assert_eq!(t.compute(a).last().unwrap().0, 1, "win1 now active/on top");
+        // The clicked tab becomes the focused leaf, so a later split lands beside it.
+        assert_eq!(t.last_focus, Some(1), "click_tab updates last_focus");
+        // A click outside any tab strip is not a hit.
+        assert_eq!(t.click_tab(Point::from((10.0, 700.0))), None);
     }
 
     #[test]

@@ -92,6 +92,50 @@ impl TheCore {
                     // BTN_LEFT from linux/input-event-codes.h.
                     const BTN_LEFT: u32 = 0x110;
                     let loc = pointer.current_location();
+
+                    // A LEFT press on a stack tab switches that stack's active window.
+                    let tab_win = if button == BTN_LEFT {
+                        self.with_layout(|layout, _, _| layout.click_tab(loc))
+                    } else {
+                        None
+                    };
+                    if let Some(active_win) = tab_win {
+                        self.with_layout(|layout, space, area| layout.arrange(space, area));
+                        // Give the newly-shown window keyboard focus + activated state.
+                        let win_handle = self
+                            .space
+                            .elements()
+                            .find(|w| {
+                                crate::layout::window_state(w).is_some_and(|s| s.id == active_win)
+                            })
+                            .cloned();
+                        if let Some(window) = win_handle {
+                            self.space.raise_element(&window, true);
+                            keyboard.set_focus(
+                                self,
+                                Some(window.toplevel().unwrap().wl_surface().clone()),
+                                serial,
+                            );
+                            for w in self.space.elements() {
+                                w.set_activated(w == &window);
+                                w.toplevel().unwrap().send_pending_configure();
+                            }
+                        }
+                        self.queue_redraw();
+                        self.refresh_pointer_focus();
+                        pointer.button(
+                            self,
+                            &ButtonEvent {
+                                button,
+                                state: button_state,
+                                serial,
+                                time: event.time_msec(),
+                            },
+                        );
+                        pointer.frame(self);
+                        return;
+                    }
+
                     // Tiling: a LEFT press on a gutter starts a split-resize grab
                     // instead of focusing a window. (The grab only lives while left is
                     // held, so don't start it for other buttons.) Floating returns Move
