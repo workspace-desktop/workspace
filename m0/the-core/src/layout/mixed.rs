@@ -158,6 +158,26 @@ impl Layout for Mixed {
         self.floating.contains(&win)
     }
 
+    fn autofloat_dialog(
+        &mut self,
+        _space: &mut Space<Window>,
+        _area: LayoutArea,
+        window: &Window,
+    ) -> bool {
+        let Some(id) = window_state(window).map(|s| s.id) else {
+            return false;
+        };
+        // Already floating, or not (yet) a dialog/fixed-size window → nothing to do.
+        if self.floating.contains(&id) || !Self::should_float(window) {
+            return false;
+        }
+        // It became a dialog after mapping (parent set late): pop it out to float.
+        self.tiled.forget(window);
+        self.floating.insert(id);
+        set_placement(window, Placement::Floating);
+        true
+    }
+
     fn toggle_float(&mut self, space: &mut Space<Window>, area: LayoutArea, window: &Window) {
         let Some(id) = window_state(window).map(|s| s.id) else {
             return;
