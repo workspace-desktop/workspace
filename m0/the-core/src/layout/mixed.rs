@@ -20,8 +20,8 @@ use smithay::utils::{Logical, Point, Rectangle};
 
 use super::tiled::{Tiled, TilingStrategy};
 use super::{
-    window_state, DropZone, Gutter, Layout, LayoutArea, LayoutSnapshot, Placement, PointerAction,
-    TabBar, WinId,
+    set_placement, window_state, DropZone, Gutter, Layout, LayoutArea, LayoutSnapshot, Placement,
+    PointerAction, TabBar, WinId,
 };
 
 /// Float + tile coexistence: a [`Tiled`] tree for the tiled windows, plus the set of
@@ -113,6 +113,15 @@ impl Layout for Mixed {
         // Tile the tiled subset; floating windows aren't in the tree, so the tiled
         // arrange leaves them where the user (or map_new) put them.
         self.tiled.arrange(space, area);
+        // Keep each floating window's WindowState.placement authoritative. The tiled
+        // arrange set Placement::Tiled on the tiled ones, but nothing else marks the
+        // floating ones — and `workspace.rs` snapshots stashed windows from
+        // `placement`, so a stale Tiled value would silently lose a window's float.
+        for window in space.elements() {
+            if window_state(window).is_some_and(|s| self.floating.contains(&s.id)) {
+                set_placement(window, Placement::Floating);
+            }
+        }
     }
 
     fn allows_floating(&self) -> bool {
@@ -185,23 +194,21 @@ impl Layout for Mixed {
     }
 
     fn snapshot(&self, space: &Space<Window>) -> LayoutSnapshot {
-        // Report each window's real placement so a later mode-swap re-absorbs it
-        // correctly: floating windows as Floating (with their live geometry), tiled
-        // windows as Tiled (the NodeId is unused on rebuild).
-        let items = space
-            .elements()
-            .filter_map(|w| {
-                let id = window_state(w)?.id;
+        // Tiled subset: delegate so each window carries its real tile geometry +
+        // Placement::Tiled(node) (the tiled snapshot only covers tree windows, so it
+        // excludes the floating ones). NOTE: like Tiled's own snapshot, the tree
+        // topology (splits/tabs/order) isn't carried by the snapshot type, so a
+        // mode-swap round-trip rebuilds a fresh tree — a pre-existing limitation.
+        let mut items = self.tiled.snapshot(space).items;
+        // Floating subset: their live geometry, marked Floating.
+        for w in space.elements() {
+            if window_state(w).is_some_and(|s| self.floating.contains(&s.id)) {
+                let id = window_state(w).map(|s| s.id).unwrap_or_default();
                 let loc = space.element_location(w).unwrap_or_default();
                 let geo = Rectangle::new(loc, w.geometry().size);
-                let placement = if self.floating.contains(&id) {
-                    Placement::Floating
-                } else {
-                    Placement::Tiled(0)
-                };
-                Some((id, geo, placement))
-            })
-            .collect();
+                items.push((id, geo, Placement::Floating));
+            }
+        }
         LayoutSnapshot { items }
     }
 }
