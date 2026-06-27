@@ -39,10 +39,20 @@ function classify(commandline) {
 // Exec line or a spawn failure, so the caller keeps the UI open and logs it.
 function spawnOnCore(info) {
     const cmd = info.get_commandline();
-    if (!cmd) throw new Error(`no Exec line for ${info.get_id()}`);
+    // Some .desktop files (DBusActivatable=true) legitimately omit Exec. We can't
+    // spawn those directly, so fall back to Gio.AppInfo.launch() — they may open on
+    // the host session (DBus activation), but launching beats refusing to launch.
+    if (!cmd) {
+        if (!info.launch([], null)) throw new Error(`launch failed for ${info.get_id()}`);
+        return;
+    }
     // Strip Exec field codes (%f %F %u %U %d %D %n %N %i %c %k %v %m); we pass no
-    // files. shell_parse_argv then splits the remainder into argv.
-    const stripped = cmd.replace(/%[fFuUdDnNickvm]/g, '').trim();
+    // files. Protect an escaped literal percent (%%) first so e.g. `%%U` survives.
+    const stripped = cmd
+        .replace(/%%/g, '\x00')
+        .replace(/%[fFuUdDnNickvm]/g, '')
+        .replace(/\x00/g, '%')
+        .trim();
     const [ok, argv] = GLib.shell_parse_argv(stripped);
     if (!ok || argv.length === 0) throw new Error(`unparseable Exec: ${cmd}`);
     // envp = null inherits our environment (the Core's socket); SEARCH_PATH resolves

@@ -450,6 +450,12 @@ impl TheCore {
     /// launchers running at once (normally one).
     pub fn spawn_launcher(&mut self) {
         self.reap_launchers(); // clear any finished prior launcher first
+        if !self.launcher_children.is_empty() {
+            // A launcher is already open — don't stack a second one (which would map
+            // overlapping surfaces and scramble the saved keyboard focus). The open
+            // one already holds keyboard focus; Esc dismisses it.
+            return;
+        }
 
         let script = std::env::var_os("THESHELL_LAUNCHER").unwrap_or_else(|| {
             concat!(

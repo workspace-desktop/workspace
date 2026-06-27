@@ -378,7 +378,18 @@ impl WlrLayerShellHandler for TheCore {
         // window that had it before — filtered to one that's still alive.
         if self.kbd_focus_layer.as_ref() == Some(surface.wl_surface()) {
             self.kbd_focus_layer = None;
-            let restore = self.focus_before_layer.take().filter(|s| s.alive());
+            // Restore only to a window that is still alive AND currently mapped on the
+            // active workspace — if the user switched workspaces while the launcher
+            // was open, the saved surface is alive but hidden, so focusing it would
+            // send keys to an invisible window. In that case drop focus (None).
+            let prev = self.focus_before_layer.take();
+            let restore = prev.filter(|s| {
+                s.alive()
+                    && self
+                        .space
+                        .elements()
+                        .any(|w| w.toplevel().is_some_and(|t| t.wl_surface() == s))
+            });
             let keyboard = self.seat.get_keyboard().unwrap();
             keyboard.set_focus(self, restore, SERIAL_COUNTER.next_serial());
         }
@@ -436,8 +447,13 @@ impl TheCore {
         if grant_kbd_focus {
             let keyboard = self.seat.get_keyboard().unwrap();
             // Remember the window that had focus so we can restore it when this layer
-            // surface unmaps (see `layer_destroyed`).
-            self.focus_before_layer = keyboard.current_focus();
+            // surface unmaps (see `layer_destroyed`). Only save it when no layer is
+            // already focused — otherwise a second keyboard-interactive layer would
+            // overwrite the saved *window* with the first layer surface, and closing
+            // them would never return focus to the real window.
+            if self.kbd_focus_layer.is_none() {
+                self.focus_before_layer = keyboard.current_focus();
+            }
             self.kbd_focus_layer = Some(surface.clone());
             keyboard.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());
         }

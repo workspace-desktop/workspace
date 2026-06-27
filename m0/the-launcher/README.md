@@ -35,6 +35,28 @@ gjs -m launcher.js --list
 
 ## How it launches
 
-Native/Flatpak/Snap go through `Gio.AppInfo.launch()` (which runs the `.desktop`'s
-`Exec`, i.e. `flatpak run …` / `snap run …` as appropriate). AppImages are made
-executable and spawned directly. The launcher quits after launching.
+Native/Flatpak/Snap apps are launched by spawning the `.desktop` `Exec` line
+**directly** (field codes stripped), so the child inherits the launcher's
+environment — including `WAYLAND_DISPLAY` pointed at the Core — and opens inside
+the Core. We avoid `Gio.AppInfo.launch()` for these because, for DBus-activatable
+apps, it hands the launch to the host session bus / systemd, which would start
+them with the host's `WAYLAND_DISPLAY` (on the host compositor). Apps whose
+`.desktop` omits `Exec` (DBusActivatable) fall back to `Gio.AppInfo.launch()`.
+AppImages are made executable and spawned directly. The launcher quits after
+launching.
+
+### Known limitation when nested under another compositor (e.g. GNOME)
+
+When the Core runs **nested** inside a host session, two cases can still place an
+app's window on the **host** instead of the Core, because both share the host's
+D-Bus session bus:
+
+- **Single-instance apps already running on the host.** A second launch of a
+  `GApplication` (e.g. gnome-calculator) forwards over the shared session bus to
+  the existing host instance, which raises its window on the host.
+- **Flatpak apps.** `flatpak run` bridges the Wayland socket via the host's
+  portal, not the `WAYLAND_DISPLAY` we pass.
+
+A fresh, non-single-instance app (or an AppImage) opens in the Core as expected.
+When the shell runs as the **real session** (not nested), there is no host bus or
+host compositor, so this does not apply.
