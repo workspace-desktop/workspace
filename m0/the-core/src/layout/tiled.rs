@@ -1267,9 +1267,23 @@ impl Layout for Tiled {
     }
 
     fn tiles(&self) -> Vec<(WinId, Rectangle<i32, Logical>)> {
-        // The configure cache IS the per-window tile rect from the last arrange.
+        // The configure cache IS the per-window tile rect, but it includes INACTIVE
+        // stack members (all configured to the shared content rect). Only the visible
+        // window of each node can be seen to overflow, so restrict to those: a leaf's
+        // window, or a stack's active member.
+        let visible: HashSet<WinId> = self
+            .tree
+            .nodes
+            .values()
+            .filter_map(|n| match n {
+                Node::Leaf { win } => Some(*win),
+                Node::Stack { wins, active } => wins.get(*active).copied(),
+                _ => None,
+            })
+            .collect();
         self.configured
             .iter()
+            .filter(|(id, _)| visible.contains(id))
             .map(|(&id, &rect)| (id, rect))
             .collect()
     }
