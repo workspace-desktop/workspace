@@ -305,10 +305,19 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    /// A fresh Floating workspace with no stashed windows (the M0 default).
+    /// A fresh Floating workspace with no stashed windows.
     pub fn new_floating() -> Self {
         Self {
             layout: Box::new(floating::Floating),
+            stashed: Vec::new(),
+        }
+    }
+
+    /// A fresh Mixed workspace (the end-goal default): new windows tile, dialogs and
+    /// fixed-size apps auto-float, and any window can be toggled with Super+F.
+    pub fn new_mixed() -> Self {
+        Self {
+            layout: Box::new(mixed::Mixed::new()),
             stashed: Vec::new(),
         }
     }

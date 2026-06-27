@@ -184,10 +184,11 @@ impl TheCore {
     /// the tiling can be exercised without a D-Bus call.
     pub fn toggle_active_tiling(&mut self) {
         let idx = self.active_workspace;
-        let next = if self.workspaces[idx].layout.name() == "tiled" {
-            LayoutKind::Floating
+        // Mixed is the default tiled-side mode, so Super+T toggles Floating <-> Mixed.
+        let next = if self.workspaces[idx].layout.name() == "floating" {
+            LayoutKind::Mixed
         } else {
-            LayoutKind::Tiled
+            LayoutKind::Floating
         };
         self.set_workspace_layout(idx, next);
     }

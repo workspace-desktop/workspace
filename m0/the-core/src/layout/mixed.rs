@@ -31,7 +31,21 @@ pub struct Mixed {
     floating: HashSet<WinId>,
 }
 
+impl Default for Mixed {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Mixed {
+    /// An empty Mixed workspace (BSP tiling for the tiled subset, nothing floating).
+    pub fn new() -> Self {
+        Self {
+            tiled: Tiled::with_strategy(TilingStrategy::Bsp),
+            floating: HashSet::new(),
+        }
+    }
+
     /// Re-absorb a snapshot: items marked [`Placement::Floating`] float, the rest tile.
     pub fn from_snapshot(snap: &LayoutSnapshot) -> Self {
         let floating: HashSet<WinId> = snap
