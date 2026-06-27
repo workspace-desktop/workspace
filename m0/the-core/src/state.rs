@@ -93,6 +93,10 @@ pub struct TheCore {
     pub pending_super_t_release: bool,
     /// Same swallow-the-release dance for `Super+Space` (summon the app launcher).
     pub pending_super_space_release: bool,
+    /// True after a left-press was consumed as a tab / detach-button click, so the
+    /// matching left-release is swallowed too (the client must not see a bare mouse-up
+    /// with no preceding mouse-down). See [`crate::input`].
+    pub pending_tab_release: bool,
     /// Handles to launcher processes we spawned, kept only so finished ones can be
     /// reaped (`try_wait`) at the next spawn — bounding zombies without blocking.
     /// See [`Self::spawn_launcher`].
@@ -201,6 +205,7 @@ impl TheCore {
             tab_detach_glyph: None,
             pending_super_t_release: false,
             pending_super_space_release: false,
+            pending_tab_release: false,
             launcher_children: Vec::new(),
             focused_layer: None,
             focus_before_layer: None,
