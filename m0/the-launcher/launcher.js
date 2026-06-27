@@ -46,11 +46,24 @@ function spawnOnCore(info) {
         if (!info.launch([], null)) throw new Error(`launch failed for ${info.get_id()}`);
         return;
     }
-    // Strip Exec field codes (%f %F %u %U %d %D %n %N %i %c %k %v %m); we pass no
-    // files. Protect an escaped literal percent (%%) first so e.g. `%%U` survives.
+    // Handle Exec field codes per the Desktop Entry spec. The file/URL ones
+    // (%f %F %u %U %d %D %n %N %v %m) we strip — we launch with no files. But
+    // %i %c %k must be EXPANDED, not dropped: %i → `--icon <icon>` (two args),
+    // %c → the app's display name, %k → the .desktop path. Shell-quote each value
+    // so shell_parse_argv re-splits them into the right argv. %% is a literal %.
+    const icon = info.get_icon();
+    const iconName =
+        icon instanceof Gio.ThemedIcon ? icon.get_names()[0]
+        : icon instanceof Gio.FileIcon ? icon.get_file().get_path()
+        : null;
+    const desktopPath = info instanceof Gio.DesktopAppInfo ? info.get_filename() : null;
+    const name = info.get_name();
     const stripped = cmd
         .replace(/%%/g, '\x00')
-        .replace(/%[fFuUdDnNickvm]/g, '')
+        .replace(/%i/g, iconName ? `--icon ${GLib.shell_quote(iconName)}` : '')
+        .replace(/%c/g, name ? GLib.shell_quote(name) : '')
+        .replace(/%k/g, desktopPath ? GLib.shell_quote(desktopPath) : '')
+        .replace(/%[fFuUdDnNvm]/g, '')
         .replace(/\x00/g, '%')
         .trim();
     const [ok, argv] = GLib.shell_parse_argv(stripped);
