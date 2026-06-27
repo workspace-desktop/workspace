@@ -214,6 +214,10 @@ impl TheCore {
         self.cancel_pointer_grab();
         self.with_layout(|layout, space, area| layout.toggle_float(space, area, &window));
         self.with_layout(|layout, space, area| layout.arrange(space, area));
+        // Raise the just-toggled (still-focused) window to the top. arrange re-raises
+        // all floats, so without this a freshly-floated window could sit under an
+        // older overlapping float and be hidden.
+        self.space.raise_element(&window, true);
         self.queue_redraw();
         self.refresh_pointer_focus();
     }
