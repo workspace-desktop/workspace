@@ -1255,6 +1255,9 @@ impl Layout for Tiled {
                 .map(|idx| (bar.node, idx, bar.tabs[idx].win))
         })?;
         self.tree.set_active(node, idx);
+        // The activated tab is now the focused leaf: the next `map_new` should
+        // split beside it, not beside whatever was remembered before the click.
+        self.last_focus = Some(win);
         Some(win)
     }
 
@@ -2272,6 +2275,8 @@ mod tests {
         ));
         assert_eq!(t.click_tab(p), Some(1), "win1 tab hit → win1 now active");
         assert_eq!(t.compute(a).last().unwrap().0, 1, "win1 now active/on top");
+        // The clicked tab becomes the focused leaf, so a later split lands beside it.
+        assert_eq!(t.last_focus, Some(1), "click_tab updates last_focus");
         // A click outside any tab strip is not a hit.
         assert_eq!(t.click_tab(Point::from((10.0, 700.0))), None);
     }
