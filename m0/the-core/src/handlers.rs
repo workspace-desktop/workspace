@@ -460,25 +460,26 @@ impl TheCore {
             topmost
         });
 
-        if target == self.focused_layer {
-            // The focus-owning layer hasn't changed: don't touch focus (the user may
-            // have moved it to a window in the meantime).
+        let keyboard = self.seat.get_keyboard().unwrap();
+        if target == self.focused_layer && keyboard.current_focus() == target {
+            // Owner unchanged and it still holds keyboard focus: nothing to do.
             return;
         }
 
-        let keyboard = self.seat.get_keyboard().unwrap();
         let prev = self.focused_layer.take();
         self.focused_layer = target.clone();
 
         match target {
             Some(layer) => {
                 if prev.is_none() {
-                    // window -> layer: remember the window to return to, and deactivate
-                    // every window so none still renders as active under the launcher
-                    // (set_focus alone doesn't touch xdg_toplevel.activated).
+                    // window -> layer: remember the window to return to.
                     self.focus_before_layer = keyboard.current_focus();
-                    self.set_window_activation(None);
                 }
+                // A keyboard-interactive layer (the launcher) owns focus: it is modal,
+                // so deactivate every window (none should still render as active) and
+                // reclaim focus even if some other path moved it away while the layer
+                // stayed mapped (set_focus alone doesn't touch xdg_toplevel.activated).
+                self.set_window_activation(None);
                 keyboard.set_focus(self, Some(layer), SERIAL_COUNTER.next_serial());
             }
             None => {
