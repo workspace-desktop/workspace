@@ -25,10 +25,15 @@ pub fn render_app_icon(app_id: &str, size: u16) -> Option<Vec<u8>> {
     let mut target = Pixmap::new(size as u32, size as u32)?;
     let dim = size as f32;
 
-    if path
+    // Icon themes ship SVG or PNG (the Icon Theme spec also allows legacy XPM, which
+    // is effectively extinct and which we don't decode). Dispatch on the extension so
+    // an unsupported format is an explicit "no icon" rather than a silent PNG-decode
+    // failure on a file that wasn't a PNG in the first place.
+    let ext = path
         .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
-    {
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "svg" || ext == "svgz" {
         let tree = usvg::Tree::from_data(&data, &usvg::Options::default()).ok()?;
         let s = tree.size();
         let scale = dim / s.width().max(s.height());
@@ -36,7 +41,7 @@ pub fn render_app_icon(app_id: &str, size: u16) -> Option<Vec<u8>> {
         let ty = (dim - s.height() * scale) / 2.0;
         let transform = Transform::from_scale(scale, scale).post_translate(tx, ty);
         resvg::render(&tree, transform, &mut target.as_mut());
-    } else {
+    } else if ext == "png" {
         let src = Pixmap::decode_png(&data).ok()?;
         let (sw, sh) = (src.width() as f32, src.height() as f32);
         let scale = (dim / sw).min(dim / sh);
@@ -50,6 +55,8 @@ pub fn render_app_icon(app_id: &str, size: u16) -> Option<Vec<u8>> {
         target
             .as_mut()
             .draw_pixmap(0, 0, src.as_ref(), &paint, transform, None);
+    } else {
+        return None; // unsupported icon format (e.g. XPM)
     }
 
     // tiny_skia stores premultiplied RGBA — exactly what the overlay wants.

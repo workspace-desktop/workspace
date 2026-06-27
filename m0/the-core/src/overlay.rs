@@ -160,9 +160,10 @@ pub struct TabChromeCache {
     labels: LabelCache,
     /// The shared "×" detach glyph (same for every tab; built once).
     detach_glyph: Option<MemoryRenderBuffer>,
-    /// Per-window app icon: the `app_id` it was decoded for, and the buffer (`None` =
-    /// no icon found, cached so we don't re-resolve the icon theme every frame).
-    icons: HashMap<WinId, (String, Option<MemoryRenderBuffer>)>,
+    /// Per-window app icon: the `app_id` AND pixel size it was decoded for, and the
+    /// buffer (`None` = no icon found, cached so we don't re-resolve the icon theme
+    /// every frame). The size is part of the key so a tab-height change re-decodes.
+    icons: HashMap<WinId, (String, i32, Option<MemoryRenderBuffer>)>,
 }
 
 /// Wrap a cached buffer as a Memory overlay element at a logical location.
@@ -230,9 +231,11 @@ where
             let reserved = if button.is_some() { TAB_DETACH_W } else { 0 };
             let icon_size = (seg_h - TAB_ICON_INSET).max(1);
 
-            // (Re)decode this window's app icon when its app_id changes.
+            // (Re)decode this window's app icon when its app_id OR the icon size
+            // (derived from the tab height) changes.
             let app_id = app_ids.get(&tab.win).cloned().unwrap_or_default();
-            if !matches!(cache.icons.get(&tab.win), Some((a, _)) if a == &app_id) {
+            if !matches!(cache.icons.get(&tab.win), Some((a, sz, _)) if a == &app_id && *sz == icon_size)
+            {
                 let buf = (!app_id.is_empty())
                     .then(|| crate::icons::render_app_icon(&app_id, icon_size as u16))
                     .flatten()
@@ -246,12 +249,12 @@ where
                             None,
                         )
                     });
-                cache.icons.insert(tab.win, (app_id, buf));
+                cache.icons.insert(tab.win, (app_id, icon_size, buf));
             }
 
             // The icon is shown only if it decoded AND the segment still leaves a
             // readable label after it. Compute the resulting label box either way.
-            let has_icon = matches!(cache.icons.get(&tab.win), Some((_, Some(_))));
+            let has_icon = matches!(cache.icons.get(&tab.win), Some((_, _, Some(_))));
             let icon_advance = TAB_ICON_PAD + icon_size + TAB_ICON_GAP;
             let label_right = tab.rect.loc.x + tab.rect.size.w - reserved - TAB_LABEL_PAD;
             let label_left_with_icon = tab.rect.loc.x + icon_advance;
@@ -266,7 +269,7 @@ where
 
             // --- icon ---
             if show_icon {
-                if let Some((_, Some(buffer))) = cache.icons.get(&tab.win) {
+                if let Some((_, _, Some(buffer))) = cache.icons.get(&tab.win) {
                     let iy = tab.rect.loc.y + (seg_h - icon_size) / 2;
                     let loc = Point::from((tab.rect.loc.x + TAB_ICON_PAD, iy));
                     if let Some(e) = mem_element(renderer, buffer, loc, sscale) {
