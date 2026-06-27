@@ -2,7 +2,9 @@
 name = "the-core"
 version = "0.0.0"
 edition = "2021"
-rust-version = "1.85"
+# Raised from 1.85 for the icon-rendering deps (resvg/usvg want >=1.87). The dev
+# toolchain is well ahead of this.
+rust-version = "1.88"
 publish = false
 # The crate ships two binaries (the-core, bus-probe); make `cargo run` (used by
 # dev-supervisor.sh) unambiguously launch the compositor.
@@ -40,6 +42,8 @@ bitflags = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 cosmic-text = "0.17"
+freedesktop-icons = "0.4.0"
+resvg = "0.47.0"
 
 [features]
 # Enable for headless/CI logic tests (DummyRenderer + virtual Output), no GPU.

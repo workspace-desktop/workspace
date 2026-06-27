@@ -17,6 +17,7 @@
 pub mod bus;
 pub mod grabs;
 pub mod handlers;
+pub mod icons;
 pub mod input;
 pub mod layout;
 pub mod overlay;
