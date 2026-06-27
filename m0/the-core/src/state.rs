@@ -90,9 +90,11 @@ pub struct TheCore {
     /// reaped (`try_wait`) at the next spawn — bounding zombies without blocking.
     /// See [`Self::spawn_launcher`].
     pub launcher_children: Vec<std::process::Child>,
-    /// Whether a keyboard-interactive layer surface (e.g. the launcher) currently
-    /// owns keyboard focus. Used so the pre-layer window focus is saved exactly once.
-    pub has_layer_focus: bool,
+    /// The keyboard-interactive layer surface we currently treat as the keyboard-focus
+    /// owner (e.g. the launcher), if any. Tracked so focus is only (re)assigned when
+    /// the *owning layer* changes, never re-grabbed out from under a focus the user
+    /// moved elsewhere. See [`TheCore::refresh_layer_keyboard_focus`].
+    pub focused_layer: Option<WlSurface>,
     /// Keyboard focus to restore (the window that had it) once the last interactive
     /// layer surface goes away. See [`TheCore::refresh_layer_keyboard_focus`].
     pub focus_before_layer: Option<WlSurface>,
@@ -190,7 +192,7 @@ impl TheCore {
             pending_super_t_release: false,
             pending_super_space_release: false,
             launcher_children: Vec::new(),
-            has_layer_focus: false,
+            focused_layer: None,
             focus_before_layer: None,
             loop_handle,
             winit_redraw: None,

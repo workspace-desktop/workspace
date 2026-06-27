@@ -429,21 +429,21 @@ impl TheCore {
         self.refresh_layer_keyboard_focus();
     }
 
-    /// Re-derive keyboard focus from the layer stack. Declarative on purpose: rather
-    /// than track a single "focused layer" by hand (which loses LIFO order when
-    /// interactive layers overlap, and misses null-buffer unmaps), we recompute the
-    /// target every time the layer stack changes (map, unmap, destroy):
+    /// Re-derive keyboard focus from the layer stack whenever it changes (map, unmap,
+    /// destroy). The focus "owner" is the topmost layer that is **mapped, visible
+    /// (has a committed buffer), and keyboard-interactive** — topmost-first so LIFO
+    /// holds (closing the front launcher returns focus to one still behind it), and
+    /// the buffer check ignores null-buffer (unmapped) surfaces.
     ///
-    /// - The topmost layer that is **mapped, visible (has a buffer), and
-    ///   keyboard-interactive** takes keyboard focus. Topmost-first gives correct
-    ///   LIFO: closing the front launcher returns focus to one still behind it.
-    /// - If no such layer exists, focus returns to the window that had it before the
-    ///   first interactive layer appeared (`focus_before_layer`) — but only if that
-    ///   window is still alive and mapped on the active workspace; otherwise `None`.
-    ///
-    /// `has_layer_focus` tracks whether a layer currently owns focus, so the saved
-    /// window is captured exactly once (on the window→layer transition) and not
-    /// clobbered by every subsequent layer commit.
+    /// We only move keyboard focus when that owner *changes*, tracked in
+    /// `focused_layer`. That keeps two things correct at once:
+    /// - We never re-grab focus that the user deliberately moved elsewhere (clicking a
+    ///   window, switching workspace) while an interactive layer stayed up — the owner
+    ///   is unchanged, so we leave focus alone.
+    /// - When the owning layer disappears we restore the window saved on the
+    ///   window→layer transition, but ONLY if the keyboard was still on that layer
+    ///   (or already cleared). If the user had moved focus to another window, we
+    ///   respect that and just drop the saved state.
     fn refresh_layer_keyboard_focus(&mut self) {
         let target = self.space.outputs().find_map(|output| {
             let map = layer_map_for_output(output);
@@ -460,37 +460,44 @@ impl TheCore {
             topmost
         });
 
+        if target == self.focused_layer {
+            // The focus-owning layer hasn't changed: don't touch focus (the user may
+            // have moved it to a window in the meantime).
+            return;
+        }
+
         let keyboard = self.seat.get_keyboard().unwrap();
+        let prev = self.focused_layer.take();
+        self.focused_layer = target.clone();
+
         match target {
-            Some(surface) => {
-                if keyboard.current_focus().as_ref() != Some(&surface) {
-                    if !self.has_layer_focus {
-                        // window -> layer: remember the window to return to later, and
-                        // deactivate every window — a layer (the launcher) owns focus
-                        // now, so no toplevel should still render as active.
-                        // (`set_focus` alone doesn't touch xdg_toplevel.activated.)
-                        self.focus_before_layer = keyboard.current_focus();
-                        self.has_layer_focus = true;
-                        self.set_window_activation(None);
-                    }
-                    keyboard.set_focus(self, Some(surface), SERIAL_COUNTER.next_serial());
+            Some(layer) => {
+                if prev.is_none() {
+                    // window -> layer: remember the window to return to, and deactivate
+                    // every window so none still renders as active under the launcher
+                    // (set_focus alone doesn't touch xdg_toplevel.activated).
+                    self.focus_before_layer = keyboard.current_focus();
+                    self.set_window_activation(None);
                 }
+                keyboard.set_focus(self, Some(layer), SERIAL_COUNTER.next_serial());
             }
             None => {
-                if self.has_layer_focus {
-                    // last interactive layer went away: restore the saved window.
-                    self.has_layer_focus = false;
-                    let prev = self.focus_before_layer.take();
-                    let restore = prev.filter(|s| {
+                // The owning layer went away. Restore the saved window only if the
+                // keyboard was still on that layer (or smithay already cleared it on
+                // destroy); if the user moved focus to another surface, leave it.
+                let current = keyboard.current_focus();
+                if current.is_none() || current == prev {
+                    let restore = self.focus_before_layer.take().filter(|s| {
                         s.alive()
                             && self
                                 .space
                                 .elements()
                                 .any(|w| w.toplevel().is_some_and(|t| t.wl_surface() == s))
                     });
-                    // Re-activate the restored window (and deactivate the rest).
                     self.set_window_activation(restore.as_ref());
                     keyboard.set_focus(self, restore, SERIAL_COUNTER.next_serial());
+                } else {
+                    self.focus_before_layer = None;
                 }
             }
         }
