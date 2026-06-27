@@ -23,7 +23,7 @@ use smithay::{
             Client, Resource,
         },
     },
-    utils::{Logical, Rectangle, Serial},
+    utils::{IsAlive, Logical, Rectangle, Serial, SERIAL_COUNTER},
     wayland::{
         buffer::BufferHandler,
         compositor::{
@@ -373,6 +373,15 @@ impl WlrLayerShellHandler for TheCore {
         }) {
             map.unmap_layer(&layer);
         }
+        // If the surface that went away was the keyboard-focused layer (the launcher
+        // closing, e.g. via Esc or after launching), return keyboard focus to the
+        // window that had it before — filtered to one that's still alive.
+        if self.kbd_focus_layer.as_ref() == Some(surface.wl_surface()) {
+            self.kbd_focus_layer = None;
+            let restore = self.focus_before_layer.take().filter(|s| s.alive());
+            let keyboard = self.seat.get_keyboard().unwrap();
+            keyboard.set_focus(self, restore, SERIAL_COUNTER.next_serial());
+        }
         // An anchored surface went away: repaint to fill where it was.
         self.queue_redraw();
     }
@@ -412,10 +421,25 @@ impl TheCore {
                 .unwrap()
                 .initial_configure_sent
         });
+        let mut grant_kbd_focus = false;
         if !initial_configure_sent {
             if let Some(layer) = map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL) {
                 layer.layer_surface().send_configure();
+                // A keyboard-interactive layer surface (the launcher) gets keyboard
+                // focus on first map so it can be driven AND dismissed (Esc) by the
+                // keyboard. Surfaces with KeyboardInteractivity::None (the bar) don't.
+                grant_kbd_focus = layer.can_receive_keyboard_focus();
             }
+        }
+        drop(map);
+
+        if grant_kbd_focus {
+            let keyboard = self.seat.get_keyboard().unwrap();
+            // Remember the window that had focus so we can restore it when this layer
+            // surface unmaps (see `layer_destroyed`).
+            self.focus_before_layer = keyboard.current_focus();
+            self.kbd_focus_layer = Some(surface.clone());
+            keyboard.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());
         }
     }
 }

@@ -31,6 +31,25 @@ function classify(commandline) {
     return 'native';
 }
 
+// Launch a .desktop app by spawning its Exec line DIRECTLY, inheriting this
+// process's environment (hence the Core's WAYLAND_DISPLAY). We deliberately avoid
+// Gio.AppInfo.launch(): for DBus-activatable apps it hands the launch to the host
+// session bus / systemd, which starts them with the HOST's WAYLAND_DISPLAY — so
+// they'd open on the host compositor instead of inside the Core. Throws on a bad
+// Exec line or a spawn failure, so the caller keeps the UI open and logs it.
+function spawnOnCore(info) {
+    const cmd = info.get_commandline();
+    if (!cmd) throw new Error(`no Exec line for ${info.get_id()}`);
+    // Strip Exec field codes (%f %F %u %U %d %D %n %N %i %c %k %v %m); we pass no
+    // files. shell_parse_argv then splits the remainder into argv.
+    const stripped = cmd.replace(/%[fFuUdDnNickvm]/g, '').trim();
+    const [ok, argv] = GLib.shell_parse_argv(stripped);
+    if (!ok || argv.length === 0) throw new Error(`unparseable Exec: ${cmd}`);
+    // envp = null inherits our environment (the Core's socket); SEARCH_PATH resolves
+    // bare program names. spawn_async throws if the program can't be started.
+    GLib.spawn_async(null, argv, null, GLib.SpawnFlags.SEARCH_PATH, null);
+}
+
 // All XDG-visible apps (native + Flatpak + Snap), filtered to the ones meant to be
 // shown, then AppImages in ~/Applications. Returns [{ name, kind, launch() }].
 function discoverApps() {
@@ -42,7 +61,7 @@ function discoverApps() {
         apps.push({
             name: info.get_name() || info.get_id(),
             kind: classify(cmd),
-            launch: () => info.launch([], null),
+            launch: () => spawnOnCore(info),
         });
     }
 
