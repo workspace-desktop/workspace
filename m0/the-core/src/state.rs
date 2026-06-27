@@ -426,6 +426,22 @@ impl TheCore {
             )
             .into()
         });
+        // Pre-flight the path: because we background the launcher via `sh` (below),
+        // a missing / non-executable / bad `$THESHELL_LAUNCHER` would only surface in
+        // the detached child's exit status, which we drop — Super+Space would do
+        // nothing, silently. Check existence + an exec bit here so the Core logs it.
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::metadata(&script) {
+            Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {}
+            Ok(_) => {
+                tracing::warn!(?script, "launcher is not an executable file; not spawning");
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(?script, error = %e, "launcher not found; not spawning");
+                return;
+            }
+        }
         // Background the launcher inside `sh` (`"$0" &`) so sh exits immediately and
         // the launcher is reparented to init — no zombie for the single-threaded
         // Core to reap. `wait()` only reaps the short-lived `sh`, which returns the
