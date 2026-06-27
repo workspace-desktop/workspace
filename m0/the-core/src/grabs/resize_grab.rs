@@ -165,9 +165,10 @@ impl PointerGrab<TheCore> for ResizeSurfaceGrab {
     ) {
         handle.button(data, event);
 
-        // BTN_LEFT from linux/input-event-codes.h.
-        const BTN_LEFT: u32 = 0x110;
-        if !handle.current_pressed().contains(&BTN_LEFT) {
+        // End when the button that STARTED the resize is released (left for a CSD-edge
+        // drag, right for the Super+right-drag shortcut) — not a hardcoded left, or a
+        // resize started with right would linger until an unrelated left release.
+        if !handle.current_pressed().contains(&self.start_data.button) {
             // No more buttons are pressed, release the grab. The resize teardown
             // (clear Resizing, send the final configure, record WaitingForLastCommit)
             // lives in `unset` so it runs here AND when the grab is cancelled
