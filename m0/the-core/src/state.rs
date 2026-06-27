@@ -429,10 +429,36 @@ impl TheCore {
         f(layout, space, area)
     }
 
-    /// Spawn the GJS app launcher pointed at this Core's own Wayland socket. Bound
-    /// to `Super+Space` (see [`crate::input`]). It runs as a separate process
-    /// (component isolation — a crash there can't take the Core down). Path comes
-    /// from `$THESHELL_LAUNCHER`, else the in-tree dev script.
+    /// Show/hide the app launcher (bound to `Super+Space`; see [`crate::input`]).
+    ///
+    /// The Core pre-warms one launcher at startup ([`Self::spawn_launcher`] with
+    /// `hidden = true`), so the costly gjs/GTK/app-discovery work happens once. This
+    /// just signals the resident process to toggle its window, which is instant. If
+    /// no launcher is running (it crashed, or pre-warm failed), spawn one visible.
+    pub fn toggle_launcher(&mut self) {
+        self.reap_launchers();
+        match self.launcher_children.first() {
+            Some(child) => {
+                // SIGUSR1 toggles the resident launcher's window. Shell out to `kill`
+                // (no unsafe, no extra dep); `status()` reaps the short-lived `kill`.
+                let pid = child.id();
+                if let Err(e) = std::process::Command::new("kill")
+                    .arg("-USR1")
+                    .arg(pid.to_string())
+                    .status()
+                {
+                    tracing::warn!(error = %e, "failed to signal the launcher");
+                }
+            }
+            None => self.spawn_launcher(false), // none running: spawn one, shown
+        }
+    }
+
+    /// Spawn the GJS app launcher pointed at this Core's own Wayland socket. It runs
+    /// as a separate process (component isolation — a crash there can't take the Core
+    /// down). Path comes from `$THESHELL_LAUNCHER`, else the in-tree dev script. With
+    /// `hidden`, it starts without showing a window (pre-warm); otherwise it shows
+    /// immediately. Prefer [`Self::toggle_launcher`] for the keybind.
     ///
     /// Failure surfacing (no failure should be silent):
     /// - **Bad path** (missing / not executable / bad `$THESHELL_LAUNCHER`): a
@@ -450,12 +476,12 @@ impl TheCore {
     /// promptly, not deferred) and at the next spawn as a backstop. So no zombie
     /// accumulates and the Core never blocks. The vec is bounded by the number of
     /// launchers running at once (normally one).
-    pub fn spawn_launcher(&mut self) {
+    pub fn spawn_launcher(&mut self, hidden: bool) {
         self.reap_launchers(); // clear any finished prior launcher first
         if !self.launcher_children.is_empty() {
-            // A launcher is already open — don't stack a second one (which would map
-            // overlapping surfaces and scramble the saved keyboard focus). The open
-            // one already holds keyboard focus; Esc dismisses it.
+            // A launcher is already running (pre-warmed or open) — don't stack a
+            // second one. Toggling visibility of the existing one is handled by
+            // [`Self::toggle_launcher`] via SIGUSR1.
             return;
         }
 
@@ -483,11 +509,14 @@ impl TheCore {
         // Spawn the launcher directly (no `sh` wrapper) with inherited stdio, so an
         // exec failure surfaces as `Err` here and any runtime error prints to the
         // Core's terminal. CORE_WAYLAND_DISPLAY steers it at the Core's socket (not
-        // the host's ambient WAYLAND_DISPLAY).
-        match std::process::Command::new(&script)
-            .env("CORE_WAYLAND_DISPLAY", &self.socket_name)
-            .spawn()
-        {
+        // the host's ambient WAYLAND_DISPLAY). `--start-hidden` pre-warms it without
+        // showing a window (toggled later via SIGUSR1; see [`Self::toggle_launcher`]).
+        let mut command = std::process::Command::new(&script);
+        command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
+        if hidden {
+            command.arg("--start-hidden");
+        }
+        match command.spawn() {
             Ok(child) => {
                 self.launcher_children.push(child);
                 // Poll once shortly after spawning so a launcher that dies on startup
