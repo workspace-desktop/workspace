@@ -208,6 +208,10 @@ impl TheCore {
         else {
             return;
         };
+        // Cancel any in-flight drag first: a live DragTileGrab/MoveSurfaceGrab would
+        // keep acting on the window's OLD role (re-tiling a just-floated window, or
+        // re-mapping a just-tiled one), same as set_workspace_layout does.
+        self.cancel_pointer_grab();
         self.with_layout(|layout, space, area| layout.toggle_float(space, area, &window));
         self.with_layout(|layout, space, area| layout.arrange(space, area));
         self.queue_redraw();
