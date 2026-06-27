@@ -138,16 +138,11 @@ impl TheCore {
                         }
                         self.queue_redraw();
                         self.refresh_pointer_focus();
-                        pointer.button(
-                            self,
-                            &ButtonEvent {
-                                button,
-                                state: button_state,
-                                serial,
-                                time: event.time_msec(),
-                            },
-                        );
-                        pointer.frame(self);
+                        // The press landed on compositor chrome (a tab / its detach
+                        // button), so it's consumed here — do NOT forward it to the
+                        // client. Otherwise, after a detach re-tiles the window under
+                        // the cursor, the app would receive a real mouse-down (stray
+                        // click / drag / text selection).
                         return;
                     }
 

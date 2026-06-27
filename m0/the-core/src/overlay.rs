@@ -177,10 +177,10 @@ where
     for bar in bars {
         for tab in &bar.tabs {
             let seg_h = tab.rect.size.h;
-            // Reserve room for the detach button only when the segment is wide enough
-            // to also show some label (matches `Layout::tab_detach`'s hit-test).
-            let has_button = tab.rect.size.w > TAB_DETACH_W + TAB_LABEL_PAD;
-            let reserved = if has_button { TAB_DETACH_W } else { 0 };
+            // The detach button rect (or None if the segment is too narrow) — the same
+            // source of truth `Layout::tab_detach` hit-tests, so drawn == clickable.
+            let button = crate::layout::tab_detach_button(tab.rect);
+            let reserved = if button.is_some() { TAB_DETACH_W } else { 0 };
             let label_w = tab.rect.size.w - TAB_LABEL_PAD * 2 - reserved;
             if label_w > 0 && seg_h > 0 {
                 let title = titles.get(&tab.win).cloned().unwrap_or_default();
@@ -226,8 +226,9 @@ where
                 }
             }
 
-            // Detach "×" button (same glyph for every tab; rasterized once).
-            if has_button {
+            // Detach "×" button (same glyph for every tab; rasterized once), drawn at
+            // the shared button rect so it lines up exactly with the hit-test.
+            if let Some(brect) = button {
                 if detach_glyph.is_none() {
                     let rgba = text.rasterize(
                         "×",
@@ -247,9 +248,7 @@ where
                     ));
                 }
                 if let Some(glyph) = detach_glyph.as_ref() {
-                    let bx = tab.rect.loc.x + tab.rect.size.w - TAB_DETACH_W;
-                    let loc = Point::<i32, Logical>::from((bx, tab.rect.loc.y))
-                        .to_physical_precise_round(sscale);
+                    let loc = brect.loc.to_physical_precise_round(sscale);
                     if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
                         renderer,
                         loc,

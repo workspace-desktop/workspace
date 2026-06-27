@@ -138,9 +138,25 @@ pub struct Gutter {
 }
 
 /// Width (px) of the detach ("pop out of the stack") button at the right of each tab
-/// segment. Shared by the renderer ([`crate::overlay`]) and the hit-test
-/// ([`Layout::tab_detach`]) so the drawn button and its click target line up.
+/// segment.
 pub const TAB_DETACH_W: i32 = 22;
+/// Minimum label room (px) a segment must have IN ADDITION to the button before the
+/// button is shown — otherwise a narrow tab would be almost all button.
+const TAB_DETACH_MIN_LABEL: i32 = 10;
+
+/// The detach-button rect within a tab `seg`, or `None` if the segment is too narrow
+/// to show one. The single source of truth shared by the renderer
+/// ([`crate::overlay`]) and the hit-test ([`Layout::tab_detach`]) so the drawn button
+/// and its click target always coincide (no invisible hitbox, no undrawn target).
+pub fn tab_detach_button(seg: Rectangle<i32, Logical>) -> Option<Rectangle<i32, Logical>> {
+    if seg.size.w <= TAB_DETACH_W + TAB_DETACH_MIN_LABEL {
+        return None;
+    }
+    Some(Rectangle::new(
+        (seg.loc.x + seg.size.w - TAB_DETACH_W, seg.loc.y).into(),
+        (TAB_DETACH_W, seg.size.h).into(),
+    ))
+}
 
 /// A stack's tab strip (drawn as chrome + hit-tested for tab clicks).
 #[derive(Clone, Debug)]

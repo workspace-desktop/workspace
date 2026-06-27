@@ -1299,17 +1299,13 @@ impl Layout for Tiled {
 
     fn tab_detach(&mut self, pos: Point<f64, Logical>) -> Option<WinId> {
         let p: Point<i32, Logical> = pos.to_i32_round();
-        // The detach button is the right TAB_DETACH_W px of a segment, shown only when
-        // the segment is wide enough to also fit a label (matches the renderer).
+        // The button rect comes from the shared `tab_detach_button` so the hit target
+        // exactly matches what the renderer draws (no invisible hitbox).
         let win = self.tabs.iter().find_map(|bar| {
             bar.tabs.iter().find_map(|t| {
-                if t.rect.size.w <= super::TAB_DETACH_W {
-                    return None;
-                }
-                let bx0 = t.rect.loc.x + t.rect.size.w - super::TAB_DETACH_W;
-                let in_x = p.x >= bx0 && p.x < t.rect.loc.x + t.rect.size.w;
-                let in_y = p.y >= t.rect.loc.y && p.y < t.rect.loc.y + t.rect.size.h;
-                (in_x && in_y).then_some(t.win)
+                super::tab_detach_button(t.rect)
+                    .filter(|btn| btn.contains(p))
+                    .map(|_| t.win)
             })
         })?;
         self.tree.detach(win);
