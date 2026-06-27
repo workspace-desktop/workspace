@@ -4,7 +4,7 @@
 //! sub-milestones extend this file with the `wlr-layer-shell` handler.
 
 use smithay::{
-    backend::renderer::utils::on_commit_buffer_handler,
+    backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
     delegate_compositor, delegate_data_device, delegate_layer_shell, delegate_output,
     delegate_seat, delegate_shm, delegate_xdg_shell,
     desktop::{
@@ -23,7 +23,7 @@ use smithay::{
             Client, Resource,
         },
     },
-    utils::{Logical, Rectangle, Serial},
+    utils::{IsAlive, Logical, Rectangle, Serial, SERIAL_COUNTER},
     wayland::{
         buffer::BufferHandler,
         compositor::{
@@ -373,6 +373,10 @@ impl WlrLayerShellHandler for TheCore {
         }) {
             map.unmap_layer(&layer);
         }
+        // The set of mapped layers changed: re-derive keyboard focus (the launcher
+        // closing via Esc/launch returns focus to the window, or to another still-up
+        // keyboard-interactive layer).
+        self.refresh_layer_keyboard_focus();
         // An anchored surface went away: repaint to fill where it was.
         self.queue_redraw();
     }
@@ -415,6 +419,103 @@ impl TheCore {
         if !initial_configure_sent {
             if let Some(layer) = map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL) {
                 layer.layer_surface().send_configure();
+            }
+        }
+        drop(map);
+
+        // This commit may have mapped (attached a buffer to) a keyboard-interactive
+        // layer surface like the launcher, or unmapped one (null buffer). Re-derive
+        // keyboard focus from the current layer stack either way.
+        self.refresh_layer_keyboard_focus();
+    }
+
+    /// Re-derive keyboard focus from the layer stack whenever it changes (map, unmap,
+    /// destroy). The focus "owner" is the topmost layer that is **mapped, visible
+    /// (has a committed buffer), and keyboard-interactive** — topmost-first so LIFO
+    /// holds (closing the front launcher returns focus to one still behind it), and
+    /// the buffer check ignores null-buffer (unmapped) surfaces.
+    ///
+    /// We only move keyboard focus when that owner *changes*, tracked in
+    /// `focused_layer`. That keeps two things correct at once:
+    /// - We never re-grab focus that the user deliberately moved elsewhere (clicking a
+    ///   window, switching workspace) while an interactive layer stayed up — the owner
+    ///   is unchanged, so we leave focus alone.
+    /// - When the owning layer disappears we restore the window saved on the
+    ///   window→layer transition, but ONLY if the keyboard was still on that layer
+    ///   (or already cleared). If the user had moved focus to another window, we
+    ///   respect that and just drop the saved state.
+    fn refresh_layer_keyboard_focus(&mut self) {
+        let target = self.space.outputs().find_map(|output| {
+            let map = layer_map_for_output(output);
+            // `layers()` is bottom-to-top, so `rfind` gives the topmost match. Bind
+            // the result so the borrowing iterator drops before `map`.
+            let topmost = map
+                .layers()
+                .rfind(|l| {
+                    l.can_receive_keyboard_focus()
+                        && with_renderer_surface_state(l.wl_surface(), |s| s.buffer().is_some())
+                            .unwrap_or(false)
+                })
+                .map(|l| l.wl_surface().clone());
+            topmost
+        });
+
+        let keyboard = self.seat.get_keyboard().unwrap();
+        if target == self.focused_layer && keyboard.current_focus() == target {
+            // Owner unchanged and it still holds keyboard focus: nothing to do.
+            return;
+        }
+
+        let prev = self.focused_layer.take();
+        self.focused_layer = target.clone();
+
+        match target {
+            Some(layer) => {
+                if prev.is_none() {
+                    // window -> layer: remember the window to return to.
+                    self.focus_before_layer = keyboard.current_focus();
+                }
+                // A keyboard-interactive layer (the launcher) owns focus: it is modal,
+                // so deactivate every window (none should still render as active) and
+                // reclaim focus even if some other path moved it away while the layer
+                // stayed mapped (set_focus alone doesn't touch xdg_toplevel.activated).
+                self.set_window_activation(None);
+                keyboard.set_focus(self, Some(layer), SERIAL_COUNTER.next_serial());
+            }
+            None => {
+                // The owning layer went away. Restore the saved window only if the
+                // keyboard was still on that layer (or smithay already cleared it on
+                // destroy); if the user moved focus to another surface, leave it.
+                let current = keyboard.current_focus();
+                if current.is_none() || current == prev {
+                    let restore = self.focus_before_layer.take().filter(|s| {
+                        s.alive()
+                            && self
+                                .space
+                                .elements()
+                                .any(|w| w.toplevel().is_some_and(|t| t.wl_surface() == s))
+                    });
+                    self.set_window_activation(restore.as_ref());
+                    keyboard.set_focus(self, restore, SERIAL_COUNTER.next_serial());
+                } else {
+                    self.focus_before_layer = None;
+                }
+            }
+        }
+    }
+
+    /// Set `xdg_toplevel.activated` on every mapped window: `true` only for the one
+    /// whose surface is `active` (or none if `None`), and push the configure. Keeps
+    /// activation in step with keyboard focus when it moves to/from a layer surface,
+    /// matching the window-focus paths in `input.rs` / `workspace.rs`.
+    fn set_window_activation(&mut self, active: Option<&WlSurface>) {
+        for window in self.space.elements() {
+            let is_active = window
+                .toplevel()
+                .is_some_and(|t| Some(t.wl_surface()) == active);
+            window.set_activated(is_active);
+            if let Some(toplevel) = window.toplevel() {
+                toplevel.send_pending_configure();
             }
         }
     }

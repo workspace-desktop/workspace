@@ -31,6 +31,48 @@ function classify(commandline) {
     return 'native';
 }
 
+// Launch a .desktop app by spawning its Exec line DIRECTLY, inheriting this
+// process's environment (hence the Core's WAYLAND_DISPLAY). We deliberately avoid
+// Gio.AppInfo.launch(): for DBus-activatable apps it hands the launch to the host
+// session bus / systemd, which starts them with the HOST's WAYLAND_DISPLAY — so
+// they'd open on the host compositor instead of inside the Core. Throws on a bad
+// Exec line or a spawn failure, so the caller keeps the UI open and logs it.
+function spawnOnCore(info) {
+    const cmd = info.get_commandline();
+    // Some .desktop files (DBusActivatable=true) legitimately omit Exec. We can't
+    // spawn those directly, so fall back to Gio.AppInfo.launch() — they may open on
+    // the host session (DBus activation), but launching beats refusing to launch.
+    if (!cmd) {
+        if (!info.launch([], null)) throw new Error(`launch failed for ${info.get_id()}`);
+        return;
+    }
+    // Handle Exec field codes per the Desktop Entry spec. The file/URL ones
+    // (%f %F %u %U %d %D %n %N %v %m) we strip — we launch with no files. But
+    // %i %c %k must be EXPANDED, not dropped: %i → `--icon <icon>` (two args),
+    // %c → the app's display name, %k → the .desktop path. Shell-quote each value
+    // so shell_parse_argv re-splits them into the right argv. %% is a literal %.
+    const icon = info.get_icon();
+    const iconName =
+        icon instanceof Gio.ThemedIcon ? icon.get_names()[0]
+        : icon instanceof Gio.FileIcon ? icon.get_file().get_path()
+        : null;
+    const desktopPath = info instanceof Gio.DesktopAppInfo ? info.get_filename() : null;
+    const name = info.get_name();
+    const stripped = cmd
+        .replace(/%%/g, '\x00')
+        .replace(/%i/g, iconName ? `--icon ${GLib.shell_quote(iconName)}` : '')
+        .replace(/%c/g, name ? GLib.shell_quote(name) : '')
+        .replace(/%k/g, desktopPath ? GLib.shell_quote(desktopPath) : '')
+        .replace(/%[fFuUdDnNvm]/g, '')
+        .replace(/\x00/g, '%')
+        .trim();
+    const [ok, argv] = GLib.shell_parse_argv(stripped);
+    if (!ok || argv.length === 0) throw new Error(`unparseable Exec: ${cmd}`);
+    // envp = null inherits our environment (the Core's socket); SEARCH_PATH resolves
+    // bare program names. spawn_async throws if the program can't be started.
+    GLib.spawn_async(null, argv, null, GLib.SpawnFlags.SEARCH_PATH, null);
+}
+
 // All XDG-visible apps (native + Flatpak + Snap), filtered to the ones meant to be
 // shown, then AppImages in ~/Applications. Returns [{ name, kind, launch() }].
 function discoverApps() {
@@ -42,7 +84,7 @@ function discoverApps() {
         apps.push({
             name: info.get_name() || info.get_id(),
             kind: classify(cmd),
-            launch: () => info.launch([], null),
+            launch: () => spawnOnCore(info),
         });
     }
 

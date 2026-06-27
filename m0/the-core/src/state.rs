@@ -90,6 +90,14 @@ pub struct TheCore {
     /// reaped (`try_wait`) at the next spawn — bounding zombies without blocking.
     /// See [`Self::spawn_launcher`].
     pub launcher_children: Vec<std::process::Child>,
+    /// The keyboard-interactive layer surface we currently treat as the keyboard-focus
+    /// owner (e.g. the launcher), if any. Tracked so focus is only (re)assigned when
+    /// the *owning layer* changes, never re-grabbed out from under a focus the user
+    /// moved elsewhere. See [`TheCore::refresh_layer_keyboard_focus`].
+    pub focused_layer: Option<WlSurface>,
+    /// Keyboard focus to restore (the window that had it) once the last interactive
+    /// layer surface goes away. See [`TheCore::refresh_layer_keyboard_focus`].
+    pub focus_before_layer: Option<WlSurface>,
     /// Handle used to arm the one-shot redraw [`Timer`] from `commit()` (and the
     /// other damage sources) without re-entering the winit event source.
     pub loop_handle: LoopHandle<'static, CalloopData>,
@@ -184,6 +192,8 @@ impl TheCore {
             pending_super_t_release: false,
             pending_super_space_release: false,
             launcher_children: Vec::new(),
+            focused_layer: None,
+            focus_before_layer: None,
             loop_handle,
             winit_redraw: None,
             active_workspace: 0,
@@ -442,6 +452,12 @@ impl TheCore {
     /// launchers running at once (normally one).
     pub fn spawn_launcher(&mut self) {
         self.reap_launchers(); // clear any finished prior launcher first
+        if !self.launcher_children.is_empty() {
+            // A launcher is already open — don't stack a second one (which would map
+            // overlapping surfaces and scramble the saved keyboard focus). The open
+            // one already holds keyboard focus; Esc dismisses it.
+            return;
+        }
 
         let script = std::env::var_os("THESHELL_LAUNCHER").unwrap_or_else(|| {
             concat!(
