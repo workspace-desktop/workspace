@@ -437,24 +437,30 @@ impl TheCore {
     /// no launcher is running (it crashed, or pre-warm failed), spawn one visible.
     pub fn toggle_launcher(&mut self) {
         self.reap_launchers();
-        if let Some(child) = self.launcher_children.first() {
+        if let Some(pid) = self.launcher_children.first().map(|c| c.id()) {
             // SIGUSR1 toggles the resident launcher's window. Shell out to `kill` (no
             // unsafe, no extra dep); `status()` reaps the short-lived `kill`.
-            let pid = child.id();
-            let delivered = std::process::Command::new("kill")
+            match std::process::Command::new("kill")
                 .arg("-USR1")
                 .arg(pid.to_string())
                 .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if delivered {
-                return;
+            {
+                Ok(s) if s.success() => return, // toggled the resident launcher
+                Ok(_) => {
+                    // `kill` ran but failed: the pid is gone (the launcher exited
+                    // between the reap above and the signal). Reap removes the now-dead
+                    // child so the spawn guard below doesn't block the replacement.
+                    tracing::warn!(pid, "launcher SIGUSR1 not delivered (pid gone); respawning");
+                    self.reap_launchers();
+                }
+                Err(e) => {
+                    // Couldn't even run `kill`. The launcher may still be alive but is
+                    // unreachable; drop the handle so the toggle isn't wedged forever
+                    // (every press repeating the same failure) and spawn a fresh one.
+                    tracing::warn!(pid, error = %e, "failed to run kill; respawning the launcher");
+                    self.launcher_children.clear();
+                }
             }
-            // `kill` failed (non-zero exit or spawn error) — the launcher exited
-            // between the reap above and the signal, so the pid is gone. Drop the
-            // stale child (so the spawn guard doesn't block) and spawn a fresh one.
-            tracing::warn!(pid, "launcher SIGUSR1 not delivered; respawning");
-            self.reap_launchers();
         }
         // No launcher running (or the signal failed): spawn one, shown.
         self.spawn_launcher(false);
