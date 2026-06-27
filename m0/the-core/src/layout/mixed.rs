@@ -237,6 +237,9 @@ impl Layout for Mixed {
         let Some(id) = window_state(window).map(|s| s.id) else {
             return;
         };
+        // A manual toggle is a deliberate decision: mark it handled so the per-commit
+        // auto-float check never overrides it (e.g. a dialog the user tiled by hand).
+        self.auto_handled.insert(id);
         if self.floating.remove(&id) {
             // float -> tile: hand it back to the tiled layout, which inserts it into
             // the tree (and marks it Placement::Tiled). The next arrange sizes it.

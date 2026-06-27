@@ -422,6 +422,8 @@ impl TheCore {
         if transient_float {
             self.with_layout(|layout, space, area| layout.arrange(space, area));
             self.queue_redraw();
+            // The re-centre can move the dialog out from under the cursor too.
+            self.refresh_pointer_focus();
         }
     }
 
