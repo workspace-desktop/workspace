@@ -9,7 +9,7 @@
 //! renderer blends textures as premultiplied-alpha — straight alpha would give dark
 //! fringes on the glyph edges.
 
-use cosmic_text::{Attrs, Buffer, Color, FontSystem, Metrics, Shaping, SwashCache};
+use cosmic_text::{Align, Attrs, Buffer, Color, FontSystem, Metrics, Shaping, SwashCache};
 
 /// Owns the font system + glyph cache. One per compositor (fonts are loaded once).
 pub struct TextRenderer {
@@ -38,10 +38,10 @@ impl TextRenderer {
     }
 
     /// Rasterize `text` into a `width`×`height` premultiplied-RGBA8 buffer (bytes in
-    /// `R,G,B,A` order, i.e. DRM `Abgr8888`), left-aligned and vertically centred, in
-    /// `rgb`. The text is laid out on a single line (no wrapping) and clipped to
-    /// `width`. Returns `width*height*4` bytes (fully transparent where there is no
-    /// glyph coverage).
+    /// `R,G,B,A` order, i.e. DRM `Abgr8888`), vertically centred, in `rgb`. With
+    /// `center` the text is horizontally centred within `width`; otherwise it is
+    /// left-aligned on a single unwrapped line and clipped to `width`. Returns
+    /// `width*height*4` bytes (fully transparent where there is no glyph coverage).
     pub fn rasterize(
         &mut self,
         text: &str,
@@ -49,6 +49,7 @@ impl TextRenderer {
         height: i32,
         font_px: f32,
         rgb: [u8; 3],
+        center: bool,
     ) -> Vec<u8> {
         let mut pixels = vec![0u8; (width.max(0) * height.max(0) * 4) as usize];
         if width <= 0 || height <= 0 || text.is_empty() {
@@ -58,9 +59,15 @@ impl TextRenderer {
         let metrics = Metrics::new(font_px, font_px * 1.3);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         let mut buf = buffer.borrow_with(&mut self.font_system);
-        // No width bound => a single unwrapped line; we clip to `width` when blitting.
-        buf.set_size(None, Some(height as f32));
-        buf.set_text(text, &Attrs::new(), Shaping::Advanced, None);
+        // Centred text needs a width bound for the alignment to resolve against; the
+        // left-aligned label path uses an unbounded line (no wrap) and clips on blit.
+        let (bound_w, align) = if center {
+            (Some(width as f32), Some(Align::Center))
+        } else {
+            (None, None)
+        };
+        buf.set_size(bound_w, Some(height as f32));
+        buf.set_text(text, &Attrs::new(), Shaping::Advanced, align);
         buf.shape_until_scroll(true);
 
         // Vertically centre the single line within `height`.
@@ -107,7 +114,7 @@ mod tests {
     fn rasterizes_visible_text() {
         let mut tr = TextRenderer::new();
         let (w, h) = (200, 28);
-        let px = tr.rasterize("Calculator", w, h, 16.0, [255, 255, 255]);
+        let px = tr.rasterize("Calculator", w, h, 16.0, [255, 255, 255], false);
         assert_eq!(px.len(), (w * h * 4) as usize);
 
         // Some pixels must be covered (alpha > 0), and they must sit on the left
@@ -137,10 +144,10 @@ mod tests {
     fn empty_and_degenerate_are_safe() {
         let mut tr = TextRenderer::new();
         assert!(tr
-            .rasterize("", 100, 28, 16.0, [255; 3])
+            .rasterize("", 100, 28, 16.0, [255; 3], false)
             .iter()
             .all(|&b| b == 0));
-        assert!(tr.rasterize("x", 0, 28, 16.0, [255; 3]).is_empty());
-        assert!(tr.rasterize("x", 100, 0, 16.0, [255; 3]).is_empty());
+        assert!(tr.rasterize("x", 0, 28, 16.0, [255; 3], false).is_empty());
+        assert!(tr.rasterize("x", 100, 0, 16.0, [255; 3], true).is_empty());
     }
 }

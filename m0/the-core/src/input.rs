@@ -97,15 +97,30 @@ impl TheCore {
                 let serial = SERIAL_COUNTER.next_serial();
                 let button = event.button_code();
                 let button_state = event.state();
+                // BTN_LEFT from linux/input-event-codes.h.
+                const BTN_LEFT: u32 = 0x110;
+
+                // Swallow the left-release that matches a press we consumed as a tab /
+                // detach-button click, so the client never sees a bare mouse-up.
+                if button_state == ButtonState::Released
+                    && button == BTN_LEFT
+                    && self.pending_tab_release
+                {
+                    self.pending_tab_release = false;
+                    return;
+                }
 
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
-                    // BTN_LEFT from linux/input-event-codes.h.
-                    const BTN_LEFT: u32 = 0x110;
                     let loc = pointer.current_location();
 
-                    // A LEFT press on a stack tab switches that stack's active window.
+                    // A LEFT press on a stack tab: the detach button pops the window
+                    // out of the stack, otherwise the tab switches the active window.
+                    // Both return the window to focus, so the block below is shared.
+                    // Detach is checked first (its button sits inside the tab).
                     let tab_win = if button == BTN_LEFT {
-                        self.with_layout(|layout, _, _| layout.click_tab(loc))
+                        self.with_layout(|layout, _, _| {
+                            layout.tab_detach(loc).or_else(|| layout.click_tab(loc))
+                        })
                     } else {
                         None
                     };
@@ -133,16 +148,13 @@ impl TheCore {
                         }
                         self.queue_redraw();
                         self.refresh_pointer_focus();
-                        pointer.button(
-                            self,
-                            &ButtonEvent {
-                                button,
-                                state: button_state,
-                                serial,
-                                time: event.time_msec(),
-                            },
-                        );
-                        pointer.frame(self);
+                        // The press landed on compositor chrome (a tab / its detach
+                        // button), so it's consumed here — do NOT forward it to the
+                        // client. Otherwise, after a detach re-tiles the window under
+                        // the cursor, the app would receive a real mouse-down (stray
+                        // click / drag / text selection). Mark the matching release to
+                        // be swallowed too, so the client never sees a bare mouse-up.
+                        self.pending_tab_release = true;
                         return;
                     }
 

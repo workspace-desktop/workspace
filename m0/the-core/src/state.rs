@@ -85,12 +85,18 @@ pub struct TheCore {
     /// Per-window cache of rasterized tab labels, re-rendered only when the window's
     /// title or its tab width changes (see [`crate::overlay::tab_label_elements`]).
     pub tab_label_cache: crate::overlay::LabelCache,
+    /// Shared rasterized "×" detach-button glyph, reused for every tab (built once).
+    pub tab_detach_glyph: Option<smithay::backend::renderer::element::memory::MemoryRenderBuffer>,
     /// True between intercepting a `Super+T` press and its matching `t` release, so
     /// the release is swallowed too even if the user lets go of Super first (the
     /// client must not see an unmatched key-up). See [`crate::input`].
     pub pending_super_t_release: bool,
     /// Same swallow-the-release dance for `Super+Space` (summon the app launcher).
     pub pending_super_space_release: bool,
+    /// True after a left-press was consumed as a tab / detach-button click, so the
+    /// matching left-release is swallowed too (the client must not see a bare mouse-up
+    /// with no preceding mouse-down). See [`crate::input`].
+    pub pending_tab_release: bool,
     /// Handles to launcher processes we spawned, kept only so finished ones can be
     /// reaped (`try_wait`) at the next spawn — bounding zombies without blocking.
     /// See [`Self::spawn_launcher`].
@@ -196,8 +202,10 @@ impl TheCore {
             tab_buffers: std::collections::HashMap::new(),
             text_renderer: crate::text::TextRenderer::new(),
             tab_label_cache: std::collections::HashMap::new(),
+            tab_detach_glyph: None,
             pending_super_t_release: false,
             pending_super_space_release: false,
+            pending_tab_release: false,
             launcher_children: Vec::new(),
             focused_layer: None,
             focus_before_layer: None,
