@@ -86,6 +86,10 @@ pub struct TheCore {
     pub pending_super_t_release: bool,
     /// Same swallow-the-release dance for `Super+Space` (summon the app launcher).
     pub pending_super_space_release: bool,
+    /// Handles to launcher processes we spawned, kept only so finished ones can be
+    /// reaped (`try_wait`) at the next spawn — bounding zombies without blocking.
+    /// See [`Self::spawn_launcher`].
+    pub launcher_children: Vec<std::process::Child>,
     /// Handle used to arm the one-shot redraw [`Timer`] from `commit()` (and the
     /// other damage sources) without re-entering the winit event source.
     pub loop_handle: LoopHandle<'static, CalloopData>,
@@ -179,6 +183,7 @@ impl TheCore {
             tab_buffers: std::collections::HashMap::new(),
             pending_super_t_release: false,
             pending_super_space_release: false,
+            launcher_children: Vec::new(),
             loop_handle,
             winit_redraw: None,
             active_workspace: 0,
@@ -414,11 +419,42 @@ impl TheCore {
         f(layout, space, area)
     }
 
-    /// Spawn the GJS app launcher as a detached child pointed at this Core's own
-    /// Wayland socket. Bound to `Super+Space` (see [`crate::input`]). It runs as a
-    /// separate process (component isolation — a crash there can't take the Core
-    /// down). Path comes from `$THESHELL_LAUNCHER`, else the in-tree dev script.
-    pub fn spawn_launcher(&self) {
+    /// Spawn the GJS app launcher pointed at this Core's own Wayland socket. Bound
+    /// to `Super+Space` (see [`crate::input`]). It runs as a separate process
+    /// (component isolation — a crash there can't take the Core down). Path comes
+    /// from `$THESHELL_LAUNCHER`, else the in-tree dev script.
+    ///
+    /// Failure surfacing (no failure should be silent):
+    /// - **Bad path** (missing / not executable / bad `$THESHELL_LAUNCHER`): a
+    ///   pre-flight `metadata` check logs and bails before spawning, and `spawn()`
+    ///   itself returns `Err` for the same cases as a backstop.
+    /// - **Runtime failure** (bad shebang, missing dependency, GJS exception, exit
+    ///   before connecting): the launcher inherits the Core's stderr, so its errors
+    ///   print to the Core's terminal immediately; and its non-zero exit status is
+    ///   logged when reaped (below). We do NOT block the single calloop thread
+    ///   waiting on a long-lived GUI process.
+    ///
+    /// We keep each spawned [`Child`](std::process::Child) and reap finished ones at
+    /// the next spawn (`try_wait`), so no zombie accumulates while still never
+    /// blocking. `launcher_children` is bounded by the number of launchers running
+    /// at once (normally one).
+    pub fn spawn_launcher(&mut self) {
+        // Reap previously-spawned launchers, surfacing any non-zero exit.
+        self.launcher_children
+            .retain_mut(|child| match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        tracing::warn!(?status, "the app launcher exited with an error");
+                    }
+                    false // reaped — drop the handle
+                }
+                Ok(None) => true, // still running — keep tracking it
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to poll launcher status");
+                    false
+                }
+            });
+
         let script = std::env::var_os("THESHELL_LAUNCHER").unwrap_or_else(|| {
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -426,10 +462,8 @@ impl TheCore {
             )
             .into()
         });
-        // Pre-flight the path: because we background the launcher via `sh` (below),
-        // a missing / non-executable / bad `$THESHELL_LAUNCHER` would only surface in
-        // the detached child's exit status, which we drop — Super+Space would do
-        // nothing, silently. Check existence + an exec bit here so the Core logs it.
+        // Pre-flight the path so a missing / non-executable / bad `$THESHELL_LAUNCHER`
+        // is logged with a clear message rather than only an opaque `spawn()` error.
         use std::os::unix::fs::PermissionsExt;
         match std::fs::metadata(&script) {
             Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {}
@@ -442,22 +476,16 @@ impl TheCore {
                 return;
             }
         }
-        // Background the launcher inside `sh` (`"$0" &`) so sh exits immediately and
-        // the launcher is reparented to init — no zombie for the single-threaded
-        // Core to reap. `wait()` only reaps the short-lived `sh`, which returns the
-        // instant it has backgrounded the child. CORE_WAYLAND_DISPLAY steers the
-        // launcher at the Core's socket (not the host's ambient WAYLAND_DISPLAY).
-        let spawned = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(r#""$0" &"#)
-            .arg(&script)
+        // Spawn the launcher directly (no `sh` wrapper) with inherited stdio, so an
+        // exec failure surfaces as `Err` here and any runtime error prints to the
+        // Core's terminal. CORE_WAYLAND_DISPLAY steers it at the Core's socket (not
+        // the host's ambient WAYLAND_DISPLAY).
+        match std::process::Command::new(&script)
             .env("CORE_WAYLAND_DISPLAY", &self.socket_name)
-            .spawn();
-        match spawned {
-            Ok(mut sh) => {
-                let _ = sh.wait();
-            }
-            Err(e) => tracing::warn!(error = %e, "failed to spawn the app launcher"),
+            .spawn()
+        {
+            Ok(child) => self.launcher_children.push(child),
+            Err(e) => tracing::warn!(?script, error = %e, "failed to spawn the app launcher"),
         }
     }
 
