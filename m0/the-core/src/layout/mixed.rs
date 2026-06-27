@@ -69,9 +69,9 @@ impl Mixed {
         };
         Self {
             tiled: Tiled::from_snapshot_with(&tiled_snap, TilingStrategy::Bsp),
-            // Snapshot floats are already-decided placements, so the auto-float check
-            // must not re-evaluate them.
-            auto_handled: floating.clone(),
+            // EVERY snapshot placement is already-decided — including dialogs the user
+            // manually tiled — so the auto-float check must not re-evaluate any of them.
+            auto_handled: snap.items.iter().map(|(id, _, _)| *id).collect(),
             floating,
         }
     }
