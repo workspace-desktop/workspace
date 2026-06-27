@@ -132,6 +132,41 @@ pub fn tab_bar_elements<R: ImportMem>(
     out
 }
 
+/// Amber fill for the size-constraint indicator, and its (low) tint alpha.
+const CONSTRAINT_TINT: [f32; 4] = [1.0, 0.62, 0.10, 1.0];
+const CONSTRAINT_ALPHA: f32 = 0.16;
+
+/// Build the size-constraint indicator overlays: a faint amber tint over each tile
+/// whose window can't satisfy its min/max size (so it overflows its tile, or can't
+/// fill it). `buffers` is a caller-owned per-window cache so each tint keeps a STABLE
+/// render-element id across frames (correct damage tracking).
+pub fn constraint_elements<R: ImportMem>(
+    constrained: &[(WinId, Rectangle<i32, Logical>)],
+    buffers: &mut HashMap<WinId, SolidColorBuffer>,
+    scale: f64,
+) -> Vec<OverlayElement<R>> {
+    let live: std::collections::HashSet<WinId> = constrained.iter().map(|&(w, _)| w).collect();
+    buffers.retain(|win, _| live.contains(win));
+
+    let sscale = Scale::from(scale);
+    let mut out = Vec::new();
+    for &(win, rect) in constrained {
+        let buf = buffers
+            .entry(win)
+            .or_insert_with(|| SolidColorBuffer::new((0, 0), CONSTRAINT_TINT));
+        buf.update(rect.size, CONSTRAINT_TINT);
+        let loc = rect.loc.to_physical_precise_round(sscale);
+        out.push(OverlayElement::Solid(SolidColorRenderElement::from_buffer(
+            buf,
+            loc,
+            sscale,
+            CONSTRAINT_ALPHA,
+            Kind::Unspecified,
+        )));
+    }
+    out
+}
+
 /// Tab-label text color (light, legible on both the active accent and inactive fill).
 const TAB_LABEL_RGB: [u8; 3] = [235, 235, 240];
 /// Dimmer color for the detach ("×") button glyph.

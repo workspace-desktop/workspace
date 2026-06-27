@@ -215,6 +215,14 @@ pub trait Layout {
         &[]
     }
 
+    /// The tile rect each window was last placed in (engine-authoritative layouts
+    /// only). Used to detect when a window's size constraints (min/max) can't be met
+    /// by its tile, so the shell can flag it. Floating layouts own their geometry, so
+    /// they report nothing.
+    fn tiles(&self) -> Vec<(WinId, Rectangle<i32, Logical>)> {
+        Vec::new()
+    }
+
     /// A press at `pos` landed on a tab: switch that stack's active window. Returns
     /// the now-active `WinId` (so the caller can re-arrange + focus it), or `None` if
     /// no tab was hit. Default: no tabs.

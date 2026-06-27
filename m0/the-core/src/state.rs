@@ -80,6 +80,8 @@ pub struct TheCore {
     /// Per-window persistent solid buffers for stack tab segments, so each tab's
     /// render element keeps a stable id across frames (damage tracking).
     pub tab_buffers: std::collections::HashMap<WinId, SolidColorBuffer>,
+    /// Per-window persistent solid buffers for the size-constraint indicator tint.
+    pub constraint_buffers: std::collections::HashMap<WinId, SolidColorBuffer>,
     /// Font system + glyph cache for rendering shell chrome text (stack tab labels).
     pub text_renderer: crate::text::TextRenderer,
     /// Cached stack-tab chrome (title labels, the "×" glyph, app icons), rebuilt only
@@ -198,6 +200,7 @@ impl TheCore {
             drag_preview_since: None,
             drop_pill: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 0.0]),
             tab_buffers: std::collections::HashMap::new(),
+            constraint_buffers: std::collections::HashMap::new(),
             text_renderer: crate::text::TextRenderer::new(),
             tab_chrome: crate::overlay::TabChromeCache::default(),
             pending_super_t_release: false,

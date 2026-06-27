@@ -1266,6 +1266,28 @@ impl Layout for Tiled {
         &self.tabs
     }
 
+    fn tiles(&self) -> Vec<(WinId, Rectangle<i32, Logical>)> {
+        // The configure cache IS the per-window tile rect, but it includes INACTIVE
+        // stack members (all configured to the shared content rect). Only the visible
+        // window of each node can be seen to overflow, so restrict to those: a leaf's
+        // window, or a stack's active member.
+        let visible: HashSet<WinId> = self
+            .tree
+            .nodes
+            .values()
+            .filter_map(|n| match n {
+                Node::Leaf { win } => Some(*win),
+                Node::Stack { wins, active } => wins.get(*active).copied(),
+                _ => None,
+            })
+            .collect();
+        self.configured
+            .iter()
+            .filter(|(id, _)| visible.contains(id))
+            .map(|(&id, &rect)| (id, rect))
+            .collect()
+    }
+
     fn click_tab(&mut self, pos: Point<f64, Logical>) -> Option<WinId> {
         let p: Point<i32, Logical> = pos.to_i32_round();
         // Find the stack whose tab strip the cursor is in, then pick a segment by x.

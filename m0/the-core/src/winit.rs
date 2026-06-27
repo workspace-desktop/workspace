@@ -168,6 +168,39 @@ pub fn init_winit(
                         }
                     }
 
+                    // Tiles whose window can't satisfy its min/max size (it overflows
+                    // the tile, or can't fill it) — flagged with an amber indicator.
+                    let tile_rects = state.with_layout(|layout, _, _| layout.tiles());
+                    let constrained: Vec<_> = tile_rects
+                        .into_iter()
+                        .filter(|&(win, tile)| {
+                            let Some(surface) = state
+                                .space
+                                .elements()
+                                .find(|w| {
+                                    crate::layout::window_state(w).is_some_and(|s| s.id == win)
+                                })
+                                .and_then(|w| w.toplevel().map(|t| t.wl_surface().clone()))
+                            else {
+                                return false;
+                            };
+                            let (min, max) = smithay::wayland::compositor::with_states(
+                                &surface,
+                                |states| {
+                                    let mut cached = states
+                                        .cached_state
+                                        .get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
+                                    let c = cached.current();
+                                    (c.min_size, c.max_size)
+                                },
+                            );
+                            (min.w > 0 && tile.size.w < min.w)
+                                || (min.h > 0 && tile.size.h < min.h)
+                                || (max.w > 0 && tile.size.w > max.w)
+                                || (max.h > 0 && tile.size.h > max.h)
+                        })
+                        .collect();
+
                     let mut backend = backend.borrow_mut();
                     // buffer_age feeds the damage tracker so it can reuse the
                     // previous buffer's contents (only meaningful once bound — see
@@ -196,6 +229,13 @@ pub fn init_winit(
                         overlays.extend(crate::overlay::tab_bar_elements::<GlesRenderer>(
                             &tab_bars,
                             &mut state.tab_buffers,
+                            1.0,
+                        ));
+                        // The constraint tint sits closest to the window (added last =
+                        // bottom of the overlay stack), so tabs/labels stay on top.
+                        overlays.extend(crate::overlay::constraint_elements::<GlesRenderer>(
+                            &constrained,
+                            &mut state.constraint_buffers,
                             1.0,
                         ));
                         render_output::<_, crate::overlay::OverlayElement<GlesRenderer>, _, _>(
