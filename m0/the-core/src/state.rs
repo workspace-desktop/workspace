@@ -84,6 +84,8 @@ pub struct TheCore {
     /// the release is swallowed too even if the user lets go of Super first (the
     /// client must not see an unmatched key-up). See [`crate::input`].
     pub pending_super_t_release: bool,
+    /// Same swallow-the-release dance for `Super+Space` (summon the app launcher).
+    pub pending_super_space_release: bool,
     /// Handle used to arm the one-shot redraw [`Timer`] from `commit()` (and the
     /// other damage sources) without re-entering the winit event source.
     pub loop_handle: LoopHandle<'static, CalloopData>,
@@ -176,6 +178,7 @@ impl TheCore {
             drop_pill: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 0.0]),
             tab_buffers: std::collections::HashMap::new(),
             pending_super_t_release: false,
+            pending_super_space_release: false,
             loop_handle,
             winit_redraw: None,
             active_workspace: 0,
@@ -409,6 +412,37 @@ impl TheCore {
         };
         let layout = guard.layout.as_deref_mut().expect("layout taken above");
         f(layout, space, area)
+    }
+
+    /// Spawn the GJS app launcher as a detached child pointed at this Core's own
+    /// Wayland socket. Bound to `Super+Space` (see [`crate::input`]). It runs as a
+    /// separate process (component isolation — a crash there can't take the Core
+    /// down). Path comes from `$THESHELL_LAUNCHER`, else the in-tree dev script.
+    pub fn spawn_launcher(&self) {
+        let script = std::env::var_os("THESHELL_LAUNCHER").unwrap_or_else(|| {
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../the-launcher/run-launcher.sh"
+            )
+            .into()
+        });
+        // Background the launcher inside `sh` (`"$0" &`) so sh exits immediately and
+        // the launcher is reparented to init — no zombie for the single-threaded
+        // Core to reap. `wait()` only reaps the short-lived `sh`, which returns the
+        // instant it has backgrounded the child. CORE_WAYLAND_DISPLAY steers the
+        // launcher at the Core's socket (not the host's ambient WAYLAND_DISPLAY).
+        let spawned = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#""$0" &"#)
+            .arg(&script)
+            .env("CORE_WAYLAND_DISPLAY", &self.socket_name)
+            .spawn();
+        match spawned {
+            Ok(mut sh) => {
+                let _ = sh.wait();
+            }
+            Err(e) => tracing::warn!(error = %e, "failed to spawn the app launcher"),
+        }
     }
 
     /// Turn "damage exists" into "exactly one upcoming [`WinitEvent::Redraw`]".
