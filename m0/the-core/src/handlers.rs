@@ -465,9 +465,13 @@ impl TheCore {
             Some(surface) => {
                 if keyboard.current_focus().as_ref() != Some(&surface) {
                     if !self.has_layer_focus {
-                        // window -> layer: remember the window to return to later.
+                        // window -> layer: remember the window to return to later, and
+                        // deactivate every window — a layer (the launcher) owns focus
+                        // now, so no toplevel should still render as active.
+                        // (`set_focus` alone doesn't touch xdg_toplevel.activated.)
                         self.focus_before_layer = keyboard.current_focus();
                         self.has_layer_focus = true;
+                        self.set_window_activation(None);
                     }
                     keyboard.set_focus(self, Some(surface), SERIAL_COUNTER.next_serial());
                 }
@@ -484,8 +488,26 @@ impl TheCore {
                                 .elements()
                                 .any(|w| w.toplevel().is_some_and(|t| t.wl_surface() == s))
                     });
+                    // Re-activate the restored window (and deactivate the rest).
+                    self.set_window_activation(restore.as_ref());
                     keyboard.set_focus(self, restore, SERIAL_COUNTER.next_serial());
                 }
+            }
+        }
+    }
+
+    /// Set `xdg_toplevel.activated` on every mapped window: `true` only for the one
+    /// whose surface is `active` (or none if `None`), and push the configure. Keeps
+    /// activation in step with keyboard focus when it moves to/from a layer surface,
+    /// matching the window-focus paths in `input.rs` / `workspace.rs`.
+    fn set_window_activation(&mut self, active: Option<&WlSurface>) {
+        for window in self.space.elements() {
+            let is_active = window
+                .toplevel()
+                .is_some_and(|t| Some(t.wl_surface()) == active);
+            window.set_activated(is_active);
+            if let Some(toplevel) = window.toplevel() {
+                toplevel.send_pending_configure();
             }
         }
     }
