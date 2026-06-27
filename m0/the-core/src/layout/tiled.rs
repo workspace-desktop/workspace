@@ -1266,6 +1266,14 @@ impl Layout for Tiled {
         &self.tabs
     }
 
+    fn tiles(&self) -> Vec<(WinId, Rectangle<i32, Logical>)> {
+        // The configure cache IS the per-window tile rect from the last arrange.
+        self.configured
+            .iter()
+            .map(|(&id, &rect)| (id, rect))
+            .collect()
+    }
+
     fn click_tab(&mut self, pos: Point<f64, Logical>) -> Option<WinId> {
         let p: Point<i32, Logical> = pos.to_i32_round();
         // Find the stack whose tab strip the cursor is in, then pick a segment by x.
