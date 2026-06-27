@@ -21,6 +21,7 @@ pub mod input;
 pub mod layout;
 pub mod overlay;
 pub mod state;
+pub mod text;
 pub mod winit;
 pub mod workspace;
 
