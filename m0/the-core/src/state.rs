@@ -90,11 +90,11 @@ pub struct TheCore {
     /// reaped (`try_wait`) at the next spawn — bounding zombies without blocking.
     /// See [`Self::spawn_launcher`].
     pub launcher_children: Vec<std::process::Child>,
-    /// The keyboard-interactive layer surface (e.g. the launcher) currently holding
-    /// keyboard focus, if any — so we know to restore window focus when it unmaps.
-    pub kbd_focus_layer: Option<WlSurface>,
-    /// Keyboard focus to restore (the window that had it) once `kbd_focus_layer`
-    /// goes away. See [`crate::handlers`].
+    /// Whether a keyboard-interactive layer surface (e.g. the launcher) currently
+    /// owns keyboard focus. Used so the pre-layer window focus is saved exactly once.
+    pub has_layer_focus: bool,
+    /// Keyboard focus to restore (the window that had it) once the last interactive
+    /// layer surface goes away. See [`TheCore::refresh_layer_keyboard_focus`].
     pub focus_before_layer: Option<WlSurface>,
     /// Handle used to arm the one-shot redraw [`Timer`] from `commit()` (and the
     /// other damage sources) without re-entering the winit event source.
@@ -190,7 +190,7 @@ impl TheCore {
             pending_super_t_release: false,
             pending_super_space_release: false,
             launcher_children: Vec::new(),
-            kbd_focus_layer: None,
+            has_layer_focus: false,
             focus_before_layer: None,
             loop_handle,
             winit_redraw: None,
