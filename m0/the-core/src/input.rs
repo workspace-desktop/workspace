@@ -42,14 +42,24 @@ impl TheCore {
                         // pending_super_t_release) so the client never sees an unmatched
                         // key-up even if the user releases Super before T.
                         let is_t = keysym.modified_sym().raw() == keysyms::KEY_t;
+                        // Super+Space summons the app launcher (a separate process).
+                        let is_space = keysym.modified_sym().raw() == keysyms::KEY_space;
                         if pressed {
                             if mods.logo && is_t {
                                 state.pending_super_t_release = true;
                                 state.toggle_active_tiling();
                                 return FilterResult::Intercept(());
                             }
+                            if mods.logo && is_space {
+                                state.pending_super_space_release = true;
+                                state.spawn_launcher();
+                                return FilterResult::Intercept(());
+                            }
                         } else if is_t && state.pending_super_t_release {
                             state.pending_super_t_release = false;
+                            return FilterResult::Intercept(());
+                        } else if is_space && state.pending_super_space_release {
+                            state.pending_super_space_release = false;
                             return FilterResult::Intercept(());
                         }
                         FilterResult::Forward

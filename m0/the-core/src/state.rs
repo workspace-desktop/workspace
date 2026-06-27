@@ -84,6 +84,12 @@ pub struct TheCore {
     /// the release is swallowed too even if the user lets go of Super first (the
     /// client must not see an unmatched key-up). See [`crate::input`].
     pub pending_super_t_release: bool,
+    /// Same swallow-the-release dance for `Super+Space` (summon the app launcher).
+    pub pending_super_space_release: bool,
+    /// Handles to launcher processes we spawned, kept only so finished ones can be
+    /// reaped (`try_wait`) at the next spawn — bounding zombies without blocking.
+    /// See [`Self::spawn_launcher`].
+    pub launcher_children: Vec<std::process::Child>,
     /// Handle used to arm the one-shot redraw [`Timer`] from `commit()` (and the
     /// other damage sources) without re-entering the winit event source.
     pub loop_handle: LoopHandle<'static, CalloopData>,
@@ -176,6 +182,8 @@ impl TheCore {
             drop_pill: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 0.0]),
             tab_buffers: std::collections::HashMap::new(),
             pending_super_t_release: false,
+            pending_super_space_release: false,
+            launcher_children: Vec::new(),
             loop_handle,
             winit_redraw: None,
             active_workspace: 0,
@@ -409,6 +417,95 @@ impl TheCore {
         };
         let layout = guard.layout.as_deref_mut().expect("layout taken above");
         f(layout, space, area)
+    }
+
+    /// Spawn the GJS app launcher pointed at this Core's own Wayland socket. Bound
+    /// to `Super+Space` (see [`crate::input`]). It runs as a separate process
+    /// (component isolation — a crash there can't take the Core down). Path comes
+    /// from `$THESHELL_LAUNCHER`, else the in-tree dev script.
+    ///
+    /// Failure surfacing (no failure should be silent):
+    /// - **Bad path** (missing / not executable / bad `$THESHELL_LAUNCHER`): a
+    ///   pre-flight `metadata` check logs and bails before spawning, and `spawn()`
+    ///   itself returns `Err` for the same cases as a backstop.
+    /// - **Runtime failure** (bad shebang, missing dependency, GJS exception, exit
+    ///   before connecting): the launcher inherits the Core's stderr, so its errors
+    ///   print to the Core's terminal immediately; its non-zero exit status is also
+    ///   logged when reaped. We do NOT block the single calloop thread waiting on a
+    ///   long-lived GUI process.
+    ///
+    /// We keep each spawned [`Child`](std::process::Child) in `launcher_children` and
+    /// reap finished ones via [`Self::reap_launchers`] — both from a short one-shot
+    /// timer armed right after spawning (so an *immediate* startup failure is logged
+    /// promptly, not deferred) and at the next spawn as a backstop. So no zombie
+    /// accumulates and the Core never blocks. The vec is bounded by the number of
+    /// launchers running at once (normally one).
+    pub fn spawn_launcher(&mut self) {
+        self.reap_launchers(); // clear any finished prior launcher first
+
+        let script = std::env::var_os("THESHELL_LAUNCHER").unwrap_or_else(|| {
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../the-launcher/run-launcher.sh"
+            )
+            .into()
+        });
+        // Pre-flight the path so a missing / non-executable / bad `$THESHELL_LAUNCHER`
+        // is logged with a clear message rather than only an opaque `spawn()` error.
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::metadata(&script) {
+            Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {}
+            Ok(_) => {
+                tracing::warn!(?script, "launcher is not an executable file; not spawning");
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(?script, error = %e, "launcher not found; not spawning");
+                return;
+            }
+        }
+        // Spawn the launcher directly (no `sh` wrapper) with inherited stdio, so an
+        // exec failure surfaces as `Err` here and any runtime error prints to the
+        // Core's terminal. CORE_WAYLAND_DISPLAY steers it at the Core's socket (not
+        // the host's ambient WAYLAND_DISPLAY).
+        match std::process::Command::new(&script)
+            .env("CORE_WAYLAND_DISPLAY", &self.socket_name)
+            .spawn()
+        {
+            Ok(child) => {
+                self.launcher_children.push(child);
+                // Poll once shortly after spawning so a launcher that dies on startup
+                // (bad shebang, missing dep, startup exception) is reported at roughly
+                // the time it fails rather than only on the next Super+Space. The
+                // backstop reap at the next spawn still covers later exits.
+                let timer = Timer::from_duration(Duration::from_millis(800));
+                let _ = self.loop_handle.insert_source(timer, |_, _, data| {
+                    data.state.reap_launchers();
+                    TimeoutAction::Drop
+                });
+            }
+            Err(e) => tracing::warn!(?script, error = %e, "failed to spawn the app launcher"),
+        }
+    }
+
+    /// Reap any finished launcher children (non-blocking `try_wait`), logging a
+    /// non-zero exit. Drives both the post-spawn timer and the next-spawn backstop
+    /// in [`Self::spawn_launcher`]; keeps `launcher_children` (and zombies) bounded.
+    pub fn reap_launchers(&mut self) {
+        self.launcher_children
+            .retain_mut(|child| match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        tracing::warn!(?status, "the app launcher exited with an error");
+                    }
+                    false // reaped — drop the handle
+                }
+                Ok(None) => true, // still running — keep tracking it
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to poll launcher status");
+                    false
+                }
+            });
     }
 
     /// Turn "damage exists" into "exactly one upcoming [`WinitEvent::Redraw`]".

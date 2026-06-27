@@ -229,4 +229,6 @@ app.connect('activate', () => {
     win.present();
 });
 
-app.run([programInvocationName].concat(ARGV));
+// `programInvocationName` is not a global in ESM (`gjs -m`); it lives on the
+// `system` module (already imported above). `ARGV` is still a global here.
+app.run([system.programInvocationName].concat(ARGV));
