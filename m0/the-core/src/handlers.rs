@@ -408,6 +408,20 @@ impl TheCore {
             self.with_layout(|layout, space, area| layout.arrange(space, area));
             self.space.raise_element(&window, true);
             self.queue_redraw();
+            // Auto-floating moved the window out from under the cursor; without this a
+            // click/scroll before the next motion would hit the wrong (old) surface.
+            self.refresh_pointer_focus();
+            return;
+        }
+        // Not a fresh float, but a transient dialog re-sizes itself a beat after it
+        // floats (we cleared its forced size); re-arrange so it re-centres over its
+        // parent at the settled size. Cheap, and only for parented floats.
+        let transient_float = window.toplevel().and_then(|t| t.parent()).is_some()
+            && crate::layout::window_state(&window)
+                .is_some_and(|s| self.workspaces[self.active_workspace].layout.floats(s.id));
+        if transient_float {
+            self.with_layout(|layout, space, area| layout.arrange(space, area));
+            self.queue_redraw();
         }
     }
 

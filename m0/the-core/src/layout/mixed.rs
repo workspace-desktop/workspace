@@ -29,6 +29,10 @@ use super::{
 pub struct Mixed {
     tiled: Tiled,
     floating: HashSet<WinId>,
+    /// Windows whose auto-float decision has already been made (at map or on commit),
+    /// so the per-commit dialog check never re-floats a window the user manually tiled
+    /// with Super+F.
+    auto_handled: HashSet<WinId>,
 }
 
 impl Default for Mixed {
@@ -43,6 +47,7 @@ impl Mixed {
         Self {
             tiled: Tiled::with_strategy(TilingStrategy::Bsp),
             floating: HashSet::new(),
+            auto_handled: HashSet::new(),
         }
     }
 
@@ -64,8 +69,38 @@ impl Mixed {
         };
         Self {
             tiled: Tiled::from_snapshot_with(&tiled_snap, TilingStrategy::Bsp),
+            // Snapshot floats are already-decided placements, so the auto-float check
+            // must not re-evaluate them.
+            auto_handled: floating.clone(),
             floating,
         }
+    }
+
+    /// The window `dialog`'s parent toplevel, if it has one mapped in `space`.
+    fn parent_window<'a>(space: &'a Space<Window>, dialog: &Window) -> Option<&'a Window> {
+        let parent = dialog.toplevel()?.parent()?;
+        space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| *t.wl_surface() == parent))
+    }
+
+    /// Centre a floating `dialog` over its parent window (or, with no parent, over the
+    /// work `area`), using the dialog's current size. Transient dialogs follow their
+    /// parent; free-floated windows (no parent) are left where the user put them.
+    fn center_over_parent(space: &mut Space<Window>, area: LayoutArea, dialog: &Window) {
+        let over = match Self::parent_window(space, dialog) {
+            Some(p) => Rectangle::new(
+                space.element_location(p).unwrap_or(area.rect.loc),
+                p.geometry().size,
+            ),
+            None => return, // no parent → user-positioned, don't move it
+        };
+        let size = dialog.geometry().size;
+        let loc = Point::from((
+            over.loc.x + (over.size.w - size.w) / 2,
+            over.loc.y + (over.size.h - size.h) / 2,
+        ));
+        space.map_element(dialog.clone(), loc, false);
     }
 
     /// Whether a freshly mapped `window` should float rather than tile: it has a
@@ -109,6 +144,7 @@ impl Layout for Mixed {
         if Self::should_float(&window) {
             if let Some(id) = window_state(&window).map(|s| s.id) {
                 self.floating.insert(id);
+                self.auto_handled.insert(id); // decision made; don't re-float later
             }
             Self::map_floating(space, area, window);
         } else {
@@ -119,6 +155,7 @@ impl Layout for Mixed {
     fn forget(&mut self, window: &Window) {
         if let Some(id) = window_state(window).map(|s| s.id) {
             self.floating.remove(&id);
+            self.auto_handled.remove(&id);
         }
         self.tiled.forget(window);
     }
@@ -140,6 +177,9 @@ impl Layout for Mixed {
             // marks the floating ones, and `workspace.rs` snapshots stashed windows
             // from `placement` — a stale Tiled value would silently lose a float.
             set_placement(window, Placement::Floating);
+            // Transient dialogs (those with a parent) stay centred over their parent;
+            // free-floated windows (Super+F, no parent) are left where the user put them.
+            Self::center_over_parent(space, area, window);
         }
         // Floating windows stay ABOVE the tiled ones: `Tiled::arrange` re-maps changed
         // tiles with `map_element`, which re-inserts them at the top of the stack, so
@@ -160,21 +200,36 @@ impl Layout for Mixed {
 
     fn autofloat_dialog(
         &mut self,
-        _space: &mut Space<Window>,
-        _area: LayoutArea,
+        space: &mut Space<Window>,
+        area: LayoutArea,
         window: &Window,
     ) -> bool {
         let Some(id) = window_state(window).map(|s| s.id) else {
             return false;
         };
-        // Already floating, or not (yet) a dialog/fixed-size window → nothing to do.
-        if self.floating.contains(&id) || !Self::should_float(window) {
+        // Skip if already floating, already auto-decided (so Super+F can keep a dialog
+        // tiled — we don't re-float it), or not (yet) a dialog/fixed-size window.
+        if self.floating.contains(&id)
+            || self.auto_handled.contains(&id)
+            || !Self::should_float(window)
+        {
             return false;
         }
         // It became a dialog after mapping (parent set late): pop it out to float.
         self.tiled.forget(window);
         self.floating.insert(id);
+        self.auto_handled.insert(id);
         set_placement(window, Placement::Floating);
+        // Drop the forced tile size so the dialog takes its own natural size, and give
+        // it the work area as bounds (matching map_floating for a fresh float).
+        if let Some(toplevel) = window.toplevel() {
+            toplevel.with_pending_state(|state| {
+                state.bounds = Some(area.rect.size);
+                state.size = None;
+            });
+            toplevel.send_pending_configure();
+        }
+        Self::center_over_parent(space, area, window);
         true
     }
 
