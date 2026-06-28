@@ -26,9 +26,10 @@ smithay = { version = "0.7.0", default-features = false, features = [
     "backend_egl",
     "renderer_gl",
     "renderer_pixman",
-    # TTY backend, stage 1: seat + device/input enumeration (run on a bare VT). udev /
-    # input / libseat are reached via smithay::reexports so versions match its lock.
-    # backend_drm / backend_gbm land with the DRM render path in the next stage.
+    # TTY backend (run on a bare VT). drm / gbm / udev / input / libseat are reached via
+    # smithay::reexports so versions match smithay's lock.
+    "backend_drm",
+    "backend_gbm",
     "backend_udev",
     "backend_libinput",
     "backend_session_libseat",
