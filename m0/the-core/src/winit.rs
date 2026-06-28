@@ -17,7 +17,7 @@ use smithay::{
     desktop::space::render_output,
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::calloop::EventLoop,
-    utils::Transform,
+    utils::{Transform, SERIAL_COUNTER},
 };
 
 use crate::{CalloopData, TheCore};
@@ -105,6 +105,22 @@ pub fn init_winit(
                     state.queue_redraw();
                 }
                 WinitEvent::Input(event) => state.process_input_event(event),
+                WinitEvent::Focus(true) => {
+                    // The nested window regained focus (e.g. returning from the host
+                    // GNOME overview while running nested). The Core's keyboard focus
+                    // never changed, so clients got no wl_keyboard.enter — and a GTK
+                    // client like the launcher then has no focus-within, so keys go
+                    // nowhere. Re-assert the current focus (leave→enter) to wake it up.
+                    if let Some(keyboard) = state.seat.get_keyboard() {
+                        let focus = keyboard.current_focus();
+                        if focus.is_some() {
+                            let serial = SERIAL_COUNTER.next_serial();
+                            keyboard.set_focus(state, None, serial);
+                            let serial = SERIAL_COUNTER.next_serial();
+                            keyboard.set_focus(state, focus, serial);
+                        }
+                    }
+                }
                 WinitEvent::Redraw => {
                     // Clear the gate BEFORE rendering so the next damage source
                     // (the calloop loop is single-threaded, so it can only be a

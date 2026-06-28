@@ -233,7 +233,9 @@ impl XdgShellHandler for TheCore {
         // the keyboard + pointer through PopupKeyboard/PointerGrab. Focus is WlSurface
         // here, which implements both WaylandFocus and From<PopupKind>, so the grab is
         // usable directly.
-        let seat: Seat<Self> = Seat::from_resource(&seat).unwrap();
+        let Some(seat): Option<Seat<Self>> = Seat::from_resource(&seat) else {
+            return;
+        };
         let kind = PopupKind::Xdg(surface);
         let Ok(root) = find_popup_root_surface(&kind) else {
             return;
@@ -244,24 +246,30 @@ impl XdgShellHandler for TheCore {
             Err(_) => return,
         };
 
-        if let Some(keyboard) = seat.get_keyboard() {
-            if keyboard.is_grabbed()
-                && !(keyboard.has_grab(serial)
-                    || keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))
-            {
-                return;
-            }
+        // Validate BOTH devices before mutating EITHER grab — otherwise a pointer that
+        // fails validation after the keyboard was already switched leaves the popup
+        // half-grabbed (keyboard captured, pointer not), breaking dismissal.
+        let keyboard = seat.get_keyboard();
+        let pointer = seat.get_pointer();
+        let kbd_ok = keyboard.as_ref().is_none_or(|k| {
+            !k.is_grabbed()
+                || k.has_grab(serial)
+                || k.has_grab(grab.previous_serial().unwrap_or(serial))
+        });
+        let ptr_ok = pointer.as_ref().is_none_or(|p| {
+            !p.is_grabbed()
+                || p.has_grab(serial)
+                || p.has_grab(grab.previous_serial().unwrap_or_else(|| grab.serial()))
+        });
+        if !kbd_ok || !ptr_ok {
+            return;
+        }
+
+        if let Some(keyboard) = keyboard {
             keyboard.set_focus(self, grab.current_grab(), serial);
             keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
         }
-
-        if let Some(pointer) = seat.get_pointer() {
-            if pointer.is_grabbed()
-                && !(pointer.has_grab(serial)
-                    || pointer.has_grab(grab.previous_serial().unwrap_or_else(|| grab.serial())))
-            {
-                return;
-            }
+        if let Some(pointer) = pointer {
             pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
         }
     }
@@ -307,13 +315,13 @@ impl TheCore {
         // WINDOW *or* a LAYER surface (e.g. the bar): without the layer case a bar
         // popover — the settings gear menu — was never constrained and overflowed off
         // the screen edge.
-        let root_loc = if let Some(window) = self
+        let (root_loc, on_layer) = if let Some(window) = self
             .space
             .elements()
             .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
         {
             match self.space.element_geometry(window) {
-                Some(g) => g.loc,
+                Some(g) => (g.loc, false),
                 None => return,
             }
         } else {
@@ -322,7 +330,7 @@ impl TheCore {
                 return;
             };
             match map.layer_geometry(layer) {
-                Some(g) => output_geo.loc + g.loc,
+                Some(g) => (output_geo.loc + g.loc, true),
                 None => return,
             }
         };
@@ -336,16 +344,18 @@ impl TheCore {
             state.geometry = state.positioner.get_unconstrained_geometry(target);
             state.geometry
         });
-        // Diagnostic for the off-screen-popover hunt: shows the constraint frame and the
-        // geometry the positioner picked, so a clipped menu can be pinned from the log.
-        tracing::info!(
-            ?output_geo,
-            ?root_loc,
-            ?toplevel_coords,
-            ?target,
-            placed = ?geo,
-            "unconstrain_popup"
-        );
+        // Diagnostic for the off-screen-popover hunt — only for LAYER-rooted popups (the
+        // bar menu), which are rare, so window context menus/dropdowns don't spam the log.
+        if on_layer {
+            tracing::info!(
+                ?output_geo,
+                ?root_loc,
+                ?toplevel_coords,
+                ?target,
+                placed = ?geo,
+                "unconstrain_popup (layer-rooted)"
+            );
+        }
     }
 
     /// The (first) output's area not covered by exclusive layer surfaces, in
