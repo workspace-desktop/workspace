@@ -81,17 +81,12 @@ export class ExtensionHost {
             logError(e, '[bar/host] could not create user extension dir');
         }
 
-        // Seed the active workspace once, then keep it current via a SINGLE signal sub
-        // that fans out to every extension's onActiveChanged listener.
-        this._core.GetSnapshotRemote((res, err) => {
-            if (err) {
-                logError(err, '[bar/host] GetSnapshot failed (Core not up yet?)');
-                return;
-            }
-            const [snap] = res;
-            const active = snap['active_workspace'];
-            if (active !== undefined) this._setCurrentWs(active.deepUnpack());
-        });
+        // Seed the active workspace, then keep it current via a SINGLE signal sub that
+        // fans out to every extension's onActiveChanged listener. The seed RETRIES while
+        // the Core isn't up yet (the bar can start first): ActiveChanged only fires on a
+        // *change*, so without a successful seed the switcher would be stuck showing
+        // ws 0 (and setLayout would target it) until the user happened to switch.
+        this._seedCurrentWs(0);
         this._ws.connectSignal('ActiveChanged', (_p, _s, [id]) => this._setCurrentWs(id));
 
         // Discover sequentially (BUILTIN fully, THEN USER) so a USER override resolves
@@ -107,6 +102,27 @@ export class ExtensionHost {
     _setCurrentWs(id) {
         this._currentWs = id;
         for (const cb of this._wsListeners) cb(id);
+    }
+
+    // Seed the active workspace from the Core, retrying with backoff while the Core
+    // isn't reachable yet (bounded so a permanently-down Core doesn't retry forever).
+    _seedCurrentWs(attempt) {
+        this._core.GetSnapshotRemote((res, err) => {
+            if (err) {
+                if (attempt < 20) {
+                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+                        this._seedCurrentWs(attempt + 1);
+                        return GLib.SOURCE_REMOVE;
+                    });
+                } else {
+                    logError(err, '[bar/host] GetSnapshot failed after retries');
+                }
+                return;
+            }
+            const [snap] = res;
+            const active = snap['active_workspace'];
+            if (active !== undefined) this._setCurrentWs(active.deepUnpack());
+        });
     }
 
     // --- discovery -----------------------------------------------------------------
