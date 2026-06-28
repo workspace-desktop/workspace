@@ -178,7 +178,27 @@ impl TheCore {
         // One seat with a keyboard and pointer. M0 assumes both are always
         // present (no hot-plug tracking).
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "winit");
-        seat.add_keyboard(Default::default(), 200, 25).unwrap();
+        // Keep a keyboard present even if the user's XKB_DEFAULT_* env points at a
+        // keymap libxkbcommon can't compile: a bad env shouldn't abort the whole
+        // compositor at startup. Try the env-derived default, then fall back to an
+        // explicit, always-compilable us layout. (Other code assumes a keyboard exists,
+        // so we keep one rather than continuing keyboardless.)
+        if let Err(e) = seat.add_keyboard(Default::default(), 200, 25) {
+            tracing::warn!(
+                error = ?e,
+                "keyboard init failed with the default xkb config (bad XKB_DEFAULT_*?); \
+                 falling back to the us layout"
+            );
+            let fallback = smithay::input::keyboard::XkbConfig {
+                rules: "evdev",
+                model: "pc105",
+                layout: "us",
+                variant: "",
+                options: None,
+            };
+            seat.add_keyboard(fallback, 200, 25)
+                .expect("keyboard init failed even with the us fallback xkb config");
+        }
         seat.add_pointer();
 
         let space = Space::default();
@@ -624,6 +644,21 @@ impl TheCore {
             // the compositor would never repaint again.
             tracing::error!(%err, "failed to schedule a redraw");
             self.redraw_queued = false;
+        }
+    }
+}
+
+impl Drop for TheCore {
+    /// Reap launchers we spawned so they don't orphan when the Core exits or panics —
+    /// Rust's `Child` does NOT kill the process on drop. Belt-and-suspenders with the
+    /// supervisor (which also reaps the Core's children): this covers a Core exit that
+    /// the supervisor doesn't tear the session down for, e.g. a panic that unwinds out
+    /// of the event loop. NOTE: the panic path relies on the default `panic = "unwind"`
+    /// — a `panic = "abort"` profile would skip Drop (the supervisor still reaps then).
+    fn drop(&mut self) {
+        for child in &mut self.launcher_children {
+            let _ = child.kill(); // SIGKILL — we're shutting down
+            let _ = child.wait(); // reap the zombie
         }
     }
 }
