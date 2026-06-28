@@ -125,6 +125,9 @@ pub struct TheCore {
     /// [`Self::queue_redraw`] is a harmless no-op there. `Rc`-backed: shared with
     /// the winit source, both run on the single calloop thread.
     pub winit_redraw: Option<Rc<dyn Fn()>>,
+    /// TTY-backend state (libseat session + per-GPU DRM/render backends). `None` on the
+    /// winit backend (and in tests). Set by [`init_udev`](crate::udev::init_udev).
+    pub udev: Option<crate::udev::UdevData>,
 
     // Minimal in-memory workspace state (no dynamic-workspace policy in M0).
     /// Index of the active workspace (`0..WORKSPACE_COUNT`).
@@ -259,6 +262,7 @@ impl TheCore {
             data_device_state,
             popups,
             seat,
+            udev: None,
         }
     }
 
