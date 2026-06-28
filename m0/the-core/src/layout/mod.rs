@@ -380,7 +380,8 @@ pub enum LayoutKind {
     Spiral,
     /// Fibonacci dwindle (cascades to a corner).
     Dwindle,
-    Mixed,
+    /// Float + tile coexistence; the inner strategy tiles its tiled subset (BSP or Rows).
+    Mixed(tiled::TilingStrategy),
 }
 
 impl LayoutKind {
@@ -388,9 +389,8 @@ impl LayoutKind {
     /// implemented modes — `"floating"`, `"tiled"`/`"bsp"`, `"rows"`/`"row"`,
     /// `"monocle"`/`"stack"`, `"spiral"`, `"dwindle"` — and returns `None` for
     /// anything else so the bus handler rejects it (→ `InvalidArgs`) rather than
-    /// silently picking a default. `"mixed"` is intentionally still rejected until
-    /// it's implemented (so it can't be accepted and then degraded to Floating by
-    /// [`build`]).
+    /// silently picking a default. `"mixed"`/`"mixed-bsp"` and `"mixed-rows"` select
+    /// the Mixed layout with the respective tiled-subset strategy.
     pub fn from_mode(mode: &str) -> Option<Self> {
         match mode.to_ascii_lowercase().as_str() {
             "floating" => Some(Self::Floating),
@@ -399,7 +399,8 @@ impl LayoutKind {
             "monocle" | "stack" => Some(Self::Monocle),
             "spiral" => Some(Self::Spiral),
             "dwindle" => Some(Self::Dwindle),
-            "mixed" => Some(Self::Mixed),
+            "mixed" | "mixed-bsp" => Some(Self::Mixed(tiled::TilingStrategy::Bsp)),
+            "mixed-rows" | "mixed-row" => Some(Self::Mixed(tiled::TilingStrategy::Rows)),
             _ => None,
         }
     }
@@ -411,8 +412,8 @@ impl LayoutKind {
 /// panicking. The caller `arrange`s the result on the active workspace.
 pub fn build(kind: LayoutKind, snap: LayoutSnapshot, _area: LayoutArea) -> Box<dyn Layout> {
     use tiled::TilingStrategy as S;
-    if kind == LayoutKind::Mixed {
-        return Box::new(mixed::Mixed::from_snapshot(&snap));
+    if let LayoutKind::Mixed(strategy) = kind {
+        return Box::new(mixed::Mixed::from_snapshot(&snap, strategy));
     }
     let strategy = match kind {
         LayoutKind::Tiled => Some(S::Bsp),
@@ -420,7 +421,7 @@ pub fn build(kind: LayoutKind, snap: LayoutSnapshot, _area: LayoutArea) -> Box<d
         LayoutKind::Monocle => Some(S::Monocle),
         LayoutKind::Spiral => Some(S::Spiral),
         LayoutKind::Dwindle => Some(S::Dwindle),
-        LayoutKind::Floating | LayoutKind::Mixed => None,
+        LayoutKind::Floating | LayoutKind::Mixed(_) => None,
     };
     match strategy {
         Some(strategy) => Box::new(tiled::Tiled::from_snapshot_with(&snap, strategy)),

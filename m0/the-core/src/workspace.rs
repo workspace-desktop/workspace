@@ -188,7 +188,7 @@ impl TheCore {
         let name = self.workspaces[self.active_workspace].layout.name();
         let already = match kind {
             LayoutKind::Tiled => name == "tiled",
-            LayoutKind::Mixed => name == "mixed",
+            LayoutKind::Mixed(_) => name == "mixed",
             LayoutKind::Floating => name == "floating",
             // Other tiled-family kinds (Rows/Monocle/…) aren't key-bound; (re)build.
             _ => false,

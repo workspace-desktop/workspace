@@ -59,7 +59,9 @@ impl TheCore {
                             }
                             if mods.logo && is_m {
                                 state.pending_super_m_release = true;
-                                state.set_active_mode(crate::layout::LayoutKind::Mixed);
+                                state.set_active_mode(crate::layout::LayoutKind::Mixed(
+                                    crate::layout::tiled::TilingStrategy::Bsp,
+                                ));
                                 return FilterResult::Intercept(());
                             }
                             if mods.logo && is_g {

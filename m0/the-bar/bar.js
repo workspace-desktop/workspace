@@ -47,12 +47,11 @@ const WorkspacesIface = `
 </node>`;
 
 // Windowing modes the gear-menu offers, mapped to the Core's SetLayout strings.
-// (Mixed is always BSP for now; "Mixed (Rows)" lands once the Core's Mixed layout
-// takes a tiling strategy.)
 const MODES = [
     ['Tiling — BSP', 'tiled'],
     ['Tiling — Rows', 'rows'],
-    ['Mixed', 'mixed'],
+    ['Mixed — BSP', 'mixed'],
+    ['Mixed — Rows', 'mixed-rows'],
     ['Floating', 'floating'],
 ];
 
