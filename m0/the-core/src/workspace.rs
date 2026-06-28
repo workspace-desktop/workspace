@@ -215,10 +215,85 @@ impl TheCore {
         self.cancel_pointer_grab();
         self.with_layout(|layout, space, area| layout.toggle_float(space, area, &window));
         self.with_layout(|layout, space, area| layout.arrange(space, area));
+        // Keep force_float consistent with this manual per-window choice: a window the
+        // user just tiled is no longer force-floating (even if its app is pinned), so
+        // the (frozen, now is_user_decided) flag matches reality.
+        let pinned =
+            layout::app_id_of(&window).is_some_and(|id| self.always_float_apps.contains(&id));
+        let floats_now = layout::window_state(&window)
+            .is_some_and(|s| self.workspaces[self.active_workspace].layout.floats(s.id));
+        layout::set_force_float(&window, floats_now && pinned);
         // Raise the just-toggled (still-focused) window to the top. arrange re-raises
         // all floats, so without this a freshly-floated window could sit under an
         // older overlapping float and be hidden.
         self.space.raise_element(&window, true);
+        self.queue_redraw();
+        self.refresh_pointer_focus();
+    }
+
+    /// Toggle the focused window's APP between always-float and normal (per-app
+    /// permanent float). Bound to `Super+Shift+F`. Records the `app_id` globally so
+    /// future windows of that app auto-float, and flips every currently-mapped window
+    /// of that app on the ACTIVE workspace to match right now.
+    ///
+    /// Scope (v1): the immediate flip covers the active workspace + all future windows
+    /// (via the app_id set). Windows of the app already mapped on OTHER (stashed)
+    /// workspaces aren't retroactively re-floated — re-pin there, or rely on it for the
+    /// app's next-opened window. Cross-workspace retro-flip is a follow-up.
+    pub fn toggle_focused_app_always_float(&mut self) {
+        let keyboard = self.seat.get_keyboard().unwrap();
+        let Some(surface) = keyboard.current_focus() else {
+            return;
+        };
+        let Some(focused) = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &surface))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(app_id) = layout::app_id_of(&focused).filter(|id| !id.is_empty()) else {
+            return;
+        };
+        // Toggle membership; `now_float` is the new pin state for this app.
+        let now_float = if self.always_float_apps.remove(&app_id) {
+            false
+        } else {
+            self.always_float_apps.insert(app_id.clone());
+            true
+        };
+        self.cancel_pointer_grab();
+        let matching: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|w| layout::app_id_of(w).as_deref() == Some(app_id.as_str()))
+            .cloned()
+            .collect();
+        let mut floated = Vec::new();
+        for w in &matching {
+            layout::set_force_float(w, now_float);
+            let Some(id) = layout::window_state(w).map(|s| s.id) else {
+                continue;
+            };
+            // Target = what the layout WANTS now that force_float changed. On unpin this
+            // is should_float, so a dialog / fixed-size window stays floating instead of
+            // being wrongly tiled; on pin it's true.
+            let desired = self.workspaces[self.active_workspace].layout.wants_float(w);
+            if self.workspaces[self.active_workspace].layout.floats(id) != desired {
+                self.with_layout(|layout, space, area| layout.toggle_float(space, area, w));
+                if desired {
+                    floated.push(w.clone());
+                }
+            }
+        }
+        self.with_layout(|layout, space, area| layout.arrange(space, area));
+        // Newly-floated windows (and the focused one) go on top so they aren't hidden
+        // under older floats — arrange preserves existing float z-order otherwise.
+        for w in &floated {
+            self.space.raise_element(w, false);
+        }
+        self.space.raise_element(&focused, true);
         self.queue_redraw();
         self.refresh_pointer_focus();
     }

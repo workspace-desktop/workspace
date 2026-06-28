@@ -95,6 +95,10 @@ pub struct TheCore {
     pub pending_super_space_release: bool,
     /// Same swallow-the-release dance for `Super+F` (toggle the focused window float).
     pub pending_super_f_release: bool,
+    /// `app_id`s the user pinned to ALWAYS float (per-app permanent float, toggled with
+    /// Super+Shift+F). Windows of these apps get `WindowState.force_float` set, so the
+    /// Mixed layout floats them. Global across workspaces.
+    pub always_float_apps: std::collections::HashSet<String>,
     /// True after a left-press was consumed as a tab / detach-button click, so the
     /// matching left-release is swallowed too (the client must not see a bare mouse-up
     /// with no preceding mouse-down). See [`crate::input`].
@@ -208,6 +212,7 @@ impl TheCore {
             pending_super_t_release: false,
             pending_super_space_release: false,
             pending_super_f_release: false,
+            always_float_apps: std::collections::HashSet::new(),
             pending_tab_release: false,
             launcher_children: Vec::new(),
             focused_layer: None,

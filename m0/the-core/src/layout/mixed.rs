@@ -121,6 +121,10 @@ impl Mixed {
         let Some(toplevel) = window.toplevel() else {
             return false;
         };
+        // The user pinned this window's app to always-float.
+        if window_state(window).is_some_and(|s| s.force_float) {
+            return true;
+        }
         if toplevel.parent().is_some() {
             return true;
         }
@@ -260,6 +264,14 @@ impl Layout for Mixed {
         }
         Self::center_over_parent(space, area, window);
         true
+    }
+
+    fn wants_float(&self, window: &Window) -> bool {
+        Self::should_float(window)
+    }
+
+    fn is_user_decided(&self, id: WinId) -> bool {
+        self.auto_handled.contains(&id)
     }
 
     fn toggle_float(&mut self, space: &mut Space<Window>, area: LayoutArea, window: &Window) {

@@ -44,8 +44,11 @@ impl TheCore {
                         let is_t = keysym.modified_sym().raw() == keysyms::KEY_t;
                         // Super+Space summons the app launcher (a separate process).
                         let is_space = keysym.modified_sym().raw() == keysyms::KEY_space;
-                        // Super+F toggles the focused window tiled<->floating (Mixed).
-                        let is_f = keysym.modified_sym().raw() == keysyms::KEY_f;
+                        // Super+F toggles the focused window tiled<->floating (Mixed);
+                        // Super+Shift+F pins/unpins its app to always-float. Match both
+                        // cases since Shift maps the modified sym to 'F'.
+                        let is_f =
+                            matches!(keysym.modified_sym().raw(), keysyms::KEY_f | keysyms::KEY_F);
                         if pressed {
                             if mods.logo && is_t {
                                 state.pending_super_t_release = true;
@@ -59,7 +62,11 @@ impl TheCore {
                             }
                             if mods.logo && is_f {
                                 state.pending_super_f_release = true;
-                                state.toggle_focused_window_float();
+                                if mods.shift {
+                                    state.toggle_focused_app_always_float();
+                                } else {
+                                    state.toggle_focused_window_float();
+                                }
                                 return FilterResult::Intercept(());
                             }
                         } else if is_t && state.pending_super_t_release {
