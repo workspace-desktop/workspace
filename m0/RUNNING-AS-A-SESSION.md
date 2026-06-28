@@ -10,10 +10,34 @@ There are two ways to run the shell, and right now only the first one works:
 
 ---
 
+## 0. Getting the code onto the VM + one-shot setup
+
+The repo is private, so a plain `git clone` on the VM needs auth. Easiest is a **shared
+folder**: mount this host repo into the VM (QEMU/virt-manager **virtio-fs**, or a
+VirtualBox/VMware shared folder) so edits appear live with no re-sync. Then, in the VM,
+run the setup script **once**:
+
+```sh
+cd /path/to/the/mounted/repo
+./m0/vm-bootstrap.sh          # installs deps + rustup + builds the-core
+```
+
+`vm-bootstrap.sh` builds into a **VM-local** target dir (`~/.cache/workspace-target`),
+NOT the repo's `target/` — important for a shared folder, so the VM's Ubuntu build
+doesn't clobber the host's Arch build. It prints the binary path; `dev-supervisor.sh`
+honors the same `CARGO_TARGET_DIR`. After a code change on the host, just re-run
+`cargo build` (or `vm-bootstrap.sh`) in the VM — no re-sync.
+
+(No shared folder? `rsync -a --exclude target ./ user@vm:/workspace/` from the host
+re-syncs over SSH with no GitHub auth; or `gh auth login` on the VM then `gh repo clone`.)
+
+The deps below are also needed for the **TTY/DRM backend** build: `libdrm-dev libgbm-dev
+libinput-dev libseat-dev libudev-dev` (the bootstrap installs them). The manual steps:
+
 ## 1. Run it nested (works today, including in the VM)
 
-the-core's only backend is `--winit`: it opens a window inside whatever compositor is
-already running (your Ubuntu VM's default GNOME/KDE session). So in the VM:
+the-core's only backend that draws today is `--winit`: it opens a window inside whatever
+compositor is already running (your Ubuntu VM's default GNOME/KDE session). So in the VM:
 
 ```sh
 # 1. Rust toolchain via rustup — NOT apt's `cargo`. the-core needs rustc 1.88+
@@ -28,9 +52,11 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y   # then
 #    - libgtk4-layer-shell0       : the layer-shell lib the supervisor LD_PRELOADs
 #    - gir1.2-gtk4layershell-1.0  : its typelib (GJS `gi://Gtk4LayerShell` import)
 #    - libwayland-dev libxkbcommon-dev : headers the Rust core builds against
+#    - libdrm/gbm/input/seat/udev-dev  : the TTY/DRM backend links these (always built in)
 sudo apt install build-essential pkg-config gjs \
     gir1.2-gtk-4.0 libgtk4-layer-shell0 gir1.2-gtk4layershell-1.0 \
-    libwayland-dev libxkbcommon-dev
+    libwayland-dev libxkbcommon-dev \
+    libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev
 # (On Ubuntu 24.04 LTS the two layer-shell packages may not be in the archive yet — if
 #  apt can't find them, build gtk4-layer-shell from source: https://github.com/wmww/gtk4-layer-shell)
 
