@@ -95,6 +95,9 @@ pub struct TheCore {
     pub pending_super_space_release: bool,
     /// Same swallow-the-release dance for `Super+F` (toggle the focused window float).
     pub pending_super_f_release: bool,
+    /// Same, for `Super+M` (set Mixed) and `Super+G` (set Floating) — the mode-set keys.
+    pub pending_super_m_release: bool,
+    pub pending_super_g_release: bool,
     /// `app_id`s the user pinned to ALWAYS float (per-app permanent float, toggled with
     /// Super+Shift+F). Windows of these apps get `WindowState.force_float` set, so the
     /// Mixed layout floats them. Global across workspaces.
@@ -212,6 +215,8 @@ impl TheCore {
             pending_super_t_release: false,
             pending_super_space_release: false,
             pending_super_f_release: false,
+            pending_super_m_release: false,
+            pending_super_g_release: false,
             always_float_apps: std::collections::HashSet::new(),
             pending_tab_release: false,
             launcher_children: Vec::new(),
