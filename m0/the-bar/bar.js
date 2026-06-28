@@ -35,12 +35,26 @@ const WorkspacesIface = `
     <method name="Activate">
       <arg type="u" direction="in" name="id"/>
     </method>
+    <method name="SetLayout">
+      <arg type="u" direction="in" name="workspace"/>
+      <arg type="s" direction="in" name="mode"/>
+    </method>
     <signal name="ActiveChanged">
       <arg type="u" name="id"/>
     </signal>
     <property name="ActiveWorkspace" type="u" access="read"/>
   </interface>
 </node>`;
+
+// Windowing modes the gear-menu offers, mapped to the Core's SetLayout strings.
+// (Mixed is always BSP for now; "Mixed (Rows)" lands once the Core's Mixed layout
+// takes a tiling strategy.)
+const MODES = [
+    ['Tiling — BSP', 'tiled'],
+    ['Tiling — Rows', 'rows'],
+    ['Mixed', 'mixed'],
+    ['Floating', 'floating'],
+];
 
 const CoreProxy = Gio.DBusProxy.makeProxyWrapper(CoreIface);
 const WorkspacesProxy = Gio.DBusProxy.makeProxyWrapper(WorkspacesIface);
@@ -110,6 +124,36 @@ app.connect('activate', () => {
             if (err) logError(err, 'the-bar: Activate failed');
         });
     });
+
+    // --- Settings gear (right edge): a popover to set the current workspace's
+    // windowing mode by mouse, mirroring the Super+T/M/G keys.
+    const settingsBtn = new Gtk.MenuButton({ icon_name: 'emblem-system-symbolic' });
+    const popover = new Gtk.Popover();
+    const menu = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL,
+        spacing: 2,
+        margin_top: 6,
+        margin_bottom: 6,
+        margin_start: 6,
+        margin_end: 6,
+    });
+    const heading = new Gtk.Label({ label: 'Windowing mode', xalign: 0 });
+    heading.add_css_class('dim-label');
+    menu.append(heading);
+    for (const [label, mode] of MODES) {
+        const item = new Gtk.Button({ label, has_frame: false });
+        item.get_child().set_halign(Gtk.Align.START);
+        item.connect('clicked', () => {
+            ws.SetLayoutRemote(currentWs, mode, (_res, err) => {
+                if (err) logError(err, `the-bar: SetLayout(${mode}) failed`);
+            });
+            popover.popdown();
+        });
+        menu.append(item);
+    }
+    popover.set_child(menu);
+    settingsBtn.set_popover(popover);
+    bar.set_end_widget(settingsBtn);
 
     win.set_child(bar);
     win.present();
