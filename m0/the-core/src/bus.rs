@@ -243,11 +243,12 @@ pub fn emit_ready(conn: &Connection) -> zbus::Result<()> {
     zbus::block_on(Core1::ready(iface.signal_emitter()))
 }
 
-/// Emit `org.theshell.Workspaces1.ActiveChanged(id)` from outside a handler
-/// (i.e. from the compositor thread, after it applies a workspace switch).
+/// Emit `org.theshell.Workspaces1.ActiveChanged(id)` from outside a handler.
 ///
-/// Note: `zbus::block_on` briefly blocks the calling thread until the signal is
-/// queued. Fine for M0; revisit if it ever stalls the compositor loop.
+/// `zbus::block_on` blocks the calling thread until the send completes, so this is
+/// driven from the dedicated `the-core-bus-emit` thread (see
+/// [`TheCore::init_shell_bus`](crate::state)), NEVER the compositor thread — a wedged
+/// bus must not stall the calloop loop.
 pub fn emit_active_changed(conn: &Connection, id: u32) -> zbus::Result<()> {
     let object_server = conn.object_server();
     let iface = object_server.interface::<_, Workspaces1>(WORKSPACES_PATH)?;
