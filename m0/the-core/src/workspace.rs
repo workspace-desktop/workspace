@@ -185,14 +185,15 @@ impl TheCore {
     /// re-pressing the key never rebuilds or disturbs the existing layout — unlike a
     /// toggle, pressing the same key twice keeps you there.
     pub fn set_active_mode(&mut self, kind: LayoutKind) {
-        let target = match kind {
-            LayoutKind::Tiled => "tiled",
-            LayoutKind::Mixed => "mixed",
-            LayoutKind::Floating => "floating",
-            // Other tiled-family kinds (Rows/Monocle/…) aren't key-bound; never no-op.
-            _ => "",
+        let name = self.workspaces[self.active_workspace].layout.name();
+        let already = match kind {
+            LayoutKind::Tiled => name == "tiled",
+            LayoutKind::Mixed => name == "mixed",
+            LayoutKind::Floating => name == "floating",
+            // Other tiled-family kinds (Rows/Monocle/…) aren't key-bound; (re)build.
+            _ => false,
         };
-        if self.workspaces[self.active_workspace].layout.name() == target {
+        if already {
             return;
         }
         self.set_workspace_layout(self.active_workspace, kind);
