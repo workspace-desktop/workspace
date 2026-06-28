@@ -192,11 +192,12 @@ export class ExtensionHost {
             );
             if (!underRoot) throw new Error(`refusing path outside trusted roots: ${canon}`);
             const info = Gio.File.new_for_path(p).query_info(
-                'unix::mode,unix::uid',
+                'unix::mode,owner::user',
                 Gio.FileQueryInfoFlags.NONE,
                 null
             );
-            if (info.get_attribute_uint32('unix::uid') !== GLib.get_user_id())
+            // GJS has no GLib.get_user_id(); compare the owner USERNAME instead.
+            if (info.get_attribute_string('owner::user') !== GLib.get_user_name())
                 throw new Error(`not owned by you: ${p}`);
             if (info.get_attribute_uint32('unix::mode') & 0o022)
                 throw new Error(`group/other-writable, refusing: ${p}`);
