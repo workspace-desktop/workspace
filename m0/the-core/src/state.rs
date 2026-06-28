@@ -662,7 +662,9 @@ impl TheCore {
     /// queued the backend idles (this is what kills the old busy-loop). A no-op
     /// before the winit backend is up (probe/tests).
     pub fn queue_redraw(&mut self) {
-        if self.winit_redraw.is_none() || self.redraw_queued {
+        // Either backend can take a redraw: winit asks its nested window to repaint; the
+        // TTY backend renders its DRM surfaces. No backend (bus-probe / tests) → no-op.
+        if (self.winit_redraw.is_none() && self.udev.is_none()) || self.redraw_queued {
             return;
         }
         self.redraw_queued = true;
@@ -672,7 +674,10 @@ impl TheCore {
             .loop_handle
             .insert_source(timer, move |_deadline, _, data| {
                 if let Some(request_redraw) = &data.state.winit_redraw {
-                    request_redraw();
+                    request_redraw(); // winit's Redraw handler clears redraw_queued
+                } else if data.state.udev.is_some() {
+                    data.state.redraw_queued = false; // clear so new damage re-arms
+                    crate::udev::render(&mut data.state);
                 }
                 TimeoutAction::Drop // one-shot
             })
