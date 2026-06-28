@@ -226,18 +226,18 @@ pub fn init_winit(
                     } else {
                         0
                     };
-                    let render_result = {
-                        // A transient GL/EGL error here (host VT-switch, suspend/resume,
-                        // window resize, GPU reset, or resource exhaustion) must DROP THE
-                        // FRAME, never unwind the calloop thread and kill the session.
-                        let (renderer, mut framebuffer) = match backend.bind() {
-                            Ok(rf) => rf,
-                            Err(e) => {
-                                tracing::error!(?e, "winit: bind failed; skipping frame");
-                                state.queue_redraw(); // retry on the next tick
-                                return;
-                            }
-                        };
+                    // A transient GL/EGL error here (host VT-switch, suspend/resume,
+                    // window resize, GPU reset, or resource exhaustion) must DROP THE
+                    // FRAME — None — never unwind the calloop thread and kill the session.
+                    // We still fall through to the cleanup below (refresh / popups /
+                    // flush_clients) so a dropped frame doesn't stall clients.
+                    let render_result = match backend.bind() {
+                        Err(e) => {
+                            tracing::error!(?e, "winit: bind failed; skipping frame");
+                            state.queue_redraw(); // retry on the next tick
+                            None
+                        }
+                        Ok((renderer, mut framebuffer)) => {
                         bound_once = true;
                         // Overlays render front-to-back (index 0 on top), so push the
                         // tab LABELS before the solid tab BACKGROUNDS — the text must
@@ -275,12 +275,13 @@ pub fn init_winit(
                             &mut damage_tracker,
                             [0.1, 0.1, 0.1, 1.0],
                         ) {
-                            Ok(r) => r,
+                            Ok(r) => Some(r),
                             Err(e) => {
                                 tracing::error!(?e, "winit: frame render failed; skipping frame");
                                 state.queue_redraw();
-                                return;
+                                None
                             }
+                        }
                         }
                     };
 
@@ -288,7 +289,9 @@ pub fn init_winit(
                     // to repaint (RenderOutputResult::skipped): don't swap buffers
                     // and don't send frame callbacks — a client that did not commit
                     // gets no callback, which is exactly the desired idle behaviour.
-                    if let Some(damage) = render_result.damage {
+                    // `render_result == None` means bind/render failed: skip the swap,
+                    // but STILL run the cleanup below.
+                    if let Some(damage) = render_result.and_then(|r| r.damage) {
                         if let Err(e) = backend.submit(Some(damage)) {
                             // Swap failed (lost EGL surface / driver error): drop the
                             // frame, retry next tick, and DON'T send frame callbacks for
