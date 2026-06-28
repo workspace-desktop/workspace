@@ -75,6 +75,9 @@ pub struct UdevData {
     pub primary_gpu: Option<DrmNode>,
     /// One render backend per opened GPU, keyed by its DRM node.
     pub backends: HashMap<DrmNode, DeviceBackend>,
+    /// A handle to the libinput context (the backend owns another clone), kept so input
+    /// can be suspended/resumed across VT switches.
+    pub libinput: Libinput,
 }
 
 /// Per-GPU render stack: the DRM device, its GBM allocator device, a GLES renderer on
@@ -127,6 +130,9 @@ pub fn init_udev(
     libinput_context
         .udev_assign_seat(&seat_name)
         .map_err(|()| format!("udev: failed to assign libinput seat '{seat_name}'"))?;
+    // Keep a clone (shares the underlying context) to suspend/resume across VT switches;
+    // the backend takes the original.
+    let libinput_handle = libinput_context.clone();
     let libinput_backend = LibinputInputBackend::new(libinput_context);
 
     let udev_backend = UdevBackend::new(&seat_name)?;
@@ -139,6 +145,7 @@ pub fn init_udev(
         session,
         primary_gpu: None,
         backends: HashMap::new(),
+        libinput: libinput_handle,
     });
     for (device_id, path) in initial {
         device_added(&mut data.state, device_id, path, &primary_gpu_path);
@@ -146,16 +153,11 @@ pub fn init_udev(
 
     let handle = event_loop.handle();
 
-    // Session pause/resume (VT switch). Stage 4 pauses/activates the DRM devices +
-    // libinput here; for now just log.
+    // Session pause/resume = VT switched away/back: release/re-acquire the DRM master +
+    // suspend/resume input, and repaint on return.
     handle
-        .insert_source(session_notifier, |event, _, _data| match event {
-            SessionEvent::PauseSession => {
-                tracing::info!("udev: session paused (VT switched away)")
-            }
-            SessionEvent::ActivateSession => {
-                tracing::info!("udev: session activated (VT switched back)")
-            }
+        .insert_source(session_notifier, |event, _, data| {
+            on_session_event(&mut data.state, event)
         })
         .map_err(|e| format!("udev: failed to insert the session source: {e}"))?;
 
@@ -550,6 +552,61 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
     state.space.refresh();
     state.popups.cleanup();
     render_surface(state, node, crtc);
+}
+
+/// VT switched away (`PauseSession`) or back (`ActivateSession`): release / re-acquire the
+/// DRM master and suspend / resume libinput, repainting on return. Per smithay's docs, on
+/// re-activation each compositor is `reset_state()`d so the next frame is a full modeset.
+fn on_session_event(state: &mut TheCore, event: SessionEvent) {
+    match event {
+        SessionEvent::PauseSession => {
+            tracing::info!("udev: session paused (VT switched away)");
+            let Some(udev) = state.udev.as_mut() else {
+                return;
+            };
+            udev.libinput.suspend();
+            for backend in udev.backends.values_mut() {
+                backend.drm.pause();
+                // An in-flight flip won't complete while paused; clear so resume renders.
+                for surface in backend.surfaces.values_mut() {
+                    surface.pending = false;
+                }
+            }
+        }
+        SessionEvent::ActivateSession => {
+            tracing::info!("udev: session activated (VT switched back)");
+            {
+                let Some(udev) = state.udev.as_mut() else {
+                    return;
+                };
+                if udev.libinput.resume().is_err() {
+                    tracing::warn!("udev: libinput resume failed");
+                }
+                for backend in udev.backends.values_mut() {
+                    if let Err(e) = backend.drm.activate(false) {
+                        tracing::warn!(error = %e, "udev: DRM activate failed");
+                    }
+                    for surface in backend.surfaces.values_mut() {
+                        if let Err(e) = surface.compositor.reset_state() {
+                            tracing::warn!(error = %e, "udev: compositor reset_state failed");
+                        }
+                        // Drain a flip that was in flight at the switch instant: dropping
+                        // the master cancelled its page-flip, so its vblank never arrives
+                        // and the compositor's internal `pending_frame` stays set. Without
+                        // this, `queue_frame` (which only submits when `pending_frame` is
+                        // None) silently refuses to submit and the surface stays BLACK on
+                        // return. `frame_submitted()` clears it (and is a no-op when none).
+                        // (A lost-vblank watchdog — tracked for later — would also recover
+                        // this, but the drain is needed regardless.)
+                        let _ = surface.compositor.frame_submitted();
+                        surface.pending = false;
+                    }
+                }
+            }
+            // Borrow released — repaint (a full modeset, since reset_state set reset_pending).
+            render(state);
+        }
+    }
 }
 
 /// Drop the render backend for a removed GPU and unregister its vblank source. Its
