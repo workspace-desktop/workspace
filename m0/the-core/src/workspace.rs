@@ -180,17 +180,22 @@ impl TheCore {
         tracing::info!(idx, mode = self.workspaces[idx].layout.name(), "layout set");
     }
 
-    /// Toggle the active workspace between Tiled and Floating. Bound to Super+T so
-    /// the tiling can be exercised without a D-Bus call.
-    pub fn toggle_active_tiling(&mut self) {
-        let idx = self.active_workspace;
-        // Mixed is the default tiled-side mode, so Super+T toggles Floating <-> Mixed.
-        let next = if self.workspaces[idx].layout.name() == "floating" {
-            LayoutKind::Mixed
-        } else {
-            LayoutKind::Floating
+    /// SET the active workspace's layout mode directly (Super+T = Tiled, Super+M =
+    /// Mixed, Super+G = Floating). Idempotent: a no-op when already in that mode, so
+    /// re-pressing the key never rebuilds or disturbs the existing layout — unlike a
+    /// toggle, pressing the same key twice keeps you there.
+    pub fn set_active_mode(&mut self, kind: LayoutKind) {
+        let target = match kind {
+            LayoutKind::Tiled => "tiled",
+            LayoutKind::Mixed => "mixed",
+            LayoutKind::Floating => "floating",
+            // Other tiled-family kinds (Rows/Monocle/…) aren't key-bound; never no-op.
+            _ => "",
         };
-        self.set_workspace_layout(idx, next);
+        if self.workspaces[self.active_workspace].layout.name() == target {
+            return;
+        }
+        self.set_workspace_layout(self.active_workspace, kind);
     }
 
     /// Toggle the keyboard-focused window between tiled and floating (Mixed mode).

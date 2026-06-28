@@ -37,11 +37,13 @@ impl TheCore {
                     serial,
                     time,
                     |state, mods, keysym| {
-                        // Super+T toggles the active workspace tiled/floating. Act on
-                        // press; swallow the matching release too (tracked via
-                        // pending_super_t_release) so the client never sees an unmatched
-                        // key-up even if the user releases Super before T.
+                        // Workspace mode SET keys (idempotent): Super+T = Tiling,
+                        // Super+M = Mixed, Super+G = Floating. Act on press; swallow the
+                        // matching release (tracked via pending_super_*_release) so the
+                        // client never sees an unmatched key-up if Super is freed first.
                         let is_t = keysym.modified_sym().raw() == keysyms::KEY_t;
+                        let is_m = keysym.modified_sym().raw() == keysyms::KEY_m;
+                        let is_g = keysym.modified_sym().raw() == keysyms::KEY_g;
                         // Super+Space summons the app launcher (a separate process).
                         let is_space = keysym.modified_sym().raw() == keysyms::KEY_space;
                         // Super+F toggles the focused window tiled<->floating (Mixed);
@@ -52,7 +54,17 @@ impl TheCore {
                         if pressed {
                             if mods.logo && is_t {
                                 state.pending_super_t_release = true;
-                                state.toggle_active_tiling();
+                                state.set_active_mode(crate::layout::LayoutKind::Tiled);
+                                return FilterResult::Intercept(());
+                            }
+                            if mods.logo && is_m {
+                                state.pending_super_m_release = true;
+                                state.set_active_mode(crate::layout::LayoutKind::Mixed);
+                                return FilterResult::Intercept(());
+                            }
+                            if mods.logo && is_g {
+                                state.pending_super_g_release = true;
+                                state.set_active_mode(crate::layout::LayoutKind::Floating);
                                 return FilterResult::Intercept(());
                             }
                             if mods.logo && is_space {
@@ -71,6 +83,12 @@ impl TheCore {
                             }
                         } else if is_t && state.pending_super_t_release {
                             state.pending_super_t_release = false;
+                            return FilterResult::Intercept(());
+                        } else if is_m && state.pending_super_m_release {
+                            state.pending_super_m_release = false;
+                            return FilterResult::Intercept(());
+                        } else if is_g && state.pending_super_g_release {
+                            state.pending_super_g_release = false;
                             return FilterResult::Intercept(());
                         } else if is_space && state.pending_super_space_release {
                             state.pending_super_space_release = false;
