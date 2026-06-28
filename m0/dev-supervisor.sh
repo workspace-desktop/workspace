@@ -18,7 +18,10 @@ set -u
 # child (and its new group leader), which the group-kill teardown relies on.
 set +m
 HERE="$(cd "$(dirname "$0")" && pwd)"
-CORE_BIN="$HERE/the-core/target/debug/the-core"
+# Locate the built binary. Honor an explicit override, then CARGO_TARGET_DIR (set when
+# building a host-mounted shared folder into a VM-local target dir; see vm-bootstrap.sh),
+# else the in-tree default. `cargo build` below already respects CARGO_TARGET_DIR.
+CORE_BIN="${THESHELL_CORE_BIN:-${CARGO_TARGET_DIR:-$HERE/the-core/target}/debug/the-core}"
 
 # A component that dies within MIN_UPTIME seconds counts as a "fast crash"; after
 # MAX_FAST_CRASHES consecutive fast crashes we stop respawning it (no 1Hz spin loop).
