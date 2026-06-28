@@ -110,7 +110,7 @@ backend reuses them unchanged. The new code is the device/seat/VT plumbing **plu
 DRM presentation side (a GBM swapchain / `DrmCompositor`, atomic commits, vblank-driven
 frame scheduling, hotplug) — real work, but none of it touches the shell's behaviour.
 
-Once that backend exists, `the-core` gains e.g. a `--udev` flag, `theshell-session`
+Once that backend exists, `the-core` gains a `--tty` flag (in progress), `theshell-session`
 execs the supervisor with it, and the `.desktop` above boots straight into the shell.
 
 **This is the next milestone for "boot into it."** It's sizeable and needs real

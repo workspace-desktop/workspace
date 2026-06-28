@@ -23,6 +23,7 @@ pub mod layout;
 pub mod overlay;
 pub mod state;
 pub mod text;
+pub mod udev;
 pub mod winit;
 pub mod workspace;
 
@@ -41,22 +42,31 @@ pub struct CalloopData {
     pub display_handle: DisplayHandle,
 }
 
+/// Which backend the compositor drives the display + input through.
+#[derive(Clone, Copy)]
+pub enum Backend {
+    /// Nested winit window inside an existing host compositor (development).
+    Winit,
+    /// DRM/KMS on a bare TTY under libseat — a real login session (in progress).
+    Tty,
+}
+
 /// Parse the backend argument (anvil convention: first positional arg; no env
-/// auto-detect — see `m0-build-brief.md` pitfall #6). M0 supports only `--winit`.
-pub fn select_backend() -> Result<(), Box<dyn std::error::Error>> {
+/// auto-detect — see `m0-build-brief.md` pitfall #6).
+pub fn select_backend() -> Result<Backend, Box<dyn std::error::Error>> {
     match std::env::args().nth(1).as_deref() {
-        None | Some("--winit") => Ok(()),
+        None | Some("--winit") => Ok(Backend::Winit),
+        Some("--tty") => Ok(Backend::Tty),
         Some(other) => Err(format!(
-            "unknown backend '{other}'. Only '--winit' is supported in M0 \
-             (TTY/DRM backend is a later milestone)."
+            "unknown backend '{other}'. Use --winit (nested, default) or --tty (DRM session)."
         )
         .into()),
     }
 }
 
-/// Boot the compositor on the winit backend and run until the window is closed.
+/// Boot the compositor on the selected backend and run until it exits.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    select_backend()?;
+    let backend = select_backend()?;
 
     // Explicit `'static` so `TheCore::loop_handle: LoopHandle<'static, _>` (used to
     // arm the redraw Timer from commit()) type-checks. This is already the default
@@ -72,7 +82,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         display_handle,
     };
 
-    crate::winit::init_winit(&mut event_loop, &mut data)?;
+    match backend {
+        Backend::Winit => crate::winit::init_winit(&mut event_loop, &mut data)?,
+        Backend::Tty => crate::udev::init_udev(&mut event_loop, &mut data)?,
+    }
 
     tracing::info!(
         socket = ?data.state.socket_name,
@@ -80,8 +93,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Pre-warm the app launcher (hidden) so the first Super+Space is instant — it
-    // just toggles this resident process rather than cold-starting gjs+GTK.
-    data.state.spawn_launcher(true);
+    // just toggles this resident process rather than cold-starting gjs+GTK. Only on a
+    // backend that can show it; the TTY backend gets it once its render path lands.
+    if matches!(backend, Backend::Winit) {
+        data.state.spawn_launcher(true);
+    }
 
     event_loop.run(None, &mut data, move |data| {
         // Flush queued protocol events (e.g. layer-surface / xdg configures) to
