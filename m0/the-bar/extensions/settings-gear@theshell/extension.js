@@ -12,7 +12,12 @@ const MODES = [
 
 export function enable(ctx) {
     const { Gtk } = ctx;
-    const btn = new Gtk.MenuButton({ icon_name: 'preferences-system-symbolic' });
+    // tooltip + accessible LABEL so the icon-only button has a name for screen readers.
+    const btn = new Gtk.MenuButton({
+        icon_name: 'preferences-system-symbolic',
+        tooltip_text: 'Windowing mode',
+    });
+    btn.update_property([Gtk.AccessibleProperty.LABEL], ['Windowing mode']);
     const pop = new Gtk.Popover();
     const menu = new Gtk.Box({
         orientation: Gtk.Orientation.VERTICAL,

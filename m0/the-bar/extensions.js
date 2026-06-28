@@ -64,6 +64,8 @@ export class ExtensionHost {
 
         this._exts = new Map(); // uuid -> entry
         this._byDir = new Map(); // dir  -> uuid
+        this._builtinDirs = new Map(); // uuid -> built-in dir (even when shadowed)
+        this._pendingRootAdds = new Map(); // dir  -> debounce source id
         this._loadSeq = 0; // monotonic, guarantees a unique import URL per (re)load
 
         this._currentWs = 0;
@@ -92,7 +94,13 @@ export class ExtensionHost {
         });
         this._ws.connectSignal('ActiveChanged', (_p, _s, [id]) => this._setCurrentWs(id));
 
-        for (const root of [BUILTIN_DIR, USER_DIR]) this._discoverRoot(root);
+        // Discover sequentially (BUILTIN fully, THEN USER) so a USER override resolves
+        // deterministically against its built-in, then install the runtime watchers.
+        this._discoverAll().catch((e) => logError(e, '[bar/host] discovery failed'));
+    }
+
+    async _discoverAll() {
+        for (const root of [BUILTIN_DIR, USER_DIR]) await this._discoverRoot(root);
         for (const root of [BUILTIN_DIR, USER_DIR]) this._watchRoot(root);
     }
 
@@ -103,7 +111,7 @@ export class ExtensionHost {
 
     // --- discovery -----------------------------------------------------------------
 
-    _discoverRoot(root) {
+    async _discoverRoot(root) {
         const dir = Gio.File.new_for_path(root);
         let en;
         try {
@@ -115,15 +123,23 @@ export class ExtensionHost {
         } catch (e) {
             return; // root missing — fine
         }
-        let info;
-        while ((info = en.next_file(null)) !== null) {
-            if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
-            const subdir = GLib.build_filenamev([root, info.get_name()]);
-            const manifestPath = GLib.build_filenamev([subdir, 'metadata.json']);
-            if (!Gio.File.new_for_path(manifestPath).query_exists(null)) continue;
-            this._loadExtension(subdir).catch((e) =>
-                logError(e, `[bar/host] failed to load ${subdir}`)
-            );
+        try {
+            let info;
+            while ((info = en.next_file(null)) !== null) {
+                if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
+                const subdir = GLib.build_filenamev([root, info.get_name()]);
+                const manifestPath = GLib.build_filenamev([subdir, 'metadata.json']);
+                if (!Gio.File.new_for_path(manifestPath).query_exists(null)) continue;
+                try {
+                    await this._loadExtension(subdir);
+                } catch (e) {
+                    logError(e, `[bar/host] failed to load ${subdir}`);
+                }
+            }
+        } finally {
+            try {
+                en.close(null); // don't leak the dir fd
+            } catch (e) {}
         }
     }
 
@@ -146,23 +162,29 @@ export class ExtensionHost {
         return m;
     }
 
-    // Refuse to import code that isn't plausibly trusted: it must sit under a known
-    // root (no symlink/.. escape), be owned by us, and not be group/other-writable.
-    _assertTrusted(jsPath) {
-        const canon = GLib.canonicalize_filename(jsPath, null);
-        const underRoot = [BUILTIN_DIR, USER_DIR].some(
-            (r) => canon === r || canon.startsWith(r + '/')
-        );
-        if (!underRoot) throw new Error(`refusing to load outside trusted roots: ${canon}`);
-        const info = Gio.File.new_for_path(jsPath).query_info(
-            'unix::mode,unix::uid',
-            Gio.FileQueryInfoFlags.NONE,
-            null
-        );
-        const mode = info.get_attribute_uint32('unix::mode');
-        const uid = info.get_attribute_uint32('unix::uid');
-        if (uid !== GLib.get_user_id()) throw new Error(`not owned by you: ${jsPath}`);
-        if (mode & 0o022) throw new Error(`group/other-writable, refusing: ${jsPath}`);
+    // Refuse to import code that isn't plausibly trusted. The trust boundary is the
+    // whole extension directory, not just extension.js: if the dir or metadata.json is
+    // writable by others, an attacker could swap the manifest or add files. So check
+    // ownership + non-group/other-writable on the DIR, the manifest, AND extension.js,
+    // and require all to sit under a known root (no symlink/.. escape).
+    _assertTrusted(dir, jsPath) {
+        const manifest = GLib.build_filenamev([dir, 'metadata.json']);
+        for (const p of [dir, manifest, jsPath]) {
+            const canon = GLib.canonicalize_filename(p, null);
+            const underRoot = [BUILTIN_DIR, USER_DIR].some(
+                (r) => canon === r || canon.startsWith(r + '/')
+            );
+            if (!underRoot) throw new Error(`refusing path outside trusted roots: ${canon}`);
+            const info = Gio.File.new_for_path(p).query_info(
+                'unix::mode,unix::uid',
+                Gio.FileQueryInfoFlags.NONE,
+                null
+            );
+            if (info.get_attribute_uint32('unix::uid') !== GLib.get_user_id())
+                throw new Error(`not owned by you: ${p}`);
+            if (info.get_attribute_uint32('unix::mode') & 0o022)
+                throw new Error(`group/other-writable, refusing: ${p}`);
+        }
     }
 
     _cacheBust(jsPath) {
@@ -191,20 +213,19 @@ export class ExtensionHost {
         }
 
         const jsPath = GLib.build_filenamev([dir, 'extension.js']);
-        this._assertTrusted(jsPath);
+        this._assertTrusted(dir, jsPath);
 
-        // ATOMIC STAGING POINT: import the new module FIRST. If it throws (syntax error
-        // mid-edit), we return having touched nothing — the last-good instance lives on.
+        // Remember a built-in's dir even if a USER copy shadows it, so deleting the
+        // override can restore the built-in without a restart.
+        if (dir.startsWith(BUILTIN_DIR)) this._builtinDirs.set(uuid, dir);
+
+        // STAGING: import the new module, then build the new instance, all BEFORE
+        // retiring the old one. If the import throws (syntax error mid-edit) OR enable()
+        // throws, we return having touched nothing — the last-good instance lives on.
         const v = this._cacheBust(jsPath);
         const mod = await import(`file://${jsPath}?v=${v}`);
         if (typeof mod.enable !== 'function')
             throw new Error(`${uuid}: extension.js must export enable()`);
-
-        // New code imported clean — NOW it's safe to retire any old instance. Reuse the
-        // dir monitor ONLY for a same-dir reload; an override from a different dir
-        // (USER replacing BUILTIN) must cancel the old monitor and watch the new dir.
-        const sameDir = existing?.dir === dir;
-        if (this._exts.has(uuid)) this._teardown(uuid, /*keepMonitor=*/ sameDir);
 
         const ctx = this._makeContext(uuid, dir);
         let widget;
@@ -214,24 +235,29 @@ export class ExtensionHost {
             widget = ret instanceof Gtk.Widget ? ret : ret?.widget;
             if (!(widget instanceof Gtk.Widget))
                 throw new Error(`${uuid}: enable() must return a Gtk.Widget (or { widget })`);
-            this._mountInSlot(manifest.position, manifest.order, widget);
-
-            const monitor = sameDir ? existing.monitor : this._watchExtensionDir(dir, uuid);
-            this._exts.set(uuid, {
-                dir,
-                root: dir.startsWith(USER_DIR) ? USER_DIR : BUILTIN_DIR,
-                manifest,
-                mod,
-                ctx,
-                widget,
-                monitor,
-                debounce: 0,
-            });
-            this._byDir.set(dir, uuid);
         } catch (e) {
             ctx._dispose(); // reclaim anything a half-finished enable() acquired
-            throw e;
+            throw e; // old instance untouched → last-good stays mounted
         }
+
+        // New instance built clean — NOW retire the old + mount the new. Reuse the dir
+        // monitor ONLY for a same-dir reload; an override from a different dir (USER
+        // replacing BUILTIN) must cancel the old monitor and watch the new dir.
+        const sameDir = existing?.dir === dir;
+        if (this._exts.has(uuid)) this._teardown(uuid, /*keepMonitor=*/ sameDir);
+        this._mountInSlot(manifest.position, manifest.order, widget);
+        const monitor = sameDir ? existing.monitor : this._watchExtensionDir(dir, uuid);
+        this._exts.set(uuid, {
+            dir,
+            root: dir.startsWith(USER_DIR) ? USER_DIR : BUILTIN_DIR,
+            manifest,
+            mod,
+            ctx,
+            widget,
+            monitor,
+            debounce: 0,
+        });
+        this._byDir.set(dir, uuid);
     }
 
     // --- mounting (single item, no whole-bar rebuild) -------------------------------
@@ -291,7 +317,22 @@ export class ExtensionHost {
 
         const ctx = {
             uuid,
-            dataDir: GLib.build_filenamev([GLib.get_user_state_dir(), 'theshell', 'bar', uuid]),
+            // Per-extension state dir, CREATED on first access so a writer never hits
+            // ENOENT (and the cost is only paid by extensions that actually use it).
+            get dataDir() {
+                const d = GLib.build_filenamev([
+                    GLib.get_user_state_dir(),
+                    'theshell',
+                    'bar',
+                    uuid,
+                ]);
+                try {
+                    GLib.mkdir_with_parents(d, 0o755);
+                } catch (e) {
+                    logError(e, `[bar/ext ${uuid}] could not create dataDir`);
+                }
+                return d;
+            },
 
             // Toolkit handles, so extension.js needs no gi:// imports of its own.
             Gtk,
@@ -447,9 +488,13 @@ export class ExtensionHost {
         }
     }
 
-    // A new dir appeared in a root: wait for its files to settle, then load it.
+    // A new dir appeared in a root: wait for its files to settle, then load it. Dedupe
+    // per dir (a burst of CREATE events must not arm several loads of the same dir).
     _scheduleRootAdd(dir) {
-        GLib.timeout_add(GLib.PRIORITY_DEFAULT, DEBOUNCE_MS, () => {
+        const prev = this._pendingRootAdds.get(dir);
+        if (prev) GLib.source_remove(prev);
+        const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, DEBOUNCE_MS, () => {
+            this._pendingRootAdds.delete(dir);
             const manifestPath = GLib.build_filenamev([dir, 'metadata.json']);
             if (Gio.File.new_for_path(manifestPath).query_exists(null)) {
                 this._loadExtension(dir).catch((err) =>
@@ -458,6 +503,7 @@ export class ExtensionHost {
             }
             return GLib.SOURCE_REMOVE;
         });
+        this._pendingRootAdds.set(dir, id);
     }
 
     // Decide add/reload/remove from "does the entry file exist NOW?" — robust to
@@ -466,6 +512,7 @@ export class ExtensionHost {
         const jsPath = GLib.build_filenamev([dir, 'extension.js']);
         if (!Gio.File.new_for_path(jsPath).query_exists(null)) {
             this._teardown(uuid, /*keepMonitor=*/ false);
+            this._restoreBuiltin(uuid, dir);
             return;
         }
         this._loadExtension(dir).catch((err) =>
@@ -475,6 +522,21 @@ export class ExtensionHost {
 
     _unloadByDir(dir) {
         const uuid = this._byDir.get(dir);
-        if (uuid) this._teardown(uuid, /*keepMonitor=*/ false);
+        if (uuid) {
+            this._teardown(uuid, /*keepMonitor=*/ false);
+            this._restoreBuiltin(uuid, dir);
+        }
+    }
+
+    // When a USER override is removed, fall back to the built-in it was shadowing (so
+    // deleting an override doesn't require a restart to get the built-in back).
+    _restoreBuiltin(uuid, removedDir) {
+        if (!removedDir.startsWith(USER_DIR)) return;
+        const builtinDir = this._builtinDirs.get(uuid);
+        if (builtinDir && !this._exts.has(uuid)) {
+            this._loadExtension(builtinDir).catch((err) =>
+                logError(err, `[bar/host] failed to restore built-in ${uuid}`)
+            );
+        }
     }
 }
