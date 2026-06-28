@@ -6,6 +6,10 @@
 
 use std::{ffi::OsString, rc::Rc, sync::Arc, time::Duration};
 
+use crate::bus::{self, DbusCmd, SharedState};
+use crate::layout::{DropZone, Layout, LayoutArea, WinId, WinIdAllocator, Workspace};
+use crate::workspace::WORKSPACE_COUNT;
+use crate::CalloopData;
 use smithay::{
     backend::renderer::element::solid::SolidColorBuffer,
     desktop::{
@@ -39,12 +43,6 @@ use smithay::{
         socket::ListeningSocketSource,
     },
 };
-use zbus::blocking::Connection;
-
-use crate::bus::{self, DbusCmd, SharedState};
-use crate::layout::{DropZone, Layout, LayoutArea, WinId, WinIdAllocator, Workspace};
-use crate::workspace::WORKSPACE_COUNT;
-use crate::CalloopData;
 
 /// The whole compositor state, owned on the single calloop thread.
 pub struct TheCore {
@@ -141,9 +139,11 @@ pub struct TheCore {
     pub win_ids: WinIdAllocator,
     /// Lock-free snapshot the bus thread reads (active workspace, workspace ids).
     pub shared: Arc<SharedState>,
-    /// Live connection to the session bus, used to emit signals (e.g. `ActiveChanged`).
-    /// `None` if no session bus was available at startup.
-    pub dbus_conn: Option<Connection>,
+    /// Channel to the dedicated bus-emit thread: the compositor sends a workspace id
+    /// here and that thread emits `ActiveChanged` (the zbus emit does a blocking
+    /// `block_on`, which must NOT run on the calloop thread). `None` if no session bus
+    /// was available at startup (or the emit thread couldn't spawn).
+    pub bus_signal_tx: Option<std::sync::mpsc::Sender<u32>>,
 
     // Smithay protocol state.
     pub compositor_state: CompositorState,
@@ -215,8 +215,8 @@ impl TheCore {
 
         // Start the Shell Bus and bridge it onto this calloop loop. Bus method
         // calls arrive as DbusCmd on the channel and are applied here, on the
-        // compositor thread; the returned connection lets us emit signals.
-        let dbus_conn = Self::init_shell_bus(event_loop, shared.clone());
+        // compositor thread; the returned sender lets us request signal emits.
+        let bus_signal_tx = Self::init_shell_bus(event_loop, shared.clone());
 
         Self {
             start_time,
@@ -248,7 +248,7 @@ impl TheCore {
             workspaces,
             win_ids: WinIdAllocator::default(),
             shared,
-            dbus_conn,
+            bus_signal_tx,
             socket_name,
             compositor_state,
             xdg_shell_state,
@@ -262,13 +262,14 @@ impl TheCore {
         }
     }
 
-    /// Spawn the Shell Bus on its own thread and insert its command channel into
-    /// the event loop. Returns the live connection (for emitting signals), or
-    /// `None` if no session bus is available (the compositor still runs).
+    /// Spawn the Shell Bus on its own thread and insert its command channel into the
+    /// event loop. Returns a [`Sender`](std::sync::mpsc::Sender) for `ActiveChanged`
+    /// emit requests (drained by a dedicated thread, see below), or `None` if no
+    /// session bus is available (the compositor still runs).
     fn init_shell_bus(
         event_loop: &mut EventLoop<'static, CalloopData>,
         shared: Arc<SharedState>,
-    ) -> Option<Connection> {
+    ) -> Option<std::sync::mpsc::Sender<u32>> {
         let (cmd_tx, cmd_channel) = channel::<DbusCmd>();
 
         event_loop
@@ -287,14 +288,47 @@ impl TheCore {
 
         // Bounded wait so a hung/slow session bus can't block compositor startup
         // indefinitely (an absent bus fails fast and returns Err immediately).
-        match bus::spawn(shared, cmd_tx).recv_timeout(std::time::Duration::from_secs(5)) {
-            Ok(Ok(conn)) => Some(conn),
+        let conn = match bus::spawn(shared, cmd_tx).recv_timeout(std::time::Duration::from_secs(5))
+        {
+            Ok(Ok(conn)) => conn,
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, "shell bus failed to start; the Core runs without D-Bus");
-                None
+                return None;
             }
             Err(_) => {
                 tracing::warn!("shell bus did not start in time; the Core runs without D-Bus");
+                return None;
+            }
+        };
+
+        // Emit `ActiveChanged` from a DEDICATED thread, never the compositor: zbus's
+        // emit does a `block_on` that drives the async socket send to completion, which
+        // would stall the single calloop thread — freezing input AND render — if the
+        // bus socket buffer were full (a slow/wedged dbus-daemon or an unresponsive
+        // peer). The compositor just sends the id down this channel (non-blocking);
+        // this thread owns the connection and does the blocking emit. Strict FIFO
+        // (single producer + consumer), so ActiveChanged is never reordered. The channel
+        // is UNBOUNDED: under a wedged bus it grows, but each entry is a u32 and the
+        // switch rate is human-driven, so this is the deliberate tradeoff vs. stalling
+        // the calloop thread. (If a client ever drives switches fast enough to matter,
+        // coalesce to the latest pending id — correct for an end-state signal.) If the
+        // thread can't spawn, we degrade to no ActiveChanged rather than aborting —
+        // method calls still work.
+        let (sig_tx, sig_rx) = std::sync::mpsc::channel::<u32>();
+        match std::thread::Builder::new()
+            .name("the-core-bus-emit".into())
+            .spawn(move || {
+                // recv() blocks (keeping `conn` alive) until the compositor drops the
+                // Sender at shutdown, then the loop ends and the connection is dropped.
+                while let Ok(id) = sig_rx.recv() {
+                    if let Err(e) = bus::emit_active_changed(&conn, id) {
+                        tracing::warn!(error = %e, id, "failed to emit ActiveChanged");
+                    }
+                }
+            }) {
+            Ok(_) => Some(sig_tx),
+            Err(e) => {
+                tracing::warn!(error = %e, "bus-emit thread failed to spawn; ActiveChanged disabled");
                 None
             }
         }

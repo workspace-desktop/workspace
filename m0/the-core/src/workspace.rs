@@ -11,7 +11,6 @@ use smithay::input::pointer::MotionEvent;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER};
 
-use crate::bus;
 use crate::layout::{self, LayoutKind, LayoutSnapshot};
 use crate::state::TheCore;
 
@@ -108,9 +107,11 @@ impl TheCore {
         self.shared.set_active(target as u32);
         tracing::info!(active = target, "workspace activated");
 
-        if let Some(conn) = &self.dbus_conn {
-            if let Err(e) = bus::emit_active_changed(conn, target as u32) {
-                tracing::warn!(error = %e, "failed to emit ActiveChanged");
+        // Hand the emit to the dedicated bus-emit thread (non-blocking) instead of
+        // emitting here: zbus's emit blocks, and this runs on the calloop thread.
+        if let Some(tx) = &self.bus_signal_tx {
+            if let Err(e) = tx.send(target as u32) {
+                tracing::warn!(error = %e, "bus-emit thread gone; dropped ActiveChanged");
             }
         }
     }
