@@ -37,6 +37,20 @@ function classify(commandline) {
 // session bus / systemd, which starts them with the HOST's WAYLAND_DISPLAY — so
 // they'd open on the host compositor instead of inside the Core. Throws on a bad
 // Exec line or a spawn failure, so the caller keeps the UI open and logs it.
+// Apps we spawn must NOT inherit our LD_PRELOAD=libgtk4-layer-shell: it drags GTK4
+// into a GTK2/3 app (e.g. gedit) and crashes it ("GTK 2/3 and GTK 4 in the same
+// process is not supported"). Hand each launched child a copy of our environment with
+// LD_PRELOAD removed (everything else — WAYLAND_DISPLAY, GDK_BACKEND, … — is kept).
+function childEnv() {
+    return GLib.get_environ().filter((e) => !e.startsWith('LD_PRELOAD='));
+}
+
+// Reap a spawned child (DO_NOT_REAP_CHILD) so it can't linger as a zombie in this
+// long-lived process.
+function reap(pid) {
+    GLib.child_watch_add(GLib.PRIORITY_DEFAULT, pid, (p) => GLib.spawn_close_pid(p));
+}
+
 function spawnOnCore(info) {
     const cmd = info.get_commandline();
     // Some .desktop files (DBusActivatable=true) legitimately omit Exec. We can't
@@ -70,9 +84,10 @@ function spawnOnCore(info) {
         .trim();
     const [ok, argv] = GLib.shell_parse_argv(stripped);
     if (!ok || argv.length === 0) throw new Error(`unparseable Exec: ${cmd}`);
-    // envp = null inherits our environment (the Core's socket); SEARCH_PATH resolves
-    // bare program names. spawn_async throws if the program can't be started.
-    GLib.spawn_async(null, argv, null, GLib.SpawnFlags.SEARCH_PATH, null);
+    // childEnv() = our env minus LD_PRELOAD (the Core's WAYLAND_DISPLAY stays, so the
+    // app reaches the Core); SEARCH_PATH resolves bare program names. spawn_async throws
+    // if the program can't be started.
+    GLib.spawn_async(null, argv, childEnv(), GLib.SpawnFlags.SEARCH_PATH, null);
 }
 
 // All XDG-visible apps (native + Flatpak + Snap), filtered to the ones meant to be
@@ -90,14 +105,39 @@ function discoverApps() {
         });
     }
 
+    // The AppImage scan reads ~/Applications, which can fail (not a dir, unreadable,
+    // I/O error). Degrade gracefully: log + keep the XDG apps already collected, never
+    // throw — discoverApps runs at module top level (--list) and inside the SIGUSR1
+    // toggle, where a throw would abort the process.
+    try {
+        scanAppImages(apps);
+    } catch (e) {
+        logError(e, 'the-launcher: AppImage scan failed; listing XDG apps only');
+    }
+
+    // De-dupe by name+kind (so a native and a Flatpak build of the same app both
+    // stay — only true duplicates are dropped) and sort case-insensitively.
+    const seen = new Set();
+    return apps
+        .filter((a) => {
+            const key = `${a.name}\0${a.kind}`;
+            return seen.has(key) ? false : (seen.add(key), true);
+        })
+        .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+}
+
+// Append AppImages found in ~/Applications to `apps`. Throws on an unreadable dir;
+// the caller treats that as "no AppImages".
+function scanAppImages(apps) {
     const home = GLib.get_home_dir();
     const appsDir = Gio.File.new_for_path(`${home}/Applications`);
-    if (appsDir.query_exists(null)) {
-        const en = appsDir.enumerate_children(
-            'standard::name,standard::type',
-            Gio.FileQueryInfoFlags.NONE,
-            null,
-        );
+    if (!appsDir.query_exists(null)) return;
+    const en = appsDir.enumerate_children(
+        'standard::name,standard::type',
+        Gio.FileQueryInfoFlags.NONE,
+        null,
+    );
+    try {
         let fi;
         while ((fi = en.next_file(null)) !== null) {
             if (fi.get_file_type() === Gio.FileType.DIRECTORY) continue;
@@ -122,28 +162,23 @@ function discoverApps() {
                         null,
                     );
                     GLib.spawn_check_exit_status(status);
-                    GLib.spawn_async(
+                    const [, pid] = GLib.spawn_async(
                         null,
                         [path],
-                        null,
+                        childEnv(),
                         GLib.SpawnFlags.DO_NOT_REAP_CHILD,
                         null,
                     );
+                    reap(pid); // don't leak a zombie in the resident launcher
                     return true;
                 },
             });
         }
+    } finally {
+        try {
+            en.close(null); // don't leak the dir fd
+        } catch (e) {}
     }
-
-    // De-dupe by name+kind (so a native and a Flatpak build of the same app both
-    // stay — only true duplicates are dropped) and sort case-insensitively.
-    const seen = new Set();
-    return apps
-        .filter((a) => {
-            const key = `${a.name}\0${a.kind}`;
-            return seen.has(key) ? false : (seen.add(key), true);
-        })
-        .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
 }
 
 // ---- Headless mode ---------------------------------------------------------
@@ -325,8 +360,16 @@ app.connect('activate', () => {
     // signal-number constants; 10 = SIGUSR1 on Linux. GLibUnix.signal_add replaces the
     // deprecated GLib.unix_signal_add.
     GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 10, () => {
-        if (isVisible()) hideLauncher();
-        else showLauncher();
+        // GUARD: if this callback throws, GJS removes the GSource, which drops the last
+        // ref on the SIGUSR1 handler and resets it to SIG_DFL (= terminate) — so the
+        // next Super+Space would KILL this process. Swallow any throw and always keep
+        // the source alive.
+        try {
+            if (isVisible()) hideLauncher();
+            else showLauncher();
+        } catch (e) {
+            logError(e, 'the-launcher: toggle failed');
+        }
         return GLib.SOURCE_CONTINUE;
     });
 
