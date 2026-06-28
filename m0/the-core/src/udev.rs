@@ -40,7 +40,6 @@ use smithay::{
             DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType,
         },
         egl::{EGLContext, EGLDisplay},
-        input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{gles::GlesRenderer, ImportDma},
         session::{libseat::LibSeatSession, Event as SessionEvent, Session},
@@ -173,17 +172,12 @@ pub fn init_udev(
         })
         .map_err(|e| format!("udev: failed to insert the udev source: {e}"))?;
 
-    // Input events. Stage 4 routes these into `TheCore::process_input_event` (and adds the
-    // relative-PointerMotion branch libinput mice use); for now log add/remove + traffic.
+    // Route input into the compositor. `process_input_event` is generic over the backend,
+    // so libinput's `InputEvent<LibinputInputBackend>` plugs straight in — including the
+    // relative `PointerMotion` branch (input.rs) that libinput mice use.
     handle
-        .insert_source(libinput_backend, |event, _, _data| match event {
-            InputEvent::DeviceAdded { .. } => tracing::info!("udev: input device added"),
-            InputEvent::DeviceRemoved { .. } => tracing::info!("udev: input device removed"),
-            InputEvent::Keyboard { .. } => tracing::debug!("udev: key event"),
-            InputEvent::PointerMotion { .. }
-            | InputEvent::PointerMotionAbsolute { .. }
-            | InputEvent::PointerButton { .. } => tracing::debug!("udev: pointer event"),
-            _ => {}
+        .insert_source(libinput_backend, |event, _, data| {
+            data.state.process_input_event(event);
         })
         .map_err(|e| format!("udev: failed to insert the libinput source: {e}"))?;
 
