@@ -1,0 +1,47 @@
+// Settings gear — proves bus WRITE (SetLayout) and richer widgets (MenuButton +
+// Popover). Clicking a mode sets it for the current workspace; the popover dismisses on
+// click-outside / Escape via the compositor's popup grab.
+
+const MODES = [
+    ['Tiling — BSP', 'tiled'],
+    ['Tiling — Rows', 'rows'],
+    ['Mixed — BSP', 'mixed'],
+    ['Mixed — Rows', 'mixed-rows'],
+    ['Floating', 'floating'],
+];
+
+export function enable(ctx) {
+    const { Gtk } = ctx;
+    const btn = new Gtk.MenuButton({ icon_name: 'preferences-system-symbolic' });
+    const pop = new Gtk.Popover();
+    const menu = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL,
+        spacing: 2,
+        margin_top: 6,
+        margin_bottom: 6,
+        margin_start: 6,
+        margin_end: 6,
+    });
+
+    const heading = new Gtk.Label({ label: 'Windowing mode', xalign: 0 });
+    heading.add_css_class('dim-label');
+    menu.append(heading);
+
+    for (const [text, mode] of MODES) {
+        const item = new Gtk.Button({ label: text, has_frame: false });
+        item.get_child().set_halign(Gtk.Align.START);
+        ctx.connect(item, 'clicked', () => {
+            ctx.setLayout(mode);
+            pop.popdown();
+        });
+        menu.append(item);
+    }
+
+    pop.set_child(menu);
+    btn.set_popover(pop);
+    return btn;
+}
+
+export function disable() {
+    // The Popover is owned by the MenuButton; removing the button disposes both.
+}

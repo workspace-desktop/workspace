@@ -1,19 +1,22 @@
 #!/usr/bin/env -S gjs -m
 //
-// the-bar — M0 proof-of-concept top bar.
-// GJS + GTK4 + gtk4-layer-shell, talking to the Core over D-Bus.
+// the-bar — top bar for the Workspace shell.
+//
+// GJS + GTK4 + gtk4-layer-shell. This file is now a THIN HOST: it sets up the
+// layer-shell window with three persistent slot boxes (start / center / end), builds
+// the shared the-core D-Bus proxies once, and hands them to the ExtensionHost. Every
+// actual bar item (clock, workspace switcher, settings gear) is a disk-loaded,
+// hot-reloadable extension under extensions/ — see extensions.js + EXTENSIONS.md.
 //
 // Run pointed at the Core's Wayland socket:
 //   WAYLAND_DISPLAY=wayland-1 GDK_BACKEND=wayland gjs -m bar.js
-//
-// Proves: GTK4 rendering in a layer surface, layer-shell anchoring + exclusive
-// zone, and BOTH D-Bus directions (read GetSnapshot/ActiveChanged, write Activate).
 
 import Gtk from 'gi://Gtk?version=4.0';
-import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import LayerShell from 'gi://Gtk4LayerShell';
 import system from 'system';
+
+import { ExtensionHost } from './extensions.js';
 
 const BUS_NAME = 'org.theshell.Core';
 const CORE_PATH = '/org/theshell/Core';
@@ -46,15 +49,6 @@ const WorkspacesIface = `
   </interface>
 </node>`;
 
-// Windowing modes the gear-menu offers, mapped to the Core's SetLayout strings.
-const MODES = [
-    ['Tiling — BSP', 'tiled'],
-    ['Tiling — Rows', 'rows'],
-    ['Mixed — BSP', 'mixed'],
-    ['Mixed — Rows', 'mixed-rows'],
-    ['Floating', 'floating'],
-];
-
 const CoreProxy = Gio.DBusProxy.makeProxyWrapper(CoreIface);
 const WorkspacesProxy = Gio.DBusProxy.makeProxyWrapper(WorkspacesIface);
 
@@ -79,80 +73,25 @@ app.connect('activate', () => {
     LayerShell.set_anchor(win, LayerShell.Edge.BOTTOM, false);
     LayerShell.auto_exclusive_zone_enable(win);
 
+    // Three persistent slot boxes, set on the CenterBox ONCE. The host mounts each
+    // extension's widget into the box for its declared position; nothing else rebuilds
+    // these, so reloading one item never disturbs the others.
     const bar = new Gtk.CenterBox({ margin_start: 8, margin_end: 8 });
-
-    // --- Clock: no bus needed; proves GTK render + GLib main loop in a layer surface.
-    const clock = new Gtk.Label({ label: '--:--:--' });
-    const tick = () => {
-        clock.label = GLib.DateTime.new_now_local().format('%H:%M:%S');
-        return GLib.SOURCE_CONTINUE;
+    const slots = {
+        start: new Gtk.Box({ spacing: 8 }),
+        center: new Gtk.Box({ spacing: 8 }),
+        end: new Gtk.Box({ spacing: 8 }),
     };
-    tick();
-    GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, tick);
-    bar.set_center_widget(clock);
+    bar.set_start_widget(slots.start);
+    bar.set_center_widget(slots.center);
+    bar.set_end_widget(slots.end);
 
-    // --- Workspace indicator + switch button: proves bus read + write.
-    const wsLabel = new Gtk.Label({ label: 'ws ?' });
-    const nextBtn = new Gtk.Button({ label: 'next ws' });
-    const left = new Gtk.Box({ spacing: 8 });
-    left.append(wsLabel);
-    left.append(nextBtn);
-    bar.set_start_widget(left);
-
-    let currentWs = 0;
-    const setWs = (id) => { currentWs = id; wsLabel.label = `ws ${id}`; };
-
-    // Seed the active-workspace label asynchronously so a slow Core can't block
-    // the GTK main loop / first paint. Live updates arrive via ActiveChanged.
+    // Shared D-Bus proxies, built once and reused by every extension via ctx.
     const core = CoreProxy(Gio.DBus.session, BUS_NAME, CORE_PATH);
-    core.GetSnapshotRemote((res, err) => {
-        if (err) {
-            logError(err, 'the-bar: GetSnapshot failed (Core not up yet?)');
-            return;
-        }
-        const [snap] = res; // a{sv} -> { key: GLib.Variant }
-        const active = snap['active_workspace'];
-        // Check presence, not truthiness — workspace 0 is valid.
-        if (active !== undefined) setWs(active.deepUnpack());
-    });
-
     const ws = WorkspacesProxy(Gio.DBus.session, BUS_NAME, WS_PATH);
-    ws.connectSignal('ActiveChanged', (_proxy, _sender, [id]) => setWs(id));
-    nextBtn.connect('clicked', () => {
-        ws.ActivateRemote(currentWs + 1, (_res, err) => {
-            if (err) logError(err, 'the-bar: Activate failed');
-        });
-    });
 
-    // --- Settings gear (right edge): a popover to set the current workspace's
-    // windowing mode by mouse, mirroring the Super+T/M/G keys.
-    const settingsBtn = new Gtk.MenuButton({ icon_name: 'preferences-system-symbolic' });
-    const popover = new Gtk.Popover();
-    const menu = new Gtk.Box({
-        orientation: Gtk.Orientation.VERTICAL,
-        spacing: 2,
-        margin_top: 6,
-        margin_bottom: 6,
-        margin_start: 6,
-        margin_end: 6,
-    });
-    const heading = new Gtk.Label({ label: 'Windowing mode', xalign: 0 });
-    heading.add_css_class('dim-label');
-    menu.append(heading);
-    for (const [label, mode] of MODES) {
-        const item = new Gtk.Button({ label, has_frame: false });
-        item.get_child().set_halign(Gtk.Align.START);
-        item.connect('clicked', () => {
-            ws.SetLayoutRemote(currentWs, mode, (_res, err) => {
-                if (err) logError(err, `the-bar: SetLayout(${mode}) failed`);
-            });
-            popover.popdown();
-        });
-        menu.append(item);
-    }
-    popover.set_child(menu);
-    settingsBtn.set_popover(popover);
-    bar.set_end_widget(settingsBtn);
+    const host = new ExtensionHost({ slots, core, ws });
+    host.start();
 
     win.set_child(bar);
     win.present();
