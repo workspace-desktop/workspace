@@ -1,47 +1,70 @@
 //! TTY/DRM (udev) backend — run the-core as a real login session on a bare VT,
 //! instead of nested in a host compositor (the [`winit`](crate::winit) backend).
 //!
-//! Built incrementally. THIS STAGE (stage 2) opens each GPU and builds its render
-//! stack, but still does not present pixels:
-//!   - acquire the seat + session via **libseat** (needs a logind/seatd session),
-//!   - enumerate DRM devices (+ hotplug) via **udev**, open input via **libinput**,
-//!   - for each GPU: open the DRM node through the session, create the `DrmDevice`,
-//!     a GBM allocator device, and a `GlesRenderer` on its EGL display, then log the
-//!     connected outputs and their preferred modes.
+//! Built incrementally. THIS STAGE (stage 3) lights up the monitor: it builds a
+//! [`DrmCompositor`] per connected CRTC, maps a smithay [`Output`] into the `Space`, and
+//! drives a damage-aware vblank render loop, so the desktop (windows + the bar layer
+//! surface) actually appears on screen.
 //!
-//! Lighting up the monitor (per-CRTC `DrmCompositor` + the vblank render loop) and
-//! routing input into the compositor land in later stages. This stage does NOT
-//! modeset, so it does not take over the display — running `--tty` from a VT prints
-//! the device/output enumeration, then keeps running (the prompt won't return; Ctrl+C
-//! to quit). The text console stays visible; it is NOT blanked.
+//! Deferred to stage 4 (tracked):
+//!   - input routing into `process_input_event` (+ the relative-PointerMotion branch),
+//!   - VT-switch pause/resume of the DRM devices + libinput,
+//!   - hotplug robustness incl. `remove_global` on output teardown + per-output layout,
+//!   - a lost-vblank watchdog so a missed page-flip can't freeze a surface,
+//!   - the mouse-tiling OVERLAYS (tab strips, drag previews, constraint tints): this
+//!     stage renders only the `Space` (windows + layer surfaces), not the
+//!     [`crate::overlay`] chrome the winit path draws on top.
+//!
+//! Render scheduling (not a busy-loop, not a stall): a frame is drawn when there's
+//! damage ([`TheCore::queue_redraw`] schedules [`render`] on the next tick) and re-drawn
+//! on each vblank if more damage arrived. A per-surface `pending` flag suppresses drawing
+//! while a page-flip is in flight; the flip completion ([`DrmEvent::VBlank`]) clears it
+//! and re-renders. When a frame is empty (nothing changed) the loop goes idle until the
+//! next `queue_redraw`.
 //!
 //! See `m0/RUNNING-AS-A-SESSION.md` §3 for the full backend plan.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use smithay::{
     backend::{
-        allocator::gbm::GbmDevice,
-        drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType},
+        allocator::{
+            gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
+            Fourcc,
+        },
+        drm::{
+            compositor::{DrmCompositor, FrameFlags},
+            exporter::gbm::GbmFramebufferExporter,
+            DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType,
+        },
         egl::{EGLContext, EGLDisplay},
         input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
-        renderer::gles::GlesRenderer,
+        renderer::{gles::GlesRenderer, ImportDma},
         session::{libseat::LibSeatSession, Event as SessionEvent, Session},
         udev::{self, UdevBackend, UdevEvent},
     },
+    desktop::layer_map_for_output,
+    output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::{EventLoop, RegistrationToken},
-        drm::control::{connector, Device as _, ModeTypeFlags},
+        drm::control::{connector, crtc, Device as _, ModeTypeFlags},
         input::Libinput,
         rustix::fs::OFlags,
+        wayland_server::backend::GlobalId,
     },
     utils::DeviceFd,
 };
 
 use crate::state::TheCore;
 use crate::CalloopData;
+
+/// The concrete [`DrmCompositor`] we use: GBM allocator + framebuffer exporter on the
+/// device fd, no per-frame user data.
+type GbmDrmCompositor =
+    DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
 
 /// TTY-backend state: the libseat session + one [`DeviceBackend`] per opened DRM GPU.
 /// Stored in [`TheCore::udev`] so the udev/DRM event callbacks can reach it.
@@ -56,25 +79,33 @@ pub struct UdevData {
 }
 
 /// Per-GPU render stack: the DRM device, its GBM allocator device, a GLES renderer on
-/// its EGL display, the render node, and the calloop token for its vblank source.
+/// its EGL display, and one [`SurfaceData`] per connected output (CRTC).
 pub struct DeviceBackend {
     pub drm: DrmDevice,
     pub gbm: GbmDevice<DrmDeviceFd>,
     pub renderer: GlesRenderer,
     pub render_node: DrmNode,
     pub drm_token: RegistrationToken,
+    pub surfaces: HashMap<crtc::Handle, SurfaceData>,
+}
+
+/// One scanout output: its DRM compositor, the smithay [`Output`] (mapped into the
+/// `Space`), and whether a page-flip is currently in flight.
+pub struct SurfaceData {
+    pub compositor: GbmDrmCompositor,
+    pub output: Output,
+    pub pending: bool,
+    _global: GlobalId,
 }
 
 /// Bring up the TTY backend and insert its event sources into the shared event loop.
-/// Returns once registered; [`crate::run`] drives the loop. Errors that mean the
-/// backend genuinely can't run (no seat, can't watch udev) propagate; a single bad GPU
-/// is logged and skipped, never fatal.
+/// Returns once registered; [`crate::run`] drives the loop. Errors that mean the backend
+/// genuinely can't run (no seat, can't watch udev) propagate; a single bad GPU/output is
+/// logged and skipped, never fatal.
 pub fn init_udev(
     event_loop: &mut EventLoop<'static, CalloopData>,
     data: &mut CalloopData,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Acquire the seat + session (needs a logind/seatd session: a real TTY login or
-    //    a display-manager-spawned session) for DRM master + input access without root.
     let (session, session_notifier) = LibSeatSession::new()?;
     let seat_name = session.seat();
     tracing::info!(seat = %seat_name, "udev: acquired libseat session");
@@ -90,9 +121,8 @@ pub fn init_udev(
         tracing::info!(path = %p.display(), "udev: primary GPU");
     }
 
-    // 2. Open input devices for this seat via libinput. `session.clone()` is a cheap
-    //    `Weak` handle; the session stays alive because `session_notifier` (the strong
-    //    `Rc`) is inserted into the loop below.
+    // Input devices for this seat via libinput. `session.clone()` is a cheap `Weak`; the
+    // session stays alive via `session_notifier` (the strong `Rc`) inserted below.
     let mut libinput_context =
         Libinput::new_with_udev(LibinputSessionInterface::from(session.clone()));
     libinput_context
@@ -100,15 +130,12 @@ pub fn init_udev(
         .map_err(|()| format!("udev: failed to assign libinput seat '{seat_name}'"))?;
     let libinput_backend = LibinputInputBackend::new(libinput_context);
 
-    // 3. Watch DRM devices (snapshot now + hotplug later). Snapshot before moving the
-    //    backend into the event source.
     let udev_backend = UdevBackend::new(&seat_name)?;
     let initial: Vec<(u64, PathBuf)> = udev_backend
         .device_list()
         .map(|(id, path)| (id, path.to_path_buf()))
         .collect();
 
-    // Stash the backend state, then open each GPU present now.
     data.state.udev = Some(UdevData {
         session,
         primary_gpu: None,
@@ -120,8 +147,8 @@ pub fn init_udev(
 
     let handle = event_loop.handle();
 
-    // Session pause/resume (VT switch away/back). Later stages pause/activate the DRM
-    // devices + suspend/resume libinput here; for now just log.
+    // Session pause/resume (VT switch). Stage 4 pauses/activates the DRM devices +
+    // libinput here; for now just log.
     handle
         .insert_source(session_notifier, |event, _, _data| match event {
             SessionEvent::PauseSession => {
@@ -133,7 +160,6 @@ pub fn init_udev(
         })
         .map_err(|e| format!("udev: failed to insert the session source: {e}"))?;
 
-    // DRM device hotplug. Open added GPUs, drop removed ones.
     let hotplug_primary = primary_gpu_path.clone();
     handle
         .insert_source(udev_backend, move |event, _, data| match event {
@@ -147,9 +173,8 @@ pub fn init_udev(
         })
         .map_err(|e| format!("udev: failed to insert the udev source: {e}"))?;
 
-    // Input events. Later stages route these into `TheCore::process_input_event` (and
-    // must add the relative-PointerMotion branch libinput mice use); for now log device
-    // add/remove (INFO) + traffic (debug).
+    // Input events. Stage 4 routes these into `TheCore::process_input_event` (and adds the
+    // relative-PointerMotion branch libinput mice use); for now log add/remove + traffic.
     handle
         .insert_source(libinput_backend, |event, _, _data| match event {
             InputEvent::DeviceAdded { .. } => tracing::info!("udev: input device added"),
@@ -162,17 +187,12 @@ pub fn init_udev(
         })
         .map_err(|e| format!("udev: failed to insert the libinput source: {e}"))?;
 
-    tracing::info!(
-        "udev: GPUs opened + GLES renderers ready. No modeset yet, so the text console \
-         stays visible and the-core keeps running (Ctrl+C to quit). RUST_LOG=the_core=debug \
-         shows key/pointer traffic."
-    );
+    tracing::info!("udev: backend up. RUST_LOG=the_core=debug shows key/pointer traffic.");
     Ok(())
 }
 
-/// Open one GPU and build its render stack (DRM device + GBM + GLES renderer), log its
-/// connected outputs, and store it in [`UdevData::backends`]. Any failure logs and
-/// returns — a bad GPU must not kill the session.
+/// Open one GPU, build its render stack, and create a scanout surface per connected
+/// output. Any failure logs and returns — a bad GPU/output must not kill the session.
 fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu: &Option<PathBuf>) {
     let node = match DrmNode::from_dev_id(device_id) {
         Ok(n) => n,
@@ -181,37 +201,38 @@ fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu:
             return;
         }
     };
-    // Clone the loop handle before borrowing `udev` (disjoint fields, but this keeps the
-    // borrow checker happy and reads clearly).
-    let loop_handle = state.loop_handle.clone();
-    let Some(udev) = state.udev.as_mut() else {
-        return;
-    };
-    if udev.backends.contains_key(&node) {
-        return; // already opened (guards the initial-snapshot / udev `Added` overlap)
-    }
 
-    // Open the DRM node through libseat (no root). RDWR for modeset/scanout; NONBLOCK so
-    // vblank reads don't stall; CLOEXEC so children don't inherit the master fd.
+    // Open the DRM node through libseat in a tight scope so the `udev` borrow ends before
+    // we touch other `state` fields (the Space, the display handle) below.
     //
     // KNOWN LEAK (fixed with the hotplug/VT stage): on the failure paths below and in
     // `device_removed` we drop the fd but never call `session.close()`, so libseat keeps
-    // bookkeeping (and pause/resume) for an abandoned device. The fd is buried in a shared
-    // `Arc` here, so closing it via libseat needs the device-lifecycle restructure that
-    // stage 4 (hotplug + VT-resume) brings. One-shot, cleaned at session teardown.
-    let fd = match udev
-        .session
-        .open(&path, OFlags::RDWR | OFlags::CLOEXEC | OFlags::NONBLOCK)
-    {
-        Ok(fd) => fd,
-        Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e, "udev: failed to open DRM node");
+    // bookkeeping for an abandoned device. The fd is buried in a shared `Arc`, so closing
+    // it via libseat needs the device-lifecycle restructure stage 4 brings. One-shot,
+    // cleaned at session teardown.
+    let fd = {
+        let Some(udev) = state.udev.as_mut() else {
             return;
+        };
+        if udev.backends.contains_key(&node) {
+            return; // already opened (guards the initial-snapshot / udev `Added` overlap)
+        }
+        // RDWR for modeset/scanout; NONBLOCK so vblank reads don't stall; CLOEXEC so
+        // children don't inherit the master fd.
+        match udev
+            .session
+            .open(&path, OFlags::RDWR | OFlags::CLOEXEC | OFlags::NONBLOCK)
+        {
+            Ok(fd) => fd,
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "udev: failed to open DRM node");
+                return;
+            }
         }
     };
     let device_fd = DrmDeviceFd::new(DeviceFd::from(fd));
 
-    let (drm, drm_notifier) = match DrmDevice::new(device_fd.clone(), false) {
+    let (mut drm, drm_notifier) = match DrmDevice::new(device_fd.clone(), false) {
         Ok(d) => d,
         Err(e) => {
             tracing::warn!(path = %path.display(), error = %e, "udev: DrmDevice::new failed");
@@ -230,8 +251,7 @@ fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu:
     // the same underlying EGL display behind smithay's back (a foreign `eglTerminate`, or
     // a second `eglGetPlatformDisplay` outside smithay's dedup). the-core is the sole EGL
     // user — only this backend ever creates an EGL display — so that holds. It also takes
-    // the GBM device by value, so the display owns and outlives its native device (the
-    // separate `gbm` in `DeviceBackend` is an independent clone for buffer allocation).
+    // the GBM device by value, so the display owns and outlives its native device.
     let egl_display = match unsafe { EGLDisplay::new(gbm.clone()) } {
         Ok(d) => d,
         Err(e) => {
@@ -246,10 +266,10 @@ fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu:
             return;
         }
     };
-    // SAFETY: `GlesRenderer::new` requires the `EGLContext` to be owned by, and only
-    // ever made current on, the calling thread. the-core is single-threaded (one calloop
+    // SAFETY: `GlesRenderer::new` requires the `EGLContext` to be owned by, and only ever
+    // made current on, the calling thread. the-core is single-threaded (one calloop
     // thread); the context is created and used only here.
-    let renderer = match unsafe { GlesRenderer::new(egl_context) } {
+    let mut renderer = match unsafe { GlesRenderer::new(egl_context) } {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(path = %path.display(), error = %e, "udev: GlesRenderer::new failed");
@@ -257,24 +277,22 @@ fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu:
         }
     };
 
-    // Prefer a dedicated render node (used for buffer allocation on split-render GPUs);
-    // fall back to the primary node when there is none (the usual case in a VM).
     let render_node = node
         .node_with_type(NodeType::Render)
         .and_then(|r| r.ok())
         .unwrap_or(node);
 
-    log_connectors(&drm, &path);
+    // Build a scanout surface per connected output.
+    let surfaces = build_surfaces(state, &mut drm, &gbm, &mut renderer, render_node, &path);
 
-    // Insert the vblank source. Later stages drive the per-CRTC render loop from here;
-    // for now log so we can confirm flips would fire.
-    let drm_token = match loop_handle.insert_source(
-        drm_notifier,
-        move |event, _, _data| match event {
-            DrmEvent::VBlank(crtc) => tracing::trace!(?crtc, "udev: vblank"),
-            DrmEvent::Error(e) => tracing::warn!(error = %e, "udev: DRM error event"),
-        },
-    ) {
+    // Insert the vblank source (drives the per-surface render loop).
+    let vblank_node = node;
+    let loop_handle = state.loop_handle.clone();
+    let drm_token = match loop_handle.insert_source(drm_notifier, move |event, _, data| match event
+    {
+        DrmEvent::VBlank(crtc) => on_vblank(&mut data.state, vblank_node, crtc),
+        DrmEvent::Error(e) => tracing::warn!(error = %e, "udev: DRM error event"),
+    }) {
         Ok(token) => token,
         Err(e) => {
             tracing::warn!(path = %path.display(), error = %e, "udev: failed to insert DRM source");
@@ -282,9 +300,13 @@ fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu:
         }
     };
 
+    let Some(udev) = state.udev.as_mut() else {
+        return;
+    };
     if primary_gpu.as_deref() == Some(path.as_path()) {
         udev.primary_gpu = Some(node);
     }
+    let count = surfaces.len();
     udev.backends.insert(
         node,
         DeviceBackend {
@@ -293,16 +315,251 @@ fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu:
             renderer,
             render_node,
             drm_token,
+            surfaces,
         },
     );
-    tracing::info!(
-        path = %path.display(),
-        ?render_node,
-        "udev: GPU opened (DRM + GBM + GLES renderer ready)"
-    );
+    tracing::info!(path = %path.display(), outputs = count, "udev: GPU opened + scanout ready");
+
+    // Kick the first frame on each new surface so the vblank loop starts turning.
+    render(state);
 }
 
-/// Drop the render backend for a removed GPU and unregister its vblank source.
+/// Create a [`SurfaceData`] for every connected connector on `drm`, mapping each output
+/// into the `Space`. Returns the per-CRTC map (empty if nothing is connected).
+fn build_surfaces(
+    state: &mut TheCore,
+    drm: &mut DrmDevice,
+    gbm: &GbmDevice<DrmDeviceFd>,
+    renderer: &mut GlesRenderer,
+    render_node: DrmNode,
+    path: &std::path::Path,
+) -> HashMap<crtc::Handle, SurfaceData> {
+    let mut surfaces = HashMap::new();
+    let res = match drm.resource_handles() {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "udev: resource_handles failed");
+            return surfaces;
+        }
+    };
+
+    let mut used_crtcs: HashSet<crtc::Handle> = HashSet::new();
+    let connectors: Vec<connector::Handle> = res.connectors().to_vec();
+    for conn_handle in connectors {
+        let info = match drm.get_connector(conn_handle, false) {
+            Ok(i) => i,
+            Err(_) => continue,
+        };
+        if info.state() != connector::State::Connected {
+            continue;
+        }
+        let Some(mode) = info
+            .modes()
+            .iter()
+            .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
+            .or_else(|| info.modes().first())
+            .copied()
+        else {
+            tracing::warn!(connector = ?info.interface(), "udev: connected output has no modes");
+            continue;
+        };
+
+        // Pick a free CRTC reachable from one of the connector's encoders.
+        let mut chosen = None;
+        'find: for enc_handle in info.encoders() {
+            let Ok(enc) = drm.get_encoder(*enc_handle) else {
+                continue;
+            };
+            for crtc in res.filter_crtcs(enc.possible_crtcs()) {
+                if !used_crtcs.contains(&crtc) {
+                    chosen = Some(crtc);
+                    break 'find;
+                }
+            }
+        }
+        let Some(crtc) = chosen else {
+            tracing::warn!(connector = ?info.interface(), "udev: no free CRTC for output");
+            continue;
+        };
+
+        let drm_surface = match drm.create_surface(crtc, mode, &[conn_handle]) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "udev: create_surface failed");
+                continue;
+            }
+        };
+
+        // A smithay Output describing this monitor, mapped into the Space at the origin
+        // (single-output for now; multi-output layout is a later concern).
+        let (w, h) = mode.size();
+        let output = Output::new(
+            format!("{:?}", info.interface()),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "the-shell".into(),
+                model: "the-core (drm)".into(),
+            },
+        );
+        // From<DrmMode> derives the refresh precisely from clock/htotal/vtotal (handles
+        // interlace / 59.94-style rates), more accurate than vrefresh()*1000.
+        let output_mode = OutputMode::from(mode);
+        let global = output.create_global::<TheCore>(&state.display_handle);
+        output.change_current_state(Some(output_mode), None, None, Some((0, 0).into()));
+        output.set_preferred(output_mode);
+        state.space.map_output(&output, (0, 0));
+
+        let allocator = GbmAllocator::new(
+            gbm.clone(),
+            GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+        );
+        let exporter = GbmFramebufferExporter::new(gbm.clone(), Some(render_node));
+        let compositor = match GbmDrmCompositor::new(
+            &output,
+            drm_surface,
+            None,
+            allocator,
+            exporter,
+            [Fourcc::Argb8888, Fourcc::Xrgb8888],
+            renderer.dmabuf_formats(),
+            drm.cursor_size(),
+            Some(gbm.clone()),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "udev: DrmCompositor::new failed");
+                state.space.unmap_output(&output);
+                continue;
+            }
+        };
+
+        used_crtcs.insert(crtc);
+        tracing::info!(connector = ?info.interface(), width = w, height = h, "udev: scanout output up");
+        surfaces.insert(
+            crtc,
+            SurfaceData {
+                compositor,
+                output,
+                pending: false,
+                _global: global,
+            },
+        );
+    }
+    surfaces
+}
+
+/// Render every surface that has pending damage and isn't mid-flip. Scheduled by
+/// [`TheCore::queue_redraw`] on the next tick (so it never runs synchronously inside a
+/// client commit).
+pub(crate) fn render(state: &mut TheCore) {
+    // Per-frame Space housekeeping (matches the winit path): send wl_output.enter/leave
+    // by overlap, drop dead elements, and reap dismissed popups. Without this, clients
+    // never learn which output they're on (default to scale 1) and closed windows linger.
+    state.space.refresh();
+    state.popups.cleanup();
+
+    let Some(udev) = state.udev.as_ref() else {
+        return;
+    };
+    let targets: Vec<(DrmNode, crtc::Handle)> = udev
+        .backends
+        .iter()
+        .flat_map(|(node, b)| b.surfaces.keys().map(move |crtc| (*node, *crtc)))
+        .collect();
+    for (node, crtc) in targets {
+        render_surface(state, node, crtc);
+    }
+}
+
+/// Render a single surface: gather the output's elements, draw a frame, and (if anything
+/// changed) queue the page-flip + send frame callbacks so clients keep animating.
+fn render_surface(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
+    let now = state.start_time.elapsed();
+    let space = &state.space;
+    let Some(udev) = state.udev.as_mut() else {
+        return;
+    };
+    let Some(backend) = udev.backends.get_mut(&node) else {
+        return;
+    };
+    let Some(surface) = backend.surfaces.get_mut(&crtc) else {
+        return;
+    };
+    if surface.pending {
+        return; // a flip is in flight; the vblank will re-render
+    }
+    let renderer = &mut backend.renderer;
+    let output = &surface.output;
+
+    let elements = match space.render_elements_for_output(renderer, output, 1.0) {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::warn!(error = %e, "udev: gathering render elements failed");
+            return;
+        }
+    };
+    let frame = match surface.compositor.render_frame::<GlesRenderer, _>(
+        renderer,
+        &elements,
+        [0.1, 0.1, 0.1, 1.0],
+        FrameFlags::DEFAULT,
+    ) {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!(error = %e, "udev: render_frame failed");
+            return;
+        }
+    };
+    if frame.is_empty {
+        return; // nothing changed — go idle until the next queue_redraw
+    }
+    if let Err(e) = surface.compositor.queue_frame(()) {
+        tracing::warn!(error = %e, "udev: queue_frame failed");
+        return;
+    }
+    surface.pending = true;
+
+    // Tell clients we drew their frame so they animate. Both windows AND layer surfaces
+    // (the bar) pace their render loop on these.
+    for window in space.elements() {
+        window.send_frame(output, now, Some(Duration::ZERO), |_, _| {
+            Some(output.clone())
+        });
+    }
+    for layer in layer_map_for_output(output).layers() {
+        layer.send_frame(output, now, Some(Duration::ZERO), |_, _| {
+            Some(output.clone())
+        });
+    }
+}
+
+/// A page-flip completed: account for it, clear the in-flight flag, and re-render the
+/// surface to pick up any damage that arrived while the flip was outstanding.
+fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
+    {
+        let Some(udev) = state.udev.as_mut() else {
+            return;
+        };
+        let Some(backend) = udev.backends.get_mut(&node) else {
+            return;
+        };
+        let Some(surface) = backend.surfaces.get_mut(&crtc) else {
+            return;
+        };
+        if let Err(e) = surface.compositor.frame_submitted() {
+            tracing::warn!(error = %e, "udev: frame_submitted failed");
+        }
+        surface.pending = false;
+    }
+    // Per-frame Space housekeeping before the continuation render (see `render`).
+    state.space.refresh();
+    state.popups.cleanup();
+    render_surface(state, node, crtc);
+}
+
+/// Drop the render backend for a removed GPU and unregister its vblank source. Its
+/// outputs are unmapped from the Space as the `SurfaceData`s drop.
 fn device_removed(state: &mut TheCore, device_id: u64) {
     let node = match DrmNode::from_dev_id(device_id) {
         Ok(n) => n,
@@ -314,6 +571,9 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     };
     if let Some(backend) = udev.backends.remove(&node) {
         loop_handle.remove(backend.drm_token);
+        for surface in backend.surfaces.values() {
+            state_unmap(&mut state.space, &surface.output);
+        }
         if udev.primary_gpu == Some(node) {
             udev.primary_gpu = None;
         }
@@ -321,43 +581,7 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     }
 }
 
-/// Log each connected output on a device and its preferred (or first) mode.
-fn log_connectors(drm: &DrmDevice, path: &std::path::Path) {
-    let res = match drm.resource_handles() {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e, "udev: resource_handles failed");
-            return;
-        }
-    };
-    for &handle in res.connectors() {
-        let info = match drm.get_connector(handle, false) {
-            Ok(i) => i,
-            Err(_) => continue,
-        };
-        if info.state() != connector::State::Connected {
-            continue;
-        }
-        let mode = info
-            .modes()
-            .iter()
-            .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
-            .or_else(|| info.modes().first());
-        match mode {
-            Some(m) => {
-                let (w, h) = m.size();
-                tracing::info!(
-                    connector = ?info.interface(),
-                    width = w,
-                    height = h,
-                    refresh = m.vrefresh(),
-                    "udev: connected output"
-                );
-            }
-            None => tracing::info!(
-                connector = ?info.interface(),
-                "udev: connected output (no modes reported)"
-            ),
-        }
-    }
+/// Helper to unmap an output (kept separate so `device_removed`'s borrows stay simple).
+fn state_unmap(space: &mut smithay::desktop::Space<smithay::desktop::Window>, output: &Output) {
+    space.unmap_output(output);
 }
