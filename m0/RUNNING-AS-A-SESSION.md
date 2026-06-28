@@ -52,10 +52,11 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y   # then
 #    - libgtk4-layer-shell0       : the layer-shell lib the supervisor LD_PRELOADs
 #    - gir1.2-gtk4layershell-1.0  : its typelib (GJS `gi://Gtk4LayerShell` import)
 #    - libwayland-dev libxkbcommon-dev : headers the Rust core builds against
+#    - libpixman-1-dev                 : the software renderer (smithay renderer_pixman) links it
 #    - libdrm/gbm/input/seat/udev-dev  : the TTY/DRM backend links these (always built in)
 sudo apt install build-essential pkg-config gjs \
     gir1.2-gtk-4.0 libgtk4-layer-shell0 gir1.2-gtk4layershell-1.0 \
-    libwayland-dev libxkbcommon-dev \
+    libwayland-dev libxkbcommon-dev libpixman-1-dev \
     libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev
 # (On Ubuntu 24.04 LTS the two layer-shell packages may not be in the archive yet — if
 #  apt can't find them, build gtk4-layer-shell from source: https://github.com/wmww/gtk4-layer-shell)
