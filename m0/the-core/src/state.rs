@@ -311,8 +311,13 @@ impl TheCore {
                     // SAFETY: we never drop the `Display` for the lifetime of the
                     // loop; this is the canonical Smithay dispatch pattern (see
                     // smallvil/anvil). Not a borrow-checker workaround.
-                    unsafe {
-                        display.get_mut().dispatch_clients(&mut data.state).unwrap();
+                    //
+                    // Per-client protocol errors are already isolated by the backend
+                    // (the offending client is disconnected, not us). An Err here is a
+                    // catastrophic dispatch/IO failure (e.g. epoll) — log it and keep
+                    // the loop running rather than unwinding and killing the session.
+                    if let Err(e) = unsafe { display.get_mut().dispatch_clients(&mut data.state) } {
+                        tracing::error!(?e, "wayland client dispatch failed");
                     }
                     Ok(PostAction::Continue)
                 },
