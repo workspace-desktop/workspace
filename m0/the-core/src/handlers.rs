@@ -260,27 +260,40 @@ impl TheCore {
         let Ok(root) = find_popup_root_surface(&PopupKind::Xdg(popup.clone())) else {
             return;
         };
-        let Some(window) = self
-            .space
-            .elements()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
-        else {
-            return;
-        };
-
         let Some(output) = self.space.outputs().next() else {
             return;
         };
         let Some(output_geo) = self.space.output_geometry(output) else {
             return;
         };
-        let Some(window_geo) = self.space.element_geometry(window) else {
-            return;
+
+        // Global position of the popup's ROOT surface. The root can be a toplevel
+        // WINDOW *or* a LAYER surface (e.g. the bar): without the layer case a bar
+        // popover — the settings gear menu — was never constrained and overflowed off
+        // the screen edge.
+        let root_loc = if let Some(window) = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+        {
+            match self.space.element_geometry(window) {
+                Some(g) => g.loc,
+                None => return,
+            }
+        } else {
+            let map = layer_map_for_output(output);
+            let Some(layer) = map.layer_for_surface(&root, WindowSurfaceType::TOPLEVEL) else {
+                return;
+            };
+            match map.layer_geometry(layer) {
+                Some(g) => output_geo.loc + g.loc,
+                None => return,
+            }
         };
 
         let mut target = output_geo;
         target.loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
-        target.loc -= window_geo.loc;
+        target.loc -= root_loc;
 
         popup.with_pending_state(|state| {
             state.geometry = state.positioner.get_unconstrained_geometry(target);

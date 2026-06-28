@@ -148,7 +148,15 @@ impl TheCore {
                     return;
                 }
 
-                if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
+                // While a keyboard-interactive layer (the launcher) is up it is modal:
+                // a click must NOT focus/raise a window behind it (that would steal
+                // keyboard focus from the launcher, breaking Up/Down/Enter). Let the
+                // press fall straight through to pointer.button so the layer still gets
+                // it. Without this guard the launcher loses focus the moment it's clicked.
+                if ButtonState::Pressed == button_state
+                    && !pointer.is_grabbed()
+                    && self.focused_layer.is_none()
+                {
                     let loc = pointer.current_location();
 
                     // Super+drag a window from anywhere on it: LEFT moves (free-move if
