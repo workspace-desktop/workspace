@@ -40,9 +40,20 @@ function classify(commandline) {
 // Apps we spawn must NOT inherit our LD_PRELOAD=libgtk4-layer-shell: it drags GTK4
 // into a GTK2/3 app (e.g. gedit) and crashes it ("GTK 2/3 and GTK 4 in the same
 // process is not supported"). Hand each launched child a copy of our environment with
-// LD_PRELOAD removed (everything else — WAYLAND_DISPLAY, GDK_BACKEND, … — is kept).
+// only the layer-shell shim stripped from LD_PRELOAD — any UNRELATED preloads the user
+// set are kept, and everything else (WAYLAND_DISPLAY, GDK_BACKEND, …) is untouched.
 function childEnv() {
-    return GLib.get_environ().filter((e) => !e.startsWith('LD_PRELOAD='));
+    return GLib.get_environ()
+        .map((e) => {
+            if (!e.startsWith('LD_PRELOAD=')) return e;
+            // LD_PRELOAD entries are space- or colon-separated.
+            const kept = e
+                .slice('LD_PRELOAD='.length)
+                .split(/[\s:]+/)
+                .filter((p) => p && !p.includes('libgtk4-layer-shell'));
+            return kept.length ? `LD_PRELOAD=${kept.join(':')}` : null;
+        })
+        .filter((e) => e !== null);
 }
 
 // Reap a spawned child (DO_NOT_REAP_CHILD) so it can't linger as a zombie in this
@@ -157,7 +168,7 @@ function scanAppImages(apps) {
                     const [, , , status] = GLib.spawn_sync(
                         null,
                         ['chmod', '+x', path],
-                        null,
+                        childEnv(),
                         GLib.SpawnFlags.SEARCH_PATH,
                         null,
                     );
@@ -177,7 +188,9 @@ function scanAppImages(apps) {
     } finally {
         try {
             en.close(null); // don't leak the dir fd
-        } catch (e) {}
+        } catch (e) {
+            logError(e, 'the-launcher: closing AppImage dir enumerator failed');
+        }
     }
 }
 
