@@ -452,12 +452,20 @@ impl TheCore {
         else {
             return;
         };
-        // Per-app permanent float: keep this window's force_float flag in sync with the
-        // app_id set (app_id may only arrive a commit or two after mapping), so the
-        // autofloat check below sees it.
-        let force = crate::layout::app_id_of(&window)
-            .is_some_and(|id| self.always_float_apps.contains(&id));
-        crate::layout::set_force_float(&window, force);
+        // Per-app permanent float: sync this window's force_float flag from the app_id
+        // set (app_id may only arrive a commit or two after mapping), so the autofloat
+        // check below sees it — but NOT once the window's placement was already decided
+        // (auto or a manual Super+F), or the re-sync would fight that decision.
+        let decided = crate::layout::window_state(&window).is_some_and(|s| {
+            self.workspaces[self.active_workspace]
+                .layout
+                .is_user_decided(s.id)
+        });
+        if !decided {
+            let force = crate::layout::app_id_of(&window)
+                .is_some_and(|id| self.always_float_apps.contains(&id));
+            crate::layout::set_force_float(&window, force);
+        }
         let floated =
             self.with_layout(|layout, space, area| layout.autofloat_dialog(space, area, &window));
         if floated {

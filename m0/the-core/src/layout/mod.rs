@@ -317,6 +317,20 @@ pub trait Layout {
         false
     }
 
+    /// Whether `window` SHOULD float under this layout's rules right now (dialog,
+    /// fixed-size, or pinned-to-float). The authoritative target the per-app-float
+    /// toggle flips windows to. Default: the layout's blanket `allows_floating`.
+    fn wants_float(&self, _window: &Window) -> bool {
+        self.allows_floating()
+    }
+
+    /// Whether the float/tile placement of window `id` was already decided (auto at
+    /// map/commit, or a manual toggle), so a per-commit re-sync must not override it.
+    /// Default: false. (Mixed tracks this; single-mode layouts don't mix.)
+    fn is_user_decided(&self, _id: WinId) -> bool {
+        false
+    }
+
     /// Lossless migration / mode-swap.
     fn snapshot(&self, space: &Space<Window>) -> LayoutSnapshot;
 }

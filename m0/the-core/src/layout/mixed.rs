@@ -266,6 +266,14 @@ impl Layout for Mixed {
         true
     }
 
+    fn wants_float(&self, window: &Window) -> bool {
+        Self::should_float(window)
+    }
+
+    fn is_user_decided(&self, id: WinId) -> bool {
+        self.auto_handled.contains(&id)
+    }
+
     fn toggle_float(&mut self, space: &mut Space<Window>, area: LayoutArea, window: &Window) {
         let Some(id) = window_state(window).map(|s| s.id) else {
             return;
