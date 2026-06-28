@@ -77,6 +77,12 @@ app.connect('activate', () => {
     // extension's widget into the box for its declared position; nothing else rebuilds
     // these, so reloading one item never disturbs the others.
     const bar = new Gtk.CenterBox({ margin_start: 8, margin_end: 8 });
+    // Pin a deterministic bar height. Extensions load ASYNC (after present), so at first
+    // paint the slots are empty; without a floor GTK falls back to its ~200px default
+    // window size and the bar balloons. A fixed minimum keeps the bar a thin strip
+    // regardless of load timing (taller content can still grow it).
+    const BAR_HEIGHT = 32;
+    bar.set_size_request(-1, BAR_HEIGHT);
     const slots = {
         start: new Gtk.Box({ spacing: 8 }),
         center: new Gtk.Box({ spacing: 8 }),
