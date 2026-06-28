@@ -46,18 +46,25 @@ impl Default for Mixed {
 }
 
 impl Mixed {
-    /// An empty Mixed workspace (BSP tiling for the tiled subset, nothing floating).
+    /// An empty Mixed workspace, BSP tiling for the tiled subset (the default).
     pub fn new() -> Self {
+        Self::with_strategy(TilingStrategy::Bsp)
+    }
+
+    /// An empty Mixed workspace whose tiled subset uses `strategy` (BSP or Rows).
+    pub fn with_strategy(strategy: TilingStrategy) -> Self {
         Self {
-            tiled: Tiled::with_strategy(TilingStrategy::Bsp),
+            tiled: Tiled::with_strategy(strategy),
             floating: HashSet::new(),
             auto_handled: HashSet::new(),
             needs_recenter: HashSet::new(),
         }
     }
 
-    /// Re-absorb a snapshot: items marked [`Placement::Floating`] float, the rest tile.
-    pub fn from_snapshot(snap: &LayoutSnapshot) -> Self {
+    /// Re-absorb a snapshot: items marked [`Placement::Floating`] float, the rest tile
+    /// (with `strategy`). NOTE: the snapshot carries no strategy, so the caller passes
+    /// the desired one — a mode-swap round-trip uses whatever `build` was told.
+    pub fn from_snapshot(snap: &LayoutSnapshot, strategy: TilingStrategy) -> Self {
         let floating: HashSet<WinId> = snap
             .items
             .iter()
@@ -73,7 +80,7 @@ impl Mixed {
                 .collect(),
         };
         Self {
-            tiled: Tiled::from_snapshot_with(&tiled_snap, TilingStrategy::Bsp),
+            tiled: Tiled::from_snapshot_with(&tiled_snap, strategy),
             // EVERY snapshot placement is already-decided — including dialogs the user
             // manually tiled — so the auto-float check must not re-evaluate any of them.
             auto_handled: snap.items.iter().map(|(id, _, _)| *id).collect(),
@@ -394,7 +401,7 @@ mod tests {
                 (3, rect(), Placement::Tiled(0)),
             ],
         };
-        let m = Mixed::from_snapshot(&snap);
+        let m = Mixed::from_snapshot(&snap, TilingStrategy::Bsp);
         assert!(m.floats(2), "win2 floats");
         assert!(!m.floats(1), "win1 tiles");
         assert!(!m.floats(3), "win3 tiles");
