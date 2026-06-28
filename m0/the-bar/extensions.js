@@ -275,6 +275,7 @@ export class ExtensionHost {
             debounce: 0,
         });
         this._byDir.set(dir, uuid);
+        log(`[bar/host] ${existing ? 'reloaded' : 'loaded'} ${uuid}`);
     }
 
     // --- mounting (single item, no whole-bar rebuild) -------------------------------
@@ -474,14 +475,19 @@ export class ExtensionHost {
         } catch (e) {
             return null;
         }
-        monitor.connect('changed', (_m, file, _other, event) => {
+        monitor.connect('changed', (_m, file, other, event) => {
             const E = Gio.FileMonitorEvent;
-            const base = file.get_basename();
-            if (base !== 'extension.js' && base !== 'metadata.json') return;
+            // Check BOTH the event file AND the rename destination: editors that save
+            // atomically (e.g. gedit/GNOME apps write a temp then rename it OVER
+            // extension.js) fire RENAMED with the TEMP as `file` and extension.js as
+            // `other` — filtering on `file` alone missed the save entirely.
+            const names = [file && file.get_basename(), other && other.get_basename()];
+            if (!names.includes('extension.js') && !names.includes('metadata.json')) return;
             if (
                 event === E.CHANGES_DONE_HINT ||
                 event === E.CREATED ||
                 event === E.RENAMED ||
+                event === E.MOVED_IN ||
                 event === E.DELETED
             ) {
                 this._scheduleReconcile(uuid, dir);
