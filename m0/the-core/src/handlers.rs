@@ -170,7 +170,10 @@ impl XdgShellHandler for TheCore {
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
-        let seat = Seat::from_resource(&seat).unwrap();
+        // `seat` is a client-supplied argument; don't panic if it isn't one of ours.
+        let Some(seat) = Seat::from_resource(&seat) else {
+            return;
+        };
         let wl_surface = surface.wl_surface();
 
         if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
@@ -193,7 +196,10 @@ impl XdgShellHandler for TheCore {
         serial: Serial,
         edges: xdg_toplevel::ResizeEdge,
     ) {
-        let seat = Seat::from_resource(&seat).unwrap();
+        // `seat` is a client-supplied argument; don't panic if it isn't one of ours.
+        let Some(seat) = Seat::from_resource(&seat) else {
+            return;
+        };
         let wl_surface = surface.wl_surface();
 
         if let Some(start_data) = check_grab(&seat, wl_surface, serial) {

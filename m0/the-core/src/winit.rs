@@ -227,7 +227,17 @@ pub fn init_winit(
                         0
                     };
                     let render_result = {
-                        let (renderer, mut framebuffer) = backend.bind().unwrap();
+                        // A transient GL/EGL error here (host VT-switch, suspend/resume,
+                        // window resize, GPU reset, or resource exhaustion) must DROP THE
+                        // FRAME, never unwind the calloop thread and kill the session.
+                        let (renderer, mut framebuffer) = match backend.bind() {
+                            Ok(rf) => rf,
+                            Err(e) => {
+                                tracing::error!(?e, "winit: bind failed; skipping frame");
+                                state.queue_redraw(); // retry on the next tick
+                                return;
+                            }
+                        };
                         bound_once = true;
                         // Overlays render front-to-back (index 0 on top), so push the
                         // tab LABELS before the solid tab BACKGROUNDS — the text must
@@ -254,7 +264,7 @@ pub fn init_winit(
                             &mut state.constraint_buffers,
                             1.0,
                         ));
-                        render_output::<_, crate::overlay::OverlayElement<GlesRenderer>, _, _>(
+                        match render_output::<_, crate::overlay::OverlayElement<GlesRenderer>, _, _>(
                             &output,
                             renderer,
                             &mut framebuffer,
@@ -264,8 +274,14 @@ pub fn init_winit(
                             &overlays,
                             &mut damage_tracker,
                             [0.1, 0.1, 0.1, 1.0],
-                        )
-                        .unwrap()
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                tracing::error!(?e, "winit: frame render failed; skipping frame");
+                                state.queue_redraw();
+                                return;
+                            }
+                        }
                     };
 
                     // `damage == None` means the OutputDamageTracker found nothing
@@ -273,21 +289,27 @@ pub fn init_winit(
                     // and don't send frame callbacks — a client that did not commit
                     // gets no callback, which is exactly the desired idle behaviour.
                     if let Some(damage) = render_result.damage {
-                        backend.submit(Some(damage)).unwrap();
-
-                        // Tell clients we drew their frame, so they animate/continue.
-                        // Both app windows AND layer surfaces (the bar) need frame
-                        // callbacks — GTK4 paces its render loop on them.
-                        let now = state.start_time.elapsed();
-                        state.space.elements().for_each(|window| {
-                            window.send_frame(&output, now, Some(Duration::ZERO), |_, _| {
-                                Some(output.clone())
-                            })
-                        });
-                        for layer in smithay::desktop::layer_map_for_output(&output).layers() {
-                            layer.send_frame(&output, now, Some(Duration::ZERO), |_, _| {
-                                Some(output.clone())
+                        if let Err(e) = backend.submit(Some(damage)) {
+                            // Swap failed (lost EGL surface / driver error): drop the
+                            // frame, retry next tick, and DON'T send frame callbacks for
+                            // a frame the client never saw.
+                            tracing::error!(?e, "winit: buffer submit failed; skipping frame");
+                            state.queue_redraw();
+                        } else {
+                            // Tell clients we drew their frame, so they animate/continue.
+                            // Both app windows AND layer surfaces (the bar) need frame
+                            // callbacks — GTK4 paces its render loop on them.
+                            let now = state.start_time.elapsed();
+                            state.space.elements().for_each(|window| {
+                                window.send_frame(&output, now, Some(Duration::ZERO), |_, _| {
+                                    Some(output.clone())
+                                })
                             });
+                            for layer in smithay::desktop::layer_map_for_output(&output).layers() {
+                                layer.send_frame(&output, now, Some(Duration::ZERO), |_, _| {
+                                    Some(output.clone())
+                                });
+                            }
                         }
                     }
                     drop(backend);
