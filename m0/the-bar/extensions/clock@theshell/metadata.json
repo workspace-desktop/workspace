@@ -1,0 +1,9 @@
+{
+  "uuid": "clock@theshell",
+  "name": "Clock",
+  "description": "A simple HH:MM:SS clock in the centre of the bar.",
+  "version": "1",
+  "position": "center",
+  "order": 0,
+  "api-version": 1
+}

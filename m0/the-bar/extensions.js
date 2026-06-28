@@ -1,0 +1,558 @@
+// the-bar ExtensionHost — disk-loaded, hot-reloadable bar extensions.
+//
+// An extension is a DIRECTORY containing:
+//   - metadata.json : { uuid, name, position: start|center|end, order?, "api-version" }
+//                     read + validated BEFORE any of the extension's code runs (the
+//                     security/forward-compat gate).
+//   - extension.js  : ESM with a required `enable(ctx) -> Gtk.Widget | { widget, ... }`
+//                     and optional `disable()` / `load(ctx)` / `unload()`.
+//
+// Extensions acquire resources THROUGH `ctx` (tracked timers/handlers/subscriptions),
+// so a reload or unload frees everything with no leaked timers or ghost widgets.
+//
+// Roots, in order: the built-in dir (next to this file) then the user dir under XDG
+// data. On uuid collision the USER copy wins (override). Both are watched at runtime,
+// so adding / editing / removing an extension takes effect live — no bar restart.
+//
+// LIMIT (honest): extensions run in-process; GJS has no sandbox. A synchronous infinite
+// loop or a native abort in an extension WILL freeze/kill the bar. `ctx` guards every
+// callback against THROWS, and only trusted dirs are loaded — this is supply-chain
+// hygiene, not isolation. True containment needs out-of-process applets (future).
+
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import Gtk from 'gi://Gtk?version=4.0';
+import Gdk from 'gi://Gdk?version=4.0';
+import GObject from 'gi://GObject';
+
+const BAR_API_VERSION = 1;
+const POSITIONS = ['start', 'center', 'end'];
+const DEBOUNCE_MS = 150;
+
+// The built-in extensions live next to THIS module (resolved from its own URL, never
+// the process CWD, so the bar finds them wherever it's launched from).
+const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
+const BUILTIN_DIR = GLib.build_filenamev([SELF_DIR, 'extensions']);
+const USER_DIR = GLib.build_filenamev([
+    GLib.get_user_data_dir(),
+    'theshell',
+    'bar',
+    'extensions',
+]);
+
+// Wrap an extension callback so a THROW is logged and contained instead of escaping
+// into the GTK main loop. For GLib sources, returning SOURCE_REMOVE on throw kills only
+// that one timer rather than letting the exception abort the loop.
+function guard(uuid, fn) {
+    return (...args) => {
+        try {
+            return fn(...args);
+        } catch (e) {
+            logError(e, `[bar/ext ${uuid}] callback threw`);
+            return GLib.SOURCE_REMOVE;
+        }
+    };
+}
+
+export class ExtensionHost {
+    // `slots` = { start, center, end } persistent Gtk.Box already set on the bar.
+    // `core` / `ws` = the shared the-core D-Bus proxies (built once in bar.js).
+    constructor({ slots, core, ws }) {
+        this._slots = slots;
+        this._core = core;
+        this._ws = ws;
+
+        this._exts = new Map(); // uuid -> entry
+        this._byDir = new Map(); // dir  -> uuid
+        this._builtinDirs = new Map(); // uuid -> built-in dir (even when shadowed)
+        this._pendingRootAdds = new Map(); // dir  -> debounce source id
+        this._loadSeq = 0; // monotonic, guarantees a unique import URL per (re)load
+
+        this._currentWs = 0;
+        this._wsListeners = new Set();
+        this._rootMonitors = [];
+    }
+
+    start() {
+        // Make the user dir exist so its FileMonitor has something to watch.
+        try {
+            GLib.mkdir_with_parents(USER_DIR, 0o755);
+        } catch (e) {
+            logError(e, '[bar/host] could not create user extension dir');
+        }
+
+        // Seed the active workspace, then keep it current via a SINGLE signal sub that
+        // fans out to every extension's onActiveChanged listener. The seed RETRIES while
+        // the Core isn't up yet (the bar can start first): ActiveChanged only fires on a
+        // *change*, so without a successful seed the switcher would be stuck showing
+        // ws 0 (and setLayout would target it) until the user happened to switch.
+        this._seedCurrentWs(0);
+        this._ws.connectSignal('ActiveChanged', (_p, _s, [id]) => this._setCurrentWs(id));
+
+        // Discover sequentially (BUILTIN fully, THEN USER) so a USER override resolves
+        // deterministically against its built-in, then install the runtime watchers.
+        this._discoverAll().catch((e) => logError(e, '[bar/host] discovery failed'));
+    }
+
+    async _discoverAll() {
+        for (const root of [BUILTIN_DIR, USER_DIR]) await this._discoverRoot(root);
+        for (const root of [BUILTIN_DIR, USER_DIR]) this._watchRoot(root);
+    }
+
+    _setCurrentWs(id) {
+        this._currentWs = id;
+        for (const cb of this._wsListeners) cb(id);
+    }
+
+    // Seed the active workspace from the Core, retrying with backoff while the Core
+    // isn't reachable yet (bounded so a permanently-down Core doesn't retry forever).
+    _seedCurrentWs(attempt) {
+        this._core.GetSnapshotRemote((res, err) => {
+            if (err) {
+                if (attempt < 20) {
+                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+                        this._seedCurrentWs(attempt + 1);
+                        return GLib.SOURCE_REMOVE;
+                    });
+                } else {
+                    logError(err, '[bar/host] GetSnapshot failed after retries');
+                }
+                return;
+            }
+            const [snap] = res;
+            const active = snap['active_workspace'];
+            if (active !== undefined) this._setCurrentWs(active.deepUnpack());
+        });
+    }
+
+    // --- discovery -----------------------------------------------------------------
+
+    async _discoverRoot(root) {
+        const dir = Gio.File.new_for_path(root);
+        let en;
+        try {
+            en = dir.enumerate_children(
+                'standard::name,standard::type',
+                Gio.FileQueryInfoFlags.NONE,
+                null
+            );
+        } catch (e) {
+            return; // root missing — fine
+        }
+        try {
+            let info;
+            while ((info = en.next_file(null)) !== null) {
+                if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
+                const subdir = GLib.build_filenamev([root, info.get_name()]);
+                const manifestPath = GLib.build_filenamev([subdir, 'metadata.json']);
+                if (!Gio.File.new_for_path(manifestPath).query_exists(null)) continue;
+                try {
+                    await this._loadExtension(subdir);
+                } catch (e) {
+                    logError(e, `[bar/host] failed to load ${subdir}`);
+                }
+            }
+        } finally {
+            try {
+                en.close(null); // don't leak the dir fd
+            } catch (e) {}
+        }
+    }
+
+    // --- manifest + trust gate (run BEFORE importing any code) ----------------------
+
+    _readManifest(dir) {
+        const path = GLib.build_filenamev([dir, 'metadata.json']);
+        const [ok, bytes] = GLib.file_get_contents(path);
+        if (!ok) throw new Error(`cannot read ${path}`);
+        const m = JSON.parse(new TextDecoder().decode(bytes));
+        if (typeof m.uuid !== 'string' || !m.uuid) throw new Error('manifest: uuid missing');
+        if (typeof m.name !== 'string' || !m.name) throw new Error('manifest: name missing');
+        if (!POSITIONS.includes(m.position))
+            throw new Error(`manifest: position must be start|center|end (got ${m.position})`);
+        if (m['api-version'] !== BAR_API_VERSION)
+            throw new Error(
+                `manifest: needs bar API v${m['api-version']}, this bar is v${BAR_API_VERSION}`
+            );
+        m.order = Number.isInteger(m.order) ? m.order : 0;
+        return m;
+    }
+
+    // Refuse to import code that isn't plausibly trusted. The trust boundary is the
+    // whole extension directory, not just extension.js: if the dir or metadata.json is
+    // writable by others, an attacker could swap the manifest or add files. So check
+    // ownership + non-group/other-writable on the DIR, the manifest, AND extension.js,
+    // and require all to sit under a known root (no symlink/.. escape).
+    _assertTrusted(dir, jsPath) {
+        const manifest = GLib.build_filenamev([dir, 'metadata.json']);
+        for (const p of [dir, manifest, jsPath]) {
+            const canon = GLib.canonicalize_filename(p, null);
+            const underRoot = [BUILTIN_DIR, USER_DIR].some(
+                (r) => canon === r || canon.startsWith(r + '/')
+            );
+            if (!underRoot) throw new Error(`refusing path outside trusted roots: ${canon}`);
+            const info = Gio.File.new_for_path(p).query_info(
+                'unix::mode,unix::uid',
+                Gio.FileQueryInfoFlags.NONE,
+                null
+            );
+            if (info.get_attribute_uint32('unix::uid') !== GLib.get_user_id())
+                throw new Error(`not owned by you: ${p}`);
+            if (info.get_attribute_uint32('unix::mode') & 0o022)
+                throw new Error(`group/other-writable, refusing: ${p}`);
+        }
+    }
+
+    _cacheBust(jsPath) {
+        const info = Gio.File.new_for_path(jsPath).query_info(
+            'time::modified,time::modified-usec',
+            Gio.FileQueryInfoFlags.NONE,
+            null
+        );
+        const sec = info.get_attribute_uint64('time::modified');
+        const usec = info.get_attribute_uint32('time::modified-usec');
+        // mtime-usec is granular but two saves can share it; loadSeq makes it unique.
+        return `${sec}-${usec}-${++this._loadSeq}`;
+    }
+
+    // --- load / reload (atomic staged: import + validate NEW before tearing down OLD)
+
+    async _loadExtension(dir) {
+        const manifest = this._readManifest(dir); // throws on bad/incompatible manifest
+        const uuid = manifest.uuid;
+
+        // USER overrides BUILTIN: if this uuid is already live from a higher-priority
+        // root, don't let the lower one clobber it during discovery.
+        const existing = this._exts.get(uuid);
+        if (existing && existing.dir !== dir && existing.root === USER_DIR && dir.startsWith(BUILTIN_DIR)) {
+            return;
+        }
+
+        const jsPath = GLib.build_filenamev([dir, 'extension.js']);
+        this._assertTrusted(dir, jsPath);
+
+        // Remember a built-in's dir even if a USER copy shadows it, so deleting the
+        // override can restore the built-in without a restart.
+        if (dir.startsWith(BUILTIN_DIR)) this._builtinDirs.set(uuid, dir);
+
+        // STAGING: import the new module, then build the new instance, all BEFORE
+        // retiring the old one. If the import throws (syntax error mid-edit) OR enable()
+        // throws, we return having touched nothing — the last-good instance lives on.
+        const v = this._cacheBust(jsPath);
+        const mod = await import(`file://${jsPath}?v=${v}`);
+        if (typeof mod.enable !== 'function')
+            throw new Error(`${uuid}: extension.js must export enable()`);
+
+        const ctx = this._makeContext(uuid, dir);
+        let widget;
+        try {
+            mod.load?.(ctx);
+            const ret = mod.enable(ctx);
+            widget = ret instanceof Gtk.Widget ? ret : ret?.widget;
+            if (!(widget instanceof Gtk.Widget))
+                throw new Error(`${uuid}: enable() must return a Gtk.Widget (or { widget })`);
+        } catch (e) {
+            ctx._dispose(); // reclaim anything a half-finished enable() acquired
+            throw e; // old instance untouched → last-good stays mounted
+        }
+
+        // New instance built clean — NOW retire the old + mount the new. Reuse the dir
+        // monitor ONLY for a same-dir reload; an override from a different dir (USER
+        // replacing BUILTIN) must cancel the old monitor and watch the new dir.
+        const sameDir = existing?.dir === dir;
+        if (this._exts.has(uuid)) this._teardown(uuid, /*keepMonitor=*/ sameDir);
+        this._mountInSlot(manifest.position, manifest.order, widget);
+        const monitor = sameDir ? existing.monitor : this._watchExtensionDir(dir, uuid);
+        this._exts.set(uuid, {
+            dir,
+            root: dir.startsWith(USER_DIR) ? USER_DIR : BUILTIN_DIR,
+            manifest,
+            mod,
+            ctx,
+            widget,
+            monitor,
+            debounce: 0,
+        });
+        this._byDir.set(dir, uuid);
+    }
+
+    // --- mounting (single item, no whole-bar rebuild) -------------------------------
+
+    _mountInSlot(pos, order, w) {
+        const box = this._slots[pos];
+        w._barOrder = order;
+        let after = null;
+        for (let c = box.get_first_child(); c; c = c.get_next_sibling()) {
+            if ((c._barOrder ?? 0) <= order) after = c;
+            else break;
+        }
+        if (after) box.insert_child_after(w, after);
+        else box.prepend(w);
+    }
+
+    // --- teardown -------------------------------------------------------------------
+
+    _teardown(uuid, keepMonitor) {
+        const e = this._exts.get(uuid);
+        if (!e) return;
+        try {
+            e.mod.disable?.();
+        } catch (err) {
+            logError(err, `[bar/ext ${uuid}] disable() threw`);
+        }
+        try {
+            this._slots[e.manifest.position].remove(e.widget);
+        } catch (err) {
+            logError(err, `[bar/ext ${uuid}] unmount failed`);
+        }
+        try {
+            e.mod.unload?.();
+        } catch (err) {
+            logError(err, `[bar/ext ${uuid}] unload() threw`);
+        }
+        e.ctx._dispose(); // frees EVERY tracked timer/handler/subscription
+        try {
+            e.widget.run_dispose();
+        } catch (err) {
+            // best-effort GObject cycle break
+        }
+        if (e.debounce) GLib.source_remove(e.debounce);
+        if (!keepMonitor && e.monitor) e.monitor.cancel();
+        this._exts.delete(uuid);
+        this._byDir.delete(e.dir);
+    }
+
+    // --- the context handed to each extension (fresh per (re)load) ------------------
+
+    _makeContext(uuid, dir) {
+        const timeouts = new Set();
+        const handlers = []; // { obj, id }
+        const subs = []; // { proxy, id }
+        const wsCbs = []; // guarded callbacks added to this._wsListeners
+        const cleanups = []; // arbitrary teardown fns (LIFO)
+
+        const ctx = {
+            uuid,
+            // Per-extension state dir, CREATED on first access so a writer never hits
+            // ENOENT (and the cost is only paid by extensions that actually use it).
+            get dataDir() {
+                const d = GLib.build_filenamev([
+                    GLib.get_user_state_dir(),
+                    'theshell',
+                    'bar',
+                    uuid,
+                ]);
+                try {
+                    GLib.mkdir_with_parents(d, 0o755);
+                } catch (e) {
+                    logError(e, `[bar/ext ${uuid}] could not create dataDir`);
+                }
+                return d;
+            },
+
+            // Toolkit handles, so extension.js needs no gi:// imports of its own.
+            Gtk,
+            Gdk,
+            GLib,
+            Gio,
+            GObject,
+
+            // Raw proxies — a documented escape hatch, NOT an enforcement boundary.
+            core: this._core,
+            workspaces: this._ws,
+
+            // Curated the-core helpers (no D-Bus boilerplate; errors logged, never thrown).
+            currentWorkspace: () => this._currentWs,
+            activateWorkspace: (id) =>
+                this._ws.ActivateRemote(id, (_r, err) => {
+                    if (err) logError(err, `[bar/ext ${uuid}] Activate failed`);
+                }),
+            setLayout: (mode, wsId = this._currentWs) =>
+                this._ws.SetLayoutRemote(wsId, mode, (_r, err) => {
+                    if (err) logError(err, `[bar/ext ${uuid}] SetLayout(${mode}) failed`);
+                }),
+            onActiveChanged: (cb) => {
+                const g = guard(uuid, cb);
+                this._wsListeners.add(g);
+                wsCbs.push(g);
+            },
+
+            // TRACKED resource primitives — each auto-freed on disable/reload.
+            timeoutAdd: (ms, cb) => {
+                const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, guard(uuid, cb));
+                timeouts.add(id);
+                return id;
+            },
+            timeoutAddSeconds: (s, cb) => {
+                const id = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, s, guard(uuid, cb));
+                timeouts.add(id);
+                return id;
+            },
+            connect: (obj, sig, cb) => {
+                const id = obj.connect(sig, guard(uuid, cb));
+                handlers.push({ obj, id });
+                return id;
+            },
+            subscribeSignal: (proxy, name, cb) => {
+                const id = proxy.connectSignal(name, guard(uuid, cb));
+                subs.push({ proxy, id });
+                return id;
+            },
+            onCleanup: (fn) => cleanups.push(fn),
+
+            log: (...a) => log(`[bar/ext ${uuid}] ${a.join(' ')}`),
+            logError: (e, m) => logError(e, `[bar/ext ${uuid}] ${m ?? ''}`),
+
+            // Host-internal: free everything this ctx handed out. Tolerates partials.
+            _dispose: () => {
+                for (const id of timeouts) {
+                    try {
+                        GLib.source_remove(id);
+                    } catch (e) {}
+                }
+                timeouts.clear();
+                for (const { obj, id } of handlers) {
+                    try {
+                        obj.disconnect(id);
+                    } catch (e) {}
+                }
+                handlers.length = 0;
+                for (const { proxy, id } of subs) {
+                    try {
+                        proxy.disconnectSignal(id);
+                    } catch (e) {}
+                }
+                subs.length = 0;
+                for (const g of wsCbs) this._wsListeners.delete(g);
+                wsCbs.length = 0;
+                for (let i = cleanups.length - 1; i >= 0; i--) {
+                    try {
+                        cleanups[i]();
+                    } catch (e) {
+                        logError(e, `[bar/ext ${uuid}] onCleanup threw`);
+                    }
+                }
+                cleanups.length = 0;
+            },
+        };
+        return ctx;
+    }
+
+    // --- runtime hot-reload (FileMonitors + debounce + reconcile) -------------------
+
+    _watchRoot(root) {
+        let monitor;
+        try {
+            monitor = Gio.File.new_for_path(root).monitor_directory(
+                Gio.FileMonitorFlags.WATCH_MOVES,
+                null
+            );
+        } catch (e) {
+            return; // root may not exist; that's fine
+        }
+        monitor.connect('changed', (_m, file, _other, event) => {
+            const E = Gio.FileMonitorEvent;
+            const dir = file.get_path();
+            if (event === E.CREATED || event === E.MOVED_IN) {
+                // A whole extension dir appeared — debounce (its files may not be there yet).
+                this._scheduleRootAdd(dir);
+            } else if (event === E.DELETED || event === E.MOVED_OUT) {
+                this._unloadByDir(dir);
+            }
+        });
+        this._rootMonitors.push(monitor);
+    }
+
+    _watchExtensionDir(dir, uuid) {
+        let monitor;
+        try {
+            monitor = Gio.File.new_for_path(dir).monitor_directory(
+                Gio.FileMonitorFlags.WATCH_MOVES,
+                null
+            );
+        } catch (e) {
+            return null;
+        }
+        monitor.connect('changed', (_m, file, _other, event) => {
+            const E = Gio.FileMonitorEvent;
+            const base = file.get_basename();
+            if (base !== 'extension.js' && base !== 'metadata.json') return;
+            if (
+                event === E.CHANGES_DONE_HINT ||
+                event === E.CREATED ||
+                event === E.RENAMED ||
+                event === E.DELETED
+            ) {
+                this._scheduleReconcile(uuid, dir);
+            }
+        });
+        return monitor;
+    }
+
+    // Per-uuid debounce: editors emit several events per save; coalesce to one reconcile.
+    _scheduleReconcile(uuid, dir) {
+        const e = this._exts.get(uuid);
+        if (e) {
+            if (e.debounce) GLib.source_remove(e.debounce);
+            e.debounce = GLib.timeout_add(GLib.PRIORITY_DEFAULT, DEBOUNCE_MS, () => {
+                e.debounce = 0;
+                this._reconcile(uuid, dir);
+                return GLib.SOURCE_REMOVE;
+            });
+        } else {
+            this._reconcile(uuid, dir);
+        }
+    }
+
+    // A new dir appeared in a root: wait for its files to settle, then load it. Dedupe
+    // per dir (a burst of CREATE events must not arm several loads of the same dir).
+    _scheduleRootAdd(dir) {
+        const prev = this._pendingRootAdds.get(dir);
+        if (prev) GLib.source_remove(prev);
+        const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, DEBOUNCE_MS, () => {
+            this._pendingRootAdds.delete(dir);
+            const manifestPath = GLib.build_filenamev([dir, 'metadata.json']);
+            if (Gio.File.new_for_path(manifestPath).query_exists(null)) {
+                this._loadExtension(dir).catch((err) =>
+                    logError(err, `[bar/host] failed to load new ${dir}`)
+                );
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+        this._pendingRootAdds.set(dir, id);
+    }
+
+    // Decide add/reload/remove from "does the entry file exist NOW?" — robust to
+    // whichever raw event fired.
+    _reconcile(uuid, dir) {
+        const jsPath = GLib.build_filenamev([dir, 'extension.js']);
+        if (!Gio.File.new_for_path(jsPath).query_exists(null)) {
+            this._teardown(uuid, /*keepMonitor=*/ false);
+            this._restoreBuiltin(uuid, dir);
+            return;
+        }
+        this._loadExtension(dir).catch((err) =>
+            logError(err, `[bar/ext ${uuid}] reload failed (keeping last-good)`)
+        );
+    }
+
+    _unloadByDir(dir) {
+        const uuid = this._byDir.get(dir);
+        if (uuid) {
+            this._teardown(uuid, /*keepMonitor=*/ false);
+            this._restoreBuiltin(uuid, dir);
+        }
+    }
+
+    // When a USER override is removed, fall back to the built-in it was shadowing (so
+    // deleting an override doesn't require a restart to get the built-in back).
+    _restoreBuiltin(uuid, removedDir) {
+        if (!removedDir.startsWith(USER_DIR)) return;
+        const builtinDir = this._builtinDirs.get(uuid);
+        if (builtinDir && !this._exts.has(uuid)) {
+            this._loadExtension(builtinDir).catch((err) =>
+                logError(err, `[bar/host] failed to restore built-in ${uuid}`)
+            );
+        }
+    }
+}
