@@ -6,7 +6,7 @@
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-        KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+        KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
     },
     input::{
         keyboard::{keysyms, FilterResult},
@@ -103,7 +103,45 @@ impl TheCore {
                     },
                 );
             }
-            InputEvent::PointerMotion { .. } => {}
+            InputEvent::PointerMotion { event, .. } => {
+                // Relative motion (libinput mice on the TTY backend; winit only ever
+                // emits the absolute variant). Accumulate the delta onto the current
+                // pointer location and clamp to the output so the cursor can't leave it.
+                let Some(output) = self.space.outputs().next() else {
+                    return;
+                };
+                let Some(output_geo) = self.space.output_geometry(output) else {
+                    return;
+                };
+                // A zero-size output would make the clamp bounds invalid (min > max),
+                // which `f64::clamp` panics on. Can't happen with a real DRM mode, but
+                // guard it — a panic here kills the session.
+                if output_geo.size.w <= 0 || output_geo.size.h <= 0 {
+                    return;
+                }
+                let Some(pointer) = self.seat.get_pointer() else {
+                    return;
+                };
+
+                let mut pos = pointer.current_location() + event.delta();
+                let max_x = (output_geo.loc.x + output_geo.size.w) as f64;
+                let max_y = (output_geo.loc.y + output_geo.size.h) as f64;
+                pos.x = pos.x.clamp(output_geo.loc.x as f64, max_x - 1.0);
+                pos.y = pos.y.clamp(output_geo.loc.y as f64, max_y - 1.0);
+
+                let serial = SERIAL_COUNTER.next_serial();
+                let under = self.surface_under(pos);
+                pointer.motion(
+                    self,
+                    under,
+                    &MotionEvent {
+                        location: pos,
+                        serial,
+                        time: event.time_msec(),
+                    },
+                );
+                pointer.frame(self);
+            }
             InputEvent::PointerMotionAbsolute { event, .. } => {
                 let Some(output) = self.space.outputs().next() else {
                     return;
