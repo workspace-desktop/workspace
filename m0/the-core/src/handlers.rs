@@ -8,8 +8,8 @@ use smithay::{
     delegate_compositor, delegate_data_device, delegate_layer_shell, delegate_output,
     delegate_seat, delegate_shm, delegate_xdg_shell,
     desktop::{
-        layer_map_for_output, LayerSurface, PopupKind, PopupManager, Space, Window,
-        WindowSurfaceType,
+        find_popup_root_surface, layer_map_for_output, LayerSurface, PopupKeyboardGrab, PopupKind,
+        PopupManager, PopupPointerGrab, Space, Window, WindowSurfaceType,
     },
     input::{
         pointer::{Focus, GrabStartData as PointerGrabStartData},
@@ -226,8 +226,52 @@ impl XdgShellHandler for TheCore {
         }
     }
 
-    fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
-        // M0: no interactive popup grabs.
+    fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        // Give the popup an interactive grab so it dismisses on a click outside it or
+        // on Escape (e.g. the bar's settings menu, or any app dropdown/context menu).
+        // Standard smithay flow: root the grab on the popup's root surface, then route
+        // the keyboard + pointer through PopupKeyboard/PointerGrab. Focus is WlSurface
+        // here, which implements both WaylandFocus and From<PopupKind>, so the grab is
+        // usable directly.
+        let Some(seat): Option<Seat<Self>> = Seat::from_resource(&seat) else {
+            return;
+        };
+        let kind = PopupKind::Xdg(surface);
+        let Ok(root) = find_popup_root_surface(&kind) else {
+            return;
+        };
+
+        let grab = match self.popups.grab_popup(root, kind, &seat, serial) {
+            Ok(grab) => grab,
+            Err(_) => return,
+        };
+
+        // Validate BOTH devices before mutating EITHER grab — otherwise a pointer that
+        // fails validation after the keyboard was already switched leaves the popup
+        // half-grabbed (keyboard captured, pointer not), breaking dismissal.
+        let keyboard = seat.get_keyboard();
+        let pointer = seat.get_pointer();
+        let kbd_ok = keyboard.as_ref().is_none_or(|k| {
+            !k.is_grabbed()
+                || k.has_grab(serial)
+                || k.has_grab(grab.previous_serial().unwrap_or(serial))
+        });
+        let ptr_ok = pointer.as_ref().is_none_or(|p| {
+            !p.is_grabbed()
+                || p.has_grab(serial)
+                || p.has_grab(grab.previous_serial().unwrap_or_else(|| grab.serial()))
+        });
+        if !kbd_ok || !ptr_ok {
+            return;
+        }
+
+        if let Some(keyboard) = keyboard {
+            keyboard.set_focus(self, grab.current_grab(), serial);
+            keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+        }
+        if let Some(pointer) = pointer {
+            pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
+        }
     }
 }
 
@@ -271,13 +315,13 @@ impl TheCore {
         // WINDOW *or* a LAYER surface (e.g. the bar): without the layer case a bar
         // popover — the settings gear menu — was never constrained and overflowed off
         // the screen edge.
-        let root_loc = if let Some(window) = self
+        let (root_loc, on_layer) = if let Some(window) = self
             .space
             .elements()
             .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
         {
             match self.space.element_geometry(window) {
-                Some(g) => g.loc,
+                Some(g) => (g.loc, false),
                 None => return,
             }
         } else {
@@ -286,18 +330,32 @@ impl TheCore {
                 return;
             };
             match map.layer_geometry(layer) {
-                Some(g) => output_geo.loc + g.loc,
+                Some(g) => (output_geo.loc + g.loc, true),
                 None => return,
             }
         };
 
+        let toplevel_coords = get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
         let mut target = output_geo;
-        target.loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
+        target.loc -= toplevel_coords;
         target.loc -= root_loc;
 
-        popup.with_pending_state(|state| {
+        let geo = popup.with_pending_state(|state| {
             state.geometry = state.positioner.get_unconstrained_geometry(target);
+            state.geometry
         });
+        // Diagnostic for the off-screen-popover hunt — only for LAYER-rooted popups (the
+        // bar menu), which are rare, so window context menus/dropdowns don't spam the log.
+        if on_layer {
+            tracing::info!(
+                ?output_geo,
+                ?root_loc,
+                ?toplevel_coords,
+                ?target,
+                placed = ?geo,
+                "unconstrain_popup (layer-rooted)"
+            );
+        }
     }
 
     /// The (first) output's area not covered by exclusive layer surfaces, in
