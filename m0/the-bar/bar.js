@@ -127,7 +127,7 @@ app.connect('activate', () => {
 
     // --- Settings gear (right edge): a popover to set the current workspace's
     // windowing mode by mouse, mirroring the Super+T/M/G keys.
-    const settingsBtn = new Gtk.MenuButton({ icon_name: 'emblem-system-symbolic' });
+    const settingsBtn = new Gtk.MenuButton({ icon_name: 'preferences-system-symbolic' });
     const popover = new Gtk.Popover();
     const menu = new Gtk.Box({
         orientation: Gtk.Orientation.VERTICAL,
