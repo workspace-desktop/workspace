@@ -121,6 +121,10 @@ impl Mixed {
         let Some(toplevel) = window.toplevel() else {
             return false;
         };
+        // The user pinned this window's app to always-float.
+        if window_state(window).is_some_and(|s| s.force_float) {
+            return true;
+        }
         if toplevel.parent().is_some() {
             return true;
         }

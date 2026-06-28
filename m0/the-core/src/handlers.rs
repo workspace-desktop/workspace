@@ -440,8 +440,9 @@ impl TheCore {
     }
 
     /// If the toplevel for `surface` is a tiled window that has become a dialog (its
-    /// parent was set after mapping) in a Mixed workspace, float it. Cheap no-op for
-    /// non-toplevel surfaces and non-Mixed layouts.
+    /// parent was set after mapping) — or whose app the user pinned to always-float —
+    /// in a Mixed workspace, float it. Cheap no-op for non-toplevel surfaces and
+    /// non-Mixed layouts.
     fn maybe_autofloat(&mut self, surface: &WlSurface) {
         let Some(window) = self
             .space
@@ -451,6 +452,12 @@ impl TheCore {
         else {
             return;
         };
+        // Per-app permanent float: keep this window's force_float flag in sync with the
+        // app_id set (app_id may only arrive a commit or two after mapping), so the
+        // autofloat check below sees it.
+        let force = crate::layout::app_id_of(&window)
+            .is_some_and(|id| self.always_float_apps.contains(&id));
+        crate::layout::set_force_float(&window, force);
         let floated =
             self.with_layout(|layout, space, area| layout.autofloat_dialog(space, area, &window));
         if floated {

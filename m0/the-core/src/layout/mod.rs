@@ -63,6 +63,9 @@ pub struct WindowState {
     pub placement: Placement,
     /// Last floating rect, so tiled<->floating toggles & drag-out don't jump.
     pub floating_geo: Rectangle<i32, Logical>,
+    /// The user pinned this window's app to always-float (per-app permanent float).
+    /// Set by `TheCore` from its `always_float_apps` set; read by `Mixed::should_float`.
+    pub force_float: bool,
 }
 
 /// The bounded area a layout may use, with a baked-in scroll offset so niri Rows
@@ -443,8 +446,34 @@ pub fn init_window_state(window: &Window, id: WinId, floating_geo: Rectangle<i32
                 id,
                 placement: Placement::Floating,
                 floating_geo,
+                force_float: false,
             })
         });
+    });
+}
+
+/// The window's `app_id` (xdg-toplevel), if set. Used to match a window against the
+/// user's per-app always-float set.
+pub fn app_id_of(window: &Window) -> Option<String> {
+    let toplevel = window.toplevel()?;
+    with_states(toplevel.wl_surface(), |states| {
+        states
+            .data_map
+            .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+            .and_then(|d| d.lock().unwrap().app_id.clone())
+    })
+}
+
+/// Set a window's `force_float` flag (per-app permanent float). No-op if no
+/// [`WindowState`] has been minted yet.
+pub fn set_force_float(window: &Window, force: bool) {
+    let Some(toplevel) = window.toplevel() else {
+        return;
+    };
+    with_states(toplevel.wl_surface(), |states| {
+        if let Some(cell) = states.data_map.get::<RefCell<WindowState>>() {
+            cell.borrow_mut().force_float = force;
+        }
     });
 }
 

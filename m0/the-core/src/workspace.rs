@@ -223,6 +223,53 @@ impl TheCore {
         self.refresh_pointer_focus();
     }
 
+    /// Toggle the focused window's APP between always-float and normal (per-app
+    /// permanent float). Bound to `Super+Shift+F`. Records the `app_id` globally so
+    /// future windows of that app auto-float, and flips every currently-mapped window
+    /// of that app to match right now.
+    pub fn toggle_focused_app_always_float(&mut self) {
+        let keyboard = self.seat.get_keyboard().unwrap();
+        let Some(surface) = keyboard.current_focus() else {
+            return;
+        };
+        let Some(app_id) = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &surface))
+            .and_then(layout::app_id_of)
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        // Toggle membership; `now_float` is the new desired state for this app.
+        let now_float = if self.always_float_apps.remove(&app_id) {
+            false
+        } else {
+            self.always_float_apps.insert(app_id.clone());
+            true
+        };
+        self.cancel_pointer_grab();
+        // Flip every currently-mapped window of this app to match.
+        let matching: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|w| layout::app_id_of(w).as_deref() == Some(app_id.as_str()))
+            .cloned()
+            .collect();
+        for w in &matching {
+            layout::set_force_float(w, now_float);
+            let floats_now = layout::window_state(w)
+                .map(|s| self.workspaces[self.active_workspace].layout.floats(s.id))
+                .unwrap_or(false);
+            if floats_now != now_float {
+                self.with_layout(|layout, space, area| layout.toggle_float(space, area, w));
+            }
+        }
+        self.with_layout(|layout, space, area| layout.arrange(space, area));
+        self.queue_redraw();
+        self.refresh_pointer_focus();
+    }
+
     /// Apply a gutter drag to the active layout: nudge the split ratio, then
     /// re-arrange so the change is visible. Driven by [`GutterResizeGrab`]; routes
     /// through [`Layout::resize_gutter`] so the engine stays authoritative.
