@@ -56,6 +56,19 @@ else
     echo "             'compositor does not support wlr-layer-shell'. Install gtk4-layer-shell."
 fi
 
+# Seed the user shell config from the in-tree default on first run, then point the bar at
+# it. The bar resolves THESHELL_CONFIG first (see the-bar/config.js); seeding to the XDG
+# path means edits the in-place editor makes persist there. The bar still boots if this
+# fails (built-in fallback), so a copy error is non-fatal.
+CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/theshell"
+CFG="$CFG_DIR/config.json"
+if [ ! -e "$CFG" ] && [ -e "$HERE/config/config.default.json" ]; then
+    mkdir -p "$CFG_DIR" 2>/dev/null && cp "$HERE/config/config.default.json" "$CFG" 2>/dev/null \
+        && echo "[supervisor] seeded $CFG from the default config" \
+        || echo "[supervisor] WARNING: could not seed $CFG (the bar will use its built-in default)"
+fi
+[ -e "$CFG" ] && export THESHELL_CONFIG="$CFG"
+
 HAVE_BUSCTL=0
 command -v busctl >/dev/null 2>&1 && HAVE_BUSCTL=1
 

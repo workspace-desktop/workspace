@@ -12,11 +12,16 @@
 //   WAYLAND_DISPLAY=wayland-1 GDK_BACKEND=wayland gjs -m bar.js
 
 import Gtk from 'gi://Gtk?version=4.0';
+import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import LayerShell from 'gi://Gtk4LayerShell';
 import system from 'system';
 
 import { ExtensionHost } from './extensions.js';
+import { loadConfig } from './config.js';
+
+// the-bar's own dir, so config.js can resolve the in-tree default regardless of CWD.
+const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
 
 const BUS_NAME = 'org.theshell.Core';
 const CORE_PATH = '/org/theshell/Core';
@@ -60,6 +65,12 @@ app.connect('activate', () => {
         printerr('the-bar: FATAL — compositor does not support wlr-layer-shell');
         system.exit(1);
     }
+
+    // Load the shell config (bars/panels). Always succeeds — falls back to a single top
+    // bar. For now we still build the one hardcoded top bar below; a later change makes
+    // this drive one layer-shell surface per configured bar.
+    const config = loadConfig(SELF_DIR);
+    log(`the-bar: config has ${config.bars.length} bar(s): ${config.bars.map((b) => b.id).join(', ')}`);
 
     const win = new Gtk.ApplicationWindow({ application: app });
 
