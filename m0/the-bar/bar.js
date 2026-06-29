@@ -12,11 +12,17 @@
 //   WAYLAND_DISPLAY=wayland-1 GDK_BACKEND=wayland gjs -m bar.js
 
 import Gtk from 'gi://Gtk?version=4.0';
+import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import LayerShell from 'gi://Gtk4LayerShell';
 import system from 'system';
 
 import { ExtensionHost } from './extensions.js';
+import { loadConfig, resolveConfigPath } from './config.js';
+import { applyLayerShell } from './surface.js';
+
+// the-bar's own dir, so config.js can resolve the in-tree default regardless of CWD.
+const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
 
 const BUS_NAME = 'org.theshell.Core';
 const CORE_PATH = '/org/theshell/Core';
@@ -61,32 +67,39 @@ app.connect('activate', () => {
         system.exit(1);
     }
 
+    // Load the shell config (bars/panels). Always succeeds — falls back to a single top
+    // bar. For now we still build the one hardcoded top bar below; a later change makes
+    // this drive one layer-shell surface per configured bar.
+    const config = loadConfig(SELF_DIR);
+    log(`the-bar: config has ${config.bars.length} bar(s): ${config.bars.map((b) => b.id).join(', ')}`);
+
+    // The bar surface is driven by the FIRST enabled config bar (one configurable bar for
+    // now; a surface PER config bar is the next step). Edge / mode / length / size /
+    // exclusive all flow from the config via surface.js.
+    const barCfg = config.bars.find((b) => b.enabled) || config.bars[0];
+    log(`the-bar: building '${barCfg.id}' (mode=${barCfg.mode}, edge=${barCfg.edge}, length=${barCfg.length})`);
+
     const win = new Gtk.ApplicationWindow({ application: app });
-
     // Layer-shell setup MUST happen before the window is realized/presented.
-    LayerShell.init_for_window(win);
-    LayerShell.set_namespace(win, 'theshell-bar');
-    LayerShell.set_layer(win, LayerShell.Layer.TOP);
-    LayerShell.set_anchor(win, LayerShell.Edge.TOP, true);
-    LayerShell.set_anchor(win, LayerShell.Edge.LEFT, true);
-    LayerShell.set_anchor(win, LayerShell.Edge.RIGHT, true);
-    LayerShell.set_anchor(win, LayerShell.Edge.BOTTOM, false);
-    LayerShell.auto_exclusive_zone_enable(win);
+    const derived = applyLayerShell(LayerShell, win, barCfg);
 
-    // Three persistent slot boxes, set on the CenterBox ONCE. The host mounts each
-    // extension's widget into the box for its declared position; nothing else rebuilds
-    // these, so reloading one item never disturbs the others.
-    const bar = new Gtk.CenterBox({ margin_start: 8, margin_end: 8 });
-    // Pin a deterministic bar height. Extensions load ASYNC (after present), so at first
-    // paint the slots are empty; without a floor GTK falls back to its ~200px default
-    // window size and the bar balloons. A fixed minimum keeps the bar a thin strip
-    // regardless of load timing (taller content can still grow it).
-    const BAR_HEIGHT = 32;
-    bar.set_size_request(-1, BAR_HEIGHT);
+    // The CenterBox + slot boxes follow the bar's orientation: horizontal for top/bottom
+    // edges, vertical for left/right.
+    const horizontal = derived.orientation === 'horizontal';
+    const ORIENT = horizontal ? Gtk.Orientation.HORIZONTAL : Gtk.Orientation.VERTICAL;
+    const bar = new Gtk.CenterBox({ orientation: ORIENT });
+    // A little inset along the bar so the first/last widgets aren't flush to the corners.
+    bar[horizontal ? 'margin_start' : 'margin_top'] = 8;
+    bar[horizontal ? 'margin_end' : 'margin_bottom'] = 8;
+    // Pin the cross-axis thickness so async-loading (empty) slots don't balloon the window
+    // to GTK's ~200px default; size 0 (auto) → a sane default thickness. Content can still
+    // grow it past this floor.
+    const THICKNESS = barCfg.size > 0 ? barCfg.size : 32;
+    bar.set_size_request(horizontal ? -1 : THICKNESS, horizontal ? THICKNESS : -1);
     const slots = {
-        start: new Gtk.Box({ spacing: 8 }),
-        center: new Gtk.Box({ spacing: 8 }),
-        end: new Gtk.Box({ spacing: 8 }),
+        start: new Gtk.Box({ spacing: 8, orientation: ORIENT }),
+        center: new Gtk.Box({ spacing: 8, orientation: ORIENT }),
+        end: new Gtk.Box({ spacing: 8, orientation: ORIENT }),
     };
     bar.set_start_widget(slots.start);
     bar.set_center_widget(slots.center);
@@ -101,6 +114,47 @@ app.connect('activate', () => {
 
     win.set_child(bar);
     win.present();
+
+    // Hot-reload the config: on a change, quit so the supervisor restarts the bar with the
+    // new config. (Interim — a later change reconciles bars live without a restart.)
+    watchConfig(() => {
+        log('the-bar: config changed; restarting to apply');
+        app.quit();
+    });
 });
+
+// Watch the resolved config file for changes (debounced; handles editors that save
+// atomically via temp-file + rename, like the extension watcher does). Keeps a
+// module-level reference so the monitor isn't garbage-collected.
+let _configMonitor = null;
+function watchConfig(onChange) {
+    const path = resolveConfigPath(SELF_DIR);
+    if (!path) return;
+    try {
+        const file = Gio.File.new_for_path(path);
+        const dir = file.get_parent();
+        const base = file.get_basename();
+        if (!dir) return;
+        _configMonitor = dir.monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null);
+        let debounce = 0;
+        _configMonitor.connect('changed', (_m, f, other, event) => {
+            const names = [f && f.get_basename(), other && other.get_basename()];
+            if (!names.includes(base)) return;
+            const E = Gio.FileMonitorEvent;
+            if (
+                ![E.CHANGES_DONE_HINT, E.CREATED, E.RENAMED, E.MOVED_IN, E.DELETED].includes(event)
+            )
+                return;
+            if (debounce) GLib.Source.remove(debounce);
+            debounce = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
+                debounce = 0;
+                onChange();
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+    } catch (e) {
+        logError(e, 'the-bar: could not watch the config file');
+    }
+}
 
 app.run([system.programInvocationName, ...system.programArgs]);

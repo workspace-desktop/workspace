@@ -1,0 +1,87 @@
+# Shell config (`config.json`)
+
+One strict-JSON file describes every **Bar**. It's parsed by the GJS bar (`JSON.parse`),
+and later by the Rust core (`serde_json`) and the bash supervisor (`jq`) — zero extra
+deps. The primary editor will be the in-place right-click UI; hand-editing is fully
+supported too. Loader: [`the-bar/config.js`](the-bar/config.js).
+
+## Where it lives (first that exists wins)
+
+1. `$THESHELL_CONFIG` — explicit override
+2. `$XDG_CONFIG_HOME/theshell/config.json` → default `~/.config/theshell/config.json` (the user config; what the edit UI writes)
+3. `/etc/xdg/theshell/config.json` — optional system-wide
+4. in-tree [`config/config.default.json`](config/config.default.json) — seeds #2 on first run
+5. built-in fallback baked into the bar — if nothing loads, today's single top bar. **The session always boots.**
+
+## Reliability rules
+
+- Unknown top-level keys and unknown Bar fields are **ignored**, never fatal — new
+  settings can be added without a version bump.
+- A `version` newer than the bar understands → log + built-in fallback (never mis-parse).
+- A **single malformed bar is dropped with a log**; sibling bars still load.
+
+## Top level
+
+```jsonc
+{
+  "version": 1,
+  "bars": [ /* Bar objects */ ]
+  // reserved (optional, ignored until implemented): "defaults", "theme", "keybinds", "supervisor"
+}
+```
+
+## A Bar = one layer-shell surface = one edge row
+
+There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **modes**
+(presets) of it. Two widgets side by side = the `start`/`center`/`end` slots of one bar.
+"Two bars on the top edge" = **two stacked rows** (two Bar entries) — they never overlap.
+
+| field | type | default | meaning |
+|---|---|---|---|
+| `id` | string **(required)** | — | stable unique id (edit-UI, per-bar state, layer namespace) |
+| `name` | string | `id` | label for the edit-UI |
+| `enabled` | bool | `true` | toggle without deleting |
+| `output` | `primary` / `all` / connector | `primary` | target monitor (M0 = one output) |
+| `mode` | `bar` / `dock` / `floating` | `bar` | preset (see below) |
+| `edge` | `top` / `bottom` / `left` / `right` | `top` | edge + orientation |
+| `layer` | `background` / `bottom` / `top` / `overlay` | `top` | z-band (need `top`/`overlay` to click above windows) |
+| `length` | `fill` / `fit` / `"<n>%"` / `"<n>px"` | by mode | span the edge, hug content, or fixed |
+| `align` | `start` / `center` / `end` | `center` | position along the edge when `length ≠ fill` |
+| `size` | int px (`0` = auto) | by mode | thickness across the bar |
+| `margin` | int or `{top,right,bottom,left}` | `0` | gap from the edge (floating) |
+| `exclusive` | `auto` / `respect` / `ignore` / int | by mode | space reservation — the edge-meeting knob (below) |
+| `autohide` | bool | `false` | reveal on proximity, reserves nothing |
+| `stack` | int (`0` = outermost) | `0` | row order among bars sharing an edge |
+| `keyboard` | `none` / `on-demand` / `exclusive` | `none` | keyboard-interactivity |
+| `items` | array | (all extensions at default slots) | placed widgets |
+
+### `mode` presets
+
+- **`bar`** — full-edge strip that reserves space: `length:fill`, `exclusive:auto`, `size:32`.
+- **`dock`** — content-sized floating, stays clear of other bars but reserves nothing: `length:fit`, `exclusive:respect`, `margin:8`. A macOS dock = `mode:dock`, `edge:bottom`.
+- **`floating`** — free, may overlap: `length:fit`, `exclusive:ignore`.
+
+Resolution per field: explicit value → mode preset → global default.
+
+### `exclusive` (edge-meeting)
+
+- `auto` / int `>0` — **reserve** a full-edge strip of that thickness; windows are pushed clear. **Only valid with `length:fill`** — wlr exclusive zones are inherently full-edge, so the loader coerces a reserve request on a non-fill bar to `respect`.
+- `respect` (`0`) — reserve nothing, but **position inside the remaining free zone** (stays clear of other bars).
+- `ignore` (`-1`) — reserve nothing **and** ignore other bars (may overlap).
+
+## Items
+
+```jsonc
+{ "uuid": "clock@theshell", "slot": "center", "order": 0,
+  "enabled": true, "instanceId": "top-bar::clock", "settings": { "format": "24h" } }
+```
+
+- `slot` — `start` / `center` / `end` (orientation-relative). Omitted → the extension's
+  manifest default `position`.
+- `order` — lower mounts first within a slot.
+- `instanceId` — stable per-placement id (defaults to `<bar id>::<uuid>`). Lets the **same
+  widget appear on multiple bars** (e.g. a clock on every screen).
+- `settings` — per-instance blob handed to the extension via `ctx.settings`.
+
+Omit `items` entirely and the bar mounts every discovered extension at its manifest
+default slot — an absent config reproduces today's bar exactly.

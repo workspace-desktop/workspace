@@ -56,6 +56,21 @@ else
     echo "             'compositor does not support wlr-layer-shell'. Install gtk4-layer-shell."
 fi
 
+# Point the bar at a config. HONOR a pre-set THESHELL_CONFIG (the documented #1 override);
+# otherwise seed the XDG default from the in-tree default on first run and use that, so the
+# in-place editor's writes persist. The bar always boots (built-in fallback), so a copy
+# failure is non-fatal.
+if [ -z "${THESHELL_CONFIG:-}" ]; then
+    CFG_DIR="${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}/theshell"
+    CFG="$CFG_DIR/config.json"
+    if [ ! -e "$CFG" ] && [ -e "$HERE/config/config.default.json" ]; then
+        mkdir -p "$CFG_DIR" 2>/dev/null && cp "$HERE/config/config.default.json" "$CFG" 2>/dev/null \
+            && echo "[supervisor] seeded $CFG from the default config" \
+            || echo "[supervisor] WARNING: could not seed $CFG (the bar will use its built-in default)"
+    fi
+    [ -e "$CFG" ] && export THESHELL_CONFIG="$CFG"
+fi
+
 HAVE_BUSCTL=0
 command -v busctl >/dev/null 2>&1 && HAVE_BUSCTL=1
 
@@ -189,9 +204,13 @@ while true; do
         echo "[supervisor] the-bar exited (rc=$rc) after ${up}s"
         # A bar exit caused by the Core going down is NOT the bar's fault: if the Core
         # was (re)started within the last MIN_UPTIME seconds, the bar most likely just
-        # lost its Wayland connection — don't burn its fast-crash budget for that.
+        # lost its Wayland connection — don't burn its fast-crash budget for that. Nor is
+        # a CLEAN exit (rc=0) a crash — the bar quits rc=0 to reload its config, so rapid
+        # config edits must not trip the crash-loop guard and disable the bar.
         now=$(date +%s)
-        if [ "$up" -lt "$MIN_UPTIME" ] && [ $(( now - CORE_RESTART_AT )) -ge "$MIN_UPTIME" ]; then
+        if [ "$rc" -eq 0 ]; then
+            BAR_FAST=0
+        elif [ "$up" -lt "$MIN_UPTIME" ] && [ $(( now - CORE_RESTART_AT )) -ge "$MIN_UPTIME" ]; then
             BAR_FAST=$((BAR_FAST + 1))
         else
             BAR_FAST=0

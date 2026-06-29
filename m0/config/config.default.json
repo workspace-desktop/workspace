@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "bars": [
+    {
+      "id": "top-bar",
+      "name": "Top Bar",
+      "enabled": true,
+      "output": "primary",
+      "mode": "bar",
+      "edge": "top",
+      "size": 32,
+      "exclusive": "auto",
+      "stack": 0,
+      "items": [
+        { "uuid": "workspace-switcher@theshell", "slot": "start", "order": 0 },
+        { "uuid": "clock@theshell", "slot": "center", "order": 0 },
+        { "uuid": "settings-gear@theshell", "slot": "end", "order": 0 }
+      ]
+    },
+    {
+      "id": "dock",
+      "name": "Dock",
+      "enabled": false,
+      "output": "primary",
+      "mode": "dock",
+      "edge": "bottom",
+      "align": "center",
+      "margin": 8,
+      "items": []
+    }
+  ]
+}

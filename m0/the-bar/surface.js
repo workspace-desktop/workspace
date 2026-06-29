@@ -1,0 +1,92 @@
+// Bar surface — map a resolved config Bar (see config.js) to its wlr-layer-shell flags.
+//
+// The derivation is PURE (no GTK) so it can be unit-tested headlessly; `applyLayerShell`
+// is the thin layer that pushes the derived flags onto a gtk4-layer-shell window. The
+// compositor's wlr-layer-shell does the heavy lifting (anchoring, exclusive zones, corner
+// resolution between bars); the-bar's job is to derive the right flags per the design
+// (see ../CONFIG.md and .notes/bar-design-spec.md §4).
+
+// Map a Bar to its layer-shell parameters. Anchors are DERIVED from edge+length (never
+// hand-toggled — that's the central anti-footgun lever): a `fill` bar anchors its edge +
+// both perpendicular edges (compositor forces full length); a `fit`/fixed bar anchors its
+// edge + the `align` perpendicular edge (start/end) or none (center, GTK natural size).
+export function deriveSurface(bar) {
+    const horizontal = bar.edge === 'top' || bar.edge === 'bottom';
+    const perpStart = horizontal ? 'left' : 'top';
+    const perpEnd = horizontal ? 'right' : 'bottom';
+
+    const anchors = { top: false, bottom: false, left: false, right: false };
+    anchors[bar.edge] = true;
+    if (bar.length === 'fill') {
+        anchors[perpStart] = true;
+        anchors[perpEnd] = true;
+    } else if (bar.align === 'start') {
+        anchors[perpStart] = true;
+    } else if (bar.align === 'end') {
+        anchors[perpEnd] = true;
+    } // align center → only the edge anchor (centered, natural size)
+
+    // Exclusive zone: 'auto' reserves the bar's thickness (or its natural size when
+    // size:0); 'respect' = 0 (no reservation, but positioned in the free zone); 'ignore'
+    // = -1 (no reservation, ignores other bars); an explicit int passes through.
+    // (config.js already coerced a reserve request on a non-`fill` bar to 'respect'.)
+    let exclusiveZone;
+    if (bar.exclusive === 'respect') exclusiveZone = 0;
+    else if (bar.exclusive === 'ignore') exclusiveZone = -1;
+    else if (Number.isInteger(bar.exclusive)) exclusiveZone = bar.exclusive;
+    else if (bar.size > 0) exclusiveZone = bar.size; // 'auto' with a fixed thickness
+    else exclusiveZone = 'auto-natural'; // 'auto' + size:0 → reserve the natural size
+
+    return {
+        namespace: `theshell-bar:${bar.id}`,
+        layer: bar.layer, // 'background'|'bottom'|'top'|'overlay'
+        anchors,
+        exclusiveZone, // number | 'auto-natural'
+        margins: bar.margin, // {top,right,bottom,left}
+        keyboard: bar.keyboard, // 'none'|'on-demand'|'exclusive'
+        orientation: horizontal ? 'horizontal' : 'vertical',
+        thickness: bar.size, // px ACROSS the bar (height when horizontal, width when vertical)
+    };
+}
+
+// Push a derived surface onto a gtk4-layer-shell window. `LayerShell` is the imported
+// Gtk4LayerShell module (passed in so this stays importable in headless tests).
+export function applyLayerShell(LayerShell, win, bar) {
+    const d = deriveSurface(bar);
+    LayerShell.init_for_window(win);
+    LayerShell.set_namespace(win, d.namespace);
+
+    const LAYER = {
+        background: LayerShell.Layer.BACKGROUND,
+        bottom: LayerShell.Layer.BOTTOM,
+        top: LayerShell.Layer.TOP,
+        overlay: LayerShell.Layer.OVERLAY,
+    };
+    LayerShell.set_layer(win, LAYER[d.layer] ?? LayerShell.Layer.TOP);
+
+    const EDGE = {
+        top: LayerShell.Edge.TOP,
+        bottom: LayerShell.Edge.BOTTOM,
+        left: LayerShell.Edge.LEFT,
+        right: LayerShell.Edge.RIGHT,
+    };
+    for (const side of ['top', 'bottom', 'left', 'right']) {
+        LayerShell.set_anchor(win, EDGE[side], d.anchors[side]);
+        LayerShell.set_margin(win, EDGE[side], d.margins[side] || 0);
+    }
+
+    if (d.exclusiveZone === 'auto-natural') {
+        LayerShell.auto_exclusive_zone_enable(win);
+    } else {
+        LayerShell.set_exclusive_zone(win, d.exclusiveZone);
+    }
+
+    const KB = {
+        none: LayerShell.KeyboardMode.NONE,
+        'on-demand': LayerShell.KeyboardMode.ON_DEMAND,
+        exclusive: LayerShell.KeyboardMode.EXCLUSIVE,
+    };
+    LayerShell.set_keyboard_mode(win, KB[d.keyboard] ?? LayerShell.KeyboardMode.NONE);
+
+    return d;
+}
