@@ -97,8 +97,17 @@ export function loadConfig(selfDir) {
         log(`[config] ${path}: not an object; using the built-in default`);
         return builtinFallback();
     }
-    // A newer config version than we understand: don't risk mis-parsing it.
-    const version = Number.isInteger(raw.version) ? raw.version : CONFIG_VERSION;
+    // Version gate: a present-but-not-a-non-negative-integer version is suspect (a drifted
+    // schema), and a version newer than we understand we must not risk mis-parsing — both
+    // fall back rather than guess.
+    let version = CONFIG_VERSION;
+    if (raw.version !== undefined) {
+        if (!Number.isInteger(raw.version) || raw.version < 0) {
+            log(`[config] ${path}: invalid version ${JSON.stringify(raw.version)}; using the built-in default`);
+            return builtinFallback();
+        }
+        version = raw.version;
+    }
     if (version > CONFIG_VERSION) {
         log(`[config] ${path}: version ${version} > supported ${CONFIG_VERSION}; using the built-in default`);
         return builtinFallback();
