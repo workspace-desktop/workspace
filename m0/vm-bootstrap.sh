@@ -20,7 +20,7 @@ sudo apt update
 sudo apt install -y \
     build-essential pkg-config curl \
     gjs gir1.2-gtk-4.0 libgtk4-layer-shell0 gir1.2-gtk4layershell-1.0 \
-    libwayland-dev libxkbcommon-dev \
+    libwayland-dev libxkbcommon-dev libpixman-1-dev \
     libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev
 # (the libgtk4-layer-shell packages may be absent on 24.04 LTS — if apt can't find them,
 #  build gtk4-layer-shell from source: https://github.com/wmww/gtk4-layer-shell)
