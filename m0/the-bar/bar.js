@@ -18,8 +18,9 @@ import LayerShell from 'gi://Gtk4LayerShell';
 import system from 'system';
 
 import { ExtensionHost } from './extensions.js';
-import { loadConfig, resolveConfigPath } from './config.js';
+import { loadConfig, resolveConfigPath, ensureUserConfig, writeBarEdit } from './config.js';
 import { applyLayerShell } from './surface.js';
+import { attachEditor } from './editor.js';
 
 // the-bar's own dir, so config.js can resolve the in-tree default regardless of CWD.
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
@@ -114,6 +115,18 @@ app.connect('activate', () => {
 
     win.set_child(bar);
     win.present();
+
+    // Right-click the bar → an in-place editor (edge / mode / thickness). Each choice
+    // writes the user config; the watcher below hot-reloads it. Writes go to the writable
+    // user config, never the in-tree default.
+    const writeTarget = ensureUserConfig(SELF_DIR);
+    attachEditor(bar, barCfg, (changes) => {
+        if (writeTarget && writeBarEdit(writeTarget, barCfg.id, changes)) {
+            log(`the-bar: applied edit to '${barCfg.id}': ${JSON.stringify(changes)}`);
+        } else {
+            log(`the-bar: could not write edit (no writable config)`);
+        }
+    });
 
     // Hot-reload the config: on a change, quit so the supervisor restarts the bar with the
     // new config. (Interim — a later change reconciles bars live without a restart.)
