@@ -94,12 +94,14 @@ export function attachEditor(barWidget, getBarCfg, actions) {
         rebuild();
     }
     function commit() {
-        actions.commit(pending);
+        // commit returns false if it couldn't persist — keep the editor open so a failed Save
+        // is visible (it doesn't just close + silently revert).
+        if (actions.commit(pending) === false) return;
         pending = {};
         popover.popdown();
     }
     function revert() {
-        actions.discard();
+        if (dirty()) actions.discard(); // no disk-reconcile when there was nothing to revert
         pending = {};
         popover.popdown();
     }

@@ -191,13 +191,20 @@ app.connect('activate', () => {
         },
         commit: (pending) => {
             if (Object.keys(pending).length) {
+                // On a write failure, return false WITHOUT reconciling: the editor stays open
+                // with the preview still showing, so the user sees the Save didn't take (rather
+                // than the change silently vanishing) and can retry or Discard.
                 if (!writeTarget) {
-                    log('the-bar: Save had no writable config; reverting (change not persisted)');
-                } else if (!writeBarEdit(writeTarget, barCfg.id, pending)) {
-                    log('the-bar: could not write edit; reverting (change not persisted)');
+                    log('the-bar: Save had no writable config; change not persisted');
+                    return false;
+                }
+                if (!writeBarEdit(writeTarget, barCfg.id, pending)) {
+                    log('the-bar: could not write edit; change not persisted');
+                    return false;
                 }
             }
-            reconcileFromDisk();
+            reconcileFromDisk(); // success → reconcile to the saved config
+            return true;
         },
         discard: () => reconcileFromDisk(),
     });
