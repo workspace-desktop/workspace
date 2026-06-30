@@ -590,8 +590,10 @@ impl TheCore {
 
         let mut map = layer_map_for_output(&output);
         // Arrange before the initial configure so the client's requested size is
-        // respected and the exclusive zone is accounted for.
-        map.arrange();
+        // respected and the exclusive zone is accounted for. `arrange()` returns true
+        // when the layer layout (and thus the exclusive/non-exclusive zones) actually
+        // changed — e.g. a bar mapped, resized, or moved to another edge.
+        let zones_changed = map.arrange();
 
         let initial_configure_sent = with_states(surface, |states| {
             states
@@ -608,6 +610,16 @@ impl TheCore {
             }
         }
         drop(map);
+
+        // A bar mapping / resizing / changing edge changes the work area (the
+        // non-exclusive zone the tiling layout uses). Smithay's `arrange()` repositions
+        // the LAYER surfaces but does NOT reflow app windows, so re-run the layout here —
+        // otherwise already-tiled windows keep their old geometry and overlap or leave a
+        // gap under the bar until the next unrelated window event.
+        if zones_changed {
+            self.with_layout(|layout, space, area| layout.arrange(space, area));
+            self.queue_redraw();
+        }
 
         // This commit may have mapped (attached a buffer to) a keyboard-interactive
         // layer surface like the launcher, or unmapped one (null buffer). Re-derive
