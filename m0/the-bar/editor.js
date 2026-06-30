@@ -28,7 +28,11 @@ const POSITION = {
 export function attachEditor(barWidget, getBarCfg, applyEdit) {
     const popover = new Gtk.Popover();
     popover.set_parent(barWidget);
-    popover.set_autohide(true);
+    // NON-grabbing on purpose: an autohide popover grabs the seat to close on click-outside,
+    // and while that grab is held the compositor won't re-arrange the bar surface — so edits
+    // wouldn't apply until you clicked out. Without the grab, edits apply live while it's
+    // open; right-click the bar again to close it.
+    popover.set_autohide(false);
 
     // Rebuild the popover contents from the current config (after an edit + on each open) so
     // the highlighted "current" values and the open direction stay correct.
@@ -67,20 +71,23 @@ export function attachEditor(barWidget, getBarCfg, applyEdit) {
         popover.set_child(box);
     }
 
-    // Apply an edit, then rebuild so the popover reflects the new state — WITHOUT closing it,
-    // so you can make several tweaks in a row.
+    // Apply an edit, then rebuild so the popover reflects the new state — it stays open and
+    // applies LIVE (no grab to defer the surface change), so you can tweak several in a row.
     function choose(changes) {
         applyEdit(changes);
         rebuild();
-        // Re-assert visibility: a large surface change (e.g. an edge flip) can make the
-        // compositor dismiss the popup. popup() is idempotent when already shown.
-        if (!popover.is_visible()) popover.popup();
+        if (!popover.is_visible()) popover.popup(); // idempotent guard
     }
 
+    // Right-click the bar toggles the editor (since it doesn't auto-close on click-outside).
     const click = new Gtk.GestureClick({ button: 3 }); // secondary
     click.connect('pressed', () => {
-        rebuild();
-        popover.popup();
+        if (popover.is_visible()) {
+            popover.popdown();
+        } else {
+            rebuild();
+            popover.popup();
+        }
     });
     barWidget.add_controller(click);
 
