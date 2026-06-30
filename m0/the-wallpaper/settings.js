@@ -17,6 +17,8 @@ const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get
 // [display label, config value] pairs.
 const THEMES = [['Automatic', 'auto'], ['Dark', 'dark'], ['Light', 'light']];
 const MODES = [['Zoom', 'cover'], ['Fit', 'contain'], ['Stretch', 'fill'], ['Center', 'center'], ['Tile', 'tile']];
+const SOURCES = [['Single image', 'image'], ['Folder', 'folder']];
+const ROTATIONS = [['Slideshow', 'slideshow'], ['Random', 'random'], ['Static', 'static']];
 // Accept the familiar aliases for the current-value match (mirrors the-wallpaper).
 const MODE_ALIAS = { zoom: 'cover', fit: 'contain', stretch: 'fill', centered: 'center', tiled: 'tile' };
 
@@ -111,6 +113,15 @@ function setDefaultImage(theme, path) {
     });
 }
 
+// Mutate the (ensured-object) `folder` sub-config + write.
+function updateFolder(mutator) {
+    update((w) => {
+        const fo = w.folder && typeof w.folder === 'object' ? w.folder : {};
+        mutator(fo);
+        w.folder = fo;
+    });
+}
+
 // ---- UI ---------------------------------------------------------------------------------
 
 const app = new Gtk.Application({ application_id: 'org.theshell.WallpaperSettings' });
@@ -144,9 +155,32 @@ app.connect('activate', () => {
     box.append(makeDropdownRow('Theme', THEMES, typeof wp.theme === 'string' ? wp.theme : 'auto',
         (value) => update((w) => { w.theme = value; })));
 
-    // Light + dark image pickers.
-    box.append(makeImageRow('Light image', currentImage(wp, 'light'), win, 'light'));
-    box.append(makeImageRow('Dark image', currentImage(wp, 'dark'), win, 'dark'));
+    // Source: a single image, or a folder (slideshow / random).
+    const curSource = wp.source === 'folder' ? 'folder' : 'image';
+    box.append(makeDropdownRow('Source', SOURCES, curSource, (value) => {
+        update((w) => { w.source = value; });
+        toggleSections(value);
+    }));
+
+    // --- Single-image section ---
+    const imageSection = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 14 });
+    imageSection.append(makeImageRow('Light image', currentImage(wp, 'light'), win, 'light'));
+    imageSection.append(makeImageRow('Dark image', currentImage(wp, 'dark'), win, 'dark'));
+    box.append(imageSection);
+
+    // --- Folder section ---
+    const f = wp.folder && typeof wp.folder === 'object' ? wp.folder : {};
+    const folderSection = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 14 });
+    folderSection.append(makeFolderRow('Light folder', f.light, win, 'light'));
+    folderSection.append(makeFolderRow('Dark folder', f.dark, win, 'dark'));
+    folderSection.append(makeDropdownRow('Rotation', ROTATIONS,
+        ['slideshow', 'random', 'static'].includes(f.rotation) ? f.rotation : 'slideshow',
+        (value) => updateFolder((fo) => { fo.rotation = value; })));
+    folderSection.append(makeSpinRow('Interval (s)', Number.isFinite(f.interval) ? f.interval : 300,
+        (value) => updateFolder((fo) => { fo.interval = value; })));
+    folderSection.append(makeSwitchRow('Crossfade', f.fade !== false,
+        (active) => updateFolder((fo) => { fo.fade = active; })));
+    box.append(folderSection);
 
     // Scaling mode (canonical value; the current mode may be a familiar alias).
     const curMode = MODE_ALIAS[wp.mode] || wp.mode || 'cover';
@@ -156,6 +190,13 @@ app.connect('activate', () => {
     const note = new Gtk.Label({ label: 'Changes apply immediately.', xalign: 0 });
     note.add_css_class('dim-label');
     box.append(note);
+
+    // Show only the active source's section.
+    function toggleSections(source) {
+        imageSection.set_visible(source !== 'folder');
+        folderSection.set_visible(source === 'folder');
+    }
+    toggleSections(curSource);
 
     win.set_child(box);
     win.present();
@@ -234,6 +275,80 @@ function makeImageRow(label, current, parent, theme) {
     row.append(pathLabel);
     row.append(choose);
     row.append(clear);
+    return row;
+}
+
+// A folder picker row (writes folder.<theme>). Empty → '(default)' (~/Pictures/wallpaper…).
+function makeFolderRow(label, current, parent, theme) {
+    const row = makeRow(label);
+    const pathLabel = new Gtk.Label({
+        label: current ? GLib.path_get_basename(current) : '(default)',
+        xalign: 1,
+        hexpand: true,
+        ellipsize: 3,
+    });
+    if (!current) pathLabel.add_css_class('dim-label');
+
+    const choose = new Gtk.Button({ label: 'Choose…' });
+    choose.connect('clicked', () => {
+        const dialog = new Gtk.FileDialog({ title: `Choose the ${theme} wallpaper folder` });
+        dialog.select_folder(parent, null, (src, res) => {
+            try {
+                const folder = src.select_folder_finish(res);
+                const path = folder && folder.get_path();
+                if (!path) return;
+                updateFolder((fo) => { fo[theme] = path; });
+                pathLabel.set_label(GLib.path_get_basename(path));
+                pathLabel.remove_css_class('dim-label');
+                clear.set_sensitive(true);
+            } catch (e) {
+                // dismissed / cancelled — no-op
+            }
+        });
+    });
+
+    const clear = new Gtk.Button({ icon_name: 'edit-clear-symbolic' });
+    clear.set_sensitive(!!current);
+    clear.set_tooltip_text('Reset to default folder');
+    clear.connect('clicked', () => {
+        updateFolder((fo) => { delete fo[theme]; });
+        pathLabel.set_label('(default)');
+        pathLabel.add_css_class('dim-label');
+        clear.set_sensitive(false);
+    });
+
+    row.append(pathLabel);
+    row.append(choose);
+    row.append(clear);
+    return row;
+}
+
+// A switch row. Handler connects AFTER construction, so the initial state writes nothing.
+function makeSwitchRow(label, active, onChange) {
+    const row = makeRow(label);
+    const sw = new Gtk.Switch({ active, halign: Gtk.Align.END, valign: Gtk.Align.CENTER });
+    sw.connect('notify::active', () => onChange(sw.get_active()));
+    row.append(sw);
+    return row;
+}
+
+// A spin-button row (seconds). set_value before connect → no write on open. The write is
+// debounced so holding +/- or scrolling coalesces into ONE config write (not one reload per
+// step).
+function makeSpinRow(label, value, onChange) {
+    const row = makeRow(label);
+    const spin = Gtk.SpinButton.new_with_range(5, 86400, 30);
+    spin.set_value(value);
+    let debounce = 0;
+    spin.connect('value-changed', () => {
+        if (debounce) GLib.Source.remove(debounce);
+        debounce = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+            debounce = 0;
+            onChange(spin.get_value_as_int());
+            return GLib.SOURCE_REMOVE;
+        });
+    });
+    row.append(spin);
     return row;
 }
 
