@@ -50,7 +50,7 @@ export function attachEditor(barWidget, getBarCfg, applyEdit) {
         box.append(makeChoiceRow(['top', 'bottom', 'left', 'right'], cfg.edge, (edge) => choose({ edge })));
 
         box.append(makeHeading('Mode'));
-        box.append(makeChoiceRow(['bar', 'dock', 'floating'], cfg.mode, (mode) => choose({ mode })));
+        box.append(makeChoiceRow(['bar', 'dock', 'floating', 'free'], cfg.mode, (mode) => choose({ mode })));
 
         box.append(makeHeading('Thickness'));
         const sizeRow = new Gtk.Box({ spacing: 6 });

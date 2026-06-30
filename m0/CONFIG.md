@@ -42,7 +42,7 @@ There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **mode
 | `name` | string | `id` | label for the edit-UI |
 | `enabled` | bool | `true` | toggle without deleting |
 | `output` | `primary` / `all` / connector | `primary` | target monitor (M0 = one output) |
-| `mode` | `bar` / `dock` / `floating` | `bar` | preset (see below) |
+| `mode` | `bar` / `dock` / `floating` / `free` | `bar` | preset (see below) |
 | `edge` | `top` / `bottom` / `left` / `right` | `top` | edge + orientation |
 | `layer` | `background` / `bottom` / `top` / `overlay` | `top` | z-band (need `top`/`overlay` to click above windows) |
 | `length` | `fill` / `fit` / `"<n>%"` / `"<n>px"` | by mode | span the edge, hug content, or fixed |
@@ -58,8 +58,11 @@ There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **mode
 ### `mode` presets
 
 - **`bar`** — full-edge strip that reserves space: `length:fill`, `exclusive:auto`, `size:32`.
-- **`dock`** — content-sized floating, stays clear of other bars but reserves nothing: `length:fit`, `exclusive:respect`, `margin:8`. A macOS dock = `mode:dock`, `edge:bottom`.
-- **`floating`** — free, may overlap: `length:fit`, `exclusive:ignore`.
+- **`dock`** — content-sized, stays clear of other bars but reserves nothing: `length:fit`, `exclusive:respect`, `margin:8`. A macOS dock = `mode:dock`, `edge:bottom`.
+- **`floating`** — a **floating bar**: a full-length strip detached from the edge by a margin (empty all around), reserves nothing: `length:fill`, `exclusive:ignore`, `size:32`, `margin:12`.
+- **`free`** — free floating: a content-sized widget inset by a margin, overlaps: `length:fit`, `exclusive:ignore`, `margin:12`. (Arbitrary x/y + size placement is a follow-up.)
+
+> **Changed:** `floating` used to be a content-sized overlay (`length:fit`, `size:0`, no margin). That behaviour is now **`free`**. A bar that explicitly overrides `length`/`size` keeps its values (presets only fill unset fields).
 
 Resolution per field: explicit value → mode preset → global default.
 
