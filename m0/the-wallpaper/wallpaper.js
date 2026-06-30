@@ -129,6 +129,154 @@ function makeImageWidget(path, mode) {
     return picture;
 }
 
+// ---- Folder source (slideshow / random / static from a directory of images) ------------
+
+const IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.svg'];
+
+function expandPath(p) {
+    if (typeof p !== 'string' || p === '') return null;
+    if (p === '~') return GLib.get_home_dir();
+    if (p.startsWith('~/')) return GLib.build_filenamev([GLib.get_home_dir(), p.slice(2)]);
+    return p;
+}
+
+function picturesDir() {
+    return (
+        GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES) ||
+        GLib.build_filenamev([GLib.get_home_dir(), 'Pictures'])
+    );
+}
+
+// The folder for a theme: an explicit `folder.<theme>`, else ~/Pictures/wallpaper[-dark].
+function resolveFolder(wp, theme) {
+    const f = wp.folder && typeof wp.folder === 'object' ? wp.folder : {};
+    const explicit = expandPath(f[theme]);
+    if (explicit) return explicit;
+    return GLib.build_filenamev([picturesDir(), theme === 'dark' ? 'wallpaper-dark' : 'wallpaper']);
+}
+
+function resolveSource(wp) {
+    return wp.source === 'folder' ? 'folder' : 'image';
+}
+function resolveRotation(wp) {
+    const r = wp.folder && wp.folder.rotation;
+    return r === 'random' || r === 'static' || r === 'slideshow' ? r : 'slideshow';
+}
+function resolveInterval(wp) {
+    const n = wp.folder && wp.folder.interval;
+    if (!Number.isFinite(n)) return 300;
+    // 5s floor, 1-day ceiling — must also stay within guint for GLib.timeout_add_seconds.
+    return Math.min(Math.max(Math.round(n), 5), 86400);
+}
+function resolveFade(wp) {
+    return !(wp.folder && wp.folder.fade === false); // default on
+}
+
+// Sorted list of image file paths in a directory (empty + logged-silent on any error).
+function listImages(dir) {
+    const out = [];
+    try {
+        const en = Gio.File.new_for_path(dir).enumerate_children(
+            'standard::name,standard::type',
+            Gio.FileQueryInfoFlags.NONE,
+            null
+        );
+        let info;
+        while ((info = en.next_file(null)) !== null) {
+            // Skip non-regular files (dirs/FIFOs/sockets): a FIFO named *.jpg would block
+            // the main loop forever in a synchronous decode. Symlinks resolve to REGULAR.
+            if (info.get_file_type() !== Gio.FileType.REGULAR) continue;
+            const name = info.get_name();
+            if (IMAGE_EXTS.some((e) => name.toLowerCase().endsWith(e))) {
+                out.push(GLib.build_filenamev([dir, name]));
+            }
+        }
+        en.close(null);
+    } catch (e) {
+        // missing / unreadable dir → no images
+    }
+    out.sort();
+    return out;
+}
+
+// The first image (scanning forward from `start`) that actually decodes, as { widget, idx },
+// or null if none in the folder decode. Skips corrupt files instead of blanking the output.
+function firstDecodable(images, start, mode) {
+    for (let n = 0; n < images.length; n++) {
+        const i = (start + n) % images.length;
+        const widget = makeImageWidget(images[i], mode);
+        if (widget) return { widget, idx: i };
+    }
+    return null;
+}
+
+// A crossfading slideshow over `images`. Starts at a random (decodable) image, advances every
+// `interval`s. Keeps at most two Stack children (the visible one + the incoming one); each
+// tick removes the already-faded pages, adds the next, and crossfades to it. Returns null if
+// no image in the folder decodes.
+function makeSlideshow(images, mode, interval, fade) {
+    const start = firstDecodable(images, Math.floor(Math.random() * images.length), mode);
+    if (!start) return null;
+    const stack = new Gtk.Stack({ hexpand: true, vexpand: true });
+    if (fade) {
+        stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE);
+        stack.set_transition_duration(1200);
+    }
+    let idx = start.idx;
+    stack.add_child(start.widget);
+    stack.set_visible_child(start.widget);
+
+    GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, interval, () => {
+        idx = (idx + 1) % images.length;
+        const next = makeImageWidget(images[idx], mode);
+        if (!next) return GLib.SOURCE_CONTINUE; // skip an undecodable image, try the next tick
+        const visible = stack.get_visible_child();
+        // Drop every non-visible (already fully faded-out) child before adding the next;
+        // removing it drops the stack's ref so the widget + its texture/pixbuf are GC'd. (Not
+        // run_dispose — that force-disposes the GObject under the live GJS wrapper → criticals.)
+        let child = stack.get_first_child();
+        while (child) {
+            const sibling = child.get_next_sibling();
+            if (child !== visible) stack.remove(child);
+            child = sibling;
+        }
+        stack.add_child(next);
+        stack.set_visible_child(next); // crossfades from `visible` to `next`
+        return GLib.SOURCE_CONTINUE;
+    });
+    return stack;
+}
+
+// The content widget for an output: a folder slideshow/random/static, or a single image.
+// Returns null when nothing is available (caller shows the solid color).
+function makeContent(wp, theme, mode, connector) {
+    if (resolveSource(wp) === 'folder') {
+        let images = listImages(resolveFolder(wp, theme));
+        if (images.length === 0 && theme === 'dark') {
+            images = listImages(resolveFolder(wp, 'light')); // dark folder empty → use light
+        }
+        if (images.length === 0) {
+            log(`the-wallpaper: folder source has no images for '${connector}' (${theme})`);
+            return null;
+        }
+        const rotation = resolveRotation(wp);
+        if (rotation === 'slideshow' && images.length > 1) {
+            return makeSlideshow(images, mode, resolveInterval(wp), resolveFade(wp));
+        }
+        // random → a random start; static / single image → the first. Both scan forward for
+        // the first that decodes, so one corrupt file doesn't blank the output.
+        const start = rotation === 'random' ? Math.floor(Math.random() * images.length) : 0;
+        const pick = firstDecodable(images, start, mode);
+        return pick ? pick.widget : null;
+    }
+    const path = imageFor(wp, connector, theme);
+    if (path && !GLib.file_test(path, GLib.FileTest.EXISTS)) {
+        log(`the-wallpaper: image not found for '${connector}': ${path}`);
+        return null;
+    }
+    return path ? makeImageWidget(path, mode) : null;
+}
+
 // A subtle solid background when no image is set, so the desktop isn't bare.
 function installFallbackCss() {
     const css = new Gtk.CssProvider();
@@ -178,15 +326,24 @@ function buildAll() {
     const monitors = display ? display.get_monitors() : null;
     const count = monitors ? monitors.get_n_items() : 0;
     if (count === 0) {
-        buildOne(wp, theme, mode, null, 'default');
+        safeBuildOne(wp, theme, mode, null, 'default');
         return;
     }
     for (let i = 0; i < count; i++) {
         const monitor = monitors.get_item(i);
         const connector = monitor.get_connector() || `monitor-${i}`;
-        buildOne(wp, theme, mode, monitor, connector);
+        safeBuildOne(wp, theme, mode, monitor, connector);
     }
     log(`the-wallpaper: ${count} monitor(s), theme=${theme}, mode=${mode}`);
+}
+
+// Build one output, isolating failures so a single bad monitor/config can't abort the rest.
+function safeBuildOne(wp, theme, mode, monitor, connector) {
+    try {
+        buildOne(wp, theme, mode, monitor, connector);
+    } catch (e) {
+        logError(e, `the-wallpaper: failed to build surface for '${connector}'`);
+    }
 }
 
 function buildOne(wp, theme, mode, monitor, connector) {
@@ -204,17 +361,13 @@ function buildOne(wp, theme, mode, monitor, connector) {
     // undecodable image fall back to the theme color instead of the compositor's black clear.
     const base = new Gtk.Box();
     base.add_css_class(theme === 'dark' ? 'wp-dark' : 'wp-light');
-    const path = imageFor(wp, connector, theme);
-    const content = path && GLib.file_test(path, GLib.FileTest.EXISTS) ? makeImageWidget(path, mode) : null;
+    const content = makeContent(wp, theme, mode, connector);
     if (content) {
         const overlay = new Gtk.Overlay();
         overlay.set_child(base);
         overlay.add_overlay(content);
         win.set_child(overlay);
     } else {
-        if (path && !GLib.file_test(path, GLib.FileTest.EXISTS)) {
-            log(`the-wallpaper: image not found for '${connector}': ${path}`);
-        }
         win.set_child(base);
     }
     win.present();
