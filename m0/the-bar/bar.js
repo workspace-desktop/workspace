@@ -122,7 +122,7 @@ app.connect('activate', () => {
     // already applied the same change) so an open popover isn't disturbed by a no-op configure.
     let _lastSig = null;
     function reconcileSurface(cfg) {
-        const sig = JSON.stringify([cfg.edge, cfg.length, cfg.align, cfg.exclusive, cfg.size, cfg.layer, cfg.margin]);
+        const sig = JSON.stringify([cfg.edge, cfg.length, cfg.align, cfg.exclusive, cfg.size, cfg.layer, cfg.margin, cfg.keyboard]);
         if (sig === _lastSig) return;
         _lastSig = sig;
         const d = updateLayerShell(LayerShell, win, cfg);
