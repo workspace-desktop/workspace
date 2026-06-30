@@ -17,7 +17,7 @@ Legend: ✅ done · 🟡 partial / in progress · ⬜ not started
 | # | Milestone | Status | Notes |
 |---|-----------|--------|-------|
 | **M0** | Bootstrap PoC — compositor + a drawn component + a real window | ✅ | `the-core` (Smithay, nested winit), GJS bar, Shell Bus subset, window mapping + tiling. PR #1. |
-| **M1** | Panel + basic window management — a usable WM | ✅ + beyond | Top bar; tiling (BSP / rows / mixed / floating) + workspaces; mouse-driven mixed tiling; the config-driven **Bar primitive** with modes + the in-place editor. |
+| **M1** | Panel + basic window management — a usable WM | ✅ | Top bar; tiling (BSP / rows / mixed / floating) + workspaces; mouse-driven mixed tiling; the config-driven **Bar primitive** with modes + the in-place editor. Shipped beyond the original scope. |
 | **M2** | Extension API spine v0 + an indicator extension | ✅ | `the-bar` is a hot-reloadable disk-loaded GJS **extension host**; every bar item (clock, workspaces, settings gear) is an extension with a curated `ctx`. (#33) |
 | **M3** | Overview state machine (HIDDEN / WINDOW_PICKER / APP_GRID) + dash | ⬜ | Designed + constrained, not built. See `overview-design` memory: shrink workspace → rounded centered tile, dash revealed behind. Hooks ready: the `reveal:overview` bar axis + the wallpaper surface to clone. |
 | **M4** | App grid + app system (`.desktop`, favorites) | 🟡 | The **launcher** lists + launches native / Flatpak / Snap / AppImage (keyboard + click). No GNOME-style grid/favorites yet. |
