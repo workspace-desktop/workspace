@@ -19,7 +19,7 @@ import system from 'system';
 
 import { ExtensionHost } from './extensions.js';
 import { loadConfig, resolveConfigPath, ensureUserConfig, writeBarEdit } from './config.js';
-import { applyLayerShell } from './surface.js';
+import { applyLayerShell, updateLayerShell } from './surface.js';
 import { attachEditor } from './editor.js';
 
 // the-bar's own dir, so config.js can resolve the in-tree default regardless of CWD.
@@ -77,7 +77,7 @@ app.connect('activate', () => {
     // The bar surface is driven by the FIRST enabled config bar (one configurable bar for
     // now; a surface PER config bar is the next step). Edge / mode / length / size /
     // exclusive all flow from the config via surface.js.
-    const barCfg = config.bars.find((b) => b.enabled) || config.bars[0];
+    let barCfg = config.bars.find((b) => b.enabled) || config.bars[0];
     log(`the-bar: building '${barCfg.id}' (mode=${barCfg.mode}, edge=${barCfg.edge}, length=${barCfg.length})`);
 
     const win = new Gtk.ApplicationWindow({ application: app });
@@ -110,30 +110,66 @@ app.connect('activate', () => {
     const core = CoreProxy(Gio.DBus.session, BUS_NAME, CORE_PATH);
     const ws = WorkspacesProxy(Gio.DBus.session, BUS_NAME, WS_PATH);
 
-    const host = new ExtensionHost({ slots, core, ws });
+    const host = new ExtensionHost({ slots, core, ws, getBarEdge: () => barCfg.edge });
     host.start();
 
     win.set_child(bar);
     win.present();
 
-    // Right-click the bar → an in-place editor (edge / mode / thickness). Each choice
-    // writes the user config; the watcher below hot-reloads it. Writes go to the writable
-    // user config, never the in-tree default.
-    const writeTarget = ensureUserConfig(SELF_DIR);
-    attachEditor(bar, barCfg, (changes) => {
-        if (writeTarget && writeBarEdit(writeTarget, barCfg.id, changes)) {
-            log(`the-bar: applied edit to '${barCfg.id}': ${JSON.stringify(changes)}`);
-        } else {
-            log(`the-bar: could not write edit (no writable config)`);
+    // Re-apply a bar's surface (edge / size / mode / layer / margins) to the LIVE window
+    // without rebuilding it — so editing stays instant and the editor popover stays open. A
+    // signature guard skips a redundant re-commit (e.g. the watcher firing after the editor
+    // already applied the same change) so an open popover isn't disturbed by a no-op configure.
+    let _lastSig = null;
+    function reconcileSurface(cfg) {
+        const sig = JSON.stringify([cfg.edge, cfg.length, cfg.align, cfg.exclusive, cfg.size, cfg.layer, cfg.margin, cfg.keyboard]);
+        if (sig === _lastSig) return;
+        _lastSig = sig;
+        const d = updateLayerShell(LayerShell, win, cfg);
+        const horiz = d.orientation === 'horizontal';
+        const ORIENT2 = horiz ? Gtk.Orientation.HORIZONTAL : Gtk.Orientation.VERTICAL;
+        for (const w of [bar, slots.start, slots.center, slots.end]) w.set_orientation(ORIENT2);
+        // Reset the inset to the new along-axis (clear all 4 first so a flipped edge is clean).
+        for (const m of ['margin_start', 'margin_end', 'margin_top', 'margin_bottom']) bar[m] = 0;
+        bar[horiz ? 'margin_start' : 'margin_top'] = 8;
+        bar[horiz ? 'margin_end' : 'margin_bottom'] = 8;
+        const thick = cfg.size > 0 ? cfg.size : 32;
+        bar.set_size_request(horiz ? -1 : thick, horiz ? thick : -1);
+    }
+
+    // Re-read the config and apply it. A surface-only change reconciles live; anything that
+    // needs a rebuild (a different bar selected, the current bar disabled, or its item set
+    // changed) restarts cleanly. (enabled/output aren't live-reconciled yet — they restart.)
+    function reconcileFromDisk() {
+        const next = loadConfig(SELF_DIR);
+        const cfg = next.bars.find((b) => b.id === barCfg.id) || next.bars.find((b) => b.enabled) || next.bars[0];
+        if (!cfg) return;
+        if (
+            cfg.id !== barCfg.id ||
+            !cfg.enabled ||
+            JSON.stringify(cfg.items) !== JSON.stringify(barCfg.items)
+        ) {
+            log('the-bar: structure changed; restarting to apply');
+            app.quit();
+            return;
         }
+        barCfg = cfg;
+        reconcileSurface(cfg);
+    }
+
+    // Right-click the bar → an in-place editor (edge / mode / thickness). Each choice writes
+    // the user config (never the in-tree default) and applies LIVE — no restart, popover
+    // stays open. The watcher below also reconciles (covers external edits; idempotent).
+    const writeTarget = ensureUserConfig(SELF_DIR);
+    attachEditor(bar, () => barCfg, (changes) => {
+        if (!writeTarget || !writeBarEdit(writeTarget, barCfg.id, changes)) {
+            log('the-bar: could not write edit (no writable config); change not applied');
+            return;
+        }
+        reconcileFromDisk();
     });
 
-    // Hot-reload the config: on a change, quit so the supervisor restarts the bar with the
-    // new config. (Interim — a later change reconciles bars live without a restart.)
-    watchConfig(() => {
-        log('the-bar: config changed; restarting to apply');
-        app.quit();
-    });
+    watchConfig(() => reconcileFromDisk());
 });
 
 // Watch the resolved config file for changes (debounced; handles editors that save

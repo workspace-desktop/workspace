@@ -19,6 +19,20 @@ export function enable(ctx) {
     });
     btn.update_property([Gtk.AccessibleProperty.LABEL], ['Windowing mode']);
     const pop = new Gtk.Popover();
+    // Open the menu AWAY from the bar's edge so it isn't pushed off-screen (a bottom bar's
+    // menu opens upward, a left bar's to the right, etc.). Re-read on each open so it tracks
+    // a live edge flip (the bar editor reconciles the edge without restarting).
+    const EDGE_POSITION = {
+        top: Gtk.PositionType.BOTTOM,
+        bottom: Gtk.PositionType.TOP,
+        left: Gtk.PositionType.RIGHT,
+        right: Gtk.PositionType.LEFT,
+    };
+    const placeMenu = () => pop.set_position(EDGE_POSITION[ctx.barEdge] ?? Gtk.PositionType.BOTTOM);
+    placeMenu();
+    ctx.connect(btn, 'notify::active', () => {
+        if (btn.get_active()) placeMenu();
+    });
     const menu = new Gtk.Box({
         orientation: Gtk.Orientation.VERTICAL,
         spacing: 2,

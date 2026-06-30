@@ -57,10 +57,11 @@ function guard(uuid, fn) {
 export class ExtensionHost {
     // `slots` = { start, center, end } persistent Gtk.Box already set on the bar.
     // `core` / `ws` = the shared the-core D-Bus proxies (built once in bar.js).
-    constructor({ slots, core, ws }) {
+    constructor({ slots, core, ws, getBarEdge }) {
         this._slots = slots;
         this._core = core;
         this._ws = ws;
+        this._getBarEdge = typeof getBarEdge === 'function' ? getBarEdge : () => 'top';
 
         this._exts = new Map(); // uuid -> entry
         this._byDir = new Map(); // dir  -> uuid
@@ -332,6 +333,7 @@ export class ExtensionHost {
         const subs = []; // { proxy, id }
         const wsCbs = []; // guarded callbacks added to this._wsListeners
         const cleanups = []; // arbitrary teardown fns (LIFO)
+        const getBarEdge = this._getBarEdge; // captured for the barEdge getter (a getter's `this` is the ctx)
 
         const ctx = {
             uuid,
@@ -358,6 +360,12 @@ export class ExtensionHost {
             GLib,
             Gio,
             GObject,
+
+            // The bar's current edge ('top'|'bottom'|'left'|'right') — read live, so a widget
+            // can open its popover AWAY from the edge (a bottom bar opens upward, etc.).
+            get barEdge() {
+                return getBarEdge();
+            },
 
             // Raw proxies — a documented escape hatch, NOT an enforcement boundary.
             core: this._core,
