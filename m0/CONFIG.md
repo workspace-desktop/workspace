@@ -50,7 +50,7 @@ There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **mode
 | `size` | int px (`0` = auto) | by mode | thickness across the bar |
 | `margin` | int or `{top,right,bottom,left}` | `0` | gap from the edge (floating) |
 | `exclusive` | `auto` / `respect` / `ignore` / int | by mode | space reservation — the edge-meeting knob (below) |
-| `autohide` | bool | `false` | reveal on proximity, reserves nothing |
+| `reveal` | `always` / `autohide` / `dodge` / `overview` | `always` | visibility behaviour (below) |
 | `stack` | int (`0` = outermost) | `0` | row order among bars sharing an edge |
 | `keyboard` | `none` / `on-demand` / `exclusive` | `none` | keyboard-interactivity |
 | `items` | array | (all extensions at default slots) | placed widgets |
@@ -68,6 +68,17 @@ Resolution per field: explicit value → mode preset → global default.
 - `auto` / int `>0` — **reserve** a full-edge strip of that thickness; windows are pushed clear. **Only valid with `length:fill`** — wlr exclusive zones are inherently full-edge, so the loader coerces a reserve request on a non-fill bar to `respect`.
 - `respect` (`0`) — reserve nothing, but **position inside the remaining free zone** (stays clear of other bars).
 - `ignore` (`-1`) — reserve nothing **and** ignore other bars (may overlap).
+
+### `reveal` (visibility)
+
+Only `always` is implemented today; the rest are **reserved** (validated, no-op for now):
+
+- `always` — normal, always visible.
+- `autohide` — hidden off the edge; slides out on mouse hover.
+- `dodge` — smart-hide: hidden when a window overlaps it, or an app is fullscreen.
+- `overview` — GNOME-dash style: revealed when the overview opens (sits behind the desktop until then). Pair with `"layer": "background"`. Needs the overview state machine + a Shell Bus Overview signal (M3).
+
+A macOS-style dock = `mode:dock` + `edge:bottom`. The GNOME dash = `mode:dock` + `layer:background` + `reveal:overview` + `edge:bottom`.
 
 ## Items
 

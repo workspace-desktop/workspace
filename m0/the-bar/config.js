@@ -42,7 +42,7 @@ const BAR_DEFAULTS = {
     align: 'center',
     size: 32,
     exclusive: 'auto',
-    autohide: false,
+    reveal: 'always',
     keyboard: 'none',
     stack: 0,
 };
@@ -51,6 +51,12 @@ const EDGES = ['top', 'bottom', 'left', 'right'];
 const ALIGNS = ['start', 'center', 'end'];
 const LAYERS = ['background', 'bottom', 'top', 'overlay'];
 const KEYBOARDS = ['none', 'on-demand', 'exclusive'];
+// Visibility / reveal behaviour. Only 'always' acts today; the rest are RESERVED so the
+// model + schema are complete (validated now, implemented later): 'autohide' = hidden
+// off-edge, slides out on mouse hover; 'dodge' = smart-hide under an overlapping or
+// fullscreen window; 'overview' = GNOME-dash style, revealed when the overview opens
+// (needs the overview state machine + a Shell Bus Overview signal — M3).
+const REVEALS = ['always', 'autohide', 'dodge', 'overview'];
 const SLOTS = ['start', 'center', 'end'];
 
 // The session must ALWAYS boot: when nothing loads, synthesize today's single top bar
@@ -165,7 +171,7 @@ export function resolveBar(rb) {
     bar.keyboard = KEYBOARDS.includes(bar.keyboard) ? bar.keyboard : 'none';
     bar.size = Number.isFinite(bar.size) && bar.size >= 0 ? Math.round(bar.size) : 0;
     bar.stack = Number.isInteger(bar.stack) ? bar.stack : 0;
-    bar.autohide = bar.autohide === true;
+    bar.reveal = REVEALS.includes(bar.reveal) ? bar.reveal : 'always';
     bar.length = resolveLength(bar.length);
     bar.margin = resolveMargin(bar.margin);
     bar.exclusive = resolveExclusive(bar, mode);
