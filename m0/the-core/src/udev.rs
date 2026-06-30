@@ -507,27 +507,29 @@ fn render_surface(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
             return;
         }
     };
+    // Send frame callbacks for committed surfaces whenever a render RAN — even a damage-less
+    // (empty) frame, BEFORE the early-return below. A `wl_surface.frame` callback means "now
+    // is a good time to draw", not "your pixels changed"; withholding it on a damage-less
+    // commit wedges GTK4's frame clock, so a live bar edit (an anchor change that doesn't
+    // repaint) never re-commits. No spin: the vblank loop only continues via queue_frame (the
+    // empty-frame early-return below skips it), so a settled client → no flip → idle. (The 16ms
+    // throttle is inert here — the scanout closure always matches — just future-proofing.)
+    let throttle = Some(Duration::from_millis(16));
+    for window in space.elements() {
+        window.send_frame(output, now, throttle, |_, _| Some(output.clone()));
+    }
+    for layer in layer_map_for_output(output).layers() {
+        layer.send_frame(output, now, throttle, |_, _| Some(output.clone()));
+    }
+
     if frame.is_empty {
-        return; // nothing changed — go idle until the next queue_redraw
+        return; // nothing to present — committed clients were already answered above
     }
     if let Err(e) = surface.compositor.queue_frame(()) {
         tracing::warn!(error = %e, "udev: queue_frame failed");
         return;
     }
     surface.pending = true;
-
-    // Tell clients we drew their frame so they animate. Both windows AND layer surfaces
-    // (the bar) pace their render loop on these.
-    for window in space.elements() {
-        window.send_frame(output, now, Some(Duration::ZERO), |_, _| {
-            Some(output.clone())
-        });
-    }
-    for layer in layer_map_for_output(output).layers() {
-        layer.send_frame(output, now, Some(Duration::ZERO), |_, _| {
-            Some(output.clone())
-        });
-    }
 }
 
 /// A page-flip completed: account for it, clear the in-flight flag, and re-render the

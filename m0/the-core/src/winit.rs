@@ -291,6 +291,8 @@ pub fn init_winit(
                     // gets no callback, which is exactly the desired idle behaviour.
                     // `render_result == None` means bind/render failed: skip the swap,
                     // but STILL run the cleanup below.
+                    let rendered = render_result.is_some();
+                    let mut submit_failed = false;
                     if let Some(damage) = render_result.and_then(|r| r.damage) {
                         if let Err(e) = backend.submit(Some(damage)) {
                             // Swap failed (lost EGL surface / driver error): drop the
@@ -298,21 +300,28 @@ pub fn init_winit(
                             // a frame the client never saw.
                             tracing::error!(?e, "winit: buffer submit failed; skipping frame");
                             state.queue_redraw();
-                        } else {
-                            // Tell clients we drew their frame, so they animate/continue.
-                            // Both app windows AND layer surfaces (the bar) need frame
-                            // callbacks — GTK4 paces its render loop on them.
-                            let now = state.start_time.elapsed();
-                            state.space.elements().for_each(|window| {
-                                window.send_frame(&output, now, Some(Duration::ZERO), |_, _| {
-                                    Some(output.clone())
-                                })
-                            });
-                            for layer in smithay::desktop::layer_map_for_output(&output).layers() {
-                                layer.send_frame(&output, now, Some(Duration::ZERO), |_, _| {
-                                    Some(output.clone())
-                                });
-                            }
+                            submit_failed = true;
+                        }
+                    }
+                    // Send frame callbacks whenever a render RAN for committed surfaces — even a
+                    // damage-less frame — as long as we didn't fail to present it. A
+                    // `wl_surface.frame` callback means "now is a good time to draw", NOT "your
+                    // pixels changed": withholding it on a damage-less commit wedges GTK4's frame
+                    // clock, so a live bar edit (an anchor change that doesn't repaint) never
+                    // re-commits and the bar won't move until an unrelated input event.
+                    // No spin: rendering is demand-driven (a render runs only after a client
+                    // commit → queue_redraw → a one-shot FRAME_INTERVAL timer), and GTK commits
+                    // only when it has new content, so once the bar settles there's no commit →
+                    // no render → idle. (The 16ms throttle is inert today — the scanout closure
+                    // always matches — and is only future-proofing for a real scanout closure.)
+                    if rendered && !submit_failed {
+                        let now = state.start_time.elapsed();
+                        let throttle = Some(Duration::from_millis(16));
+                        state.space.elements().for_each(|window| {
+                            window.send_frame(&output, now, throttle, |_, _| Some(output.clone()))
+                        });
+                        for layer in smithay::desktop::layer_map_for_output(&output).layers() {
+                            layer.send_frame(&output, now, throttle, |_, _| Some(output.clone()));
                         }
                     }
                     drop(backend);
