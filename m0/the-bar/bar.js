@@ -145,9 +145,14 @@ app.connect('activate', () => {
         win.queue_draw();
         if (!_pumping) {
             _pumping = true;
-            const mainCtx = GLib.MainContext.default();
-            for (let i = 0; i < 50 && mainCtx.pending(); i++) mainCtx.iteration(false);
-            _pumping = false;
+            try {
+                // A callback dispatched here (D-Bus / timer / file-monitor) could throw; reset
+                // the guard in finally so it can never get stuck and disable future pumps.
+                const mainCtx = GLib.MainContext.default();
+                for (let i = 0; i < 50 && mainCtx.pending(); i++) mainCtx.iteration(false);
+            } finally {
+                _pumping = false;
+            }
         }
     }
 
