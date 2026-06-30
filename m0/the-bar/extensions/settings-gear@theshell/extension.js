@@ -42,6 +42,33 @@ export function enable(ctx) {
         menu.append(item);
     }
 
+    // Wallpaper… — opens the standalone settings dialog (a separate process), only when the
+    // shell root is known and the dialog is present, so this degrades cleanly elsewhere.
+    const root = ctx.GLib.getenv('THESHELL_ROOT');
+    const wpSettings = root
+        ? ctx.GLib.build_filenamev([root, 'the-wallpaper', 'settings.js'])
+        : null;
+    if (wpSettings && ctx.GLib.file_test(wpSettings, ctx.GLib.FileTest.EXISTS)) {
+        menu.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL }));
+        const wpBtn = new Gtk.Button({ label: 'Wallpaper…', has_frame: false });
+        wpBtn.get_child().set_halign(Gtk.Align.START);
+        ctx.connect(wpBtn, 'clicked', () => {
+            pop.popdown();
+            try {
+                // setsid → its own session/group, so the dialog isn't tied to the bar's
+                // process group (the bar respawns on every config edit; an in-group dialog
+                // would be orphaned from teardown). It self-closes when the Core exits.
+                ctx.Gio.Subprocess.new(
+                    ['setsid', 'gjs', '-m', wpSettings],
+                    ctx.Gio.SubprocessFlags.NONE
+                );
+            } catch (e) {
+                logError(e, '[settings-gear] could not launch wallpaper settings');
+            }
+        });
+        menu.append(wpBtn);
+    }
+
     pop.set_child(menu);
     btn.set_popover(pop);
     return btn;

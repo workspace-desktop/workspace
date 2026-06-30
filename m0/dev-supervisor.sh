@@ -43,6 +43,9 @@ HOST_DISPLAY="${DISPLAY:-}"
 # Point clients at the Core's Wayland socket.
 export WAYLAND_DISPLAY="${THESHELL_WAYLAND_DISPLAY:-wayland-1}"
 export GDK_BACKEND=wayland
+# The shell root, so components/extensions can locate sibling tools (e.g. the gear opening
+# the-wallpaper/settings.js) without hardcoding the repo layout.
+export THESHELL_ROOT="$HERE"
 
 # GTK4 client requirements when running nested under the Core:
 #  - GSK_RENDERER=gl: GTK4's default Vulkan renderer crashes nested with
