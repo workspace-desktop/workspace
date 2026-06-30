@@ -507,29 +507,37 @@ fn render_surface(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
             return;
         }
     };
-    // Send frame callbacks for committed surfaces whenever a render RAN — even a damage-less
-    // (empty) frame, BEFORE the early-return below. A `wl_surface.frame` callback means "now
-    // is a good time to draw", not "your pixels changed"; withholding it on a damage-less
-    // commit wedges GTK4's frame clock, so a live bar edit (an anchor change that doesn't
-    // repaint) never re-commits. No spin: the vblank loop only continues via queue_frame (the
-    // empty-frame early-return below skips it), so a settled client → no flip → idle. (The 16ms
-    // throttle is inert here — the scanout closure always matches — just future-proofing.)
+    // `throttle` is inert here (the scanout closure always matches) — just future-proofing; the
+    // real anti-spin is the vblank-gated queue_frame loop below.
     let throttle = Some(Duration::from_millis(16));
-    for window in space.elements() {
-        window.send_frame(output, now, throttle, |_, _| Some(output.clone()));
-    }
-    for layer in layer_map_for_output(output).layers() {
-        layer.send_frame(output, now, throttle, |_, _| Some(output.clone()));
-    }
 
     if frame.is_empty {
-        return; // nothing to present — committed clients were already answered above
+        // Damage-less commit: no flip to queue, but STILL answer committed clients — else a
+        // live bar anchor edit (an anchor change that doesn't repaint) never re-commits and
+        // GTK4's frame clock stays frozen until an input event. A `wl_surface.frame` callback
+        // means "now is a good time to draw", NOT "your pixels changed". This is the new fix.
+        for window in space.elements() {
+            window.send_frame(output, now, throttle, |_, _| Some(output.clone()));
+        }
+        for layer in layer_map_for_output(output).layers() {
+            layer.send_frame(output, now, throttle, |_, _| Some(output.clone()));
+        }
+        return; // settled client → no flip → idle (no spin)
     }
     if let Err(e) = surface.compositor.queue_frame(()) {
         tracing::warn!(error = %e, "udev: queue_frame failed");
         return;
     }
     surface.pending = true;
+    // Damaged frame: answer clients after the flip is queued — unchanged from before, so a
+    // damaged frame sends exactly one callback (no double-send); only the damage-less branch
+    // above is new.
+    for window in space.elements() {
+        window.send_frame(output, now, throttle, |_, _| Some(output.clone()));
+    }
+    for layer in layer_map_for_output(output).layers() {
+        layer.send_frame(output, now, throttle, |_, _| Some(output.clone()));
+    }
 }
 
 /// A page-flip completed: account for it, clear the in-flight flag, and re-render the
