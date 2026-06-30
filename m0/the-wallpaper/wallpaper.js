@@ -307,8 +307,15 @@ app.connect('activate', () => {
     // Arm hot-reload + hold the app alive BEFORE building: if a bad config makes a surface
     // fail to build, the watcher must still be live so the user can fix it and recover.
     app.hold();
+    // Only reload when the WALLPAPER section actually changes. The bar shares this config
+    // file, so a bar edit fires the watcher too — but reloading the wallpaper for that would
+    // black-flash the desktop for no reason, so diff the wallpaper section and ignore the rest.
+    let wpSig = JSON.stringify(loadWallpaper());
     watchConfig(() => {
-        log('the-wallpaper: config changed; restarting to apply');
+        const sig = JSON.stringify(loadWallpaper());
+        if (sig === wpSig) return;
+        wpSig = sig;
+        log('the-wallpaper: wallpaper config changed; restarting to apply');
         app.quit();
     });
     try {
