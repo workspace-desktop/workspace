@@ -27,8 +27,12 @@ const MODES = {
         keyboard: 'none',
         layer: 'top',
     },
-    // Free strip/widget, allowed to overlap (reserves nothing, ignores other bars).
-    floating: { length: 'fit', exclusive: 'ignore', size: 0, keyboard: 'none', layer: 'top' },
+    // Floating BAR: a full-length strip detached from the edge by a margin (empty all around);
+    // reserves nothing, windows pass under it.
+    floating: { length: 'fill', exclusive: 'ignore', size: 32, margin: 12, keyboard: 'none', layer: 'top' },
+    // Free floating: a content-sized widget inset by a margin, overlaps. (Arbitrary x/y + size
+    // placement is a follow-up — the drag editor.)
+    free: { length: 'fit', exclusive: 'ignore', size: 0, margin: 12, keyboard: 'none', layer: 'top' },
 };
 
 // Global field defaults (under the mode preset).
