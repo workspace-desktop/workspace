@@ -135,6 +135,9 @@ app.connect('activate', () => {
         bar[horiz ? 'margin_end' : 'margin_bottom'] = 8;
         const thick = cfg.size > 0 ? cfg.size : 32;
         bar.set_size_request(horiz ? -1 : thick, horiz ? thick : -1);
+        // Force a re-layout so the queued layer-shell + size/orientation changes are committed
+        // promptly, even if the window's frame clock was otherwise idle.
+        win.queue_resize();
     }
 
     // Re-read the config and apply it. A surface-only change reconciles live; anything that
