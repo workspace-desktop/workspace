@@ -1,0 +1,231 @@
+#!/usr/bin/env -S gjs -m
+//
+// the-wallpaper settings — a small UI to set the desktop background: pick a light + dark
+// image, the scaling mode, and the theme (auto/dark/light). Changes are written to the
+// user config's `wallpaper` section and apply live (the-wallpaper hot-reloads). Stage 2 of
+// the wallpaper feature; per-monitor editing comes later (the config already supports it).
+//
+// Launch (the settings-gear extension does this):
+//   WAYLAND_DISPLAY=wayland-1 gjs -m settings.js
+
+import Gtk from 'gi://Gtk?version=4.0';
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+import system from 'system';
+
+const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
+const THEMES = ['auto', 'dark', 'light'];
+const MODES = ['cover', 'contain', 'fill', 'center'];
+
+// ---- Config read/write (the writable user config, seeded if absent; never throws) -------
+
+function resolveConfigPath() {
+    const candidates = [
+        GLib.getenv('THESHELL_CONFIG'),
+        GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']),
+        '/etc/xdg/theshell/config.json',
+        GLib.build_filenamev([SELF_DIR, '..', 'config', 'config.default.json']),
+    ];
+    for (const p of candidates) {
+        if (p && GLib.file_test(p, GLib.FileTest.EXISTS)) return p;
+    }
+    return null;
+}
+
+// The writable user config (THESHELL_CONFIG or XDG), seeded from the resolved config the
+// first time so edits never touch the read-only in-tree default. Returns null on failure.
+function ensureUserConfig() {
+    const target =
+        GLib.getenv('THESHELL_CONFIG') ||
+        GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
+    if (GLib.file_test(target, GLib.FileTest.EXISTS)) return target;
+    try {
+        GLib.mkdir_with_parents(GLib.path_get_dirname(target), 0o755);
+        const src = resolveConfigPath();
+        let json = '{\n  "version": 1\n}\n';
+        if (src && src !== target) {
+            const [ok, bytes] = GLib.file_get_contents(src);
+            if (ok) json = new TextDecoder().decode(bytes);
+        }
+        return GLib.file_set_contents(target, json) ? target : null;
+    } catch (e) {
+        logError(e, 'wallpaper-settings: could not seed the user config');
+        return null;
+    }
+}
+
+// Current wallpaper section (for populating the controls). Never throws.
+function loadWallpaper() {
+    const path = resolveConfigPath();
+    if (!path) return {};
+    try {
+        const [ok, bytes] = GLib.file_get_contents(path);
+        if (!ok) return {};
+        const raw = JSON.parse(new TextDecoder().decode(bytes));
+        return raw && typeof raw.wallpaper === 'object' && raw.wallpaper !== null ? raw.wallpaper : {};
+    } catch (e) {
+        return {};
+    }
+}
+
+// Apply a mutation to the wallpaper section + write it back atomically. The mutator edits
+// the wallpaper object in place. Merges into the existing section (keeps per-output config).
+function update(mutator) {
+    const target = ensureUserConfig();
+    if (!target) {
+        log('wallpaper-settings: no writable config; change not saved');
+        return;
+    }
+    try {
+        const [ok, bytes] = GLib.file_get_contents(target);
+        const raw = ok ? JSON.parse(new TextDecoder().decode(bytes)) : {};
+        if (typeof raw !== 'object' || raw === null) return;
+        const wp = typeof raw.wallpaper === 'object' && raw.wallpaper !== null ? raw.wallpaper : {};
+        mutator(wp);
+        raw.wallpaper = wp;
+        GLib.file_set_contents(target, `${JSON.stringify(raw, null, 2)}\n`);
+    } catch (e) {
+        logError(e, 'wallpaper-settings: write failed');
+    }
+}
+
+// The default image for a theme ('light'/'dark'), from a string (both) or {light,dark}.
+function currentImage(wp, theme) {
+    const d = wp.default;
+    if (typeof d === 'string') return d;
+    if (d && typeof d === 'object') return typeof d[theme] === 'string' ? d[theme] : null;
+    return null;
+}
+
+function setDefaultImage(theme, path) {
+    update((wp) => {
+        let d = wp.default;
+        if (typeof d === 'string') d = { light: d, dark: d };
+        else if (typeof d !== 'object' || d === null) d = {};
+        if (path) d[theme] = path;
+        else delete d[theme];
+        wp.default = d;
+    });
+}
+
+// ---- UI ---------------------------------------------------------------------------------
+
+const app = new Gtk.Application({ application_id: 'org.theshell.WallpaperSettings' });
+let _win = null;
+
+app.connect('activate', () => {
+    // The app is unique, so a second launch re-fires activate — present the existing window
+    // instead of stacking a duplicate.
+    if (_win) {
+        _win.present();
+        return;
+    }
+    const wp = loadWallpaper();
+    const win = new Gtk.ApplicationWindow({ application: app, title: 'Wallpaper', default_width: 460 });
+    _win = win;
+    win.connect('close-request', () => {
+        _win = null;
+        return false;
+    });
+
+    const box = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL,
+        spacing: 14,
+        margin_top: 18,
+        margin_bottom: 18,
+        margin_start: 18,
+        margin_end: 18,
+    });
+
+    // Theme.
+    box.append(makeDropdownRow('Theme', THEMES, THEMES.indexOf(wp.theme) >= 0 ? THEMES.indexOf(wp.theme) : 0,
+        (value) => update((w) => { w.theme = value; })));
+
+    // Light + dark image pickers.
+    box.append(makeImageRow('Light image', currentImage(wp, 'light'), win, 'light'));
+    box.append(makeImageRow('Dark image', currentImage(wp, 'dark'), win, 'dark'));
+
+    // Scaling mode.
+    box.append(makeDropdownRow('Scaling', MODES, MODES.indexOf(wp.mode) >= 0 ? MODES.indexOf(wp.mode) : 0,
+        (value) => update((w) => { w.mode = value; })));
+
+    const note = new Gtk.Label({ label: 'Changes apply immediately.', xalign: 0 });
+    note.add_css_class('dim-label');
+    box.append(note);
+
+    win.set_child(box);
+    win.present();
+});
+
+function makeRow(label) {
+    const row = new Gtk.Box({ spacing: 12 });
+    const l = new Gtk.Label({ label, xalign: 0, hexpand: true, width_chars: 12 });
+    l.set_halign(Gtk.Align.START);
+    row.append(l);
+    return row;
+}
+
+function makeDropdownRow(label, options, selected, onChange) {
+    const row = makeRow(label);
+    const dropdown = Gtk.DropDown.new_from_strings(options);
+    dropdown.set_selected(selected);
+    dropdown.connect('notify::selected', () => {
+        const i = dropdown.get_selected();
+        if (i >= 0 && i < options.length) onChange(options[i]);
+    });
+    row.append(dropdown);
+    return row;
+}
+
+function makeImageRow(label, current, parent, theme) {
+    const row = makeRow(label);
+    const pathLabel = new Gtk.Label({
+        label: current ? GLib.path_get_basename(current) : '(none)',
+        xalign: 1,
+        hexpand: true,
+        ellipsize: 3, // PANGO_ELLIPSIZE_END
+    });
+    if (!current) pathLabel.add_css_class('dim-label');
+
+    const choose = new Gtk.Button({ label: 'Choose…' });
+    choose.connect('clicked', () => {
+        const dialog = new Gtk.FileDialog({ title: `Choose the ${theme} wallpaper` });
+        const filter = new Gtk.FileFilter();
+        filter.add_pixbuf_formats();
+        filter.set_name('Images');
+        const filters = new Gio.ListStore({ item_type: Gtk.FileFilter.$gtype });
+        filters.append(filter);
+        dialog.set_filters(filters);
+        dialog.open(parent, null, (src, res) => {
+            try {
+                const file = src.open_finish(res);
+                if (!file) return;
+                const path = file.get_path();
+                if (!path) return;
+                setDefaultImage(theme, path);
+                pathLabel.set_label(GLib.path_get_basename(path));
+                pathLabel.remove_css_class('dim-label');
+                clear.set_sensitive(true);
+            } catch (e) {
+                // dialog dismissed / cancelled — no-op
+            }
+        });
+    });
+
+    const clear = new Gtk.Button({ icon_name: 'edit-clear-symbolic' });
+    clear.set_sensitive(!!current);
+    clear.set_tooltip_text('Clear');
+    clear.connect('clicked', () => {
+        setDefaultImage(theme, null);
+        pathLabel.set_label('(none)');
+        pathLabel.add_css_class('dim-label');
+        clear.set_sensitive(false);
+    });
+
+    row.append(pathLabel);
+    row.append(choose);
+    row.append(clear);
+    return row;
+}
+
+app.run([system.programInvocationName, ...system.programArgs]);
