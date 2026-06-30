@@ -244,7 +244,8 @@ while true; do
             echo "[supervisor] the-bar crash-looped ${BAR_FAST}× within ${MIN_UPTIME}s; disabling it (session continues)"
             BAR_DISABLED=1
         else
-            b="$(backoff_for "$BAR_FAST")"
+            # A clean reload (rc=0) restarts immediately; only real crashes back off.
+            if [ "$rc" -eq 0 ]; then b=0; else b="$(backoff_for "$BAR_FAST")"; fi
             echo "[supervisor] restarting the-bar in ${b}s"
             sleep "$b"
             start_bar
@@ -270,7 +271,8 @@ while true; do
             echo "[supervisor] the-wallpaper crash-looped ${WALL_FAST}× within ${MIN_UPTIME}s; disabling it (session continues)"
             WALL_DISABLED=1
         else
-            b="$(backoff_for "$WALL_FAST")"
+            # A clean reload (rc=0) restarts immediately; only real crashes back off.
+            if [ "$rc" -eq 0 ]; then b=0; else b="$(backoff_for "$WALL_FAST")"; fi
             echo "[supervisor] restarting the-wallpaper in ${b}s"
             sleep "$b"
             start_wallpaper
