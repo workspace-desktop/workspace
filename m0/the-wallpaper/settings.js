@@ -14,8 +14,11 @@ import Gio from 'gi://Gio';
 import system from 'system';
 
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
-const THEMES = ['auto', 'dark', 'light'];
-const MODES = ['cover', 'contain', 'fill', 'center'];
+// [display label, config value] pairs.
+const THEMES = [['Automatic', 'auto'], ['Dark', 'dark'], ['Light', 'light']];
+const MODES = [['Zoom', 'cover'], ['Fit', 'contain'], ['Stretch', 'fill'], ['Center', 'center'], ['Tile', 'tile']];
+// Accept the familiar aliases for the current-value match (mirrors the-wallpaper).
+const MODE_ALIAS = { zoom: 'cover', fit: 'contain', stretch: 'fill', centered: 'center', tiled: 'tile' };
 
 // ---- Config read/write (the writable user config, seeded if absent; never throws) -------
 
@@ -138,15 +141,16 @@ app.connect('activate', () => {
     });
 
     // Theme.
-    box.append(makeDropdownRow('Theme', THEMES, THEMES.indexOf(wp.theme) >= 0 ? THEMES.indexOf(wp.theme) : 0,
+    box.append(makeDropdownRow('Theme', THEMES, typeof wp.theme === 'string' ? wp.theme : 'auto',
         (value) => update((w) => { w.theme = value; })));
 
     // Light + dark image pickers.
     box.append(makeImageRow('Light image', currentImage(wp, 'light'), win, 'light'));
     box.append(makeImageRow('Dark image', currentImage(wp, 'dark'), win, 'dark'));
 
-    // Scaling mode.
-    box.append(makeDropdownRow('Scaling', MODES, MODES.indexOf(wp.mode) >= 0 ? MODES.indexOf(wp.mode) : 0,
+    // Scaling mode (canonical value; the current mode may be a familiar alias).
+    const curMode = MODE_ALIAS[wp.mode] || wp.mode || 'cover';
+    box.append(makeDropdownRow('Scaling', MODES, curMode,
         (value) => update((w) => { w.mode = value; })));
 
     const note = new Gtk.Label({ label: 'Changes apply immediately.', xalign: 0 });
@@ -165,13 +169,18 @@ function makeRow(label) {
     return row;
 }
 
-function makeDropdownRow(label, options, selected, onChange) {
+// `pairs` are [label, value]; `currentValue` selects the initial row. onChange gets the
+// value. The handler is connected AFTER set_selected, so the initial set writes nothing.
+function makeDropdownRow(label, pairs, currentValue, onChange) {
     const row = makeRow(label);
-    const dropdown = Gtk.DropDown.new_from_strings(options);
-    dropdown.set_selected(selected);
+    const labels = pairs.map((p) => p[0]);
+    const values = pairs.map((p) => p[1]);
+    const dropdown = Gtk.DropDown.new_from_strings(labels);
+    const idx = values.indexOf(currentValue);
+    dropdown.set_selected(idx >= 0 ? idx : 0);
     dropdown.connect('notify::selected', () => {
         const i = dropdown.get_selected();
-        if (i >= 0 && i < options.length) onChange(options[i]);
+        if (i >= 0 && i < values.length) onChange(values[i]);
     });
     row.append(dropdown);
     return row;
