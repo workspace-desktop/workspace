@@ -96,3 +96,25 @@ A macOS-style dock = `mode:dock` + `edge:bottom`. The GNOME dash = `mode:dock` +
 
 Omit `items` entirely and the bar mounts every discovered extension at its manifest
 default slot — an absent config reproduces today's bar exactly.
+
+## Wallpaper
+
+The `wallpaper` section draws the desktop background — a `layer:background` surface per
+monitor, behind all windows. Rendered by `the-wallpaper`.
+
+```jsonc
+"wallpaper": {
+  "mode": "cover",          // cover (fill + crop) / contain (fit, letterboxed) / fill (stretch) / center
+  "theme": "auto",          // auto (follow the system color-scheme) / dark / light
+  "default": { "light": "/path/light.jpg", "dark": "/path/dark.jpg" },
+  "outputs": {
+    "DP-1": "/path/per-monitor.jpg"   // a bare string = same image for both themes
+  }
+}
+```
+
+- `default` and each `outputs.<connector>` entry is **either** a string (one image) **or**
+  `{ "light": …, "dark": … }`.
+- Per monitor, the image resolves: the `outputs.<connector>` override → `default`. No image
+  set → a subtle solid color.
+- `theme: "auto"` follows the GNOME color-scheme (dark/light); set `dark`/`light` to force it.

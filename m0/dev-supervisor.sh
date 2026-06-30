@@ -89,6 +89,7 @@ command -v busctl >/dev/null 2>&1 && HAVE_BUSCTL=1
 # survives to run the KILL escalation. ------------------------------------------------
 CORE_PID=""
 BAR_PID=""
+WALL_PID=""
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
 reap() { # reap the whole process group led by PID (setsid made PID a group leader)
@@ -106,9 +107,11 @@ cleanup() {
     echo "[supervisor] shutting down session"
     reap "$CORE_PID" TERM
     reap "$BAR_PID" TERM
+    reap "$WALL_PID" TERM
     sleep 2
     reap "$CORE_PID" KILL
     reap "$BAR_PID" KILL
+    reap "$WALL_PID" KILL
     exit "${1:-0}"
 }
 # Trap HUP/QUIT too, not just INT/TERM: because each component is setsid'd into its own
@@ -163,6 +166,13 @@ start_bar() {
     BAR_START=$(date +%s)
     echo "[supervisor] the-bar started (pid $BAR_PID)"
 }
+start_wallpaper() {
+    core_ready || echo "[supervisor] Core not ready in time; starting the-wallpaper anyway"
+    setsid gjs -m "$HERE/the-wallpaper/wallpaper.js" &
+    WALL_PID=$!
+    WALL_START=$(date +%s)
+    echo "[supervisor] the-wallpaper started (pid $WALL_PID)"
+}
 
 # capped exponential backoff for the Nth consecutive fast crash (echoes the seconds).
 backoff_for() {
@@ -175,8 +185,11 @@ backoff_for() {
 CORE_FAST=0
 BAR_FAST=0
 BAR_DISABLED=0
+WALL_FAST=0
+WALL_DISABLED=0
 start_core
 start_bar
+start_wallpaper
 
 # Single supervision loop: poll both children so the trap always sees the live PIDs
 # (backgrounding the loops would hide the PIDs from the trap in a subshell copy).
@@ -232,6 +245,32 @@ while true; do
             echo "[supervisor] restarting the-bar in ${b}s"
             sleep "$b"
             start_bar
+        fi
+    fi
+
+    # --- the-wallpaper (non-critical: giving up just leaves the desktop bare) ---
+    if [ "$WALL_DISABLED" = 0 ] && ! kill -0 "$WALL_PID" 2>/dev/null; then
+        wait "$WALL_PID" 2>/dev/null
+        rc=$?
+        up=$(( $(date +%s) - WALL_START ))
+        echo "[supervisor] the-wallpaper exited (rc=$rc) after ${up}s"
+        # rc=0 = a clean config-reload restart; a Core-restart window = not its fault.
+        now=$(date +%s)
+        if [ "$rc" -eq 0 ]; then
+            WALL_FAST=0
+        elif [ "$up" -lt "$MIN_UPTIME" ] && [ $(( now - CORE_RESTART_AT )) -ge "$MIN_UPTIME" ]; then
+            WALL_FAST=$((WALL_FAST + 1))
+        else
+            WALL_FAST=0
+        fi
+        if [ "$WALL_FAST" -ge "$MAX_FAST_CRASHES" ]; then
+            echo "[supervisor] the-wallpaper crash-looped ${WALL_FAST}× within ${MIN_UPTIME}s; disabling it (session continues)"
+            WALL_DISABLED=1
+        else
+            b="$(backoff_for "$WALL_FAST")"
+            echo "[supervisor] restarting the-wallpaper in ${b}s"
+            sleep "$b"
+            start_wallpaper
         fi
     fi
 done

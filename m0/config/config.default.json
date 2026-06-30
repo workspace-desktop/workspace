@@ -28,5 +28,9 @@
       "margin": 8,
       "items": []
     }
-  ]
+  ],
+  "wallpaper": {
+    "mode": "cover",
+    "theme": "auto"
+  }
 }
