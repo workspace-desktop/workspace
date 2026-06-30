@@ -118,3 +118,30 @@ monitor, behind all windows. Rendered by `the-wallpaper`.
 - Per monitor, the image resolves: the `outputs.<connector>` override → `default`. No image
   set → a subtle solid color.
 - `theme: "auto"` follows the GNOME color-scheme (dark/light); set `dark`/`light` to force it.
+
+### Folder source (slideshow / random)
+
+Set `"source": "folder"` to draw from a directory of images instead of a fixed file:
+
+```jsonc
+"wallpaper": {
+  "mode": "cover",
+  "theme": "auto",
+  "source": "folder",
+  "folder": {
+    "light": "~/Pictures/wallpaper",        // defaults to ~/Pictures/wallpaper
+    "dark": "~/Pictures/wallpaper-dark",    // defaults to ~/Pictures/wallpaper-dark
+    "rotation": "slideshow",                // slideshow (rotate) / random (one per login) / static (first)
+    "interval": 300,                        // seconds between slides (floor 5)
+    "fade": true                            // crossfade between slides
+  }
+}
+```
+
+- The folders default to the `wallpaper` / `wallpaper-dark` subfolders of your XDG Pictures
+  directory (usually `~/Pictures`); `~` is expanded in explicit paths. A missing/empty dark
+  folder falls back to the light one.
+- All images use the same `mode`. `slideshow` crossfades on a timer; `random` picks one at
+  startup; `static` shows the first (sorted by name). Empty folder → the solid color.
+- Folder mode applies to every monitor; the per-output `outputs.<connector>` overrides only
+  apply in the single-image (`source: "image"`) mode.
