@@ -121,6 +121,7 @@ app.connect('activate', () => {
     // signature guard skips a redundant re-commit (e.g. the watcher firing after the editor
     // already applied the same change) so an open popover isn't disturbed by a no-op configure.
     let _lastSig = null;
+    let _pumping = false; // re-entrancy guard for the main-loop flush below
     function reconcileSurface(cfg) {
         const sig = JSON.stringify([cfg.edge, cfg.length, cfg.align, cfg.exclusive, cfg.size, cfg.layer, cfg.margin, cfg.keyboard]);
         if (sig === _lastSig) return;
@@ -135,12 +136,19 @@ app.connect('activate', () => {
         bar[horiz ? 'margin_end' : 'margin_bottom'] = 8;
         const thick = cfg.size > 0 ? cfg.size : 32;
         bar.set_size_request(horiz ? -1 : thick, horiz ? thick : -1);
-        // Force a re-layout AND a redraw so the queued layer-shell state is committed promptly.
-        // queue_resize covers size/orientation changes; queue_draw guarantees a frame (hence a
-        // wl_surface.commit that flushes new anchors) even for a same-size edge flip (top↔bottom)
-        // where the window size doesn't change and queue_resize alone could short-circuit.
+        // Force a re-layout + redraw, then PUMP the main loop so the queued GTK relayout and
+        // the gtk4-layer-shell commit happen NOW. Otherwise the new anchors/size only apply on
+        // the next main-loop iteration (a stray input event) — which is exactly why, when
+        // editing live, the bar wouldn't move until you clicked again. Pumping mimics that
+        // click's event so a single edit applies immediately. Bounded so it can never spin.
         win.queue_resize();
         win.queue_draw();
+        if (!_pumping) {
+            _pumping = true;
+            const mainCtx = GLib.MainContext.default();
+            for (let i = 0; i < 50 && mainCtx.pending(); i++) mainCtx.iteration(false);
+            _pumping = false;
+        }
     }
 
     // Re-read the config and apply it. A surface-only change reconciles live; anything that
