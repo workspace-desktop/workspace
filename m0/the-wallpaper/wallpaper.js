@@ -17,7 +17,10 @@ import LayerShell from 'gi://Gtk4LayerShell';
 import cairo from 'cairo';
 import system from 'system';
 
+import { attachDesktopMenu } from './desktop-menu.js';
+
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
+const SETTINGS_PATH = GLib.build_filenamev([SELF_DIR, 'settings.js']);
 
 // ---- Config (self-contained: only the wallpaper section, never throws) -----------------
 
@@ -362,14 +365,16 @@ function buildOne(wp, theme, mode, monitor, connector) {
     const base = new Gtk.Box();
     base.add_css_class(theme === 'dark' ? 'wp-dark' : 'wp-light');
     const content = makeContent(wp, theme, mode, connector);
+    let child = base;
     if (content) {
         const overlay = new Gtk.Overlay();
         overlay.set_child(base);
         overlay.add_overlay(content);
-        win.set_child(overlay);
-    } else {
-        win.set_child(base);
+        child = overlay;
     }
+    win.set_child(child);
+    // Right-click the desktop → a context menu (Edit Wallpaper… launches the settings GUI).
+    attachDesktopMenu(child, SETTINGS_PATH);
     win.present();
     _windows.push(win);
 }
