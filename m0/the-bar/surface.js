@@ -49,12 +49,20 @@ export function deriveSurface(bar) {
     };
 }
 
-// Push a derived surface onto a gtk4-layer-shell window. `LayerShell` is the imported
-// Gtk4LayerShell module (passed in so this stays importable in headless tests).
+// Initialise a gtk4-layer-shell window for a bar (ONCE, before present) + push its surface
+// flags. `LayerShell` is the imported Gtk4LayerShell module (passed in so this stays
+// importable in headless tests).
 export function applyLayerShell(LayerShell, win, bar) {
-    const d = deriveSurface(bar);
     LayerShell.init_for_window(win);
-    LayerShell.set_namespace(win, d.namespace);
+    LayerShell.set_namespace(win, `theshell-bar:${bar.id}`);
+    return updateLayerShell(LayerShell, win, bar);
+}
+
+// (Re-)push the surface flags onto an ALREADY-initialised window. Safe to call on a live,
+// presented window — gtk4-layer-shell applies anchor/margin/exclusive/layer/keyboard changes
+// in place. This is what makes editing the bar reconcile live instead of restarting.
+export function updateLayerShell(LayerShell, win, bar) {
+    const d = deriveSurface(bar);
 
     const LAYER = {
         background: LayerShell.Layer.BACKGROUND,

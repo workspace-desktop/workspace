@@ -19,6 +19,15 @@ export function enable(ctx) {
     });
     btn.update_property([Gtk.AccessibleProperty.LABEL], ['Windowing mode']);
     const pop = new Gtk.Popover();
+    // Open the menu AWAY from the bar's edge so it isn't pushed off-screen (a bottom bar's
+    // menu opens upward, a left bar's to the right, etc.).
+    const EDGE_POSITION = {
+        top: Gtk.PositionType.BOTTOM,
+        bottom: Gtk.PositionType.TOP,
+        left: Gtk.PositionType.RIGHT,
+        right: Gtk.PositionType.LEFT,
+    };
+    pop.set_position(EDGE_POSITION[ctx.barEdge] ?? Gtk.PositionType.BOTTOM);
     const menu = new Gtk.Box({
         orientation: Gtk.Orientation.VERTICAL,
         spacing: 2,
