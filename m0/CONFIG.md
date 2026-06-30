@@ -62,6 +62,8 @@ There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **mode
 - **`floating`** — a **floating bar**: a full-length strip detached from the edge by a margin (empty all around), reserves nothing: `length:fill`, `exclusive:ignore`, `size:32`, `margin:12`.
 - **`free`** — free floating: a content-sized widget inset by a margin, overlaps: `length:fit`, `exclusive:ignore`, `margin:12`. (Arbitrary x/y + size placement is a follow-up.)
 
+> **Changed:** `floating` used to be a content-sized overlay (`length:fit`, `size:0`, no margin). That behaviour is now **`free`**. A bar that explicitly overrides `length`/`size` keeps its values (presets only fill unset fields).
+
 Resolution per field: explicit value → mode preset → global default.
 
 ### `exclusive` (edge-meeting)
