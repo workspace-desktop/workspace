@@ -18,7 +18,7 @@ import LayerShell from 'gi://Gtk4LayerShell';
 import system from 'system';
 
 import { ExtensionHost } from './extensions.js';
-import { loadConfig, resolveConfigPath, ensureUserConfig, writeBarEdit } from './config.js';
+import { loadConfig, resolveConfigPath, ensureUserConfig, writeBarEdit, resolveBar } from './config.js';
 import { applyLayerShell, updateLayerShell } from './surface.js';
 import { attachEditor } from './editor.js';
 
@@ -135,9 +135,12 @@ app.connect('activate', () => {
         bar[horiz ? 'margin_end' : 'margin_bottom'] = 8;
         const thick = cfg.size > 0 ? cfg.size : 32;
         bar.set_size_request(horiz ? -1 : thick, horiz ? thick : -1);
-        // Force a re-layout so the queued layer-shell + size/orientation changes are committed
-        // promptly, even if the window's frame clock was otherwise idle.
+        // Force a re-layout AND a redraw so the queued layer-shell state is committed promptly.
+        // queue_resize covers size/orientation changes; queue_draw guarantees a frame (hence a
+        // wl_surface.commit that flushes new anchors) even for a same-size edge flip (top↔bottom)
+        // where the window size doesn't change and queue_resize alone could short-circuit.
         win.queue_resize();
+        win.queue_draw();
     }
 
     // Re-read the config and apply it. A surface-only change reconciles live; anything that
@@ -160,16 +163,43 @@ app.connect('activate', () => {
         reconcileSurface(cfg);
     }
 
-    // Right-click the bar → an in-place editor (edge / mode / thickness). Each choice writes
-    // the user config (never the in-tree default) and applies LIVE — no restart, popover
-    // stays open. The watcher below also reconciles (covers external edits; idempotent).
-    const writeTarget = ensureUserConfig(SELF_DIR);
-    attachEditor(bar, () => barCfg, (changes) => {
-        if (!writeTarget || !writeBarEdit(writeTarget, barCfg.id, changes)) {
-            log('the-bar: could not write edit (no writable config); change not applied');
-            return;
+    // The raw (unresolved) config bar by id, so a preview re-resolves cleanly — esp. mode
+    // presets, which would be shadowed if we re-resolved an already-resolved bar.
+    function loadRawBar(id) {
+        const path = resolveConfigPath(SELF_DIR);
+        if (!path) return { id };
+        try {
+            const [ok, bytes] = GLib.file_get_contents(path);
+            if (!ok) return { id };
+            const raw = JSON.parse(new TextDecoder().decode(bytes));
+            const found = Array.isArray(raw.bars) && raw.bars.find((b) => b && b.id === id);
+            return found || { id };
+        } catch (e) {
+            return { id };
         }
-        reconcileFromDisk();
+    }
+
+    // Right-click the bar → an in-place editor with a LIVE preview + Save/Discard.
+    //  - preview: re-arrange the bar to (raw + pending) WITHOUT writing the config
+    //  - commit:  persist `pending` to the user config (never the in-tree default)
+    //  - discard: reconcile back to the on-disk config (reverts the preview)
+    const writeTarget = ensureUserConfig(SELF_DIR);
+    attachEditor(bar, () => barCfg, {
+        preview: (pending) => {
+            const resolved = resolveBar({ ...loadRawBar(barCfg.id), ...pending });
+            if (resolved) reconcileSurface(resolved);
+        },
+        commit: (pending) => {
+            if (Object.keys(pending).length) {
+                if (!writeTarget) {
+                    log('the-bar: Save had no writable config; reverting (change not persisted)');
+                } else if (!writeBarEdit(writeTarget, barCfg.id, pending)) {
+                    log('the-bar: could not write edit; reverting (change not persisted)');
+                }
+            }
+            reconcileFromDisk();
+        },
+        discard: () => reconcileFromDisk(),
     });
 
     watchConfig(() => reconcileFromDisk());
