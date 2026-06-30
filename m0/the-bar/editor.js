@@ -1,11 +1,11 @@
-// Bar editor — an early in-place editor: right-click a bar to change its edge, mode, or
-// thickness. Each choice applies LIVE (the host reconciles the surface without a restart) so
-// the popover stays open and you can keep tweaking. This is the menu slice of the editor;
-// drag handles + a full constrained editor come later (see .notes/bar-design-spec.md §5).
+// Bar editor — right-click a bar to edit its edge / mode / thickness with a LIVE PREVIEW:
+// every click re-arranges the bar immediately (not saved), and you commit with Save or revert
+// with Discard. The popover is non-grabbing so the bar surface can re-arrange while it's open
+// (an autohide/modal popover's seat grab would defer the re-arrange until it closed). It stays
+// open until you Save or Discard; right-clicking the bar again discards + closes.
 //
-// Anti-footgun (the design goal — KDE's panel editing is too easy to break): only the
-// safe, constrained choices are offered (a fixed set of edges/modes, thickness clamped to
-// a sane range), and the current value is highlighted, so you can't author a broken state.
+// Anti-footgun: only safe, constrained choices (fixed edge/mode sets, thickness clamped), the
+// current value highlighted, and an explicit Save/Discard so a misclick is never permanent.
 
 import Gtk from 'gi://Gtk?version=4.0';
 
@@ -13,8 +13,7 @@ const MIN_SIZE = 16;
 const MAX_SIZE = 96;
 const SIZE_STEP = 4;
 
-// Open the popover AWAY from the bar's edge: a top bar opens downward, a left bar to the
-// right, etc. — so the editor never overlaps the bar it's editing.
+// Open the popover AWAY from the bar's edge (top → down, left → right, …).
 const POSITION = {
     top: Gtk.PositionType.BOTTOM,
     bottom: Gtk.PositionType.TOP,
@@ -22,22 +21,25 @@ const POSITION = {
     right: Gtk.PositionType.LEFT,
 };
 
-// Attach a right-click "edit bar" popover. `getBarCfg()` returns the CURRENT resolved bar
-// (re-read each open + after each edit, so highlights track live changes); `applyEdit(changes)`
-// applies + persists the change.
-export function attachEditor(barWidget, getBarCfg, applyEdit) {
+// `getBarCfg()` returns the current resolved bar (snapshotted as the baseline on open).
+// `actions` = { preview(pending), commit(pending), discard() }:
+//   preview — re-arrange the bar to (original + pending) WITHOUT saving (live preview)
+//   commit  — persist `pending` to the config
+//   discard — revert the bar to the saved config
+export function attachEditor(barWidget, getBarCfg, actions) {
     const popover = new Gtk.Popover();
     popover.set_parent(barWidget);
-    // Autohide (modal): clicking outside or Escape closes it. The catch is its seat grab
-    // defers the bar-surface re-arrange until the popover closes — so each edit CLOSES the
-    // editor, which flushes the change instantly. Right-click the bar to open it again.
-    popover.set_autohide(true);
+    popover.set_autohide(false); // non-grabbing: lets the bar re-arrange live while open
 
-    // Rebuild the popover contents from the current config (after an edit + on each open) so
-    // the highlighted "current" values and the open direction stay correct.
+    let base = {}; // resolved cfg at open (for highlighting + the revert baseline)
+    let pending = {}; // accumulated, previewed-but-unsaved changes
+
+    const cur = () => ({ ...base, ...pending });
+    const dirty = () => Object.keys(pending).length > 0;
+
     function rebuild() {
-        const cfg = getBarCfg();
-        popover.set_position(POSITION[cfg.edge] ?? Gtk.PositionType.BOTTOM);
+        const c = cur();
+        popover.set_position(POSITION[c.edge] ?? Gtk.PositionType.BOTTOM);
 
         const box = new Gtk.Box({
             orientation: Gtk.Orientation.VERTICAL,
@@ -47,40 +49,74 @@ export function attachEditor(barWidget, getBarCfg, applyEdit) {
             margin_start: 10,
             margin_end: 10,
         });
-        box.append(makeTitle(`Edit “${cfg.name || cfg.id}”`));
+        box.append(makeTitle(`Edit “${c.name || c.id}”`));
 
         box.append(makeHeading('Edge'));
-        box.append(makeChoiceRow(['top', 'bottom', 'left', 'right'], cfg.edge, (edge) => choose({ edge })));
+        box.append(makeChoiceRow(['top', 'bottom', 'left', 'right'], c.edge, (edge) => set({ edge })));
 
         box.append(makeHeading('Mode'));
-        box.append(makeChoiceRow(['bar', 'dock', 'floating', 'free'], cfg.mode, (mode) => choose({ mode })));
+        box.append(makeChoiceRow(['bar', 'dock', 'floating', 'free'], c.mode, (mode) => set({ mode })));
 
         box.append(makeHeading('Thickness'));
         const sizeRow = new Gtk.Box({ spacing: 6 });
-        const size = cfg.size > 0 ? cfg.size : 32;
+        const size = c.size > 0 ? c.size : 32;
         const thinner = new Gtk.Button({ label: '−' }); // minus
         const thicker = new Gtk.Button({ label: '+' });
-        thinner.connect('clicked', () => choose({ size: Math.max(MIN_SIZE, size - SIZE_STEP) }));
-        thicker.connect('clicked', () => choose({ size: Math.min(MAX_SIZE, size + SIZE_STEP) }));
+        thinner.connect('clicked', () => set({ size: Math.max(MIN_SIZE, size - SIZE_STEP) }));
+        thicker.connect('clicked', () => set({ size: Math.min(MAX_SIZE, size + SIZE_STEP) }));
         sizeRow.append(thinner);
         sizeRow.append(new Gtk.Label({ label: `${size}px`, width_chars: 5 }));
         sizeRow.append(thicker);
         box.append(sizeRow);
 
+        // Save commits; the left button discards a pending change, or just closes when clean
+        // (so there's always a visible way out — the popover doesn't close on click-outside).
+        box.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL, margin_top: 4 }));
+        const isDirty = dirty();
+        const footer = new Gtk.Box({ spacing: 6, homogeneous: true });
+        const discardBtn = new Gtk.Button({ label: isDirty ? 'Discard' : 'Close' });
+        const saveBtn = new Gtk.Button({ label: 'Save' });
+        saveBtn.add_css_class('suggested-action');
+        saveBtn.set_sensitive(isDirty);
+        discardBtn.connect('clicked', revert); // revert with no pending just closes
+        saveBtn.connect('clicked', commit);
+        footer.append(discardBtn);
+        footer.append(saveBtn);
+        box.append(footer);
+
         popover.set_child(box);
     }
 
-    // Close the editor, which releases the grab + lets the bar surface re-arrange — so the
-    // edit applies immediately. Right-click the bar to reopen for the next tweak.
-    function choose(changes) {
+    // Preview a change live (re-arranges the bar, not saved), then refresh the popover.
+    function set(changes) {
+        Object.assign(pending, changes);
+        actions.preview(pending);
+        rebuild();
+    }
+    function commit() {
+        // commit returns false if it couldn't persist — keep the editor open so a failed Save
+        // is visible (it doesn't just close + silently revert).
+        if (actions.commit(pending) === false) return;
+        pending = {};
         popover.popdown();
-        applyEdit(changes);
+    }
+    function revert() {
+        if (dirty()) actions.discard(); // no disk-reconcile when there was nothing to revert
+        pending = {};
+        popover.popdown();
     }
 
+    // Right-click: open (snapshot the baseline) when closed; discard + close when open.
     const click = new Gtk.GestureClick({ button: 3 }); // secondary
     click.connect('pressed', () => {
-        rebuild();
-        popover.popup();
+        if (popover.is_visible()) {
+            revert();
+        } else {
+            base = { ...getBarCfg() };
+            pending = {};
+            rebuild();
+            popover.popup();
+        }
     });
     barWidget.add_controller(click);
 
@@ -89,17 +125,17 @@ export function attachEditor(barWidget, getBarCfg, applyEdit) {
 
 function makeTitle(text) {
     const l = new Gtk.Label({ label: text, xalign: 0, margin_bottom: 2 });
-    l.add_css_class('heading'); // base GTK class
+    l.add_css_class('heading');
     return l;
 }
 
 function makeHeading(text) {
     const l = new Gtk.Label({ label: text, xalign: 0 });
-    l.add_css_class('dim-label'); // base GTK class
+    l.add_css_class('dim-label');
     return l;
 }
 
-// A row of buttons; the one matching `current` is highlighted (suggested-action).
+// A row of buttons; the one matching `current` is highlighted.
 function makeChoiceRow(options, current, onChoose) {
     const row = new Gtk.Box({ spacing: 4, homogeneous: true });
     for (const opt of options) {
