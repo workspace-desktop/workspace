@@ -33,6 +33,13 @@ BACKOFF_CAP=16
 ( cd "$HERE/the-core" && cargo build ) || { echo "[supervisor] build failed"; exit 1; }
 [ -x "$CORE_BIN" ] || { echo "[supervisor] missing/!executable: $CORE_BIN"; exit 1; }
 
+# Capture the HOST display BEFORE overriding WAYLAND_DISPLAY: the-core --winit nests in
+# the host compositor, so it needs the HOST's display (e.g. wayland-0). The export below
+# points the bar/launcher at the-core's OWN socket — handing that to winit would make
+# the-core try to nest in itself and never open a window.
+HOST_WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}"
+HOST_DISPLAY="${DISPLAY:-}"
+
 # Point clients at the Core's Wayland socket.
 export WAYLAND_DISPLAY="${THESHELL_WAYLAND_DISPLAY:-wayland-1}"
 export GDK_BACKEND=wayland
@@ -141,7 +148,9 @@ CORE_RESTART_AT=0
 # windows live in the Core's Wayland session, not the terminal; Ctrl-C still reaches the
 # supervisor, which orchestrates the teardown.)
 start_core() {
-    setsid "$CORE_BIN" --winit &
+    # Run with the HOST display (captured above), so --winit nests in the host compositor
+    # rather than the bar/launcher's WAYLAND_DISPLAY (which points at the-core's own socket).
+    WAYLAND_DISPLAY="$HOST_WAYLAND_DISPLAY" DISPLAY="$HOST_DISPLAY" setsid "$CORE_BIN" --winit &
     CORE_PID=$!
     CORE_START=$(date +%s)
     CORE_RESTART_AT=$CORE_START
