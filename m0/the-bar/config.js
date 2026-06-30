@@ -173,6 +173,60 @@ export function resolveBar(rb) {
     return bar;
 }
 
+// The WRITABLE user config path (THESHELL_CONFIG, else XDG `~/.config/theshell/config.json`),
+// ensured to exist by seeding from the in-tree default the first time — so the editor never
+// writes to the read-only in-tree default or a system config. Returns null if it can't be
+// created (editor edits then no-op + log). `selfDir` is the-bar's dir (for the default).
+export function ensureUserConfig(selfDir) {
+    const target =
+        GLib.getenv('THESHELL_CONFIG') ||
+        GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
+    if (GLib.file_test(target, GLib.FileTest.EXISTS)) return target;
+    try {
+        GLib.mkdir_with_parents(GLib.path_get_dirname(target), 0o755);
+        // Seed from the config the bar is actually using (the resolved path: system or
+        // in-tree default), NOT a hardcoded file — so the seeded copy contains the same
+        // bars the user sees, and an edit targets a bar that exists in it.
+        const src = resolveConfigPath(selfDir);
+        let json = null;
+        if (src && src !== target && GLib.file_test(src, GLib.FileTest.EXISTS)) {
+            const [ok, bytes] = GLib.file_get_contents(src);
+            if (ok) json = new TextDecoder().decode(bytes);
+        }
+        if (json === null) json = `${JSON.stringify(builtinFallback(), null, 2)}\n`;
+        return GLib.file_set_contents(target, json) ? target : null;
+    } catch (e) {
+        logError(e, '[config] could not seed the user config for editing');
+        return null;
+    }
+}
+
+// Apply an edit to one bar in the RAW config file on disk and write it back (atomically,
+// so the FileMonitor sees one clean change and the bar hot-reloads). Edits the raw user
+// config — NOT the resolved one — so only the changed field is touched and the user's
+// formatting/intent is preserved. Returns true on success. Used by the right-click editor.
+export function writeBarEdit(path, barId, changes) {
+    if (!path || typeof barId !== 'string') return false;
+    try {
+        const [ok, bytes] = GLib.file_get_contents(path);
+        if (!ok) return false;
+        const raw = JSON.parse(new TextDecoder().decode(bytes));
+        if (typeof raw !== 'object' || raw === null || !Array.isArray(raw.bars)) return false;
+        const bar = raw.bars.find((b) => b && typeof b === 'object' && b.id === barId);
+        if (!bar) {
+            log(`[config] writeBarEdit: no bar '${barId}' in ${path}`);
+            return false;
+        }
+        Object.assign(bar, changes);
+        // GLib.file_set_contents writes via a temp file + rename, so the write is atomic
+        // and the watcher (which keys on the basename, incl. the rename destination) fires.
+        return GLib.file_set_contents(path, `${JSON.stringify(raw, null, 2)}\n`);
+    } catch (e) {
+        logError(e, `[config] writeBarEdit failed for '${barId}'`);
+        return false;
+    }
+}
+
 // length: 'fill' | 'fit' | '<n>%' | '<n>px' (anything else → 'fill').
 function resolveLength(len) {
     if (len === 'fill' || len === 'fit') return len;
