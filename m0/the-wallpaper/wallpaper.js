@@ -10,9 +10,11 @@
 
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
+import GdkPixbuf from 'gi://GdkPixbuf';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import LayerShell from 'gi://Gtk4LayerShell';
+import cairo from 'cairo';
 import system from 'system';
 
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
@@ -79,12 +81,53 @@ function imageFor(wp, connector, theme) {
     return pick(connector ? outputs[connector] : null) || pick(wp.default);
 }
 
-const CONTENT_FIT = {
-    cover: Gtk.ContentFit.COVER, // fill the screen, cropping (default)
-    contain: Gtk.ContentFit.CONTAIN, // fit whole image, letterboxed
-    fill: Gtk.ContentFit.FILL, // stretch to fill (may distort)
-    center: Gtk.ContentFit.SCALE_DOWN, // natural size, scaled down only
+// Scaling modes → a canonical name. Familiar aliases accepted (zoom/fit/stretch/tiled).
+const MODE_ALIAS = {
+    cover: 'cover', zoom: 'cover', // fill the screen, cropping overflow (default)
+    contain: 'contain', fit: 'contain', // fit the whole image, letterboxed
+    fill: 'fill', stretch: 'fill', // stretch to fill, may distort
+    center: 'center', centered: 'center', // natural size, centered (scaled down only)
+    tile: 'tile', tiled: 'tile', // repeat the image to fill
 };
+function normalizeMode(m) {
+    return MODE_ALIAS[m] || 'cover';
+}
+
+// Non-tile modes map straight to a Gtk.Picture content-fit; 'tile' is handled separately.
+const CONTENT_FIT = {
+    cover: Gtk.ContentFit.COVER,
+    contain: Gtk.ContentFit.CONTAIN,
+    fill: Gtk.ContentFit.FILL,
+    center: Gtk.ContentFit.SCALE_DOWN,
+};
+
+// The image widget for a mode: a tiled DrawingArea, or a Gtk.Picture. Returns null if the
+// image can't be loaded (caller falls back to the solid color).
+function makeImageWidget(path, mode) {
+    if (mode === 'tile') {
+        let pixbuf;
+        try {
+            pixbuf = GdkPixbuf.Pixbuf.new_from_file(path);
+        } catch (e) {
+            logError(e, `the-wallpaper: could not load ${path} for tiling`);
+            return null;
+        }
+        const area = new Gtk.DrawingArea({ hexpand: true, vexpand: true });
+        area.set_draw_func((_a, cr, w, h) => {
+            // Paint the pixbuf as a REPEAT pattern over the whole output → a tiled wall.
+            // furry: draws in user space, so tiles aren't HiDPI-crisp on a 2x output — the
+            // whole component is scale-unaware today; make it scale-aware as one piece.
+            Gdk.cairo_set_source_pixbuf(cr, pixbuf, 0, 0);
+            cr.getSource().setExtend(cairo.Extend.REPEAT);
+            cr.rectangle(0, 0, w, h);
+            cr.fill();
+        });
+        return area;
+    }
+    const picture = new Gtk.Picture({ content_fit: CONTENT_FIT[mode] || Gtk.ContentFit.COVER, can_shrink: true });
+    picture.set_filename(path);
+    return picture;
+}
 
 // A subtle solid background when no image is set, so the desktop isn't bare.
 function installFallbackCss() {
@@ -130,23 +173,23 @@ app.connect('activate', () => {
 function buildAll() {
     const wp = loadWallpaper();
     const theme = resolveTheme(wp);
-    const fit = CONTENT_FIT[wp.mode] || Gtk.ContentFit.COVER;
+    const mode = normalizeMode(wp.mode);
     const display = Gdk.Display.get_default();
     const monitors = display ? display.get_monitors() : null;
     const count = monitors ? monitors.get_n_items() : 0;
     if (count === 0) {
-        buildOne(wp, theme, fit, null, 'default');
+        buildOne(wp, theme, mode, null, 'default');
         return;
     }
     for (let i = 0; i < count; i++) {
         const monitor = monitors.get_item(i);
         const connector = monitor.get_connector() || `monitor-${i}`;
-        buildOne(wp, theme, fit, monitor, connector);
+        buildOne(wp, theme, mode, monitor, connector);
     }
-    log(`the-wallpaper: ${count} monitor(s), theme=${theme}`);
+    log(`the-wallpaper: ${count} monitor(s), theme=${theme}, mode=${mode}`);
 }
 
-function buildOne(wp, theme, fit, monitor, connector) {
+function buildOne(wp, theme, mode, monitor, connector) {
     const win = new Gtk.ApplicationWindow({ application: app });
     LayerShell.init_for_window(win);
     LayerShell.set_namespace(win, `theshell-wallpaper:${connector}`);
@@ -162,15 +205,16 @@ function buildOne(wp, theme, fit, monitor, connector) {
     const base = new Gtk.Box();
     base.add_css_class(theme === 'dark' ? 'wp-dark' : 'wp-light');
     const path = imageFor(wp, connector, theme);
-    if (path && GLib.file_test(path, GLib.FileTest.EXISTS)) {
-        const picture = new Gtk.Picture({ content_fit: fit, can_shrink: true });
-        picture.set_filename(path);
+    const content = path && GLib.file_test(path, GLib.FileTest.EXISTS) ? makeImageWidget(path, mode) : null;
+    if (content) {
         const overlay = new Gtk.Overlay();
         overlay.set_child(base);
-        overlay.add_overlay(picture);
+        overlay.add_overlay(content);
         win.set_child(overlay);
     } else {
-        if (path) log(`the-wallpaper: image not found for '${connector}': ${path}`);
+        if (path && !GLib.file_test(path, GLib.FileTest.EXISTS)) {
+            log(`the-wallpaper: image not found for '${connector}': ${path}`);
+        }
         win.set_child(base);
     }
     win.present();

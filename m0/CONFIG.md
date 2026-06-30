@@ -104,7 +104,7 @@ monitor, behind all windows. Rendered by `the-wallpaper`.
 
 ```jsonc
 "wallpaper": {
-  "mode": "cover",          // cover (fill + crop) / contain (fit, letterboxed) / fill (stretch) / center
+  "mode": "cover",          // zoom·cover (fill+crop) / fit·contain (letterbox) / stretch·fill / center / tile (repeat)
   "theme": "auto",          // auto (follow the system color-scheme) / dark / light
   "default": { "light": "/path/light.jpg", "dark": "/path/dark.jpg" },
   "outputs": {
