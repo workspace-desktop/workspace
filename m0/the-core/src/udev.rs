@@ -507,26 +507,36 @@ fn render_surface(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
             return;
         }
     };
+    // `throttle` is inert here (the scanout closure always matches) — just future-proofing; the
+    // real anti-spin is the vblank-gated queue_frame loop below.
+    let throttle = Some(Duration::from_millis(16));
+
     if frame.is_empty {
-        return; // nothing changed — go idle until the next queue_redraw
+        // Damage-less commit: no flip to queue, but STILL answer committed clients — else a
+        // live bar anchor edit (an anchor change that doesn't repaint) never re-commits and
+        // GTK4's frame clock stays frozen until an input event. A `wl_surface.frame` callback
+        // means "now is a good time to draw", NOT "your pixels changed". This is the new fix.
+        for window in space.elements() {
+            window.send_frame(output, now, throttle, |_, _| Some(output.clone()));
+        }
+        for layer in layer_map_for_output(output).layers() {
+            layer.send_frame(output, now, throttle, |_, _| Some(output.clone()));
+        }
+        return; // settled client → no flip → idle (no spin)
     }
     if let Err(e) = surface.compositor.queue_frame(()) {
         tracing::warn!(error = %e, "udev: queue_frame failed");
         return;
     }
     surface.pending = true;
-
-    // Tell clients we drew their frame so they animate. Both windows AND layer surfaces
-    // (the bar) pace their render loop on these.
+    // Damaged frame: answer clients after the flip is queued — unchanged from before, so a
+    // damaged frame sends exactly one callback (no double-send); only the damage-less branch
+    // above is new.
     for window in space.elements() {
-        window.send_frame(output, now, Some(Duration::ZERO), |_, _| {
-            Some(output.clone())
-        });
+        window.send_frame(output, now, throttle, |_, _| Some(output.clone()));
     }
     for layer in layer_map_for_output(output).layers() {
-        layer.send_frame(output, now, Some(Duration::ZERO), |_, _| {
-            Some(output.clone())
-        });
+        layer.send_frame(output, now, throttle, |_, _| Some(output.clone()));
     }
 }
 

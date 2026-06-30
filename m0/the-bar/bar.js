@@ -12,6 +12,7 @@
 //   WAYLAND_DISPLAY=wayland-1 GDK_BACKEND=wayland gjs -m bar.js
 
 import Gtk from 'gi://Gtk?version=4.0';
+import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import LayerShell from 'gi://Gtk4LayerShell';
@@ -121,7 +122,6 @@ app.connect('activate', () => {
     // signature guard skips a redundant re-commit (e.g. the watcher firing after the editor
     // already applied the same change) so an open popover isn't disturbed by a no-op configure.
     let _lastSig = null;
-    let _pumping = false; // re-entrancy guard for the main-loop flush below
     function reconcileSurface(cfg) {
         const sig = JSON.stringify([cfg.edge, cfg.length, cfg.align, cfg.exclusive, cfg.size, cfg.layer, cfg.margin, cfg.keyboard]);
         if (sig === _lastSig) return;
@@ -136,24 +136,16 @@ app.connect('activate', () => {
         bar[horiz ? 'margin_end' : 'margin_bottom'] = 8;
         const thick = cfg.size > 0 ? cfg.size : 32;
         bar.set_size_request(horiz ? -1 : thick, horiz ? thick : -1);
-        // Force a re-layout + redraw, then PUMP the main loop so the queued GTK relayout and
-        // the gtk4-layer-shell commit happen NOW. Otherwise the new anchors/size only apply on
-        // the next main-loop iteration (a stray input event) — which is exactly why, when
-        // editing live, the bar wouldn't move until you clicked again. Pumping mimics that
-        // click's event so a single edit applies immediately. Bounded so it can never spin.
+        // Request a relayout + the next frame-clock paint, so GDK commits the queued
+        // gtk4-layer-shell state promptly. (The actual fix is compositor-side: the-core now
+        // sends frame callbacks on damage-less frames, which is what unfreezes GDK's frame clock
+        // so a live anchor change re-commits without needing a stray input event. No main-loop
+        // pumping — that was fighting the wrong layer.)
         win.queue_resize();
         win.queue_draw();
-        if (!_pumping) {
-            _pumping = true;
-            try {
-                // A callback dispatched here (D-Bus / timer / file-monitor) could throw; reset
-                // the guard in finally so it can never get stuck and disable future pumps.
-                const mainCtx = GLib.MainContext.default();
-                for (let i = 0; i < 50 && mainCtx.pending(); i++) mainCtx.iteration(false);
-            } finally {
-                _pumping = false;
-            }
-        }
+        const surface = win.get_surface();
+        const clock = surface && surface.get_frame_clock();
+        if (clock) clock.request_phase(Gdk.FrameClockPhase.LAYOUT | Gdk.FrameClockPhase.PAINT);
     }
 
     // Re-read the config and apply it. A surface-only change reconciles live; anything that
