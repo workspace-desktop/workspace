@@ -374,7 +374,10 @@ function buildOne(wp, theme, mode, monitor, connector) {
     }
     win.set_child(child);
     // Right-click the desktop → a context menu (Edit Wallpaper… launches the settings GUI).
-    attachDesktopMenu(child, SETTINGS_PATH);
+    // Pass the settings path only if it exists, so a missing settings.js greys the item out
+    // instead of offering a click that silently fails.
+    const settings = GLib.file_test(SETTINGS_PATH, GLib.FileTest.EXISTS) ? SETTINGS_PATH : null;
+    attachDesktopMenu(child, settings);
     win.present();
     _windows.push(win);
 }
