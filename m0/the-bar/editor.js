@@ -28,11 +28,10 @@ const POSITION = {
 export function attachEditor(barWidget, getBarCfg, applyEdit) {
     const popover = new Gtk.Popover();
     popover.set_parent(barWidget);
-    // NON-grabbing on purpose: an autohide popover grabs the seat to close on click-outside,
-    // and while that grab is held the compositor won't re-arrange the bar surface — so edits
-    // wouldn't apply until you clicked out. Without the grab, edits apply live while it's
-    // open; right-click the bar again to close it.
-    popover.set_autohide(false);
+    // Autohide (modal): clicking outside or Escape closes it. The catch is its seat grab
+    // defers the bar-surface re-arrange until the popover closes — so each edit CLOSES the
+    // editor, which flushes the change instantly. Right-click the bar to open it again.
+    popover.set_autohide(true);
 
     // Rebuild the popover contents from the current config (after an edit + on each open) so
     // the highlighted "current" values and the open direction stay correct.
@@ -71,23 +70,17 @@ export function attachEditor(barWidget, getBarCfg, applyEdit) {
         popover.set_child(box);
     }
 
-    // Apply an edit, then rebuild so the popover reflects the new state — it stays open and
-    // applies LIVE (no grab to defer the surface change), so you can tweak several in a row.
+    // Close the editor, which releases the grab + lets the bar surface re-arrange — so the
+    // edit applies immediately. Right-click the bar to reopen for the next tweak.
     function choose(changes) {
+        popover.popdown();
         applyEdit(changes);
-        rebuild();
-        if (!popover.is_visible()) popover.popup(); // idempotent guard
     }
 
-    // Right-click the bar toggles the editor (since it doesn't auto-close on click-outside).
     const click = new Gtk.GestureClick({ button: 3 }); // secondary
     click.connect('pressed', () => {
-        if (popover.is_visible()) {
-            popover.popdown();
-        } else {
-            rebuild();
-            popover.popup();
-        }
+        rebuild();
+        popover.popup();
     });
     barWidget.add_controller(click);
 
