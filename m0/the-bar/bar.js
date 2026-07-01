@@ -262,10 +262,9 @@ app.connect('activate', () => {
 // A subtle resize-handle strip, brighter on hover. Added once (activate runs once per app).
 function installHandleCss() {
     const css = new Gtk.CssProvider();
-    css.load_from_data(
+    css.load_from_string(
         '.bar-resize-handle { background-color: rgba(120,140,255,0.35); }' +
-            '.bar-resize-handle:hover { background-color: rgba(120,140,255,0.7); }',
-        -1
+            '.bar-resize-handle:hover { background-color: rgba(120,140,255,0.7); }'
     );
     const display = Gdk.Display.get_default();
     if (display) {
