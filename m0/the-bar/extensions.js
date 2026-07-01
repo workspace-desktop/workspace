@@ -83,6 +83,20 @@ export class ExtensionHost {
         this._names = new Map(); // uuid -> friendly name, kept after teardown so a HIDDEN ext still
         // shows its name (not the raw uuid) in the editor's "+ Add extension" palette.
         this._loading = new Set(); // uuids with a re-enable load in flight (coalesce duplicates)
+        // Fired after any mount/unmount of host content (extension widgets), INCLUDING the
+        // async ones a reconcile-time caller can't see complete (a re-enable mounts only
+        // after its dynamic import resolves). bar.js wires the in-bar editor's marker
+        // re-sync here. Throws are contained — a chrome hiccup must never break a load.
+        this.onContentChanged = null;
+    }
+
+    _notifyContentChanged() {
+        if (!this.onContentChanged) return;
+        try {
+            this.onContentChanged();
+        } catch (e) {
+            logError(e, '[bar/host] onContentChanged threw');
+        }
     }
 
     start() {
@@ -324,6 +338,7 @@ export class ExtensionHost {
         });
         this._byDir.set(dir, uuid);
         log(`[bar/host] ${existing ? 'reloaded' : 'loaded'} ${uuid}`);
+        this._notifyContentChanged();
     }
 
     // --- extension placement (per-uuid additive overrides from items[]) --------------
@@ -430,6 +445,48 @@ export class ExtensionHost {
         return out;
     }
 
+    // --- in-bar editing support (inbar.js) --------------------------------------------
+
+    // The slot's mounted content in VISUAL order, as config-item references: an extension
+    // by uuid, a spacer by its index among items[]'s spacer-type entries (setSpacers mounts
+    // spacers in items[] array order, so the nth mounted spacer IS the nth spacer item —
+    // stable without ids). Foreign children (the in-bar editor's insertion markers) are
+    // skipped: they're in neither map.
+    slotSequence(slot) {
+        const box = this._slots[slot];
+        const out = [];
+        if (!box) return out;
+        const spacerIndex = new Map(this._spacers.map((s, i) => [s.widget, i]));
+        const uuidOf = new Map([...this._exts].map(([uuid, e]) => [e.widget, uuid]));
+        for (let c = box.get_first_child(); c; c = c.get_next_sibling()) {
+            if (uuidOf.has(c)) out.push({ kind: 'extension', uuid: uuidOf.get(c) });
+            else if (spacerIndex.has(c)) out.push({ kind: 'spacer', spacerIndex: spacerIndex.get(c) });
+        }
+        return out;
+    }
+
+    // Identify the mounted item a widget belongs to (any descendant — e.g. a label deep in
+    // an extension's own tree). Walks up to the direct child of a slot box, then matches it
+    // against the mounted extensions/spacers. Null for anything else (bar background, slot
+    // padding, insertion markers, popover content).
+    identify(w) {
+        let c = w;
+        let slot = null;
+        while (c) {
+            const p = c.get_parent();
+            slot = p ? POSITIONS.find((k) => this._slots[k] === p) : null;
+            if (slot) break;
+            c = p;
+        }
+        if (!c || !slot) return null;
+        for (const [uuid, e] of this._exts) {
+            if (e.widget === c) return { kind: 'extension', uuid, slot };
+        }
+        const i = this._spacers.findIndex((s) => s.widget === c);
+        if (i >= 0) return { kind: 'spacer', spacerIndex: i, slot };
+        return null;
+    }
+
     // --- spacers (config-only empty flex/space, interleaved with extensions) ---------
     //
     // A spacer is NOT an extension — it mounts no code, just an empty Gtk.Box that either
@@ -520,6 +577,7 @@ export class ExtensionHost {
         if (!keepMonitor && e.monitor) e.monitor.cancel();
         this._exts.delete(uuid);
         this._byDir.delete(e.dir);
+        this._notifyContentChanged();
     }
 
     // --- the context handed to each extension (fresh per (re)load) ------------------
