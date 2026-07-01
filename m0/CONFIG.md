@@ -109,8 +109,11 @@ Every item has a `type`, defaulting to `"extension"` (the shape above).
 its manifest slot/order UNLESS an item overrides it — so an absent `items`, a partial `items`,
 or a spacer-only `items` never hides or moves an unlisted extension (an absent config reproduces
 today's bar exactly). An item just tweaks one extension: `slot`/`order` **move/reorder** it,
-`enabled:false` **removes** it. Right-click the bar → the **Extensions** section to add / remove /
-move / reorder live (no restart), plus **+ Add extension** to bring a removed one back.
+`enabled:false` **removes** it. Right-click the bar background → the **Extensions** section to
+add / remove / move / reorder live (no restart), plus **+ Add extension** to bring a removed one
+back. You can also edit **directly on the bar**: right-click any item for its context menu
+(move / nudge / remove), and while the editor is open every gap shows a **+** insertion point
+that adds a removed extension or a spacer exactly there.
 
 ### Spacers
 

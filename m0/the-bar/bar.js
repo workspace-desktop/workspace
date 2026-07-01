@@ -22,6 +22,7 @@ import { ExtensionHost } from './extensions.js';
 import { loadConfig, resolveConfigPath, ensureUserConfig, writeBarEdit, resolveBar } from './config.js';
 import { applyLayerShell, updateLayerShell } from './surface.js';
 import { attachEditor } from './editor.js';
+import { attachInbar } from './inbar.js';
 
 // the-bar's own dir, so config.js can resolve the in-tree default regardless of CWD.
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
@@ -167,6 +168,9 @@ app.connect('activate', () => {
     // Spacers depend on items + orientation, NOT the surface sig below (which omits items). Track
     // them separately so a spacer-only preview still re-lays-out even when the surface is unchanged.
     let _lastItemsSig = JSON.stringify([barCfg.items || null, horizontal]);
+    // Late-bound: re-seats the in-bar insertion points after a placement change (attachInbar
+    // exists only after reconcileSurface is defined; a no-op until then).
+    let inbarSync = () => {};
     function reconcileSurface(cfg) {
         // Orientation follows the edge (top/bottom = horizontal); derive it without the full
         // surface update so spacers re-apply even when the surface early-returns.
@@ -176,6 +180,7 @@ app.connect('activate', () => {
             _lastItemsSig = itemsSig;
             host.applyPlacement(cfg.items || []); // extension add/remove/move/reorder (live)
             host.setSpacers(cfg.items || [], horiz0);
+            inbarSync(); // markers back into the (possibly re-mounted) gaps
         }
         // mode + x/y/width/height are in the sig so a free-mode move/resize (which leaves
         // edge/size/margin untouched) still re-commits instead of hitting the early-return.
@@ -253,12 +258,12 @@ app.connect('activate', () => {
         }
     }
 
-    // Right-click the bar → an in-place editor with a LIVE preview + Save/Discard.
+    // Right-click the bar background → an in-place editor with a LIVE preview + Save/Discard.
     //  - preview: re-arrange the bar to (raw + pending) WITHOUT writing the config
     //  - commit:  persist `pending` to the user config (never the in-tree default)
     //  - discard: reconcile back to the on-disk config (reverts the preview)
     const writeTarget = ensureUserConfig(SELF_DIR);
-    attachEditor(overlay, () => barCfg, {
+    const editor = attachEditor(overlay, () => barCfg, {
         preview: (pending) => {
             const resolved = resolveBar({ ...loadRawBar(barCfg.id), ...pending });
             if (resolved) reconcileSurface(resolved);
@@ -286,6 +291,29 @@ app.connect('activate', () => {
         listExtensions: () => host.listExtensions(),
     }, { handle });
 
+    // In-bar editing chrome: "+" insertion points in the gaps while the editor is open, and
+    // a right-click context menu on every mounted item (any time). Editor open → edits merge
+    // into its pending preview (one Save/Discard); closed → they commit straight to the user
+    // config, same failure handling as the editor's Save.
+    const inbar = attachInbar({
+        overlay,
+        slots,
+        host,
+        getBarCfg: () => barCfg,
+        editor,
+        commitItems: (items) => {
+            if (!writeTarget || !writeBarEdit(writeTarget, barCfg.id, { items })) {
+                log('the-bar: could not write item edit; change not persisted');
+                return;
+            }
+            reconcileFromDisk();
+        },
+    });
+    inbarSync = () => inbar.sync();
+    // Edit mode toggles the insertion points (markers exist only while the popover shows).
+    editor.popover.connect('show', () => inbar.sync());
+    editor.popover.connect('closed', () => inbar.sync());
+
     watchConfig(() => reconcileFromDisk());
 });
 
@@ -300,12 +328,15 @@ function freeSizeRequest(cfg, horiz, thick) {
     return [w, h];
 }
 
-// A subtle resize-handle strip, brighter on hover. Added once (activate runs once per app).
+// A subtle resize-handle strip, brighter on hover, plus the in-bar insertion "+" markers
+// (quiet until hovered, then blue). Added once (activate runs once per app).
 function installHandleCss() {
     const css = new Gtk.CssProvider();
     css.load_from_string(
         '.bar-resize-handle { background-color: rgba(120,140,255,0.35); }' +
-            '.bar-resize-handle:hover { background-color: rgba(120,140,255,0.7); }'
+            '.bar-resize-handle:hover { background-color: rgba(120,140,255,0.7); }' +
+            '.bar-insert-point { padding: 0 2px; min-width: 14px; min-height: 14px; font-size: 11px; color: rgba(120,140,255,0.8); background-color: rgba(120,140,255,0.10); border-radius: 4px; }' +
+            '.bar-insert-point:hover { color: #ffffff; background-color: rgba(80,110,255,0.95); }'
     );
     const display = Gdk.Display.get_default();
     if (display) {

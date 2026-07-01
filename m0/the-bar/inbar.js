@@ -1,0 +1,287 @@
+// In-bar editing chrome — the bar itself is an editor:
+//
+//  - INSERTION POINTS: while the popup editor is open (edit mode), a small "+" sits in
+//    every gap of every slot (ends included); it lights up blue on hover and opens a picker
+//    of addable things (removed extensions + a spacer) that inserts EXACTLY there.
+//  - ITEM CONTEXT MENU: right-click any mounted extension or spacer (edit mode or not) for
+//    a per-item menu: move to another slot, nudge earlier/later, spacer grow/size, remove.
+//
+// Edits route through the SAME channel as the popup editor: while it's open they merge into
+// its pending preview (one Save/Discard covers both editors); while it's closed a context-
+// menu edit commits straight to the user config — item edits are small and individually
+// reversible (re-add from the "+" picker), unlike the popup's riskier surface geometry.
+//
+// The right-click router CLAIMS the press when it lands on a mounted item, which also means
+// extensions can't see right-clicks of their own — fine today (none use button 3), revisit
+// if one ever needs it.
+
+import Gtk from 'gi://Gtk?version=4.0';
+import Gdk from 'gi://Gdk?version=4.0';
+
+import {
+    insertAt,
+    reorderSeq,
+    removeSpacer,
+    patchSpacer,
+    extHide,
+    extMoveToSlot,
+} from './items.js';
+import { makeTitle, makeChoiceRow } from './editor.js';
+
+// Fixed-spacer stepper bounds — the same range the popup editor offers.
+const SPACER_MIN = 8;
+const SPACER_MAX = 512;
+const SPACER_STEP = 8;
+
+// Open popovers AWAY from the bar's edge (top bar → open downward, …).
+const POSITION = {
+    top: Gtk.PositionType.BOTTOM,
+    bottom: Gtk.PositionType.TOP,
+    left: Gtk.PositionType.RIGHT,
+    right: Gtk.PositionType.LEFT,
+};
+
+// `overlay` = the Gtk.Overlay wrapping the bar (right-click target + popover parent).
+// `slots` = the { start, center, end } boxes; `host` = the ExtensionHost (identify /
+// slotSequence / listExtensions). `editor` = attachEditor's handle. `commitItems(items)`
+// persists an items[] edit when the editor is closed. Returns { sync } — call it whenever
+// the mounted content changes so the insertion points re-seat around it.
+export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitItems }) {
+    const edge = () => getBarCfg().edge || 'top';
+    // The items[] baseline for a transform: the editor's previewed state while it's open
+    // (so in-bar edits stack with unsaved popup edits), the saved config otherwise.
+    const currentItems = () => {
+        const c = editor.isOpen() ? editor.current() : getBarCfg();
+        return (c.items || []).slice();
+    };
+    const apply = (items) => {
+        if (editor.isOpen()) editor.setItems(items);
+        else commitItems(items);
+    };
+
+    // --- right-click router (capture phase, ahead of the popup editor's bubble gesture) --
+    // On a mounted item → claim + open its context menu; anywhere else (bar background,
+    // insertion markers, the popup's own content) → deny, releasing the sequence to the
+    // popup editor's open/close gesture.
+    const rclick = new Gtk.GestureClick({
+        button: 3,
+        propagation_phase: Gtk.PropagationPhase.CAPTURE,
+    });
+    rclick.connect('pressed', (_g, _n, x, y) => {
+        const picked = overlay.pick(x, y, Gtk.PickFlags.DEFAULT);
+        const hit = picked ? host.identify(picked) : null;
+        if (!hit) {
+            rclick.set_state(Gtk.EventSequenceState.DENIED);
+            return;
+        }
+        rclick.set_state(Gtk.EventSequenceState.CLAIMED);
+        openItemMenu(hit, x, y);
+    });
+    overlay.add_controller(rclick);
+
+    // A transient, self-releasing popover pointing at (x, y) in overlay coords: autohide
+    // (click-outside closes) + unparent on close so repeated opens don't leak parented
+    // popovers — the same pattern as the popup editor's palette. Parented to the OVERLAY,
+    // never to a widget an edit might unmount from under it.
+    function transientPopover(x, y) {
+        const pop = new Gtk.Popover();
+        pop.set_parent(overlay);
+        pop.set_autohide(true);
+        pop.set_position(POSITION[edge()] ?? Gtk.PositionType.BOTTOM);
+        pop.set_pointing_to(new Gdk.Rectangle({ x: Math.round(x), y: Math.round(y), width: 1, height: 1 }));
+        pop.connect('closed', () => pop.unparent());
+        return pop;
+    }
+
+    function openItemMenu(hit, x, y) {
+        let pop = null;
+        const close = () => pop && pop.popdown();
+        const box = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 6,
+            margin_top: 8,
+            margin_bottom: 8,
+            margin_start: 8,
+            margin_end: 8,
+        });
+        const ok = hit.kind === 'extension' ? buildExtMenu(box, close, hit) : buildSpacerMenu(box, close, hit);
+        if (!ok) return; // item vanished between click and menu — nothing to edit
+        pop = transientPopover(x, y);
+        pop.set_child(box);
+        pop.popup();
+    }
+
+    // Per-extension menu. Every action re-reads the LIVE state (catalog + items + sequence)
+    // at click time — the menu can outlive several nudges without going stale.
+    function buildExtMenu(box, close, hit) {
+        const e = host.listExtensions().find((c) => c.uuid === hit.uuid);
+        if (!e) return false;
+        box.append(makeTitle(e.name));
+
+        box.append(
+            makeChoiceRow([['Start', 'start'], ['Center', 'center'], ['End', 'end']], e.currentSlot, (slot) => {
+                const cat = host.listExtensions();
+                const now = cat.find((c) => c.uuid === hit.uuid);
+                const items = now && extMoveToSlot(currentItems(), cat, now, slot);
+                if (items) apply(items);
+                close();
+            })
+        );
+
+        // Nudge one step within the slot — through the MIXED sequence, so an extension
+        // steps over an adjacent spacer instead of teleporting past it.
+        const horiz = edge() === 'top' || edge() === 'bottom';
+        const nudgeRow = new Gtk.Box({ spacing: 6, homogeneous: true });
+        const mkNudge = (label, dir, tip) => {
+            const b = new Gtk.Button({ label });
+            b.set_tooltip_text(tip);
+            b.connect('clicked', () => {
+                const now = host.listExtensions().find((c) => c.uuid === hit.uuid);
+                if (!now) return close();
+                const seq = host.slotSequence(now.currentSlot);
+                const from = seq.findIndex((s) => s.kind === 'extension' && s.uuid === hit.uuid);
+                const items = from >= 0 && reorderSeq(currentItems(), seq, now.currentSlot, from, dir);
+                if (items) apply(items);
+            });
+            return b;
+        };
+        nudgeRow.append(mkNudge(horiz ? '◀' : '▲', -1, 'Move earlier in slot'));
+        nudgeRow.append(mkNudge(horiz ? '▶' : '▼', +1, 'Move later in slot'));
+        box.append(nudgeRow);
+
+        const rm = new Gtk.Button({ label: 'Remove from bar' });
+        rm.add_css_class('destructive-action');
+        rm.connect('clicked', () => {
+            const now = host.listExtensions().find((c) => c.uuid === hit.uuid);
+            if (now) apply(extHide(currentItems(), now));
+            close();
+        });
+        box.append(rm);
+        return true;
+    }
+
+    // Per-spacer menu: grow/fixed (+ size steppers when fixed) and remove. spacerIndex is
+    // stable across patches (array order never changes), so live re-reads stay valid.
+    function buildSpacerMenu(box, close, hit) {
+        const nthSpacer = (items) => items.filter((it) => it && it.type === 'spacer')[hit.spacerIndex];
+        const sp = nthSpacer(currentItems());
+        if (!sp) return false;
+        box.append(makeTitle('Spacer'));
+
+        box.append(
+            makeChoiceRow([['Grow', true], ['Fixed', false]], sp.grow !== false, (grow) => {
+                apply(patchSpacer(currentItems(), hit.spacerIndex, { grow }));
+                close(); // reopen for the size steppers — keeps this menu's content static
+            })
+        );
+
+        if (sp.grow === false) {
+            const row = new Gtk.Box({ spacing: 6 });
+            const minus = new Gtk.Button({ label: '−' });
+            const plus = new Gtk.Button({ label: '+' });
+            const val = new Gtk.Label({ label: `${sp.size > 0 ? sp.size : 32}px`, width_chars: 5 });
+            const step = (d) => {
+                const cur = nthSpacer(currentItems());
+                if (!cur) return close();
+                const base = cur.size > 0 ? cur.size : 32;
+                const size = Math.max(SPACER_MIN, Math.min(SPACER_MAX, base + d));
+                apply(patchSpacer(currentItems(), hit.spacerIndex, { size }));
+                val.set_label(`${size}px`);
+            };
+            minus.connect('clicked', () => step(-SPACER_STEP));
+            plus.connect('clicked', () => step(+SPACER_STEP));
+            row.append(minus);
+            row.append(val);
+            row.append(plus);
+            box.append(row);
+        }
+
+        const rm = new Gtk.Button({ label: 'Remove' });
+        rm.add_css_class('destructive-action');
+        rm.connect('clicked', () => {
+            apply(removeSpacer(currentItems(), hit.spacerIndex));
+            close();
+        });
+        box.append(rm);
+        return true;
+    }
+
+    // --- insertion points (edit mode only) ----------------------------------------------
+
+    let markers = []; // [{ widget, box }] — the "+" buttons currently seated in the slots
+
+    function clearMarkers() {
+        for (const m of markers) {
+            try {
+                m.box.remove(m.widget);
+            } catch (e) {
+                // slot may be mid-rebuild; the widget is gone either way
+            }
+        }
+        markers = [];
+    }
+
+    // Re-seat the insertion points around the CURRENT slot content: one "+" before
+    // everything, one after each child. Runs on editor open/close and after every placement
+    // reconcile while the editor is open. (A hot extension reload while the editor sits
+    // open can leave a marker one position off until the next edit re-syncs — harmless.)
+    function sync() {
+        clearMarkers();
+        if (!editor.isOpen()) return;
+        for (const slot of ['start', 'center', 'end']) {
+            const box = slots[slot];
+            if (!box) continue;
+            const kids = [];
+            for (let c = box.get_first_child(); c; c = c.get_next_sibling()) kids.push(c);
+            const lead = makeMarker(slot, 0);
+            box.prepend(lead);
+            markers.push({ widget: lead, box });
+            kids.forEach((kid, i) => {
+                const m = makeMarker(slot, i + 1);
+                box.insert_child_after(m, kid);
+                markers.push({ widget: m, box });
+            });
+        }
+    }
+
+    // `at` = the insertion position among the slot's content at sync time; slotSequence is
+    // re-read at click time so the indices line up with the same content snapshot.
+    function makeMarker(slot, at) {
+        const b = new Gtk.Button({ label: '+' });
+        b.add_css_class('flat');
+        b.add_css_class('bar-insert-point');
+        b.set_tooltip_text('Add here');
+        b.connect('clicked', () => openInsertPicker(b, slot, at));
+        return b;
+    }
+
+    // The "+" picker: every removed extension + a spacer, inserted at exactly this gap.
+    function openInsertPicker(btn, slot, at) {
+        const [ok, bx, by] = btn.translate_coordinates(overlay, btn.get_width() / 2, btn.get_height() / 2);
+        const pop = transientPopover(ok ? bx : 0, ok ? by : 0);
+        const list = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 2,
+            margin_top: 6,
+            margin_bottom: 6,
+            margin_start: 6,
+            margin_end: 6,
+        });
+        const add = (label, item) => {
+            const b = new Gtk.Button({ label });
+            b.connect('clicked', () => {
+                pop.popdown();
+                apply(insertAt(currentItems(), host.slotSequence(slot), slot, at, item));
+            });
+            list.append(b);
+        };
+        for (const e of host.listExtensions().filter((x) => !x.enabled)) {
+            add(e.name, { type: 'extension', uuid: e.uuid });
+        }
+        add('Spacer', { type: 'spacer', grow: true, size: 32 });
+        pop.set_child(list);
+        pop.popup();
+    }
+
+    return { sync };
+}

@@ -430,6 +430,48 @@ export class ExtensionHost {
         return out;
     }
 
+    // --- in-bar editing support (inbar.js) --------------------------------------------
+
+    // The slot's mounted content in VISUAL order, as config-item references: an extension
+    // by uuid, a spacer by its index among items[]'s spacer-type entries (setSpacers mounts
+    // spacers in items[] array order, so the nth mounted spacer IS the nth spacer item —
+    // stable without ids). Foreign children (the in-bar editor's insertion markers) are
+    // skipped: they're in neither map.
+    slotSequence(slot) {
+        const box = this._slots[slot];
+        const out = [];
+        if (!box) return out;
+        const spacerIndex = new Map(this._spacers.map((s, i) => [s.widget, i]));
+        const uuidOf = new Map([...this._exts].map(([uuid, e]) => [e.widget, uuid]));
+        for (let c = box.get_first_child(); c; c = c.get_next_sibling()) {
+            if (uuidOf.has(c)) out.push({ kind: 'extension', uuid: uuidOf.get(c) });
+            else if (spacerIndex.has(c)) out.push({ kind: 'spacer', spacerIndex: spacerIndex.get(c) });
+        }
+        return out;
+    }
+
+    // Identify the mounted item a widget belongs to (any descendant — e.g. a label deep in
+    // an extension's own tree). Walks up to the direct child of a slot box, then matches it
+    // against the mounted extensions/spacers. Null for anything else (bar background, slot
+    // padding, insertion markers, popover content).
+    identify(w) {
+        let c = w;
+        let slot = null;
+        while (c) {
+            const p = c.get_parent();
+            slot = p ? ['start', 'center', 'end'].find((k) => this._slots[k] === p) : null;
+            if (slot) break;
+            c = p;
+        }
+        if (!c || !slot) return null;
+        for (const [uuid, e] of this._exts) {
+            if (e.widget === c) return { kind: 'extension', uuid, slot };
+        }
+        const i = this._spacers.findIndex((s) => s.widget === c);
+        if (i >= 0) return { kind: 'spacer', spacerIndex: i, slot };
+        return null;
+    }
+
     // --- spacers (config-only empty flex/space, interleaved with extensions) ---------
     //
     // A spacer is NOT an extension — it mounts no code, just an empty Gtk.Box that either

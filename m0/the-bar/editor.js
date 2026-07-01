@@ -1,14 +1,18 @@
-// Bar editor — right-click a bar to edit its edge / mode / thickness with a LIVE PREVIEW:
-// every click re-arranges the bar immediately (not saved), and you commit with Save or revert
-// with Discard. The popover is non-grabbing so the bar surface can re-arrange while it's open
-// (an autohide/modal popover's seat grab would defer the re-arrange until it closed). It stays
-// open until you Save or Discard; right-clicking the bar again discards + closes.
+// Bar editor — right-click the bar BACKGROUND to edit its edge / mode / thickness with a
+// LIVE PREVIEW: every click re-arranges the bar immediately (not saved), and you commit with
+// Save or revert with Discard. (A right-click ON a mounted item is claimed first by the
+// in-bar chrome — inbar.js — and opens that item's context menu instead.) The popover is
+// non-grabbing so the bar surface can re-arrange while it's open (an autohide/modal popover's
+// seat grab would defer the re-arrange until it closed). It stays open until you Save or
+// Discard; right-clicking the bar background again discards + closes.
 //
 // Anti-footgun: only safe, constrained choices (fixed edge/mode sets, thickness clamped), the
 // current value highlighted, and an explicit Save/Discard so a misclick is never permanent.
 
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
+
+import { extHide, extShow, extMoveToSlot, extReorder } from './items.js';
 
 const MIN_SIZE = 16;
 const MAX_SIZE = 96;
@@ -40,6 +44,8 @@ const POSITION = {
 //   preview — re-arrange the bar to (original + pending) WITHOUT saving (live preview)
 //   commit  — persist `pending` to the config
 //   discard — revert the bar to the saved config
+// Returns a handle for the in-bar chrome (inbar.js): { popover, isOpen, current, setItems }
+// — so in-bar edits merge into the same pending preview while the editor is open.
 export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
     const popover = new Gtk.Popover();
     popover.set_parent(barWidget);
@@ -338,10 +344,15 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
     });
     barWidget.add_controller(move);
 
-    return popover;
+    return {
+        popover,
+        isOpen: () => popover.is_visible(),
+        current: cur,
+        setItems: (items) => set({ items }),
+    };
 }
 
-function makeTitle(text) {
+export function makeTitle(text) {
     const l = new Gtk.Label({ label: text, xalign: 0, margin_bottom: 2 });
     l.add_css_class('heading');
     return l;
@@ -372,46 +383,18 @@ function appendExtensions(box, c, actions, set) {
     box.append(makeHeading('Extensions'));
     const items0 = (c.items || []).slice();
 
-    // Upsert an extension override by uuid (preserve its other fields + all spacers/other items).
-    const upsertExt = (items, uuid, changes) => {
-        let found = false;
-        const next = items.map((it) => {
-            if (it && it.type !== 'spacer' && it.uuid === uuid) {
-                found = true;
-                return { ...it, type: 'extension', uuid, ...changes };
-            }
-            return it;
-        });
-        if (!found) next.push({ type: 'extension', uuid, ...changes });
-        return next;
-    };
-    const inSlot = (slot) =>
-        catalog
-            .filter((x) => x.enabled && x.currentSlot === slot)
-            .sort((a, b) => (a.currentOrder ?? 0) - (b.currentOrder ?? 0));
+    // The transforms live in items.js (shared with the in-bar chrome); a null return is a
+    // no-op (already there / can't move) and must not dirty the pending state.
     const moveToSlot = (e, slot) => {
-        if (slot === e.currentSlot) return;
-        const maxO = inSlot(slot).reduce((m, x) => Math.max(m, x.currentOrder ?? 0), 0);
-        set({ items: upsertExt(items0, e.uuid, { slot, order: maxO + 10 }) });
+        const items = extMoveToSlot(items0, catalog, e, slot);
+        if (items) set({ items });
     };
     const reorder = (e, dir) => {
-        const sibs = inSlot(e.currentSlot);
-        const i = sibs.findIndex((x) => x.uuid === e.uuid);
-        const j = i + dir;
-        if (i < 0 || j < 0 || j >= sibs.length) return;
-        [sibs[i], sibs[j]] = [sibs[j], sibs[i]];
-        // Materialize explicit orders for just this slot so the swap is unambiguous. This pins the
-        // order of the other extensions in the SAME slot too (they become explicit items on Save) —
-        // intended: you're deliberately arranging that slot. Other slots + spacers are untouched.
-        let items = items0;
-        sibs.forEach((x, idx) => {
-            items = upsertExt(items, x.uuid, { slot: e.currentSlot, order: (idx + 1) * 10 });
-        });
-        set({ items });
+        const items = extReorder(items0, catalog, e, dir);
+        if (items) set({ items });
     };
-    const hide = (e) =>
-        set({ items: upsertExt(items0, e.uuid, { slot: e.currentSlot, order: e.currentOrder, enabled: false }) });
-    const show = (e) => set({ items: upsertExt(items0, e.uuid, { enabled: true }) });
+    const hide = (e) => set({ items: extHide(items0, e) });
+    const show = (e) => set({ items: extShow(items0, e) });
 
     const shown = catalog
         .filter((e) => e.enabled)
@@ -513,7 +496,7 @@ function monitorGeometry(widget) {
 // A row of buttons; the one matching `current` is highlighted.
 // `options` are either bare strings (label == value) or [label, value] pairs. The button
 // matching `current` (by value) is highlighted.
-function makeChoiceRow(options, current, onChoose) {
+export function makeChoiceRow(options, current, onChoose) {
     const row = new Gtk.Box({ spacing: 4, homogeneous: true });
     for (const opt of options) {
         const [label, value] = Array.isArray(opt) ? opt : [opt, opt];
