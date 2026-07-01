@@ -129,10 +129,17 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
             [['Always', 'always'], ['Auto-hide', 'autohide'], ['Smart-hide', 'dodge'], ['Overview', 'overview']],
             c.reveal || 'always', (reveal) => set({ reveal })));
 
+        // Extensions: which extensions appear on the bar + in which slot. ADDITIVE — an extension
+        // not listed here auto-mounts at its default slot; the "×" writes an enabled:false tombstone
+        // (removes it without forgetting it), "+ Add" brings a removed one back, the slot chooser
+        // moves it, and ▲/▼ reorder within a slot. Read from the host's live palette (listExtensions)
+        // so auto-mounted extensions show too — c.items alone can't see them. All edits funnel
+        // through set({items}) → the live preview.
+        appendExtensions(box, c, actions, set);
+
         // Spacers: empty items that either grow to eat slack or hold a fixed width, so you can
         // spread a slot's widgets out. Each edit rewrites the whole `items` array through the same
-        // live-preview path; extension items ride along (re-resolved to their canonical shape, but
-        // functionally unchanged — they still auto-mount, and an extension change never restarts here).
+        // live-preview path.
         box.append(makeHeading('Spacers'));
         const items = (c.items || []).slice();
         const updateItem = (idx, changes) =>
@@ -344,6 +351,126 @@ function makeHeading(text) {
     const l = new Gtk.Label({ label: text, xalign: 0 });
     l.add_css_class('dim-label');
     return l;
+}
+
+const SLOT_RANK = { start: 0, center: 1, end: 2 };
+
+// The "Extensions" editor section: one row per extension the bar knows about (from the host's
+// live palette), with a slot chooser (move), ▲/▼ (reorder within slot), and × (remove = hide
+// tombstone), plus a "+ Add extension" picker to bring a removed one back. Additive: an unlisted
+// extension auto-mounts, so this never has to enumerate the whole set to avoid losing one. Every
+// edit rewrites items[] through set() → the live preview.
+function appendExtensions(box, c, actions, set) {
+    if (typeof actions.listExtensions !== 'function') return;
+    let catalog;
+    try {
+        catalog = actions.listExtensions() || [];
+    } catch (e) {
+        return; // never let a palette hiccup break the editor
+    }
+    if (!catalog.length) return;
+    box.append(makeHeading('Extensions'));
+    const items0 = (c.items || []).slice();
+
+    // Upsert an extension override by uuid (preserve its other fields + all spacers/other items).
+    const upsertExt = (items, uuid, changes) => {
+        let found = false;
+        const next = items.map((it) => {
+            if (it && it.type !== 'spacer' && it.uuid === uuid) {
+                found = true;
+                return { ...it, type: 'extension', uuid, ...changes };
+            }
+            return it;
+        });
+        if (!found) next.push({ type: 'extension', uuid, ...changes });
+        return next;
+    };
+    const inSlot = (slot) =>
+        catalog
+            .filter((x) => x.enabled && x.currentSlot === slot)
+            .sort((a, b) => (a.currentOrder ?? 0) - (b.currentOrder ?? 0));
+    const moveToSlot = (e, slot) => {
+        if (slot === e.currentSlot) return;
+        const maxO = inSlot(slot).reduce((m, x) => Math.max(m, x.currentOrder ?? 0), 0);
+        set({ items: upsertExt(items0, e.uuid, { slot, order: maxO + 10 }) });
+    };
+    const reorder = (e, dir) => {
+        const sibs = inSlot(e.currentSlot);
+        const i = sibs.findIndex((x) => x.uuid === e.uuid);
+        const j = i + dir;
+        if (i < 0 || j < 0 || j >= sibs.length) return;
+        [sibs[i], sibs[j]] = [sibs[j], sibs[i]];
+        // Materialize explicit orders for just this slot so the swap is unambiguous. This pins the
+        // order of the other extensions in the SAME slot too (they become explicit items on Save) —
+        // intended: you're deliberately arranging that slot. Other slots + spacers are untouched.
+        let items = items0;
+        sibs.forEach((x, idx) => {
+            items = upsertExt(items, x.uuid, { slot: e.currentSlot, order: (idx + 1) * 10 });
+        });
+        set({ items });
+    };
+    const hide = (e) =>
+        set({ items: upsertExt(items0, e.uuid, { slot: e.currentSlot, order: e.currentOrder, enabled: false }) });
+    const show = (e) => set({ items: upsertExt(items0, e.uuid, { enabled: true }) });
+
+    const shown = catalog
+        .filter((e) => e.enabled)
+        .sort((a, b) => SLOT_RANK[a.currentSlot] - SLOT_RANK[b.currentSlot] || (a.currentOrder ?? 0) - (b.currentOrder ?? 0));
+    for (const e of shown) {
+        const row1 = new Gtk.Box({ spacing: 6 });
+        row1.append(new Gtk.Label({ label: e.name, xalign: 0, hexpand: true, max_width_chars: 16, single_line_mode: true }));
+        const rm = new Gtk.Button({ label: '×' });
+        rm.set_tooltip_text('Remove from bar');
+        rm.connect('clicked', () => hide(e));
+        row1.append(rm);
+        box.append(row1);
+
+        const row2 = new Gtk.Box({ spacing: 6 });
+        row2.append(makeChoiceRow([['Start', 'start'], ['Center', 'center'], ['End', 'end']], e.currentSlot, (slot) => moveToSlot(e, slot)));
+        const up = new Gtk.Button({ label: '▲' });
+        const dn = new Gtk.Button({ label: '▼' });
+        up.set_tooltip_text('Move earlier in slot');
+        dn.set_tooltip_text('Move later in slot');
+        up.connect('clicked', () => reorder(e, -1));
+        dn.connect('clicked', () => reorder(e, +1));
+        row2.append(up);
+        row2.append(dn);
+        box.append(row2);
+    }
+
+    // "+ Add extension": bring back a removed (hidden) extension. When nothing's hidden, every
+    // extension is already on the bar, so the button explains that instead of opening an empty list.
+    const hidden = catalog.filter((e) => !e.enabled);
+    const addBtn = new Gtk.Button({ label: '+ Add extension' });
+    addBtn.set_sensitive(hidden.length > 0);
+    if (!hidden.length) addBtn.set_tooltip_text('All extensions are already on the bar');
+    addBtn.connect('clicked', () => {
+        const pop = new Gtk.Popover();
+        pop.set_parent(addBtn);
+        pop.set_autohide(true);
+        // Release the transient picker when it closes (click-outside cancel OR select-then-popdown),
+        // so repeated opens don't leak parented popovers on the button.
+        pop.connect('closed', () => pop.unparent());
+        const list = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 2,
+            margin_top: 6,
+            margin_bottom: 6,
+            margin_start: 6,
+            margin_end: 6,
+        });
+        for (const e of hidden) {
+            const b = new Gtk.Button({ label: e.name });
+            b.connect('clicked', () => {
+                pop.popdown();
+                show(e);
+            });
+            list.append(b);
+        }
+        pop.set_child(list);
+        pop.popup();
+    });
+    box.append(addBtn);
 }
 
 const clampPos = (v) => Math.max(0, Math.min(POS_MAX, Math.round(v)));

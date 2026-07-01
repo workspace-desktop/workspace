@@ -96,14 +96,21 @@ A macOS-style dock = `mode:dock` + `edge:bottom`. The GNOME dash = `mode:dock` +
 
 - `slot` — `start` / `center` / `end` (orientation-relative). Omitted → the extension's
   manifest default `position`.
-- `order` — lower mounts first within a slot.
+- `order` — lower mounts first within a slot. Omitted → the extension's manifest `order`.
+- `enabled` — `false` **removes** the extension from the bar (a tombstone: the entry stays in
+  the file so re-adding restores its placement; the extension's code stops running).
 - `instanceId` — stable per-placement id (defaults to `<bar id>::<uuid>`). Lets the **same
   widget appear on multiple bars** (e.g. a clock on every screen).
 - `settings` — per-instance blob handed to the extension via `ctx.settings`.
 
-Every item has a `type`, defaulting to `"extension"` (the shape above). Omit `items`
-entirely and the bar mounts every discovered extension at its manifest default slot — an
-absent config reproduces today's bar exactly.
+Every item has a `type`, defaulting to `"extension"` (the shape above).
+
+**Extension items are ADDITIVE per-uuid overrides.** Every discovered extension auto-mounts at
+its manifest slot/order UNLESS an item overrides it — so an absent `items`, a partial `items`,
+or a spacer-only `items` never hides or moves an unlisted extension (an absent config reproduces
+today's bar exactly). An item just tweaks one extension: `slot`/`order` **move/reorder** it,
+`enabled:false` **removes** it. Right-click the bar → the **Extensions** section to add / remove /
+move / reorder live (no restart), plus **+ Add extension** to bring a removed one back.
 
 ### Spacers
 

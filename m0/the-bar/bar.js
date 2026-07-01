@@ -117,6 +117,9 @@ app.connect('activate', () => {
     const ws = WorkspacesProxy(Gio.DBus.session, BUS_NAME, WS_PATH);
 
     const host = new ExtensionHost({ slots, core, ws, getBarEdge: () => barCfg.edge });
+    // Seed extension placement overrides BEFORE discovery starts, so an overridden extension
+    // mounts at its target slot the first time (no mount-then-move flash).
+    host.applyPlacement(barCfg.items || []);
     host.start();
     host.setSpacers(barCfg.items || [], horizontal); // layout spacers (empty flex/space items)
 
@@ -170,6 +173,7 @@ app.connect('activate', () => {
         const itemsSig = JSON.stringify([cfg.items || null, horiz0]);
         if (itemsSig !== _lastItemsSig) {
             _lastItemsSig = itemsSig;
+            host.applyPlacement(cfg.items || []); // extension add/remove/move/reorder (live)
             host.setSpacers(cfg.items || [], horiz0);
         }
         // mode + x/y/width/height are in the sig so a free-mode move/resize (which leaves
@@ -206,23 +210,16 @@ app.connect('activate', () => {
         if (clock) clock.request_phase(Gdk.FrameClockPhase.LAYOUT | Gdk.FrameClockPhase.PAINT);
     }
 
-    // Re-read the config and apply it. A surface-only change reconciles live; anything that
-    // needs a rebuild (a different bar selected, the current bar disabled, or its item set
-    // changed) restarts cleanly. (enabled/output aren't live-reconciled yet — they restart.)
+    // Re-read the config and apply it. The whole surface + items[] (extensions AND spacers) now
+    // reconcile LIVE via reconcileSurface → applyPlacement/setSpacers, so only a change that needs
+    // a fresh window restarts: a different bar selected or this bar disabled. (`output`/monitor
+    // selection isn't wired yet — changing it is a no-op until per-output placement lands.)
     function reconcileFromDisk() {
         rawBarCache = null; // config may have changed on disk — drop the cached raw bar
         const next = loadConfig(SELF_DIR);
         const cfg = next.bars.find((b) => b.id === barCfg.id) || next.bars.find((b) => b.enabled) || next.bars[0];
         if (!cfg) return;
-        // Spacers reconcile live (reconcileSurface re-lays them out), so only an EXTENSION-item
-        // change forces a restart — extension mounting still ignores items[] until the live-mount
-        // host lands. Compare with spacers stripped so adding/removing a spacer never restarts.
-        const extItems = (items) => JSON.stringify((items || []).filter((i) => i.type !== 'spacer'));
-        if (
-            cfg.id !== barCfg.id ||
-            !cfg.enabled ||
-            extItems(cfg.items) !== extItems(barCfg.items)
-        ) {
+        if (cfg.id !== barCfg.id || !cfg.enabled) {
             log('the-bar: structure changed; restarting to apply');
             app.quit();
             return;
@@ -283,6 +280,9 @@ app.connect('activate', () => {
             return true;
         },
         discard: () => reconcileFromDisk(),
+        // Editor palette: every extension the bar knows about (mounted, or on-disk but hidden), so
+        // the "+ Add extension" picker + the per-extension rows can see auto-mounted ones too.
+        listExtensions: () => host.listExtensions(),
     }, { handle });
 
     watchConfig(() => reconcileFromDisk());

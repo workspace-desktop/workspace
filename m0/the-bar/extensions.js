@@ -73,6 +73,16 @@ export class ExtensionHost {
         this._wsListeners = new Set();
         this._rootMonitors = [];
         this._spacers = []; // [{widget, slot}] — config-only empty flex/space items
+        // Per-uuid PLACEMENT OVERRIDE from the config items[]. An extension NOT in this map
+        // auto-mounts at its manifest position/order exactly as before (additive — an override
+        // can never hide or displace an unlisted extension). uuid -> {slot|null, order|null, enabled}.
+        this._placement = new Map();
+        // uuid -> winning dir (USER > BUILTIN), kept even for hidden/unloaded exts so the editor
+        // palette can offer them (and re-enable / re-load resolves the right dir).
+        this._knownDirs = new Map();
+        this._names = new Map(); // uuid -> friendly name, kept after teardown so a HIDDEN ext still
+        // shows its name (not the raw uuid) in the editor's "+ Add extension" palette.
+        this._loading = new Set(); // uuids with a re-enable load in flight (coalesce duplicates)
     }
 
     start() {
@@ -231,8 +241,28 @@ export class ExtensionHost {
             return;
         }
 
+        // Trust gate FIRST — so nothing untrusted is recorded in _knownDirs (which the editor
+        // palette offers for re-enable), let alone imported. Cheap stat checks; runs even for a
+        // hidden ext, so a group-writable/foreign dir is never remembered or shown.
         const jsPath = GLib.build_filenamev([dir, 'extension.js']);
         this._assertTrusted(dir, jsPath);
+
+        // Remember the winning dir (USER > BUILTIN) for this uuid — even when hidden/unloaded — so
+        // the editor palette can offer it and re-enable resolves the right dir.
+        const isBuiltin = dir.startsWith(BUILTIN_DIR);
+        const prevKnown = this._knownDirs.get(uuid);
+        if (!(isBuiltin && prevKnown && prevKnown.startsWith(USER_DIR))) {
+            this._knownDirs.set(uuid, dir);
+            this._names.set(uuid, manifest.name); // survives teardown for the palette
+        }
+
+        // Hidden by an override (enabled:false) → never import its code. If it's currently loaded
+        // (a live hide), tear it down. This is the tombstone path: the item stays in items[].
+        const placement = this._placement.get(uuid);
+        if (placement && placement.enabled === false) {
+            if (this._exts.has(uuid)) this._teardown(uuid, /*keepMonitor=*/ false);
+            return;
+        }
 
         // Remember a built-in's dir even if a USER copy shadows it, so deleting the
         // override can restore the built-in without a restart.
@@ -259,12 +289,27 @@ export class ExtensionHost {
             throw e; // old instance untouched → last-good stays mounted
         }
 
+        // A hide (enabled:false) may have landed WHILE we were importing/building (the pre-await
+        // bail only saw the old map). Re-check now: if it's hidden, discard the fresh instance and
+        // tear down any copy a racing hide left mounted — keeping the enabled gate symmetric with
+        // the slot/order reads below (both honor the map as of resume time).
+        const nowP = this._placement.get(uuid);
+        if (nowP && nowP.enabled === false) {
+            ctx._dispose();
+            if (this._exts.has(uuid)) this._teardown(uuid, /*keepMonitor=*/ false);
+            return;
+        }
+
         // New instance built clean — NOW retire the old + mount the new. Reuse the dir
         // monitor ONLY for a same-dir reload; an override from a different dir (USER
         // replacing BUILTIN) must cancel the old monitor and watch the new dir.
         const sameDir = existing?.dir === dir;
         if (this._exts.has(uuid)) this._teardown(uuid, /*keepMonitor=*/ sameDir);
-        this._mountInSlot(manifest.position, manifest.order, widget);
+        // Mount at the placement override (or the manifest default) — so a reload/hot-save always
+        // re-applies the override with no separate re-apply step.
+        const slot = this._desiredSlot(uuid, manifest);
+        const order = this._desiredOrder(uuid, manifest);
+        this._mountInSlot(slot, order, widget);
         const monitor = sameDir ? existing.monitor : this._watchExtensionDir(dir, uuid);
         this._exts.set(uuid, {
             dir,
@@ -274,10 +319,115 @@ export class ExtensionHost {
             ctx,
             widget,
             monitor,
+            mountedSlot: slot, // the slot the widget is ACTUALLY in (may differ from manifest)
             debounce: 0,
         });
         this._byDir.set(dir, uuid);
         log(`[bar/host] ${existing ? 'reloaded' : 'loaded'} ${uuid}`);
+    }
+
+    // --- extension placement (per-uuid additive overrides from items[]) --------------
+    //
+    // items[] can carry an extension override {type:'extension', uuid, slot?, order?, enabled}.
+    // It's ADDITIVE: an extension with NO override auto-mounts at its manifest position/order (as
+    // before), so an absent/partial/spacer-only items[] can never hide or move an unlisted
+    // extension. An override moves an extension (slot/order) or hides it (enabled:false). Every
+    // mount (discovery, hot-reload, re-enable) funnels through _desiredSlot/_desiredOrder, so an
+    // override survives a reload with no separate re-apply.
+
+    // Re-apply the full extension placement from items[]. Idempotent; safe before start() (empty
+    // maps → no-op). Spacers are handled separately by setSpacers (bar.js calls both).
+    applyPlacement(items) {
+        const next = new Map();
+        if (Array.isArray(items)) {
+            for (const it of items) {
+                if (!it || it.type === 'spacer') continue; // spacers owned by setSpacers
+                if (typeof it.uuid !== 'string' || !it.uuid) continue;
+                next.set(it.uuid, {
+                    slot: it.slot ?? null,
+                    order: Number.isInteger(it.order) ? it.order : null,
+                    enabled: it.enabled !== false,
+                });
+            }
+        }
+        const prev = this._placement;
+        this._placement = next; // synchronous swap: in-flight discovery sees the new map
+        // Reconcile the uuids that could have changed placement: currently loaded, plus any with an
+        // old or new override. NOT every _knownDirs uuid — an unlisted, unloaded ext auto-mounts via
+        // discovery on its own, and reconciling it here would re-attempt (and re-throw) a load that
+        // hard-failed its trust check or enable(), on every unrelated items[] edit.
+        const uuids = new Set([...this._exts.keys(), ...prev.keys(), ...next.keys()]);
+        for (const uuid of uuids) this._reconcilePlacement(uuid);
+    }
+
+    // Bring one extension into line with its override: mount/move/hide/re-enable as needed.
+    _reconcilePlacement(uuid) {
+        const p = this._placement.get(uuid);
+        const wantEnabled = p ? p.enabled : true; // UNLISTED → auto-mount (additive)
+        const loaded = this._exts.get(uuid);
+        if (!wantEnabled) {
+            if (loaded) this._teardown(uuid, /*keepMonitor=*/ false);
+            return;
+        }
+        if (!loaded) {
+            // Re-enable a hidden ext: load from its known dir, but coalesce so a burst of
+            // applyPlacement calls (editor preview at motion rate) can't start N concurrent loads.
+            const dir = this._knownDirs.get(uuid);
+            if (dir && !this._loading.has(uuid)) {
+                this._loading.add(uuid);
+                this._loadExtension(dir)
+                    .catch((e) => logError(e, `[bar/host] re-enable ${uuid} failed`))
+                    .finally(() => this._loading.delete(uuid));
+            }
+            return;
+        }
+        this._placeWidget(uuid, loaded);
+    }
+
+    // Move an already-mounted extension widget to its desired slot/order. No-op when already there
+    // (prevents a whole-bar flash). Removes from the ACTUAL parent (post-move), plain remove+mount.
+    _placeWidget(uuid, e) {
+        const slot = this._desiredSlot(uuid, e.manifest);
+        const order = this._desiredOrder(uuid, e.manifest);
+        if (e.mountedSlot === slot && (e.widget._barOrder ?? 0) === order) return;
+        try {
+            this._slots[e.mountedSlot ?? e.manifest.position].remove(e.widget);
+        } catch (err) {
+            // best-effort unmount from wherever it currently is
+        }
+        this._mountInSlot(slot, order, e.widget);
+        e.mountedSlot = slot;
+    }
+
+    _desiredSlot(uuid, manifest) {
+        const p = this._placement.get(uuid);
+        return p && p.slot ? p.slot : manifest.position;
+    }
+
+    _desiredOrder(uuid, manifest) {
+        const p = this._placement.get(uuid);
+        return p && Number.isInteger(p.order) ? p.order : manifest.order;
+    }
+
+    // The editor palette: every extension the bar knows about (loaded, or known-on-disk but hidden/
+    // still-discovering), with its effective placement + shown/hidden state. Reads host state only.
+    listExtensions() {
+        const uuids = new Set([...this._exts.keys(), ...this._knownDirs.keys(), ...this._placement.keys()]);
+        const out = [];
+        for (const uuid of uuids) {
+            const e = this._exts.get(uuid);
+            const p = this._placement.get(uuid);
+            out.push({
+                uuid,
+                name: (e && e.manifest.name) || this._names.get(uuid) || uuid,
+                mounted: this._exts.has(uuid),
+                enabled: p ? p.enabled : true,
+                manifestSlot: e ? e.manifest.position : null,
+                currentSlot: (e && e.mountedSlot) || (p && p.slot) || (e && e.manifest.position) || 'start',
+                currentOrder: (e && (e.widget._barOrder ?? null)) ?? (p && p.order) ?? (e && e.manifest.order) ?? 0,
+            });
+        }
+        return out;
     }
 
     // --- spacers (config-only empty flex/space, interleaved with extensions) ---------
@@ -349,7 +499,9 @@ export class ExtensionHost {
             logError(err, `[bar/ext ${uuid}] disable() threw`);
         }
         try {
-            this._slots[e.manifest.position].remove(e.widget);
+            // Remove from the slot the widget is ACTUALLY in (may have been moved off its manifest
+            // position by a placement override), not the manifest default.
+            this._slots[e.mountedSlot ?? e.manifest.position].remove(e.widget);
         } catch (err) {
             logError(err, `[bar/ext ${uuid}] unmount failed`);
         }
@@ -601,6 +753,14 @@ export class ExtensionHost {
         if (uuid) {
             this._teardown(uuid, /*keepMonitor=*/ false);
             this._restoreBuiltin(uuid, dir);
+        }
+        // Prune any known-dir entry pointing at the removed dir (covers a HIDDEN ext whose _byDir
+        // was already cleared by teardown) so its palette entry doesn't ghost after a live delete.
+        for (const [u, d] of this._knownDirs) {
+            if (d === dir) {
+                this._knownDirs.delete(u);
+                this._names.delete(u);
+            }
         }
     }
 
