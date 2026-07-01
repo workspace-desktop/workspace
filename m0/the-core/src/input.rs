@@ -51,7 +51,22 @@ impl TheCore {
                         // cases since Shift maps the modified sym to 'F'.
                         let is_f =
                             matches!(keysym.modified_sym().raw(), keysyms::KEY_f | keysyms::KEY_F);
+                        // A bare Super TAP (press → release with nothing between, the
+                        // GNOME gesture) toggles the overview on the RELEASE; Esc leaves
+                        // it. Any other key press while Super is down makes it a chord
+                        // and disarms the tap (the Super+X binds below all do).
+                        let is_super = matches!(
+                            keysym.modified_sym().raw(),
+                            keysyms::KEY_Super_L | keysyms::KEY_Super_R
+                        );
+                        let is_esc = keysym.modified_sym().raw() == keysyms::KEY_Escape;
                         if pressed {
+                            state.pending_super_overview = is_super;
+                            if is_esc && state.overview_showing() {
+                                state.pending_esc_release = true;
+                                state.set_overview(false, true);
+                                return FilterResult::Intercept(());
+                            }
                             if mods.logo && is_t {
                                 state.pending_super_t_release = true;
                                 state.set_active_mode(crate::layout::LayoutKind::Tiled);
@@ -83,6 +98,16 @@ impl TheCore {
                                 }
                                 return FilterResult::Intercept(());
                             }
+                        } else if is_super && state.pending_super_overview {
+                            // Complete the bare-Super tap: toggle on release + swallow
+                            // it (the press was forwarded, which clients tolerate — an
+                            // unmatched modifier-up is what they must never see).
+                            state.pending_super_overview = false;
+                            state.toggle_overview();
+                            return FilterResult::Intercept(());
+                        } else if is_esc && state.pending_esc_release {
+                            state.pending_esc_release = false;
+                            return FilterResult::Intercept(());
                         } else if is_t && state.pending_super_t_release {
                             state.pending_super_t_release = false;
                             return FilterResult::Intercept(());
@@ -130,7 +155,7 @@ impl TheCore {
                 pos.y = pos.y.clamp(output_geo.loc.y as f64, max_y - 1.0);
 
                 let serial = SERIAL_COUNTER.next_serial();
-                let under = self.surface_under(pos);
+                let under = self.pointer_surface_under(pos);
                 pointer.motion(
                     self,
                     under,
@@ -153,7 +178,7 @@ impl TheCore {
                 let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
                 let serial = SERIAL_COUNTER.next_serial();
                 let pointer = self.seat.get_pointer().unwrap();
-                let under = self.surface_under(pos);
+                let under = self.pointer_surface_under(pos);
 
                 pointer.motion(
                     self,
@@ -184,6 +209,52 @@ impl TheCore {
                 {
                     self.pending_tab_release = false;
                     return;
+                }
+
+                // Any pointer button turns a held Super into a chord (drag/click), not
+                // an overview tap.
+                self.pending_super_overview = false;
+
+                // Swallow the release matching a press the OVERVIEW consumed — checked
+                // before the showing-gate because that click may have closed it, and
+                // the client under the cursor must not see a bare mouse-up.
+                if button_state == ButtonState::Released && self.pending_overview_release {
+                    self.pending_overview_release = false;
+                    return;
+                }
+
+                // While the overview owns the scene, every click that isn't on the
+                // Top/Overlay chrome (the bar keeps working) is overview UI: a
+                // thumbnail switches workspaces (staying in the overview), the tile or
+                // the backdrop leaves it. Nothing is forwarded — the windows on screen
+                // are miniatures, not real click targets.
+                if self.overview_showing() {
+                    let loc = pointer.current_location();
+                    if self.chrome_surface_under(loc).is_none() {
+                        if button_state == ButtonState::Pressed {
+                            self.pending_overview_release = true;
+                            if button == BTN_LEFT {
+                                let size = self
+                                    .space
+                                    .outputs()
+                                    .next()
+                                    .and_then(|o| self.space.output_geometry(o))
+                                    .map(|g| g.size);
+                                if let Some(size) = size {
+                                    match crate::overview::hit(size, loc) {
+                                        crate::overview::OverviewHit::Thumb(i) => {
+                                            self.activate_workspace(i as u32)
+                                        }
+                                        crate::overview::OverviewHit::Tile
+                                        | crate::overview::OverviewHit::Backdrop => {
+                                            self.set_overview(false, true)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
                 }
 
                 // While a keyboard-interactive layer (the launcher) is up it is modal:

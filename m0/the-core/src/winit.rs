@@ -239,6 +239,32 @@ pub fn init_winit(
                         }
                         Ok((renderer, mut framebuffer)) => {
                         bound_once = true;
+                        if state.overview_render_active() {
+                            // Overview mode: the scene is recomposed (backdrop, the
+                            // shrunken rounded tile, the workspace strip, the bar on
+                            // top) — hand the damage tracker the overview's element
+                            // list instead of space::render_output's 1:1 composition.
+                            // The normal overlays (drop pill, tab chrome) belong to
+                            // the 1:1 scene and are skipped with it.
+                            let t = state.overview_t();
+                            let elements = crate::overview::overview_elements::<GlesRenderer>(
+                                state, renderer, &output, t,
+                            );
+                            match damage_tracker.render_output(
+                                renderer,
+                                &mut framebuffer,
+                                age,
+                                &elements,
+                                [0.1, 0.1, 0.1, 1.0],
+                            ) {
+                                Ok(r) => Some(r),
+                                Err(e) => {
+                                    tracing::error!(?e, "winit: overview render failed; skipping frame");
+                                    state.queue_redraw();
+                                    None
+                                }
+                            }
+                        } else {
                         // Overlays render front-to-back (index 0 on top), so push the
                         // tab LABELS before the solid tab BACKGROUNDS — the text must
                         // sit on top of its segment fill. Labels need the renderer to
@@ -281,6 +307,7 @@ pub fn init_winit(
                                 state.queue_redraw();
                                 None
                             }
+                        }
                         }
                         }
                     };
@@ -337,8 +364,11 @@ pub fn init_winit(
                     //
                     // EXCEPTION: an overlay animation in flight needs to keep
                     // painting until it settles. This self-terminates at progress
-                    // >= 1.0, so it's a bounded burst, not the old busy loop.
-                    if progress < 1.0 && state.drag_preview.is_some() {
+                    // >= 1.0, so it's a bounded burst, not the old busy loop. The
+                    // overview's entry/exit zoom rides the same scheme.
+                    if (progress < 1.0 && state.drag_preview.is_some())
+                        || state.overview_anim_active()
+                    {
                         state.queue_redraw();
                     }
                 }

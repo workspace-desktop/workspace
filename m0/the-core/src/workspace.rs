@@ -110,7 +110,7 @@ impl TheCore {
         // Hand the emit to the dedicated bus-emit thread (non-blocking) instead of
         // emitting here: zbus's emit blocks, and this runs on the calloop thread.
         if let Some(tx) = &self.bus_signal_tx {
-            if let Err(e) = tx.send(target as u32) {
+            if let Err(e) = tx.send(crate::bus::BusSignal::ActiveChanged(target as u32)) {
                 tracing::warn!(error = %e, "bus-emit thread gone; dropped ActiveChanged");
             }
         }
@@ -347,7 +347,7 @@ impl TheCore {
     /// runs the grab's `unset` (which finishes a resize cleanly) and clears pointer
     /// focus. `get_pointer()` returns a cheap `Arc`-backed clone, so holding it
     /// across `unset_grab(self, ..)` doesn't conflict with the `&mut self` borrow.
-    fn cancel_pointer_grab(&mut self) {
+    pub(crate) fn cancel_pointer_grab(&mut self) {
         if let Some(pointer) = self.seat.get_pointer() {
             if pointer.is_grabbed() {
                 let serial = SERIAL_COUNTER.next_serial();
@@ -363,7 +363,7 @@ impl TheCore {
     pub(crate) fn refresh_pointer_focus(&mut self) {
         if let Some(pointer) = self.seat.get_pointer() {
             let location = pointer.current_location();
-            let under = self.surface_under(location);
+            let under = self.pointer_surface_under(location);
             let time = self.start_time.elapsed().as_millis() as u32;
             pointer.motion(
                 self,
