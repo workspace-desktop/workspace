@@ -350,10 +350,10 @@ impl TheCore {
             state.geometry = state.positioner.get_unconstrained_geometry(target);
             state.geometry
         });
-        // Diagnostic for the off-screen-popover hunt — only for LAYER-rooted popups (the
-        // bar menu), which are rare, so window context menus/dropdowns don't spam the log.
+        // Kept from the off-screen-popover hunt (resolved: the layer-shell new_popup hook
+        // below was missing) — still handy at debug level, LAYER-rooted popups only.
         if on_layer {
-            tracing::info!(
+            tracing::debug!(
                 ?output_geo,
                 ?root_loc,
                 ?toplevel_coords,
@@ -386,6 +386,18 @@ impl TheCore {
 impl WlrLayerShellHandler for TheCore {
     fn shell_state(&mut self) -> &mut WlrLayerShellState {
         &mut self.layer_shell_state
+    }
+
+    // A popup parented to a LAYER surface (a bar popover) reaches the compositor in two
+    // steps: `xdg_surface.get_popup(parent: nil)` — which fires XdgShellHandler::new_popup
+    // BEFORE the popup has any root, so unconstrain_popup can't resolve one and bails —
+    // then `zwlr_layer_surface_v1.get_popup`, which lands HERE with the parent finally
+    // known. Unconstraining at this point is what keeps a bar popover's very FIRST
+    // configure on-screen (e.g. the gear menu at the far right edge); without it only a
+    // later reposition_request would get constrained, and a popover whose content never
+    // changes would sit half off-screen forever.
+    fn new_popup(&mut self, _parent: WlrLayerSurface, popup: PopupSurface) {
+        self.unconstrain_popup(&popup);
     }
 
     fn new_layer_surface(
