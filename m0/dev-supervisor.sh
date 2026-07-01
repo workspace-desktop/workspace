@@ -205,6 +205,12 @@ while true; do
         rc=$?
         up=$(( $(date +%s) - CORE_START ))
         echo "[supervisor] the-core exited (rc=$rc) after ${up}s"
+        # rc=42 = a clean client-requested shutdown (org.theshell.Core1.Quit): end the whole
+        # session (tear down bar/wallpaper/apps) instead of respawning the compositor.
+        if [ "$rc" -eq 42 ]; then
+            echo "[supervisor] shutdown requested (Core1.Quit); ending session"
+            cleanup 0
+        fi
         if [ "$up" -lt "$MIN_UPTIME" ]; then CORE_FAST=$((CORE_FAST + 1)); else CORE_FAST=0; fi
         if [ "$CORE_FAST" -ge "$MAX_FAST_CRASHES" ]; then
             echo "[supervisor] the-core crash-looped ${CORE_FAST}× within ${MIN_UPTIME}s; session unrecoverable"

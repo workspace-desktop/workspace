@@ -14,9 +14,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing_subscriber::fmt().init();
     }
 
-    if let Err(e) = the_core::run() {
-        eprintln!("the-core: {e}");
-        std::process::exit(2);
+    match the_core::run() {
+        Err(e) => {
+            eprintln!("the-core: {e}");
+            std::process::exit(2);
+        }
+        // A client asked the shell to exit — leave with the shutdown code so the supervisor
+        // ends the session instead of respawning the compositor.
+        Ok(true) => std::process::exit(the_core::SHUTDOWN_EXIT_CODE),
+        Ok(false) => Ok(()),
     }
-    Ok(())
 }

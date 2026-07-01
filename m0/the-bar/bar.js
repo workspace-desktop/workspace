@@ -36,6 +36,7 @@ const CoreIface = `
     <method name="GetSnapshot">
       <arg type="a{sv}" direction="out" name="state"/>
     </method>
+    <method name="Quit"/>
     <signal name="Ready"/>
   </interface>
 </node>`;
