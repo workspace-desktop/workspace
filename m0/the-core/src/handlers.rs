@@ -303,42 +303,56 @@ fn check_grab(
 }
 
 impl TheCore {
-    /// Reposition a popup so it stays inside its output. Mirrors smallvil.
+    /// Reposition a popup so it stays inside ITS output — the one actually showing its
+    /// root surface, not blindly the space's first output (a second-monitor popover must
+    /// be constrained against the second monitor). Mirrors smallvil plus the layer case.
     fn unconstrain_popup(&self, popup: &PopupSurface) {
         use smithay::desktop::{find_popup_root_surface, get_popup_toplevel_coords};
 
         let Ok(root) = find_popup_root_surface(&PopupKind::Xdg(popup.clone())) else {
             return;
         };
-        let Some(output) = self.space.outputs().next() else {
-            return;
-        };
-        let Some(output_geo) = self.space.output_geometry(output) else {
-            return;
-        };
 
-        // Global position of the popup's ROOT surface. The root can be a toplevel
-        // WINDOW *or* a LAYER surface (e.g. the bar): without the layer case a bar
+        // Global position of the popup's ROOT surface + the geometry of the output that
+        // owns it. The root can be a toplevel WINDOW (constrain against the output showing
+        // it; first of them if it straddles) *or* a LAYER surface, e.g. the bar (constrain
+        // against the output whose layer map holds it): without the layer case a bar
         // popover — the settings gear menu — was never constrained and overflowed off
         // the screen edge.
-        let (root_loc, on_layer) = if let Some(window) = self
+        let (root_loc, output_geo, on_layer) = if let Some(window) = self
             .space
             .elements()
             .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
         {
-            match self.space.element_geometry(window) {
-                Some(g) => (g.loc, false),
-                None => return,
-            }
-        } else {
-            let map = layer_map_for_output(output);
-            let Some(layer) = map.layer_for_surface(&root, WindowSurfaceType::TOPLEVEL) else {
+            let Some(g) = self.space.element_geometry(window) else {
                 return;
             };
-            match map.layer_geometry(layer) {
-                Some(g) => (output_geo.loc + g.loc, true),
-                None => return,
-            }
+            let Some(output) = self
+                .space
+                .outputs_for_element(window)
+                .into_iter()
+                .next()
+                .or_else(|| self.space.outputs().next().cloned())
+            else {
+                return;
+            };
+            let Some(og) = self.space.output_geometry(&output) else {
+                return;
+            };
+            (g.loc, og, false)
+        } else {
+            let Some((output, layer_loc)) = self.space.outputs().find_map(|o| {
+                let map = layer_map_for_output(o);
+                let layer = map.layer_for_surface(&root, WindowSurfaceType::TOPLEVEL)?;
+                let g = map.layer_geometry(layer)?;
+                Some((o.clone(), g.loc))
+            }) else {
+                return;
+            };
+            let Some(og) = self.space.output_geometry(&output) else {
+                return;
+            };
+            (og.loc + layer_loc, og, true)
         };
 
         let toplevel_coords = get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
