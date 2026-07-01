@@ -50,6 +50,9 @@ pub enum DbusCmd {
         workspace: u32,
         kind: crate::layout::LayoutKind,
     },
+    /// A client asked the shell to exit (`Core1.Quit`). Stops the event loop; the process
+    /// then exits with the shutdown code so the supervisor ends the session.
+    Quit,
 }
 
 /// Lock-free snapshot the compositor keeps current so the bus thread can serve
@@ -88,6 +91,7 @@ fn to_fdo<E: std::fmt::Display>(e: E) -> zbus::fdo::Error {
 
 struct Core1 {
     shared: Arc<SharedState>,
+    cmd_tx: Sender<DbusCmd>,
 }
 
 #[zbus::interface(name = "org.theshell.Core1")]
@@ -104,6 +108,14 @@ impl Core1 {
             OwnedValue::try_from(Value::from(self.shared.workspaces.clone())).map_err(to_fdo)?,
         );
         Ok(map)
+    }
+
+    /// Ask the shell to exit cleanly (M0: quits the compositor, which ends the session;
+    /// real power management is later). Marshals to the compositor thread and returns —
+    /// never stops the loop from the zbus thread.
+    async fn quit(&self) -> zbus::fdo::Result<()> {
+        self.cmd_tx.send(DbusCmd::Quit).map_err(to_fdo)?;
+        Ok(())
     }
 
     /// Emitted once the Core's bus is up and serving.
@@ -230,6 +242,7 @@ fn build(
             CORE_PATH,
             Core1 {
                 shared: shared.clone(),
+                cmd_tx: cmd_tx.clone(),
             },
         )?
         .serve_at(WORKSPACES_PATH, Workspaces1 { shared, cmd_tx })?

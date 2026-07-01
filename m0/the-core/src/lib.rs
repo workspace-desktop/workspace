@@ -64,8 +64,13 @@ pub fn select_backend() -> Result<Backend, Box<dyn std::error::Error>> {
     }
 }
 
-/// Boot the compositor on the selected backend and run until it exits.
-pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+/// Process exit code for a clean, client-requested shutdown (`Core1.Quit`). The supervisor
+/// reads this specific code as "end the session" instead of "restart the crashed compositor".
+pub const SHUTDOWN_EXIT_CODE: i32 = 42;
+
+/// Run the compositor. Returns `Ok(true)` if it exited because a client requested shutdown
+/// (`Core1.Quit`), `Ok(false)` on a normal loop end.
+pub fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let backend = select_backend()?;
 
     // Explicit `'static` so `TheCore::loop_handle: LoopHandle<'static, _>` (used to
@@ -110,5 +115,5 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let _ = data.display_handle.flush_clients();
     })?;
 
-    Ok(())
+    Ok(data.state.shutdown_requested)
 }

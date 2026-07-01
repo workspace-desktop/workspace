@@ -1,0 +1,770 @@
+// System Control — a GNOME-quick-settings-style panel in one bar button.
+//
+// enable() returns a single Gtk.MenuButton whose popover holds a set of SECTIONS:
+// header (settings placeholder + shutdown), brightness (internal via logind/sysfs +
+// external monitors via ddcutil), volume (PipeWire/pactl), network (NetworkManager),
+// and media (MPRIS players). Every section is OPTIONAL and self-probing: it starts
+// hidden and reveals itself only once its subsystem answers, so a machine without
+// e.g. a backlight, ddcutil, PipeWire, NetworkManager, or any media player simply
+// shows fewer rows — never a dead control and never a blank panel.
+//
+// Reliability: nothing blocks the GTK main loop — every external call is async
+// (Gio.Subprocess.communicate_utf8_async / Gio.DBus async / *_async file I/O). A
+// per-instance `life` (a disposed flag + a shared Gio.Cancellable, both armed at
+// enable() time) gates every deferred callback, so an async probe that resolves AFTER
+// a hot-reload does nothing and acquires nothing — no orphaned pactl-subscribe child,
+// no post-dispose widget mutation. Churny per-player MPRIS handlers are connected
+// directly and disconnected when the player leaves. A throwing section builder is
+// caught and dropped so one broken subsystem can't blank the panel.
+
+const PANEL_WIDTH = 360;
+
+// --- small async helpers --------------------------------------------------------
+
+// Spawn argv, capture stdout, call back (ok, stdout). Never throws to the caller, never
+// blocks. `life` gates the completion (a cancelled/disposed instance is a no-op) and its
+// Cancellable aborts the in-flight op on reload. Returns the Subprocess (or null).
+function spawn(ctx, life, argv, onDone) {
+    let proc;
+    try {
+        proc = ctx.Gio.Subprocess.new(
+            argv,
+            ctx.Gio.SubprocessFlags.STDOUT_PIPE | ctx.Gio.SubprocessFlags.STDERR_SILENCE
+        );
+    } catch (e) {
+        if (onDone && life.alive()) onDone(false, '');
+        return null;
+    }
+    proc.communicate_utf8_async(null, life.cancel, (p, res) => {
+        if (!life.alive()) return;
+        try {
+            const [, out] = p.communicate_utf8_finish(res);
+            if (onDone) onDone(p.get_exit_status() === 0, out || '');
+        } catch (e) {
+            if (onDone) onDone(false, '');
+        }
+    });
+    return proc;
+}
+
+// Is `exe` on PATH? (gates optional CLI backends like ddcutil.) `exe` is always a fixed
+// literal here — never an external string — so the sh -c is injection-free.
+function hasExe(ctx, life, exe, cb) {
+    spawn(ctx, life, ['sh', '-c', `command -v ${exe} >/dev/null 2>&1`], (ok) => cb(ok));
+}
+
+// A trailing debounce backed by a RAW GLib timer: kept OUT of the host's tracked-timeout
+// Set (which isn't pruned on one-shot completion, so routing self-removing timers through
+// ctx.timeoutAdd would leave stale ids + GLib-CRITICAL noise at dispose). Frees a pending
+// timer on reload and no-ops once disposed.
+function debouncer(ctx, life, delay) {
+    let id = 0;
+    life.onCleanup(() => {
+        if (id) {
+            ctx.GLib.source_remove(id);
+            id = 0;
+        }
+    });
+    return (fn) => {
+        if (id) ctx.GLib.source_remove(id);
+        id = ctx.GLib.timeout_add(ctx.GLib.PRIORITY_DEFAULT, delay, () => {
+            id = 0;
+            if (life.alive()) {
+                try {
+                    fn();
+                } catch (e) {
+                    ctx.logError(e, 'debounced action threw');
+                }
+            }
+            return ctx.GLib.SOURCE_REMOVE;
+        });
+    };
+}
+
+function sliderRow(ctx, iconName) {
+    const { Gtk } = ctx;
+    const row = new Gtk.Box({ spacing: 8 });
+    const icon = new Gtk.Image({ icon_name: iconName });
+    const scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1);
+    scale.set_hexpand(true);
+    scale.set_draw_value(false);
+    row.append(icon);
+    row.append(scale);
+    return { row, scale, icon };
+}
+
+function sectionHeading(ctx, text) {
+    const l = new ctx.Gtk.Label({ label: text, xalign: 0 });
+    l.add_css_class('dim-label');
+    return l;
+}
+
+function section(ctx) {
+    return new ctx.Gtk.Box({ orientation: ctx.Gtk.Orientation.VERTICAL, spacing: 6, visible: false });
+}
+
+// --- header: title + settings placeholder + shutdown ----------------------------
+
+function buildHeader(ctx, life) {
+    const { Gtk } = ctx;
+    const row = new Gtk.Box({ spacing: 6 });
+    const title = new Gtk.Label({ label: 'System', xalign: 0, hexpand: true });
+    title.add_css_class('heading');
+    row.append(title);
+
+    const settings = new Gtk.Button({ icon_name: 'emblem-system-symbolic', has_frame: false });
+    settings.set_tooltip_text('Settings — coming soon');
+    settings.set_sensitive(false);
+    settings.update_property([Gtk.AccessibleProperty.LABEL], ['Settings (coming soon)']);
+    row.append(settings);
+
+    // Shutdown — a REAL exit of the shell (Core1.Quit), guarded by a confirm so a misclick
+    // can't end the session. Becomes real power management later.
+    const power = new Gtk.Button({ icon_name: 'system-shutdown-symbolic', has_frame: false });
+    power.set_tooltip_text('Exit Workspace');
+    power.add_css_class('destructive-action');
+    power.update_property([Gtk.AccessibleProperty.LABEL], ['Exit Workspace']);
+    const confirm = new Gtk.Popover();
+    confirm.set_parent(power);
+    const cbox = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL,
+        spacing: 8,
+        margin_top: 10,
+        margin_bottom: 10,
+        margin_start: 10,
+        margin_end: 10,
+    });
+    cbox.append(new Gtk.Label({ label: 'Exit Workspace?' }));
+    const crow = new Gtk.Box({ spacing: 6, homogeneous: true });
+    const cancel = new Gtk.Button({ label: 'Cancel' });
+    const doExit = new Gtk.Button({ label: 'Exit' });
+    doExit.add_css_class('destructive-action');
+    ctx.connect(cancel, 'clicked', () => confirm.popdown());
+    ctx.connect(doExit, 'clicked', () => {
+        confirm.popdown();
+        try {
+            // ctx.core is the org.theshell.Core1 proxy; Quit stops the compositor, which the
+            // supervisor treats as "end the session" (exit code 42), not a crash to respawn.
+            ctx.core.QuitRemote((_r, err) => {
+                // The Core exits the instant it processes Quit, so the method reply can race the
+                // socket close — an expected "connection closed" here means shutdown SUCCEEDED,
+                // not a failure. Only log something unexpected.
+                if (err && !isClosedError(ctx, err)) ctx.logError(err, 'Core1.Quit failed');
+            });
+        } catch (e) {
+            ctx.logError(e, 'Core1.Quit threw');
+        }
+    });
+    crow.append(cancel);
+    crow.append(doExit);
+    cbox.append(crow);
+    confirm.set_child(cbox);
+    ctx.connect(power, 'clicked', () => confirm.popup());
+    life.onCleanup(() => confirm.unparent());
+    row.append(power);
+
+    return row; // always visible
+}
+
+// A D-Bus/IO "the peer went away" error, expected when the Core exits mid-reply.
+function isClosedError(ctx, err) {
+    try {
+        return (
+            err instanceof ctx.GLib.Error &&
+            (err.matches(ctx.Gio.IOErrorEnum, ctx.Gio.IOErrorEnum.CLOSED) ||
+                err.matches(ctx.Gio.DBusError, ctx.Gio.DBusError.NO_REPLY) ||
+                err.matches(ctx.Gio.DBusError, ctx.Gio.DBusError.DISCONNECTED))
+        );
+    } catch (e) {
+        return false;
+    }
+}
+
+// --- volume: PipeWire via pactl -------------------------------------------------
+
+function buildVolume(ctx, life) {
+    const { GLib } = ctx;
+    const SINK = '@DEFAULT_SINK@';
+    const box = section(ctx);
+    box.append(sectionHeading(ctx, 'Volume'));
+    const { row, scale, icon } = sliderRow(ctx, 'audio-volume-high-symbolic');
+    box.append(row);
+
+    let uiUpdating = false;
+    let muted = false;
+    const write = debouncer(ctx, life, 60);
+
+    const refresh = () => {
+        spawn(ctx, life, ['pactl', 'get-sink-volume', SINK], (ok, out) => {
+            if (ok) {
+                const m = out.match(/(\d+)%/); // integer % is locale-safe (dB uses a comma)
+                if (m) {
+                    uiUpdating = true;
+                    scale.set_value(Math.min(100, parseInt(m[1], 10)));
+                    uiUpdating = false;
+                }
+            }
+            spawn(ctx, life, ['pactl', 'get-sink-mute', SINK], (ok2, out2) => {
+                if (ok2) {
+                    muted = /:\s*yes/i.test(out2);
+                    scale.set_opacity(muted ? 0.5 : 1.0);
+                    icon.set_from_icon_name(muted ? 'audio-volume-muted-symbolic' : 'audio-volume-high-symbolic');
+                }
+            });
+        });
+    };
+
+    ctx.connect(scale, 'value-changed', () => {
+        if (uiUpdating) return;
+        const v = Math.round(scale.get_value());
+        write(() => spawn(ctx, life, ['pactl', 'set-sink-volume', SINK, `${v}%`], null));
+    });
+    life.onOpen(refresh);
+
+    // Availability: `pactl info` succeeds only when PulseAudio/pipewire-pulse is reachable.
+    spawn(ctx, life, ['pactl', 'info'], (ok) => {
+        if (!ok || !life.alive()) {
+            ctx.log('audio unavailable (pactl); hiding volume');
+            return;
+        }
+        box.set_visible(true);
+        refresh();
+
+        // Long-running `pactl subscribe` → debounced refresh on external changes. Only reached
+        // when life is still alive (spawn's callback is gated), so it never spawns post-dispose.
+        let sub;
+        try {
+            sub = ctx.Gio.Subprocess.new(
+                ['pactl', 'subscribe'],
+                ctx.Gio.SubprocessFlags.STDOUT_PIPE | ctx.Gio.SubprocessFlags.STDERR_SILENCE
+            );
+        } catch (e) {
+            return;
+        }
+        life.onCleanup(() => {
+            try {
+                sub.force_exit();
+            } catch (e) {}
+        });
+        const stdout = new ctx.Gio.DataInputStream({ base_stream: sub.get_stdout_pipe() });
+        const bounce = debouncer(ctx, life, 150);
+        const loop = () =>
+            stdout.read_line_async(GLib.PRIORITY_DEFAULT, life.cancel, (s, res) => {
+                if (!life.alive()) return;
+                let line;
+                try {
+                    [line] = s.read_line_finish_utf8(res);
+                } catch (e) {
+                    return; // cancelled on reload
+                }
+                if (line === null) return; // pipe closed / server gone
+                if (/ on sink | on server /.test(line)) bounce(refresh);
+                loop();
+            });
+        loop();
+    });
+
+    return box;
+}
+
+// --- brightness: internal (logind/sysfs) + external monitors (ddcutil) ----------
+
+function buildBrightness(ctx, life) {
+    const { Gio, GLib } = ctx;
+    const box = section(ctx);
+    box.append(sectionHeading(ctx, 'Brightness'));
+
+    const readNum = (path, cb) => {
+        Gio.File.new_for_path(path).load_contents_async(life.cancel, (f, res) => {
+            if (!life.alive()) return;
+            try {
+                const [ok, bytes] = f.load_contents_finish(res);
+                cb(ok ? parseInt(new TextDecoder().decode(bytes).trim(), 10) : NaN);
+            } catch (e) {
+                cb(NaN);
+            }
+        });
+    };
+
+    // INTERNAL backlight: async-enumerate /sys/class/backlight (never block the loop), then
+    // read actual/max async and write via logind SetBrightness (systemd is always present).
+    const setupInternal = (dev) => {
+        const base = `/sys/class/backlight/${dev}`;
+        readNum(`${base}/max_brightness`, (max) => {
+            if (!life.alive() || !Number.isFinite(max) || max <= 0) return;
+            const { row, scale } = sliderRow(ctx, 'display-brightness-symbolic');
+            let uiUpdating = false;
+            const write = debouncer(ctx, life, 60);
+            const refresh = () =>
+                readNum(`${base}/actual_brightness`, (cur) => {
+                    if (!Number.isFinite(cur)) return;
+                    uiUpdating = true;
+                    scale.set_value(Math.round((cur / max) * 100));
+                    uiUpdating = false;
+                });
+            ctx.connect(scale, 'value-changed', () => {
+                if (uiUpdating) return;
+                const raw = Math.max(1, Math.round((scale.get_value() / 100) * max));
+                write(() =>
+                    Gio.DBus.system.call(
+                        'org.freedesktop.login1',
+                        '/org/freedesktop/login1/session/self',
+                        'org.freedesktop.login1.Session',
+                        'SetBrightness',
+                        new GLib.Variant('(ssu)', ['backlight', dev, raw]),
+                        null,
+                        Gio.DBusCallFlags.NONE,
+                        -1,
+                        life.cancel,
+                        (c, res) => {
+                            if (!life.alive()) return;
+                            try {
+                                c.call_finish(res);
+                            } catch (e) {
+                                // A denied/failed write (e.g. a nested session that can't touch the
+                                // real backlight) — snap the slider back to the hardware value.
+                                ctx.logError(e, 'logind SetBrightness');
+                                refresh();
+                            }
+                        }
+                    )
+                );
+            });
+            box.append(row);
+            box.set_visible(true);
+            life.onOpen(refresh); // pick up Fn-key / auto-dim changes when the panel opens
+            refresh();
+        });
+    };
+
+    try {
+        Gio.File.new_for_path('/sys/class/backlight').enumerate_children_async(
+            'standard::name',
+            Gio.FileQueryInfoFlags.NONE,
+            GLib.PRIORITY_DEFAULT,
+            life.cancel,
+            (d, res) => {
+                if (!life.alive()) return;
+                let en;
+                try {
+                    en = d.enumerate_children_finish(res);
+                } catch (e) {
+                    return; // no sysfs backlight
+                }
+                en.next_files_async(1, GLib.PRIORITY_DEFAULT, life.cancel, (e2, r2) => {
+                    if (!life.alive()) return;
+                    let infos = [];
+                    try {
+                        infos = e2.next_files_finish(r2);
+                    } catch (e) {}
+                    try {
+                        e2.close_async(GLib.PRIORITY_DEFAULT, null, null);
+                    } catch (e) {}
+                    if (infos.length) setupInternal(infos[0].get_name());
+                });
+            }
+        );
+    } catch (e) {
+        // no /sys/class/backlight — internal brightness simply doesn't appear
+    }
+
+    // EXTERNAL monitors via ddcutil (DDC/CI). Slow (i2c) so every call is async + writes are
+    // debounced longer. One slider per detected display; the whole external part is absent when
+    // ddcutil isn't installed or finds nothing (so a desktop without DDC shows no external row).
+    hasExe(ctx, life, 'ddcutil', (has) => {
+        if (!has || !life.alive()) return;
+        spawn(ctx, life, ['ddcutil', 'detect', '--brief'], (ok, out) => {
+            if (!ok || !life.alive()) return;
+            const displays = [];
+            for (const m of out.matchAll(/^Display\s+(\d+)/gm)) displays.push(parseInt(m[1], 10));
+            for (const d of displays) {
+                const { row, scale } = sliderRow(ctx, 'video-display-symbolic');
+                let uiUpdating = false;
+                const write = debouncer(ctx, life, 250); // a DDC write is hundreds of ms of i2c
+                ctx.connect(scale, 'value-changed', () => {
+                    if (uiUpdating) return;
+                    const v = Math.round(scale.get_value());
+                    write(() => spawn(ctx, life, ['ddcutil', 'setvcp', '10', String(v), '--display', String(d)], null));
+                });
+                box.append(row);
+                box.set_visible(true);
+                // Initial read (VCP feature 10 = luminance) — slow, so async + best-effort.
+                spawn(ctx, life, ['ddcutil', 'getvcp', '10', '--brief', '--display', String(d)], (rok, rout) => {
+                    const m = rok && rout.match(/VCP\s+10\s+\S+\s+(\d+)\s+(\d+)/); // "VCP 10 C <cur> <max>"
+                    if (m) {
+                        const mx = parseInt(m[2], 10) || 100;
+                        uiUpdating = true;
+                        scale.set_value(Math.round((parseInt(m[1], 10) / mx) * 100));
+                        uiUpdating = false;
+                    }
+                });
+            }
+        });
+    });
+
+    return box;
+}
+
+// --- network: NetworkManager (system bus) ---------------------------------------
+
+const NM = 'org.freedesktop.NetworkManager';
+const NM_PATH = '/org/freedesktop/NetworkManager';
+
+function buildNetwork(ctx, life) {
+    const { Gio, GLib } = ctx;
+    const box = section(ctx);
+    box.append(sectionHeading(ctx, 'Network'));
+
+    const statusRow = new ctx.Gtk.Box({ spacing: 8 });
+    const icon = new ctx.Gtk.Image({ icon_name: 'network-offline-symbolic' });
+    const label = new ctx.Gtk.Label({ label: 'Disconnected', xalign: 0, hexpand: true, single_line_mode: true });
+    const wifiToggle = new ctx.Gtk.Switch({ tooltip_text: 'Wi-Fi', valign: ctx.Gtk.Align.CENTER });
+    statusRow.append(icon);
+    statusRow.append(label);
+    statusRow.append(wifiToggle);
+    box.append(statusRow);
+
+    let nm = null;
+    let uiUpdating = false;
+
+    const render = () => {
+        if (!nm) return;
+        const state = nm.get_cached_property('State')?.get_uint32() ?? 0; // 50+ = connected
+        const type = nm.get_cached_property('PrimaryConnectionType')?.get_string()?.[0] || '';
+        const wifiOn = nm.get_cached_property('WirelessEnabled')?.get_boolean() ?? false;
+        const connected = state >= 50;
+        icon.set_from_icon_name(
+            !connected ? 'network-offline-symbolic' : type === '802-11-wireless' ? 'network-wireless-symbolic' : 'network-wired-symbolic'
+        );
+        uiUpdating = true;
+        wifiToggle.set_active(wifiOn);
+        uiUpdating = false;
+        const primaryPath = nm.get_cached_property('PrimaryConnection')?.get_string()?.[0];
+        if (connected && primaryPath && primaryPath !== '/') {
+            Gio.DBus.system.call(
+                NM,
+                primaryPath,
+                'org.freedesktop.DBus.Properties',
+                'Get',
+                new GLib.Variant('(ss)', ['org.freedesktop.NetworkManager.Connection.Active', 'Id']),
+                new GLib.VariantType('(v)'),
+                Gio.DBusCallFlags.NONE,
+                -1,
+                life.cancel,
+                (c, res) => {
+                    if (!life.alive()) return;
+                    try {
+                        const [v] = c.call_finish(res).deepUnpack();
+                        label.set_label(v.deepUnpack() || 'Connected');
+                    } catch (e) {
+                        label.set_label('Connected');
+                    }
+                }
+            );
+        } else {
+            label.set_label(connected ? 'Connected' : 'Disconnected');
+        }
+    };
+
+    ctx.connect(wifiToggle, 'notify::active', () => {
+        if (uiUpdating || !nm) return;
+        Gio.DBus.system.call(
+            NM,
+            NM_PATH,
+            'org.freedesktop.DBus.Properties',
+            'Set',
+            new GLib.Variant('(ssv)', [NM, 'WirelessEnabled', new GLib.Variant('b', wifiToggle.get_active())]),
+            null,
+            Gio.DBusCallFlags.NONE,
+            -1,
+            life.cancel,
+            (c, res) => {
+                if (!life.alive()) return;
+                try {
+                    c.call_finish(res);
+                } catch (e) {
+                    ctx.logError(e, 'NM WirelessEnabled');
+                }
+            }
+        );
+    });
+
+    const settingsBtn = new ctx.Gtk.Button({ label: 'Network settings…', has_frame: false });
+    settingsBtn.get_child().set_halign(ctx.Gtk.Align.START);
+    settingsBtn.set_sensitive(false);
+    hasExe(ctx, life, 'nm-connection-editor', (has) => {
+        if (!has || !life.alive()) return;
+        settingsBtn.set_sensitive(true);
+        ctx.connect(settingsBtn, 'clicked', () => {
+            try {
+                ctx.Gio.Subprocess.new(['setsid', 'nm-connection-editor'], ctx.Gio.SubprocessFlags.NONE);
+            } catch (e) {
+                ctx.logError(e, 'launch nm-connection-editor');
+            }
+        });
+    });
+    box.append(settingsBtn);
+
+    Gio.DBusProxy.new_for_bus(
+        Gio.BusType.SYSTEM,
+        Gio.DBusProxyFlags.NONE,
+        null,
+        NM,
+        NM_PATH,
+        NM,
+        life.cancel,
+        (o, res) => {
+            if (!life.alive()) return;
+            try {
+                nm = Gio.DBusProxy.new_for_bus_finish(res);
+            } catch (e) {
+                ctx.log('NetworkManager unavailable; hiding network');
+                return;
+            }
+            if (!nm.get_name_owner()) {
+                ctx.log('NetworkManager not running; hiding network');
+                nm = null;
+                return;
+            }
+            box.set_visible(true);
+            ctx.connect(nm, 'g-properties-changed', () => render());
+            render();
+        }
+    );
+
+    return box;
+}
+
+// --- media: MPRIS2 players ------------------------------------------------------
+
+const MPRIS_PREFIX = 'org.mpris.MediaPlayer2.';
+const MPRIS_NS = 'org.mpris.MediaPlayer2'; // arg0 namespace match (NO trailing dot)
+const MPRIS_PATH = '/org/mpris/MediaPlayer2';
+const PLAYER_IFACE = 'org.mpris.MediaPlayer2.Player';
+
+function buildMedia(ctx, life) {
+    const { Gio, GLib } = ctx;
+    const box = section(ctx);
+    box.append(sectionHeading(ctx, 'Media'));
+    const stack = new ctx.Gtk.Box({ orientation: ctx.Gtk.Orientation.VERTICAL, spacing: 8 });
+    box.append(stack);
+
+    const cards = new Map(); // busName -> { widget, disconnectAll }
+    const relayout = () => box.set_visible(cards.size > 0);
+
+    const buildCard = (busName, proxy) => {
+        const card = new ctx.Gtk.Box({ orientation: ctx.Gtk.Orientation.VERTICAL, spacing: 4 });
+        card.add_css_class('card');
+        const title = new ctx.Gtk.Label({ label: '', xalign: 0, hexpand: true, single_line_mode: true, max_width_chars: 30 });
+        title.add_css_class('heading');
+        const subtitle = new ctx.Gtk.Label({ label: '', xalign: 0, single_line_mode: true, max_width_chars: 30 });
+        subtitle.add_css_class('dim-label');
+        card.append(title);
+        card.append(subtitle);
+        const controls = new ctx.Gtk.Box({ spacing: 6, halign: ctx.Gtk.Align.CENTER });
+
+        // Per-player handlers are connected DIRECTLY (not via ctx.connect) + tracked locally,
+        // so a player leaving disconnects them immediately — ctx.connect would pin the proxy in
+        // the host's handler list until reload, leaking a proxy + D-Bus match rule per churn.
+        const hids = []; // [{obj, id}]
+        const wire = (obj, sig, cb) => hids.push({ obj, id: obj.connect(sig, cb) });
+
+        const mk = (iconName, method) => {
+            const b = new ctx.Gtk.Button({ icon_name: iconName, has_frame: false });
+            wire(b, 'clicked', () => {
+                try {
+                    proxy.call(method, null, Gio.DBusCallFlags.NONE, -1, life.cancel, (p, res) => {
+                        if (!life.alive()) return;
+                        try {
+                            p.call_finish(res);
+                        } catch (e) {
+                            ctx.logError(e, `MPRIS ${method}`);
+                        }
+                    });
+                } catch (e) {
+                    ctx.logError(e, `MPRIS ${method}`);
+                }
+            });
+            return b;
+        };
+        const prev = mk('media-skip-backward-symbolic', 'Previous');
+        const playpause = mk('media-playback-start-symbolic', 'PlayPause');
+        const next = mk('media-skip-forward-symbolic', 'Next');
+        controls.append(prev);
+        controls.append(playpause);
+        controls.append(next);
+        card.append(controls);
+
+        const render = () => {
+            const meta = proxy.get_cached_property('Metadata')?.deepUnpack() || {};
+            const t = meta['xesam:title'] ? meta['xesam:title'].deepUnpack() : '';
+            const artists = meta['xesam:artist'] ? meta['xesam:artist'].deepUnpack() : [];
+            title.set_label(t || busName.slice(MPRIS_PREFIX.length));
+            subtitle.set_label(Array.isArray(artists) ? artists.join(', ') : String(artists || ''));
+            const status = proxy.get_cached_property('PlaybackStatus')?.get_string()?.[0];
+            playpause.set_icon_name(status === 'Playing' ? 'media-playback-pause-symbolic' : 'media-playback-start-symbolic');
+            prev.set_sensitive(proxy.get_cached_property('CanGoPrevious')?.get_boolean() ?? true);
+            next.set_sensitive(proxy.get_cached_property('CanGoNext')?.get_boolean() ?? true);
+        };
+        wire(proxy, 'g-properties-changed', () => render());
+        render();
+        return {
+            widget: card,
+            disconnectAll: () => {
+                for (const { obj, id } of hids) {
+                    try {
+                        obj.disconnect(id);
+                    } catch (e) {}
+                }
+                hids.length = 0;
+            },
+        };
+    };
+
+    const addPlayer = (busName) => {
+        if (cards.has(busName)) return;
+        Gio.DBusProxy.new_for_bus(Gio.BusType.SESSION, Gio.DBusProxyFlags.NONE, null, busName, MPRIS_PATH, PLAYER_IFACE, life.cancel, (o, res) => {
+            if (!life.alive() || cards.has(busName)) return;
+            let proxy;
+            try {
+                proxy = Gio.DBusProxy.new_for_bus_finish(res);
+            } catch (e) {
+                return;
+            }
+            const card = buildCard(busName, proxy);
+            cards.set(busName, card);
+            stack.append(card.widget);
+            relayout();
+        });
+    };
+
+    const removePlayer = (busName) => {
+        const card = cards.get(busName);
+        if (!card) return;
+        card.disconnectAll();
+        stack.remove(card.widget);
+        cards.delete(busName);
+        relayout();
+    };
+
+    // Discover current players, then track players coming/going via NameOwnerChanged.
+    Gio.DBus.session.call(
+        'org.freedesktop.DBus',
+        '/org/freedesktop/DBus',
+        'org.freedesktop.DBus',
+        'ListNames',
+        null,
+        new GLib.VariantType('(as)'),
+        Gio.DBusCallFlags.NONE,
+        -1,
+        life.cancel,
+        (c, res) => {
+            if (!life.alive()) return;
+            try {
+                const [names] = c.call_finish(res).deepUnpack();
+                for (const n of names) if (n.startsWith(MPRIS_PREFIX)) addPlayer(n);
+            } catch (e) {
+                ctx.logError(e, 'MPRIS ListNames');
+            }
+        }
+    );
+    const watchId = Gio.DBus.session.signal_subscribe(
+        'org.freedesktop.DBus',
+        'org.freedesktop.DBus',
+        'NameOwnerChanged',
+        '/org/freedesktop/DBus',
+        MPRIS_NS, // namespace prefix — NO trailing dot, or MATCH_ARG0_NAMESPACE never fires
+        Gio.DBusSignalFlags.MATCH_ARG0_NAMESPACE,
+        (conn, sender, path, iface, signal, params) => {
+            const [name, oldOwner, newOwner] = params.deepUnpack();
+            if (!name.startsWith(MPRIS_PREFIX)) return; // exclude the bare 'org.mpris.MediaPlayer2'
+            if (newOwner) addPlayer(name);
+            else if (oldOwner) removePlayer(name);
+        }
+    );
+    life.onCleanup(() => {
+        for (const c of cards.values()) c.disconnectAll();
+        cards.clear();
+        Gio.DBus.session.signal_unsubscribe(watchId);
+    });
+
+    return box;
+}
+
+// --- assembly -------------------------------------------------------------------
+
+export function enable(ctx) {
+    const { Gtk } = ctx;
+
+    // Per-instance lifecycle: `disposed` + a shared Cancellable, armed synchronously so every
+    // async probe/callback can bail after a reload (no orphaned children, no post-dispose work).
+    let disposed = false;
+    const cancel = new ctx.Gio.Cancellable();
+    const openHooks = [];
+    ctx.onCleanup(() => {
+        disposed = true;
+        cancel.cancel();
+        openHooks.length = 0;
+    });
+    const life = {
+        cancel,
+        alive: () => !disposed,
+        onCleanup: (fn) => ctx.onCleanup(fn),
+        onOpen: (fn) => openHooks.push(fn),
+    };
+
+    const btn = new Gtk.MenuButton({ icon_name: 'emblem-system-symbolic', tooltip_text: 'System controls' });
+    btn.update_property([Gtk.AccessibleProperty.LABEL], ['System controls']);
+
+    const pop = new Gtk.Popover();
+    const panel = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL,
+        spacing: 12,
+        margin_top: 12,
+        margin_bottom: 12,
+        margin_start: 12,
+        margin_end: 12,
+    });
+    panel.set_size_request(PANEL_WIDTH, -1); // Popover shrinks to content otherwise → sliders collapse
+
+    const EDGE = {
+        top: Gtk.PositionType.BOTTOM,
+        bottom: Gtk.PositionType.TOP,
+        left: Gtk.PositionType.RIGHT,
+        right: Gtk.PositionType.LEFT,
+    };
+    const place = () => pop.set_position(EDGE[ctx.barEdge] ?? Gtk.PositionType.BOTTOM);
+    place();
+    ctx.connect(btn, 'notify::active', () => {
+        if (!btn.get_active()) return;
+        place(); // re-read the edge so a live edge flip tracks (matches settings-gear)
+        for (const h of openHooks) {
+            try {
+                h();
+            } catch (e) {
+                ctx.logError(e, 'open-refresh threw');
+            }
+        }
+    });
+
+    // Each builder is optional + isolated: a throw is caught and that section is dropped, so
+    // one broken subsystem can never blank the panel.
+    for (const build of [buildHeader, buildBrightness, buildVolume, buildNetwork, buildMedia]) {
+        let w = null;
+        try {
+            w = build(ctx, life);
+        } catch (e) {
+            ctx.logError(e, 'section builder threw');
+        }
+        if (w) panel.append(w);
+    }
+
+    pop.set_child(panel);
+    btn.set_popover(pop);
+    return btn;
+}
+
+export function disable() {
+    // The Popover is owned by the MenuButton; ctx frees timers/handlers/subprocesses/subs, and
+    // life's onCleanup cancels in-flight async ops + kills the pactl-subscribe child.
+}

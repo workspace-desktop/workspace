@@ -56,6 +56,11 @@ pub struct TheCore {
     pub space: Space<Window>,
     pub loop_signal: LoopSignal,
 
+    /// Set true when a client asks the shell to exit (`org.theshell.Core1.Quit`), then the
+    /// event loop is stopped. `run()` surfaces this so the process exits with a distinct code
+    /// the supervisor reads as "end the session" rather than "restart the compositor".
+    pub shutdown_requested: bool,
+
     /// True once damage exists and a frame is owed; cleared at the top of the
     /// [`WinitEvent::Redraw`](crate::winit) handler. When false the winit backend
     /// idles (no busy-loop redraw). See [`Self::queue_redraw`].
@@ -226,6 +231,7 @@ impl TheCore {
             display_handle: dh,
             space,
             loop_signal,
+            shutdown_requested: false,
             redraw_queued: false,
             needs_pointer_refresh: false,
             drag_preview: None,
@@ -284,6 +290,13 @@ impl TheCore {
                         DbusCmd::Activate(id) => data.state.activate_workspace(id),
                         DbusCmd::SetLayout { workspace, kind } => {
                             data.state.set_workspace_layout(workspace as usize, kind)
+                        }
+                        DbusCmd::Quit => {
+                            // Marshal only: flag the request and stop the loop. run() reads the
+                            // flag after the loop returns and exits with the shutdown code.
+                            tracing::info!("shutdown requested via Core1.Quit");
+                            data.state.shutdown_requested = true;
+                            data.state.loop_signal.stop();
                         }
                     }
                 }
