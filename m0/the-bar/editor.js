@@ -8,6 +8,7 @@
 // current value highlighted, and an explicit Save/Discard so a misclick is never permanent.
 
 import Gtk from 'gi://Gtk?version=4.0';
+import Gdk from 'gi://Gdk?version=4.0';
 
 const MIN_SIZE = 16;
 const MAX_SIZE = 96;
@@ -33,6 +34,9 @@ export function attachEditor(barWidget, getBarCfg, actions) {
 
     let base = {}; // resolved cfg at open (for highlighting + the revert baseline)
     let pending = {}; // accumulated, previewed-but-unsaved changes
+    let anchor = null; // where you right-clicked (bar-local coords) — the popover pins here so
+    // it doesn't jump when a mode change resizes the bar (a full-width bar would otherwise
+    // re-anchor the popover to the whole strip and get placed flush against an edge).
 
     const cur = () => ({ ...base, ...pending });
     const dirty = () => Object.keys(pending).length > 0;
@@ -40,6 +44,11 @@ export function attachEditor(barWidget, getBarCfg, actions) {
     function rebuild() {
         const c = cur();
         popover.set_position(POSITION[c.edge] ?? Gtk.PositionType.BOTTOM);
+        // Keep pointing at the original click, so a preview that resizes the bar doesn't drag
+        // the popover across the screen.
+        if (anchor) {
+            popover.set_pointing_to(new Gdk.Rectangle({ x: anchor.x, y: anchor.y, width: 1, height: 1 }));
+        }
 
         const box = new Gtk.Box({
             orientation: Gtk.Orientation.VERTICAL,
@@ -108,12 +117,13 @@ export function attachEditor(barWidget, getBarCfg, actions) {
 
     // Right-click: open (snapshot the baseline) when closed; discard + close when open.
     const click = new Gtk.GestureClick({ button: 3 }); // secondary
-    click.connect('pressed', () => {
+    click.connect('pressed', (_gesture, _nPress, x, y) => {
         if (popover.is_visible()) {
             revert();
         } else {
             base = { ...getBarCfg() };
             pending = {};
+            anchor = { x, y }; // pin the popover to the click point (bar-local coords)
             rebuild();
             popover.popup();
         }
