@@ -80,6 +80,8 @@ export class ExtensionHost {
         // uuid -> winning dir (USER > BUILTIN), kept even for hidden/unloaded exts so the editor
         // palette can offer them (and re-enable / re-load resolves the right dir).
         this._knownDirs = new Map();
+        this._names = new Map(); // uuid -> friendly name, kept after teardown so a HIDDEN ext still
+        // shows its name (not the raw uuid) in the editor's "+ Add extension" palette.
         this._loading = new Set(); // uuids with a re-enable load in flight (coalesce duplicates)
     }
 
@@ -249,7 +251,10 @@ export class ExtensionHost {
         // the editor palette can offer it and re-enable resolves the right dir.
         const isBuiltin = dir.startsWith(BUILTIN_DIR);
         const prevKnown = this._knownDirs.get(uuid);
-        if (!(isBuiltin && prevKnown && prevKnown.startsWith(USER_DIR))) this._knownDirs.set(uuid, dir);
+        if (!(isBuiltin && prevKnown && prevKnown.startsWith(USER_DIR))) {
+            this._knownDirs.set(uuid, dir);
+            this._names.set(uuid, manifest.name); // survives teardown for the palette
+        }
 
         // Hidden by an override (enabled:false) → never import its code. If it's currently loaded
         // (a live hide), tear it down. This is the tombstone path: the item stays in items[].
@@ -414,7 +419,7 @@ export class ExtensionHost {
             const p = this._placement.get(uuid);
             out.push({
                 uuid,
-                name: (e && e.manifest.name) || uuid,
+                name: (e && e.manifest.name) || this._names.get(uuid) || uuid,
                 mounted: this._exts.has(uuid),
                 enabled: p ? p.enabled : true,
                 manifestSlot: e ? e.manifest.position : null,
@@ -752,7 +757,10 @@ export class ExtensionHost {
         // Prune any known-dir entry pointing at the removed dir (covers a HIDDEN ext whose _byDir
         // was already cleared by teardown) so its palette entry doesn't ghost after a live delete.
         for (const [u, d] of this._knownDirs) {
-            if (d === dir) this._knownDirs.delete(u);
+            if (d === dir) {
+                this._knownDirs.delete(u);
+                this._names.delete(u);
+            }
         }
     }
 
