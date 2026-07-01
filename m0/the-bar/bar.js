@@ -114,7 +114,39 @@ app.connect('activate', () => {
     const host = new ExtensionHost({ slots, core, ws, getBarEdge: () => barCfg.edge });
     host.start();
 
-    win.set_child(bar);
+    // Wrap the bar in an overlay so the editor can hang a resize handle over its inner edge.
+    // The overlay measures ONLY the bar (we never call set_measure_overlay), so
+    // bar.set_size_request stays the sole thickness lever — the handle adds nothing to the size.
+    const overlay = new Gtk.Overlay();
+    overlay.set_child(bar);
+    win.set_child(overlay);
+    installHandleCss();
+
+    // A thin drag handle on the bar's INNER edge (opposite the anchored edge). Hidden until the
+    // editor opens; dragging it resizes the bar thickness live (via the editor's set({ size })).
+    const handle = new Gtk.Box({ visible: false });
+    handle.add_css_class('bar-resize-handle');
+    overlay.add_overlay(handle);
+    // Cursors are immutable — build the two once instead of per setHandleEdge call (it runs on
+    // every size drag-update).
+    const cursorNS = Gdk.Cursor.new_from_name('ns-resize', null);
+    const cursorEW = Gdk.Cursor.new_from_name('ew-resize', null);
+    function setHandleEdge(edge) {
+        const A = Gtk.Align;
+        if (edge === 'top' || edge === 'bottom') {
+            handle.set_halign(A.FILL);
+            handle.set_valign(edge === 'top' ? A.END : A.START);
+            handle.set_size_request(-1, 8);
+            handle.set_cursor(cursorNS);
+        } else {
+            handle.set_valign(A.FILL);
+            handle.set_halign(edge === 'left' ? A.END : A.START);
+            handle.set_size_request(8, -1);
+            handle.set_cursor(cursorEW);
+        }
+    }
+    setHandleEdge(barCfg.edge);
+
     win.present();
 
     // Re-apply a bar's surface (edge / size / mode / layer / margins) to the LIVE window
@@ -136,6 +168,7 @@ app.connect('activate', () => {
         bar[horiz ? 'margin_end' : 'margin_bottom'] = 8;
         const thick = cfg.size > 0 ? cfg.size : 32;
         bar.set_size_request(horiz ? -1 : thick, horiz ? thick : -1);
+        setHandleEdge(cfg.edge); // re-pin the resize handle to the (possibly new) inner edge
         // Request a relayout + the next frame-clock paint, so GDK commits the queued
         // gtk4-layer-shell state promptly. (The actual fix is compositor-side: the-core now
         // sends frame callbacks on damage-less frames, which is what unfreezes GDK's frame clock
@@ -152,6 +185,7 @@ app.connect('activate', () => {
     // needs a rebuild (a different bar selected, the current bar disabled, or its item set
     // changed) restarts cleanly. (enabled/output aren't live-reconciled yet — they restart.)
     function reconcileFromDisk() {
+        rawBarCache = null; // config may have changed on disk — drop the cached raw bar
         const next = loadConfig(SELF_DIR);
         const cfg = next.bars.find((b) => b.id === barCfg.id) || next.bars.find((b) => b.enabled) || next.bars[0];
         if (!cfg) return;
@@ -169,18 +203,26 @@ app.connect('activate', () => {
     }
 
     // The raw (unresolved) config bar by id, so a preview re-resolves cleanly — esp. mode
-    // presets, which would be shadowed if we re-resolved an already-resolved bar.
+    // presets, which would be shadowed if we re-resolved an already-resolved bar. Cached: a drag
+    // fires preview() at pointer-motion rate, and the on-disk config can't change mid-edit (it's
+    // only written on commit) — so we parse once and drop the cache whenever we reconcile from
+    // disk (commit / discard / external edit), the only moments the file can differ.
+    let rawBarCache = null;
     function loadRawBar(id) {
+        if (rawBarCache && rawBarCache.id === id) return rawBarCache.bar;
+        const fallback = { id };
         const path = resolveConfigPath(SELF_DIR);
-        if (!path) return { id };
+        if (!path) return fallback;
         try {
             const [ok, bytes] = GLib.file_get_contents(path);
-            if (!ok) return { id };
+            if (!ok) return fallback;
             const raw = JSON.parse(new TextDecoder().decode(bytes));
             const found = Array.isArray(raw.bars) && raw.bars.find((b) => b && b.id === id);
-            return found || { id };
+            const bar = found || fallback;
+            rawBarCache = { id, bar };
+            return bar;
         } catch (e) {
-            return { id };
+            return fallback;
         }
     }
 
@@ -189,7 +231,7 @@ app.connect('activate', () => {
     //  - commit:  persist `pending` to the user config (never the in-tree default)
     //  - discard: reconcile back to the on-disk config (reverts the preview)
     const writeTarget = ensureUserConfig(SELF_DIR);
-    attachEditor(bar, () => barCfg, {
+    attachEditor(overlay, () => barCfg, {
         preview: (pending) => {
             const resolved = resolveBar({ ...loadRawBar(barCfg.id), ...pending });
             if (resolved) reconcileSurface(resolved);
@@ -212,10 +254,24 @@ app.connect('activate', () => {
             return true;
         },
         discard: () => reconcileFromDisk(),
-    });
+    }, { handle });
 
     watchConfig(() => reconcileFromDisk());
 });
+
+// A subtle resize-handle strip, brighter on hover. Added once (activate runs once per app).
+function installHandleCss() {
+    const css = new Gtk.CssProvider();
+    css.load_from_data(
+        '.bar-resize-handle { background-color: rgba(120,140,255,0.35); }' +
+            '.bar-resize-handle:hover { background-color: rgba(120,140,255,0.7); }',
+        -1
+    );
+    const display = Gdk.Display.get_default();
+    if (display) {
+        Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+}
 
 // Watch the resolved config file for changes (debounced; handles editors that save
 // atomically via temp-file + rename, like the extension watcher does). Keeps a
