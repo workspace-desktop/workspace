@@ -99,7 +99,7 @@ app.connect('activate', () => {
     // starts at the configured size, not the thickness pin (reconcileSurface keeps them in sync).
     const THICKNESS = barCfg.size > 0 ? barCfg.size : 32;
     if (barCfg.mode === 'free') {
-        bar.set_size_request(barCfg.width > 0 ? barCfg.width : -1, barCfg.height > 0 ? barCfg.height : -1);
+        bar.set_size_request(...freeSizeRequest(barCfg, horizontal, THICKNESS));
     } else {
         bar.set_size_request(horizontal ? -1 : THICKNESS, horizontal ? THICKNESS : -1);
     }
@@ -189,7 +189,7 @@ app.connect('activate', () => {
         if (cfg.mode === 'free') {
             // Free bars size to width×height (0 = natural on that axis); the single-corner anchor
             // lets the un-anchored edges take the request.
-            bar.set_size_request(cfg.width > 0 ? cfg.width : -1, cfg.height > 0 ? cfg.height : -1);
+            bar.set_size_request(...freeSizeRequest(cfg, horiz, thick));
         } else {
             bar.set_size_request(horiz ? -1 : thick, horiz ? thick : -1);
         }
@@ -287,6 +287,17 @@ app.connect('activate', () => {
 
     watchConfig(() => reconcileFromDisk());
 });
+
+// Size request for a free bar: width×height (0 = natural on that axis), but the CROSS-axis floors
+// to the thickness so empty async-loading slots don't balloon toward GTK's default toplevel size
+// (the same floor the edge-anchored path keeps). horiz → cross-axis is height; else width.
+function freeSizeRequest(cfg, horiz, thick) {
+    let w = cfg.width > 0 ? cfg.width : -1;
+    let h = cfg.height > 0 ? cfg.height : -1;
+    if (horiz && h < 0) h = thick;
+    else if (!horiz && w < 0) w = thick;
+    return [w, h];
+}
 
 // A subtle resize-handle strip, brighter on hover. Added once (activate runs once per app).
 function installHandleCss() {

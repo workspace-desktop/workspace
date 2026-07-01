@@ -27,6 +27,8 @@ export function deriveSurface(bar) {
             keyboard: bar.keyboard,
             orientation: horizontal ? 'horizontal' : 'vertical',
             thickness: bar.size,
+            // width/height are informational (like thickness/orientation): updateLayerShell doesn't
+            // apply them — bar.js sets the window size request from bar.width/bar.height.
             width: bar.width || 0, // 0 = natural
             height: bar.height || 0,
         };

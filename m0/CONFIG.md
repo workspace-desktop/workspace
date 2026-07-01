@@ -66,6 +66,8 @@ There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **mode
 
 > **Changed:** `floating` used to be a content-sized overlay (`length:fit`, `size:0`, no margin). That behaviour is now **`free`**. A bar that explicitly overrides `length`/`size` keeps its values (presets only fill unset fields).
 
+> **Changed (`free` placement):** `free` no longer uses `margin` — it's placed by `x`/`y` (offset from the top-left corner), defaulting to `12`/`12`. A pre-existing `free` bar that relied on the old `margin:12` inset now sits at the top-left corner instead of centered; set `x`/`y` (or drag it) to reposition.
+
 Resolution per field: explicit value → mode preset → global default.
 
 ### `exclusive` (edge-meeting)

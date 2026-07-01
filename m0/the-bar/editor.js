@@ -188,11 +188,19 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
         popover.set_child(box);
     }
 
+    // The thickness resize handle is shown in edit mode, EXCEPT on a free bar — free bars resize
+    // via the W/H steppers, and the handle can't resize them anyway (it drives `size`, which free
+    // ignores). Hiding it also removes a second button-1 drag target overlapping the move gesture.
+    function syncHandle() {
+        if (chrome.handle) chrome.handle.set_visible(popover.is_visible() && cur().mode !== 'free');
+    }
+
     // Preview a change live (re-arranges the bar, not saved), then refresh the popover.
     function set(changes) {
         Object.assign(pending, changes);
         actions.preview(pending);
         rebuild();
+        syncHandle(); // a mode change flips whether the resize handle applies
     }
     // Fast path for a continuous drag: fires at pointer-motion rate, so it re-arranges the bar
     // but updates ONLY the size label in place — skipping the full popover rebuild() (a ~40-widget
@@ -239,7 +247,7 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
             anchor = { x, y }; // pin the popover to the click point (bar-local coords)
             rebuild();
             popover.popup();
-            if (chrome.handle) chrome.handle.set_visible(true); // reveal the drag handle in edit mode
+            syncHandle(); // reveal the resize handle in edit mode (unless free — W/H steppers instead)
         }
     });
     barWidget.add_controller(click);
@@ -250,6 +258,9 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
     // the +/- buttons.
     if (chrome.handle) {
         const drag = new Gtk.GestureDrag(); // default button 1
+        // Claim the sequence so this handle drag is exclusive — a descendant claim cancels the
+        // ancestor whole-bar move gesture, so grabbing the handle only ever resizes (never moves).
+        drag.connect('drag-begin', () => drag.set_state(Gtk.EventSequenceState.CLAIMED));
         drag.connect('drag-update', () => {
             const overlay = chrome.handle.get_parent();
             if (!overlay) return;
@@ -276,17 +287,19 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
     // gesture's cumulative OFFSET added to the press-time x/y — for a move the whole surface (and
     // its local coordinate frame) travels with the pointer, so the compositor's press-time grab
     // origin makes offset == compositor-space delta (stable, no drift, unlike the resize handle).
-    // BUBBLE phase + the built-in drag threshold let a plain click still reach the extension under
-    // the pointer; when the bar isn't a free bar in edit mode the gesture denies itself so nothing
-    // is stolen.
+    // It doesn't claim its sequence, so a descendant (a button/handle) that claims cancels it and
+    // plain clicks still reach the extension under the pointer; when the bar isn't a free bar in
+    // edit mode it explicitly denies itself so nothing is stolen. (drag-begin fires on press, so
+    // `moved` gates the drag-end rebuild to real moves only.)
     const move = new Gtk.GestureDrag();
-    move.set_propagation_phase(Gtk.PropagationPhase.BUBBLE);
     let moving = false;
+    let moved = false;
     let startX = 0;
     let startY = 0;
     let clampX = POS_MAX;
     let clampY = POS_MAX;
     move.connect('drag-begin', () => {
+        moved = false;
         if (!popover.is_visible() || cur().mode !== 'free') {
             moving = false;
             move.set_state(Gtk.EventSequenceState.DENIED); // release the sequence (clicks pass through)
@@ -305,6 +318,7 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
         if (!moving) return;
         const [ok, dx, dy] = move.get_offset();
         if (!ok) return;
+        moved = true;
         previewMove(
             Math.max(0, Math.min(clampX, Math.round(startX + dx))),
             Math.max(0, Math.min(clampY, Math.round(startY + dy)))
@@ -313,7 +327,7 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
     move.connect('drag-end', () => {
         if (!moving) return;
         moving = false;
-        rebuild(); // sync footer (Save enabled) with the dragged position
+        if (moved) rebuild(); // sync footer (Save enabled) with the dragged position; skip on a pure click
     });
     barWidget.add_controller(move);
 
@@ -357,7 +371,8 @@ function monitorGeometry(widget) {
     try {
         const root = widget.get_root && widget.get_root();
         const surface = root && root.get_surface && root.get_surface();
-        const display = Gdk.Display.get_default();
+        // Prefer the widget's own display (multi-display-correct); fall back to the default.
+        const display = (root && root.get_display && root.get_display()) || Gdk.Display.get_default();
         if (surface && display && display.get_monitor_at_surface) {
             const mon = display.get_monitor_at_surface(surface);
             if (mon) return mon.get_geometry();
