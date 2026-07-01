@@ -113,6 +113,7 @@ app.connect('activate', () => {
 
     const host = new ExtensionHost({ slots, core, ws, getBarEdge: () => barCfg.edge });
     host.start();
+    host.setSpacers(barCfg.items || [], horizontal); // layout spacers (empty flex/space items)
 
     // Wrap the bar in an overlay so the editor can hang a resize handle over its inner edge.
     // The overlay measures ONLY the bar (we never call set_measure_overlay), so
@@ -154,7 +155,18 @@ app.connect('activate', () => {
     // signature guard skips a redundant re-commit (e.g. the watcher firing after the editor
     // already applied the same change) so an open popover isn't disturbed by a no-op configure.
     let _lastSig = null;
+    // Spacers depend on items + orientation, NOT the surface sig below (which omits items). Track
+    // them separately so a spacer-only preview still re-lays-out even when the surface is unchanged.
+    let _lastItemsSig = JSON.stringify([barCfg.items || null, horizontal]);
     function reconcileSurface(cfg) {
+        // Orientation follows the edge (top/bottom = horizontal); derive it without the full
+        // surface update so spacers re-apply even when the surface early-returns.
+        const horiz0 = cfg.edge === 'top' || cfg.edge === 'bottom';
+        const itemsSig = JSON.stringify([cfg.items || null, horiz0]);
+        if (itemsSig !== _lastItemsSig) {
+            _lastItemsSig = itemsSig;
+            host.setSpacers(cfg.items || [], horiz0);
+        }
         const sig = JSON.stringify([cfg.edge, cfg.length, cfg.align, cfg.exclusive, cfg.size, cfg.layer, cfg.margin, cfg.keyboard]);
         if (sig === _lastSig) return;
         _lastSig = sig;
@@ -189,10 +201,14 @@ app.connect('activate', () => {
         const next = loadConfig(SELF_DIR);
         const cfg = next.bars.find((b) => b.id === barCfg.id) || next.bars.find((b) => b.enabled) || next.bars[0];
         if (!cfg) return;
+        // Spacers reconcile live (reconcileSurface re-lays them out), so only an EXTENSION-item
+        // change forces a restart — extension mounting still ignores items[] until the live-mount
+        // host lands. Compare with spacers stripped so adding/removing a spacer never restarts.
+        const extItems = (items) => JSON.stringify((items || []).filter((i) => i.type !== 'spacer'));
         if (
             cfg.id !== barCfg.id ||
             !cfg.enabled ||
-            JSON.stringify(cfg.items) !== JSON.stringify(barCfg.items)
+            extItems(cfg.items) !== extItems(barCfg.items)
         ) {
             log('the-bar: structure changed; restarting to apply');
             app.quit();

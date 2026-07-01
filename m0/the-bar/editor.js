@@ -103,6 +103,42 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
             [['Always', 'always'], ['Auto-hide', 'autohide'], ['Smart-hide', 'dodge'], ['Overview', 'overview']],
             c.reveal || 'always', (reveal) => set({ reveal })));
 
+        // Spacers: empty items that either grow to eat slack or hold a fixed width, so you can
+        // spread a slot's widgets out. Each edit rewrites the whole `items` array through the same
+        // live-preview path; extensions in `items` are carried through untouched.
+        box.append(makeHeading('Spacers'));
+        const items = (c.items || []).slice();
+        const updateItem = (idx, changes) =>
+            set({ items: items.map((it, i) => (i === idx ? { ...it, ...changes } : it)) });
+        items.forEach((it, idx) => {
+            if (it.type !== 'spacer') return;
+            const row = new Gtk.Box({ spacing: 6 });
+            row.append(makeChoiceRow(['start', 'center', 'end'], it.slot || 'start', (slot) => updateItem(idx, { slot })));
+            const rm = new Gtk.Button({ label: '×' });
+            rm.connect('clicked', () => set({ items: items.filter((_, i) => i !== idx) }));
+            row.append(rm);
+            box.append(row);
+
+            const row2 = new Gtk.Box({ spacing: 6 });
+            const grow = it.grow !== false;
+            row2.append(makeChoiceRow([['Grow', true], ['Fixed', false]], grow, (g) => updateItem(idx, { grow: g })));
+            if (!grow) {
+                const s = it.size > 0 ? it.size : 32;
+                const minus = new Gtk.Button({ label: '−' });
+                const plus = new Gtk.Button({ label: '+' });
+                minus.connect('clicked', () => updateItem(idx, { size: Math.max(MIN_SIZE, s - SIZE_STEP) }));
+                plus.connect('clicked', () => updateItem(idx, { size: s + SIZE_STEP }));
+                row2.append(minus);
+                row2.append(new Gtk.Label({ label: `${s}px`, width_chars: 5 }));
+                row2.append(plus);
+            }
+            box.append(row2);
+        });
+        const addSpacer = new Gtk.Button({ label: '+ Spacer' });
+        addSpacer.connect('clicked', () =>
+            set({ items: items.concat([{ type: 'spacer', slot: 'start', order: 50 + items.length, grow: true, size: 32 }]) }));
+        box.append(addSpacer);
+
         // Save commits; the left button discards a pending change, or just closes when clean
         // (so there's always a visible way out — the popover doesn't close on click-outside).
         box.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL, margin_top: 4 }));
