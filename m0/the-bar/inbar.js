@@ -75,12 +75,13 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
     });
     rclick.connect('pressed', (_g, _n, x, y) => {
         const picked = overlay.pick(x, y, Gtk.PickFlags.DEFAULT);
-        // A right-click on a "+" marker is neither an item menu nor a bar-background
-        // click: SWALLOW it. Denying would let it bubble to the popup editor's gesture,
-        // which reads right-click-while-open as discard+close — losing the whole edit
-        // session to a mis-click on a button that only exists in edit mode.
+        // A right-click on a "+" marker OR inside any popover (item menu, picker, the
+        // popup editor itself — popovers are widget-tree children of the overlay) is
+        // neither an item menu nor a bar-background click: SWALLOW it. Denying would
+        // let it bubble to the popup editor's gesture, which reads right-click-while-
+        // open as discard+close — losing the whole edit session to a mis-click.
         for (let c = picked; c && c !== overlay; c = c.get_parent()) {
-            if (c._isInsertPoint) {
+            if (c._isInsertPoint || c instanceof Gtk.Popover) {
                 rclick.set_state(Gtk.EventSequenceState.CLAIMED);
                 return;
             }

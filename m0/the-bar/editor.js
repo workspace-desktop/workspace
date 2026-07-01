@@ -370,6 +370,7 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
             // so it composes raw+pending exactly like any other preview).
             if (dirty()) actions.preview(pending);
             rebuild();
+            syncHandle(); // the new baseline may have flipped free <-> non-free
         },
     };
 }

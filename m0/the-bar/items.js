@@ -84,6 +84,11 @@ export function materializeSeq(items, seq, slot) {
     items.forEach((it, i) => {
         if (it && it.type === 'spacer') spacerAt.push(i);
     });
+    const seqUuids = new Set();
+    for (const s of seq) {
+        if (s.kind === 'extension') seqUuids.add(s.uuid);
+        else if (s.kind === 'new' && s.item.type !== 'spacer') seqUuids.add(s.item.uuid);
+    }
     let out = items.slice();
     seq.forEach((s, i) => {
         const order = (i + 1) * 10;
@@ -99,6 +104,18 @@ export function materializeSeq(items, seq, slot) {
             if (s.item.type === 'spacer') out.push({ ...s.item, slot, order });
             else out = upsertExt(out, s.item.uuid, { slot, order, enabled: true });
         }
+    });
+    // seq covers only MOUNTED content. An enabled same-slot override whose extension
+    // hasn't mounted yet (import still in flight, or a failed load pending a retry)
+    // keeps a stale order that could later drop it into the middle of the arrangement
+    // just made — rebase those to AFTER the arranged content instead.
+    let tail = (seq.length + 1) * 10;
+    out = out.map((it) => {
+        if (!it || it.type === 'spacer' || it.enabled === false) return it;
+        if (it.slot !== slot || seqUuids.has(it.uuid)) return it;
+        const order = tail;
+        tail += 10;
+        return { ...it, order };
     });
     return out;
 }

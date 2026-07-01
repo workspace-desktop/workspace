@@ -101,6 +101,27 @@ const spacer = (slot, order, extra = {}) => ({ type: 'spacer', slot, order, grow
     assert.equal(out.find((it) => it.type === 'spacer').order, 80);
 }
 
+// --- materializeSeq rebases a same-slot entry whose extension isn't mounted yet ------------
+
+{
+    // 'ghost' is enabled in 'start' but absent from the mounted sequence (still
+    // loading): after arranging [a, b] its stale order 5 must not drop it between
+    // them when it mounts — it gets rebased after the arrangement.
+    const items = [ext('ghost', 'start', 5), ext('a', 'start', 10)];
+    const seq = [
+        { kind: 'extension', uuid: 'a' },
+        { kind: 'new', item: { type: 'extension', uuid: 'b' } },
+    ];
+    const out = materializeSeq(items, seq, 'start');
+    assert.equal(out.find((it) => it.uuid === 'a').order, 10);
+    assert.equal(out.find((it) => it.uuid === 'b').order, 20);
+    assert.equal(out.find((it) => it.uuid === 'ghost').order, 30);
+    // a HIDDEN tombstone in the slot is not touched (it isn't part of the arrangement)
+    const items2 = [ext('gone', 'start', 5, { enabled: false })];
+    const out2 = materializeSeq(items2, [{ kind: 'new', item: { type: 'extension', uuid: 'c' } }], 'start');
+    assert.equal(out2.find((it) => it.uuid === 'gone').order, 5);
+}
+
 // --- spacer index addressing ---------------------------------------------------------------
 
 {
