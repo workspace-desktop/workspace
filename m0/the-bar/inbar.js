@@ -54,9 +54,15 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         const c = editor.isOpen() ? editor.current() : getBarCfg();
         return (c.items || []).slice();
     };
+    // Returns whether the edit TOOK: an open editor always accepts (it's a preview), a
+    // closed-editor commit can fail to persist — callers keep their menu open then, so a
+    // failed Save isn't mistaken for a done one (same contract as the popup editor).
     const apply = (items) => {
-        if (editor.isOpen()) editor.setItems(items);
-        else commitItems(items);
+        if (editor.isOpen()) {
+            editor.setItems(items);
+            return true;
+        }
+        return commitItems(items) !== false;
     };
 
     // --- right-click router (capture phase, ahead of the popup editor's bubble gesture) --
@@ -69,6 +75,16 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
     });
     rclick.connect('pressed', (_g, _n, x, y) => {
         const picked = overlay.pick(x, y, Gtk.PickFlags.DEFAULT);
+        // A right-click on a "+" marker is neither an item menu nor a bar-background
+        // click: SWALLOW it. Denying would let it bubble to the popup editor's gesture,
+        // which reads right-click-while-open as discard+close — losing the whole edit
+        // session to a mis-click on a button that only exists in edit mode.
+        for (let c = picked; c && c !== overlay; c = c.get_parent()) {
+            if (c._isInsertPoint) {
+                rclick.set_state(Gtk.EventSequenceState.CLAIMED);
+                return;
+            }
+        }
         const hit = picked ? host.identify(picked) : null;
         if (!hit) {
             rclick.set_state(Gtk.EventSequenceState.DENIED);
@@ -123,7 +139,7 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
                 const cat = host.listExtensions();
                 const now = cat.find((c) => c.uuid === hit.uuid);
                 const items = now && extMoveToSlot(currentItems(), cat, now, slot);
-                if (items) apply(items);
+                if (items && !apply(items)) return; // persist failed — keep the menu
                 close();
             })
         );
@@ -153,7 +169,7 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         rm.add_css_class('destructive-action');
         rm.connect('clicked', () => {
             const now = host.listExtensions().find((c) => c.uuid === hit.uuid);
-            if (now) apply(extHide(currentItems(), now));
+            if (now && !apply(extHide(currentItems(), now))) return; // keep the menu
             close();
         });
         box.append(rm);
@@ -161,48 +177,54 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
     }
 
     // Per-spacer menu: grow/fixed (+ size steppers when fixed) and remove. spacerIndex is
-    // stable across patches (array order never changes), so live re-reads stay valid.
+    // stable across patches (array order never changes), so live re-reads stay valid. The
+    // content re-renders IN PLACE on a grow/fixed switch, so the size steppers appear the
+    // moment Fixed is chosen — no close-and-reopen dance.
     function buildSpacerMenu(box, close, hit) {
         const nthSpacer = (items) => items.filter((it) => it && it.type === 'spacer')[hit.spacerIndex];
-        const sp = nthSpacer(currentItems());
-        if (!sp) return false;
-        box.append(makeTitle('Spacer'));
+        if (!nthSpacer(currentItems())) return false;
 
-        box.append(
-            makeChoiceRow([['Grow', true], ['Fixed', false]], sp.grow !== false, (grow) => {
-                apply(patchSpacer(currentItems(), hit.spacerIndex, { grow }));
-                close(); // reopen for the size steppers — keeps this menu's content static
-            })
-        );
+        function render() {
+            for (let c = box.get_first_child(); c; c = box.get_first_child()) box.remove(c);
+            const sp = nthSpacer(currentItems());
+            if (!sp) return close(); // vanished under the menu (external edit)
+            box.append(makeTitle('Spacer'));
 
-        if (sp.grow === false) {
-            const row = new Gtk.Box({ spacing: 6 });
-            const minus = new Gtk.Button({ label: '−' });
-            const plus = new Gtk.Button({ label: '+' });
-            const val = new Gtk.Label({ label: `${sp.size > 0 ? sp.size : 32}px`, width_chars: 5 });
-            const step = (d) => {
-                const cur = nthSpacer(currentItems());
-                if (!cur) return close();
-                const base = cur.size > 0 ? cur.size : 32;
-                const size = Math.max(SPACER_MIN, Math.min(SPACER_MAX, base + d));
-                apply(patchSpacer(currentItems(), hit.spacerIndex, { size }));
-                val.set_label(`${size}px`);
-            };
-            minus.connect('clicked', () => step(-SPACER_STEP));
-            plus.connect('clicked', () => step(+SPACER_STEP));
-            row.append(minus);
-            row.append(val);
-            row.append(plus);
-            box.append(row);
+            box.append(
+                makeChoiceRow([['Grow', true], ['Fixed', false]], sp.grow !== false, (grow) => {
+                    if (apply(patchSpacer(currentItems(), hit.spacerIndex, { grow }))) render();
+                })
+            );
+
+            if (sp.grow === false) {
+                const row = new Gtk.Box({ spacing: 6 });
+                const minus = new Gtk.Button({ label: '−' });
+                const plus = new Gtk.Button({ label: '+' });
+                const val = new Gtk.Label({ label: `${sp.size > 0 ? sp.size : 32}px`, width_chars: 5 });
+                const step = (d) => {
+                    const cur = nthSpacer(currentItems());
+                    if (!cur) return close();
+                    const base = cur.size > 0 ? cur.size : 32;
+                    const size = Math.max(SPACER_MIN, Math.min(SPACER_MAX, base + d));
+                    if (apply(patchSpacer(currentItems(), hit.spacerIndex, { size }))) val.set_label(`${size}px`);
+                };
+                minus.connect('clicked', () => step(-SPACER_STEP));
+                plus.connect('clicked', () => step(+SPACER_STEP));
+                row.append(minus);
+                row.append(val);
+                row.append(plus);
+                box.append(row);
+            }
+
+            const rm = new Gtk.Button({ label: 'Remove' });
+            rm.add_css_class('destructive-action');
+            rm.connect('clicked', () => {
+                if (!apply(removeSpacer(currentItems(), hit.spacerIndex))) return; // keep the menu
+                close();
+            });
+            box.append(rm);
         }
-
-        const rm = new Gtk.Button({ label: 'Remove' });
-        rm.add_css_class('destructive-action');
-        rm.connect('clicked', () => {
-            apply(removeSpacer(currentItems(), hit.spacerIndex));
-            close();
-        });
-        box.append(rm);
+        render();
         return true;
     }
 
@@ -248,6 +270,7 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
 
     function makeMarker(slot) {
         const b = new Gtk.Button({ label: '+' });
+        b._isInsertPoint = true; // the right-click router swallows presses on markers
         b.add_css_class('flat');
         b.add_css_class('bar-insert-point');
         b.set_tooltip_text('Add here');

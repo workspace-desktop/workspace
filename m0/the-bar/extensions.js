@@ -474,7 +474,7 @@ export class ExtensionHost {
         let slot = null;
         while (c) {
             const p = c.get_parent();
-            slot = p ? ['start', 'center', 'end'].find((k) => this._slots[k] === p) : null;
+            slot = p ? POSITIONS.find((k) => this._slots[k] === p) : null;
             if (slot) break;
             c = p;
         }

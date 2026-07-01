@@ -129,6 +129,10 @@ const spacer = (slot, order, extra = {}) => ({ type: 'spacer', slot, order, grow
     // move lands at the END of the target slot
     const moved = extMoveToSlot(items, catalog, catalog[0], 'end');
     assert.deepEqual(moved, [{ type: 'extension', uuid: 'a', slot: 'end', order: 20 }]);
+    // ... which includes SPACERS the catalog can't see (else a trailing spacer stays last)
+    const withSpacer = [spacer('end', 50)];
+    const moved2 = extMoveToSlot(withSpacer, catalog, catalog[0], 'end');
+    assert.equal(moved2.find((it) => it.uuid === 'a').order, 60);
     // moving to the current slot is a no-op
     assert.equal(extMoveToSlot(items, catalog, catalog[0], 'start'), null);
     // reorder swaps a and b, materializing the slot's orders

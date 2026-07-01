@@ -29,9 +29,16 @@ const inSlot = (catalog, slot) =>
         .sort((a, b) => (a.currentOrder ?? 0) - (b.currentOrder ?? 0));
 
 // Move an extension to the END of another slot; null when it's already there (no-op).
+// "End" means past EVERYTHING in the target slot: its extensions (the catalog) AND its
+// spacers (items[] — the catalog can't see those), else a trailing grow-spacer would
+// still sit visually after the "moved to the end" extension.
 export function extMoveToSlot(items, catalog, e, slot) {
     if (slot === e.currentSlot) return null;
-    const maxO = inSlot(catalog, slot).reduce((m, x) => Math.max(m, x.currentOrder ?? 0), 0);
+    const spacerMax = items.reduce(
+        (m, it) => (it && it.type === 'spacer' && it.slot === slot ? Math.max(m, it.order ?? 0) : m),
+        0
+    );
+    const maxO = inSlot(catalog, slot).reduce((m, x) => Math.max(m, x.currentOrder ?? 0), spacerMax);
     return upsertExt(items, e.uuid, { slot, order: maxO + 10 });
 }
 
@@ -85,6 +92,9 @@ export function materializeSeq(items, seq, slot) {
         } else if (s.kind === 'spacer') {
             const ii = spacerAt[s.spacerIndex];
             if (ii !== undefined) out[ii] = { ...out[ii], slot, order };
+            // A stale index (content changed under the caller) skips that entry rather
+            // than corrupting a neighbour — loudly, so a repro is traceable.
+            else console.warn(`items: seq references spacer ${s.spacerIndex} but items[] has fewer`);
         } else if (s.kind === 'new') {
             if (s.item.type === 'spacer') out.push({ ...s.item, slot, order });
             else out = upsertExt(out, s.item.uuid, { slot, order, enabled: true });

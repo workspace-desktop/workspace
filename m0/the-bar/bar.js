@@ -307,9 +307,10 @@ app.connect('activate', () => {
         commitItems: (items) => {
             if (!writeTarget || !writeBarEdit(writeTarget, barCfg.id, { items })) {
                 log('the-bar: could not write item edit; change not persisted');
-                return;
+                return false; // the menu that asked stays open — a failed edit is visible
             }
             reconcileFromDisk();
+            return true;
         },
     });
     inbarSync = () => inbar.sync();

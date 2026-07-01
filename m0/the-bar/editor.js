@@ -244,8 +244,14 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
         closeEditor();
     }
     function revert() {
-        if (dirty()) actions.discard(); // no disk-reconcile when there was nothing to revert
+        // Clear pending BEFORE the discard: the disk reconcile it triggers re-enters
+        // refreshBase, which re-previews any still-set pending — it must see the editor
+        // clean, or Discard would visually re-apply the edits it just abandoned. (The
+        // commit path is safe as-is: its reconcile happens with pending equal to what was
+        // just written, so the re-preview no-ops on the signature guards.)
+        const wasDirty = dirty();
         pending = {};
+        if (wasDirty) actions.discard(); // no disk-reconcile when there was nothing to revert
         closeEditor();
     }
 
@@ -358,6 +364,11 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
         refreshBase: (cfg) => {
             if (!popover.is_visible()) return;
             base = { ...cfg };
+            // The disk reconcile just re-arranged the live bar to the SAVED config; if
+            // there are pending edits the editor still shows as active, put their
+            // preview back on top of the new baseline (preview re-reads the raw config,
+            // so it composes raw+pending exactly like any other preview).
+            if (dirty()) actions.preview(pending);
             rebuild();
         },
     };
