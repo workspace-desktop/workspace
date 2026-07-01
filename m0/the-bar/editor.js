@@ -47,10 +47,14 @@ export function attachEditor(barWidget, getBarCfg, actions) {
         // Pin to the original click for SAME-edge previews (a mode/size change that resizes the
         // bar) so the popover doesn't slide off. On an EDGE change the click is on the old edge,
         // so clear the pin and let GTK re-anchor to the moved bar (else it drifts off-screen).
-        if (anchor && c.edge === base.edge) {
-            popover.set_pointing_to(new Gdk.Rectangle({ x: anchor.x, y: anchor.y, width: 1, height: 1 }));
-        } else {
-            popover.set_pointing_to(null);
+        if (anchor) {
+            // Same-edge preview → keep the pin; edge change → drop the stale pin (re-anchor to
+            // the moved bar). Only touched when there's a pin to manage.
+            popover.set_pointing_to(
+                c.edge === base.edge
+                    ? new Gdk.Rectangle({ x: anchor.x, y: anchor.y, width: 1, height: 1 })
+                    : null
+            );
         }
 
         const box = new Gtk.Box({
@@ -86,12 +90,12 @@ export function attachEditor(barWidget, getBarCfg, actions) {
         box.append(makeHeading('Layer'));
         box.append(makeChoiceRow(
             [['Background', 'background'], ['Normal', 'top'], ['On top', 'overlay']],
-            c.layer, (layer) => set({ layer })));
+            c.layer || 'top', (layer) => set({ layer })));
 
         box.append(makeHeading('Reveal'));
         box.append(makeChoiceRow(
             [['Always', 'always'], ['Auto-hide', 'autohide'], ['Smart-hide', 'dodge'], ['Overview', 'overview']],
-            c.reveal, (reveal) => set({ reveal })));
+            c.reveal || 'always', (reveal) => set({ reveal })));
 
         // Save commits; the left button discards a pending change, or just closes when clean
         // (so there's always a visible way out — the popover doesn't close on click-outside).
