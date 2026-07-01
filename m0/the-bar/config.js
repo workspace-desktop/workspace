@@ -280,16 +280,45 @@ function resolveExclusive(bar, mode) {
 
 // items: array of placed widget instances. Absent → null (host mounts all discovered
 // extensions at their default slot — reproduces today's behaviour). Present → validated.
+// Bounds for a fixed-size spacer (px along the bar axis). A grow spacer ignores this.
+const SPACER_MIN = 1;
+const SPACER_MAX = 4096;
+
 function resolveItems(bar) {
     if (!Array.isArray(bar.items)) return null;
     const out = [];
+    let spacerSeq = 0; // for synthesizing stable ids on unlabelled spacers
     for (const it of bar.items) {
-        if (typeof it !== 'object' || it === null || typeof it.uuid !== 'string' || !it.uuid) {
+        if (typeof it !== 'object' || it === null) {
+            log(`[config] bar '${bar.id}': non-object item; skipping it`);
+            continue;
+        }
+        // A spacer is empty flex/space — no uuid, doesn't mount an extension. Everything else
+        // is an extension (the default) and still requires a uuid.
+        if (it.type === 'spacer') {
+            const grow = it.grow !== false; // default: grow to eat all slack
+            const rawSize = Number.isFinite(it.size) ? it.size : 32;
+            const hasId = typeof it.id === 'string' && it.id;
+            out.push({
+                type: 'spacer',
+                // Synthesize a fallback id only for unnamed spacers, and only bump the counter
+                // then — so adding/removing a NAMED spacer never shifts another's auto-id.
+                id: hasId ? it.id : `spacer-${spacerSeq}`,
+                slot: SLOTS.includes(it.slot) ? it.slot : 'start',
+                order: Number.isInteger(it.order) ? it.order : 0,
+                grow,
+                size: Math.max(SPACER_MIN, Math.min(SPACER_MAX, Math.round(rawSize))),
+            });
+            if (!hasId) spacerSeq += 1;
+            continue;
+        }
+        if (typeof it.uuid !== 'string' || !it.uuid) {
             log(`[config] bar '${bar.id}': item without a uuid; skipping it`);
             continue;
         }
         const slot = SLOTS.includes(it.slot) ? it.slot : null; // null → manifest default
         out.push({
+            type: 'extension',
             uuid: it.uuid,
             slot,
             order: Number.isInteger(it.order) ? it.order : 0,

@@ -97,8 +97,29 @@ A macOS-style dock = `mode:dock` + `edge:bottom`. The GNOME dash = `mode:dock` +
   widget appear on multiple bars** (e.g. a clock on every screen).
 - `settings` — per-instance blob handed to the extension via `ctx.settings`.
 
-Omit `items` entirely and the bar mounts every discovered extension at its manifest
-default slot — an absent config reproduces today's bar exactly.
+Every item has a `type`, defaulting to `"extension"` (the shape above). Omit `items`
+entirely and the bar mounts every discovered extension at its manifest default slot — an
+absent config reproduces today's bar exactly.
+
+### Spacers
+
+A **spacer** is an empty layout item (`"type": "spacer"`) — it mounts no extension, it just
+takes up room in a slot so you can spread widgets out:
+
+```jsonc
+{ "type": "spacer", "id": "push", "slot": "start", "order": 50, "grow": true }
+{ "type": "spacer", "slot": "end", "order": 0, "grow": false, "size": 40 }
+```
+
+- `grow` (default `true`) — eats all slack along the bar axis (a `hexpand`/`vexpand` box), so
+  it springs its slot-mates apart / pushes them to the far end. `grow` only has slack to eat
+  in `length: fill` bars; in a content-sized `fit`/dock/free bar it collapses to nothing.
+- `size` — fixed pixels along the axis when `grow` is `false` (clamped 1–4096).
+- `slot` / `order` — same as extensions; a spacer interleaves with extensions by `order`.
+- `id` — optional stable handle (auto-assigned `spacer-N` if omitted).
+
+Spacers apply **live** (add/remove/edit them in the right-click editor without a restart);
+they layer on top of the auto-mounted extensions, so they never disturb extension placement.
 
 ## Wallpaper
 

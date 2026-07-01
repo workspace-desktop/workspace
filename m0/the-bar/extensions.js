@@ -72,6 +72,7 @@ export class ExtensionHost {
         this._currentWs = 0;
         this._wsListeners = new Set();
         this._rootMonitors = [];
+        this._spacers = []; // [{widget, slot}] — config-only empty flex/space items
     }
 
     start() {
@@ -277,6 +278,50 @@ export class ExtensionHost {
         });
         this._byDir.set(dir, uuid);
         log(`[bar/host] ${existing ? 'reloaded' : 'loaded'} ${uuid}`);
+    }
+
+    // --- spacers (config-only empty flex/space, interleaved with extensions) ---------
+    //
+    // A spacer is NOT an extension — it mounts no code, just an empty Gtk.Box that either
+    // grows to eat slack (grow) or holds a fixed pixel size along the bar axis. Spacers are
+    // layered on TOP of the auto-mounted extensions via setSpacers(), so extension mounting
+    // (which ignores items[]) is untouched. `horizontal` = the bar runs left↔right.
+
+    _makeSpacer(spec, horizontal) {
+        const box = new Gtk.Box();
+        box._isSpacer = true; // _mountInSlot sets _barOrder for every widget type
+        if (spec.grow) {
+            // Expand propagates slot-box → CenterBox, so a grow spacer springs its siblings apart
+            // (and gives right/end alignment) with no flat-layout rewrite.
+            if (horizontal) box.set_hexpand(true);
+            else box.set_vexpand(true);
+        } else if (horizontal) {
+            box.set_size_request(spec.size, -1);
+        } else {
+            box.set_size_request(-1, spec.size);
+        }
+        return box;
+    }
+
+    // Re-apply the full spacer set: drop the previously-mounted spacers, then mount the desired
+    // ones interleaved by order. Idempotent — safe to call on every reconcile / edge flip.
+    setSpacers(items, horizontal) {
+        for (const s of this._spacers) {
+            try {
+                this._slots[s.slot].remove(s.widget);
+            } catch (e) {
+                // slot may have changed shape; best-effort unmount
+            }
+        }
+        this._spacers = [];
+        if (!Array.isArray(items)) return;
+        for (const it of items) {
+            if (!it || it.type !== 'spacer') continue;
+            const slot = this._slots[it.slot] ? it.slot : 'start';
+            const w = this._makeSpacer(it, horizontal);
+            this._mountInSlot(slot, it.order ?? 0, w);
+            this._spacers.push({ widget: w, slot });
+        }
     }
 
     // --- mounting (single item, no whole-bar rebuild) -------------------------------

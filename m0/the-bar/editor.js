@@ -14,6 +14,12 @@ const MIN_SIZE = 16;
 const MAX_SIZE = 96;
 const SIZE_STEP = 4;
 
+// Fixed-spacer size stepper bounds (a spacer is a gap, so a wider range than bar thickness;
+// resolveItems clamps the hard limit to 1–4096).
+const SPACER_MIN = 8;
+const SPACER_MAX = 512;
+const SPACER_STEP = 8;
+
 // Open the popover AWAY from the bar's edge (top → down, left → right, …).
 const POSITION = {
     top: Gtk.PositionType.BOTTOM,
@@ -102,6 +108,47 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
         box.append(makeChoiceRow(
             [['Always', 'always'], ['Auto-hide', 'autohide'], ['Smart-hide', 'dodge'], ['Overview', 'overview']],
             c.reveal || 'always', (reveal) => set({ reveal })));
+
+        // Spacers: empty items that either grow to eat slack or hold a fixed width, so you can
+        // spread a slot's widgets out. Each edit rewrites the whole `items` array through the same
+        // live-preview path; extension items ride along (re-resolved to their canonical shape, but
+        // functionally unchanged — they still auto-mount, and an extension change never restarts here).
+        box.append(makeHeading('Spacers'));
+        const items = (c.items || []).slice();
+        const updateItem = (idx, changes) =>
+            set({ items: items.map((it, i) => (i === idx ? { ...it, ...changes } : it)) });
+        items.forEach((it, idx) => {
+            if (it.type !== 'spacer') return;
+            const row = new Gtk.Box({ spacing: 6 });
+            row.append(makeChoiceRow([['Start', 'start'], ['Center', 'center'], ['End', 'end']], it.slot || 'start', (slot) => updateItem(idx, { slot })));
+            const rm = new Gtk.Button({ label: '×' });
+            rm.connect('clicked', () => set({ items: items.filter((_, i) => i !== idx) }));
+            row.append(rm);
+            box.append(row);
+
+            const row2 = new Gtk.Box({ spacing: 6 });
+            const grow = it.grow !== false;
+            row2.append(makeChoiceRow([['Grow', true], ['Fixed', false]], grow, (g) => updateItem(idx, { grow: g })));
+            if (!grow) {
+                const s = it.size > 0 ? it.size : 32;
+                const minus = new Gtk.Button({ label: '−' });
+                const plus = new Gtk.Button({ label: '+' });
+                minus.connect('clicked', () => updateItem(idx, { size: Math.max(SPACER_MIN, s - SPACER_STEP) }));
+                plus.connect('clicked', () => updateItem(idx, { size: Math.min(SPACER_MAX, s + SPACER_STEP) }));
+                row2.append(minus);
+                row2.append(new Gtk.Label({ label: `${s}px`, width_chars: 5 }));
+                row2.append(plus);
+            }
+            box.append(row2);
+        });
+        const addSpacer = new Gtk.Button({ label: '+ Spacer' });
+        addSpacer.connect('clicked', () => {
+            // Land a new spacer after everything currently in the bar (max order + 1) so it
+            // doesn't collide with an existing order after a remove/re-add.
+            const nextOrder = items.reduce((m, it) => Math.max(m, it.order ?? 0), -1) + 1;
+            set({ items: items.concat([{ type: 'spacer', slot: 'start', order: nextOrder, grow: true, size: 32 }]) });
+        });
+        box.append(addSpacer);
 
         // Save commits; the left button discards a pending change, or just closes when clean
         // (so there's always a visible way out — the popover doesn't close on click-outside).
