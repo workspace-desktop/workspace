@@ -49,6 +49,8 @@ There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **mode
 | `align` | `start` / `center` / `end` | `center` | position along the edge when `length ≠ fill` |
 | `size` | int px (`0` = auto) | by mode | thickness across the bar |
 | `margin` | int or `{top,right,bottom,left}` | `0` | gap from the edge (floating) |
+| `x` / `y` | int px (`≥ 0`) | `0` | **`free` only** — offset from the top-left corner (drag the bar to set) |
+| `width` / `height` | int px (`0` = natural) | `0` | **`free` only** — fixed size |
 | `exclusive` | `auto` / `respect` / `ignore` / int | by mode | space reservation — the edge-meeting knob (below) |
 | `reveal` | `always` / `autohide` / `dodge` / `overview` | `always` | visibility behaviour (below) |
 | `stack` | int (`0` = outermost) | `0` | row order among bars sharing an edge |
@@ -60,7 +62,7 @@ There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **mode
 - **`bar`** — full-edge strip that reserves space: `length:fill`, `exclusive:auto`, `size:32`.
 - **`dock`** — content-sized, stays clear of other bars but reserves nothing: `length:fit`, `exclusive:respect`, `margin:8`. A macOS dock = `mode:dock`, `edge:bottom`.
 - **`floating`** — a **floating bar**: a full-length strip detached from the edge by a margin (empty all around), reserves nothing: `length:fill`, `exclusive:ignore`, `size:32`, `margin:12`.
-- **`free`** — free floating: a content-sized widget inset by a margin, overlaps: `length:fit`, `exclusive:ignore`, `margin:12`. (Arbitrary x/y + size placement is a follow-up.)
+- **`free`** — free floating: a content-or-fixed-size widget placed at an arbitrary `x`/`y` (offset from the top-left corner), overlapping everything: `length:fit`, `exclusive:ignore`, `x:12`, `y:12`. **Drag the whole bar** (in the right-click editor) to move it, or set `x`/`y`/`width`/`height` precisely; `width`/`height` `0` = natural. Implemented via a single top-left layer-shell anchor + the x/y as margins.
 
 > **Changed:** `floating` used to be a content-sized overlay (`length:fit`, `size:0`, no margin). That behaviour is now **`free`**. A bar that explicitly overrides `length`/`size` keeps its values (presets only fill unset fields).
 

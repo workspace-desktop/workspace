@@ -95,9 +95,14 @@ app.connect('activate', () => {
     bar[horizontal ? 'margin_end' : 'margin_bottom'] = 8;
     // Pin the cross-axis thickness so async-loading (empty) slots don't balloon the window
     // to GTK's ~200px default; size 0 (auto) → a sane default thickness. Content can still
-    // grow it past this floor.
+    // grow it past this floor. A free bar instead sizes to its width×height (0 = natural), so it
+    // starts at the configured size, not the thickness pin (reconcileSurface keeps them in sync).
     const THICKNESS = barCfg.size > 0 ? barCfg.size : 32;
-    bar.set_size_request(horizontal ? -1 : THICKNESS, horizontal ? THICKNESS : -1);
+    if (barCfg.mode === 'free') {
+        bar.set_size_request(barCfg.width > 0 ? barCfg.width : -1, barCfg.height > 0 ? barCfg.height : -1);
+    } else {
+        bar.set_size_request(horizontal ? -1 : THICKNESS, horizontal ? THICKNESS : -1);
+    }
     const slots = {
         start: new Gtk.Box({ spacing: 8, orientation: ORIENT }),
         center: new Gtk.Box({ spacing: 8, orientation: ORIENT }),
@@ -167,7 +172,9 @@ app.connect('activate', () => {
             _lastItemsSig = itemsSig;
             host.setSpacers(cfg.items || [], horiz0);
         }
-        const sig = JSON.stringify([cfg.edge, cfg.length, cfg.align, cfg.exclusive, cfg.size, cfg.layer, cfg.margin, cfg.keyboard]);
+        // mode + x/y/width/height are in the sig so a free-mode move/resize (which leaves
+        // edge/size/margin untouched) still re-commits instead of hitting the early-return.
+        const sig = JSON.stringify([cfg.mode, cfg.edge, cfg.length, cfg.align, cfg.exclusive, cfg.size, cfg.layer, cfg.margin, cfg.keyboard, cfg.x, cfg.y, cfg.width, cfg.height]);
         if (sig === _lastSig) return;
         _lastSig = sig;
         const d = updateLayerShell(LayerShell, win, cfg);
@@ -179,7 +186,13 @@ app.connect('activate', () => {
         bar[horiz ? 'margin_start' : 'margin_top'] = 8;
         bar[horiz ? 'margin_end' : 'margin_bottom'] = 8;
         const thick = cfg.size > 0 ? cfg.size : 32;
-        bar.set_size_request(horiz ? -1 : thick, horiz ? thick : -1);
+        if (cfg.mode === 'free') {
+            // Free bars size to width×height (0 = natural on that axis); the single-corner anchor
+            // lets the un-anchored edges take the request.
+            bar.set_size_request(cfg.width > 0 ? cfg.width : -1, cfg.height > 0 ? cfg.height : -1);
+        } else {
+            bar.set_size_request(horiz ? -1 : thick, horiz ? thick : -1);
+        }
         setHandleEdge(cfg.edge); // re-pin the resize handle to the (possibly new) inner edge
         // Request a relayout + the next frame-clock paint, so GDK commits the queued
         // gtk4-layer-shell state promptly. (The actual fix is compositor-side: the-core now

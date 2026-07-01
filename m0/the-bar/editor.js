@@ -20,6 +20,13 @@ const SPACER_MIN = 8;
 const SPACER_MAX = 512;
 const SPACER_STEP = 8;
 
+// Free-placement geometry (mode:free): x/y offset + width/height. Steppers move in POS_STEP; the
+// hard bounds are generous (config coerces to non-negative). MIN_VISIBLE keeps a grabbable slice
+// on-monitor when dragging so a free bar can never be lost off-screen.
+const POS_STEP = 8;
+const POS_MAX = 8000;
+const MIN_VISIBLE = 40;
+
 // Open the popover AWAY from the bar's edge (top → down, left → right, …).
 const POSITION = {
     top: Gtk.PositionType.BOTTOM,
@@ -45,6 +52,7 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
     let base = {}; // resolved cfg at open (for highlighting + the revert baseline)
     let pending = {}; // accumulated, previewed-but-unsaved changes
     let sizeLabel = null; // the "NNpx" label — updated in place during a drag (no full rebuild)
+    const posLabels = { x: null, y: null }; // free-mode X/Y labels, updated live during a move drag
     let anchor = null; // where you right-clicked (bar-local coords) — the popover pins here so
     // it doesn't jump when a mode change resizes the bar (a full-width bar would otherwise
     // re-anchor the popover to the whole strip and get placed flush against an edge).
@@ -96,6 +104,18 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
         sizeRow.append(sizeLabel);
         sizeRow.append(thicker);
         box.append(sizeRow);
+
+        // Free placement: X/Y offset from the top-left corner + fixed W/H (0 = natural). Shown only
+        // in free mode; you can also DRAG the whole bar to move it (the move gesture below).
+        posLabels.x = null;
+        posLabels.y = null;
+        if (c.mode === 'free') {
+            box.append(makeHeading('Position & size — or drag the bar to move'));
+            posLabels.x = makeGeomRow(box, 'X', c.x || 0, (v) => set({ x: clampPos(v) }));
+            posLabels.y = makeGeomRow(box, 'Y', c.y || 0, (v) => set({ y: clampPos(v) }));
+            makeGeomRow(box, 'W', c.width || 0, (v) => set({ width: clampPos(v) }), true);
+            makeGeomRow(box, 'H', c.height || 0, (v) => set({ height: clampPos(v) }), true);
+        }
 
         // Display: which layer the bar sits on (applies live) + how it reveals (config now;
         // the hide/overview behaviours render once their machinery lands — see CONFIG.md).
@@ -182,6 +202,15 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
         actions.preview(pending);
         if (sizeLabel) sizeLabel.set_label(`${size}px`);
     }
+    // Same idea for a free-mode whole-bar move: update x/y + re-arrange, refresh only the X/Y
+    // labels in place (no full rebuild); rebuild() runs once at drag-end.
+    function previewMove(x, y) {
+        pending.x = x;
+        pending.y = y;
+        actions.preview(pending);
+        if (posLabels.x) posLabels.x.set_label(`${x}`);
+        if (posLabels.y) posLabels.y.set_label(`${y}`);
+    }
     function closeEditor() {
         if (chrome.handle) chrome.handle.set_visible(false); // hide the drag handle with the editor
         popover.popdown();
@@ -243,6 +272,51 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
         chrome.handle.add_controller(drag);
     }
 
+    // Free-mode whole-bar MOVE: in edit mode, drag anywhere on a free bar to move it. Uses the
+    // gesture's cumulative OFFSET added to the press-time x/y — for a move the whole surface (and
+    // its local coordinate frame) travels with the pointer, so the compositor's press-time grab
+    // origin makes offset == compositor-space delta (stable, no drift, unlike the resize handle).
+    // BUBBLE phase + the built-in drag threshold let a plain click still reach the extension under
+    // the pointer; when the bar isn't a free bar in edit mode the gesture denies itself so nothing
+    // is stolen.
+    const move = new Gtk.GestureDrag();
+    move.set_propagation_phase(Gtk.PropagationPhase.BUBBLE);
+    let moving = false;
+    let startX = 0;
+    let startY = 0;
+    let clampX = POS_MAX;
+    let clampY = POS_MAX;
+    move.connect('drag-begin', () => {
+        if (!popover.is_visible() || cur().mode !== 'free') {
+            moving = false;
+            move.set_state(Gtk.EventSequenceState.DENIED); // release the sequence (clicks pass through)
+            return;
+        }
+        moving = true;
+        const c = cur();
+        startX = c.x || 0;
+        startY = c.y || 0;
+        // Keep at least MIN_VISIBLE px on the monitor so a free bar can never be dragged off-screen.
+        const g = monitorGeometry(barWidget);
+        clampX = Math.max(0, (g ? g.width : POS_MAX) - MIN_VISIBLE);
+        clampY = Math.max(0, (g ? g.height : POS_MAX) - MIN_VISIBLE);
+    });
+    move.connect('drag-update', () => {
+        if (!moving) return;
+        const [ok, dx, dy] = move.get_offset();
+        if (!ok) return;
+        previewMove(
+            Math.max(0, Math.min(clampX, Math.round(startX + dx))),
+            Math.max(0, Math.min(clampY, Math.round(startY + dy)))
+        );
+    });
+    move.connect('drag-end', () => {
+        if (!moving) return;
+        moving = false;
+        rebuild(); // sync footer (Save enabled) with the dragged position
+    });
+    barWidget.add_controller(move);
+
     return popover;
 }
 
@@ -256,6 +330,42 @@ function makeHeading(text) {
     const l = new Gtk.Label({ label: text, xalign: 0 });
     l.add_css_class('dim-label');
     return l;
+}
+
+const clampPos = (v) => Math.max(0, Math.min(POS_MAX, Math.round(v)));
+
+// A labelled numeric stepper row: [label] [−] [value] [+]. Appends to `box`, returns the value
+// Label so a live move drag can update it in place. `isDim` → a 0 value renders as "auto".
+function makeGeomRow(box, label, val, onChange, isDim) {
+    const row = new Gtk.Box({ spacing: 6 });
+    row.append(new Gtk.Label({ label, width_chars: 2, xalign: 0 }));
+    const minus = new Gtk.Button({ label: '−' });
+    const plus = new Gtk.Button({ label: '+' });
+    const valLabel = new Gtk.Label({ label: isDim && !val ? 'auto' : `${val}`, width_chars: 5 });
+    minus.connect('clicked', () => onChange(val - POS_STEP));
+    plus.connect('clicked', () => onChange(val + POS_STEP));
+    row.append(minus);
+    row.append(valLabel);
+    row.append(plus);
+    box.append(row);
+    return valLabel;
+}
+
+// The Gdk.Rectangle geometry of the monitor a widget's window is on (for on-screen clamping),
+// or null if it can't be resolved (headless / not yet mapped).
+function monitorGeometry(widget) {
+    try {
+        const root = widget.get_root && widget.get_root();
+        const surface = root && root.get_surface && root.get_surface();
+        const display = Gdk.Display.get_default();
+        if (surface && display && display.get_monitor_at_surface) {
+            const mon = display.get_monitor_at_surface(surface);
+            if (mon) return mon.get_geometry();
+        }
+    } catch (e) {
+        // fall through to null
+    }
+    return null;
 }
 
 // A row of buttons; the one matching `current` is highlighted.

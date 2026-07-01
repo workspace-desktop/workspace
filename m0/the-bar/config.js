@@ -30,9 +30,10 @@ const MODES = {
     // Floating BAR: a full-length strip detached from the edge by a margin (empty all around);
     // reserves nothing, windows pass under it.
     floating: { length: 'fill', exclusive: 'ignore', size: 32, margin: 12, keyboard: 'none', layer: 'top' },
-    // Free floating: a content-sized widget inset by a margin, overlaps. (Arbitrary x/y + size
-    // placement is a follow-up — the drag editor.)
-    free: { length: 'fit', exclusive: 'ignore', size: 0, margin: 12, keyboard: 'none', layer: 'top' },
+    // Free floating: a content-or-fixed-size widget placed at an arbitrary x/y (offset from the
+    // top-left corner), overlapping everything. Drag the whole bar to move it (the graphical
+    // editor); width/height 0 = natural size.
+    free: { length: 'fit', exclusive: 'ignore', size: 0, x: 12, y: 12, width: 0, height: 0, keyboard: 'none', layer: 'top' },
 };
 
 // Global field defaults (under the mode preset).
@@ -49,6 +50,12 @@ const BAR_DEFAULTS = {
     reveal: 'always',
     keyboard: 'none',
     stack: 0,
+    // Free-placement geometry (mode:free only). x/y = offset from the top-left corner;
+    // width/height = fixed size (0 = natural). Ignored by every other mode.
+    x: 0,
+    y: 0,
+    width: 0,
+    height: 0,
 };
 
 const EDGES = ['top', 'bottom', 'left', 'right'];
@@ -175,6 +182,12 @@ export function resolveBar(rb) {
     bar.keyboard = KEYBOARDS.includes(bar.keyboard) ? bar.keyboard : 'none';
     bar.size = Number.isFinite(bar.size) && bar.size >= 0 ? Math.round(bar.size) : 0;
     bar.stack = Number.isInteger(bar.stack) ? bar.stack : 0;
+    // Free-placement geometry: non-negative ints; x/y offset, width/height (0 = natural).
+    const geom = (v) => (Number.isFinite(v) && v >= 0 ? Math.round(v) : 0);
+    bar.x = geom(bar.x);
+    bar.y = geom(bar.y);
+    bar.width = geom(bar.width);
+    bar.height = geom(bar.height);
     bar.reveal = REVEALS.includes(bar.reveal) ? bar.reveal : 'always';
     bar.length = resolveLength(bar.length);
     bar.margin = resolveMargin(bar.margin);

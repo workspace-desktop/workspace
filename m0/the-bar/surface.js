@@ -12,6 +12,26 @@
 // edge + the `align` perpendicular edge (start/end) or none (center, GTK natural size).
 export function deriveSurface(bar) {
     const horizontal = bar.edge === 'top' || bar.edge === 'bottom';
+
+    // Free placement: wlr-layer-shell can't position at an arbitrary point, so anchor to a
+    // SINGLE corner (top-left) and use the margins as the (x, y) offset from it. The un-anchored
+    // (right/bottom) edges take the window's size request, so width/height (0 = natural) size it.
+    // Reserves nothing (exclusiveZone -1) and overlaps everything. Drag moves it by editing x/y.
+    if (bar.mode === 'free') {
+        return {
+            namespace: `theshell-bar:${bar.id}`,
+            layer: bar.layer,
+            anchors: { top: true, left: true, bottom: false, right: false },
+            exclusiveZone: -1,
+            margins: { top: bar.y || 0, left: bar.x || 0, right: 0, bottom: 0 },
+            keyboard: bar.keyboard,
+            orientation: horizontal ? 'horizontal' : 'vertical',
+            thickness: bar.size,
+            width: bar.width || 0, // 0 = natural
+            height: bar.height || 0,
+        };
+    }
+
     const perpStart = horizontal ? 'left' : 'top';
     const perpEnd = horizontal ? 'right' : 'bottom';
 
@@ -46,6 +66,8 @@ export function deriveSurface(bar) {
         keyboard: bar.keyboard, // 'none'|'on-demand'|'exclusive'
         orientation: horizontal ? 'horizontal' : 'vertical',
         thickness: bar.size, // px ACROSS the bar (height when horizontal, width when vertical)
+        width: 0, // free-mode only; natural for edge-anchored bars
+        height: 0,
     };
 }
 
