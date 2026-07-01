@@ -298,15 +298,18 @@ function resolveItems(bar) {
         if (it.type === 'spacer') {
             const grow = it.grow !== false; // default: grow to eat all slack
             const rawSize = Number.isFinite(it.size) ? it.size : 32;
+            const hasId = typeof it.id === 'string' && it.id;
             out.push({
                 type: 'spacer',
-                id: typeof it.id === 'string' && it.id ? it.id : `spacer-${spacerSeq}`,
+                // Synthesize a fallback id only for unnamed spacers, and only bump the counter
+                // then — so adding/removing a NAMED spacer never shifts another's auto-id.
+                id: hasId ? it.id : `spacer-${spacerSeq}`,
                 slot: SLOTS.includes(it.slot) ? it.slot : 'start',
                 order: Number.isInteger(it.order) ? it.order : 0,
                 grow,
                 size: Math.max(SPACER_MIN, Math.min(SPACER_MAX, Math.round(rawSize))),
             });
-            spacerSeq += 1;
+            if (!hasId) spacerSeq += 1;
             continue;
         }
         if (typeof it.uuid !== 'string' || !it.uuid) {

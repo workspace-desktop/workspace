@@ -289,8 +289,7 @@ export class ExtensionHost {
 
     _makeSpacer(spec, horizontal) {
         const box = new Gtk.Box();
-        box._barOrder = spec.order ?? 0;
-        box._isSpacer = true;
+        box._isSpacer = true; // _mountInSlot sets _barOrder for every widget type
         if (spec.grow) {
             // Expand propagates slot-box → CenterBox, so a grow spacer springs its siblings apart
             // (and gives right/end alignment) with no flat-layout rewrite.

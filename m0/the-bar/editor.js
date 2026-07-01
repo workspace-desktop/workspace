@@ -120,7 +120,7 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
         items.forEach((it, idx) => {
             if (it.type !== 'spacer') return;
             const row = new Gtk.Box({ spacing: 6 });
-            row.append(makeChoiceRow(['start', 'center', 'end'], it.slot || 'start', (slot) => updateItem(idx, { slot })));
+            row.append(makeChoiceRow([['Start', 'start'], ['Center', 'center'], ['End', 'end']], it.slot || 'start', (slot) => updateItem(idx, { slot })));
             const rm = new Gtk.Button({ label: '×' });
             rm.connect('clicked', () => set({ items: items.filter((_, i) => i !== idx) }));
             row.append(rm);
