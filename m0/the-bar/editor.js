@@ -27,13 +27,18 @@ const POSITION = {
 //   preview — re-arrange the bar to (original + pending) WITHOUT saving (live preview)
 //   commit  — persist `pending` to the config
 //   discard — revert the bar to the saved config
-export function attachEditor(barWidget, getBarCfg, actions) {
+export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
     const popover = new Gtk.Popover();
     popover.set_parent(barWidget);
     popover.set_autohide(false); // non-grabbing: lets the bar re-arrange live while open
+    // Backstop: whatever closes the popover also hides the drag handle, so it can never linger
+    // visible (and input-capturing) after the editor is gone. closeEditor() also hides it up front
+    // for the normal paths; this covers any future close that bypasses commit/revert.
+    if (chrome.handle) popover.connect('closed', () => chrome.handle.set_visible(false));
 
     let base = {}; // resolved cfg at open (for highlighting + the revert baseline)
     let pending = {}; // accumulated, previewed-but-unsaved changes
+    let sizeLabel = null; // the "NNpx" label — updated in place during a drag (no full rebuild)
     let anchor = null; // where you right-clicked (bar-local coords) — the popover pins here so
     // it doesn't jump when a mode change resizes the bar (a full-width bar would otherwise
     // re-anchor the popover to the whole strip and get placed flush against an edge).
@@ -80,8 +85,9 @@ export function attachEditor(barWidget, getBarCfg, actions) {
         const thicker = new Gtk.Button({ label: '+' });
         thinner.connect('clicked', () => set({ size: Math.max(MIN_SIZE, size - SIZE_STEP) }));
         thicker.connect('clicked', () => set({ size: Math.min(MAX_SIZE, size + SIZE_STEP) }));
+        sizeLabel = new Gtk.Label({ label: `${size}px`, width_chars: 5 });
         sizeRow.append(thinner);
-        sizeRow.append(new Gtk.Label({ label: `${size}px`, width_chars: 5 }));
+        sizeRow.append(sizeLabel);
         sizeRow.append(thicker);
         box.append(sizeRow);
 
@@ -121,17 +127,29 @@ export function attachEditor(barWidget, getBarCfg, actions) {
         actions.preview(pending);
         rebuild();
     }
+    // Fast path for a continuous drag: fires at pointer-motion rate, so it re-arranges the bar
+    // but updates ONLY the size label in place — skipping the full popover rebuild() (a ~40-widget
+    // teardown per sample). rebuild() runs once at drag-end to refresh the footer's dirty state.
+    function previewSize(size) {
+        pending.size = size;
+        actions.preview(pending);
+        if (sizeLabel) sizeLabel.set_label(`${size}px`);
+    }
+    function closeEditor() {
+        if (chrome.handle) chrome.handle.set_visible(false); // hide the drag handle with the editor
+        popover.popdown();
+    }
     function commit() {
         // commit returns false if it couldn't persist — keep the editor open so a failed Save
         // is visible (it doesn't just close + silently revert).
         if (actions.commit(pending) === false) return;
         pending = {};
-        popover.popdown();
+        closeEditor();
     }
     function revert() {
         if (dirty()) actions.discard(); // no disk-reconcile when there was nothing to revert
         pending = {};
-        popover.popdown();
+        closeEditor();
     }
 
     // Right-click: open (snapshot the baseline) when closed; discard + close when open.
@@ -145,9 +163,38 @@ export function attachEditor(barWidget, getBarCfg, actions) {
             anchor = { x, y }; // pin the popover to the click point (bar-local coords)
             rebuild();
             popover.popup();
+            if (chrome.handle) chrome.handle.set_visible(true); // reveal the drag handle in edit mode
         }
     });
     barWidget.add_controller(click);
+
+    // Drag the edit-mode handle to resize the bar's thickness live. Maps the ABSOLUTE pointer
+    // position (not GestureDrag's accumulated offset — the handle sits on the moving inner edge,
+    // so an offset would drift) to a `size`, which flows through the same set()/preview path as
+    // the +/- buttons.
+    if (chrome.handle) {
+        const drag = new Gtk.GestureDrag(); // default button 1
+        drag.connect('drag-update', () => {
+            const overlay = chrome.handle.get_parent();
+            if (!overlay) return;
+            const [ok, hx, hy] = drag.get_point(null);
+            if (!ok) return;
+            const [ok2, ox, oy] = chrome.handle.translate_coordinates(overlay, hx, hy);
+            if (!ok2) return;
+            const w = overlay.get_width();
+            const h = overlay.get_height();
+            const edge = cur().edge;
+            let size;
+            if (edge === 'bottom') size = h - oy;
+            else if (edge === 'left') size = ox;
+            else if (edge === 'right') size = w - ox;
+            else size = oy; // top (default)
+            previewSize(Math.max(MIN_SIZE, Math.min(MAX_SIZE, Math.round(size))));
+        });
+        // One rebuild at the end syncs the footer (Save now enabled) with the dragged size.
+        drag.connect('drag-end', () => rebuild());
+        chrome.handle.add_controller(drag);
+    }
 
     return popover;
 }
