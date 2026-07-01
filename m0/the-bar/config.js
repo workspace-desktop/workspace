@@ -334,7 +334,8 @@ function resolveItems(bar) {
             type: 'extension',
             uuid: it.uuid,
             slot,
-            order: Number.isInteger(it.order) ? it.order : 0,
+            // null → fall back to the manifest order (a slot-only override must NOT snap to 0).
+            order: Number.isInteger(it.order) ? it.order : null,
             enabled: it.enabled !== false,
             instanceId: typeof it.instanceId === 'string' && it.instanceId ? it.instanceId : `${bar.id}::${it.uuid}`,
             settings: typeof it.settings === 'object' && it.settings !== null ? it.settings : {},
