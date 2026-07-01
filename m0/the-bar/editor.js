@@ -349,6 +349,17 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
         isOpen: () => popover.is_visible(),
         current: cur,
         setItems: (items) => set({ items }),
+        // Re-baseline an OPEN editor after the on-disk config changed under it (external
+        // edit, another writer). Without this, cur().items stays the popover-open-time
+        // snapshot while the host has remounted to the NEW items — so in-bar spacer menus
+        // would edit the wrong entry and a later Save would silently revert the external
+        // change. pending still layers on top: a conflicting pending items[] edit remains
+        // last-writer-wins, same as before.
+        refreshBase: (cfg) => {
+            if (!popover.is_visible()) return;
+            base = { ...cfg };
+            rebuild();
+        },
     };
 }
 

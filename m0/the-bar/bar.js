@@ -168,9 +168,11 @@ app.connect('activate', () => {
     // Spacers depend on items + orientation, NOT the surface sig below (which omits items). Track
     // them separately so a spacer-only preview still re-lays-out even when the surface is unchanged.
     let _lastItemsSig = JSON.stringify([barCfg.items || null, horizontal]);
-    // Late-bound: re-seats the in-bar insertion points after a placement change (attachInbar
-    // exists only after reconcileSurface is defined; a no-op until then).
+    // Late-bound: re-seats the in-bar insertion points after a placement change, and
+    // re-baselines an open editor after a disk reconcile (attachInbar/attachEditor exist
+    // only after reconcileSurface/reconcileFromDisk are defined; no-ops until then).
     let inbarSync = () => {};
+    let editorRefresh = () => {};
     function reconcileSurface(cfg) {
         // Orientation follows the edge (top/bottom = horizontal); derive it without the full
         // surface update so spacers re-apply even when the surface early-returns.
@@ -232,6 +234,7 @@ app.connect('activate', () => {
         }
         barCfg = cfg;
         reconcileSurface(cfg);
+        editorRefresh(cfg); // an OPEN editor re-baselines to the new on-disk reality
     }
 
     // The raw (unresolved) config bar by id, so a preview re-resolves cleanly — esp. mode
@@ -310,9 +313,13 @@ app.connect('activate', () => {
         },
     });
     inbarSync = () => inbar.sync();
+    editorRefresh = (cfg) => editor.refreshBase(cfg);
     // Edit mode toggles the insertion points (markers exist only while the popover shows).
     editor.popover.connect('show', () => inbar.sync());
     editor.popover.connect('closed', () => inbar.sync());
+    // An ASYNC mount (a re-enabled extension finishing its import) lands after the
+    // reconcile-time sync — re-seat the markers around it when it does.
+    host.onContentChanged = () => inbar.sync();
 
     watchConfig(() => reconcileFromDisk());
 });

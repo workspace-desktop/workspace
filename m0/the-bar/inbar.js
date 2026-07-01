@@ -222,9 +222,11 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
     }
 
     // Re-seat the insertion points around the CURRENT slot content: one "+" before
-    // everything, one after each child. Runs on editor open/close and after every placement
-    // reconcile while the editor is open. (A hot extension reload while the editor sits
-    // open can leave a marker one position off until the next edit re-syncs — harmless.)
+    // everything, one after each child. Runs on editor open/close, after every placement
+    // reconcile, and via host.onContentChanged whenever an ASYNC mount/teardown lands (a
+    // re-enabled extension mounts only after its dynamic import resolves — well after the
+    // reconcile-time sync). Insert positions never rely on these being fresh anyway
+    // (insertPosOf reads the live tree), so a missed sync costs looks, not correctness.
     function sync() {
         clearMarkers();
         if (!editor.isOpen()) return;
@@ -233,30 +235,42 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
             if (!box) continue;
             const kids = [];
             for (let c = box.get_first_child(); c; c = c.get_next_sibling()) kids.push(c);
-            const lead = makeMarker(slot, 0);
+            const lead = makeMarker(slot);
             box.prepend(lead);
             markers.push({ widget: lead, box });
-            kids.forEach((kid, i) => {
-                const m = makeMarker(slot, i + 1);
+            kids.forEach((kid) => {
+                const m = makeMarker(slot);
                 box.insert_child_after(m, kid);
                 markers.push({ widget: m, box });
             });
         }
     }
 
-    // `at` = the insertion position among the slot's content at sync time; slotSequence is
-    // re-read at click time so the indices line up with the same content snapshot.
-    function makeMarker(slot, at) {
+    function makeMarker(slot) {
         const b = new Gtk.Button({ label: '+' });
         b.add_css_class('flat');
         b.add_css_class('bar-insert-point');
         b.set_tooltip_text('Add here');
-        b.connect('clicked', () => openInsertPicker(b, slot, at));
+        b.connect('clicked', () => openInsertPicker(b, slot));
         return b;
     }
 
+    // The marker's insertion position, derived at CALL time from its live position among
+    // the slot's content — never a captured index: an async extension mount (a re-enable
+    // is a dynamic import) can land after the markers were seated, and a stale index
+    // would make later "+" clicks insert one gap early. If the marker was un-seated by a
+    // re-sync while its picker sat open, the walk sees no `btn` and falls back to the
+    // slot end — the least surprising place for a click that outlived its gap.
+    function insertPosOf(btn, slot) {
+        let at = 0;
+        for (let c = slots[slot].get_first_child(); c && c !== btn; c = c.get_next_sibling()) {
+            if (host.identify(c)) at++;
+        }
+        return at;
+    }
+
     // The "+" picker: every removed extension + a spacer, inserted at exactly this gap.
-    function openInsertPicker(btn, slot, at) {
+    function openInsertPicker(btn, slot) {
         const [ok, bx, by] = btn.translate_coordinates(overlay, btn.get_width() / 2, btn.get_height() / 2);
         const pop = transientPopover(ok ? bx : 0, ok ? by : 0);
         const list = new Gtk.Box({
@@ -271,6 +285,8 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
             const b = new Gtk.Button({ label });
             b.connect('clicked', () => {
                 pop.popdown();
+                // Position + sequence read together, at pick time, so they can't diverge.
+                const at = insertPosOf(btn, slot);
                 apply(insertAt(currentItems(), host.slotSequence(slot), slot, at, item));
             });
             list.append(b);

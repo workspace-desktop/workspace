@@ -312,16 +312,21 @@ function resolveItems(bar) {
             const grow = it.grow !== false; // default: grow to eat all slack
             const rawSize = Number.isFinite(it.size) ? it.size : 32;
             const hasId = typeof it.id === 'string' && it.id;
-            out.push({
+            const spacer = {
                 type: 'spacer',
-                // Synthesize a fallback id only for unnamed spacers, and only bump the counter
-                // then — so adding/removing a NAMED spacer never shifts another's auto-id.
-                id: hasId ? it.id : `spacer-${spacerSeq}`,
                 slot: SLOTS.includes(it.slot) ? it.slot : 'start',
                 order: Number.isInteger(it.order) ? it.order : 0,
                 grow,
                 size: Math.max(SPACER_MIN, Math.min(SPACER_MAX, Math.round(rawSize))),
-            });
+            };
+            // Synthesize a fallback id only for unnamed spacers, and only bump the counter
+            // then — so adding/removing a NAMED spacer never shifts another's auto-id.
+            // NON-ENUMERABLE: both editors write whole resolved items[] arrays back to the
+            // raw config, and a persisted "spacer-N" would collide with the next unnamed
+            // spacer's synthesized id. Hidden from JSON.stringify, readable as `.id`.
+            if (hasId) spacer.id = it.id;
+            else Object.defineProperty(spacer, 'id', { value: `spacer-${spacerSeq}`, enumerable: false });
+            out.push(spacer);
             if (!hasId) spacerSeq += 1;
             continue;
         }

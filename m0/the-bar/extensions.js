@@ -83,6 +83,20 @@ export class ExtensionHost {
         this._names = new Map(); // uuid -> friendly name, kept after teardown so a HIDDEN ext still
         // shows its name (not the raw uuid) in the editor's "+ Add extension" palette.
         this._loading = new Set(); // uuids with a re-enable load in flight (coalesce duplicates)
+        // Fired after any mount/unmount of host content (extension widgets), INCLUDING the
+        // async ones a reconcile-time caller can't see complete (a re-enable mounts only
+        // after its dynamic import resolves). bar.js wires the in-bar editor's marker
+        // re-sync here. Throws are contained — a chrome hiccup must never break a load.
+        this.onContentChanged = null;
+    }
+
+    _notifyContentChanged() {
+        if (!this.onContentChanged) return;
+        try {
+            this.onContentChanged();
+        } catch (e) {
+            logError(e, '[bar/host] onContentChanged threw');
+        }
     }
 
     start() {
@@ -324,6 +338,7 @@ export class ExtensionHost {
         });
         this._byDir.set(dir, uuid);
         log(`[bar/host] ${existing ? 'reloaded' : 'loaded'} ${uuid}`);
+        this._notifyContentChanged();
     }
 
     // --- extension placement (per-uuid additive overrides from items[]) --------------
@@ -562,6 +577,7 @@ export class ExtensionHost {
         if (!keepMonitor && e.monitor) e.monitor.cancel();
         this._exts.delete(uuid);
         this._byDir.delete(e.dir);
+        this._notifyContentChanged();
     }
 
     // --- the context handed to each extension (fresh per (re)load) ------------------
