@@ -47,10 +47,11 @@ function spawn(ctx, life, argv, onDone) {
     return proc;
 }
 
-// Is `exe` on PATH? (gates optional CLI backends like ddcutil.) `exe` is always a fixed
-// literal here — never an external string — so the sh -c is injection-free.
+// Is `exe` on PATH? (gates optional CLI backends like ddcutil.) `exe` is passed as a POSITIONAL
+// arg ($1), never interpolated into the script, so it can't inject a shell even if a future
+// caller passes a config-derived name. `command -v` is a POSIX builtin (needs a shell).
 function hasExe(ctx, life, exe, cb) {
-    spawn(ctx, life, ['sh', '-c', `command -v ${exe} >/dev/null 2>&1`], (ok) => cb(ok));
+    spawn(ctx, life, ['sh', '-c', 'command -v "$1" >/dev/null 2>&1', 'sh', exe], (ok) => cb(ok));
 }
 
 // A trailing debounce backed by a RAW GLib timer: kept OUT of the host's tracked-timeout
@@ -166,13 +167,14 @@ function buildHeader(ctx, life) {
     return row; // always visible
 }
 
-// A D-Bus/IO "the peer went away" error, expected when the Core exits mid-reply.
+// A D-Bus/IO "the peer went away" error — expected when the Core exits mid-reply, so it means
+// shutdown SUCCEEDED. NOT NO_REPLY: that only fires after the 25s call timeout, i.e. the Core got
+// Quit but hung — a real failure we must still surface, not swallow.
 function isClosedError(ctx, err) {
     try {
         return (
             err instanceof ctx.GLib.Error &&
             (err.matches(ctx.Gio.IOErrorEnum, ctx.Gio.IOErrorEnum.CLOSED) ||
-                err.matches(ctx.Gio.DBusError, ctx.Gio.DBusError.NO_REPLY) ||
                 err.matches(ctx.Gio.DBusError, ctx.Gio.DBusError.DISCONNECTED))
         );
     } catch (e) {
@@ -388,16 +390,20 @@ function buildBrightness(ctx, life) {
                 });
                 box.append(row);
                 box.set_visible(true);
-                // Initial read (VCP feature 10 = luminance) — slow, so async + best-effort.
-                spawn(ctx, life, ['ddcutil', 'getvcp', '10', '--brief', '--display', String(d)], (rok, rout) => {
-                    const m = rok && rout.match(/VCP\s+10\s+\S+\s+(\d+)\s+(\d+)/); // "VCP 10 C <cur> <max>"
-                    if (m) {
-                        const mx = parseInt(m[2], 10) || 100;
-                        uiUpdating = true;
-                        scale.set_value(Math.round((parseInt(m[1], 10) / mx) * 100));
-                        uiUpdating = false;
-                    }
-                });
+                // Read VCP feature 10 (luminance) — slow (i2c), so async + best-effort. Re-read when
+                // the panel opens so an external change (another DDC tool, the monitor's OSD) shows.
+                const refresh = () =>
+                    spawn(ctx, life, ['ddcutil', 'getvcp', '10', '--brief', '--display', String(d)], (rok, rout) => {
+                        const m = rok && rout.match(/VCP\s+10\s+\S+\s+(\d+)\s+(\d+)/); // "VCP 10 C <cur> <max>"
+                        if (m) {
+                            const mx = parseInt(m[2], 10) || 100;
+                            uiUpdating = true;
+                            scale.set_value(Math.round((parseInt(m[1], 10) / mx) * 100));
+                            uiUpdating = false;
+                        }
+                    });
+                life.onOpen(refresh);
+                refresh();
             }
         });
     });
