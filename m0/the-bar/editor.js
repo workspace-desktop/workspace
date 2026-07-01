@@ -44,10 +44,17 @@ export function attachEditor(barWidget, getBarCfg, actions) {
     function rebuild() {
         const c = cur();
         popover.set_position(POSITION[c.edge] ?? Gtk.PositionType.BOTTOM);
-        // Keep pointing at the original click, so a preview that resizes the bar doesn't drag
-        // the popover across the screen.
+        // Pin to the original click for SAME-edge previews (a mode/size change that resizes the
+        // bar) so the popover doesn't slide off. On an EDGE change the click is on the old edge,
+        // so clear the pin and let GTK re-anchor to the moved bar (else it drifts off-screen).
         if (anchor) {
-            popover.set_pointing_to(new Gdk.Rectangle({ x: anchor.x, y: anchor.y, width: 1, height: 1 }));
+            // Same-edge preview → keep the pin; edge change → drop the stale pin (re-anchor to
+            // the moved bar). Only touched when there's a pin to manage.
+            popover.set_pointing_to(
+                c.edge === base.edge
+                    ? new Gdk.Rectangle({ x: anchor.x, y: anchor.y, width: 1, height: 1 })
+                    : null
+            );
         }
 
         const box = new Gtk.Box({
@@ -77,6 +84,18 @@ export function attachEditor(barWidget, getBarCfg, actions) {
         sizeRow.append(new Gtk.Label({ label: `${size}px`, width_chars: 5 }));
         sizeRow.append(thicker);
         box.append(sizeRow);
+
+        // Display: which layer the bar sits on (applies live) + how it reveals (config now;
+        // the hide/overview behaviours render once their machinery lands — see CONFIG.md).
+        box.append(makeHeading('Layer'));
+        box.append(makeChoiceRow(
+            [['Background', 'background'], ['Normal', 'top'], ['On top', 'overlay']],
+            c.layer || 'top', (layer) => set({ layer })));
+
+        box.append(makeHeading('Reveal'));
+        box.append(makeChoiceRow(
+            [['Always', 'always'], ['Auto-hide', 'autohide'], ['Smart-hide', 'dodge'], ['Overview', 'overview']],
+            c.reveal || 'always', (reveal) => set({ reveal })));
 
         // Save commits; the left button discards a pending change, or just closes when clean
         // (so there's always a visible way out — the popover doesn't close on click-outside).
@@ -146,12 +165,15 @@ function makeHeading(text) {
 }
 
 // A row of buttons; the one matching `current` is highlighted.
+// `options` are either bare strings (label == value) or [label, value] pairs. The button
+// matching `current` (by value) is highlighted.
 function makeChoiceRow(options, current, onChoose) {
     const row = new Gtk.Box({ spacing: 4, homogeneous: true });
     for (const opt of options) {
-        const btn = new Gtk.Button({ label: opt });
-        if (opt === current) btn.add_css_class('suggested-action');
-        btn.connect('clicked', () => onChoose(opt));
+        const [label, value] = Array.isArray(opt) ? opt : [opt, opt];
+        const btn = new Gtk.Button({ label });
+        if (value === current) btn.add_css_class('suggested-action');
+        btn.connect('clicked', () => onChoose(value));
         row.append(btn);
     }
     return row;
