@@ -67,8 +67,13 @@ impl TheCore {
                         if pressed {
                             if is_print {
                                 state.pending_super_overview = false;
-                                state.pending_print_release = true;
-                                state.spawn_shot_ui();
+                                // Key REPEATS re-enter here (~50ms apart while held):
+                                // the pending flag doubles as the repeat guard, so
+                                // exactly one spawn per physical keypress.
+                                if !state.pending_print_release {
+                                    state.pending_print_release = true;
+                                    state.spawn_shot_ui();
+                                }
                                 return FilterResult::Intercept(());
                             }
                             state.pending_super_overview = is_super;

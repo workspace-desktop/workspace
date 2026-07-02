@@ -117,6 +117,9 @@ pub fn capture_offscreen(
     // Crop AFTER rendering the full scene: at scale 1.0 logical == buffer pixels,
     // but the framebuffer rows are stored bottom-up (Flipped180 tracker), so the
     // copy rect's Y must be mirrored for an on-screen-top region to come out top.
+    // NOTE: the intersection below unifies Logical and BufferCoord through bare
+    // `.into()`s — correct ONLY while the render path is hard-pinned to scale 1.0
+    // (it is, everywhere). HiDPI support must convert region * scale here.
     let copy_rect = match region {
         Some(r) => {
             let full = Rectangle::new((0, 0).into(), Size::from((size.w, size.h)));

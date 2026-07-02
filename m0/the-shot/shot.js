@@ -116,8 +116,11 @@ function refreshWindows(done) {
 // call is fire-and-forget; poll briefly — failure means no file, reason in the
 // Core's log).
 function collect(privatePath) {
+    // Seconds + a monotonic suffix: two captures in the same calendar second must
+    // not overwrite each other.
     const stamp = GLib.DateTime.new_now_local().format('%Y-%m-%d-%H%M%S');
-    const dest = GLib.build_filenamev([SAVE_DIR, `Screenshot-${stamp}.png`]);
+    const uniq = `${GLib.get_monotonic_time() % 1000000}`;
+    const dest = GLib.build_filenamev([SAVE_DIR, `Screenshot-${stamp}-${uniq}.png`]);
     let tries = 0;
     GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
         tries += 1;

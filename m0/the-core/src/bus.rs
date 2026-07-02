@@ -250,7 +250,9 @@ impl Core1 {
 
     /// `ScreenshotArea(i x, i y, i w, i h, s name) → s path` — the Screenshot
     /// contract, cropped to a logical region (same private directory, same
-    /// fire-and-forget semantics).
+    /// FIRE-AND-FORGET semantics: the reply is where the file WILL land; a region
+    /// partially outside the output is clamped, one fully outside produces no file
+    /// at all — poll with a timeout, reason in the Core's log).
     async fn screenshot_area(
         &self,
         x: i32,

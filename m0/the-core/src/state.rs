@@ -138,6 +138,10 @@ pub struct TheCore {
     /// reaped (`try_wait`) at the next spawn — bounding zombies without blocking.
     /// See [`Self::spawn_launcher`].
     pub launcher_children: Vec<std::process::Child>,
+    /// Same reap-only tracking for the screenshot UI — SEPARATE from the launcher's
+    /// vec, which toggle_launcher treats as "the running launcher" (SIGUSR1 target);
+    /// mixing them in would make Super+Space signal the wrong process.
+    pub shot_children: Vec<std::process::Child>,
     /// The keyboard-interactive layer surface we currently treat as the keyboard-focus
     /// owner (e.g. the launcher), if any. Tracked so focus is only (re)assigned when
     /// the *owning layer* changes, never re-grabbed out from under a focus the user
@@ -281,6 +285,7 @@ impl TheCore {
             pending_print_release: false,
             pending_overview_releases: std::collections::HashSet::new(),
             launcher_children: Vec::new(),
+            shot_children: Vec::new(),
             focused_layer: None,
             focus_before_layer: None,
             loop_handle,
@@ -756,6 +761,16 @@ impl TheCore {
     /// non-zero exit. Drives both the post-spawn timer and the next-spawn backstop
     /// in [`Self::spawn_launcher`]; keeps `launcher_children` (and zombies) bounded.
     pub fn reap_launchers(&mut self) {
+        self.shot_children.retain_mut(|child| match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    tracing::warn!(?status, "the screenshot UI exited with an error");
+                }
+                false
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        });
         self.launcher_children
             .retain_mut(|child| match child.try_wait() {
                 Ok(Some(status)) => {
@@ -791,8 +806,7 @@ impl TheCore {
         command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
         match command.spawn() {
             Ok(child) => {
-                // Reuse the launcher-children reaping so it can't zombie.
-                self.launcher_children.push(child);
+                self.shot_children.push(child);
                 let timer = Timer::from_duration(Duration::from_millis(800));
                 let _ = self.loop_handle.insert_source(timer, |_, _, data| {
                     data.state.reap_launchers();
@@ -880,6 +894,10 @@ impl Drop for TheCore {
     /// of the event loop. NOTE: the panic path relies on the default `panic = "unwind"`
     /// — a `panic = "abort"` profile would skip Drop (the supervisor still reaps then).
     fn drop(&mut self) {
+        for child in self.shot_children.iter_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         for child in &mut self.launcher_children {
             let _ = child.kill(); // SIGKILL — we're shutting down
             let _ = child.wait(); // reap the zombie
