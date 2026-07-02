@@ -292,12 +292,18 @@ export class ExtensionHost {
 
         const ctx = this._makeContext(uuid, dir);
         let widget;
+        let contextMenu = null;
         try {
             mod.load?.(ctx);
             const ret = mod.enable(ctx);
             widget = ret instanceof Gtk.Widget ? ret : ret?.widget;
             if (!(widget instanceof Gtk.Widget))
                 throw new Error(`${uuid}: enable() must return a Gtk.Widget (or { widget })`);
+            // Optional `{ widget, contextMenu }` shape: the extension contributes its
+            // own entries to its item's right-click menu (e.g. a taskbar's "Pin app").
+            // Bound to the return object, so a plain-method `contextMenu() { return
+            // this.entries; }` sees ITS `this` — not the host's internal record.
+            if (typeof ret?.contextMenu === 'function') contextMenu = ret.contextMenu.bind(ret);
         } catch (e) {
             ctx._dispose(); // reclaim anything a half-finished enable() acquired
             throw e; // old instance untouched → last-good stays mounted
@@ -332,6 +338,7 @@ export class ExtensionHost {
             mod,
             ctx,
             widget,
+            contextMenu, // optional right-click menu provider (see contextMenuFor)
             monitor,
             mountedSlot: slot, // the slot the widget is ACTUALLY in (may differ from manifest)
             debounce: 0,
@@ -463,6 +470,31 @@ export class ExtensionHost {
             else if (spacerIndex.has(c)) out.push({ kind: 'spacer', spacerIndex: spacerIndex.get(c) });
         }
         return out;
+    }
+
+    // The extension-contributed context-menu entries for `uuid`'s bar item, from the
+    // `{ widget, contextMenu }` enable() shape: `[{ label, activate }]`, validated and
+    // exception-contained — a broken provider yields [] instead of a broken menu.
+    contextMenuFor(uuid) {
+        const e = this._exts.get(uuid);
+        if (!e || typeof e.contextMenu !== 'function') return [];
+        try {
+            const items = e.contextMenu() || [];
+            if (!Array.isArray(items)) return [];
+            // SNAPSHOT into plain objects: the caller re-reads .label outside this
+            // guard, and a throwing getter there would break the whole menu — the
+            // exact failure this containment promises to prevent. activate is BOUND
+            // to its own entry, so a plain-method `activate() { this.thing() }` keeps
+            // working after the snapshot strips it off its object.
+            return items
+                .filter(
+                    (it) => it && typeof it.label === 'string' && typeof it.activate === 'function'
+                )
+                .map((it) => ({ label: it.label, activate: it.activate.bind(it) }));
+        } catch (err) {
+            logError(err, `[bar/ext ${uuid}] contextMenu() threw`);
+            return [];
+        }
     }
 
     // Identify the mounted item a widget belongs to (any descendant — e.g. a label deep in

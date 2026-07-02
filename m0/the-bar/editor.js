@@ -255,18 +255,25 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
         closeEditor();
     }
 
+    // Open the editor: snapshot the baseline, pin the popover to (x, y) in bar-local
+    // coords. Shared by the background right-click below and the in-bar item menus'
+    // "Edit bar…" entry (a fully-covered bar has no background left to right-click).
+    function openEditor(x, y) {
+        base = { ...getBarCfg() };
+        pending = {};
+        anchor = { x, y };
+        rebuild();
+        popover.popup();
+        syncHandle(); // reveal the resize handle in edit mode (unless free — W/H steppers instead)
+    }
+
     // Right-click: open (snapshot the baseline) when closed; discard + close when open.
     const click = new Gtk.GestureClick({ button: 3 }); // secondary
     click.connect('pressed', (_gesture, _nPress, x, y) => {
         if (popover.is_visible()) {
             revert();
         } else {
-            base = { ...getBarCfg() };
-            pending = {};
-            anchor = { x, y }; // pin the popover to the click point (bar-local coords)
-            rebuild();
-            popover.popup();
-            syncHandle(); // reveal the resize handle in edit mode (unless free — W/H steppers instead)
+            openEditor(x, y);
         }
     });
     barWidget.add_controller(click);
@@ -353,6 +360,7 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
     return {
         popover,
         isOpen: () => popover.is_visible(),
+        open: openEditor,
         current: cur,
         setItems: (items) => set({ items }),
         // Re-baseline an OPEN editor after the on-disk config changed under it (external
