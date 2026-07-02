@@ -1,0 +1,620 @@
+#!/usr/bin/env -S gjs -m
+//
+// the-grid — the paginated APP GRID (M4), GNOME-style.
+//
+// A fullscreen overlay layer surface showing:
+//   - a WORKSPACE STRIP along the top (one card per workspace, active highlighted):
+//     drag an app onto a card to launch it THERE (the drop activates that workspace
+//     first, so the new window maps onto it — GNOME's drag-to-workspace), or click a
+//     card to just switch;
+//   - a PAGINATED grid of every app the shell knows (native / Flatpak / Snap via
+//     .desktop, AppImages from ~/Applications — the launcher's shared discovery),
+//     sortable A→Z / newest / oldest / CUSTOM. Custom mode is drag-to-arrange:
+//     drop an app on another app to make a FOLDER (GNOME-style), drop on a folder to
+//     file it, drag before a cell to reorder. Right-click for the same actions.
+//     Arrangement persists in ~/.local/state/theshell/grid/layout.json.
+//
+// Process model: a UNIQUE GApplication (org.theshell.Grid). The first spawn shows the
+// grid; every later spawn (the bar's app-grid button) lands as an `activate` on the
+// resident instance, which TOGGLES visibility — reload-safe with zero pid tracking.
+// The overview coordinates through org.theshell.Overview1: showing the grid asks the
+// Core for the APP_GRID stage (backdrop + shrunken tile behind us; the Core cedes its
+// own thumbnail strip in that stage), hiding returns to HIDDEN; a StateChanged from
+// elsewhere (double-Super on a real TTY session) shows/hides us remotely.
+//
+// Run inside the Core's session:  ./run-grid.sh   (or spawn org.theshell.Grid twice)
+
+import Gtk from 'gi://Gtk?version=4.0';
+import Gdk from 'gi://Gdk?version=4.0';
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+import GObject from 'gi://GObject';
+import system from 'system';
+
+import { discoverApps } from '../the-launcher/apps.js';
+
+const LayerShell = await import('gi://Gtk4LayerShell')
+    .then((m) => m.default)
+    .catch(() => null);
+
+// ---- Persistent layout -------------------------------------------------------------
+
+const STATE_DIR = GLib.build_filenamev([GLib.get_user_state_dir(), 'theshell', 'grid']);
+const STATE_PATH = GLib.build_filenamev([STATE_DIR, 'layout.json']);
+const SORTS = ['custom', 'alpha', 'newest', 'oldest'];
+
+// { sort, order: ["app:<id>" | "folder:<fid>", …], folders: { fid: { name, apps: [ids] } } }
+function loadLayout() {
+    try {
+        const [ok, bytes] = GLib.file_get_contents(STATE_PATH);
+        if (!ok) throw new Error('unreadable');
+        const raw = JSON.parse(new TextDecoder().decode(bytes));
+        return {
+            sort: SORTS.includes(raw.sort) ? raw.sort : 'alpha',
+            order: Array.isArray(raw.order) ? raw.order.filter((t) => typeof t === 'string') : [],
+            folders:
+                typeof raw.folders === 'object' && raw.folders !== null ? raw.folders : {},
+        };
+    } catch (e) {
+        return { sort: 'alpha', order: [], folders: {} };
+    }
+}
+function saveLayout(layout) {
+    try {
+        GLib.mkdir_with_parents(STATE_DIR, 0o755);
+        GLib.file_set_contents(STATE_PATH, `${JSON.stringify(layout, null, 2)}\n`);
+    } catch (e) {
+        logError(e, 'the-grid: could not save layout.json');
+    }
+}
+
+// ---- D-Bus (workspaces + overview coordination) --------------------------------------
+
+const WorkspacesProxy = Gio.DBusProxy.makeProxyWrapper(`
+<node><interface name="org.theshell.Workspaces1">
+  <method name="Activate"><arg type="u" direction="in"/></method>
+  <property name="ActiveWorkspace" type="u" access="read"/>
+  <signal name="ActiveChanged"><arg type="u"/></signal>
+</interface></node>`);
+const OverviewProxy = Gio.DBusProxy.makeProxyWrapper(`
+<node><interface name="org.theshell.Overview1">
+  <method name="SetState"><arg type="u" direction="in"/><arg type="b" direction="in"/></method>
+  <signal name="StateChanged"><arg type="u"/><arg type="d"/></signal>
+</interface></node>`);
+
+const WORKSPACES = 4; // mirrors the Core's fixed set (Core1.GetSnapshot would confirm)
+const PER_PAGE = 24; // 6 × 4, GNOME-ish density
+const COLS = 6;
+
+const app = new Gtk.Application({ application_id: 'org.theshell.Grid' });
+
+let win = null;
+let visible = false;
+let layout = loadLayout();
+let apps = []; // discovery result
+let byId = new Map();
+let ws = null; // Workspaces1 proxy
+let overview = null; // Overview1 proxy
+let activeWs = 0;
+let rebuild = () => {};
+let weSetOverview = false;
+
+// `echo` = also drive the Core's Overview1 stage (false when we're FOLLOWING a
+// StateChanged that already happened — echoing it back would loop).
+function show(echo = true) {
+    if (!win) return;
+    apps = discoverApps();
+    byId = new Map(apps.map((a) => [a.id, a]));
+    rebuild();
+    visible = true;
+    win.set_visible(true);
+    win.present();
+    if (echo) {
+        // Ask the Core for the APP_GRID stage (backdrop + tile behind us). Fire-and-
+        // forget; an older Core rejects state 2 and the grid still works standalone.
+        weSetOverview = true;
+        overview?.SetStateRemote(2, true, () => {});
+    }
+}
+function hide(echo = true) {
+    if (!win) return;
+    visible = false;
+    win.set_visible(false);
+    if (echo && weSetOverview) {
+        overview?.SetStateRemote(0, true, () => {});
+    }
+    weSetOverview = false;
+}
+function toggle() {
+    if (visible) hide();
+    else show();
+}
+
+// ---- UI building ----------------------------------------------------------------------
+
+function appIcon(a, size) {
+    const img = a.icon
+        ? Gtk.Image.new_from_gicon(a.icon)
+        : Gtk.Image.new_from_icon_name(
+              a.kind === 'appimage' ? 'application-x-executable' : 'application-x-executable'
+          );
+    img.set_pixel_size(size);
+    return img;
+}
+
+// The grid's display entries for the CURRENT sort: folder tokens first (creation
+// order), then loose apps per the mode; custom follows layout.order with unknown
+// (new) apps appended A→Z.
+function displayEntries() {
+    const folderTokens = Object.keys(layout.folders).map((fid) => `folder:${fid}`);
+    const inFolders = new Set(
+        Object.values(layout.folders).flatMap((f) => (Array.isArray(f.apps) ? f.apps : []))
+    );
+    const loose = apps.filter((a) => !inFolders.has(a.id));
+
+    if (layout.sort === 'custom') {
+        const known = new Set(layout.order);
+        const ordered = layout.order.filter((t) =>
+            t.startsWith('folder:') ? layout.folders[t.slice(7)] : byId.has(t) && !inFolders.has(t)
+        );
+        const newcomers = [
+            ...folderTokens.filter((t) => !known.has(t)),
+            ...loose.map((a) => a.id).filter((id) => !known.has(id)),
+        ];
+        return [...ordered, ...newcomers];
+    }
+    const cmp = {
+        alpha: (a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()),
+        newest: (a, b) => b.mtime - a.mtime,
+        oldest: (a, b) => a.mtime - b.mtime,
+    }[layout.sort];
+    return [...folderTokens, ...loose.sort(cmp).map((a) => a.id)];
+}
+
+function persistCustomOrder(entries) {
+    layout.sort = 'custom';
+    layout.order = entries;
+    saveLayout(layout);
+}
+
+function folderOf(appId) {
+    for (const [fid, f] of Object.entries(layout.folders)) {
+        if (Array.isArray(f.apps) && f.apps.includes(appId)) return fid;
+    }
+    return null;
+}
+
+function makeFolder(seedIds, name = null) {
+    let fid = `f${Date.now() % 1000000}`;
+    while (layout.folders[fid]) fid += 'x';
+    layout.folders[fid] = { name: name || 'Folder', apps: [...new Set(seedIds)] };
+    // In custom order, the folder takes the first seed's slot.
+    const first = layout.order.indexOf(seedIds[0]);
+    layout.order = layout.order.filter((t) => !seedIds.includes(t));
+    if (first >= 0) layout.order.splice(Math.min(first, layout.order.length), 0, `folder:${fid}`);
+    else layout.order.push(`folder:${fid}`);
+    saveLayout(layout);
+}
+
+app.connect('activate', () => {
+    // Later spawns of the unique app land here on the RESIDENT instance: toggle.
+    if (win) {
+        toggle();
+        return;
+    }
+    app.hold();
+
+    ws = WorkspacesProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Workspaces');
+    overview = OverviewProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Overview');
+    try {
+        activeWs = ws.ActiveWorkspace ?? 0;
+    } catch (e) {
+        activeWs = 0;
+    }
+    ws.connectSignal('ActiveChanged', (_p, _s, [id]) => {
+        activeWs = id;
+        if (visible) rebuild();
+    });
+    // Double-Super (TTY sessions) / other clients drive the stage remotely: FOLLOW
+    // every transition without echoing it back (the stage is already where it
+    // should be — an echo would ping-pong).
+    overview.connectSignal('StateChanged', (_p, _s, [state]) => {
+        if (state === 2 && !visible) {
+            show(false);
+            weSetOverview = true; // OUR Esc/hide must still return the stage to HIDDEN
+        } else if (state !== 2 && visible) {
+            hide(false);
+        }
+    });
+
+    win = new Gtk.ApplicationWindow({ application: app, title: 'Applications' });
+    if (LayerShell && LayerShell.is_supported()) {
+        LayerShell.init_for_window(win);
+        LayerShell.set_namespace(win, 'theshell-grid');
+        LayerShell.set_layer(win, LayerShell.Layer.OVERLAY);
+        for (const e of ['TOP', 'BOTTOM', 'LEFT', 'RIGHT']) {
+            LayerShell.set_anchor(win, LayerShell.Edge[e], true);
+        }
+        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND);
+        LayerShell.set_exclusive_zone(win, -1);
+    }
+
+    const css = new Gtk.CssProvider();
+    css.load_from_string(`
+        window.theshell-grid { background: rgba(16, 18, 22, 0.86); }
+        .grid-cell { border-radius: 12px; padding: 8px; }
+        .grid-cell:hover { background: rgba(255, 255, 255, 0.08); }
+        .grid-cell.drop-hover { background: rgba(80, 110, 255, 0.25); }
+        .ws-card { border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 8px;
+                   min-width: 130px; min-height: 76px; color: #dddddd; }
+        .ws-card.active { border: 2px solid rgba(80, 110, 255, 0.95); }
+        .ws-card.drop-hover { border: 2px solid rgba(64, 217, 115, 0.95); }
+        .page-dot { min-width: 10px; min-height: 10px; border-radius: 6px; padding: 0;
+                    background: rgba(255, 255, 255, 0.25); }
+        .page-dot.current { background: rgba(255, 255, 255, 0.85); }
+        .grid-label { color: #e4e4e8; font-size: 12px; }
+        .sort-bar button { min-height: 24px; }
+    `);
+    const display = Gdk.Display.get_default();
+    if (display) {
+        Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+    win.add_css_class('theshell-grid');
+
+    const root = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL,
+        spacing: 18,
+        margin_top: 24,
+        margin_bottom: 24,
+        margin_start: 48,
+        margin_end: 48,
+    });
+    win.set_child(root);
+
+    // --- workspace strip ---------------------------------------------------------
+    const strip = new Gtk.Box({ spacing: 14, halign: Gtk.Align.CENTER });
+    root.append(strip);
+
+    // --- sort bar ------------------------------------------------------------------
+    const sortBar = new Gtk.Box({ spacing: 6, halign: Gtk.Align.CENTER });
+    sortBar.add_css_class('sort-bar');
+    root.append(sortBar);
+
+    // --- pages ----------------------------------------------------------------------
+    const stack = new Gtk.Stack({
+        vexpand: true,
+        transition_type: Gtk.StackTransitionType.SLIDE_LEFT_RIGHT,
+    });
+    root.append(stack);
+    const dots = new Gtk.Box({ spacing: 8, halign: Gtk.Align.CENTER });
+    root.append(dots);
+
+    let pageNames = [];
+    const flipPage = (dir) => {
+        const cur = pageNames.indexOf(stack.get_visible_child_name());
+        const next = Math.min(Math.max(cur + dir, 0), pageNames.length - 1);
+        if (next !== cur) {
+            stack.set_visible_child_name(pageNames[next]);
+            syncDots();
+        }
+    };
+    const scroll = new Gtk.EventControllerScroll({
+        flags: Gtk.EventControllerScrollFlags.VERTICAL,
+    });
+    scroll.connect('scroll', (_c, _dx, dy) => {
+        flipPage(dy > 0 ? 1 : -1);
+        return true;
+    });
+    win.add_controller(scroll);
+
+    function syncDots() {
+        for (let c = dots.get_first_child(), i = 0; c; c = c.get_next_sibling(), i++) {
+            c.remove_css_class('current');
+            if (pageNames[i] === stack.get_visible_child_name()) c.add_css_class('current');
+        }
+    }
+
+    // --- cells ------------------------------------------------------------------------
+
+    // A cell that LAUNCHES an app (or opens a folder). `token` identifies it for DnD.
+    function makeCell(token, inFolderView) {
+        const isFolder = token.startsWith('folder:');
+        const fid = isFolder ? token.slice(7) : null;
+        const a = isFolder ? null : byId.get(token);
+        if (!isFolder && !a) return null;
+
+        const btn = new Gtk.Button();
+        btn.add_css_class('flat');
+        btn.add_css_class('grid-cell');
+        const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 6 });
+        if (isFolder) {
+            // Mini 2×2 preview of the folder's first apps.
+            const mini = new Gtk.Grid({ row_spacing: 2, column_spacing: 2, halign: Gtk.Align.CENTER });
+            const members = (layout.folders[fid].apps || []).map((id) => byId.get(id)).filter(Boolean);
+            members.slice(0, 4).forEach((m, i) => {
+                mini.attach(appIcon(m, 24), i % 2, Math.floor(i / 2), 1, 1);
+            });
+            if (!members.length) mini.attach(Gtk.Image.new_from_icon_name('folder'), 0, 0, 1, 1);
+            v.append(mini);
+        } else {
+            v.append(appIcon(a, 56));
+        }
+        const label = new Gtk.Label({
+            label: isFolder ? layout.folders[fid].name : a.name,
+            ellipsize: 3, // Pango.EllipsizeMode.END
+            max_width_chars: 14,
+            justify: Gtk.Justification.CENTER,
+        });
+        label.add_css_class('grid-label');
+        v.append(label);
+        btn.set_child(v);
+        btn.set_tooltip_text(isFolder ? layout.folders[fid].name : a.name);
+
+        btn.connect('clicked', () => {
+            if (isFolder) {
+                openFolderView(fid);
+                return;
+            }
+            try {
+                a.launch();
+                hide();
+            } catch (e) {
+                logError(e, `the-grid: failed to launch ${a.name}`);
+            }
+        });
+
+        // Drag source: every cell can be dragged (apps AND folders reorder; only apps
+        // enter folders / land on workspaces).
+        const src = new Gtk.DragSource({ actions: Gdk.DragAction.MOVE });
+        src.connect('prepare', () => Gdk.ContentProvider.new_for_value(token));
+        btn.add_controller(src);
+
+        // Drop target: reorder before this cell; app-on-app makes a folder; app-on-
+        // folder files it. All drops flip the sort to CUSTOM (that's what arranging is).
+        const drop = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE);
+        drop.connect('enter', () => (btn.add_css_class('drop-hover'), Gdk.DragAction.MOVE));
+        drop.connect('leave', () => btn.remove_css_class('drop-hover'));
+        drop.connect('drop', (_t, value) => {
+            btn.remove_css_class('drop-hover');
+            const dragged = `${value}`;
+            if (dragged === token) return false;
+            if (inFolderView) return false; // arranging inside folders: not in v1
+            const entries = displayEntries().filter((t) => t !== dragged);
+            const isApp = !dragged.startsWith('folder:');
+            if (isApp && isFolder) {
+                // File the app into this folder.
+                const f = layout.folders[fid];
+                const from = folderOf(dragged);
+                if (from) {
+                    layout.folders[from].apps = layout.folders[from].apps.filter((x) => x !== dragged);
+                }
+                f.apps = [...new Set([...(f.apps || []), dragged])];
+                persistCustomOrder(entries);
+            } else if (isApp && !isFolder && !token.startsWith('folder:')) {
+                // App dropped ON an app: found a folder of the two (GNOME-style).
+                makeFolder([token, dragged], byId.get(token)?.name?.split(' ')[0] || 'Folder');
+                persistCustomOrder(displayEntries());
+            } else {
+                // Reorder: insert the dragged entry BEFORE this cell.
+                const at = entries.indexOf(token);
+                entries.splice(at < 0 ? entries.length : at, 0, dragged);
+                persistCustomOrder(entries);
+            }
+            rebuild();
+            return true;
+        });
+        btn.add_controller(drop);
+
+        // Right-click: the same actions, discoverable.
+        const rc = new Gtk.GestureClick({ button: 3 });
+        rc.connect('pressed', (_g, _n, x, y) => {
+            const pop = new Gtk.Popover({ has_arrow: false });
+            pop.set_parent(btn);
+            pop.set_pointing_to(new Gdk.Rectangle({ x, y, width: 1, height: 1 }));
+            pop.connect('closed', () => pop.unparent());
+            const menu = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2,
+                margin_top: 4, margin_bottom: 4, margin_start: 4, margin_end: 4 });
+            const item = (labelText, cb) => {
+                const b = new Gtk.Button({ label: labelText, has_frame: false });
+                b.get_child().set_halign(Gtk.Align.START);
+                b.connect('clicked', () => {
+                    pop.popdown();
+                    cb();
+                });
+                menu.append(b);
+            };
+            if (isFolder) {
+                item('Open', () => openFolderView(fid));
+                item('Dissolve folder', () => {
+                    delete layout.folders[fid];
+                    layout.order = layout.order.filter((t) => t !== token);
+                    saveLayout(layout);
+                    rebuild();
+                });
+            } else {
+                item('Open', () => btn.activate());
+                if (inFolderView) {
+                    item('Remove from folder', () => {
+                        const from = folderOf(token);
+                        if (from) {
+                            layout.folders[from].apps = layout.folders[from].apps.filter((x) => x !== token);
+                            saveLayout(layout);
+                            rebuild();
+                            openFolderView(from);
+                        }
+                    });
+                } else {
+                    item('New folder with this', () => {
+                        makeFolder([token], a.name.split(' ')[0]);
+                        rebuild();
+                    });
+                }
+            }
+            pop.set_child(menu);
+            pop.popup();
+        });
+        btn.add_controller(rc);
+
+        return btn;
+    }
+
+    // A folder's contents as a modal page over the stack.
+    let folderView = null;
+    function closeFolderView() {
+        if (folderView) {
+            root.remove(folderView);
+            folderView = null;
+            stack.set_visible(true);
+            dots.set_visible(true);
+        }
+    }
+    function openFolderView(fid) {
+        closeFolderView();
+        const f = layout.folders[fid];
+        if (!f) return;
+        stack.set_visible(false);
+        dots.set_visible(false);
+        folderView = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 12, vexpand: true });
+        const head = new Gtk.Box({ spacing: 8 });
+        const back = new Gtk.Button({ icon_name: 'go-previous-symbolic' });
+        back.connect('clicked', () => {
+            closeFolderView();
+            rebuild();
+        });
+        head.append(back);
+        head.append(new Gtk.Label({ label: f.name, hexpand: true }));
+        folderView.append(head);
+        const g = new Gtk.Grid({
+            row_spacing: 10,
+            column_spacing: 10,
+            halign: Gtk.Align.CENTER,
+            valign: Gtk.Align.START,
+            vexpand: true,
+        });
+        (f.apps || []).forEach((id, i) => {
+            const cell = makeCell(id, true);
+            if (cell) g.attach(cell, i % COLS, Math.floor(i / COLS), 1, 1);
+        });
+        folderView.append(g);
+        root.append(folderView);
+    }
+
+    // --- rebuild everything (strip, sort bar, pages) -----------------------------------
+    rebuild = () => {
+        closeFolderView();
+
+        // Workspace strip: cards are drop targets (launch there) and click-to-switch.
+        for (let c = strip.get_first_child(); c; c = strip.get_first_child()) strip.remove(c);
+        for (let i = 0; i < WORKSPACES; i++) {
+            const card = new Gtk.Button({ label: `Workspace ${i + 1}` });
+            card.add_css_class('flat');
+            card.add_css_class('ws-card');
+            if (i === activeWs) card.add_css_class('active');
+            card.connect('clicked', () => ws.ActivateRemote(i, () => {}));
+            const drop = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE);
+            drop.connect('enter', () => (card.add_css_class('drop-hover'), Gdk.DragAction.MOVE));
+            drop.connect('leave', () => card.remove_css_class('drop-hover'));
+            drop.connect('drop', (_t, value) => {
+                card.remove_css_class('drop-hover');
+                const a = byId.get(`${value}`);
+                if (!a) return false; // folders don't launch onto workspaces
+                // GNOME semantics: switch there, then launch — the window maps on
+                // the (now-active) target workspace, and the user follows their app.
+                ws.ActivateRemote(i, () => {
+                    try {
+                        a.launch();
+                    } catch (e) {
+                        logError(e, `the-grid: failed to launch ${a.name} on ws ${i}`);
+                    }
+                });
+                hide();
+                return true;
+            });
+            card.add_controller(drop);
+            strip.append(card);
+        }
+
+        // Sort bar.
+        for (let c = sortBar.get_first_child(); c; c = sortBar.get_first_child()) sortBar.remove(c);
+        for (const [label, mode] of [
+            ['Custom', 'custom'],
+            ['A–Z', 'alpha'],
+            ['Newest', 'newest'],
+            ['Oldest', 'oldest'],
+        ]) {
+            const b = new Gtk.Button({ label });
+            if (layout.sort === mode) b.add_css_class('suggested-action');
+            b.connect('clicked', () => {
+                layout.sort = mode;
+                if (mode === 'custom' && layout.order.length === 0) {
+                    layout.order = displayEntries(); // seed custom from the current view
+                }
+                saveLayout(layout);
+                rebuild();
+            });
+            sortBar.append(b);
+        }
+
+        // Pages.
+        for (const name of pageNames) {
+            const child = stack.get_child_by_name(name);
+            if (child) stack.remove(child);
+        }
+        for (let c = dots.get_first_child(); c; c = dots.get_first_child()) dots.remove(c);
+        pageNames = [];
+        const entries = displayEntries();
+        const pages = Math.max(1, Math.ceil(entries.length / PER_PAGE));
+        for (let p = 0; p < pages; p++) {
+            const g = new Gtk.Grid({
+                row_spacing: 10,
+                column_spacing: 10,
+                halign: Gtk.Align.CENTER,
+                valign: Gtk.Align.START,
+                vexpand: true,
+                hexpand: true,
+            });
+            entries.slice(p * PER_PAGE, (p + 1) * PER_PAGE).forEach((token, i) => {
+                const cell = makeCell(token, false);
+                if (cell) g.attach(cell, i % COLS, Math.floor(i / COLS), 1, 1);
+            });
+            const name = `page${p}`;
+            pageNames.push(name);
+            stack.add_named(g, name);
+            const dot = new Gtk.Button();
+            dot.add_css_class('flat');
+            dot.add_css_class('page-dot');
+            dot.connect('clicked', () => {
+                stack.set_visible_child_name(name);
+                syncDots();
+            });
+            dots.append(dot);
+        }
+        stack.set_visible_child_name(pageNames[0]);
+        stack.set_visible(true);
+        dots.set_visible(true);
+        syncDots();
+    };
+
+    // Esc hides; PageUp/Down flip; close-request hides (stay resident).
+    const keys = new Gtk.EventControllerKey();
+    keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE);
+    keys.connect('key-pressed', (_c, keyval) => {
+        if (keyval === Gdk.KEY_Escape) {
+            hide();
+            return true;
+        }
+        if (keyval === Gdk.KEY_Page_Down) return flipPage(1), true;
+        if (keyval === Gdk.KEY_Page_Up) return flipPage(-1), true;
+        return false;
+    });
+    win.add_controller(keys);
+    win.connect('close-request', () => {
+        hide();
+        return true;
+    });
+
+    // First activation of the resident instance: show unless pre-warming.
+    if (!ARGV.includes('--start-hidden')) show();
+});
+
+app.run([system.programInvocationName]);

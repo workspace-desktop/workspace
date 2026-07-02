@@ -54,8 +54,8 @@ pub enum DbusCmd {
     },
     /// `Overview1.Toggle` — flip HIDDEN <-> WINDOW_PICKER.
     OverviewToggle,
-    /// `Overview1.SetState(state, animate)` — `state` pre-validated to 0|1 on the bus
-    /// thread (APP_GRID = 2 is spec-reserved and rejected until the app grid lands).
+    /// `Overview1.SetState(state, animate)` — `state` pre-validated to 0..=2 on the
+    /// bus thread (2 = APP_GRID, drawn by the grid client over the Core's backdrop).
     OverviewSet { state: u32, animate: bool },
     /// The desktop color-scheme read on the bus thread (portal Settings): `true` =
     /// prefer-dark. Seeds the overview backdrop theme.
@@ -324,12 +324,12 @@ impl Overview1 {
         Ok(())
     }
 
-    /// `SetState(u state, b animate)` — jump to a stage. `2` (APP_GRID) is reserved
-    /// by the spec but not built yet; rejected rather than silently mis-mapped.
+    /// `SetState(u state, b animate)` — jump to a stage (0 HIDDEN / 1 WINDOW_PICKER /
+    /// 2 APP_GRID; the grid client coordinates through this + StateChanged).
     async fn set_state(&self, state: u32, animate: bool) -> zbus::fdo::Result<()> {
-        if state > 1 {
-            return Err(zbus::fdo::Error::NotSupported(
-                "APP_GRID (2) lands with the app-grid milestone; states today: 0 HIDDEN, 1 WINDOW_PICKER".into(),
+        if state > 2 {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "states: 0 HIDDEN, 1 WINDOW_PICKER, 2 APP_GRID".into(),
             ));
         }
         self.cmd_tx
@@ -338,11 +338,12 @@ impl Overview1 {
         Ok(())
     }
 
-    /// `ShowAppGrid()` — spec-reserved; explicit NotSupported until the app grid exists.
+    /// `ShowAppGrid()` — jump straight to the APP_GRID stage.
     async fn show_app_grid(&self) -> zbus::fdo::Result<()> {
-        Err(zbus::fdo::Error::NotSupported(
-            "the app grid lands with the app-grid milestone".into(),
-        ))
+        self.cmd_tx
+            .send(DbusCmd::OverviewSet { state: 2, animate: true })
+            .map_err(to_fdo)?;
+        Ok(())
     }
 
     /// `StateChanged(u state, d progress)` — fired by the compositor on stage changes

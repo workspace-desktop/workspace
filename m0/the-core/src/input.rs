@@ -106,7 +106,17 @@ impl TheCore {
                             // forever — every later keystroke would read as Super+key
                             // until a refocus. A balanced press+release is harmless.
                             state.pending_super_overview = false;
-                            state.toggle_overview();
+                            let now = state.start_time.elapsed();
+                            let double = state
+                                .last_super_tap
+                                .is_some_and(|t| now.saturating_sub(t).as_millis() < 400);
+                            state.last_super_tap = Some(now);
+                            if double && state.overview_stage() != 2 {
+                                // Double-Super → APP_GRID, GNOME-style.
+                                state.set_overview_stage(2, true);
+                            } else {
+                                state.toggle_overview();
+                            }
                             return FilterResult::Forward;
                         } else if is_esc && state.pending_esc_release {
                             state.pending_esc_release = false;
@@ -321,8 +331,12 @@ impl TheCore {
                             // A press ON a window miniature arms a potential drag; the
                             // action (click-to-activate vs drop-to-move) resolves at
                             // release. Presses on empty overview ground keep their
-                            // immediate click semantics.
-                            if let Some((window, _ws)) = crate::overview::window_at(self, size, loc) {
+                            // immediate click semantics. In APP_GRID the grid client
+                            // overlay owns all pointer input, so no drags arm here.
+                            if let Some((window, _ws)) = (!self.overview.app_grid)
+                                .then(|| crate::overview::window_at(self, size, loc))
+                                .flatten()
+                            {
                                 self.overview.drag = Some(crate::overview::OverviewDrag {
                                     window,
                                     press: loc,
