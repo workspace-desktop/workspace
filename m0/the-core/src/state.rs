@@ -116,9 +116,11 @@ pub struct TheCore {
     pub pending_super_overview: bool,
     /// Swallow-the-release flag for the Esc that closed the overview.
     pub pending_esc_release: bool,
-    /// True after a press was consumed by the overview (thumb/tile/backdrop click), so
-    /// the matching release is swallowed even if that click closed the overview.
-    pub pending_overview_release: bool,
+    /// Button codes whose PRESS the overview consumed (thumb/tile/backdrop click):
+    /// exactly those releases are swallowed — even if that click closed the overview —
+    /// while releases of buttons whose press was forwarded (the bar, or pressed before
+    /// the overview opened) always reach the client, or its implicit grab wedges.
+    pub pending_overview_releases: std::collections::HashSet<u32>,
     /// Handles to launcher processes we spawned, kept only so finished ones can be
     /// reaped (`try_wait`) at the next spawn — bounding zombies without blocking.
     /// See [`Self::spawn_launcher`].
@@ -261,7 +263,7 @@ impl TheCore {
             overview: crate::overview::OverviewMode::default(),
             pending_super_overview: false,
             pending_esc_release: false,
-            pending_overview_release: false,
+            pending_overview_releases: std::collections::HashSet::new(),
             launcher_children: Vec::new(),
             focused_layer: None,
             focus_before_layer: None,

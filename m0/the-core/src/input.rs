@@ -99,12 +99,15 @@ impl TheCore {
                                 return FilterResult::Intercept(());
                             }
                         } else if is_super && state.pending_super_overview {
-                            // Complete the bare-Super tap: toggle on release + swallow
-                            // it (the press was forwarded, which clients tolerate — an
-                            // unmatched modifier-up is what they must never see).
+                            // Complete the bare-Super tap: toggle, but FORWARD the
+                            // release. The press was forwarded, so intercepting the
+                            // release would leave the client's modifier state (and
+                            // smithay's forwarded_pressed_keys) claiming Super is held
+                            // forever — every later keystroke would read as Super+key
+                            // until a refocus. A balanced press+release is harmless.
                             state.pending_super_overview = false;
                             state.toggle_overview();
-                            return FilterResult::Intercept(());
+                            return FilterResult::Forward;
                         } else if is_esc && state.pending_esc_release {
                             state.pending_esc_release = false;
                             return FilterResult::Intercept(());
@@ -215,46 +218,57 @@ impl TheCore {
                 // an overview tap.
                 self.pending_super_overview = false;
 
-                // Swallow the release matching a press the OVERVIEW consumed — checked
-                // before the showing-gate because that click may have closed it, and
-                // the client under the cursor must not see a bare mouse-up.
-                if button_state == ButtonState::Released && self.pending_overview_release {
-                    self.pending_overview_release = false;
+                // Swallow ONLY the release whose matching press the overview consumed
+                // (per button code, and even if that click closed the overview). Every
+                // OTHER release must fall through to pointer.button: a press that was
+                // forwarded (the bar, or one held from before the overview opened) has
+                // an implicit ClickGrab owed its release — swallowing it wedges the
+                // grab and leaves the client with a stuck button.
+                if button_state == ButtonState::Released
+                    && self.pending_overview_releases.remove(&button)
+                {
                     return;
                 }
 
-                // While the overview owns the scene, every click that isn't on the
-                // Top/Overlay chrome (the bar keeps working) is overview UI: a
+                // While the overview owns the scene, PRESSES that don't land on the
+                // Top/Overlay chrome (the bar keeps working) are overview UI: a
                 // thumbnail switches workspaces (staying in the overview), the tile or
                 // the backdrop leaves it. Nothing is forwarded — the windows on screen
-                // are miniatures, not real click targets.
-                if self.overview_showing() {
+                // are miniatures, not real click targets. Releases never enter here.
+                if self.overview_showing()
+                    && button_state == ButtonState::Pressed
+                    && self
+                        .chrome_surface_under(pointer.current_location())
+                        .is_none()
+                {
                     let loc = pointer.current_location();
-                    if self.chrome_surface_under(loc).is_none() {
-                        if button_state == ButtonState::Pressed {
-                            self.pending_overview_release = true;
-                            if button == BTN_LEFT {
-                                let size = self
-                                    .space
-                                    .outputs()
-                                    .next()
-                                    .and_then(|o| self.space.output_geometry(o))
-                                    .map(|g| g.size);
-                                if let Some(size) = size {
-                                    match crate::overview::hit(size, loc) {
-                                        crate::overview::OverviewHit::Thumb(i) => {
-                                            self.activate_workspace(i as u32)
-                                        }
-                                        crate::overview::OverviewHit::Tile
-                                        | crate::overview::OverviewHit::Backdrop => {
-                                            self.set_overview(false, true)
-                                        }
+                    self.pending_overview_releases.insert(button);
+                    if button == BTN_LEFT {
+                        let size = self
+                            .space
+                            .outputs()
+                            .next()
+                            .and_then(|o| self.space.output_geometry(o))
+                            .map(|g| g.size);
+                        if let Some(size) = size {
+                            match crate::overview::hit(size, loc) {
+                                crate::overview::OverviewHit::Thumb(i) => {
+                                    self.activate_workspace(i as u32);
+                                    // A workspace switch normally focuses the restored
+                                    // top window — but a keyboard-interactive layer
+                                    // (the launcher) is modal: give it its focus back.
+                                    if self.focused_layer.is_some() {
+                                        self.refresh_layer_keyboard_focus();
                                     }
+                                }
+                                crate::overview::OverviewHit::Tile
+                                | crate::overview::OverviewHit::Backdrop => {
+                                    self.set_overview(false, true)
                                 }
                             }
                         }
-                        return;
                     }
+                    return;
                 }
 
                 // While a keyboard-interactive layer (the launcher) is up it is modal:

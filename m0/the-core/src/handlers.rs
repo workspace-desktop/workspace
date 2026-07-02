@@ -668,7 +668,7 @@ impl TheCore {
     ///   window→layer transition, but ONLY if the keyboard was still on that layer
     ///   (or already cleared). If the user had moved focus to another window, we
     ///   respect that and just drop the saved state.
-    fn refresh_layer_keyboard_focus(&mut self) {
+    pub(crate) fn refresh_layer_keyboard_focus(&mut self) {
         let target = self.space.outputs().find_map(|output| {
             let map = layer_map_for_output(output);
             // `layers()` is bottom-to-top, so `rfind` gives the topmost match. Bind

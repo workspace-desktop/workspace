@@ -189,14 +189,33 @@ impl TheCore {
         if show == self.overview.showing {
             return;
         }
+        // The TTY render path doesn't composite the overview yet (winit-only): an
+        // invisible overview would still own the pointer and eat every window click.
+        // Refuse to enter rather than blind the session.
+        if show && self.udev.is_some() {
+            tracing::info!("overview is not available on the TTY backend yet");
+            return;
+        }
         // A live move/resize drag cannot meaningfully continue into (or out of) the
         // shrunken scene — end it cleanly first, same as a workspace switch does.
         self.cancel_pointer_grab();
+        // Mirror an in-flight animation instead of restarting its clock: reversing
+        // mid-zoom must continue from the CURRENT frame, not snap to the far end and
+        // animate back. (Mirrored in raw-progress space; the easing asymmetry across
+        // a 220ms zoom is imperceptible.)
+        let raw = self.overview_raw_progress();
         self.overview.showing = show;
-        self.overview.since = if animate {
-            Some(self.start_time.elapsed())
-        } else {
+        self.overview.since = if !animate {
             None
+        } else if raw < 1.0 {
+            Some(
+                self.start_time
+                    .elapsed()
+                    .checked_sub(ANIM.mul_f32(1.0 - raw))
+                    .unwrap_or_default(),
+            )
+        } else {
+            Some(self.start_time.elapsed())
         };
         self.shared.set_overview(if show { 1 } else { 0 });
         // Window hover focus is suppressed while the overview owns the scene
@@ -380,6 +399,41 @@ impl OverviewChrome {
     }
 }
 
+/// One surface's rendered tree PLUS its xdg popups, popups on top (front-to-back
+/// element order). Without the popups an open menu would vanish from the shrunken
+/// scene — and for chrome layers it would stay HIT-TESTABLE (chrome_surface_under
+/// uses WindowSurfaceType::ALL) while invisible.
+fn surface_tree_with_popups<R>(
+    renderer: &mut R,
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    loc: Point<i32, Logical>,
+    alpha: f32,
+    out: &mut Vec<WaylandSurfaceRenderElement<R>>,
+) where
+    R: Renderer + ImportAll,
+    R::TextureId: Clone + 'static,
+{
+    for (popup, offset) in smithay::desktop::PopupManager::popups_for_surface(surface) {
+        let ploc = loc + offset - popup.geometry().loc;
+        out.extend(render_elements_from_surface_tree(
+            renderer,
+            popup.wl_surface(),
+            ploc.to_physical_precise_round(1.0),
+            1.0,
+            alpha,
+            Kind::Unspecified,
+        ));
+    }
+    out.extend(render_elements_from_surface_tree(
+        renderer,
+        surface,
+        loc.to_physical_precise_round(1.0),
+        1.0,
+        alpha,
+        Kind::Unspecified,
+    ));
+}
+
 /// Collect one window's surface-tree elements at scene position `loc` (its Space /
 /// stash location, geometry-adjusted).
 fn window_elements<R>(
@@ -396,14 +450,7 @@ fn window_elements<R>(
         return;
     };
     let loc = loc - window.geometry().loc;
-    out.extend(render_elements_from_surface_tree(
-        renderer,
-        &surface,
-        loc.to_physical_precise_round(1.0),
-        1.0,
-        alpha,
-        Kind::Unspecified,
-    ));
+    surface_tree_with_popups(renderer, &surface, loc, alpha, out);
 }
 
 /// The active workspace's scene, front-to-back: windows (Space order reversed — a
@@ -470,14 +517,7 @@ fn wallpaper_elements<R>(
             let Some(g) = map.layer_geometry(l) else {
                 continue;
             };
-            out.extend(render_elements_from_surface_tree(
-                renderer,
-                l.wl_surface(),
-                g.loc.to_physical_precise_round(1.0),
-                1.0,
-                alpha,
-                Kind::Unspecified,
-            ));
+            surface_tree_with_popups(renderer, l.wl_surface(), g.loc, alpha, out);
         }
     }
 }
@@ -546,7 +586,9 @@ where
 
     let mut out: Vec<OverviewElement<R>> = Vec::new();
 
-    // 1. The bar (Top/Overlay layer chrome), unscaled above everything.
+    // 1. The bar (Top/Overlay layer chrome), unscaled above everything — INCLUDING
+    //    its open popovers, which stay hit-testable in the overview and so must stay
+    //    visible too.
     {
         let map = layer_map_for_output(output);
         for kind in [WlrLayer::Overlay, WlrLayer::Top] {
@@ -554,16 +596,9 @@ where
                 let Some(g) = map.layer_geometry(l) else {
                     continue;
                 };
-                for e in render_elements_from_surface_tree(
-                    renderer,
-                    l.wl_surface(),
-                    g.loc.to_physical_precise_round(1.0),
-                    1.0,
-                    1.0,
-                    Kind::Unspecified,
-                ) {
-                    out.push(OverviewElement::Layer(e));
-                }
+                let mut elems = Vec::new();
+                surface_tree_with_popups(renderer, l.wl_surface(), g.loc, 1.0, &mut elems);
+                out.extend(elems.into_iter().map(OverviewElement::Layer));
             }
         }
     }
