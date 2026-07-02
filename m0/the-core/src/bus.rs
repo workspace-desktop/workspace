@@ -39,6 +39,7 @@ pub const BUS_NAME: &str = "org.theshell.Core";
 pub const CORE_PATH: &str = "/org/theshell/Core";
 pub const WORKSPACES_PATH: &str = "/org/theshell/Workspaces";
 pub const OVERVIEW_PATH: &str = "/org/theshell/Overview";
+pub const WINDOWS_PATH: &str = "/org/theshell/Windows";
 
 /// Commands the bus thread marshals to the compositor thread.
 #[derive(Debug, Clone)]
@@ -59,6 +60,15 @@ pub enum DbusCmd {
     /// The desktop color-scheme read on the bus thread (portal Settings): `true` =
     /// prefer-dark. Seeds the overview backdrop theme.
     ThemeDetected(bool),
+    /// `Core1.Screenshot(name)` — capture the scene into the shell's private
+    /// screenshot directory (see src/screenshot.rs; the name is a sanitized basename).
+    Screenshot(String),
+    /// `Windows1.Activate(id, _timestamp)` — focus a window, switching to its
+    /// workspace first if needed. (The timestamp is accepted per the spec but unused
+    /// until focus-stealing prevention exists.)
+    FocusWindow(u32),
+    /// `Windows1.Close(id)` — ask the window to close (xdg close request).
+    CloseWindow(u32),
     /// A client asked the shell to exit (`Core1.Quit`). Stops the event loop; the process
     /// then exits with the shutdown code so the supervisor ends the session.
     Quit,
@@ -72,6 +82,22 @@ pub enum BusSignal {
     ActiveChanged(u32),
     /// `Overview1.StateChanged(state, progress)`.
     OverviewChanged { state: u32, progress: f64 },
+    /// `Windows1.Changed` — the window list (or any window's metadata) changed.
+    WindowsChanged,
+    /// `Windows1.FocusChanged(id)` — keyboard focus moved to window `id` (0 = none).
+    FocusChanged(u32),
+}
+
+/// One toplevel's Windows1 record (spec §7.6). `output`/`states` are additive fields
+/// the snapshot doesn't carry yet (single output; no maximize/minimize tracking) —
+/// the property serializer emits them with today's constants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WinRecord {
+    pub id: u32,
+    pub title: String,
+    pub app_id: String,
+    pub workspace: u32,
+    pub focused: bool,
 }
 
 /// Lock-free snapshot the compositor keeps current so the bus thread can serve
@@ -81,6 +107,12 @@ pub struct SharedState {
     /// Overview stage (0 HIDDEN / 1 WINDOW_PICKER / 2 APP_GRID-reserved), for the
     /// `Overview1.State` property read path.
     overview: AtomicU32,
+    /// Focused window's bus id (0 = none), for the `Windows1.Focused` property.
+    focused_window: AtomicU32,
+    /// The Windows1 snapshot (all workspaces). A Mutex, not an atomic — but both
+    /// sides only ever take it for a clone/compare-and-store, never across blocking
+    /// work, so contention is bounded to microseconds.
+    windows: std::sync::Mutex<Vec<WinRecord>>,
     /// Fixed set of workspace ids for M0 (no dynamic-workspace policy yet).
     pub workspaces: Vec<u32>,
 }
@@ -90,6 +122,8 @@ impl SharedState {
         Arc::new(Self {
             active: AtomicU32::new(active),
             overview: AtomicU32::new(0),
+            focused_window: AtomicU32::new(0),
+            windows: std::sync::Mutex::new(Vec::new()),
             workspaces,
         })
     }
@@ -110,6 +144,35 @@ impl SharedState {
     /// Called by the compositor (single writer) when the overview stage changes.
     pub fn set_overview(&self, state: u32) {
         self.overview.store(state, Ordering::SeqCst);
+    }
+
+    /// The Windows1 snapshot for the property read path (clone-out, no state held).
+    pub fn windows_snapshot(&self) -> Vec<WinRecord> {
+        self.windows.lock().map(|w| w.clone()).unwrap_or_default()
+    }
+
+    pub fn focused_window(&self) -> u32 {
+        self.focused_window.load(Ordering::SeqCst)
+    }
+
+    /// Compositor (single writer): store the fresh snapshot + focused id, returning
+    /// `(list_changed, focus_changed)` so the caller only queues signals for real
+    /// changes. A poisoned lock (a panicking bus read can't happen — reads don't
+    /// panic — but belt-and-suspenders) degrades to "changed".
+    pub fn update_windows(&self, next: Vec<WinRecord>, focused: u32) -> (bool, bool) {
+        let focus_changed = self.focused_window.swap(focused, Ordering::SeqCst) != focused;
+        let changed = match self.windows.lock() {
+            Ok(mut cur) => {
+                if *cur == next {
+                    false
+                } else {
+                    *cur = next;
+                    true
+                }
+            }
+            Err(_) => true,
+        };
+        (changed, focus_changed)
     }
 }
 
@@ -148,6 +211,34 @@ impl Core1 {
     async fn quit(&self) -> zbus::fdo::Result<()> {
         self.cmd_tx.send(DbusCmd::Quit).map_err(to_fdo)?;
         Ok(())
+    }
+
+    /// `Screenshot(s name) → s path` — render the current scene offscreen and write
+    /// `$XDG_RUNTIME_DIR/theshell/screenshots/<name>.png`; returns the full path. The
+    /// name must be a bare filename (no '/', no '..') — the target directory is FIXED
+    /// and user-private, so a bus peer (e.g. a sandboxed app with session-bus access)
+    /// can never point the compositor at an arbitrary file to overwrite. A dev/agent
+    /// tool (the host compositor can't capture the nested session for us).
+    ///
+    /// FIRE-AND-FORGET: the reply is the path the file WILL land at, sent before the
+    /// render happens (the compositor thread must never block a bus reply). On a
+    /// failed render/encode/write the file simply never appears and the reason is in
+    /// the Core's log — poll for the file with a timeout.
+    async fn screenshot(&self, name: &str) -> zbus::fdo::Result<String> {
+        if name.is_empty() || name.contains('/') || name.contains("..") {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "name must be a bare filename (no '/', no '..')".into(),
+            ));
+        }
+        let Some(path) = crate::screenshot::path_for(name) else {
+            return Err(zbus::fdo::Error::Failed(
+                "XDG_RUNTIME_DIR is unset; screenshots are unavailable".into(),
+            ));
+        };
+        self.cmd_tx
+            .send(DbusCmd::Screenshot(name.to_string()))
+            .map_err(to_fdo)?;
+        Ok(path.display().to_string())
     }
 
     /// Emitted once the Core's bus is up and serving.
@@ -263,6 +354,93 @@ impl Overview1 {
     ) -> zbus::Result<()>;
 }
 
+//
+// org.theshell.Windows1 @ /org/theshell/Windows  (shell-bus-api.md §7.6)
+//
+
+struct Windows1 {
+    shared: Arc<SharedState>,
+    cmd_tx: Sender<DbusCmd>,
+}
+
+#[zbus::interface(name = "org.theshell.Windows1")]
+impl Windows1 {
+    /// `Windows: aa{sv}` — every toplevel across every workspace. Metadata only
+    /// (thumbnails are a Wayland-plane concern, per the spec). `output` and `states`
+    /// are emitted with today's constants (single output; no max/min tracking yet).
+    /// Derived state: `EmitsChangedSignal=false`, live updates via `Changed`.
+    #[zbus(property(emits_changed_signal = "false"))]
+    fn windows(&self) -> Vec<HashMap<String, OwnedValue>> {
+        self.shared
+            .windows_snapshot()
+            .into_iter()
+            .filter_map(|w| {
+                let mut m: HashMap<String, OwnedValue> = HashMap::new();
+                m.insert("id".into(), OwnedValue::try_from(Value::from(w.id)).ok()?);
+                m.insert("title".into(), OwnedValue::try_from(Value::from(w.title)).ok()?);
+                m.insert("app_id".into(), OwnedValue::try_from(Value::from(w.app_id)).ok()?);
+                m.insert(
+                    "workspace".into(),
+                    OwnedValue::try_from(Value::from(w.workspace)).ok()?,
+                );
+                m.insert("output".into(), OwnedValue::try_from(Value::from("winit")).ok()?);
+                m.insert(
+                    "focused".into(),
+                    OwnedValue::try_from(Value::from(w.focused)).ok()?,
+                );
+                m.insert(
+                    "states".into(),
+                    OwnedValue::try_from(Value::from(Vec::<String>::new())).ok()?,
+                );
+                Some(m)
+            })
+            .collect()
+    }
+
+    /// `Focused: u` — the focused window's id (0 = none). Same non-caching contract.
+    #[zbus(property(emits_changed_signal = "false"))]
+    fn focused(&self) -> u32 {
+        self.shared.focused_window()
+    }
+
+    /// `Activate(u id, u timestamp)` — focus the window, switching workspaces if
+    /// needed. The timestamp is spec-reserved for focus-stealing prevention.
+    async fn activate(&self, id: u32, _timestamp: u32) -> zbus::fdo::Result<()> {
+        self.cmd_tx.send(DbusCmd::FocusWindow(id)).map_err(to_fdo)?;
+        Ok(())
+    }
+
+    /// `Close(u id)` — ask the window to close (a request, not a kill).
+    async fn close(&self, id: u32) -> zbus::fdo::Result<()> {
+        self.cmd_tx.send(DbusCmd::CloseWindow(id)).map_err(to_fdo)?;
+        Ok(())
+    }
+
+    /// `MoveToWorkspace(u id, u ws)` — spec-reserved; lands with taskbar drag/menus.
+    async fn move_to_workspace(&self, _id: u32, _ws: u32) -> zbus::fdo::Result<()> {
+        Err(zbus::fdo::Error::NotSupported(
+            "MoveToWorkspace is not implemented yet".into(),
+        ))
+    }
+
+    /// `SetState(u id, s state, b value)` — spec-reserved; the Core tracks no
+    /// maximize/minimize/fullscreen per-window state yet.
+    async fn set_state(&self, _id: u32, _state: &str, _value: bool) -> zbus::fdo::Result<()> {
+        Err(zbus::fdo::Error::NotSupported(
+            "per-window states are not implemented yet".into(),
+        ))
+    }
+
+    /// `Changed()` — the window list (or any window's metadata) changed; re-read
+    /// the `Windows` property.
+    #[zbus(signal)]
+    async fn changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+
+    /// `FocusChanged(u id)` — keyboard focus moved (0 = none).
+    #[zbus(signal)]
+    async fn focus_changed(emitter: &SignalEmitter<'_>, id: u32) -> zbus::Result<()>;
+}
+
 /// Build and serve the bus on a dedicated background thread under the well-known
 /// name [`BUS_NAME`]. See [`spawn_named`].
 pub fn spawn(
@@ -347,7 +525,14 @@ fn build(
                 cmd_tx: cmd_tx.clone(),
             },
         )?
-        .serve_at(OVERVIEW_PATH, Overview1 { shared, cmd_tx })?
+        .serve_at(
+            OVERVIEW_PATH,
+            Overview1 {
+                shared: shared.clone(),
+                cmd_tx: cmd_tx.clone(),
+            },
+        )?
+        .serve_at(WINDOWS_PATH, Windows1 { shared, cmd_tx })?
         .build()
 }
 
@@ -411,4 +596,18 @@ pub fn emit_overview_changed(conn: &Connection, state: u32, progress: f64) -> zb
         state,
         progress,
     ))
+}
+
+/// Emit `org.theshell.Windows1.Changed` from outside a handler (bus-emit thread only).
+pub fn emit_windows_changed(conn: &Connection) -> zbus::Result<()> {
+    let object_server = conn.object_server();
+    let iface = object_server.interface::<_, Windows1>(WINDOWS_PATH)?;
+    zbus::block_on(Windows1::changed(iface.signal_emitter()))
+}
+
+/// Emit `org.theshell.Windows1.FocusChanged(id)` (bus-emit thread only).
+pub fn emit_focus_changed(conn: &Connection, id: u32) -> zbus::Result<()> {
+    let object_server = conn.object_server();
+    let iface = object_server.interface::<_, Windows1>(WINDOWS_PATH)?;
+    zbus::block_on(Windows1::focus_changed(iface.signal_emitter(), id))
 }

@@ -71,6 +71,13 @@ impl CompositorHandler for TheCore {
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
 
+        // Whether this commit's ROOT surface is a real toplevel (mapped or stashed) —
+        // the only commits that can change the Windows1 snapshot. Popup, subsurface
+        // and layer-surface commits (the bar repaints at frame rate) must not trigger
+        // O(windows) snapshot rebuilds, nor storm FocusChanged while a popup grab
+        // holds keyboard focus.
+        let mut toplevel_committed = false;
+
         if !is_sync_subsurface(surface) {
             // Walk up to the root surface and let its window update its state.
             let mut root = surface.clone();
@@ -83,6 +90,14 @@ impl CompositorHandler for TheCore {
                 .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
             {
                 window.on_commit();
+                toplevel_committed = true;
+            } else if self.workspaces.iter().any(|ws| {
+                ws.stashed
+                    .iter()
+                    .any(|(w, _)| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+            }) {
+                // A STASHED window can still commit (title changes while off-screen).
+                toplevel_committed = true;
             }
         }
 
@@ -92,6 +107,12 @@ impl CompositorHandler for TheCore {
         // A dialog may set its parent AFTER the initial map; in Mixed mode, re-check
         // on commit and float it if it now qualifies (no-op for other layouts).
         self.maybe_autofloat(surface);
+
+        // Title/app_id changes arrive as commits: refresh the Windows1 snapshot
+        // (diff-guarded — no bus traffic unless something actually changed).
+        if toplevel_committed {
+            self.refresh_windows_snapshot();
+        }
 
         // A client committed new content => damage to paint. On-demand redraw:
         // no commit, no frame (the damage tracker may still find nothing and skip
@@ -140,6 +161,7 @@ impl XdgShellHandler for TheCore {
             "placing window in the non-exclusive zone"
         );
         self.with_layout(|layout, space, area| layout.map_new(space, area, window));
+        self.refresh_windows_snapshot(); // a window appeared (Windows1)
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {

@@ -1,0 +1,161 @@
+//! Windows1 support (shell-bus-api.md §7.6): the compositor-side toplevel snapshot
+//! the bus thread serves, plus focus/close by [`WinId`] — the metadata backbone for a
+//! taskbar/dock ("running apps") bar extension.
+//!
+//! The snapshot covers EVERY workspace (the active one's windows live in the Space,
+//! inactive ones in their stashes) and is rebuilt by [`TheCore::refresh_windows_snapshot`]
+//! from a handful of coarse call sites: toplevel map/unmap, every toplevel commit
+//! (title/app_id changes arrive as commits; the rebuild is a dozen small structs, and
+//! the diff-guard below means no bus traffic unless something actually changed),
+//! workspace switches, and the Windows1 actions themselves. Focus changes reach it
+//! indirectly too: focusing sends an activation configure, whose ack is a commit.
+
+use smithay::desktop::Window;
+use smithay::utils::IsAlive;
+
+use crate::bus::{BusSignal, WinRecord};
+use crate::layout;
+use crate::state::TheCore;
+
+/// A window's Windows1 record: bus `id` (u32 per the spec — WinIds are minted from 1
+/// and monotonic, so the cast is collision-free for any realistic session), metadata,
+/// and where it lives.
+fn record(window: &Window, workspace: u32, focused_surface: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>) -> Option<WinRecord> {
+    let id = layout::window_state(window)?.id as u32;
+    let toplevel = window.toplevel()?;
+    let surface = toplevel.wl_surface();
+    let (title, app_id) = smithay::wayland::compositor::with_states(surface, |states| {
+        states
+            .data_map
+            .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+            .map(|d| {
+                let g = d.lock().unwrap();
+                (
+                    g.title.clone().unwrap_or_default(),
+                    g.app_id.clone().unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default()
+    });
+    Some(WinRecord {
+        id,
+        title,
+        app_id,
+        workspace,
+        focused: focused_surface == Some(surface),
+    })
+}
+
+impl TheCore {
+    /// Rebuild the Windows1 snapshot and, when it actually changed, publish it and
+    /// queue the `Changed` / `FocusChanged` signals. Idempotent and cheap — safe to
+    /// call from every coarse "something about windows moved" site.
+    pub fn refresh_windows_snapshot(&mut self) {
+        let focused = self
+            .seat
+            .get_keyboard()
+            .and_then(|k| k.current_focus());
+
+        let mut records: Vec<WinRecord> = Vec::new();
+        for w in self.space.elements() {
+            if let Some(r) = record(w, self.active_workspace as u32, focused.as_ref()) {
+                records.push(r);
+            }
+        }
+        for (i, ws) in self.workspaces.iter().enumerate() {
+            if i == self.active_workspace {
+                continue; // its windows are in the Space, collected above
+            }
+            for (w, _) in &ws.stashed {
+                if w.alive() {
+                    if let Some(r) = record(w, i as u32, focused.as_ref()) {
+                        records.push(r);
+                    }
+                }
+            }
+        }
+        records.sort_by_key(|r| r.id); // stable order for the diff + consumers
+
+        let focused_id = records.iter().find(|r| r.focused).map(|r| r.id).unwrap_or(0);
+        let (changed, focus_changed) = self.shared.update_windows(records, focused_id);
+        if let Some(tx) = &self.bus_signal_tx {
+            if changed && tx.send(BusSignal::WindowsChanged).is_err() {
+                tracing::warn!("bus-emit thread gone; dropped Windows1.Changed");
+            }
+            if focus_changed && tx.send(BusSignal::FocusChanged(focused_id)).is_err() {
+                tracing::warn!("bus-emit thread gone; dropped Windows1.FocusChanged");
+            }
+        }
+    }
+
+    /// Find a window by bus id: in the Space (active workspace) or any stash.
+    /// Returns the window and the workspace it lives on.
+    fn window_by_id(&self, id: u32) -> Option<(Window, usize)> {
+        if let Some(w) = self
+            .space
+            .elements()
+            .find(|w| layout::window_state(w).is_some_and(|s| s.id as u32 == id))
+        {
+            return Some((w.clone(), self.active_workspace));
+        }
+        for (i, ws) in self.workspaces.iter().enumerate() {
+            for (w, _) in &ws.stashed {
+                if w.alive() && layout::window_state(w).is_some_and(|s| s.id as u32 == id) {
+                    return Some((w.clone(), i));
+                }
+            }
+        }
+        None
+    }
+
+    /// `Windows1.Activate`: focus the window, switching to its workspace first when it
+    /// lives on another one (the taskbar's click behaviour). Leaves the overview if
+    /// it's open — activating a concrete window is a "take me there" action.
+    pub fn focus_window_by_id(&mut self, id: u32) {
+        let Some((_, ws)) = self.window_by_id(id) else {
+            tracing::info!(id, "Windows1.Activate: unknown window id");
+            return;
+        };
+        // A live move/resize drag must not fight the raise/focus below (same guard a
+        // workspace switch takes; set_overview also cancels, but only when it acts).
+        self.cancel_pointer_grab();
+        if self.overview_showing() {
+            self.set_overview(false, true);
+        }
+        if ws != self.active_workspace {
+            self.activate_workspace(ws as u32); // re-maps the stash into the Space
+        }
+        // Re-find in the Space (the switch re-mapped it) and give it the same raise +
+        // keyboard focus + activated treatment as click-to-focus (input.rs).
+        let Some((window, _)) = self.window_by_id(id) else {
+            return;
+        };
+        self.space.raise_element(&window, true);
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        for w in self.space.elements() {
+            w.set_activated(w == &window);
+            if let Some(t) = w.toplevel() {
+                t.send_pending_configure();
+            }
+        }
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            let focus = window.toplevel().map(|t| t.wl_surface().clone());
+            keyboard.set_focus(self, focus, serial);
+        }
+        self.queue_redraw();
+        self.refresh_pointer_focus();
+        self.refresh_windows_snapshot();
+    }
+
+    /// `Windows1.Close`: ask the window to close (xdg send_close — a REQUEST; the
+    /// client may prompt to save. The window leaves the snapshot when it really goes).
+    pub fn close_window_by_id(&mut self, id: u32) {
+        let Some((window, _)) = self.window_by_id(id) else {
+            tracing::info!(id, "Windows1.Close: unknown window id");
+            return;
+        };
+        if let Some(toplevel) = window.toplevel() {
+            toplevel.send_close();
+        }
+    }
+}

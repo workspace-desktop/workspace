@@ -114,6 +114,9 @@ impl TheCore {
                 tracing::warn!(error = %e, "bus-emit thread gone; dropped ActiveChanged");
             }
         }
+
+        // Windows changed workspaces (and focus likely moved) — refresh Windows1.
+        self.refresh_windows_snapshot();
     }
 
     /// Swap workspace `idx`'s layout to `kind`, re-absorbing its existing windows.
@@ -409,5 +412,6 @@ impl TheCore {
                 }
             }
         }
+        self.refresh_windows_snapshot(); // a window is gone (Windows1)
     }
 }
