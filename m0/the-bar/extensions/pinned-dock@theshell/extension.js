@@ -163,7 +163,7 @@ export function enable(ctx) {
             btn.set_valign(Gtk.Align.CENTER);
             const side = iconSide();
             const img = Gtk.Image.new_from_gicon(iconOf(p));
-            img.set_pixel_size(side - 10);
+            img.set_pixel_size(Math.max(16, side - 10)); // 16 = icon-theme floor
             btn.set_size_request(side, side);
             btn.set_child(img);
             btn.set_tooltip_text(nameOf(p));

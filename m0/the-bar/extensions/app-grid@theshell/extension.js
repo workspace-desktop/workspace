@@ -35,7 +35,8 @@ export function enable(ctx) {
     btn.set_child(img);
     const size = () => {
         const side = Math.max(24, (ctx.barSize > 0 ? ctx.barSize : 48) - 8);
-        img.set_pixel_size(side - 14); // symbolic glyphs read better a touch smaller
+        // Floor 16: GNOME icon themes aren't designed below it (thin bars).
+        img.set_pixel_size(Math.max(16, side - 14)); // symbolic glyphs read a touch smaller
         btn.set_size_request(side, side);
     };
     size();
