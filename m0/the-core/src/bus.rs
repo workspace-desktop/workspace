@@ -69,6 +69,8 @@ pub enum DbusCmd {
     FocusWindow(u32),
     /// `Windows1.Close(id)` — ask the window to close (xdg close request).
     CloseWindow(u32),
+    /// `Windows1.MoveToWorkspace(id, ws)` — relocate a window (`ws` pre-validated).
+    MoveWindow { id: u32, ws: u32 },
     /// A client asked the shell to exit (`Core1.Quit`). Stops the event loop; the process
     /// then exits with the shutdown code so the supervisor ends the session.
     Quit,
@@ -416,11 +418,19 @@ impl Windows1 {
         Ok(())
     }
 
-    /// `MoveToWorkspace(u id, u ws)` — spec-reserved; lands with taskbar drag/menus.
-    async fn move_to_workspace(&self, _id: u32, _ws: u32) -> zbus::fdo::Result<()> {
-        Err(zbus::fdo::Error::NotSupported(
-            "MoveToWorkspace is not implemented yet".into(),
-        ))
+    /// `MoveToWorkspace(u id, u ws)` — relocate a window to another workspace (the
+    /// same operation as dropping its miniature on a workspace in the overview).
+    async fn move_to_workspace(&self, id: u32, ws: u32) -> zbus::fdo::Result<()> {
+        if ws as usize >= self.shared.workspaces.len() {
+            return Err(zbus::fdo::Error::InvalidArgs(format!(
+                "workspace {ws} out of range (0..{})",
+                self.shared.workspaces.len()
+            )));
+        }
+        self.cmd_tx
+            .send(DbusCmd::MoveWindow { id, ws })
+            .map_err(to_fdo)?;
+        Ok(())
     }
 
     /// `SetState(u id, s state, b value)` — spec-reserved; the Core tracks no

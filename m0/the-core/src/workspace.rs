@@ -346,6 +346,73 @@ impl TheCore {
         self.needs_pointer_refresh = true;
     }
 
+    /// Move ONE window to workspace `target` (the overview drag's drop action; the
+    /// future Windows1.MoveToWorkspace shares it). Handles every pairing of
+    /// active/stashed source and target; a same-workspace drop is a no-op. The window
+    /// keeps its current location. The overview stays as-is (the caller decides).
+    pub fn move_window_to_workspace(&mut self, window: &Window, target: usize) {
+        let target = target % WORKSPACE_COUNT;
+        if !window.alive() {
+            return;
+        }
+
+        // Where does it live now?
+        let in_active = self.space.elements().any(|w| w == window);
+        let from = if in_active {
+            self.active_workspace
+        } else {
+            match self
+                .workspaces
+                .iter()
+                .position(|ws| ws.stashed.iter().any(|(w, _)| w == window))
+            {
+                Some(i) => i,
+                None => return, // unknown window (died mid-drag)
+            }
+        };
+        if from == target {
+            return;
+        }
+
+        self.cancel_pointer_grab();
+
+        // Detach from the source…
+        let loc = if in_active {
+            let loc = self.space.element_location(window).unwrap_or_default();
+            self.with_layout(|layout, _space, _area| layout.forget(window));
+            self.space.unmap_elem(window);
+            self.with_layout(|layout, space, area| layout.arrange(space, area));
+            loc
+        } else {
+            let ws = &mut self.workspaces[from];
+            let idx = ws.stashed.iter().position(|(w, _)| w == window);
+            let (w, loc) = match idx {
+                Some(i) => ws.stashed.remove(i),
+                None => return,
+            };
+            ws.layout.forget(&w);
+            loc
+        };
+
+        // …attach to the target.
+        if target == self.active_workspace {
+            self.space.map_element(window.clone(), loc, false);
+            self.with_layout(|layout, space, area| layout.arrange(space, area));
+        } else {
+            self.workspaces[target].stashed.push((window.clone(), loc));
+            // Deactivate while stashed, mirroring activate_workspace's stash path.
+            window.set_activated(false);
+            if let Some(t) = window.toplevel() {
+                t.send_pending_configure();
+            }
+        }
+
+        self.queue_redraw();
+        self.refresh_pointer_focus();
+        self.refresh_windows_snapshot();
+        tracing::info!(from, target, "window moved between workspaces");
+    }
+
     /// Cancel any in-flight interactive pointer grab (move/resize). `unset_grab`
     /// runs the grab's `unset` (which finishes a resize cleanly) and clears pointer
     /// focus. `get_pointer()` returns a cheap `Arc`-backed clone, so holding it
