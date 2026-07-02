@@ -149,6 +149,10 @@ pub struct OverviewMode {
     pub chrome: OverviewChrome,
     /// In-flight window drag (input.rs drives it; the renderer draws its ghost).
     pub drag: Option<OverviewDrag>,
+    /// True while the overview shows the APP_GRID stage (2): the grid CLIENT draws
+    /// the workspace strip + grid as an overlay layer surface, so the Core renders
+    /// only the backdrop + shrunken tile and keeps its pointer gate out of the way.
+    pub app_grid: bool,
 }
 
 impl Default for OverviewMode {
@@ -159,6 +163,7 @@ impl Default for OverviewMode {
             dark: true,
             chrome: OverviewChrome::default(),
             drag: None,
+            app_grid: false,
         }
     }
 }
@@ -208,6 +213,45 @@ impl TheCore {
         self.set_overview(!self.overview.showing, true);
     }
 
+    /// The current Overview1 stage (0 HIDDEN / 1 WINDOW_PICKER / 2 APP_GRID).
+    pub fn overview_stage(&self) -> u32 {
+        if !self.overview.showing {
+            0
+        } else if self.overview.app_grid {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Jump to an Overview1 stage. 2 (APP_GRID) is WINDOW_PICKER's scene with the
+    /// Core's thumbnail strip ceded to the grid client's overlay.
+    pub fn set_overview_stage(&mut self, stage: u32, animate: bool) {
+        let want_grid = stage == 2;
+        let want_show = stage != 0;
+        if want_show == self.overview.showing && want_grid == self.overview.app_grid {
+            return;
+        }
+        // Flip the sub-stage first: set_overview no-ops on an unchanged `showing`,
+        // and a 1 -> 2 transition must still re-render + emit.
+        let grid_changed = self.overview.app_grid != want_grid;
+        self.overview.app_grid = want_grid;
+        if want_show != self.overview.showing {
+            self.set_overview(want_show, animate); // emits StateChanged via stage()
+        } else if grid_changed {
+            self.overview.drag = None; // the strip just changed owners mid-gesture
+            self.queue_redraw();
+            self.shared.set_overview(self.overview_stage());
+            if let Some(tx) = &self.bus_signal_tx {
+                let _ = tx.send(crate::bus::BusSignal::OverviewChanged {
+                    state: self.overview_stage(),
+                    progress: 1.0,
+                });
+            }
+            tracing::info!(stage, "overview stage");
+        }
+    }
+
     /// Enter (`true`) or leave (`false`) the WINDOW_PICKER stage.
     pub fn set_overview(&mut self, show: bool, animate: bool) {
         if show == self.overview.showing {
@@ -230,6 +274,9 @@ impl TheCore {
         let raw = self.overview_raw_progress();
         self.overview.drag = None; // a stage change abandons any in-flight drag
         self.overview.showing = show;
+        if !show {
+            self.overview.app_grid = false; // leaving always lands on HIDDEN
+        }
         // A state change from ANY source (bus, click, Esc) retires a half-done Super
         // tap: its release must not immediately re-toggle what just happened.
         self.pending_super_overview = false;
@@ -245,7 +292,7 @@ impl TheCore {
         } else {
             Some(self.start_time.elapsed())
         };
-        self.shared.set_overview(if show { 1 } else { 0 });
+        self.shared.set_overview(self.overview_stage());
         // Window hover focus is suppressed while the overview owns the scene
         // (pointer_surface_under); re-evaluate the pointer either way so a stationary
         // cursor's focus matches the new mode.
@@ -255,10 +302,9 @@ impl TheCore {
         // the bar (for reveal:overview easing) is a follow-up; the state machine is
         // what clients key on today.
         if let Some(tx) = &self.bus_signal_tx {
-            let state = if show { 1 } else { 0 };
             if tx
                 .send(crate::bus::BusSignal::OverviewChanged {
-                    state,
+                    state: self.overview_stage(),
                     progress: 1.0,
                 })
                 .is_err()
@@ -266,7 +312,7 @@ impl TheCore {
                 tracing::warn!("bus-emit thread gone; dropped Overview1.StateChanged");
             }
         }
-        tracing::info!(window_picker = show, "overview");
+        tracing::info!(stage = self.overview_stage(), "overview");
     }
 }
 
@@ -772,7 +818,12 @@ where
     }
 
     // 3. Workspace thumbnails: live content, ringed (ring sits BEHIND the content).
+    //    In the APP_GRID stage the grid CLIENT draws the workspace strip (as drop
+    //    targets it owns), so the Core cedes it entirely.
     for i in 0..WORKSPACE_COUNT {
+        if state.overview.app_grid {
+            break;
+        }
         let dest = lay.thumbs[i];
         if dest.size.w <= 1 || dest.size.h <= 1 {
             continue;

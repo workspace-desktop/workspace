@@ -1,0 +1,10 @@
+{
+  "uuid": "app-grid@theshell",
+  "name": "App grid",
+  "description": "A button that opens the paginated application grid (the-grid).",
+  "version": "1",
+  "position": "start",
+  "order": 30,
+  "auto-mount": false,
+  "api-version": 1
+}

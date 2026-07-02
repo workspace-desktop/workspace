@@ -1,0 +1,186 @@
+// Shared app discovery + launch-on-Core helpers, extracted from the-launcher so the
+// app GRID (m0/the-grid) sees the exact same world: native .desktop apps, Flatpak and
+// Snap (all export .desktop into XDG_DATA_DIRS, so Gio.AppInfo covers them) PLUS
+// AppImages dropped in ~/Applications (no .desktop — scanned directly).
+//
+// Every entry: { id, name, kind, icon, mtime, launch() } —
+//   id     stable across runs ("desktop:<desktop-file-id>" / "appimage:<path>"),
+//          what the grid persists in its custom order + folders
+//   icon   a Gio.Icon or null (AppImages get no lookup; callers pick a fallback)
+//   mtime  unix seconds of the .desktop file / AppImage (newest/oldest sorts)
+
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+
+// Classify by how the .desktop's command launches it (for labels only).
+export function classify(commandline) {
+    if (!commandline) return 'app';
+    if (commandline.includes('flatpak run')) return 'flatpak';
+    if (commandline.includes('snap run') || commandline.includes('/snap/')) return 'snap';
+    return 'native';
+}
+
+// A copy of our environment with the gtk4-layer-shell shim stripped from LD_PRELOAD:
+// launched apps must not inherit it (it drags GTK4 into GTK2/3 apps and crashes
+// them), while unrelated preloads and everything else (the Core's WAYLAND_DISPLAY!)
+// stay untouched.
+export function childEnv() {
+    return GLib.get_environ()
+        .map((e) => {
+            if (!e.startsWith('LD_PRELOAD=')) return e;
+            const kept = e
+                .slice('LD_PRELOAD='.length)
+                .split(/[\s:]+/)
+                .filter((p) => p && !p.includes('libgtk4-layer-shell'));
+            return kept.length ? `LD_PRELOAD=${kept.join(':')}` : null;
+        })
+        .filter((e) => e !== null);
+}
+
+// Reap a spawned child (DO_NOT_REAP_CHILD) so it can't linger as a zombie in a
+// long-lived resident process.
+export function reap(pid) {
+    GLib.child_watch_add(GLib.PRIORITY_DEFAULT, pid, (p) => GLib.spawn_close_pid(p));
+}
+
+// Launch a .desktop app by spawning its Exec line DIRECTLY, inheriting this process's
+// environment (hence the Core's WAYLAND_DISPLAY). Gio.AppInfo.launch() is avoided:
+// for DBus-activatable apps it hands the launch to the host session/systemd, which
+// starts them with the HOST's WAYLAND_DISPLAY. Throws on a bad Exec or spawn failure.
+export function spawnOnCore(info) {
+    const cmd = info.get_commandline();
+    // DBusActivatable entries may legitimately omit Exec — fall back to launch()
+    // (may open on the host, but launching beats refusing).
+    if (!cmd) {
+        if (!info.launch([], null)) throw new Error(`launch failed for ${info.get_id()}`);
+        return;
+    }
+    // Exec field codes per the Desktop Entry spec: file/URL ones are stripped (we
+    // launch with no files); %i %c %k expand; %% is a literal %.
+    const icon = info.get_icon();
+    const iconName =
+        icon instanceof Gio.ThemedIcon ? icon.get_names()[0]
+        : icon instanceof Gio.FileIcon ? icon.get_file().get_path()
+        : null;
+    const desktopPath = typeof info.get_filename === 'function' ? info.get_filename() : null;
+    const name = info.get_name();
+    const stripped = cmd
+        .replace(/%%/g, '\x00')
+        .replace(/%i/g, iconName ? `--icon ${GLib.shell_quote(iconName)}` : '')
+        .replace(/%c/g, name ? GLib.shell_quote(name) : '')
+        .replace(/%k/g, desktopPath ? GLib.shell_quote(desktopPath) : '')
+        .replace(/%[fFuUdDnNvm]/g, '')
+        .replace(/\x00/g, '%')
+        .trim();
+    const [ok, argv] = GLib.shell_parse_argv(stripped);
+    if (!ok || argv.length === 0) throw new Error(`unparseable Exec: ${cmd}`);
+    GLib.spawn_async(null, argv, childEnv(), GLib.SpawnFlags.SEARCH_PATH, null);
+}
+
+// mtime (unix seconds) of a path, or 0 when unreadable — sorts degrade, never throw.
+function mtimeOf(path) {
+    if (!path) return 0;
+    try {
+        const info = Gio.File.new_for_path(path).query_info(
+            'time::modified',
+            Gio.FileQueryInfoFlags.NONE,
+            null
+        );
+        return info.get_attribute_uint64('time::modified');
+    } catch (e) {
+        return 0;
+    }
+}
+
+// All XDG-visible apps + AppImages. Sorted A→Z by default (the launcher's list
+// behaviour); the grid re-sorts per its mode.
+export function discoverApps() {
+    const apps = [];
+
+    for (const info of Gio.AppInfo.get_all()) {
+        if (!info.should_show()) continue; // honours NoDisplay / Hidden / OnlyShowIn
+        const cmd = info.get_commandline();
+        const desktopPath = typeof info.get_filename === 'function' ? info.get_filename() : null;
+        apps.push({
+            id: `desktop:${info.get_id()}`,
+            name: info.get_name() || info.get_id(),
+            kind: classify(cmd),
+            icon: info.get_icon(),
+            mtime: mtimeOf(desktopPath),
+            launch: () => spawnOnCore(info),
+        });
+    }
+
+    // Degrade gracefully on an unreadable ~/Applications: keep the XDG apps.
+    try {
+        scanAppImages(apps);
+    } catch (e) {
+        logError(e, 'apps: AppImage scan failed; listing XDG apps only');
+    }
+
+    // De-dupe by name+kind (a native and a Flatpak build of the same app both stay).
+    const seen = new Set();
+    return apps
+        .filter((a) => {
+            const key = `${a.name}\0${a.kind}`;
+            return seen.has(key) ? false : (seen.add(key), true);
+        })
+        .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+}
+
+// Append AppImages found in ~/Applications. Throws on an unreadable dir; the caller
+// treats that as "no AppImages".
+export function scanAppImages(apps) {
+    const home = GLib.get_home_dir();
+    const appsDir = Gio.File.new_for_path(`${home}/Applications`);
+    if (!appsDir.query_exists(null)) return;
+    const en = appsDir.enumerate_children(
+        'standard::name,standard::type',
+        Gio.FileQueryInfoFlags.NONE,
+        null
+    );
+    try {
+        let fi;
+        while ((fi = en.next_file(null)) !== null) {
+            if (fi.get_file_type() === Gio.FileType.DIRECTORY) continue;
+            const name = fi.get_name();
+            // Only actual AppImages — not every executable in the folder.
+            if (!name.toLowerCase().endsWith('.appimage')) continue;
+            const path = `${home}/Applications/${name}`;
+            apps.push({
+                id: `appimage:${path}`,
+                name: name.replace(/\.AppImage$/i, ''),
+                kind: 'appimage',
+                icon: null, // no icon source without unpacking; callers use a fallback
+                mtime: mtimeOf(path),
+                launch: () => {
+                    // chmod synchronously and CHECK it, so a failure throws here and
+                    // the caller keeps its UI open instead of closing on a no-op.
+                    const [, , , status] = GLib.spawn_sync(
+                        null,
+                        ['chmod', '+x', path],
+                        childEnv(),
+                        GLib.SpawnFlags.SEARCH_PATH,
+                        null
+                    );
+                    GLib.spawn_check_exit_status(status);
+                    const [, pid] = GLib.spawn_async(
+                        null,
+                        [path],
+                        childEnv(),
+                        GLib.SpawnFlags.DO_NOT_REAP_CHILD,
+                        null
+                    );
+                    reap(pid); // no zombies in a resident process
+                    return true;
+                },
+            });
+        }
+    } finally {
+        try {
+            en.close(null); // don't leak the dir fd
+        } catch (e) {
+            logError(e, 'apps: closing AppImage dir enumerator failed');
+        }
+    }
+}

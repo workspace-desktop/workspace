@@ -120,6 +120,10 @@ pub struct TheCore {
     /// Armed on a bare Super press; any other key (or a pointer button) turns the tap
     /// into a chord and disarms it. A Super release while armed toggles the overview.
     pub pending_super_overview: bool,
+    /// `start_time`-relative instant of the last completed bare-Super tap: a second
+    /// tap within the double-tap window upgrades WINDOW_PICKER to APP_GRID (GNOME's
+    /// double-Super; works on a real TTY session — nested hosts usually eat Super).
+    pub last_super_tap: Option<std::time::Duration>,
     /// Swallow-the-release flag for the Esc that closed the overview.
     pub pending_esc_release: bool,
     /// Button codes whose PRESS the overview consumed (thumb/tile/backdrop click):
@@ -269,6 +273,7 @@ impl TheCore {
             overview: crate::overview::OverviewMode::default(),
             winit_screenshot: None,
             pending_super_overview: false,
+            last_super_tap: None,
             pending_esc_release: false,
             pending_overview_releases: std::collections::HashSet::new(),
             launcher_children: Vec::new(),
@@ -316,7 +321,7 @@ impl TheCore {
                         }
                         DbusCmd::OverviewToggle => data.state.toggle_overview(),
                         DbusCmd::OverviewSet { state, animate } => {
-                            data.state.set_overview(state == 1, animate)
+                            data.state.set_overview_stage(state, animate)
                         }
                         DbusCmd::ThemeDetected(dark) => {
                             data.state.overview.dark = dark;
