@@ -1,12 +1,15 @@
 #!/usr/bin/env -S gjs -m
 //
-// the-bar — top bar for the Workspace shell.
+// the-bar — the shell's bars (top bar, docks, …), ONE layer-shell surface per enabled
+// config bar.
 //
-// GJS + GTK4 + gtk4-layer-shell. This file is now a THIN HOST: it sets up the
-// layer-shell window with three persistent slot boxes (start / center / end), builds
-// the shared the-core D-Bus proxies once, and hands them to the ExtensionHost. Every
-// actual bar item (clock, workspace switcher, settings gear) is a disk-loaded,
-// hot-reloadable extension under extensions/ — see extensions.js + EXTENSIONS.md.
+// GJS + GTK4 + gtk4-layer-shell. This file is a THIN HOST: for every enabled bar in
+// the config it builds a layer-shell window with three persistent slot boxes
+// (start / center / end) and hands them to that bar's own ExtensionHost. Every actual
+// bar item (clock, workspace switcher, dock icons) is a disk-loaded, hot-reloadable
+// extension under extensions/ — see extensions.js + EXTENSIONS.md. Bars appear,
+// change and disappear LIVE as the config changes (the wallpaper's "new bar" menu,
+// the in-place editor, hand edits) — no process restart.
 //
 // Run pointed at the Core's Wayland socket:
 //   WAYLAND_DISPLAY=wayland-1 GDK_BACKEND=wayland gjs -m bar.js
@@ -71,263 +74,291 @@ app.connect('activate', () => {
         system.exit(1);
     }
 
-    // Load the shell config (bars/panels). Always succeeds — falls back to a single top
-    // bar. For now we still build the one hardcoded top bar below; a later change makes
-    // this drive one layer-shell surface per configured bar.
-    const config = loadConfig(SELF_DIR);
-    log(`the-bar: config has ${config.bars.length} bar(s): ${config.bars.map((b) => b.id).join(', ')}`);
+    // The process must outlive its windows: a config edit can disable every bar and a
+    // later edit can bring one back, all without a restart. (GTK quits an app whose
+    // last window closes unless held.)
+    app.hold();
 
-    // The bar surface is driven by the FIRST enabled config bar (one configurable bar for
-    // now; a surface PER config bar is the next step). Edge / mode / length / size /
-    // exclusive all flow from the config via surface.js.
-    let barCfg = config.bars.find((b) => b.enabled) || config.bars[0];
-    log(`the-bar: building '${barCfg.id}' (mode=${barCfg.mode}, edge=${barCfg.edge}, length=${barCfg.length})`);
-
-    const win = new Gtk.ApplicationWindow({ application: app });
-    // Layer-shell setup MUST happen before the window is realized/presented.
-    const derived = applyLayerShell(LayerShell, win, barCfg);
-
-    // The CenterBox + slot boxes follow the bar's orientation: horizontal for top/bottom
-    // edges, vertical for left/right.
-    const horizontal = derived.orientation === 'horizontal';
-    const ORIENT = horizontal ? Gtk.Orientation.HORIZONTAL : Gtk.Orientation.VERTICAL;
-    const bar = new Gtk.CenterBox({ orientation: ORIENT });
-    // A little inset along the bar so the first/last widgets aren't flush to the corners.
-    bar[horizontal ? 'margin_start' : 'margin_top'] = 8;
-    bar[horizontal ? 'margin_end' : 'margin_bottom'] = 8;
-    // Pin the cross-axis thickness so async-loading (empty) slots don't balloon the window
-    // to GTK's ~200px default; size 0 (auto) → a sane default thickness. Content can still
-    // grow it past this floor. A free bar instead sizes to its width×height (0 = natural), so it
-    // starts at the configured size, not the thickness pin (reconcileSurface keeps them in sync).
-    const THICKNESS = barCfg.size > 0 ? barCfg.size : 32;
-    if (barCfg.mode === 'free') {
-        bar.set_size_request(...freeSizeRequest(barCfg, horizontal, THICKNESS));
-    } else {
-        bar.set_size_request(horizontal ? -1 : THICKNESS, horizontal ? THICKNESS : -1);
-    }
-    const slots = {
-        start: new Gtk.Box({ spacing: 8, orientation: ORIENT }),
-        center: new Gtk.Box({ spacing: 8, orientation: ORIENT }),
-        end: new Gtk.Box({ spacing: 8, orientation: ORIENT }),
-    };
-    bar.set_start_widget(slots.start);
-    bar.set_center_widget(slots.center);
-    bar.set_end_widget(slots.end);
-
-    // Shared D-Bus proxies, built once and reused by every extension via ctx.
-    const core = CoreProxy(Gio.DBus.session, BUS_NAME, CORE_PATH);
-    const ws = WorkspacesProxy(Gio.DBus.session, BUS_NAME, WS_PATH);
-
-    const host = new ExtensionHost({ slots, core, ws, getBarEdge: () => barCfg.edge });
-    // Seed extension placement overrides BEFORE discovery starts, so an overridden extension
-    // mounts at its target slot the first time (no mount-then-move flash).
-    host.applyPlacement(barCfg.items || []);
-    host.start();
-    host.setSpacers(barCfg.items || [], horizontal); // layout spacers (empty flex/space items)
-
-    // Wrap the bar in an overlay so the editor can hang a resize handle over its inner edge.
-    // The overlay measures ONLY the bar (we never call set_measure_overlay), so
-    // bar.set_size_request stays the sole thickness lever — the handle adds nothing to the size.
-    const overlay = new Gtk.Overlay();
-    overlay.set_child(bar);
-    win.set_child(overlay);
     installHandleCss();
 
-    // A thin drag handle on the bar's INNER edge (opposite the anchored edge). Hidden until the
-    // editor opens; dragging it resizes the bar thickness live (via the editor's set({ size })).
-    const handle = new Gtk.Box({ visible: false });
-    handle.add_css_class('bar-resize-handle');
-    overlay.add_overlay(handle);
-    // Cursors are immutable — build the two once instead of per setHandleEdge call (it runs on
-    // every size drag-update).
-    const cursorNS = Gdk.Cursor.new_from_name('ns-resize', null);
-    const cursorEW = Gdk.Cursor.new_from_name('ew-resize', null);
-    function setHandleEdge(edge) {
-        const A = Gtk.Align;
-        if (edge === 'top' || edge === 'bottom') {
-            handle.set_halign(A.FILL);
-            handle.set_valign(edge === 'top' ? A.END : A.START);
-            handle.set_size_request(-1, 8);
-            handle.set_cursor(cursorNS);
-        } else {
-            handle.set_valign(A.FILL);
-            handle.set_halign(edge === 'left' ? A.END : A.START);
-            handle.set_size_request(8, -1);
-            handle.set_cursor(cursorEW);
-        }
-    }
-    setHandleEdge(barCfg.edge);
-
-    win.present();
-
-    // Re-apply a bar's surface (edge / size / mode / layer / margins) to the LIVE window
-    // without rebuilding it — so editing stays instant and the editor popover stays open. A
-    // signature guard skips a redundant re-commit (e.g. the watcher firing after the editor
-    // already applied the same change) so an open popover isn't disturbed by a no-op configure.
-    let _lastSig = null;
-    // Spacers depend on items + orientation, NOT the surface sig below (which omits items). Track
-    // them separately so a spacer-only preview still re-lays-out even when the surface is unchanged.
-    let _lastItemsSig = JSON.stringify([barCfg.items || null, horizontal]);
-    // Late-bound: re-seats the in-bar insertion points after a placement change, and
-    // re-baselines an open editor after a disk reconcile (attachInbar/attachEditor exist
-    // only after reconcileSurface/reconcileFromDisk are defined; no-ops until then).
-    let inbarSync = () => {};
-    let editorRefresh = () => {};
-    function reconcileSurface(cfg) {
-        // Orientation follows the edge (top/bottom = horizontal); derive it without the full
-        // surface update so spacers re-apply even when the surface early-returns.
-        const horiz0 = cfg.edge === 'top' || cfg.edge === 'bottom';
-        const itemsSig = JSON.stringify([cfg.items || null, horiz0]);
-        if (itemsSig !== _lastItemsSig) {
-            _lastItemsSig = itemsSig;
-            host.applyPlacement(cfg.items || []); // extension add/remove/move/reorder (live)
-            host.setSpacers(cfg.items || [], horiz0);
-            inbarSync(); // markers back into the (possibly re-mounted) gaps
-        }
-        // mode + x/y/width/height are in the sig so a free-mode move/resize (which leaves
-        // edge/size/margin untouched) still re-commits instead of hitting the early-return.
-        const sig = JSON.stringify([cfg.mode, cfg.edge, cfg.length, cfg.align, cfg.exclusive, cfg.size, cfg.layer, cfg.margin, cfg.keyboard, cfg.x, cfg.y, cfg.width, cfg.height]);
-        if (sig === _lastSig) return;
-        _lastSig = sig;
-        const d = updateLayerShell(LayerShell, win, cfg);
-        const horiz = d.orientation === 'horizontal';
-        const ORIENT2 = horiz ? Gtk.Orientation.HORIZONTAL : Gtk.Orientation.VERTICAL;
-        for (const w of [bar, slots.start, slots.center, slots.end]) w.set_orientation(ORIENT2);
-        // Reset the inset to the new along-axis (clear all 4 first so a flipped edge is clean).
-        for (const m of ['margin_start', 'margin_end', 'margin_top', 'margin_bottom']) bar[m] = 0;
-        bar[horiz ? 'margin_start' : 'margin_top'] = 8;
-        bar[horiz ? 'margin_end' : 'margin_bottom'] = 8;
-        const thick = cfg.size > 0 ? cfg.size : 32;
-        if (cfg.mode === 'free') {
-            // Free bars size to width×height (0 = natural on that axis); the single-corner anchor
-            // lets the un-anchored edges take the request.
-            bar.set_size_request(...freeSizeRequest(cfg, horiz, thick));
-        } else {
-            bar.set_size_request(horiz ? -1 : thick, horiz ? thick : -1);
-        }
-        setHandleEdge(cfg.edge); // re-pin the resize handle to the (possibly new) inner edge
-        // Request a relayout + the next frame-clock paint, so GDK commits the queued
-        // gtk4-layer-shell state promptly. (The actual fix is compositor-side: the-core now
-        // sends frame callbacks on damage-less frames, which is what unfreezes GDK's frame clock
-        // so a live anchor change re-commits without needing a stray input event. No main-loop
-        // pumping — that was fighting the wrong layer.)
-        win.queue_resize();
-        win.queue_draw();
-        const surface = win.get_surface();
-        const clock = surface && surface.get_frame_clock();
-        if (clock) clock.request_phase(Gdk.FrameClockPhase.LAYOUT | Gdk.FrameClockPhase.PAINT);
-    }
-
-    // Re-read the config and apply it. The whole surface + items[] (extensions AND spacers) now
-    // reconcile LIVE via reconcileSurface → applyPlacement/setSpacers, so only a change that needs
-    // a fresh window restarts: a different bar selected or this bar disabled. (`output`/monitor
-    // selection isn't wired yet — changing it is a no-op until per-output placement lands.)
-    function reconcileFromDisk() {
-        rawBarCache = null; // config may have changed on disk — drop the cached raw bar
-        const next = loadConfig(SELF_DIR);
-        const cfg = next.bars.find((b) => b.id === barCfg.id) || next.bars.find((b) => b.enabled) || next.bars[0];
-        if (!cfg) return;
-        if (cfg.id !== barCfg.id || !cfg.enabled) {
-            log('the-bar: structure changed; restarting to apply');
-            app.quit();
-            return;
-        }
-        barCfg = cfg;
-        reconcileSurface(cfg);
-        editorRefresh(cfg); // an OPEN editor re-baselines to the new on-disk reality
-    }
-
-    // The raw (unresolved) config bar by id, so a preview re-resolves cleanly — esp. mode
-    // presets, which would be shadowed if we re-resolved an already-resolved bar. Cached: a drag
-    // fires preview() at pointer-motion rate, and the on-disk config can't change mid-edit (it's
-    // only written on commit) — so we parse once and drop the cache whenever we reconcile from
-    // disk (commit / discard / external edit), the only moments the file can differ.
-    let rawBarCache = null;
-    function loadRawBar(id) {
-        if (rawBarCache && rawBarCache.id === id) return rawBarCache.bar;
-        const fallback = { id };
-        const path = resolveConfigPath(SELF_DIR);
-        if (!path) return fallback;
-        try {
-            const [ok, bytes] = GLib.file_get_contents(path);
-            if (!ok) return fallback;
-            const raw = JSON.parse(new TextDecoder().decode(bytes));
-            const found = Array.isArray(raw.bars) && raw.bars.find((b) => b && b.id === id);
-            const bar = found || fallback;
-            rawBarCache = { id, bar };
-            return bar;
-        } catch (e) {
-            return fallback;
-        }
-    }
-
-    // Right-click the bar background → an in-place editor with a LIVE preview + Save/Discard.
-    //  - preview: re-arrange the bar to (raw + pending) WITHOUT writing the config
-    //  - commit:  persist `pending` to the user config (never the in-tree default)
-    //  - discard: reconcile back to the on-disk config (reverts the preview)
+    // Shared D-Bus proxies, built once and reused by every bar's ExtensionHost.
+    const core = CoreProxy(Gio.DBus.session, BUS_NAME, CORE_PATH);
+    const ws = WorkspacesProxy(Gio.DBus.session, BUS_NAME, WS_PATH);
     const writeTarget = ensureUserConfig(SELF_DIR);
-    const editor = attachEditor(overlay, () => barCfg, {
-        preview: (pending) => {
-            const resolved = resolveBar({ ...loadRawBar(barCfg.id), ...pending });
-            if (resolved) reconcileSurface(resolved);
-        },
-        commit: (pending) => {
-            if (Object.keys(pending).length) {
-                // On a write failure, return false WITHOUT reconciling: the editor stays open
-                // with the preview still showing, so the user sees the Save didn't take (rather
-                // than the change silently vanishing) and can retry or Discard.
-                if (!writeTarget) {
-                    log('the-bar: Save had no writable config; change not persisted');
-                    return false;
-                }
-                if (!writeBarEdit(writeTarget, barCfg.id, pending)) {
-                    log('the-bar: could not write edit; change not persisted');
-                    return false;
-                }
-            }
-            reconcileFromDisk(); // success → reconcile to the saved config
-            return true;
-        },
-        discard: () => reconcileFromDisk(),
-        // Editor palette: every extension the bar knows about (mounted, or on-disk but hidden), so
-        // the "+ Add extension" picker + the per-extension rows can see auto-mounted ones too.
-        listExtensions: () => host.listExtensions(),
-    }, { handle });
 
-    // In-bar editing chrome: "+" insertion points in the gaps while the editor is open, and
-    // a right-click context menu on every mounted item (any time). Editor open → edits merge
-    // into its pending preview (one Save/Discard); closed → they commit straight to the user
-    // config, same failure handling as the editor's Save.
-    const inbar = attachInbar({
-        overlay,
-        slots,
-        host,
-        getBarCfg: () => barCfg,
-        editor,
-        commitItems: (items) => {
-            if (!writeTarget || !writeBarEdit(writeTarget, barCfg.id, { items })) {
-                log('the-bar: could not write item edit; change not persisted');
-                return false; // the menu that asked stays open — a failed edit is visible
-            }
-            reconcileFromDisk();
-            return true;
-        },
-    });
-    inbarSync = () => inbar.sync();
-    editorRefresh = (cfg) => editor.refreshBase(cfg);
-    // Edit mode toggles the insertion points (markers exist only while the popover shows).
-    editor.popover.connect('show', () => inbar.sync());
-    editor.popover.connect('closed', () => inbar.sync());
-    // An ASYNC mount (a re-enabled extension finishing its import) lands after the
-    // reconcile-time sync — re-seat the markers around it when it does.
-    host.onContentChanged = () => inbar.sync();
+    /** Live bar instances by config id. */
+    const bars = new Map();
 
-    watchConfig(() => reconcileFromDisk());
+    // Reconcile the RUNNING set of bars against the on-disk config: build the new,
+    // destroy the gone/disabled, live-reconcile the rest. Every config-change source
+    // (editor Save, the wallpaper's "new bar" menu, hand edits) funnels through here.
+    function syncBars() {
+        const config = loadConfig(SELF_DIR);
+        const want = config.bars.filter((b) => b.enabled);
+        log(`the-bar: config has ${config.bars.length} bar(s), ${want.length} enabled`);
+
+        for (const [id, inst] of [...bars]) {
+            if (!want.some((b) => b.id === id)) {
+                log(`the-bar: removing bar '${id}'`);
+                inst.destroy();
+                bars.delete(id);
+            }
+        }
+        for (const cfg of want) {
+            const inst = bars.get(cfg.id);
+            if (inst) inst.reconcile(cfg);
+            else {
+                log(`the-bar: building '${cfg.id}' (mode=${cfg.mode}, edge=${cfg.edge}, length=${cfg.length})`);
+                bars.set(cfg.id, buildBar(cfg));
+            }
+        }
+    }
+
+    // Build ONE bar: its layer-shell window, slot boxes, extension host, resize
+    // handle, popup editor and in-bar chrome — everything closured per instance, so
+    // bars are fully independent (each mounts its own extension instances).
+    function buildBar(cfg0) {
+        let barCfg = cfg0;
+
+        const win = new Gtk.ApplicationWindow({ application: app });
+        // Layer-shell setup MUST happen before the window is realized/presented.
+        const derived = applyLayerShell(LayerShell, win, barCfg);
+
+        // The CenterBox + slot boxes follow the bar's orientation: horizontal for
+        // top/bottom edges, vertical for left/right.
+        const horizontal = derived.orientation === 'horizontal';
+        const ORIENT = horizontal ? Gtk.Orientation.HORIZONTAL : Gtk.Orientation.VERTICAL;
+        const bar = new Gtk.CenterBox({ orientation: ORIENT });
+        // A little inset along the bar so the first/last widgets aren't flush to the corners.
+        bar[horizontal ? 'margin_start' : 'margin_top'] = 8;
+        bar[horizontal ? 'margin_end' : 'margin_bottom'] = 8;
+        // Pin the cross-axis thickness so async-loading (empty) slots don't balloon the
+        // window to GTK's ~200px default; size 0 (auto) → a sane default thickness.
+        // Content can still grow it past this floor. A free bar instead sizes to its
+        // width×height (reconcileSurface keeps them in sync).
+        const THICKNESS = barCfg.size > 0 ? barCfg.size : 32;
+        if (barCfg.mode === 'free') {
+            bar.set_size_request(...freeSizeRequest(barCfg, horizontal, THICKNESS));
+        } else {
+            bar.set_size_request(horizontal ? -1 : THICKNESS, horizontal ? THICKNESS : -1);
+        }
+        const slots = {
+            start: new Gtk.Box({ spacing: 8, orientation: ORIENT }),
+            center: new Gtk.Box({ spacing: 8, orientation: ORIENT }),
+            end: new Gtk.Box({ spacing: 8, orientation: ORIENT }),
+        };
+        bar.set_start_widget(slots.start);
+        bar.set_center_widget(slots.center);
+        bar.set_end_widget(slots.end);
+
+        const host = new ExtensionHost({ slots, core, ws, getBarEdge: () => barCfg.edge });
+        // Seed extension placement overrides BEFORE discovery starts, so an overridden
+        // extension mounts at its target slot the first time (no mount-then-move flash).
+        host.applyPlacement(barCfg.items || [], barCfg.autoMount);
+        host.start();
+        host.setSpacers(barCfg.items || [], horizontal); // layout spacers (empty flex/space items)
+
+        // Wrap the bar in an overlay so the editor can hang a resize handle over its
+        // inner edge. The overlay measures ONLY the bar (never set_measure_overlay), so
+        // bar.set_size_request stays the sole thickness lever.
+        const overlay = new Gtk.Overlay();
+        overlay.set_child(bar);
+        win.set_child(overlay);
+
+        // A thin drag handle on the bar's INNER edge (opposite the anchored edge).
+        // Hidden until the editor opens; dragging it resizes the thickness live.
+        const handle = new Gtk.Box({ visible: false });
+        handle.add_css_class('bar-resize-handle');
+        overlay.add_overlay(handle);
+        // Cursors are immutable — build the two once instead of per setHandleEdge call
+        // (it runs on every size drag-update).
+        const cursorNS = Gdk.Cursor.new_from_name('ns-resize', null);
+        const cursorEW = Gdk.Cursor.new_from_name('ew-resize', null);
+        function setHandleEdge(edge) {
+            const A = Gtk.Align;
+            if (edge === 'top' || edge === 'bottom') {
+                handle.set_halign(A.FILL);
+                handle.set_valign(edge === 'top' ? A.END : A.START);
+                handle.set_size_request(-1, 8);
+                handle.set_cursor(cursorNS);
+            } else {
+                handle.set_valign(A.FILL);
+                handle.set_halign(edge === 'left' ? A.END : A.START);
+                handle.set_size_request(8, -1);
+                handle.set_cursor(cursorEW);
+            }
+        }
+        setHandleEdge(barCfg.edge);
+
+        win.present();
+
+        // Re-apply the bar's surface (edge / size / mode / layer / margins) to the LIVE
+        // window without rebuilding it — so editing stays instant and the editor popover
+        // stays open. A signature guard skips a redundant re-commit (e.g. the watcher
+        // firing after the editor already applied the same change) so an open popover
+        // isn't disturbed by a no-op configure.
+        let _lastSig = null;
+        // Spacers depend on items + orientation, NOT the surface sig below (which omits
+        // items). Tracked separately so a spacer-only preview still re-lays-out.
+        let _lastItemsSig = JSON.stringify([barCfg.items || null, horizontal]);
+        // Late-bound: re-seats the in-bar insertion points after a placement change, and
+        // re-baselines an open editor after a disk reconcile (attachInbar/attachEditor
+        // exist only after reconcileSurface is defined; no-ops until then).
+        let inbarSync = () => {};
+        let editorRefresh = () => {};
+        function reconcileSurface(cfg) {
+            // Orientation follows the edge (top/bottom = horizontal); derive it without
+            // the full surface update so spacers re-apply even on an early-return.
+            const horiz0 = cfg.edge === 'top' || cfg.edge === 'bottom';
+            const itemsSig = JSON.stringify([cfg.items || null, horiz0]);
+            if (itemsSig !== _lastItemsSig) {
+                _lastItemsSig = itemsSig;
+                host.applyPlacement(cfg.items || [], cfg.autoMount); // add/remove/move/reorder (live)
+                host.setSpacers(cfg.items || [], horiz0);
+                inbarSync(); // markers back into the (possibly re-mounted) gaps
+            }
+            // mode + x/y/width/height are in the sig so a free-mode move/resize (which
+            // leaves edge/size/margin untouched) still re-commits.
+            const sig = JSON.stringify([cfg.mode, cfg.edge, cfg.length, cfg.align, cfg.exclusive, cfg.size, cfg.layer, cfg.margin, cfg.keyboard, cfg.x, cfg.y, cfg.width, cfg.height]);
+            if (sig === _lastSig) return;
+            _lastSig = sig;
+            const d = updateLayerShell(LayerShell, win, cfg);
+            const horiz = d.orientation === 'horizontal';
+            const ORIENT2 = horiz ? Gtk.Orientation.HORIZONTAL : Gtk.Orientation.VERTICAL;
+            for (const w of [bar, slots.start, slots.center, slots.end]) w.set_orientation(ORIENT2);
+            // Reset the inset to the new along-axis (clear all 4 first so a flipped edge
+            // is clean).
+            for (const m of ['margin_start', 'margin_end', 'margin_top', 'margin_bottom']) bar[m] = 0;
+            bar[horiz ? 'margin_start' : 'margin_top'] = 8;
+            bar[horiz ? 'margin_end' : 'margin_bottom'] = 8;
+            const thick = cfg.size > 0 ? cfg.size : 32;
+            if (cfg.mode === 'free') {
+                // Free bars size to width×height (0 = natural on that axis); the
+                // single-corner anchor lets the un-anchored edges take the request.
+                bar.set_size_request(...freeSizeRequest(cfg, horiz, thick));
+            } else {
+                bar.set_size_request(horiz ? -1 : thick, horiz ? thick : -1);
+            }
+            setHandleEdge(cfg.edge); // re-pin the resize handle to the (possibly new) inner edge
+            // Request a relayout + the next frame-clock paint, so GDK commits the queued
+            // gtk4-layer-shell state promptly (the compositor sends frame callbacks on
+            // damage-less frames, which keeps GDK's clock alive for this).
+            win.queue_resize();
+            win.queue_draw();
+            const surface = win.get_surface();
+            const clock = surface && surface.get_frame_clock();
+            if (clock) clock.request_phase(Gdk.FrameClockPhase.LAYOUT | Gdk.FrameClockPhase.PAINT);
+        }
+
+        // The raw (unresolved) config bar by id, so a preview re-resolves cleanly —
+        // esp. mode presets, which would be shadowed if we re-resolved an already-
+        // resolved bar. Cached: a drag fires preview() at pointer-motion rate, and the
+        // on-disk config can't change mid-edit (it's only written on commit) — parse
+        // once, drop the cache whenever we reconcile from disk.
+        let rawBarCache = null;
+        function loadRawBar(id) {
+            if (rawBarCache && rawBarCache.id === id) return rawBarCache.bar;
+            const fallback = { id };
+            const path = resolveConfigPath(SELF_DIR);
+            if (!path) return fallback;
+            try {
+                const [ok, bytes] = GLib.file_get_contents(path);
+                if (!ok) return fallback;
+                const raw = JSON.parse(new TextDecoder().decode(bytes));
+                const found = Array.isArray(raw.bars) && raw.bars.find((b) => b && b.id === id);
+                const bar0 = found || fallback;
+                rawBarCache = { id, bar: bar0 };
+                return bar0;
+            } catch (e) {
+                return fallback;
+            }
+        }
+
+        // Right-click the bar background → an in-place editor with a LIVE preview +
+        // Save/Discard. Commits re-sync EVERY bar (a save can affect siblings, e.g. two
+        // exclusive bars on one edge).
+        const editor = attachEditor(overlay, () => barCfg, {
+            preview: (pending) => {
+                const resolved = resolveBar({ ...loadRawBar(barCfg.id), ...pending });
+                if (resolved) reconcileSurface(resolved);
+            },
+            commit: (pending) => {
+                if (Object.keys(pending).length) {
+                    // On a write failure, return false WITHOUT reconciling: the editor
+                    // stays open with the preview still showing, so the user sees the
+                    // Save didn't take and can retry or Discard.
+                    if (!writeTarget) {
+                        log('the-bar: Save had no writable config; change not persisted');
+                        return false;
+                    }
+                    if (!writeBarEdit(writeTarget, barCfg.id, pending)) {
+                        log('the-bar: could not write edit; change not persisted');
+                        return false;
+                    }
+                }
+                rawBarCache = null;
+                syncBars(); // success → reconcile every bar to the saved config
+                return true;
+            },
+            discard: () => {
+                rawBarCache = null;
+                syncBars();
+            },
+            // Editor palette: every extension this bar knows about (mounted, or on-disk
+            // but hidden), so "+ Add extension" can offer auto-mounted ones too.
+            listExtensions: () => host.listExtensions(),
+        }, { handle });
+
+        // In-bar editing chrome: "+" insertion points in the gaps while the editor is
+        // open, and a right-click context menu on every mounted item (any time).
+        const inbar = attachInbar({
+            overlay,
+            slots,
+            host,
+            getBarCfg: () => barCfg,
+            editor,
+            commitItems: (items) => {
+                if (!writeTarget || !writeBarEdit(writeTarget, barCfg.id, { items })) {
+                    log('the-bar: could not write item edit; change not persisted');
+                    return false; // the menu that asked stays open — a failed edit is visible
+                }
+                rawBarCache = null;
+                syncBars();
+                return true;
+            },
+        });
+        inbarSync = () => inbar.sync();
+        editorRefresh = (cfg) => editor.refreshBase(cfg);
+        // Edit mode toggles the insertion points (markers exist only while the popover
+        // shows); async extension mounts re-seat them.
+        editor.popover.connect('show', () => inbar.sync());
+        editor.popover.connect('closed', () => inbar.sync());
+        host.onContentChanged = () => inbar.sync();
+
+        return {
+            /// Apply a fresh resolved config for this same bar id (live, in place).
+            reconcile(cfg) {
+                rawBarCache = null; // the on-disk raw may have changed
+                barCfg = cfg;
+                reconcileSurface(cfg);
+                editorRefresh(cfg); // an OPEN editor re-baselines to the new reality
+            },
+            /// Tear the bar down: the host frees every extension/watcher/timer, then
+            /// the window (and its popovers/gestures) goes with the widget tree.
+            destroy() {
+                host.dispose();
+                win.destroy();
+            },
+        };
+    }
+
+    syncBars();
+    watchConfig(() => syncBars());
 });
 
-// Size request for a free bar: width×height (0 = natural on that axis), but the CROSS-axis floors
-// to the thickness so empty async-loading slots don't balloon toward GTK's default toplevel size
-// (the same floor the edge-anchored path keeps). horiz → cross-axis is height; else width.
+// Size request for a free bar: width×height (0 = natural on that axis), but the CROSS-axis
+// floors to the thickness so empty async-loading slots don't balloon toward GTK's default
+// toplevel size (the same floor the edge-anchored path keeps).
 function freeSizeRequest(cfg, horiz, thick) {
     let w = cfg.width > 0 ? cfg.width : -1;
     let h = cfg.height > 0 ? cfg.height : -1;

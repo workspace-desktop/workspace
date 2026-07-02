@@ -45,6 +45,10 @@ gate). Unknown or incompatible manifests are skipped with a log — never a cras
 
 An ES module. Required: `enable(ctx)`. Optional: `disable()`, `load(ctx)`, `unload()`.
 
+The manifest may set `"auto-mount": false`: the extension then mounts only where a
+bar's `items[]` explicitly places it (the dock pair does this — running-apps icons
+belong on a purpose-built dock, not every bar).
+
 ```js
 export function enable(ctx) {
     const { Gtk } = ctx;
