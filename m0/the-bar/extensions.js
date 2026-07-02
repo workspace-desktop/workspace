@@ -483,12 +483,14 @@ export class ExtensionHost {
             if (!Array.isArray(items)) return [];
             // SNAPSHOT into plain objects: the caller re-reads .label outside this
             // guard, and a throwing getter there would break the whole menu — the
-            // exact failure this containment promises to prevent.
+            // exact failure this containment promises to prevent. activate is BOUND
+            // to its own entry, so a plain-method `activate() { this.thing() }` keeps
+            // working after the snapshot strips it off its object.
             return items
                 .filter(
                     (it) => it && typeof it.label === 'string' && typeof it.activate === 'function'
                 )
-                .map((it) => ({ label: it.label, activate: it.activate }));
+                .map((it) => ({ label: it.label, activate: it.activate.bind(it) }));
         } catch (err) {
             logError(err, `[bar/ext ${uuid}] contextMenu() threw`);
             return [];

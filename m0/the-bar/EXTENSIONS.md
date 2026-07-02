@@ -63,7 +63,8 @@ The `{ widget, ... }` return shape carries optional capabilities. Today:
   `[{ label, activate }]` entries, shown at the TOP of the item's context menu (above
   the generic move/remove rows and the "Edit bar…" entry). Re-invoked on every open, so
   the entries can reflect live state. Throws are contained (a broken provider just
-  yields no extra entries).
+  yields no extra entries). Both `contextMenu` and each entry's `activate` are invoked
+  with their OWN object as `this`, so plain methods work — no arrow functions required.
 
 ```js
 export function enable(ctx) {

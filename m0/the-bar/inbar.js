@@ -130,14 +130,18 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
 
         // Always-available door into edit mode: a right-click ON an item never reaches
         // the bar-background gesture, and a fully-covered bar has no background left to
-        // right-click — so every item menu carries the entry.
-        outer.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL }));
-        const edit = new Gtk.Button({ label: 'Edit bar…' });
-        edit.connect('clicked', () => {
-            close();
-            if (!editor.isOpen()) editor.open(x, y); // anchor the editor at the original click
-        });
-        outer.append(edit);
+        // right-click — so every item menu carries the entry. Skipped while the editor
+        // is ALREADY open (it would be a silent no-op; the menu is rebuilt per open, so
+        // this reflects the state at right-click time).
+        if (!editor.isOpen()) {
+            outer.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL }));
+            const edit = new Gtk.Button({ label: 'Edit bar…' });
+            edit.connect('clicked', () => {
+                close();
+                if (!editor.isOpen()) editor.open(x, y); // anchor the editor at the original click
+            });
+            outer.append(edit);
+        }
 
         pop = transientPopover(x, y);
         pop.set_child(outer);
