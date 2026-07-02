@@ -124,7 +124,10 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         // The builders own `box` and may CLEAR it (the spacer menu re-renders in
         // place), so the footer lives in `outer`, outside their reach.
         const box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 6 });
-        const ok = hit.kind === 'extension' ? buildExtMenu(box, close, hit) : buildSpacerMenu(box, close, hit);
+        const ok =
+            hit.kind === 'extension'
+                ? buildExtMenu(box, close, hit, x, y)
+                : buildSpacerMenu(box, close, hit);
         if (!ok) return; // item vanished between click and menu — nothing to edit
         outer.append(box);
 
@@ -150,14 +153,26 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
 
     // Per-extension menu. Every action re-reads the LIVE state (catalog + items + sequence)
     // at click time — the menu can outlive several nudges without going stale.
-    function buildExtMenu(box, close, hit) {
+    function buildExtMenu(box, close, hit, x, y) {
         const e = host.listExtensions().find((c) => c.uuid === hit.uuid);
         if (!e) return false;
         box.append(makeTitle(e.name));
 
         // Extension-contributed entries (the `{ widget, contextMenu }` enable() shape,
         // e.g. a taskbar's "Pin app") sit on top, above the generic placement rows.
-        const custom = host.contextMenuFor(hit.uuid);
+        // The click's overlay coordinates translate into the extension widget's space
+        // so a multi-item widget can offer entries for the exact item under the cursor.
+        let lx = -1;
+        let ly = -1;
+        const w = host.extensionWidget(hit.uuid);
+        if (w && typeof x === 'number') {
+            const [tok, tx, ty] = overlay.translate_coordinates(w, x, y);
+            if (tok) {
+                lx = tx;
+                ly = ty;
+            }
+        }
+        const custom = host.contextMenuFor(hit.uuid, lx, ly);
         if (custom.length) {
             custom.forEach((item, i) => {
                 const b = new Gtk.Button({ label: item.label });
@@ -171,7 +186,7 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
                     // would run a RETIRED instance against its disposed ctx and leak
                     // every resource it acquires. Same-label same-position → current
                     // instance's entry; anything else → the click quietly does nothing.
-                    const fresh = host.contextMenuFor(hit.uuid)[i];
+                    const fresh = host.contextMenuFor(hit.uuid, lx, ly)[i];
                     if (!fresh || fresh.label !== item.label) return;
                     try {
                         fresh.activate();
