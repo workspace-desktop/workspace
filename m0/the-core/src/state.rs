@@ -6,7 +6,7 @@
 
 use std::{ffi::OsString, rc::Rc, sync::Arc, time::Duration};
 
-use crate::bus::{self, DbusCmd, SharedState};
+use crate::bus::{self, BusSignal, DbusCmd, SharedState};
 use crate::layout::{DropZone, Layout, LayoutArea, WinId, WinIdAllocator, Workspace};
 use crate::workspace::WORKSPACE_COUNT;
 use crate::CalloopData;
@@ -109,6 +109,18 @@ pub struct TheCore {
     /// matching left-release is swallowed too (the client must not see a bare mouse-up
     /// with no preceding mouse-down). See [`crate::input`].
     pub pending_tab_release: bool,
+    /// The overview state machine (M3 stage 1) + its persistent render chrome.
+    pub overview: crate::overview::OverviewMode,
+    /// Armed on a bare Super press; any other key (or a pointer button) turns the tap
+    /// into a chord and disarms it. A Super release while armed toggles the overview.
+    pub pending_super_overview: bool,
+    /// Swallow-the-release flag for the Esc that closed the overview.
+    pub pending_esc_release: bool,
+    /// Button codes whose PRESS the overview consumed (thumb/tile/backdrop click):
+    /// exactly those releases are swallowed — even if that click closed the overview —
+    /// while releases of buttons whose press was forwarded (the bar, or pressed before
+    /// the overview opened) always reach the client, or its implicit grab wedges.
+    pub pending_overview_releases: std::collections::HashSet<u32>,
     /// Handles to launcher processes we spawned, kept only so finished ones can be
     /// reaped (`try_wait`) at the next spawn — bounding zombies without blocking.
     /// See [`Self::spawn_launcher`].
@@ -147,11 +159,11 @@ pub struct TheCore {
     pub win_ids: WinIdAllocator,
     /// Lock-free snapshot the bus thread reads (active workspace, workspace ids).
     pub shared: Arc<SharedState>,
-    /// Channel to the dedicated bus-emit thread: the compositor sends a workspace id
-    /// here and that thread emits `ActiveChanged` (the zbus emit does a blocking
-    /// `block_on`, which must NOT run on the calloop thread). `None` if no session bus
-    /// was available at startup (or the emit thread couldn't spawn).
-    pub bus_signal_tx: Option<std::sync::mpsc::Sender<u32>>,
+    /// Channel to the dedicated bus-emit thread: the compositor sends a [`BusSignal`]
+    /// here and that thread does the blocking zbus emit (`ActiveChanged`,
+    /// `Overview1.StateChanged`) — which must NOT run on the calloop thread. `None` if
+    /// no session bus was available at startup (or the emit thread couldn't spawn).
+    pub bus_signal_tx: Option<std::sync::mpsc::Sender<BusSignal>>,
 
     // Smithay protocol state.
     pub compositor_state: CompositorState,
@@ -248,6 +260,10 @@ impl TheCore {
             pending_super_g_release: false,
             always_float_apps: std::collections::HashSet::new(),
             pending_tab_release: false,
+            overview: crate::overview::OverviewMode::default(),
+            pending_super_overview: false,
+            pending_esc_release: false,
+            pending_overview_releases: std::collections::HashSet::new(),
             launcher_children: Vec::new(),
             focused_layer: None,
             focus_before_layer: None,
@@ -279,7 +295,7 @@ impl TheCore {
     fn init_shell_bus(
         event_loop: &mut EventLoop<'static, CalloopData>,
         shared: Arc<SharedState>,
-    ) -> Option<std::sync::mpsc::Sender<u32>> {
+    ) -> Option<std::sync::mpsc::Sender<BusSignal>> {
         let (cmd_tx, cmd_channel) = channel::<DbusCmd>();
 
         event_loop
@@ -290,6 +306,16 @@ impl TheCore {
                         DbusCmd::Activate(id) => data.state.activate_workspace(id),
                         DbusCmd::SetLayout { workspace, kind } => {
                             data.state.set_workspace_layout(workspace as usize, kind)
+                        }
+                        DbusCmd::OverviewToggle => data.state.toggle_overview(),
+                        DbusCmd::OverviewSet { state, animate } => {
+                            data.state.set_overview(state == 1, animate)
+                        }
+                        DbusCmd::ThemeDetected(dark) => {
+                            data.state.overview.dark = dark;
+                            if data.state.overview_render_active() {
+                                data.state.queue_redraw();
+                            }
                         }
                         DbusCmd::Quit => {
                             // Marshal only: flag the request and stop the loop. run() reads the
@@ -318,34 +344,39 @@ impl TheCore {
             }
         };
 
-        // Emit `ActiveChanged` from a DEDICATED thread, never the compositor: zbus's
-        // emit does a `block_on` that drives the async socket send to completion, which
-        // would stall the single calloop thread — freezing input AND render — if the
-        // bus socket buffer were full (a slow/wedged dbus-daemon or an unresponsive
-        // peer). The compositor just sends the id down this channel (non-blocking);
-        // this thread owns the connection and does the blocking emit. Strict FIFO
-        // (single producer + consumer), so ActiveChanged is never reordered. The channel
-        // is UNBOUNDED: under a wedged bus it grows, but each entry is a u32 and the
-        // switch rate is human-driven, so this is the deliberate tradeoff vs. stalling
-        // the calloop thread. (If a client ever drives switches fast enough to matter,
-        // coalesce to the latest pending id — correct for an end-state signal.) If the
-        // thread can't spawn, we degrade to no ActiveChanged rather than aborting —
-        // method calls still work.
-        let (sig_tx, sig_rx) = std::sync::mpsc::channel::<u32>();
+        // Emit signals from a DEDICATED thread, never the compositor: zbus's emit does
+        // a `block_on` that drives the async socket send to completion, which would
+        // stall the single calloop thread — freezing input AND render — if the bus
+        // socket buffer were full (a slow/wedged dbus-daemon or an unresponsive peer).
+        // The compositor just sends a BusSignal down this channel (non-blocking); this
+        // thread owns the connection and does the blocking emit. Strict FIFO (single
+        // producer + consumer), so signals are never reordered. The channel is
+        // UNBOUNDED: under a wedged bus it grows, but each entry is tiny and the
+        // emission rate is human-driven, so this is the deliberate tradeoff vs.
+        // stalling the calloop thread. (If a client ever drives changes fast enough to
+        // matter, coalesce to the latest pending end-state.) If the thread can't
+        // spawn, we degrade to no signals rather than aborting — method calls still work.
+        let (sig_tx, sig_rx) = std::sync::mpsc::channel::<BusSignal>();
         match std::thread::Builder::new()
             .name("the-core-bus-emit".into())
             .spawn(move || {
                 // recv() blocks (keeping `conn` alive) until the compositor drops the
                 // Sender at shutdown, then the loop ends and the connection is dropped.
-                while let Ok(id) = sig_rx.recv() {
-                    if let Err(e) = bus::emit_active_changed(&conn, id) {
-                        tracing::warn!(error = %e, id, "failed to emit ActiveChanged");
+                while let Ok(sig) = sig_rx.recv() {
+                    let res = match sig {
+                        BusSignal::ActiveChanged(id) => bus::emit_active_changed(&conn, id),
+                        BusSignal::OverviewChanged { state, progress } => {
+                            bus::emit_overview_changed(&conn, state, progress)
+                        }
+                    };
+                    if let Err(e) = res {
+                        tracing::warn!(error = %e, ?sig, "failed to emit a bus signal");
                     }
                 }
             }) {
             Ok(_) => Some(sig_tx),
             Err(e) => {
-                tracing::warn!(error = %e, "bus-emit thread failed to spawn; ActiveChanged disabled");
+                tracing::warn!(error = %e, "bus-emit thread failed to spawn; bus signals disabled");
                 None
             }
         }
@@ -407,6 +438,11 @@ impl TheCore {
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        // Overlay/Top layers sit above app windows.
+        if let Some(found) = self.chrome_surface_under(pos) {
+            return Some(found);
+        }
+
         let output = self.space.outputs().find(|o| {
             self.space
                 .output_geometry(o)
@@ -424,15 +460,6 @@ impl TheCore {
                 )
                 .map(|(s, p)| (s, (p + layer_loc + output_geo.loc).to_f64()))
         };
-
-        // Overlay/Top layers sit above app windows.
-        if let Some(found) = layers
-            .layer_under(WlrLayer::Overlay, pos - output_geo.loc.to_f64())
-            .or_else(|| layers.layer_under(WlrLayer::Top, pos - output_geo.loc.to_f64()))
-            .and_then(&layer_surface_under)
-        {
-            return Some(found);
-        }
 
         // App windows.
         if let Some(found) = self
@@ -452,6 +479,52 @@ impl TheCore {
             .layer_under(WlrLayer::Bottom, pos - output_geo.loc.to_f64())
             .or_else(|| layers.layer_under(WlrLayer::Background, pos - output_geo.loc.to_f64()))
             .and_then(&layer_surface_under)
+    }
+
+    /// Only the Overlay/Top layer chrome (the bar) under `pos` — the top slice of
+    /// [`Self::surface_under`]. Stands alone because the overview needs it: while the
+    /// overview owns the scene, chrome keeps normal input but windows must not.
+    pub fn chrome_surface_under(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        let output = self.space.outputs().find(|o| {
+            self.space
+                .output_geometry(o)
+                .is_some_and(|geo| geo.contains(pos.to_i32_round()))
+        })?;
+        let output_geo = self.space.output_geometry(output)?;
+        let layers = layer_map_for_output(output);
+        let layer_surface_under = |layer: &WlrDesktopLayerSurface| {
+            let layer_loc = layers.layer_geometry(layer)?.loc;
+            layer
+                .surface_under(
+                    pos - output_geo.loc.to_f64() - layer_loc.to_f64(),
+                    WindowSurfaceType::ALL,
+                )
+                .map(|(s, p)| (s, (p + layer_loc + output_geo.loc).to_f64()))
+        };
+        layers
+            .layer_under(WlrLayer::Overlay, pos - output_geo.loc.to_f64())
+            .or_else(|| layers.layer_under(WlrLayer::Top, pos - output_geo.loc.to_f64()))
+            .and_then(&layer_surface_under)
+    }
+
+    /// What the POINTER should focus at `pos`: everything normally, chrome only while
+    /// the overview owns the scene (windows are miniatures then — hovering the tile
+    /// must not deliver wl_pointer focus to the window that happens to sit under the
+    /// unscaled coordinates). Keyed on RENDER-active, not the target stage: during the
+    /// 220ms exit zoom the screen still shows miniatures, so input must still treat
+    /// them as such.
+    pub fn pointer_surface_under(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        if self.overview_render_active() {
+            self.chrome_surface_under(pos)
+        } else {
+            self.surface_under(pos)
+        }
     }
 
     /// The bounded area the active layout may use this frame: the non-exclusive

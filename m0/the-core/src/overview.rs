@@ -1,0 +1,824 @@
+//! The overview (M3, stage 1: WINDOW_PICKER) — the signature GNOME-style workflow.
+//!
+//! When active, the compositor stops compositing the scene 1:1 and instead draws:
+//!  - a full-output GREY BACKDROP (dark or light, following the desktop color-scheme),
+//!  - the whole active-workspace scene — wallpaper layer(s) AND windows — shrunk into a
+//!    centred tile that keeps the output's exact aspect ratio, with rounded corners,
+//!  - a strip of WORKSPACE THUMBNAILS along the top (every workspace, its windows
+//!    rendered live from their real surfaces; the active one ringed in accent),
+//!  - the Top/Overlay layer chrome (the bar) unscaled above it all.
+//!
+//! Clicking a thumbnail switches workspaces (staying in the overview); clicking the
+//! tile or the backdrop — or pressing Esc, or tapping Super — leaves it. Entry/exit
+//! zoom is animated under the existing on-demand redraw scheme (the drop-pill
+//! pattern: eased progress + `queue_redraw` while in flight, self-terminating).
+//!
+//! The rounded corners are four tiny CPU-rasterized quarter-arc masks (backdrop-
+//! coloured, alpha-feathered) overlaid on the tile's corners — no custom GL shader,
+//! same `MemoryRenderBuffer` machinery as the tab chrome.
+//!
+//! Driven via `org.theshell.Overview1` (Toggle / SetState / StateChanged — see
+//! shell-bus-api.md; APP_GRID is reserved for the app grid milestone) and a bare
+//! Super tap. Renders on the winit backend today (the only nested path); the TTY
+//! backend grows it when its render loop is unified with winit's.
+
+use std::time::Duration;
+
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::renderer::element::{
+    memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+    render_elements,
+    solid::{SolidColorBuffer, SolidColorRenderElement},
+    surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement},
+    utils::{CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement},
+    Kind,
+};
+use smithay::backend::renderer::{ImportAll, ImportMem, Renderer};
+use smithay::desktop::{layer_map_for_output, Space, Window};
+use smithay::output::Output;
+use smithay::utils::{IsAlive, Logical, Point, Rectangle, Size, Transform};
+use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
+
+use crate::overlay::ease_out_cubic;
+use crate::state::TheCore;
+use crate::workspace::WORKSPACE_COUNT;
+
+/// Entry/exit zoom duration (the drop pill uses 120ms; the whole scene moving reads
+/// better slightly slower).
+pub const ANIM: Duration = Duration::from_millis(220);
+
+/// Outer margin around everything, and the gap between workspace thumbnails.
+const MARGIN: i32 = 24;
+const THUMB_GAP: i32 = 16;
+/// Tile corner radius (logical px) — also the size of each corner mask buffer.
+const CORNER_RADIUS: i32 = 18;
+/// Ring width around a workspace thumbnail.
+const RING_W: i32 = 2;
+
+/// Backdrop greys per theme (deliberately close to the wallpaper's fallback fills —
+/// dark `#1b1d22` / light `#d7dade` — but separated a step so the tile edge reads).
+const BACKDROP_DARK: [f32; 3] = [0.13, 0.14, 0.16];
+const BACKDROP_LIGHT: [f32; 3] = [0.78, 0.80, 0.83];
+/// Base fill under the tile and each thumbnail's content, a step off the backdrop:
+/// an EMPTY workspace (no wallpaper client yet, nothing mapped) still reads as a
+/// framed panel instead of a bare ring-coloured slab / an invisible tile.
+const FILL_DARK: [f32; 4] = [0.18, 0.19, 0.22, 1.0];
+const FILL_LIGHT: [f32; 4] = [0.86, 0.88, 0.90, 1.0];
+/// Thumbnail ring colours: the active workspace gets the shell accent (same blue as
+/// the active stack tab), the rest a low-contrast outline.
+const RING_ACTIVE: [f32; 4] = [0.30, 0.55, 1.00, 1.0];
+const RING_IDLE_DARK: [f32; 4] = [0.32, 0.34, 0.38, 1.0];
+const RING_IDLE_LIGHT: [f32; 4] = [0.58, 0.60, 0.64, 1.0];
+
+render_elements! {
+    /// Everything an overview frame is made of. Ordered front-to-back by the builder.
+    pub OverviewElement<R> where R: ImportAll + ImportMem;
+    /// A piece of the workspace scene (a window or wallpaper surface), scaled and
+    /// cropped into the tile or a thumbnail.
+    Scene = CropRenderElement<RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>>,
+    /// Backdrop + thumbnail rings.
+    Chrome = SolidColorRenderElement,
+    /// The four rounded-corner masks.
+    Mask = MemoryRenderBufferRenderElement<R>,
+    /// Unscaled Top/Overlay layer chrome (the bar).
+    Layer = WaylandSurfaceRenderElement<R>,
+}
+
+// --- state ---------------------------------------------------------------------------
+
+/// Persistent buffers so every chrome render element keeps a STABLE id across frames
+/// (correct damage tracking), plus the cached corner masks.
+pub struct OverviewChrome {
+    backdrop: SolidColorBuffer,
+    tile_fill: SolidColorBuffer,
+    rings: Vec<SolidColorBuffer>,
+    fills: Vec<SolidColorBuffer>,
+    /// Corner masks for (dark?, radius): four quarter-arc alpha masks (TL TR BL BR).
+    corners: Option<(bool, i32, Vec<MemoryRenderBuffer>)>,
+}
+
+impl Default for OverviewChrome {
+    fn default() -> Self {
+        let solids = || {
+            (0..WORKSPACE_COUNT)
+                .map(|_| SolidColorBuffer::new((0, 0), [0.0; 4]))
+                .collect()
+        };
+        Self {
+            backdrop: SolidColorBuffer::new((0, 0), [0.0; 4]),
+            tile_fill: SolidColorBuffer::new((0, 0), [0.0; 4]),
+            rings: solids(),
+            fills: solids(),
+            corners: None,
+        }
+    }
+}
+
+/// The overview state machine (HIDDEN <-> WINDOW_PICKER; APP_GRID reserved).
+pub struct OverviewMode {
+    /// Target stage: `true` = WINDOW_PICKER, `false` = HIDDEN. The eased progress
+    /// toward it comes from [`TheCore::overview_t`].
+    pub showing: bool,
+    /// `start_time`-relative instant of the last transition (drives the zoom
+    /// animation); `None` = settled (no animation in flight).
+    pub since: Option<Duration>,
+    /// Backdrop theme. Seeded dark, refined by the desktop color-scheme read on the
+    /// bus thread ([`crate::bus::detect_dark_theme`] → `DbusCmd::ThemeDetected`).
+    pub dark: bool,
+    pub chrome: OverviewChrome,
+}
+
+impl Default for OverviewMode {
+    fn default() -> Self {
+        Self {
+            showing: false,
+            since: None,
+            dark: true,
+            chrome: OverviewChrome::default(),
+        }
+    }
+}
+
+impl TheCore {
+    /// Target stage (ignores any animation still in flight).
+    pub fn overview_showing(&self) -> bool {
+        self.overview.showing
+    }
+
+    /// Raw transition progress in `[0, 1]`; `1.0` = settled.
+    fn overview_raw_progress(&self) -> f32 {
+        self.overview
+            .since
+            .map(|s| {
+                let elapsed = self.start_time.elapsed().saturating_sub(s);
+                (elapsed.as_secs_f32() / ANIM.as_secs_f32()).min(1.0)
+            })
+            .unwrap_or(1.0)
+    }
+
+    /// Eased VISUAL progress toward the overview: 0 = plain scene, 1 = fully in the
+    /// overview. Runs 0→1 on entry and 1→0 on exit (the same clock, mirrored).
+    pub fn overview_t(&self) -> f32 {
+        let e = ease_out_cubic(self.overview_raw_progress());
+        if self.overview.showing {
+            e
+        } else {
+            1.0 - e
+        }
+    }
+
+    /// True while an entry/exit zoom still needs frames (drives the bounded
+    /// keep-painting burst in the render loop, like the drop pill).
+    pub fn overview_anim_active(&self) -> bool {
+        self.overview.since.is_some() && self.overview_raw_progress() < 1.0
+    }
+
+    /// True whenever the overview (or its exit animation) should be composited
+    /// instead of the plain 1:1 scene.
+    pub fn overview_render_active(&self) -> bool {
+        self.overview.showing || self.overview_t() > 0.0
+    }
+
+    /// Toggle HIDDEN <-> WINDOW_PICKER (bound to a bare Super tap + `Overview1.Toggle`).
+    pub fn toggle_overview(&mut self) {
+        self.set_overview(!self.overview.showing, true);
+    }
+
+    /// Enter (`true`) or leave (`false`) the WINDOW_PICKER stage.
+    pub fn set_overview(&mut self, show: bool, animate: bool) {
+        if show == self.overview.showing {
+            return;
+        }
+        // The TTY render path doesn't composite the overview yet (winit-only): an
+        // invisible overview would still own the pointer and eat every window click.
+        // Refuse to enter rather than blind the session.
+        if show && self.udev.is_some() {
+            tracing::info!("overview is not available on the TTY backend yet");
+            return;
+        }
+        // A live move/resize drag cannot meaningfully continue into (or out of) the
+        // shrunken scene — end it cleanly first, same as a workspace switch does.
+        self.cancel_pointer_grab();
+        // Mirror an in-flight animation instead of restarting its clock: reversing
+        // mid-zoom must continue from the CURRENT frame, not snap to the far end and
+        // animate back. (Mirrored in raw-progress space; the easing asymmetry across
+        // a 220ms zoom is imperceptible.)
+        let raw = self.overview_raw_progress();
+        self.overview.showing = show;
+        // A state change from ANY source (bus, click, Esc) retires a half-done Super
+        // tap: its release must not immediately re-toggle what just happened.
+        self.pending_super_overview = false;
+        self.overview.since = if !animate {
+            None
+        } else if raw < 1.0 {
+            Some(
+                self.start_time
+                    .elapsed()
+                    .checked_sub(ANIM.mul_f32(1.0 - raw))
+                    .unwrap_or_default(),
+            )
+        } else {
+            Some(self.start_time.elapsed())
+        };
+        self.shared.set_overview(if show { 1 } else { 0 });
+        // Window hover focus is suppressed while the overview owns the scene
+        // (pointer_surface_under); re-evaluate the pointer either way so a stationary
+        // cursor's focus matches the new mode.
+        self.refresh_pointer_focus();
+        self.queue_redraw();
+        // Single end-state emission (progress 1.0). Streaming animation progress to
+        // the bar (for reveal:overview easing) is a follow-up; the state machine is
+        // what clients key on today.
+        if let Some(tx) = &self.bus_signal_tx {
+            let state = if show { 1 } else { 0 };
+            if tx
+                .send(crate::bus::BusSignal::OverviewChanged {
+                    state,
+                    progress: 1.0,
+                })
+                .is_err()
+            {
+                tracing::warn!("bus-emit thread gone; dropped Overview1.StateChanged");
+            }
+        }
+        tracing::info!(window_picker = show, "overview");
+    }
+}
+
+// --- geometry ------------------------------------------------------------------------
+
+/// The overview's screen geometry at visual progress `t` (0 = plain scene, 1 = fully
+/// in the overview). Pure — shared by the renderer and the click hit-test, so what
+/// you see is exactly what you hit.
+pub struct OverviewLayout {
+    /// The shrunken workspace scene (morphs from the full output at t=0).
+    pub tile: Rectangle<i32, Logical>,
+    /// One thumbnail per workspace, left to right (slide in from above the edge).
+    pub thumbs: Vec<Rectangle<i32, Logical>>,
+}
+
+fn lerp_i(a: i32, b: i32, t: f32) -> i32 {
+    a + ((b - a) as f32 * t).round() as i32
+}
+
+fn lerp_rect(a: Rectangle<i32, Logical>, b: Rectangle<i32, Logical>, t: f32) -> Rectangle<i32, Logical> {
+    Rectangle::new(
+        (lerp_i(a.loc.x, b.loc.x, t), lerp_i(a.loc.y, b.loc.y, t)).into(),
+        (
+            lerp_i(a.size.w, b.size.w, t).max(1),
+            lerp_i(a.size.h, b.size.h, t).max(1),
+        )
+            .into(),
+    )
+}
+
+pub fn layout(full: Size<i32, Logical>, t: f32) -> OverviewLayout {
+    // A degenerate output (mid-resize, tests) collapses everything to the full rect —
+    // guards every division below.
+    if full.w <= 0 || full.h <= 0 {
+        return OverviewLayout {
+            tile: Rectangle::new((0, 0).into(), full),
+            thumbs: vec![Rectangle::default(); WORKSPACE_COUNT],
+        };
+    }
+
+    // Final (t = 1) geometry first. The strip claims the top band; the tile scales to
+    // the largest size that fits below it while KEEPING THE OUTPUT'S ASPECT (one
+    // uniform scale on both axes, so the tile is a true miniature of the screen).
+    let strip_h = ((full.h as f32) * 0.13).clamp(56.0, 140.0) as i32;
+    let top = MARGIN + strip_h + MARGIN;
+    let avail_w = (full.w - 2 * MARGIN).max(1);
+    let avail_h = (full.h - top - MARGIN).max(1);
+    let s = (avail_w as f32 / full.w as f32).min(avail_h as f32 / full.h as f32);
+    let tw = ((full.w as f32 * s).round() as i32).max(1);
+    let th = ((full.h as f32 * s).round() as i32).max(1);
+    let tile_end = Rectangle::new(
+        ((full.w - tw) / 2, top + (avail_h - th) / 2).into(),
+        (tw, th).into(),
+    );
+
+    // Thumbnails: the output's aspect at strip height, shrunk if four don't fit.
+    let mut thh = strip_h;
+    let mut thw = ((thh as f32 * full.w as f32 / full.h as f32).round() as i32).max(1);
+    let n = WORKSPACE_COUNT as i32;
+    let fit_w = ((avail_w - (n - 1) * THUMB_GAP) / n).max(1);
+    if thw > fit_w {
+        thw = fit_w;
+        thh = ((thw as f32 * full.h as f32 / full.w as f32).round() as i32).max(1);
+    }
+    let total = n * thw + (n - 1) * THUMB_GAP;
+    let x0 = (full.w - total) / 2;
+    // The strip slides down from just above the screen edge as t goes 0 → 1.
+    let ty = lerp_i(-(thh + RING_W), MARGIN + (strip_h - thh) / 2, t);
+    let thumbs = (0..n)
+        .map(|i| Rectangle::new((x0 + i * (thw + THUMB_GAP), ty).into(), (thw, thh).into()))
+        .collect();
+
+    OverviewLayout {
+        tile: lerp_rect(Rectangle::new((0, 0).into(), full), tile_end, t),
+        thumbs,
+    }
+}
+
+/// What a click at `pos` lands on, tested against the SETTLED (t = 1) layout — the
+/// zoom is 220ms, so clicks meaningfully target the final geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverviewHit {
+    Thumb(usize),
+    Tile,
+    Backdrop,
+}
+
+pub fn hit(full: Size<i32, Logical>, pos: Point<f64, Logical>) -> OverviewHit {
+    let lay = layout(full, 1.0);
+    let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
+    for (i, r) in lay.thumbs.iter().enumerate() {
+        if r.contains(p) {
+            return OverviewHit::Thumb(i);
+        }
+    }
+    if lay.tile.contains(p) {
+        OverviewHit::Tile
+    } else {
+        OverviewHit::Backdrop
+    }
+}
+
+// --- rendering -----------------------------------------------------------------------
+
+/// Premultiplied RGBA pixels for one corner mask: a `radius`×`radius` square of the
+/// backdrop colour with a quarter-circle cut out (alpha-feathered ~1px), so overlaying
+/// it on a tile corner rounds that corner into the backdrop. `quadrant`: 0 TL, 1 TR,
+/// 2 BL, 3 BR — the arc's centre sits at the square's tile-inward corner.
+fn corner_pixels(radius: i32, rgb: [f32; 3], quadrant: usize) -> Vec<u8> {
+    let r = radius as f32;
+    let (cx, cy) = match quadrant {
+        0 => (r, r),
+        1 => (0.0, r),
+        2 => (r, 0.0),
+        _ => (0.0, 0.0),
+    };
+    let mut px = Vec::with_capacity((radius * radius * 4) as usize);
+    for y in 0..radius {
+        for x in 0..radius {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let d = (dx * dx + dy * dy).sqrt();
+            // Inside the arc → transparent (the tile shows); outside → backdrop.
+            let a = (d - (r - 1.0)).clamp(0.0, 1.0);
+            for c in rgb {
+                px.push((c * a * 255.0).round() as u8); // premultiplied
+            }
+            px.push((a * 255.0).round() as u8);
+        }
+    }
+    px
+}
+
+impl OverviewChrome {
+    /// The four corner masks for the current theme, (re)built only when the theme or
+    /// radius changes — MemoryRenderBuffers keep stable element ids across frames.
+    fn corner_buffers(&mut self, dark: bool, radius: i32, rgb: [f32; 3]) -> &[MemoryRenderBuffer] {
+        let stale = !matches!(&self.corners, Some((d, r, _)) if *d == dark && *r == radius);
+        if stale {
+            let bufs = (0..4)
+                .map(|q| {
+                    MemoryRenderBuffer::from_slice(
+                        &corner_pixels(radius, rgb, q),
+                        Fourcc::Abgr8888,
+                        (radius, radius),
+                        1,
+                        Transform::Normal,
+                        None,
+                    )
+                })
+                .collect();
+            self.corners = Some((dark, radius, bufs));
+        }
+        match &self.corners {
+            Some((_, _, bufs)) => bufs,
+            None => unreachable!("just built above"),
+        }
+    }
+}
+
+/// One surface's rendered tree PLUS its xdg popups, popups on top (front-to-back
+/// element order). Without the popups an open menu would vanish from the shrunken
+/// scene — and for chrome layers it would stay HIT-TESTABLE (chrome_surface_under
+/// uses WindowSurfaceType::ALL) while invisible.
+fn surface_tree_with_popups<R>(
+    renderer: &mut R,
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    loc: Point<i32, Logical>,
+    alpha: f32,
+    out: &mut Vec<WaylandSurfaceRenderElement<R>>,
+) where
+    R: Renderer + ImportAll,
+    R::TextureId: Clone + 'static,
+{
+    for (popup, offset) in smithay::desktop::PopupManager::popups_for_surface(surface) {
+        let ploc = loc + offset - popup.geometry().loc;
+        out.extend(render_elements_from_surface_tree(
+            renderer,
+            popup.wl_surface(),
+            ploc.to_physical_precise_round(1.0),
+            1.0,
+            alpha,
+            Kind::Unspecified,
+        ));
+    }
+    out.extend(render_elements_from_surface_tree(
+        renderer,
+        surface,
+        loc.to_physical_precise_round(1.0),
+        1.0,
+        alpha,
+        Kind::Unspecified,
+    ));
+}
+
+/// Collect one window's surface-tree elements at scene position `loc` (its Space /
+/// stash location, geometry-adjusted).
+fn window_elements<R>(
+    renderer: &mut R,
+    window: &Window,
+    loc: Point<i32, Logical>,
+    alpha: f32,
+    out: &mut Vec<WaylandSurfaceRenderElement<R>>,
+) where
+    R: Renderer + ImportAll,
+    R::TextureId: Clone + 'static,
+{
+    let Some(surface) = window.toplevel().map(|t| t.wl_surface().clone()) else {
+        return;
+    };
+    let loc = loc - window.geometry().loc;
+    surface_tree_with_popups(renderer, &surface, loc, alpha, out);
+}
+
+/// The active workspace's scene, front-to-back: windows (Space order reversed — a
+/// Space yields back-to-front) then the wallpaper layers (Bottom above Background).
+fn active_scene<R>(
+    renderer: &mut R,
+    space: &Space<Window>,
+    output: &Output,
+    alpha: f32,
+) -> Vec<WaylandSurfaceRenderElement<R>>
+where
+    R: Renderer + ImportAll,
+    R::TextureId: Clone + 'static,
+{
+    let mut v = Vec::new();
+    let windows: Vec<Window> = space.elements().cloned().collect();
+    for w in windows.iter().rev() {
+        let Some(loc) = space.element_location(w) else {
+            continue;
+        };
+        window_elements(renderer, w, loc, alpha, &mut v);
+    }
+    wallpaper_elements(renderer, output, alpha, &mut v);
+    v
+}
+
+/// A stashed (inactive) workspace's scene. The stash keeps Space order (back-to-
+/// front), so iterate reversed. Stashed surfaces are alive and keep their last-
+/// committed buffer; they receive no frame callbacks while stashed, so the thumbnail
+/// shows the workspace as it was left — exactly right for a preview.
+fn stashed_scene<R>(
+    renderer: &mut R,
+    stashed: &[(Window, Point<i32, Logical>)],
+    output: &Output,
+    alpha: f32,
+) -> Vec<WaylandSurfaceRenderElement<R>>
+where
+    R: Renderer + ImportAll,
+    R::TextureId: Clone + 'static,
+{
+    let mut v = Vec::new();
+    for (w, loc) in stashed.iter().rev() {
+        if w.alive() {
+            window_elements(renderer, w, *loc, alpha, &mut v);
+        }
+    }
+    wallpaper_elements(renderer, output, alpha, &mut v);
+    v
+}
+
+/// The wallpaper: this output's Bottom + Background layer surfaces (front-to-back).
+fn wallpaper_elements<R>(
+    renderer: &mut R,
+    output: &Output,
+    alpha: f32,
+    out: &mut Vec<WaylandSurfaceRenderElement<R>>,
+) where
+    R: Renderer + ImportAll,
+    R::TextureId: Clone + 'static,
+{
+    let map = layer_map_for_output(output);
+    for kind in [WlrLayer::Bottom, WlrLayer::Background] {
+        for l in map.layers().rev().filter(|l| l.layer() == kind) {
+            let Some(g) = map.layer_geometry(l) else {
+                continue;
+            };
+            surface_tree_with_popups(renderer, l.wl_surface(), g.loc, alpha, out);
+        }
+    }
+}
+
+/// Wrap a full-output scene into `dest`: uniform-scale about the origin, translate to
+/// the destination, crop to it. The destination keeps the output aspect by
+/// construction ([`layout`]), so x/y scales are equal up to rounding.
+fn wrap_into<R>(
+    elems: Vec<WaylandSurfaceRenderElement<R>>,
+    full: Size<i32, Logical>,
+    dest: Rectangle<i32, Logical>,
+    out: &mut Vec<OverviewElement<R>>,
+) where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + 'static,
+{
+    if full.w <= 0 || full.h <= 0 {
+        return;
+    }
+    let scale = smithay::utils::Scale {
+        x: dest.size.w as f64 / full.w as f64,
+        y: dest.size.h as f64 / full.h as f64,
+    };
+    let dest_phys = dest.to_physical_precise_round(1.0);
+    for e in elems {
+        let scaled = RescaleRenderElement::from_element(e, (0, 0).into(), scale);
+        let moved = RelocateRenderElement::from_element(scaled, dest_phys.loc, Relocate::Relative);
+        if let Some(cropped) = CropRenderElement::from_element(moved, 1.0, dest_phys) {
+            out.push(OverviewElement::Scene(cropped));
+        }
+    }
+}
+
+/// Grow `r` by `d` on every side.
+fn inflate(r: Rectangle<i32, Logical>, d: i32) -> Rectangle<i32, Logical> {
+    Rectangle::new(
+        (r.loc.x - d, r.loc.y - d).into(),
+        (r.size.w + 2 * d, r.size.h + 2 * d).into(),
+    )
+}
+
+/// Build the full overview frame at visual progress `t`, front-to-back:
+/// bar chrome → corner masks → thumbnails (content, then ring) → the tile scene →
+/// the backdrop. Handed straight to the damage tracker (bypasses
+/// `space::render_output`, which composites 1:1).
+pub fn overview_elements<R>(
+    state: &mut TheCore,
+    renderer: &mut R,
+    output: &Output,
+    t: f32,
+) -> Vec<OverviewElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + Send + 'static,
+{
+    let Some(out_geo) = state.space.output_geometry(output) else {
+        return Vec::new();
+    };
+    let full = out_geo.size;
+    let lay = layout(full, t);
+    let alpha = t; // overview chrome fades in with the zoom
+    let dark = state.overview.dark;
+    let bg = if dark { BACKDROP_DARK } else { BACKDROP_LIGHT };
+    let ring_idle = if dark { RING_IDLE_DARK } else { RING_IDLE_LIGHT };
+    let fill = if dark { FILL_DARK } else { FILL_LIGHT };
+
+    let mut out: Vec<OverviewElement<R>> = Vec::new();
+
+    // 1. The bar (Top/Overlay layer chrome), unscaled above everything — INCLUDING
+    //    its open popovers, which stay hit-testable in the overview and so must stay
+    //    visible too.
+    {
+        let map = layer_map_for_output(output);
+        for kind in [WlrLayer::Overlay, WlrLayer::Top] {
+            for l in map.layers().rev().filter(|l| l.layer() == kind) {
+                let Some(g) = map.layer_geometry(l) else {
+                    continue;
+                };
+                let mut elems = Vec::new();
+                surface_tree_with_popups(renderer, l.wl_surface(), g.loc, 1.0, &mut elems);
+                out.extend(elems.into_iter().map(OverviewElement::Layer));
+            }
+        }
+    }
+
+    // 2. Rounded-corner masks over the tile.
+    {
+        let r = CORNER_RADIUS.min(lay.tile.size.w / 2).min(lay.tile.size.h / 2);
+        if r > 0 {
+            let tile = lay.tile;
+            let locs = [
+                tile.loc,
+                (tile.loc.x + tile.size.w - r, tile.loc.y).into(),
+                (tile.loc.x, tile.loc.y + tile.size.h - r).into(),
+                (tile.loc.x + tile.size.w - r, tile.loc.y + tile.size.h - r).into(),
+            ];
+            let bufs: Vec<MemoryRenderBuffer> = state
+                .overview
+                .chrome
+                .corner_buffers(dark, r, bg)
+                .to_vec();
+            for (buf, loc) in bufs.iter().zip(locs) {
+                if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    loc.to_physical_precise_round(1.0),
+                    buf,
+                    Some(alpha),
+                    None,
+                    None,
+                    Kind::Unspecified,
+                ) {
+                    out.push(OverviewElement::Mask(e));
+                }
+            }
+        }
+    }
+
+    // 3. Workspace thumbnails: live content, ringed (ring sits BEHIND the content).
+    for i in 0..WORKSPACE_COUNT {
+        let dest = lay.thumbs[i];
+        if dest.size.w <= 1 || dest.size.h <= 1 {
+            continue;
+        }
+        // The ACTIVE workspace's thumb stays a framed panel: its surfaces already
+        // render in the tile right below, and emitting the same surface's elements
+        // (same ids) twice in one frame makes damage attribution ambiguous. The
+        // accent ring marks it; the tile IS its preview.
+        if i != state.active_workspace {
+            let scene = stashed_scene(renderer, &state.workspaces[i].stashed, output, alpha);
+            wrap_into(scene, full, dest, &mut out);
+        }
+
+        // Base fill between the content and the ring: an empty workspace reads as a
+        // framed panel, and the ring reads as a BORDER, not a slab.
+        let fbuf = &mut state.overview.chrome.fills[i];
+        fbuf.update(dest.size, fill);
+        out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
+            fbuf,
+            dest.loc.to_physical_precise_round(1.0),
+            1.0,
+            alpha,
+            Kind::Unspecified,
+        )));
+
+        let ring_rect = inflate(dest, RING_W);
+        let color = if i == state.active_workspace {
+            RING_ACTIVE
+        } else {
+            ring_idle
+        };
+        let buf = &mut state.overview.chrome.rings[i];
+        buf.update(ring_rect.size, color);
+        out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
+            buf,
+            ring_rect.loc.to_physical_precise_round(1.0),
+            1.0,
+            alpha,
+            Kind::Unspecified,
+        )));
+    }
+
+    // 4. The shrunken workspace scene itself (full opacity — it IS the screen), over
+    //    its base fill (visible until the wallpaper client is up / on an empty scene).
+    let scene = active_scene(renderer, &state.space, output, 1.0);
+    wrap_into(scene, full, lay.tile, &mut out);
+    let tf = &mut state.overview.chrome.tile_fill;
+    tf.update(lay.tile.size, fill);
+    out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
+        tf,
+        lay.tile.loc.to_physical_precise_round(1.0),
+        1.0,
+        alpha,
+        Kind::Unspecified,
+    )));
+
+    // 5. The backdrop, bottom-most.
+    let bd = &mut state.overview.chrome.backdrop;
+    bd.update(full, [bg[0], bg[1], bg[2], 1.0]);
+    out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
+        bd,
+        Point::<i32, Logical>::from((0, 0)).to_physical_precise_round(1.0),
+        1.0,
+        alpha,
+        Kind::Unspecified,
+    )));
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn size(w: i32, h: i32) -> Size<i32, Logical> {
+        (w, h).into()
+    }
+
+    #[test]
+    fn settled_tile_keeps_aspect_and_fits() {
+        for (w, h) in [(1920, 1080), (1072, 800), (2560, 1440), (800, 1280)] {
+            let full = size(w, h);
+            let lay = layout(full, 1.0);
+            // aspect held (uniform scale, ±1px rounding)
+            let sx = lay.tile.size.w as f64 / w as f64;
+            let sy = lay.tile.size.h as f64 / h as f64;
+            assert!((sx - sy).abs() < 0.01, "{w}x{h}: non-uniform {sx} vs {sy}");
+            // fully on-screen with the margin honored
+            assert!(lay.tile.loc.x >= MARGIN - 1 && lay.tile.loc.y >= MARGIN);
+            assert!(lay.tile.loc.x + lay.tile.size.w <= w - MARGIN + 1);
+            assert!(lay.tile.loc.y + lay.tile.size.h <= h - MARGIN + 1);
+            // horizontally centred
+            let lm = lay.tile.loc.x;
+            let rm = w - (lay.tile.loc.x + lay.tile.size.w);
+            assert!((lm - rm).abs() <= 1, "{w}x{h}: off-centre {lm} vs {rm}");
+        }
+    }
+
+    #[test]
+    fn thumbs_hold_aspect_fit_and_dont_overlap_tile() {
+        let full = size(1920, 1080);
+        let lay = layout(full, 1.0);
+        assert_eq!(lay.thumbs.len(), WORKSPACE_COUNT);
+        for (i, th) in lay.thumbs.iter().enumerate() {
+            let sx = th.size.w as f64 / 1920.0;
+            let sy = th.size.h as f64 / 1080.0;
+            assert!((sx - sy).abs() < 0.01, "thumb {i} aspect broken");
+            assert!(th.loc.x >= 0 && th.loc.x + th.size.w <= 1920);
+            assert!(th.loc.y + th.size.h <= lay.tile.loc.y, "thumb {i} overlaps tile");
+            if i > 0 {
+                let prev = lay.thumbs[i - 1];
+                assert!(prev.loc.x + prev.size.w < th.loc.x, "thumbs {i} overlap");
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_interpolates_from_full_output() {
+        let full = size(1920, 1080);
+        let start = layout(full, 0.0);
+        assert_eq!(start.tile, Rectangle::new((0, 0).into(), full));
+        // thumbs start fully above the screen edge
+        for th in &start.thumbs {
+            assert!(th.loc.y + th.size.h <= 0);
+        }
+        // monotonic-ish shrink
+        let a = layout(full, 0.5).tile;
+        let b = layout(full, 1.0).tile;
+        assert!(a.size.w > b.size.w && a.size.w < full.w);
+    }
+
+    #[test]
+    fn hit_maps_thumbs_tile_backdrop() {
+        let full = size(1920, 1080);
+        let lay = layout(full, 1.0);
+        for (i, th) in lay.thumbs.iter().enumerate() {
+            let c = (
+                (th.loc.x + th.size.w / 2) as f64,
+                (th.loc.y + th.size.h / 2) as f64,
+            );
+            assert_eq!(hit(full, c.into()), OverviewHit::Thumb(i));
+        }
+        let tc = (
+            (lay.tile.loc.x + lay.tile.size.w / 2) as f64,
+            (lay.tile.loc.y + lay.tile.size.h / 2) as f64,
+        );
+        assert_eq!(hit(full, tc.into()), OverviewHit::Tile);
+        assert_eq!(hit(full, (1.0, (1080 - 2) as f64).into()), OverviewHit::Backdrop);
+    }
+
+    #[test]
+    fn degenerate_output_never_panics() {
+        // (Smithay's Size asserts non-negative at construction, so negative axes can't
+        // reach layout(); zero-size is the real mid-resize hazard.)
+        for full in [size(0, 0), size(100, 0), size(0, 100), size(1, 1), size(30, 30)] {
+            let lay = layout(full, 1.0);
+            let _ = layout(full, 0.5);
+            assert_eq!(lay.thumbs.len(), WORKSPACE_COUNT);
+            let _ = hit(full, (0.0, 0.0).into());
+        }
+    }
+
+    #[test]
+    fn corner_pixels_shape() {
+        let r = 8;
+        for q in 0..4 {
+            let px = corner_pixels(r, [0.5, 0.5, 0.5], q);
+            assert_eq!(px.len(), (r * r * 4) as usize);
+            // The tile-inward corner sample is inside the arc → transparent; the
+            // screen-outward corner is outside → opaque backdrop.
+            let idx = |x: i32, y: i32| ((y * r + x) * 4 + 3) as usize;
+            let (inward, outward) = match q {
+                0 => ((r - 1, r - 1), (0, 0)),
+                1 => ((0, r - 1), (r - 1, 0)),
+                2 => ((r - 1, 0), (0, r - 1)),
+                _ => ((0, 0), (r - 1, r - 1)),
+            };
+            assert_eq!(px[idx(inward.0, inward.1)], 0, "quadrant {q} inward");
+            assert_eq!(px[idx(outward.0, outward.1)], 255, "quadrant {q} outward");
+        }
+    }
+}

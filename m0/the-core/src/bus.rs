@@ -38,6 +38,7 @@ use zbus::zvariant::{OwnedValue, Value};
 pub const BUS_NAME: &str = "org.theshell.Core";
 pub const CORE_PATH: &str = "/org/theshell/Core";
 pub const WORKSPACES_PATH: &str = "/org/theshell/Workspaces";
+pub const OVERVIEW_PATH: &str = "/org/theshell/Overview";
 
 /// Commands the bus thread marshals to the compositor thread.
 #[derive(Debug, Clone)]
@@ -50,15 +51,36 @@ pub enum DbusCmd {
         workspace: u32,
         kind: crate::layout::LayoutKind,
     },
+    /// `Overview1.Toggle` — flip HIDDEN <-> WINDOW_PICKER.
+    OverviewToggle,
+    /// `Overview1.SetState(state, animate)` — `state` pre-validated to 0|1 on the bus
+    /// thread (APP_GRID = 2 is spec-reserved and rejected until the app grid lands).
+    OverviewSet { state: u32, animate: bool },
+    /// The desktop color-scheme read on the bus thread (portal Settings): `true` =
+    /// prefer-dark. Seeds the overview backdrop theme.
+    ThemeDetected(bool),
     /// A client asked the shell to exit (`Core1.Quit`). Stops the event loop; the process
     /// then exits with the shutdown code so the supervisor ends the session.
     Quit,
+}
+
+/// Signal emissions the compositor queues for the dedicated bus-emit thread (the
+/// blocking zbus emit must never run on the calloop thread).
+#[derive(Debug, Clone, Copy)]
+pub enum BusSignal {
+    /// `Workspaces1.ActiveChanged(id)`.
+    ActiveChanged(u32),
+    /// `Overview1.StateChanged(state, progress)`.
+    OverviewChanged { state: u32, progress: f64 },
 }
 
 /// Lock-free snapshot the compositor keeps current so the bus thread can serve
 /// reads (`GetSnapshot`, `ActiveWorkspace`) without touching compositor state.
 pub struct SharedState {
     active: AtomicU32,
+    /// Overview stage (0 HIDDEN / 1 WINDOW_PICKER / 2 APP_GRID-reserved), for the
+    /// `Overview1.State` property read path.
+    overview: AtomicU32,
     /// Fixed set of workspace ids for M0 (no dynamic-workspace policy yet).
     pub workspaces: Vec<u32>,
 }
@@ -67,6 +89,7 @@ impl SharedState {
     pub fn new(active: u32, workspaces: Vec<u32>) -> Arc<Self> {
         Arc::new(Self {
             active: AtomicU32::new(active),
+            overview: AtomicU32::new(0),
             workspaces,
         })
     }
@@ -78,6 +101,15 @@ impl SharedState {
     /// Called by the compositor (single writer) after it applies a switch.
     pub fn set_active(&self, id: u32) {
         self.active.store(id, Ordering::SeqCst);
+    }
+
+    pub fn overview(&self) -> u32 {
+        self.overview.load(Ordering::SeqCst)
+    }
+
+    /// Called by the compositor (single writer) when the overview stage changes.
+    pub fn set_overview(&self, state: u32) {
+        self.overview.store(state, Ordering::SeqCst);
     }
 }
 
@@ -174,6 +206,63 @@ impl Workspaces1 {
     async fn active_changed(emitter: &SignalEmitter<'_>, id: u32) -> zbus::Result<()>;
 }
 
+//
+// org.theshell.Overview1 @ /org/theshell/Overview  (shell-bus-api.md §Overview1)
+//
+
+struct Overview1 {
+    shared: Arc<SharedState>,
+    cmd_tx: Sender<DbusCmd>,
+}
+
+#[zbus::interface(name = "org.theshell.Overview1")]
+impl Overview1 {
+    /// Current stage: `0 HIDDEN`, `1 WINDOW_PICKER` (`2 APP_GRID` reserved). Derived
+    /// from compositor state, so `EmitsChangedSignal=false` — live updates come via
+    /// `StateChanged`, same contract as `Workspaces1.ActiveWorkspace`.
+    #[zbus(property(emits_changed_signal = "false"))]
+    fn state(&self) -> u32 {
+        self.shared.overview()
+    }
+
+    /// `Toggle()` — HIDDEN <-> WINDOW_PICKER, animated.
+    async fn toggle(&self) -> zbus::fdo::Result<()> {
+        self.cmd_tx.send(DbusCmd::OverviewToggle).map_err(to_fdo)?;
+        Ok(())
+    }
+
+    /// `SetState(u state, b animate)` — jump to a stage. `2` (APP_GRID) is reserved
+    /// by the spec but not built yet; rejected rather than silently mis-mapped.
+    async fn set_state(&self, state: u32, animate: bool) -> zbus::fdo::Result<()> {
+        if state > 1 {
+            return Err(zbus::fdo::Error::NotSupported(
+                "APP_GRID (2) lands with the app-grid milestone; states today: 0 HIDDEN, 1 WINDOW_PICKER".into(),
+            ));
+        }
+        self.cmd_tx
+            .send(DbusCmd::OverviewSet { state, animate })
+            .map_err(to_fdo)?;
+        Ok(())
+    }
+
+    /// `ShowAppGrid()` — spec-reserved; explicit NotSupported until the app grid exists.
+    async fn show_app_grid(&self) -> zbus::fdo::Result<()> {
+        Err(zbus::fdo::Error::NotSupported(
+            "the app grid lands with the app-grid milestone".into(),
+        ))
+    }
+
+    /// `StateChanged(u state, d progress)` — fired by the compositor on stage changes
+    /// via [`emit_overview_changed`]. `progress` is 1.0 today (end-state emission);
+    /// streaming animation progress for bar reveal easing is a follow-up.
+    #[zbus(signal)]
+    async fn state_changed(
+        emitter: &SignalEmitter<'_>,
+        state: u32,
+        progress: f64,
+    ) -> zbus::Result<()>;
+}
+
 /// Build and serve the bus on a dedicated background thread under the well-known
 /// name [`BUS_NAME`]. See [`spawn_named`].
 pub fn spawn(
@@ -203,7 +292,7 @@ pub fn spawn_named(
 
     std::thread::Builder::new()
         .name("the-core-shellbus".into())
-        .spawn(move || match build(name.clone(), shared, cmd_tx) {
+        .spawn(move || match build(name.clone(), shared, cmd_tx.clone()) {
             Ok(conn) => {
                 // Hand a clone to the compositor for signal emission, then keep
                 // the original alive forever.
@@ -212,6 +301,12 @@ pub fn spawn_named(
                 }
                 if let Err(e) = emit_ready(&conn) {
                     tracing::warn!(error = %e, "shell bus: failed to emit Ready");
+                }
+                // One blocking portal round-trip for the desktop color-scheme (the
+                // overview backdrop theme) — HERE on the bus thread, never calloop.
+                // No portal / no preference → the compositor keeps its dark default.
+                if let Some(dark) = detect_dark_theme(&conn) {
+                    let _ = cmd_tx.send(DbusCmd::ThemeDetected(dark));
                 }
                 tracing::info!(%name, "shell bus: serving");
                 // Park in a loop: thread::park() may wake spuriously, and we must
@@ -245,8 +340,46 @@ fn build(
                 cmd_tx: cmd_tx.clone(),
             },
         )?
-        .serve_at(WORKSPACES_PATH, Workspaces1 { shared, cmd_tx })?
+        .serve_at(
+            WORKSPACES_PATH,
+            Workspaces1 {
+                shared: shared.clone(),
+                cmd_tx: cmd_tx.clone(),
+            },
+        )?
+        .serve_at(OVERVIEW_PATH, Overview1 { shared, cmd_tx })?
         .build()
+}
+
+/// Read the desktop color-scheme via the settings portal (works on the session bus the
+/// Core already holds; the read is one round-trip). `Some(true)` = prefer-dark,
+/// `Some(false)` = prefer-light, `None` = no portal / no preference — caller keeps its
+/// default. Runs on the BUS thread (blocking call), never the compositor.
+pub fn detect_dark_theme(conn: &Connection) -> Option<bool> {
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.portal.Settings"),
+            "Read",
+            &("org.freedesktop.appearance", "color-scheme"),
+        )
+        .ok()?;
+    // `Read` returns `v`; the appearance value nests as variant(variant(u32)).
+    let body = reply.body();
+    let value: zbus::zvariant::Value = body.deserialize().ok()?;
+    fn unwrap_u32(v: &zbus::zvariant::Value) -> Option<u32> {
+        match v {
+            zbus::zvariant::Value::U32(n) => Some(*n),
+            zbus::zvariant::Value::Value(inner) => unwrap_u32(inner),
+            _ => None,
+        }
+    }
+    match unwrap_u32(&value) {
+        Some(1) => Some(true),  // prefer dark
+        Some(2) => Some(false), // prefer light
+        _ => None,              // 0 = no preference (or unexpected shape)
+    }
 }
 
 /// Emit `org.theshell.Core1.Ready` from outside a handler.
@@ -266,4 +399,16 @@ pub fn emit_active_changed(conn: &Connection, id: u32) -> zbus::Result<()> {
     let object_server = conn.object_server();
     let iface = object_server.interface::<_, Workspaces1>(WORKSPACES_PATH)?;
     zbus::block_on(Workspaces1::active_changed(iface.signal_emitter(), id))
+}
+
+/// Emit `org.theshell.Overview1.StateChanged(state, progress)` from outside a handler.
+/// Same threading contract as [`emit_active_changed`]: only the bus-emit thread.
+pub fn emit_overview_changed(conn: &Connection, state: u32, progress: f64) -> zbus::Result<()> {
+    let object_server = conn.object_server();
+    let iface = object_server.interface::<_, Overview1>(OVERVIEW_PATH)?;
+    zbus::block_on(Overview1::state_changed(
+        iface.signal_emitter(),
+        state,
+        progress,
+    ))
 }

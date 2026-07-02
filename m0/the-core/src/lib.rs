@@ -11,6 +11,7 @@
 //! - [`handlers`] — protocol handlers and `delegate_*!` wiring.
 //! - [`input`]    — keyboard/pointer routing.
 //! - [`layout`]   — per-workspace window-placement policy over the `Space`.
+//! - [`overview`] — the GNOME-style overview (shrunken scene + workspace strip).
 //! - [`winit`]    — the nested winit backend and render loop.
 //! - [`bus`]      — the `zbus` <-> `calloop` Shell Bus bridge.
 
@@ -21,6 +22,7 @@ pub mod icons;
 pub mod input;
 pub mod layout;
 pub mod overlay;
+pub mod overview;
 pub mod state;
 pub mod text;
 pub mod udev;

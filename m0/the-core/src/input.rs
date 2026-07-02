@@ -51,7 +51,22 @@ impl TheCore {
                         // cases since Shift maps the modified sym to 'F'.
                         let is_f =
                             matches!(keysym.modified_sym().raw(), keysyms::KEY_f | keysyms::KEY_F);
+                        // A bare Super TAP (press → release with nothing between, the
+                        // GNOME gesture) toggles the overview on the RELEASE; Esc leaves
+                        // it. Any other key press while Super is down makes it a chord
+                        // and disarms the tap (the Super+X binds below all do).
+                        let is_super = matches!(
+                            keysym.modified_sym().raw(),
+                            keysyms::KEY_Super_L | keysyms::KEY_Super_R
+                        );
+                        let is_esc = keysym.modified_sym().raw() == keysyms::KEY_Escape;
                         if pressed {
+                            state.pending_super_overview = is_super;
+                            if is_esc && state.overview_showing() {
+                                state.pending_esc_release = true;
+                                state.set_overview(false, true);
+                                return FilterResult::Intercept(());
+                            }
                             if mods.logo && is_t {
                                 state.pending_super_t_release = true;
                                 state.set_active_mode(crate::layout::LayoutKind::Tiled);
@@ -83,6 +98,19 @@ impl TheCore {
                                 }
                                 return FilterResult::Intercept(());
                             }
+                        } else if is_super && state.pending_super_overview {
+                            // Complete the bare-Super tap: toggle, but FORWARD the
+                            // release. The press was forwarded, so intercepting the
+                            // release would leave the client's modifier state (and
+                            // smithay's forwarded_pressed_keys) claiming Super is held
+                            // forever — every later keystroke would read as Super+key
+                            // until a refocus. A balanced press+release is harmless.
+                            state.pending_super_overview = false;
+                            state.toggle_overview();
+                            return FilterResult::Forward;
+                        } else if is_esc && state.pending_esc_release {
+                            state.pending_esc_release = false;
+                            return FilterResult::Intercept(());
                         } else if is_t && state.pending_super_t_release {
                             state.pending_super_t_release = false;
                             return FilterResult::Intercept(());
@@ -130,7 +158,7 @@ impl TheCore {
                 pos.y = pos.y.clamp(output_geo.loc.y as f64, max_y - 1.0);
 
                 let serial = SERIAL_COUNTER.next_serial();
-                let under = self.surface_under(pos);
+                let under = self.pointer_surface_under(pos);
                 pointer.motion(
                     self,
                     under,
@@ -153,7 +181,7 @@ impl TheCore {
                 let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
                 let serial = SERIAL_COUNTER.next_serial();
                 let pointer = self.seat.get_pointer().unwrap();
-                let under = self.surface_under(pos);
+                let under = self.pointer_surface_under(pos);
 
                 pointer.motion(
                     self,
@@ -183,6 +211,66 @@ impl TheCore {
                     && self.pending_tab_release
                 {
                     self.pending_tab_release = false;
+                    return;
+                }
+
+                // Any pointer button turns a held Super into a chord (drag/click), not
+                // an overview tap.
+                self.pending_super_overview = false;
+
+                // Swallow ONLY the release whose matching press the overview consumed
+                // (per button code, and even if that click closed the overview). Every
+                // OTHER release must fall through to pointer.button: a press that was
+                // forwarded (the bar, or one held from before the overview opened) has
+                // an implicit ClickGrab owed its release — swallowing it wedges the
+                // grab and leaves the client with a stuck button.
+                if button_state == ButtonState::Released
+                    && self.pending_overview_releases.remove(&button)
+                {
+                    return;
+                }
+
+                // While the overview owns the SCREEN (including the 220ms zooms, when
+                // the scene is still miniatures), PRESSES that don't land on the
+                // Top/Overlay chrome (the bar keeps working) are overview UI: a
+                // thumbnail switches workspaces (staying in the overview), the tile or
+                // the backdrop leaves it. Nothing is forwarded — the windows on screen
+                // are miniatures, not real click targets. During the exit zoom presses
+                // are consumed but act on nothing (the user already chose to leave).
+                // Releases never enter here.
+                if self.overview_render_active()
+                    && button_state == ButtonState::Pressed
+                    && self
+                        .chrome_surface_under(pointer.current_location())
+                        .is_none()
+                {
+                    let loc = pointer.current_location();
+                    self.pending_overview_releases.insert(button);
+                    if button == BTN_LEFT && self.overview_showing() {
+                        let size = self
+                            .space
+                            .outputs()
+                            .next()
+                            .and_then(|o| self.space.output_geometry(o))
+                            .map(|g| g.size);
+                        if let Some(size) = size {
+                            match crate::overview::hit(size, loc) {
+                                crate::overview::OverviewHit::Thumb(i) => {
+                                    self.activate_workspace(i as u32);
+                                    // A workspace switch normally focuses the restored
+                                    // top window — but a keyboard-interactive layer
+                                    // (the launcher) is modal: give it its focus back.
+                                    if self.focused_layer.is_some() {
+                                        self.refresh_layer_keyboard_focus();
+                                    }
+                                }
+                                crate::overview::OverviewHit::Tile
+                                | crate::overview::OverviewHit::Backdrop => {
+                                    self.set_overview(false, true)
+                                }
+                            }
+                        }
+                    }
                     return;
                 }
 
