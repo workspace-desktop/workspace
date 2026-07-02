@@ -34,9 +34,10 @@ export function enable(ctx) {
     const img = Gtk.Image.new_from_icon_name('view-app-grid-symbolic');
     btn.set_child(img);
     const size = () => {
-        const side = Math.max(24, (ctx.barSize > 0 ? ctx.barSize : 48) - 8);
-        // Floor 16: GNOME icon themes aren't designed below it (thin bars).
-        img.set_pixel_size(Math.max(16, side - 14)); // symbolic glyphs read a touch smaller
+        const side = Math.max(20, (ctx.barSize > 0 ? ctx.barSize : 48) - 6);
+        // Floor 16: GNOME icon themes aren't designed below it (thin bars). Symbolic
+        // glyphs keep a little more air than app icons, or the grid reads as a blob.
+        img.set_pixel_size(Math.max(16, side - 12));
         btn.set_size_request(side, side);
     };
     size();
