@@ -113,8 +113,9 @@ function refreshApps() {
 
 function show(echo = true) {
     if (!win) return;
-    if (!apps.length) {
-        refreshApps(); // first open: nothing to show without it
+    if (appsFresh === 0) {
+        refreshApps(); // first open: nothing to show without it (even a legit empty
+        // result counts as done — zero-app sessions must not rescan every open)
     } else if (GLib.get_monotonic_time() - appsFresh > 30e6) {
         // Show the cached list INSTANTLY; refresh + re-render right after first paint
         // (new installs appear a beat later instead of freezing the click).
