@@ -707,7 +707,7 @@ export class ExtensionHost {
         const handlers = []; // { obj, id }
         const subs = []; // { proxy, id }
         const wsCbs = [];
-        const edgeCbs = []; // guarded callbacks added to this._wsListeners
+        const edgeCbs = []; // guarded callbacks added to this._edgeListeners
         const cleanups = []; // arbitrary teardown fns (LIFO)
         const getBarEdge = this._getBarEdge; // captured for the barEdge getter (a getter's `this` is the ctx)
 

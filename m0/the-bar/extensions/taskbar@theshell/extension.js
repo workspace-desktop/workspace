@@ -79,6 +79,36 @@ export function enable(ctx) {
 
     const vertical = () => ctx.barEdge === 'left' || ctx.barEdge === 'right';
 
+    // The flag is shared across instances (same dataDir); watch the file so a flip
+    // made on another bar's taskbar applies here too. render is assigned below —
+    // the monitor only fires from the main loop, never during this setup.
+    try {
+        const monitor = Gio.File.new_for_path(ctx.dataDir).monitor_directory(
+            Gio.FileMonitorFlags.WATCH_MOVES,
+            null
+        );
+        let debounce = 0;
+        ctx.connect(monitor, 'changed', (_m, f) => {
+            if (!f || f.get_basename() !== 'settings.json') return;
+            if (debounce) GLib.source_remove(debounce);
+            debounce = ctx.timeoutAdd(150, () => {
+                debounce = 0;
+                try {
+                    const [ok, bytes] = GLib.file_get_contents(settingsPath);
+                    const parsed = ok ? JSON.parse(new TextDecoder().decode(bytes)) : null;
+                    settings = { reverse: parsed?.reverse === true };
+                } catch (e) {
+                    settings = { reverse: false };
+                }
+                render();
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+        ctx.onCleanup(() => monitor.cancel());
+    } catch (e) {
+        ctx.logError(e, 'taskbar: could not watch settings.json (direction flips need a reload)');
+    }
+
     const WindowsProxy = Gio.DBusProxy.makeProxyWrapper(WINDOWS_IFACE);
     const proxy = WindowsProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Windows');
     const CoreProxy = Gio.DBusProxy.makeProxyWrapper(CORE_IFACE);

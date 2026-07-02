@@ -151,7 +151,11 @@ app.connect('activate', () => {
         bar.set_center_widget(slots.center);
         bar.set_end_widget(slots.end);
 
-        const host = new ExtensionHost({ slots, core, ws, getBarEdge: () => barCfg.edge });
+        // The edge extensions see (ctx.barEdge): tracks every reconcile, INCLUDING live
+        // previews — the editor re-arranges the bar before saving, and a dock re-rendering
+        // from onBarEdgeChanged must see the edge that is actually on screen.
+        let liveEdge = barCfg.edge;
+        const host = new ExtensionHost({ slots, core, ws, getBarEdge: () => liveEdge });
         // Seed extension placement overrides BEFORE discovery starts, so an overridden
         // extension mounts at its target slot the first time (no mount-then-move flash).
         host.applyPlacement(barCfg.items || [], barCfg.autoMount);
@@ -229,6 +233,7 @@ app.connect('activate', () => {
             for (const w of [bar, slots.start, slots.center, slots.end]) w.set_orientation(ORIENT2);
             if (cfg.edge !== _lastEdge) {
                 _lastEdge = cfg.edge;
+                liveEdge = cfg.edge; // BEFORE the notify — listeners re-read ctx.barEdge
                 host.notifyEdgeChanged(); // docks re-orient their icon stacks
             }
             // Reset the inset to the new along-axis (clear all 4 first so a flipped edge
