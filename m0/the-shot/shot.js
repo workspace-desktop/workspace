@@ -73,6 +73,8 @@ function show() {
     }
     refreshWindows(() => refreshUi());
     visible = true;
+    win.set_opacity(1);
+    win.set_sensitive(true);
     win.set_visible(true);
     win.present();
 }
@@ -80,6 +82,17 @@ function hide() {
     if (!win) return;
     visible = false;
     win.set_visible(false);
+    win.set_opacity(1);
+    win.set_sensitive(true);
+}
+// Invisible but still mapped: the compositor denies set_selection from a
+// non-focused client, so the layer surface must keep its keyboard focus until
+// the capture lands on the clipboard. Fully transparent, so it can't photobomb.
+function ghost() {
+    if (!win) return;
+    visible = false;
+    win.set_opacity(0);
+    win.set_sensitive(false);
 }
 
 function refreshWindows(done) {
@@ -112,6 +125,25 @@ function refreshWindows(done) {
     );
 }
 
+// Also put the capture on the clipboard. Best-effort: the file on disk is the
+// deliverable, a clipboard hiccup only logs. The resident process keeps the
+// selection alive after the window hides.
+function copyToClipboard(path) {
+    try {
+        // Raw PNG bytes with an explicit mime type: a GValue provider only
+        // advertises its GType, which crosses process boundaries as nothing.
+        const [, data] = GLib.file_get_contents(path);
+        const clipboard = Gdk.Display.get_default()?.get_clipboard();
+        if (!clipboard) return;
+        const ok = clipboard.set_content(
+            Gdk.ContentProvider.new_for_bytes('image/png', GLib.Bytes.new(data))
+        );
+        if (!ok) log('the-shot: could not claim the clipboard (set_content returned false)');
+    } catch (e) {
+        logError(e, 'the-shot: could not copy to the clipboard');
+    }
+}
+
 // Move the Core's private capture to ~/Pictures/Screenshots once it appears (the
 // call is fire-and-forget; poll briefly — failure means no file, reason in the
 // Core's log).
@@ -134,28 +166,35 @@ function collect(privatePath) {
                     null
                 );
                 print(`the-shot: saved ${dest}`);
+                copyToClipboard(dest);
             } catch (e) {
                 logError(e, 'the-shot: could not move the capture');
             }
+            hide();
             return GLib.SOURCE_REMOVE;
         }
         if (tries > 20) {
             log('the-shot: capture never appeared (see the Core log)');
+            hide();
             return GLib.SOURCE_REMOVE;
         }
         return GLib.SOURCE_CONTINUE;
     });
 }
 
-// Capture with the UI hidden first — the overlay must not photobomb. The Core
-// renders on demand, so a short settle delay after hiding is enough.
+// Capture with the UI ghosted first (transparent, still mapped): the overlay
+// must not photobomb, but unmapping would drop keyboard focus and the
+// compositor denies clipboard writes from a non-focused client. collect()
+// finishes the hide once the clipboard is set. The Core renders on demand, so
+// a short settle delay is enough.
 function capture(kind, arg) {
-    hide();
+    ghost();
     GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
         const name = `shot-${GLib.get_monotonic_time()}`;
         const cb = (res, err) => {
             if (err) {
                 logError(err, 'the-shot: capture call failed');
+                hide();
                 return;
             }
             collect(`${res}`);
@@ -357,6 +396,9 @@ app.connect('activate', () => {
     const keys = new Gtk.EventControllerKey();
     keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE);
     keys.connect('key-pressed', (_c, keyval) => {
+        // The ghost window still holds keyboard focus mid-capture; a stray
+        // Enter must not fire a second capture into the same flow.
+        if (!visible) return false;
         if (keyval === Gdk.KEY_Escape) {
             hide();
             return true;
