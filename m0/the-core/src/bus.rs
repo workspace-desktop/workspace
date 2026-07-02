@@ -63,6 +63,11 @@ pub enum DbusCmd {
     /// `Core1.Screenshot(name)` — capture the scene into the shell's private
     /// screenshot directory (see src/screenshot.rs; the name is a sanitized basename).
     Screenshot(String),
+    /// `Core1.ScreenshotArea(x, y, w, h, name)` — the same capture cropped to a
+    /// LOGICAL region (the-shot's drag-rectangle).
+    ScreenshotArea { x: i32, y: i32, w: i32, h: i32, name: String },
+    /// `Core1.ScreenshotWindow(id, name)` — cropped to a window's current geometry.
+    ScreenshotWindow { id: u32, name: String },
     /// `Windows1.Activate(id, _timestamp)` — focus a window, switching to its
     /// workspace first if needed. (The timestamp is accepted per the spec but unused
     /// until focus-stealing prevention exists.)
@@ -239,6 +244,55 @@ impl Core1 {
         };
         self.cmd_tx
             .send(DbusCmd::Screenshot(name.to_string()))
+            .map_err(to_fdo)?;
+        Ok(path.display().to_string())
+    }
+
+    /// `ScreenshotArea(i x, i y, i w, i h, s name) → s path` — the Screenshot
+    /// contract, cropped to a logical region (same private directory, same
+    /// fire-and-forget semantics).
+    async fn screenshot_area(
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        name: &str,
+    ) -> zbus::fdo::Result<String> {
+        if name.is_empty() || name.contains('/') || name.contains("..") {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "name must be a bare filename (no '/', no '..')".into(),
+            ));
+        }
+        if w <= 0 || h <= 0 {
+            return Err(zbus::fdo::Error::InvalidArgs("region must have positive size".into()));
+        }
+        let Some(path) = crate::screenshot::path_for(name) else {
+            return Err(zbus::fdo::Error::Failed(
+                "XDG_RUNTIME_DIR is unset; screenshots are unavailable".into(),
+            ));
+        };
+        self.cmd_tx
+            .send(DbusCmd::ScreenshotArea { x, y, w, h, name: name.to_string() })
+            .map_err(to_fdo)?;
+        Ok(path.display().to_string())
+    }
+
+    /// `ScreenshotWindow(u id, s name) → s path` — cropped to the window's current
+    /// geometry (Windows1 ids). Same contract as Screenshot otherwise.
+    async fn screenshot_window(&self, id: u32, name: &str) -> zbus::fdo::Result<String> {
+        if name.is_empty() || name.contains('/') || name.contains("..") {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "name must be a bare filename (no '/', no '..')".into(),
+            ));
+        }
+        let Some(path) = crate::screenshot::path_for(name) else {
+            return Err(zbus::fdo::Error::Failed(
+                "XDG_RUNTIME_DIR is unset; screenshots are unavailable".into(),
+            ));
+        };
+        self.cmd_tx
+            .send(DbusCmd::ScreenshotWindow { id, name: name.to_string() })
             .map_err(to_fdo)?;
         Ok(path.display().to_string())
     }

@@ -116,7 +116,8 @@ pub struct TheCore {
     /// `Core1.Screenshot` then logs and no-ops). Deliberately NOT frame-coupled: the
     /// nested window only gets host frames while visible. See [`crate::screenshot`].
     #[allow(clippy::type_complexity)]
-    pub winit_screenshot: Option<Rc<dyn Fn(&mut TheCore, &std::path::Path)>>,
+    pub winit_screenshot:
+        Option<Rc<dyn Fn(&mut TheCore, Option<Rectangle<i32, Logical>>, &std::path::Path)>>,
     /// Armed on a bare Super press; any other key (or a pointer button) turns the tap
     /// into a chord and disarms it. A Super release while armed toggles the overview.
     pub pending_super_overview: bool,
@@ -126,6 +127,8 @@ pub struct TheCore {
     pub last_super_tap: Option<std::time::Duration>,
     /// Swallow-the-release flag for the Esc that closed the overview.
     pub pending_esc_release: bool,
+    /// Swallow-the-release flag for the PrintScreen that opened the screenshot UI.
+    pub pending_print_release: bool,
     /// Button codes whose PRESS the overview consumed (thumb/tile/backdrop click):
     /// exactly those releases are swallowed — even if that click closed the overview —
     /// while releases of buttons whose press was forwarded (the bar, or pressed before
@@ -275,6 +278,7 @@ impl TheCore {
             pending_super_overview: false,
             last_super_tap: None,
             pending_esc_release: false,
+            pending_print_release: false,
             pending_overview_releases: std::collections::HashSet::new(),
             launcher_children: Vec::new(),
             focused_layer: None,
@@ -329,15 +333,15 @@ impl TheCore {
                                 data.state.queue_redraw();
                             }
                         }
-                        DbusCmd::Screenshot(name) => {
-                            // The bus validated the bare name; the path is always inside
-                            // the shell's private screenshot dir. Clone the Rc out first
-                            // so the hook can take &mut state.
-                            match (crate::screenshot::path_for(&name), data.state.winit_screenshot.clone()) {
-                                (Some(path), Some(hook)) => hook(&mut data.state, &path),
-                                (None, _) => tracing::warn!("Core1.Screenshot: XDG_RUNTIME_DIR unset"),
-                                (_, None) => tracing::warn!("Core1.Screenshot: no render backend hook (TTY/tests)"),
-                            }
+                        DbusCmd::Screenshot(name) => data.state.take_screenshot(None, &name),
+                        DbusCmd::ScreenshotArea { x, y, w, h, name } => {
+                            data.state.take_screenshot(
+                                Some(Rectangle::new((x, y).into(), (w, h).into())),
+                                &name,
+                            );
+                        }
+                        DbusCmd::ScreenshotWindow { id, name } => {
+                            data.state.screenshot_window(id, &name)
                         }
                         DbusCmd::FocusWindow(id) => data.state.focus_window_by_id(id),
                         DbusCmd::CloseWindow(id) => data.state.close_window_by_id(id),
@@ -766,6 +770,68 @@ impl TheCore {
                     false
                 }
             });
+    }
+
+    /// Spawn (or toggle — it's a unique GApplication, a second spawn activates the
+    /// resident instance) the screenshot UI. Fire-and-forget like the launcher spawn:
+    /// a missing script logs and does nothing.
+    pub fn spawn_shot_ui(&mut self) {
+        let script = std::env::var_os("THESHELL_SHOT").unwrap_or_else(|| {
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../the-shot/run-shot.sh").into()
+        });
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::metadata(&script) {
+            Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {}
+            _ => {
+                tracing::warn!(?script, "screenshot UI not found/executable; not spawning");
+                return;
+            }
+        }
+        let mut command = std::process::Command::new(&script);
+        command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
+        match command.spawn() {
+            Ok(child) => {
+                // Reuse the launcher-children reaping so it can't zombie.
+                self.launcher_children.push(child);
+                let timer = Timer::from_duration(Duration::from_millis(800));
+                let _ = self.loop_handle.insert_source(timer, |_, _, data| {
+                    data.state.reap_launchers();
+                    TimeoutAction::Drop
+                });
+            }
+            Err(e) => tracing::warn!(?script, error = %e, "failed to spawn the screenshot UI"),
+        }
+    }
+
+    /// Run a screenshot (optionally cropped to a LOGICAL region) through the render
+    /// backend hook. The bus validated the name; the path is always inside the
+    /// shell's private screenshot dir.
+    pub fn take_screenshot(&mut self, region: Option<Rectangle<i32, Logical>>, name: &str) {
+        match (crate::screenshot::path_for(name), self.winit_screenshot.clone()) {
+            (Some(path), Some(hook)) => hook(self, region, &path),
+            (None, _) => tracing::warn!("Screenshot: XDG_RUNTIME_DIR unset"),
+            (_, None) => tracing::warn!("Screenshot: no render backend hook (TTY/tests)"),
+        }
+    }
+
+    /// `Core1.ScreenshotWindow`: crop to the window's current geometry. Only windows
+    /// on the ACTIVE workspace are on screen to capture; stashed ones are rejected
+    /// with a log (the caller sees no file appear — the documented failure mode).
+    pub fn screenshot_window(&mut self, id: u32, name: &str) {
+        let Some(window) = self
+            .space
+            .elements()
+            .find(|w| crate::layout::window_state(w).is_some_and(|s| s.id as u32 == id))
+            .cloned()
+        else {
+            tracing::warn!(id, "ScreenshotWindow: not a visible window on the active workspace");
+            return;
+        };
+        let Some(loc) = self.space.element_location(&window) else {
+            return;
+        };
+        let geo = Rectangle::new(loc, window.geometry().size);
+        self.take_screenshot(Some(geo), name);
     }
 
     /// Turn "damage exists" into "exactly one upcoming [`WinitEvent::Redraw`]".

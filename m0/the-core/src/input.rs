@@ -60,7 +60,17 @@ impl TheCore {
                             keysyms::KEY_Super_L | keysyms::KEY_Super_R
                         );
                         let is_esc = keysym.modified_sym().raw() == keysyms::KEY_Escape;
+                        // PrintScreen opens the screenshot UI (the-shot). Bound here for
+                        // real TTY sessions; a nested host usually grabs the key first —
+                        // the system-control menu button is the always-works path.
+                        let is_print = keysym.modified_sym().raw() == keysyms::KEY_Print;
                         if pressed {
+                            if is_print {
+                                state.pending_super_overview = false;
+                                state.pending_print_release = true;
+                                state.spawn_shot_ui();
+                                return FilterResult::Intercept(());
+                            }
                             state.pending_super_overview = is_super;
                             if is_esc && state.overview_showing() {
                                 state.pending_esc_release = true;
@@ -118,6 +128,9 @@ impl TheCore {
                                 state.toggle_overview();
                             }
                             return FilterResult::Forward;
+                        } else if is_print && state.pending_print_release {
+                            state.pending_print_release = false;
+                            return FilterResult::Intercept(());
                         } else if is_esc && state.pending_esc_release {
                             state.pending_esc_release = false;
                             return FilterResult::Intercept(());

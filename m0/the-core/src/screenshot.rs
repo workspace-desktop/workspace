@@ -45,10 +45,18 @@ pub fn path_for(name: &str) -> Option<PathBuf> {
     shots_dir().map(|d| d.join(file))
 }
 
-/// Render the current scene into an offscreen buffer and write `path` as PNG.
-/// Never panics — every failure is logged and swallowed (a broken screenshot must
-/// not cost a frame, let alone the session).
-pub fn capture_offscreen(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output, path: &Path) {
+/// Render the current scene into an offscreen buffer and write `path` as PNG,
+/// optionally cropped to `region` (LOGICAL coordinates, clamped to the output —
+/// region and window captures share the full-scene render). Never panics — every
+/// failure is logged and swallowed (a broken screenshot must not cost a frame,
+/// let alone the session).
+pub fn capture_offscreen(
+    state: &mut TheCore,
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    region: Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
+    path: &Path,
+) {
     let Some(mode) = output.current_mode() else {
         tracing::warn!("screenshot: output has no mode");
         return;
@@ -106,7 +114,25 @@ pub fn capture_offscreen(state: &mut TheCore, renderer: &mut GlesRenderer, outpu
         return;
     }
 
-    let mapping = match renderer.copy_framebuffer(&fb, Rectangle::new((0, 0).into(), size), Fourcc::Abgr8888) {
+    // Crop AFTER rendering the full scene: at scale 1.0 logical == buffer pixels,
+    // but the framebuffer rows are stored bottom-up (Flipped180 tracker), so the
+    // copy rect's Y must be mirrored for an on-screen-top region to come out top.
+    let copy_rect = match region {
+        Some(r) => {
+            let full = Rectangle::new((0, 0).into(), Size::from((size.w, size.h)));
+            let want = Rectangle::new((r.loc.x, r.loc.y).into(), (r.size.w, r.size.h).into());
+            let Some(clamped) = want.intersection(full) else {
+                tracing::warn!(?r, "screenshot: region outside the output");
+                return;
+            };
+            Rectangle::new(
+                (clamped.loc.x, size.h - clamped.loc.y - clamped.size.h).into(),
+                clamped.size,
+            )
+        }
+        None => Rectangle::new((0, 0).into(), size),
+    };
+    let mapping = match renderer.copy_framebuffer(&fb, copy_rect, Fourcc::Abgr8888) {
         Ok(m) => m,
         Err(e) => {
             tracing::warn!(error = ?e, "screenshot: copy_framebuffer failed");
@@ -121,7 +147,7 @@ pub fn capture_offscreen(state: &mut TheCore, renderer: &mut GlesRenderer, outpu
             return;
         }
     };
-    write_png(bytes, size, path);
+    write_png(bytes, copy_rect.size, path);
 }
 
 /// Encode RGBA read-back bytes as a top-down opaque PNG. GL read-back is bottom-up,

@@ -78,10 +78,12 @@ pub fn init_winit(
     // Redraw handler, so the backend RefCell is free to borrow.
     let shot_backend = Rc::clone(&backend);
     let shot_output = output.clone();
-    data.state.winit_screenshot = Some(Rc::new(move |state: &mut TheCore, path: &std::path::Path| {
-        let mut b = shot_backend.borrow_mut();
-        crate::screenshot::capture_offscreen(state, b.renderer(), &shot_output, path);
-    }));
+    data.state.winit_screenshot = Some(Rc::new(
+        move |state: &mut TheCore, region, path: &std::path::Path| {
+            let mut b = shot_backend.borrow_mut();
+            crate::screenshot::capture_offscreen(state, b.renderer(), &shot_output, region, path);
+        },
+    ));
 
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
 
