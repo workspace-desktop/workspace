@@ -45,7 +45,7 @@ export function enable(ctx) {
         display._theshellDockCssInstalled = true;
         const css = new Gtk.CssProvider();
         css.load_from_string(
-            '.taskbar-item { padding: 2px; min-width: 28px; min-height: 28px; }' +
+            '.taskbar-item { padding: 2px; min-width: 16px; min-height: 16px; }' +
                 '.taskbar-active { border-bottom: 2px solid rgba(80,110,255,0.95); border-radius: 0; }' +
                 '.taskbar-active-v { border-left: 2px solid rgba(80,110,255,0.95); border-radius: 0; }'
         );
@@ -78,6 +78,11 @@ export function enable(ctx) {
     };
 
     const vertical = () => ctx.barEdge === 'left' || ctx.barEdge === 'right';
+
+    // Icon squares scale with the bar: nearly as wide as the bar itself (4px breathing
+    // room each side), so a thick dock gets big Ubuntu-style icons. size:0 (natural
+    // thickness) falls back to a comfortable dock default.
+    const iconSide = () => Math.max(24, (ctx.barSize > 0 ? ctx.barSize : 48) - 8);
 
     // The flag is shared across instances (same dataDir); watch the file so a flip
     // made on another bar's taskbar applies here too. render is assigned below —
@@ -140,8 +145,10 @@ export function enable(ctx) {
             // The accent marker hugs the window edge: underline on a horizontal bar,
             // side bar on a vertical one.
             if (w.focused) btn.add_css_class(vert ? 'taskbar-active-v' : 'taskbar-active');
+            const side = iconSide();
             const img = Gtk.Image.new_from_gicon(iconFor(w.app_id));
-            img.set_pixel_size(24);
+            img.set_pixel_size(side - 10);
+            btn.set_size_request(side, side);
             btn.set_child(img);
             btn.set_tooltip_text(w.title || w.app_id || `window ${w.id}`);
             btn.connect('clicked', () =>
@@ -235,7 +242,7 @@ export function enable(ctx) {
     };
 
     // Icons re-stack when the bar moves to/from a side edge.
-    ctx.onBarEdgeChanged(() => render());
+    ctx.onBarChanged(() => render());
 
     const directionEntry = () => ({
         label: settings.reverse ? 'Direction: normal' : 'Direction: reverse',

@@ -22,7 +22,7 @@ export function enable(ctx) {
         display._theshellDockCssInstalled = true;
         const css = new Gtk.CssProvider();
         css.load_from_string(
-            '.taskbar-item { padding: 2px; min-width: 28px; min-height: 28px; }' +
+            '.taskbar-item { padding: 2px; min-width: 16px; min-height: 16px; }' +
                 '.taskbar-active { border-bottom: 2px solid rgba(80,110,255,0.95); border-radius: 0; }' +
                 '.taskbar-active-v { border-left: 2px solid rgba(80,110,255,0.95); border-radius: 0; }'
         );
@@ -59,6 +59,11 @@ export function enable(ctx) {
     readSettings();
 
     const vertical = () => ctx.barEdge === 'left' || ctx.barEdge === 'right';
+
+    // Icon squares scale with the bar: nearly as wide as the bar itself (4px breathing
+    // room each side), so a thick dock gets big Ubuntu-style icons. size:0 (natural
+    // thickness) falls back to a comfortable dock default.
+    const iconSide = () => Math.max(24, (ctx.barSize > 0 ? ctx.barSize : 48) - 8);
 
     const readPins = () => {
         try {
@@ -156,8 +161,10 @@ export function enable(ctx) {
             // which turns icons into wide rows on a thick dock.
             btn.set_halign(Gtk.Align.CENTER);
             btn.set_valign(Gtk.Align.CENTER);
+            const side = iconSide();
             const img = Gtk.Image.new_from_gicon(iconOf(p));
-            img.set_pixel_size(24);
+            img.set_pixel_size(side - 10);
+            btn.set_size_request(side, side);
             btn.set_child(img);
             btn.set_tooltip_text(nameOf(p));
             btn.connect('clicked', () => launch(p));
@@ -233,7 +240,7 @@ export function enable(ctx) {
     };
 
     // Icons re-stack when the bar moves to/from a side edge.
-    ctx.onBarEdgeChanged(() => render());
+    ctx.onBarChanged(() => render());
 
     // Flow toggle: normal follows the bar (top-down / left-to-right), reverse anchors
     // the other way (bottom-up / right-to-left) — Ubuntu-dock top-down is a left bar

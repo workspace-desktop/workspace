@@ -57,11 +57,12 @@ function guard(uuid, fn) {
 export class ExtensionHost {
     // `slots` = { start, center, end } persistent Gtk.Box already set on the bar.
     // `core` / `ws` = the shared the-core D-Bus proxies (built once in bar.js).
-    constructor({ slots, core, ws, getBarEdge }) {
+    constructor({ slots, core, ws, getBarEdge, getBarSize }) {
         this._slots = slots;
         this._core = core;
         this._ws = ws;
         this._getBarEdge = typeof getBarEdge === 'function' ? getBarEdge : () => 'top';
+        this._getBarSize = typeof getBarSize === 'function' ? getBarSize : () => 0;
 
         this._exts = new Map(); // uuid -> entry
         this._byDir = new Map(); // dir  -> uuid
@@ -94,18 +95,19 @@ export class ExtensionHost {
         // after its dynamic import resolves). bar.js wires the in-bar editor's marker
         // re-sync here. Throws are contained — a chrome hiccup must never break a load.
         this.onContentChanged = null;
-        // Extensions that asked to hear about edge flips (ctx.onBarEdgeChanged) — a
-        // dock re-orients its icon stack when the bar moves to a side edge.
-        this._edgeListeners = new Set();
+        // Extensions that asked to hear about bar geometry changes (ctx.onBarChanged) —
+        // a dock re-orients and re-scales its icon stack when the bar moves to a side
+        // edge or its thickness changes.
+        this._barListeners = new Set();
     }
 
-    // bar.js calls this from its surface reconcile when the EDGE actually changed.
-    notifyEdgeChanged() {
-        for (const cb of [...this._edgeListeners]) {
+    // bar.js calls this from its surface reconcile when the edge or size actually changed.
+    notifyBarChanged() {
+        for (const cb of [...this._barListeners]) {
             try {
-                cb(this._getBarEdge());
+                cb({ edge: this._getBarEdge(), size: this._getBarSize() });
             } catch (e) {
-                logError(e, '[bar/host] onBarEdgeChanged listener threw');
+                logError(e, '[bar/host] onBarChanged listener threw');
             }
         }
     }
@@ -707,9 +709,10 @@ export class ExtensionHost {
         const handlers = []; // { obj, id }
         const subs = []; // { proxy, id }
         const wsCbs = [];
-        const edgeCbs = []; // guarded callbacks added to this._edgeListeners
+        const barCbs = []; // guarded callbacks added to this._barListeners
         const cleanups = []; // arbitrary teardown fns (LIFO)
         const getBarEdge = this._getBarEdge; // captured for the barEdge getter (a getter's `this` is the ctx)
+        const getBarSize = this._getBarSize;
 
         const ctx = {
             uuid,
@@ -741,6 +744,12 @@ export class ExtensionHost {
             // can open its popover AWAY from the edge (a bottom bar opens upward, etc.).
             get barEdge() {
                 return getBarEdge();
+            },
+
+            // The bar's configured thickness in px (0 = natural/unknown) — read live,
+            // so a dock can scale its icon squares to nearly fill the bar.
+            get barSize() {
+                return getBarSize();
             },
 
             // Raw proxies — a documented escape hatch, NOT an enforcement boundary.
@@ -786,13 +795,14 @@ export class ExtensionHost {
             },
             onCleanup: (fn) => cleanups.push(fn),
 
-            // Hear about bar edge flips (top/bottom <-> left/right), so orientation-
-            // aware widgets (docks) can re-lay themselves out. cb receives the new
-            // edge; auto-unsubscribed on teardown like every other ctx registration.
-            onBarEdgeChanged: (cb) => {
+            // Hear about bar geometry changes (edge flips, thickness edits), so
+            // geometry-aware widgets (docks) can re-lay themselves out. cb receives
+            // { edge, size }; auto-unsubscribed on teardown like every other ctx
+            // registration.
+            onBarChanged: (cb) => {
                 const g = guard(uuid, cb);
-                edgeCbs.push(g);
-                this._edgeListeners.add(g);
+                barCbs.push(g);
+                this._barListeners.add(g);
             },
 
             // Whether another extension is currently mounted on this bar — for soft
@@ -824,8 +834,8 @@ export class ExtensionHost {
                 subs.length = 0;
                 for (const g of wsCbs) this._wsListeners.delete(g);
                 wsCbs.length = 0;
-                for (const g of edgeCbs) this._edgeListeners.delete(g);
-                edgeCbs.length = 0;
+                for (const g of barCbs) this._barListeners.delete(g);
+                barCbs.length = 0;
                 for (let i = cleanups.length - 1; i >= 0; i--) {
                     try {
                         cleanups[i]();
