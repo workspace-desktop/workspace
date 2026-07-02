@@ -28,12 +28,19 @@ export function enable(ctx) {
     };
 
     // CENTER on both axes: the slot box would otherwise stretch the button across
-    // the bar's thickness (a wide row on a thick dock instead of a square).
-    const btn = new Gtk.Button({
-        icon_name: 'view-app-grid-symbolic',
-        halign: Gtk.Align.CENTER,
-        valign: Gtk.Align.CENTER,
-    });
+    // the bar's thickness (a wide row on a thick dock instead of a square). The square
+    // scales with the bar — nearly as wide as the bar itself, Ubuntu-dock style.
+    const btn = new Gtk.Button({ halign: Gtk.Align.CENTER, valign: Gtk.Align.CENTER });
+    const img = Gtk.Image.new_from_icon_name('view-app-grid-symbolic');
+    btn.set_child(img);
+    const size = () => {
+        const side = Math.max(24, (ctx.barSize > 0 ? ctx.barSize : 48) - 8);
+        // Floor 16: GNOME icon themes aren't designed below it (thin bars).
+        img.set_pixel_size(Math.max(16, side - 14)); // symbolic glyphs read a touch smaller
+        btn.set_size_request(side, side);
+    };
+    size();
+    ctx.onBarChanged(() => size());
     btn.add_css_class('flat');
     btn.add_css_class('taskbar-item'); // dock-square metrics when the dock CSS is present
     btn.set_tooltip_text('Applications');

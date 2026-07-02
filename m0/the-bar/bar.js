@@ -151,11 +151,18 @@ app.connect('activate', () => {
         bar.set_center_widget(slots.center);
         bar.set_end_widget(slots.end);
 
-        // The edge extensions see (ctx.barEdge): tracks every reconcile, INCLUDING live
-        // previews — the editor re-arranges the bar before saving, and a dock re-rendering
-        // from onBarEdgeChanged must see the edge that is actually on screen.
+        // The geometry extensions see (ctx.barEdge / ctx.barSize): tracks every reconcile,
+        // INCLUDING live previews — the editor re-arranges the bar before saving, and a
+        // dock re-rendering from onBarChanged must see what is actually on screen.
         let liveEdge = barCfg.edge;
-        const host = new ExtensionHost({ slots, core, ws, getBarEdge: () => liveEdge });
+        let liveSize = barCfg.size;
+        const host = new ExtensionHost({
+            slots,
+            core,
+            ws,
+            getBarEdge: () => liveEdge,
+            getBarSize: () => liveSize,
+        });
         // Seed extension placement overrides BEFORE discovery starts, so an overridden
         // extension mounts at its target slot the first time (no mount-then-move flash).
         host.applyPlacement(barCfg.items || [], barCfg.autoMount);
@@ -202,7 +209,8 @@ app.connect('activate', () => {
         // firing after the editor already applied the same change) so an open popover
         // isn't disturbed by a no-op configure.
         let _lastSig = null;
-        let _lastEdge = barCfg.edge; // edge flips notify orientation-aware extensions
+        let _lastEdge = barCfg.edge; // edge/size changes notify geometry-aware extensions
+        let _lastSize = barCfg.size;
         // Spacers depend on items + orientation, NOT the surface sig below (which omits
         // items). Tracked separately so a spacer-only preview still re-lays-out.
         let _lastItemsSig = JSON.stringify([barCfg.items || null, horizontal, barCfg.autoMount]);
@@ -231,10 +239,13 @@ app.connect('activate', () => {
             const horiz = d.orientation === 'horizontal';
             const ORIENT2 = horiz ? Gtk.Orientation.HORIZONTAL : Gtk.Orientation.VERTICAL;
             for (const w of [bar, slots.start, slots.center, slots.end]) w.set_orientation(ORIENT2);
-            if (cfg.edge !== _lastEdge) {
+            if (cfg.edge !== _lastEdge || cfg.size !== _lastSize) {
                 _lastEdge = cfg.edge;
-                liveEdge = cfg.edge; // BEFORE the notify — listeners re-read ctx.barEdge
-                host.notifyEdgeChanged(); // docks re-orient their icon stacks
+                _lastSize = cfg.size;
+                // BEFORE the notify — listeners re-read ctx.barEdge / ctx.barSize.
+                liveEdge = cfg.edge;
+                liveSize = cfg.size;
+                host.notifyBarChanged(); // docks re-orient + re-scale their icon stacks
             }
             // Reset the inset to the new along-axis (clear all 4 first so a flipped edge
             // is clean).
