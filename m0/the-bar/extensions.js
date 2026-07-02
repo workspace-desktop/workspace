@@ -94,6 +94,20 @@ export class ExtensionHost {
         // after its dynamic import resolves). bar.js wires the in-bar editor's marker
         // re-sync here. Throws are contained — a chrome hiccup must never break a load.
         this.onContentChanged = null;
+        // Extensions that asked to hear about edge flips (ctx.onBarEdgeChanged) — a
+        // dock re-orients its icon stack when the bar moves to a side edge.
+        this._edgeListeners = new Set();
+    }
+
+    // bar.js calls this from its surface reconcile when the EDGE actually changed.
+    notifyEdgeChanged() {
+        for (const cb of [...this._edgeListeners]) {
+            try {
+                cb(this._getBarEdge());
+            } catch (e) {
+                logError(e, '[bar/host] onBarEdgeChanged listener threw');
+            }
+        }
     }
 
     _notifyContentChanged() {
@@ -692,7 +706,8 @@ export class ExtensionHost {
         const timeouts = new Set();
         const handlers = []; // { obj, id }
         const subs = []; // { proxy, id }
-        const wsCbs = []; // guarded callbacks added to this._wsListeners
+        const wsCbs = [];
+        const edgeCbs = []; // guarded callbacks added to this._edgeListeners
         const cleanups = []; // arbitrary teardown fns (LIFO)
         const getBarEdge = this._getBarEdge; // captured for the barEdge getter (a getter's `this` is the ctx)
 
@@ -771,6 +786,15 @@ export class ExtensionHost {
             },
             onCleanup: (fn) => cleanups.push(fn),
 
+            // Hear about bar edge flips (top/bottom <-> left/right), so orientation-
+            // aware widgets (docks) can re-lay themselves out. cb receives the new
+            // edge; auto-unsubscribed on teardown like every other ctx registration.
+            onBarEdgeChanged: (cb) => {
+                const g = guard(uuid, cb);
+                edgeCbs.push(g);
+                this._edgeListeners.add(g);
+            },
+
             // Whether another extension is currently mounted on this bar — for soft
             // integrations (the taskbar hides "Pin <app>" when the pinned dock is off).
             extensionEnabled: (otherUuid) => this._exts.has(otherUuid),
@@ -800,6 +824,8 @@ export class ExtensionHost {
                 subs.length = 0;
                 for (const g of wsCbs) this._wsListeners.delete(g);
                 wsCbs.length = 0;
+                for (const g of edgeCbs) this._edgeListeners.delete(g);
+                edgeCbs.length = 0;
                 for (let i = cleanups.length - 1; i >= 0; i--) {
                     try {
                         cleanups[i]();

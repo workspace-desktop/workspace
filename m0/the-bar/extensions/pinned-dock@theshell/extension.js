@@ -23,15 +23,42 @@ export function enable(ctx) {
         const css = new Gtk.CssProvider();
         css.load_from_string(
             '.taskbar-item { padding: 2px; min-width: 28px; min-height: 28px; }' +
-                '.taskbar-active { border-bottom: 2px solid rgba(80,110,255,0.95); border-radius: 0; }'
+                '.taskbar-active { border-bottom: 2px solid rgba(80,110,255,0.95); border-radius: 0; }' +
+                '.taskbar-active-v { border-left: 2px solid rgba(80,110,255,0.95); border-radius: 0; }'
         );
         Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
 
     const box = new Gtk.Box({ spacing: 2 });
     let pins = [];
+    let rendered = []; // pins in on-screen order (reverse flips it) — hit tests index this
 
     const pinsPath = GLib.build_filenamev([ctx.dataDir, 'pins.json']);
+    const settingsPath = GLib.build_filenamev([ctx.dataDir, 'settings.json']);
+
+    // Dock-wide layout settings. `reverse` flips flow along the bar's axis: bottom-up
+    // on a vertical bar, right-to-left on a horizontal one. NOTE: dataDir is per
+    // extension, not per bar — two pinned docks on different bars share the flag.
+    let settings = { reverse: false };
+    const readSettings = () => {
+        try {
+            const [ok, bytes] = GLib.file_get_contents(settingsPath);
+            const parsed = ok ? JSON.parse(new TextDecoder().decode(bytes)) : null;
+            settings = { reverse: parsed?.reverse === true };
+        } catch (e) {
+            settings = { reverse: false }; // missing/corrupt -> defaults, never a crash
+        }
+    };
+    const writeSettings = () => {
+        try {
+            GLib.file_set_contents(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
+        } catch (e) {
+            ctx.logError(e, 'pinned-dock: could not write settings.json');
+        }
+    };
+    readSettings();
+
+    const vertical = () => ctx.barEdge === 'left' || ctx.barEdge === 'right';
 
     const readPins = () => {
         try {
@@ -118,8 +145,10 @@ export function enable(ctx) {
     };
 
     const render = () => {
+        box.set_orientation(vertical() ? Gtk.Orientation.VERTICAL : Gtk.Orientation.HORIZONTAL);
         for (let c = box.get_first_child(); c; c = box.get_first_child()) box.remove(c);
-        for (const p of pins) {
+        rendered = settings.reverse ? [...pins].reverse() : pins;
+        for (const p of rendered) {
             const btn = new Gtk.Button();
             btn.add_css_class('flat');
             btn.add_css_class('taskbar-item'); // same square metrics as the taskbar
@@ -147,7 +176,9 @@ export function enable(ctx) {
         );
         let debounce = 0;
         ctx.connect(monitor, 'changed', (_m, f) => {
-            if (!f || f.get_basename() !== 'pins.json') return;
+            const base = f && f.get_basename();
+            if (base !== 'pins.json' && base !== 'settings.json') return;
+            if (base === 'settings.json') readSettings();
             if (debounce) GLib.source_remove(debounce);
             debounce = ctx.timeoutAdd(150, () => {
                 debounce = 0;
@@ -160,11 +191,17 @@ export function enable(ctx) {
         ctx.logError(e, 'pinned-dock: could not watch pins.json (pin adds need a reload)');
     }
 
-    const pinAt = (x) => {
+    // Which pin sits at the click, along the bar's MAIN axis (y on a vertical bar) —
+    // indexed into `rendered`, the on-screen order.
+    const pinAt = (x, y) => {
+        const vert = vertical();
+        const p = vert ? y : x;
         let i = 0;
         for (let c = box.get_first_child(); c; c = c.get_next_sibling()) {
             const [ok, b] = c.compute_bounds(box);
-            if (ok && x >= b.get_x() && x <= b.get_x() + b.get_width()) return pins[i];
+            const lo = ok ? (vert ? b.get_y() : b.get_x()) : 0;
+            const len = ok ? (vert ? b.get_height() : b.get_width()) : 0;
+            if (ok && p >= lo && p <= lo + len) return rendered[i];
             i += 1;
         }
         return null;
@@ -191,10 +228,25 @@ export function enable(ctx) {
         }
     };
 
+    // Icons re-stack when the bar moves to/from a side edge.
+    ctx.onBarEdgeChanged(() => render());
+
+    // Flow toggle: normal follows the bar (top-down / left-to-right), reverse anchors
+    // the other way (bottom-up / right-to-left) — Ubuntu-dock top-down is a left bar
+    // with normal flow.
+    const directionEntry = () => ({
+        label: settings.reverse ? 'Direction: normal' : 'Direction: reverse',
+        activate: () => {
+            settings.reverse = !settings.reverse;
+            writeSettings();
+            render();
+        },
+    });
+
     return {
         widget: box,
-        contextMenu: (x) => {
-            const p = pinAt(typeof x === 'number' ? x : -1);
+        contextMenu: (x, y) => {
+            const p = pinAt(typeof x === 'number' ? x : -1, typeof y === 'number' ? y : -1);
             if (p) {
                 return [
                     { label: `Open ${nameOf(p)}`, activate: () => launch(p) },
@@ -206,9 +258,10 @@ export function enable(ctx) {
                             render();
                         },
                     },
+                    directionEntry(),
                 ];
             }
-            return [{ label: 'Pin a file…', activate: () => pickFile() }];
+            return [{ label: 'Pin a file…', activate: () => pickFile() }, directionEntry()];
         },
     };
 }

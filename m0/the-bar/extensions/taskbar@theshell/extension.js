@@ -46,13 +46,68 @@ export function enable(ctx) {
         const css = new Gtk.CssProvider();
         css.load_from_string(
             '.taskbar-item { padding: 2px; min-width: 28px; min-height: 28px; }' +
-                '.taskbar-active { border-bottom: 2px solid rgba(80,110,255,0.95); border-radius: 0; }'
+                '.taskbar-active { border-bottom: 2px solid rgba(80,110,255,0.95); border-radius: 0; }' +
+                '.taskbar-active-v { border-left: 2px solid rgba(80,110,255,0.95); border-radius: 0; }'
         );
         Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
 
     const box = new Gtk.Box({ spacing: 2 });
-    let wins = []; // last Windows1 snapshot, in list order == box child order
+    let wins = []; // last Windows1 snapshot
+    let rendered = []; // wins in on-screen order (reverse flips it) — hit tests index this
+
+    const settingsPath = GLib.build_filenamev([ctx.dataDir, 'settings.json']);
+
+    // Dock-wide layout settings. `reverse` flips flow along the bar's axis: bottom-up
+    // on a vertical bar, right-to-left on a horizontal one. NOTE: dataDir is per
+    // extension, not per bar — two taskbars on different bars share the flag.
+    let settings = { reverse: false };
+    try {
+        const [ok, bytes] = GLib.file_get_contents(settingsPath);
+        const parsed = ok ? JSON.parse(new TextDecoder().decode(bytes)) : null;
+        settings = { reverse: parsed?.reverse === true };
+    } catch (e) {
+        // missing/corrupt -> defaults
+    }
+    const writeSettings = () => {
+        try {
+            GLib.file_set_contents(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
+        } catch (e) {
+            ctx.logError(e, 'taskbar: could not write settings.json');
+        }
+    };
+
+    const vertical = () => ctx.barEdge === 'left' || ctx.barEdge === 'right';
+
+    // The flag is shared across instances (same dataDir); watch the file so a flip
+    // made on another bar's taskbar applies here too. render is assigned below —
+    // the monitor only fires from the main loop, never during this setup.
+    try {
+        const monitor = Gio.File.new_for_path(ctx.dataDir).monitor_directory(
+            Gio.FileMonitorFlags.WATCH_MOVES,
+            null
+        );
+        let debounce = 0;
+        ctx.connect(monitor, 'changed', (_m, f) => {
+            if (!f || f.get_basename() !== 'settings.json') return;
+            if (debounce) GLib.source_remove(debounce);
+            debounce = ctx.timeoutAdd(150, () => {
+                debounce = 0;
+                try {
+                    const [ok, bytes] = GLib.file_get_contents(settingsPath);
+                    const parsed = ok ? JSON.parse(new TextDecoder().decode(bytes)) : null;
+                    settings = { reverse: parsed?.reverse === true };
+                } catch (e) {
+                    settings = { reverse: false };
+                }
+                render();
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+        ctx.onCleanup(() => monitor.cancel());
+    } catch (e) {
+        ctx.logError(e, 'taskbar: could not watch settings.json (direction flips need a reload)');
+    }
 
     const WindowsProxy = Gio.DBusProxy.makeProxyWrapper(WINDOWS_IFACE);
     const proxy = WindowsProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Windows');
@@ -70,12 +125,17 @@ export function enable(ctx) {
     };
 
     const render = () => {
+        const vert = vertical();
+        box.set_orientation(vert ? Gtk.Orientation.VERTICAL : Gtk.Orientation.HORIZONTAL);
         for (let c = box.get_first_child(); c; c = box.get_first_child()) box.remove(c);
-        for (const w of wins) {
+        rendered = settings.reverse ? [...wins].reverse() : wins;
+        for (const w of rendered) {
             const btn = new Gtk.Button();
             btn.add_css_class('flat');
             btn.add_css_class('taskbar-item');
-            if (w.focused) btn.add_css_class('taskbar-active');
+            // The accent marker hugs the window edge: underline on a horizontal bar,
+            // side bar on a vertical one.
+            if (w.focused) btn.add_css_class(vert ? 'taskbar-active-v' : 'taskbar-active');
             const img = Gtk.Image.new_from_gicon(iconFor(w.app_id));
             img.set_pixel_size(24);
             btn.set_child(img);
@@ -153,23 +213,40 @@ export function enable(ctx) {
         }
     };
 
-    // Which window icon sits at extension-local x (the bar's context-menu router hands
-    // us click coordinates in our widget's space).
-    const windowAt = (x) => {
+    // Which window icon sits at the click (extension-local coords from the bar's
+    // context-menu router), along the bar's MAIN axis — indexed into `rendered`,
+    // the on-screen order.
+    const windowAt = (x, y) => {
+        const vert = vertical();
+        const p = vert ? y : x;
         let i = 0;
         for (let c = box.get_first_child(); c; c = c.get_next_sibling()) {
             const [ok, b] = c.compute_bounds(box);
-            if (ok && x >= b.get_x() && x <= b.get_x() + b.get_width()) return wins[i];
+            const lo = ok ? (vert ? b.get_y() : b.get_x()) : 0;
+            const len = ok ? (vert ? b.get_height() : b.get_width()) : 0;
+            if (ok && p >= lo && p <= lo + len) return rendered[i];
             i += 1;
         }
         return null;
     };
 
+    // Icons re-stack when the bar moves to/from a side edge.
+    ctx.onBarEdgeChanged(() => render());
+
+    const directionEntry = () => ({
+        label: settings.reverse ? 'Direction: normal' : 'Direction: reverse',
+        activate: () => {
+            settings.reverse = !settings.reverse;
+            writeSettings();
+            render();
+        },
+    });
+
     return {
         widget: box,
-        contextMenu: (x) => {
-            const w = windowAt(typeof x === 'number' ? x : -1);
-            if (!w) return [];
+        contextMenu: (x, y) => {
+            const w = windowAt(typeof x === 'number' ? x : -1, typeof y === 'number' ? y : -1);
+            if (!w) return [directionEntry()];
             const entries = [];
             if (w.app_id && ctx.extensionEnabled && ctx.extensionEnabled(PINS_UUID)) {
                 // Human name over raw reverse-DNS app_id where a .desktop provides one.
@@ -184,6 +261,7 @@ export function enable(ctx) {
                         if (err) ctx.logError(err, 'taskbar: Close failed');
                     }),
             });
+            entries.push(directionEntry());
             return entries;
         },
     };
