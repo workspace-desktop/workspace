@@ -12,6 +12,7 @@
 //! - [`input`]    — keyboard/pointer routing.
 //! - [`layout`]   — per-workspace window-placement policy over the `Space`.
 //! - [`overview`] — the GNOME-style overview (shrunken scene + workspace strip).
+//! - [`windows`] — the Windows1 toplevel snapshot + focus/close by id.
 //! - [`winit`]    — the nested winit backend and render loop.
 //! - [`bus`]      — the `zbus` <-> `calloop` Shell Bus bridge.
 
@@ -26,6 +27,7 @@ pub mod overview;
 pub mod state;
 pub mod text;
 pub mod udev;
+pub mod windows;
 pub mod winit;
 pub mod workspace;
 

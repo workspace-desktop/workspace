@@ -93,6 +93,10 @@ impl CompositorHandler for TheCore {
         // on commit and float it if it now qualifies (no-op for other layouts).
         self.maybe_autofloat(surface);
 
+        // Title/app_id changes arrive as commits: refresh the Windows1 snapshot
+        // (diff-guarded — no bus traffic unless something actually changed).
+        self.refresh_windows_snapshot();
+
         // A client committed new content => damage to paint. On-demand redraw:
         // no commit, no frame (the damage tracker may still find nothing and skip
         // the swap, e.g. a sync-subsurface-only commit).
@@ -140,6 +144,7 @@ impl XdgShellHandler for TheCore {
             "placing window in the non-exclusive zone"
         );
         self.with_layout(|layout, space, area| layout.map_new(space, area, window));
+        self.refresh_windows_snapshot(); // a window appeared (Windows1)
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {

@@ -317,6 +317,8 @@ impl TheCore {
                                 data.state.queue_redraw();
                             }
                         }
+                        DbusCmd::FocusWindow(id) => data.state.focus_window_by_id(id),
+                        DbusCmd::CloseWindow(id) => data.state.close_window_by_id(id),
                         DbusCmd::Quit => {
                             // Marshal only: flag the request and stop the loop. run() reads the
                             // flag after the loop returns and exits with the shutdown code.
@@ -368,6 +370,8 @@ impl TheCore {
                         BusSignal::OverviewChanged { state, progress } => {
                             bus::emit_overview_changed(&conn, state, progress)
                         }
+                        BusSignal::WindowsChanged => bus::emit_windows_changed(&conn),
+                        BusSignal::FocusChanged(id) => bus::emit_focus_changed(&conn, id),
                     };
                     if let Err(e) = res {
                         tracing::warn!(error = %e, ?sig, "failed to emit a bus signal");
