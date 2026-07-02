@@ -100,6 +100,12 @@ Handed fresh to `enable()` on every (re)load:
   `ctx.timeoutAdd(ms, cb)`, `ctx.timeoutAddSeconds(s, cb)`, `ctx.connect(obj, sig, cb)`,
   `ctx.subscribeSignal(proxy, name, cb)`, `ctx.onCleanup(fn)`.
 - **Logging:** `ctx.log(...)`, `ctx.logError(e, msg)` (prefixed with your uuid).
+- **Bar geometry:** `ctx.barEdge` — the bar's CURRENT edge (`'top'|'bottom'|'left'|'right'`),
+  a live getter that tracks editor previews too. `ctx.onBarEdgeChanged(cb)` — called with the
+  new edge whenever it changes (auto-unsubscribed on teardown); orientation-aware widgets
+  (docks) re-lay themselves out from it.
+- **Soft integrations:** `ctx.extensionEnabled(uuid)` — whether another extension is mounted
+  on this bar (the taskbar hides "Pin <app>" when the pinned dock is off).
 - `ctx.uuid`, `ctx.dataDir` (a per-extension state dir).
 
 **Rule:** acquire timers / signal handlers / subscriptions through `ctx`, not directly.

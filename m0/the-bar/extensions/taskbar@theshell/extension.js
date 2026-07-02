@@ -133,6 +133,10 @@ export function enable(ctx) {
             const btn = new Gtk.Button();
             btn.add_css_class('flat');
             btn.add_css_class('taskbar-item');
+            // Stay square: the slot box stretches children across the bar's thickness,
+            // which turns icons into wide rows on a thick dock.
+            btn.set_halign(Gtk.Align.CENTER);
+            btn.set_valign(Gtk.Align.CENTER);
             // The accent marker hugs the window edge: underline on a horizontal bar,
             // side bar on a vertical one.
             if (w.focused) btn.add_css_class(vert ? 'taskbar-active-v' : 'taskbar-active');

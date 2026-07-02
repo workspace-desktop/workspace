@@ -152,6 +152,10 @@ export function enable(ctx) {
             const btn = new Gtk.Button();
             btn.add_css_class('flat');
             btn.add_css_class('taskbar-item'); // same square metrics as the taskbar
+            // Stay square: the slot box stretches children across the bar's thickness,
+            // which turns icons into wide rows on a thick dock.
+            btn.set_halign(Gtk.Align.CENTER);
+            btn.set_valign(Gtk.Align.CENTER);
             const img = Gtk.Image.new_from_gicon(iconOf(p));
             img.set_pixel_size(24);
             btn.set_child(img);

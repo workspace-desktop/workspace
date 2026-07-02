@@ -27,7 +27,13 @@ export function enable(ctx) {
         }
     };
 
-    const btn = new Gtk.Button({ icon_name: 'view-app-grid-symbolic' });
+    // CENTER on both axes: the slot box would otherwise stretch the button across
+    // the bar's thickness (a wide row on a thick dock instead of a square).
+    const btn = new Gtk.Button({
+        icon_name: 'view-app-grid-symbolic',
+        halign: Gtk.Align.CENTER,
+        valign: Gtk.Align.CENTER,
+    });
     btn.add_css_class('flat');
     btn.add_css_class('taskbar-item'); // dock-square metrics when the dock CSS is present
     btn.set_tooltip_text('Applications');
