@@ -219,16 +219,26 @@ impl Core1 {
     /// and user-private, so a bus peer (e.g. a sandboxed app with session-bus access)
     /// can never point the compositor at an arbitrary file to overwrite. A dev/agent
     /// tool (the host compositor can't capture the nested session for us).
+    ///
+    /// FIRE-AND-FORGET: the reply is the path the file WILL land at, sent before the
+    /// render happens (the compositor thread must never block a bus reply). On a
+    /// failed render/encode/write the file simply never appears and the reason is in
+    /// the Core's log — poll for the file with a timeout.
     async fn screenshot(&self, name: &str) -> zbus::fdo::Result<String> {
         if name.is_empty() || name.contains('/') || name.contains("..") {
             return Err(zbus::fdo::Error::InvalidArgs(
                 "name must be a bare filename (no '/', no '..')".into(),
             ));
         }
+        let Some(path) = crate::screenshot::path_for(name) else {
+            return Err(zbus::fdo::Error::Failed(
+                "XDG_RUNTIME_DIR is unset; screenshots are unavailable".into(),
+            ));
+        };
         self.cmd_tx
             .send(DbusCmd::Screenshot(name.to_string()))
             .map_err(to_fdo)?;
-        Ok(crate::screenshot::path_for(name).display().to_string())
+        Ok(path.display().to_string())
     }
 
     /// Emitted once the Core's bus is up and serving.

@@ -328,11 +328,10 @@ impl TheCore {
                             // The bus validated the bare name; the path is always inside
                             // the shell's private screenshot dir. Clone the Rc out first
                             // so the hook can take &mut state.
-                            let path = crate::screenshot::path_for(&name);
-                            if let Some(hook) = data.state.winit_screenshot.clone() {
-                                hook(&mut data.state, &path);
-                            } else {
-                                tracing::warn!("Core1.Screenshot: no render backend hook (TTY/tests)");
+                            match (crate::screenshot::path_for(&name), data.state.winit_screenshot.clone()) {
+                                (Some(path), Some(hook)) => hook(&mut data.state, &path),
+                                (None, _) => tracing::warn!("Core1.Screenshot: XDG_RUNTIME_DIR unset"),
+                                (_, None) => tracing::warn!("Core1.Screenshot: no render backend hook (TTY/tests)"),
                             }
                         }
                         DbusCmd::FocusWindow(id) => data.state.focus_window_by_id(id),

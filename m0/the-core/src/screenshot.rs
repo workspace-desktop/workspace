@@ -25,23 +25,24 @@ use smithay::utils::{Buffer as BufferCoord, Rectangle, Size, Transform};
 use crate::state::TheCore;
 
 /// The FIXED, user-private screenshot directory: `$XDG_RUNTIME_DIR/theshell/screenshots`
-/// (0700 runtime dir; tmpfs, so writes can't stall on slow media either). Falls back to
-/// /tmp per-uid when the runtime dir is unset (dev shells).
-pub fn shots_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("theshell").join("screenshots")
+/// (0700 runtime dir; tmpfs, so writes can't stall on slow media either). `None` when
+/// the runtime dir is unset — deliberately NO /tmp fallback: /tmp is world-writable
+/// and shared, so another local user could pre-own the path and break the privacy
+/// guarantee. Screenshots are simply unavailable in such environments.
+pub fn shots_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|d| PathBuf::from(d).join("theshell").join("screenshots"))
 }
 
-/// The full path a sanitized `name` lands at (".png" appended when missing).
-pub fn path_for(name: &str) -> PathBuf {
+/// The full path a sanitized `name` lands at (".png" appended when missing); `None`
+/// when [`shots_dir`] is unavailable.
+pub fn path_for(name: &str) -> Option<PathBuf> {
     let file = if name.ends_with(".png") {
         name.to_string()
     } else {
         format!("{name}.png")
     };
-    shots_dir().join(file)
+    shots_dir().map(|d| d.join(file))
 }
 
 /// Render the current scene into an offscreen buffer and write `path` as PNG.
@@ -141,29 +142,45 @@ fn write_png(bytes: &[u8], size: Size<i32, BufferCoord>, path: &Path) {
             rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
         }
     }
-    let path = path.to_path_buf();
-    let spawned = std::thread::Builder::new()
-        .name("the-core-screenshot".into())
-        .spawn(move || {
-            if let Some(dir) = path.parent() {
-                if let Err(e) = std::fs::create_dir_all(dir) {
-                    tracing::warn!(error = %e, ?dir, "screenshot: cannot create directory");
-                    return;
+    // ONE dedicated writer thread with a small bounded queue: a bus peer flooding
+    // Screenshot can neither spawn unbounded threads nor pile up frame-sized buffers —
+    // excess requests drop with a warn (each holds a full RGBA frame).
+    static WRITER: std::sync::OnceLock<std::sync::mpsc::SyncSender<(Vec<u8>, usize, usize, PathBuf)>> =
+        std::sync::OnceLock::new();
+    let tx = WRITER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize, usize, PathBuf)>(2);
+        let spawned = std::thread::Builder::new()
+            .name("the-core-screenshot".into())
+            .spawn(move || {
+                while let Ok((rgba, w, h, path)) = rx.recv() {
+                    if let Some(dir) = path.parent() {
+                        if let Err(e) = std::fs::create_dir_all(dir) {
+                            tracing::warn!(error = %e, ?dir, "screenshot: cannot create directory");
+                            continue;
+                        }
+                    }
+                    let Some(int_size) = resvg::tiny_skia::IntSize::from_wh(w as u32, h as u32)
+                    else {
+                        continue; // guarded non-zero by the caller
+                    };
+                    let Some(pixmap) = resvg::tiny_skia::Pixmap::from_vec(rgba, int_size) else {
+                        tracing::warn!("screenshot: pixmap construction failed");
+                        continue;
+                    };
+                    match pixmap.save_png(&path) {
+                        Ok(()) => tracing::info!(?path, "screenshot written"),
+                        Err(e) => {
+                            tracing::warn!(error = %e, ?path, "screenshot: PNG write failed")
+                        }
+                    }
                 }
-            }
-            let Some(int_size) = resvg::tiny_skia::IntSize::from_wh(w as u32, h as u32) else {
-                return; // guarded non-zero by the caller
-            };
-            let Some(pixmap) = resvg::tiny_skia::Pixmap::from_vec(rgba, int_size) else {
-                tracing::warn!("screenshot: pixmap construction failed");
-                return;
-            };
-            match pixmap.save_png(&path) {
-                Ok(()) => tracing::info!(?path, "screenshot written"),
-                Err(e) => tracing::warn!(error = %e, ?path, "screenshot: PNG write failed"),
-            }
-        });
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "screenshot: writer thread failed to spawn");
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "screenshot: writer thread failed to spawn");
+        }
+        tx
+    });
+    if tx.try_send((rgba, w, h, path.to_path_buf())).is_err() {
+        tracing::warn!(?path, "screenshot: writer queue full/closed; request dropped");
     }
 }
