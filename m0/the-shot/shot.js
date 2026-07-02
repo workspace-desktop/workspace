@@ -74,6 +74,7 @@ function show() {
     refreshWindows(() => refreshUi());
     visible = true;
     win.set_opacity(1);
+    win.set_sensitive(true);
     win.set_visible(true);
     win.present();
 }
@@ -134,7 +135,10 @@ function copyToClipboard(path) {
         const [, data] = GLib.file_get_contents(path);
         const clipboard = Gdk.Display.get_default()?.get_clipboard();
         if (!clipboard) return;
-        clipboard.set_content(Gdk.ContentProvider.new_for_bytes('image/png', GLib.Bytes.new(data)));
+        const ok = clipboard.set_content(
+            Gdk.ContentProvider.new_for_bytes('image/png', GLib.Bytes.new(data))
+        );
+        if (!ok) log('the-shot: could not claim the clipboard (set_content returned false)');
     } catch (e) {
         logError(e, 'the-shot: could not copy to the clipboard');
     }
