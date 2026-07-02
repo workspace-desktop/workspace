@@ -176,6 +176,10 @@ export function resolveBar(rb) {
 
     bar.name = typeof bar.name === 'string' ? bar.name : bar.id;
     bar.enabled = bar.enabled !== false;
+    // autoMount (default true): discovered extensions mount even without an items[]
+    // entry — today's single-bar behaviour. false = OPT-IN only (a fresh dock starts
+    // empty; "+ Add extension" / the in-bar picker populate it).
+    bar.autoMount = bar.autoMount !== false;
     bar.edge = EDGES.includes(bar.edge) ? bar.edge : 'top';
     bar.align = ALIGNS.includes(bar.align) ? bar.align : 'center';
     bar.layer = LAYERS.includes(bar.layer) ? bar.layer : 'top';

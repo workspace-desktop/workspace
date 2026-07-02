@@ -73,6 +73,12 @@ export class ExtensionHost {
         this._wsListeners = new Set();
         this._rootMonitors = [];
         this._spacers = []; // [{widget, slot}] — config-only empty flex/space items
+        // Whether UNLISTED extensions auto-mount (bar config `autoMount`; default true).
+        // false = opt-in bars (docks): only explicit items[] entries mount.
+        this._autoMount = true;
+        // uuids whose MANIFEST opts out of auto-mounting (`"auto-mount": false`) — e.g.
+        // the dock pair, which belongs on a purpose-built dock bar, not every bar.
+        this._optIn = new Set();
         // Per-uuid PLACEMENT OVERRIDE from the config items[]. An extension NOT in this map
         // auto-mounts at its manifest position/order exactly as before (additive — an override
         // can never hide or displace an unlisted extension). uuid -> {slot|null, order|null, enabled}.
@@ -113,7 +119,9 @@ export class ExtensionHost {
         // *change*, so without a successful seed the switcher would be stuck showing
         // ws 0 (and setLayout would target it) until the user happened to switch.
         this._seedCurrentWs(0);
-        this._ws.connectSignal('ActiveChanged', (_p, _s, [id]) => this._setCurrentWs(id));
+        this._wsSignalId = this._ws.connectSignal('ActiveChanged', (_p, _s, [id]) =>
+            this._setCurrentWs(id)
+        );
 
         // Discover sequentially (BUILTIN fully, THEN USER) so a USER override resolves
         // deterministically against its built-in, then install the runtime watchers.
@@ -121,8 +129,41 @@ export class ExtensionHost {
     }
 
     async _discoverAll() {
+        if (this._disposed) return; // the bar was destroyed while discovery was queued
         for (const root of [BUILTIN_DIR, USER_DIR]) await this._discoverRoot(root);
+        if (this._disposed) return;
         for (const root of [BUILTIN_DIR, USER_DIR]) this._watchRoot(root);
+    }
+
+    // Tear the WHOLE host down — its bar is being destroyed (multi-bar reconcile).
+    // Frees every extension (their ctx-tracked timers/signals/monitors), the root
+    // watchers, pending debounces and the shared workspace subscription. Not
+    // restartable; in-flight async loads bail on the flag.
+    dispose() {
+        this._disposed = true;
+        for (const uuid of [...this._exts.keys()]) {
+            this._teardown(uuid, /*keepMonitor=*/ false);
+        }
+        for (const m of this._rootMonitors) {
+            try {
+                m.cancel();
+            } catch (e) {}
+        }
+        this._rootMonitors = [];
+        for (const id of this._pendingRootAdds.values()) GLib.source_remove(id);
+        this._pendingRootAdds.clear();
+        if (this._seedRetry) {
+            GLib.source_remove(this._seedRetry);
+            this._seedRetry = 0;
+        }
+        if (this._wsSignalId) {
+            try {
+                this._ws.disconnectSignal(this._wsSignalId);
+            } catch (e) {}
+            this._wsSignalId = 0;
+        }
+        this._wsListeners.clear();
+        this.onContentChanged = null;
     }
 
     _setCurrentWs(id) {
@@ -134,9 +175,11 @@ export class ExtensionHost {
     // isn't reachable yet (bounded so a permanently-down Core doesn't retry forever).
     _seedCurrentWs(attempt) {
         this._core.GetSnapshotRemote((res, err) => {
+            if (this._disposed) return; // the bar died while the call was in flight
             if (err) {
                 if (attempt < 20) {
-                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+                    this._seedRetry = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+                        this._seedRetry = 0;
                         this._seedCurrentWs(attempt + 1);
                         return GLib.SOURCE_REMOVE;
                     });
@@ -201,6 +244,10 @@ export class ExtensionHost {
                 `manifest: needs bar API v${m['api-version']}, this bar is v${BAR_API_VERSION}`
             );
         m.order = Number.isInteger(m.order) ? m.order : 0;
+        // `"auto-mount": false` = the extension mounts only when explicitly placed in a
+        // bar's items[] (never as an unlisted auto-mount, regardless of the bar's own
+        // autoMount setting).
+        m.autoMount = m['auto-mount'] !== false;
         return m;
     }
 
@@ -245,6 +292,7 @@ export class ExtensionHost {
     // --- load / reload (atomic staged: import + validate NEW before tearing down OLD)
 
     async _loadExtension(dir) {
+        if (this._disposed) return; // host torn down while this load was in flight
         const manifest = this._readManifest(dir); // throws on bad/incompatible manifest
         const uuid = manifest.uuid;
 
@@ -270,10 +318,16 @@ export class ExtensionHost {
             this._names.set(uuid, manifest.name); // survives teardown for the palette
         }
 
-        // Hidden by an override (enabled:false) → never import its code. If it's currently loaded
-        // (a live hide), tear it down. This is the tombstone path: the item stays in items[].
+        if (!manifest.autoMount) this._optIn.add(uuid);
+        else this._optIn.delete(uuid); // a manifest flipped back to auto-mount unblocks on reload
+
+        // Hidden by an override (enabled:false) — or UNLISTED on an opt-in bar
+        // (autoMount:false) or with an opt-in MANIFEST — → never import its code. If
+        // it's currently loaded (a live hide), tear it down. knownDirs/names were
+        // recorded above, so the editor palette still offers it for adding.
         const placement = this._placement.get(uuid);
-        if (placement && placement.enabled === false) {
+        const unlistedBlocked = !placement && (!this._autoMount || !manifest.autoMount);
+        if ((placement && placement.enabled === false) || unlistedBlocked) {
             if (this._exts.has(uuid)) this._teardown(uuid, /*keepMonitor=*/ false);
             return;
         }
@@ -313,8 +367,12 @@ export class ExtensionHost {
         // bail only saw the old map). Re-check now: if it's hidden, discard the fresh instance and
         // tear down any copy a racing hide left mounted — keeping the enabled gate symmetric with
         // the slot/order reads below (both honor the map as of resume time).
+        if (this._disposed) {
+            ctx._dispose(); // the bar is gone; free what the half-built instance took
+            return;
+        }
         const nowP = this._placement.get(uuid);
-        if (nowP && nowP.enabled === false) {
+        if ((nowP && nowP.enabled === false) || (!nowP && (!this._autoMount || !manifest.autoMount))) {
             ctx._dispose();
             if (this._exts.has(uuid)) this._teardown(uuid, /*keepMonitor=*/ false);
             return;
@@ -359,7 +417,8 @@ export class ExtensionHost {
 
     // Re-apply the full extension placement from items[]. Idempotent; safe before start() (empty
     // maps → no-op). Spacers are handled separately by setSpacers (bar.js calls both).
-    applyPlacement(items) {
+    applyPlacement(items, autoMount = true) {
+        this._autoMount = autoMount !== false;
         const next = new Map();
         if (Array.isArray(items)) {
             for (const it of items) {
@@ -385,7 +444,8 @@ export class ExtensionHost {
     // Bring one extension into line with its override: mount/move/hide/re-enable as needed.
     _reconcilePlacement(uuid) {
         const p = this._placement.get(uuid);
-        const wantEnabled = p ? p.enabled : true; // UNLISTED → auto-mount (additive)
+        // UNLISTED → per-bar autoMount, minus manifest opt-outs.
+        const wantEnabled = p ? p.enabled : this._autoMount && !this._optIn.has(uuid);
         const loaded = this._exts.get(uuid);
         if (!wantEnabled) {
             if (loaded) this._teardown(uuid, /*keepMonitor=*/ false);
@@ -443,7 +503,12 @@ export class ExtensionHost {
                 uuid,
                 name: (e && e.manifest.name) || this._names.get(uuid) || uuid,
                 mounted: this._exts.has(uuid),
-                enabled: p ? p.enabled : true,
+                // An unlisted extension that doesn't auto-mount here (opt-in bar, or
+                // opt-in manifest) reads as NOT on the bar, so the "+ Add extension"
+                // palette offers it.
+                enabled: p
+                    ? p.enabled
+                    : (this._autoMount && !this._optIn.has(uuid)) || this._exts.has(uuid),
                 manifestSlot: e ? e.manifest.position : null,
                 currentSlot: (e && e.mountedSlot) || (p && p.slot) || (e && e.manifest.position) || 'start',
                 currentOrder: (e && (e.widget._barOrder ?? null)) ?? (p && p.order) ?? (e && e.manifest.order) ?? 0,

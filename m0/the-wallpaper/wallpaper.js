@@ -384,9 +384,54 @@ function buildOne(wp, theme, mode, monitor, connector) {
     // Pass the settings path only if it exists, so a missing settings.js greys the item out
     // instead of offering a click that silently fails.
     const settings = GLib.file_test(SETTINGS_PATH, GLib.FileTest.EXISTS) ? SETTINGS_PATH : null;
-    attachDesktopMenu(child, settings);
+    attachDesktopMenu(child, settings, appendBar);
     win.present();
     _windows.push(win);
+}
+
+// Append a new (empty, opt-in) bar on `edge` to the USER config — the-bar's watcher
+// builds it live and the user populates it via its editor ("+ Add extension" / the "+"
+// gaps). Writes the same target as the bar's editor: $THESHELL_CONFIG or the XDG user
+// config, seeded from the resolved config on first write. Never throws.
+function appendBar(edge) {
+    const target =
+        GLib.getenv('THESHELL_CONFIG') ||
+        GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
+    try {
+        if (!GLib.file_test(target, GLib.FileTest.EXISTS)) {
+            GLib.mkdir_with_parents(GLib.path_get_dirname(target), 0o755);
+            const src = resolveConfigPath();
+            let json = '{\n  "version": 1,\n  "bars": []\n}\n';
+            if (src && src !== target) {
+                const [ok, bytes] = GLib.file_get_contents(src);
+                if (ok) json = new TextDecoder().decode(bytes);
+            }
+            GLib.file_set_contents(target, json);
+        }
+        const [ok, bytes] = GLib.file_get_contents(target);
+        if (!ok) throw new Error(`cannot read ${target}`);
+        const raw = JSON.parse(new TextDecoder().decode(bytes));
+        if (typeof raw !== 'object' || raw === null) throw new Error('config is not an object');
+        if (raw.bars === undefined) raw.bars = [];
+        // A PRESENT-but-malformed bars[] means a corrupt config: bail loudly rather
+        // than silently replacing the user's bars with just the new one.
+        if (!Array.isArray(raw.bars)) throw new Error('config.bars is not an array');
+        let id = `bar-${edge}`;
+        for (let n = 2; raw.bars.some((b) => b && b.id === id); n += 1) id = `bar-${edge}-${n}`;
+        raw.bars.push({
+            id,
+            name: `Bar (${edge})`,
+            enabled: true,
+            mode: 'dock',
+            edge,
+            autoMount: false, // starts EMPTY — populate via the bar's editor
+            items: [],
+        });
+        GLib.file_set_contents(target, `${JSON.stringify(raw, null, 2)}\n`);
+        log(`the-wallpaper: added '${id}' (${edge}) to ${target}`);
+    } catch (e) {
+        logError(e, 'the-wallpaper: could not add a new bar');
+    }
 }
 
 // Watch the config file (debounced; handles atomic temp+rename saves). Module-level ref so

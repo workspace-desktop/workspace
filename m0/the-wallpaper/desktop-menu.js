@@ -7,9 +7,15 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import Gio from 'gi://Gio';
 
+// How close to a screen edge (px) a right-click must land for the menu to offer
+// creating a bar on that edge.
+const EDGE_ZONE = 64;
+
 // Attach a right-click menu to a wallpaper surface widget. `settingsPath` is the absolute
 // path to settings.js (launched detached for "Edit Wallpaper…"); null disables that item.
-export function attachDesktopMenu(widget, settingsPath) {
+// `onNewBar(edge)` (optional) appends a new bar to the shell config — the menu offers it
+// when the click lands within EDGE_ZONE of a screen edge ("New bar here").
+export function attachDesktopMenu(widget, settingsPath, onNewBar = null) {
     const popover = new Gtk.Popover({ has_arrow: false });
     popover.set_parent(widget);
 
@@ -58,10 +64,48 @@ export function attachDesktopMenu(widget, settingsPath) {
         })
     );
 
+    // "New bar on <edge>" — present only when the click lands near an edge; rebuilt
+    // per open (the label names the edge under the cursor). The wallpaper fills the
+    // output, so widget coordinates ARE screen coordinates.
+    let newBarSep = null;
+    let newBarBtn = null;
+    if (onNewBar) {
+        newBarSep = sep();
+        newBarBtn = item('New bar here', {});
+        box.append(newBarSep);
+        box.append(newBarBtn);
+    }
+    const edgeAt = (x, y) => {
+        const w = widget.get_width();
+        const h = widget.get_height();
+        if (w <= 0 || h <= 0) return null;
+        // Nearest edge wins inside a corner overlap.
+        const d = [
+            ['left', x],
+            ['right', w - x],
+            ['top', y],
+            ['bottom', h - y],
+        ].sort((a, b) => a[1] - b[1])[0];
+        return d[1] <= EDGE_ZONE ? d[0] : null;
+    };
+
     popover.set_child(box);
 
     const click = new Gtk.GestureClick({ button: 3 }); // secondary
+    let clickEdge = null;
+    if (newBarBtn) {
+        newBarBtn.connect('clicked', () => {
+            popover.popdown();
+            if (clickEdge) onNewBar(clickEdge);
+        });
+    }
     click.connect('pressed', (_gesture, _nPress, x, y) => {
+        clickEdge = onNewBar ? edgeAt(x, y) : null;
+        if (newBarBtn) {
+            newBarSep.set_visible(!!clickEdge);
+            newBarBtn.set_visible(!!clickEdge);
+            if (clickEdge) newBarBtn.set_label(`New bar on the ${clickEdge}`);
+        }
         popover.set_pointing_to(new Gdk.Rectangle({ x, y, width: 1, height: 1 }));
         popover.popup();
     });

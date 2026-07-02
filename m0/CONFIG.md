@@ -105,6 +105,17 @@ A macOS-style dock = `mode:dock` + `edge:bottom`. The GNOME dash = `mode:dock` +
 
 Every item has a `type`, defaulting to `"extension"` (the shape above).
 
+**`autoMount`** (per bar, default `true`): whether discovered extensions mount on this
+bar WITHOUT an items[] entry. `false` = an opt-in bar (a purpose-built dock): only
+explicit, enabled items[] entries mount, and everything else waits in the editor's
+"+ Add extension" palette. (An extension can also opt ITSELF out of auto-mounting
+everywhere with `"auto-mount": false` in its manifest — see EXTENSIONS.md.)
+
+**Multiple bars:** every enabled `bars[]` entry is its own layer-shell surface, built,
+reconfigured and torn down LIVE as the config changes. Right-clicking the desktop near
+a screen edge offers **"New bar on the <edge>"**, which appends an empty opt-in dock
+there — populate it from its editor.
+
 **Extension items are ADDITIVE per-uuid overrides.** Every discovered extension auto-mounts at
 its manifest slot/order UNLESS an item overrides it — so an absent `items`, a partial `items`,
 or a spacer-only `items` never hides or moves an unlisted extension (an absent config reproduces
