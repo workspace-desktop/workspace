@@ -185,9 +185,14 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
 
         // Save commits; the left button discards a pending change, or just closes when clean
         // (so there's always a visible way out — the popover doesn't close on click-outside).
-        box.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL, margin_top: 4 }));
         const isDirty = dirty();
-        const footer = new Gtk.Box({ spacing: 6, homogeneous: true });
+        const footer = new Gtk.Box({
+            spacing: 6,
+            homogeneous: true,
+            margin_bottom: 10,
+            margin_start: 10,
+            margin_end: 10,
+        });
         const discardBtn = new Gtk.Button({ label: isDirty ? 'Discard' : 'Close' });
         const saveBtn = new Gtk.Button({ label: 'Save' });
         saveBtn.add_css_class('suggested-action');
@@ -196,9 +201,35 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
         saveBtn.connect('clicked', commit);
         footer.append(discardBtn);
         footer.append(saveBtn);
-        box.append(footer);
 
-        popover.set_child(box);
+        // The option list can outgrow the monitor (one row per extension + spacers); the
+        // compositor can slide a popup on-screen but not shrink it, so a too-tall popover
+        // used to clip whatever ended up past the edge — usually Save/Discard. Scroll the
+        // CONTENT, capped to the monitor, and keep the footer outside the scroller so the
+        // way out is always visible.
+        const scroller = new Gtk.ScrolledWindow({
+            hscrollbar_policy: Gtk.PolicyType.NEVER,
+            vscrollbar_policy: Gtk.PolicyType.AUTOMATIC,
+            propagate_natural_height: true,
+            propagate_natural_width: true,
+        });
+        scroller.set_max_content_height(maxContentHeight());
+        scroller.set_child(box);
+        const outer = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
+        outer.append(scroller);
+        outer.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL, margin_bottom: 4 }));
+        outer.append(footer);
+
+        popover.set_child(outer);
+    }
+
+    // Room for the scrollable content: the monitor minus the bar itself, the footer and the
+    // popover chrome. A conservative fallback when the monitor is unknown (not yet mapped).
+    function maxContentHeight() {
+        const g = monitorGeometry(barWidget);
+        const barSize = cur().size > 0 ? cur().size : 32;
+        const FOOTER_AND_CHROME = 120;
+        return Math.max(160, (g ? g.height : 800) - barSize - FOOTER_AND_CHROME);
     }
 
     // The thickness resize handle is shown in edit mode, EXCEPT on a free bar — free bars resize
