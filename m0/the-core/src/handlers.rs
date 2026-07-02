@@ -622,6 +622,14 @@ impl TheCore {
     /// On a layer surface commit, (re)arrange the output's layer map (honouring
     /// anchors + exclusive zones) and send the initial configure once. Mirrors
     /// anvil's `ensure_initial_configure` for layer surfaces.
+    ///
+    /// Before arranging, the map is forced into a canonical order (see
+    /// [`layer_arrange_rank`]): smithay's `arrange()` walks surfaces in MAPPING
+    /// order while the usable zone shrinks, so a zone-respecting dock that happened
+    /// to map before the top bar was placed against the still-empty screen and the
+    /// bar then overlapped it. Canonical order makes corners deterministic and
+    /// GNOME-like: top/bottom bars span the full edge, side docks tuck in between,
+    /// zone-respecting surfaces fit the remaining area.
     fn handle_layer_commit(&mut self, surface: &WlSurface) {
         let Some(output) = self
             .space
@@ -637,6 +645,33 @@ impl TheCore {
         };
 
         let mut map = layer_map_for_output(&output);
+        // Re-establish the canonical arrange order when it drifted (a surface mapped,
+        // or an edge/exclusivity edit changed its rank). Stable within a rank, so
+        // same-rank surfaces keep their mapping order. unmap/map each re-arrange
+        // internally, so churn is kept down two ways: the reorder only runs when the
+        // order is actually wrong (rare: a mapping or an edge edit), and the longest
+        // already-sorted PREFIX stays put — only the surfaces after it are remapped.
+        // All of it happens synchronously inside this commit handler, and arrange()
+        // only configures surfaces whose size actually changed.
+        let layers: Vec<LayerSurface> = map.layers().cloned().collect();
+        let ranks: Vec<u8> = layers.iter().map(layer_arrange_rank).collect();
+        if ranks.windows(2).any(|w| w[0] > w[1]) {
+            let mut order: Vec<(u8, LayerSurface)> = ranks.into_iter().zip(layers).collect();
+            order.sort_by_key(|(rank, _)| *rank); // sort_by_key is stable
+            let keep = map
+                .layers()
+                .zip(order.iter())
+                .take_while(|(current, (_, target))| *current == target)
+                .count();
+            for (_, layer) in &order[keep..] {
+                map.unmap_layer(layer);
+            }
+            for (_, layer) in &order[keep..] {
+                if let Err(err) = map.map_layer(layer) {
+                    tracing::warn!(?err, "layer re-order: remap failed");
+                }
+            }
+        }
         // Arrange before the initial configure so the client's requested size is
         // respected and the exclusive zone is accounted for. `arrange()` returns true
         // when the layer layout (and thus the exclusive/non-exclusive zones) actually
@@ -833,6 +868,47 @@ impl SeatHandler for TheCore {
 }
 
 delegate_seat!(TheCore);
+
+/// Arrange priority for a layer surface — the order smithay's `arrange()` must
+/// process surfaces in for exclusive zones to compose GNOME-like, mirroring the
+/// reservation arms in smithay's zone subtraction:
+///   0: reserves HEIGHT (a top/bottom bar) — claims the full edge first
+///   1: reserves WIDTH (a side dock) — tucks between the horizontal bars
+///   2: zone-respecting (`exclusive: 0`) — fits the remaining usable area
+///   3: zone-ignoring (`exclusive: -1`, free bars / overlays) — full screen
+fn layer_arrange_rank(layer: &LayerSurface) -> u8 {
+    use smithay::wayland::shell::wlr_layer::{Anchor, ExclusiveZone, LayerSurfaceCachedState};
+    let data = with_states(layer.wl_surface(), |states| {
+        *states.cached_state.get::<LayerSurfaceCachedState>().current()
+    });
+    match data.exclusive_zone {
+        // Which dimension a surface reserves is decided by arrange()'s match arms,
+        // tested in ITS order: the TOP+BOTTOM arm (reserves width) is checked before
+        // the LEFT+RIGHT arm (reserves height), then single-edge anchors. The rank
+        // then sorts height-reservers (0) ahead of width-reservers (1).
+        ExclusiveZone::Exclusive(_) => {
+            let a = data.anchor;
+            if a == Anchor::all() {
+                // arrange() has a zone-zeroing arm for all-edges anchors, but it is
+                // unreachable — the TOP+BOTTOM arm above it matches first — so an
+                // all-anchored surface really reserves width. Rank it with those.
+                1
+            } else if a.contains(Anchor::TOP) && a.contains(Anchor::BOTTOM) {
+                1 // reserves width (a side dock spanning full height)
+            } else if a.contains(Anchor::LEFT) && a.contains(Anchor::RIGHT) {
+                0 // reserves height (a top/bottom bar spanning full width)
+            } else if a.contains(Anchor::LEFT) || a.contains(Anchor::RIGHT) {
+                1
+            } else if a.contains(Anchor::TOP) || a.contains(Anchor::BOTTOM) {
+                0
+            } else {
+                2 // exclusive without anchors reserves nothing in arrange()
+            }
+        }
+        ExclusiveZone::Neutral => 2,
+        ExclusiveZone::DontCare => 3,
+    }
+}
 
 //
 // Data device (clipboard / DnD plumbing)
