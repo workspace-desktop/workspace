@@ -13,7 +13,21 @@
 // a file chooser.
 
 export function enable(ctx) {
-    const { Gtk, Gio, GLib } = ctx;
+    const { Gtk, Gdk, Gio, GLib } = ctx;
+
+    // The square-icon metrics are shared dock chrome; whichever dock-family extension
+    // enables first installs them (display-guarded — module state resets on reload).
+    const display = Gdk.Display.get_default();
+    if (display && !display._theshellDockCssInstalled) {
+        display._theshellDockCssInstalled = true;
+        const css = new Gtk.CssProvider();
+        css.load_from_string(
+            '.taskbar-item { padding: 2px; min-width: 28px; min-height: 28px; }' +
+                '.taskbar-active { border-bottom: 2px solid rgba(80,110,255,0.95); border-radius: 0; }'
+        );
+        Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+
     const box = new Gtk.Box({ spacing: 2 });
     let pins = [];
 

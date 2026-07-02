@@ -41,8 +41,8 @@ export function enable(ctx) {
     // object, not module state: a hot reload imports a fresh module (cache-busted
     // URL), so a module-level flag would re-add one provider per reload forever.
     const display = Gdk.Display.get_default();
-    if (display && !display._taskbarCssInstalled) {
-        display._taskbarCssInstalled = true;
+    if (display && !display._theshellDockCssInstalled) {
+        display._theshellDockCssInstalled = true;
         const css = new Gtk.CssProvider();
         css.load_from_string(
             '.taskbar-item { padding: 2px; min-width: 28px; min-height: 28px; }' +
@@ -172,7 +172,10 @@ export function enable(ctx) {
             if (!w) return [];
             const entries = [];
             if (w.app_id && ctx.extensionEnabled && ctx.extensionEnabled(PINS_UUID)) {
-                entries.push({ label: `Pin ${w.app_id}`, activate: () => pinApp(w.app_id) });
+                // Human name over raw reverse-DNS app_id where a .desktop provides one.
+                const info = Gio.DesktopAppInfo.new(`${w.app_id}.desktop`);
+                const name = (info && info.get_display_name()) || w.app_id;
+                entries.push({ label: `Pin ${name}`, activate: () => pinApp(w.app_id) });
             }
             entries.push({
                 label: `Close “${(w.title || w.app_id || 'window').slice(0, 28)}”`,
