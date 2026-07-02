@@ -30,8 +30,11 @@ impl TheCore {
         }
 
         // Cancel any in-flight pointer grab (interactive move/resize) so the
-        // dragged window can't "follow" the pointer into the new workspace.
+        // dragged window can't "follow" the pointer into the new workspace. An
+        // in-flight OVERVIEW drag is abandoned too — its press-time hit and window
+        // belong to the old workspace, and a later release must not act on them.
         self.cancel_pointer_grab();
+        self.overview.drag = None;
 
         // Stash the current active workspace's windows with their locations into
         // its Workspace. The active workspace keeps its windows in `space`; an
@@ -351,22 +354,34 @@ impl TheCore {
     /// active/stashed source and target; a same-workspace drop is a no-op. The window
     /// keeps its current location. The overview stays as-is (the caller decides).
     pub fn move_window_to_workspace(&mut self, window: &Window, target: usize) {
-        let target = target % WORKSPACE_COUNT;
+        if target >= WORKSPACE_COUNT {
+            // Both callers pre-validate (drag via hit(), the bus via workspaces.len());
+            // a silent wrap would land the window somewhere unexpected if that ever
+            // regresses — fail loudly instead.
+            tracing::warn!(target, "move_window_to_workspace: workspace out of range");
+            return;
+        }
         if !window.alive() {
             return;
         }
 
-        // Where does it live now?
+        // Where does it live now? (One pass: workspace + stash index together.)
         let in_active = self.space.elements().any(|w| w == window);
+        let stash_pos = if in_active {
+            None
+        } else {
+            self.workspaces.iter().enumerate().find_map(|(i, ws)| {
+                ws.stashed
+                    .iter()
+                    .position(|(w, _)| w == window)
+                    .map(|j| (i, j))
+            })
+        };
         let from = if in_active {
             self.active_workspace
         } else {
-            match self
-                .workspaces
-                .iter()
-                .position(|ws| ws.stashed.iter().any(|(w, _)| w == window))
-            {
-                Some(i) => i,
+            match stash_pos {
+                Some((i, _)) => i,
                 None => return, // unknown window (died mid-drag)
             }
         };
@@ -376,6 +391,12 @@ impl TheCore {
 
         self.cancel_pointer_grab();
 
+        // If the departing window holds keyboard focus, it must not keep it while
+        // hidden — typing would land on an invisible surface.
+        let had_focus = in_active
+            && self.seat.get_keyboard().and_then(|k| k.current_focus())
+                == window.toplevel().map(|t| t.wl_surface().clone());
+
         // Detach from the source…
         let loc = if in_active {
             let loc = self.space.element_location(window).unwrap_or_default();
@@ -384,26 +405,53 @@ impl TheCore {
             self.with_layout(|layout, space, area| layout.arrange(space, area));
             loc
         } else {
-            let ws = &mut self.workspaces[from];
-            let idx = ws.stashed.iter().position(|(w, _)| w == window);
-            let (w, loc) = match idx {
-                Some(i) => ws.stashed.remove(i),
-                None => return,
-            };
-            ws.layout.forget(&w);
+            let (i, j) = stash_pos.expect("checked above");
+            let (w, loc) = self.workspaces[i].stashed.remove(j);
+            self.workspaces[i].layout.forget(&w);
             loc
         };
 
         // …attach to the target.
         if target == self.active_workspace {
             self.space.map_element(window.clone(), loc, false);
-            self.with_layout(|layout, space, area| layout.arrange(space, area));
+            // map_new ADOPTS the window into the layout (a bare arrange only lays out
+            // windows the layout already tracks — the moved one would float unmanaged).
+            self.with_layout(|layout, space, area| layout.map_new(space, area, window.clone()));
         } else {
             self.workspaces[target].stashed.push((window.clone(), loc));
             // Deactivate while stashed, mirroring activate_workspace's stash path.
             window.set_activated(false);
             if let Some(t) = window.toplevel() {
                 t.send_pending_configure();
+            }
+            // Rebuild the target's layout from its stash so it TRACKS the newcomer on
+            // its next activation (the same snapshot+build path SetLayout uses for
+            // inactive workspaces). Costs that workspace's transient layout state
+            // (split ratios) — correctness over split memory, for now.
+            let name = self.workspaces[target].layout.name();
+            match crate::layout::LayoutKind::from_mode(name) {
+                Some(kind) => self.set_workspace_layout(target, kind),
+                None => tracing::warn!(name, "unknown layout kind; moved window joins on next SetLayout"),
+            }
+        }
+
+        // Re-anchor keyboard focus if the moved window had it: the new top window on
+        // the ACTIVE workspace (or nothing), mirroring a workspace switch.
+        if had_focus {
+            let top = self.space.elements().last().cloned();
+            let serial = SERIAL_COUNTER.next_serial();
+            for w in self.space.elements() {
+                w.set_activated(Some(w) == top.as_ref());
+                if let Some(t) = w.toplevel() {
+                    t.send_pending_configure();
+                }
+            }
+            if let Some(keyboard) = self.seat.get_keyboard() {
+                let focus = top
+                    .as_ref()
+                    .and_then(|w| w.toplevel())
+                    .map(|t| t.wl_surface().clone());
+                keyboard.set_focus(self, focus, serial);
             }
         }
 

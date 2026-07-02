@@ -410,9 +410,11 @@ pub fn window_at(state: &TheCore, full: Size<i32, Logical>, pos: Point<f64, Logi
     // Thumbnails first (they sit above the tile in z, though they never overlap).
     for (i, th) in lay.thumbs.iter().enumerate() {
         let Some(sp) = unmap(*th) else { continue };
+        let _ = sp;
         if i == state.active_workspace {
-            let found = state.space.element_under(sp).map(|(w, _)| w.clone());
-            return found.map(|w| (w, i));
+            // The active thumb RENDERS as a blank framed panel (its content is the
+            // tile); hit-testing windows there would create invisible drag targets.
+            return None;
         }
         // Stash order is back-to-front (it mirrors Space order): scan topmost-first.
         for (w, loc) in state.workspaces[i].stashed.iter().rev() {
