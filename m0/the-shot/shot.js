@@ -254,6 +254,11 @@ app.connect('activate', () => {
 
     let pickedWindow = null;
     refreshUi = () => {
+        // A pick from a previous open (or a since-closed window) must not silently
+        // arm Capture with nothing visibly selected.
+        if (pickedWindow !== null && !windowsList.some((w) => w.id === pickedWindow)) {
+            pickedWindow = null;
+        }
         for (let c = modes.get_first_child(); c; c = modes.get_first_child()) modes.remove(c);
         for (const [label, m] of [
             ['Screen', 'screen'],

@@ -196,10 +196,21 @@ fn write_png(bytes: &[u8], size: Size<i32, BufferCoord>, path: &Path) {
                         tracing::warn!("screenshot: pixmap construction failed");
                         continue;
                     };
-                    match pixmap.save_png(&path) {
-                        Ok(()) => tracing::info!(?path, "screenshot written"),
+                    // Write via temp + rename (atomic within the directory): consumers
+                    // poll for the FINAL name and move it across filesystems — they
+                    // must never observe a half-written PNG.
+                    let tmp = path.with_extension("png.partial");
+                    match pixmap.save_png(&tmp) {
+                        Ok(()) => match std::fs::rename(&tmp, &path) {
+                            Ok(()) => tracing::info!(?path, "screenshot written"),
+                            Err(e) => {
+                                tracing::warn!(error = %e, ?path, "screenshot: finalize failed");
+                                let _ = std::fs::remove_file(&tmp);
+                            }
+                        },
                         Err(e) => {
-                            tracing::warn!(error = %e, ?path, "screenshot: PNG write failed")
+                            tracing::warn!(error = %e, ?path, "screenshot: PNG write failed");
+                            let _ = std::fs::remove_file(&tmp);
                         }
                     }
                 }
