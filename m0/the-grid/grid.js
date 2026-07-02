@@ -83,8 +83,11 @@ const OverviewProxy = Gio.DBusProxy.makeProxyWrapper(`
 </interface></node>`);
 
 const WORKSPACES = 4; // mirrors the Core's fixed set (Core1.GetSnapshot would confirm)
-const PER_PAGE = 24; // 6 × 4, GNOME-ish density
-const COLS = 6;
+// GNOME-ish density: fewer, BIGGER cells — the icons are the interface.
+const PER_PAGE = 24; // 8 × 3
+const COLS = 8;
+const ICON = 88; // app icon px (GNOME's grid runs ~96 with airier cells)
+const FOLDER_MINI = Math.round(ICON * 0.41); // 2x2 folder preview icons, in proportion
 
 const app = new Gtk.Application({ application_id: 'org.theshell.Grid' });
 
@@ -264,7 +267,7 @@ app.connect('activate', () => {
     const css = new Gtk.CssProvider();
     css.load_from_string(`
         window.theshell-grid { background: rgba(16, 18, 22, 0.86); }
-        .grid-cell { border-radius: 12px; padding: 8px; }
+        .grid-cell { border-radius: 16px; padding: 12px; }
         .grid-cell:hover { background: rgba(255, 255, 255, 0.08); }
         .grid-cell.drop-hover { background: rgba(80, 110, 255, 0.25); }
         .ws-card { border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 8px;
@@ -354,17 +357,17 @@ app.connect('activate', () => {
             const mini = new Gtk.Grid({ row_spacing: 2, column_spacing: 2, halign: Gtk.Align.CENTER });
             const members = (layout.folders[fid].apps || []).map((id) => byId.get(id)).filter(Boolean);
             members.slice(0, 4).forEach((m, i) => {
-                mini.attach(appIcon(m, 24), i % 2, Math.floor(i / 2), 1, 1);
+                mini.attach(appIcon(m, FOLDER_MINI), i % 2, Math.floor(i / 2), 1, 1);
             });
             if (!members.length) mini.attach(Gtk.Image.new_from_icon_name('folder'), 0, 0, 1, 1);
             v.append(mini);
         } else {
-            v.append(appIcon(a, 56));
+            v.append(appIcon(a, ICON));
         }
         const label = new Gtk.Label({
             label: isFolder ? layout.folders[fid].name : a.name,
             ellipsize: 3, // Pango.EllipsizeMode.END
-            max_width_chars: 14,
+            max_width_chars: 16,
             justify: Gtk.Justification.CENTER,
         });
         label.add_css_class('grid-label');
@@ -507,8 +510,8 @@ app.connect('activate', () => {
         head.append(new Gtk.Label({ label: f.name, hexpand: true }));
         folderView.append(head);
         const g = new Gtk.Grid({
-            row_spacing: 10,
-            column_spacing: 10,
+            row_spacing: 22,
+            column_spacing: 22,
             halign: Gtk.Align.CENTER,
             valign: Gtk.Align.START,
             vexpand: true,
@@ -588,8 +591,8 @@ app.connect('activate', () => {
         const pages = Math.max(1, Math.ceil(entries.length / PER_PAGE));
         for (let p = 0; p < pages; p++) {
             const g = new Gtk.Grid({
-                row_spacing: 10,
-                column_spacing: 10,
+                row_spacing: 22,
+                column_spacing: 22,
                 halign: Gtk.Align.CENTER,
                 valign: Gtk.Align.START,
                 vexpand: true,
