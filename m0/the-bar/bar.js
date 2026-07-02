@@ -200,7 +200,7 @@ app.connect('activate', () => {
         let _lastSig = null;
         // Spacers depend on items + orientation, NOT the surface sig below (which omits
         // items). Tracked separately so a spacer-only preview still re-lays-out.
-        let _lastItemsSig = JSON.stringify([barCfg.items || null, horizontal]);
+        let _lastItemsSig = JSON.stringify([barCfg.items || null, horizontal, barCfg.autoMount]);
         // Late-bound: re-seats the in-bar insertion points after a placement change, and
         // re-baselines an open editor after a disk reconcile (attachInbar/attachEditor
         // exist only after reconcileSurface is defined; no-ops until then).
@@ -210,7 +210,7 @@ app.connect('activate', () => {
             // Orientation follows the edge (top/bottom = horizontal); derive it without
             // the full surface update so spacers re-apply even on an early-return.
             const horiz0 = cfg.edge === 'top' || cfg.edge === 'bottom';
-            const itemsSig = JSON.stringify([cfg.items || null, horiz0]);
+            const itemsSig = JSON.stringify([cfg.items || null, horiz0, cfg.autoMount]);
             if (itemsSig !== _lastItemsSig) {
                 _lastItemsSig = itemsSig;
                 host.applyPlacement(cfg.items || [], cfg.autoMount); // add/remove/move/reorder (live)

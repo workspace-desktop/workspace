@@ -72,7 +72,6 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null) {
     if (onNewBar) {
         newBarSep = sep();
         newBarBtn = item('New bar here', {});
-        newBarBtn.connect('clicked', () => popover.popdown());
         box.append(newBarSep);
         box.append(newBarBtn);
     }
@@ -96,6 +95,7 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null) {
     let clickEdge = null;
     if (newBarBtn) {
         newBarBtn.connect('clicked', () => {
+            popover.popdown();
             if (clickEdge) onNewBar(clickEdge);
         });
     }

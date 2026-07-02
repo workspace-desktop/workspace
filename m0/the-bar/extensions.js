@@ -152,6 +152,10 @@ export class ExtensionHost {
         this._rootMonitors = [];
         for (const id of this._pendingRootAdds.values()) GLib.source_remove(id);
         this._pendingRootAdds.clear();
+        if (this._seedRetry) {
+            GLib.source_remove(this._seedRetry);
+            this._seedRetry = 0;
+        }
         if (this._wsSignalId) {
             try {
                 this._ws.disconnectSignal(this._wsSignalId);
@@ -171,9 +175,11 @@ export class ExtensionHost {
     // isn't reachable yet (bounded so a permanently-down Core doesn't retry forever).
     _seedCurrentWs(attempt) {
         this._core.GetSnapshotRemote((res, err) => {
+            if (this._disposed) return; // the bar died while the call was in flight
             if (err) {
                 if (attempt < 20) {
-                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+                    this._seedRetry = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+                        this._seedRetry = 0;
                         this._seedCurrentWs(attempt + 1);
                         return GLib.SOURCE_REMOVE;
                     });
@@ -313,6 +319,7 @@ export class ExtensionHost {
         }
 
         if (!manifest.autoMount) this._optIn.add(uuid);
+        else this._optIn.delete(uuid); // a manifest flipped back to auto-mount unblocks on reload
 
         // Hidden by an override (enabled:false) — or UNLISTED on an opt-in bar
         // (autoMount:false) or with an opt-in MANIFEST — → never import its code. If

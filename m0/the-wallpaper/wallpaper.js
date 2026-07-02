@@ -412,7 +412,10 @@ function appendBar(edge) {
         if (!ok) throw new Error(`cannot read ${target}`);
         const raw = JSON.parse(new TextDecoder().decode(bytes));
         if (typeof raw !== 'object' || raw === null) throw new Error('config is not an object');
-        if (!Array.isArray(raw.bars)) raw.bars = [];
+        if (raw.bars === undefined) raw.bars = [];
+        // A PRESENT-but-malformed bars[] means a corrupt config: bail loudly rather
+        // than silently replacing the user's bars with just the new one.
+        if (!Array.isArray(raw.bars)) throw new Error('config.bars is not an array');
         let id = `bar-${edge}`;
         for (let n = 2; raw.bars.some((b) => b && b.id === id); n += 1) id = `bar-${edge}-${n}`;
         raw.bars.push({
