@@ -77,7 +77,8 @@ render_elements! {
     Scene = CropRenderElement<RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>>,
     /// Backdrop + thumbnail rings.
     Chrome = SolidColorRenderElement,
-    /// Unscaled Top/Overlay layer chrome (the bar).
+    /// An unscaled 1:1 surface: Top/Overlay layer chrome (the bar), and the fading
+    /// wallpaper during the entry/exit zoom.
     Layer = WaylandSurfaceRenderElement<R>,
 }
 
@@ -394,8 +395,12 @@ pub fn spread_rects(
     }
     let cols = (n as f32).sqrt().ceil() as i32;
     let rows = (n + cols - 1) / cols;
-    let cell_w = ((avail.size.w - (cols + 1) * SPREAD_GAP) / cols).max(1);
-    let cell_h = ((avail.size.h - (rows + 1) * SPREAD_GAP) / rows).max(1);
+    // Gaps shrink before cells do: a pathological (tiny) area must not push cells
+    // outside it. Real outputs never get near this; the belt keeps the function total.
+    let gap_x = SPREAD_GAP.min(avail.size.w / (cols + 1));
+    let gap_y = SPREAD_GAP.min(avail.size.h / (rows + 1));
+    let cell_w = ((avail.size.w - (cols + 1) * gap_x) / cols).max(1);
+    let cell_h = ((avail.size.h - (rows + 1) * gap_y) / rows).max(1);
 
     sizes
         .iter()
@@ -405,12 +410,12 @@ pub fn spread_rects(
             let (row, col) = (i / cols, i % cols);
             // Centre the last (possibly short) row.
             let in_row = if row == rows - 1 { n - row * cols } else { cols };
-            let row_w = in_row * cell_w + (in_row - 1) * SPREAD_GAP;
-            let x0 = avail.loc.x + (avail.size.w - row_w) / 2;
+            let row_w = in_row * cell_w + (in_row - 1) * gap_x;
+            let x0 = avail.loc.x + ((avail.size.w - row_w) / 2).max(0);
             let cell = Rectangle::<i32, Logical>::new(
                 (
-                    x0 + col * (cell_w + SPREAD_GAP),
-                    avail.loc.y + SPREAD_GAP + row * (cell_h + SPREAD_GAP),
+                    x0 + col * (cell_w + gap_x),
+                    avail.loc.y + gap_y + row * (cell_h + gap_y),
                 )
                     .into(),
                 (cell_w, cell_h).into(),
@@ -419,15 +424,16 @@ pub fn spread_rects(
             let s = (cell.size.w as f32 / w)
                 .min(cell.size.h as f32 / h)
                 .min(1.0);
-            let (dw, dh) = (((w * s) as i32).max(1), ((h * s) as i32).max(1));
-            Rectangle::new(
-                (
-                    cell.loc.x + (cell.size.w - dw) / 2,
-                    cell.loc.y + (cell.size.h - dh) / 2,
-                )
-                    .into(),
-                (dw, dh).into(),
-            )
+            let (dw, dh) = (
+                ((w * s) as i32).clamp(1, avail.size.w),
+                ((h * s) as i32).clamp(1, avail.size.h),
+            );
+            // Final belt: whatever the cell math did, the rect stays inside `avail`.
+            let x = (cell.loc.x + (cell.size.w - dw) / 2)
+                .clamp(avail.loc.x, (avail.loc.x + avail.size.w - dw).max(avail.loc.x));
+            let y = (cell.loc.y + (cell.size.h - dh) / 2)
+                .clamp(avail.loc.y, (avail.loc.y + avail.size.h - dh).max(avail.loc.y));
+            Rectangle::new((x, y).into(), (dw, dh).into())
         })
         .collect()
 }
@@ -958,6 +964,16 @@ mod tests {
         assert!(spread_rects(Rectangle::new((0, 0).into(), (1920, 1080).into()), &[]).is_empty());
         let sizes: Vec<Size<i32, Logical>> = vec![(400, 300).into()];
         assert!(spread_rects(Rectangle::new((0, 0).into(), (0, 0).into()), &sizes).is_empty());
+        // A pathological (tiny) area still keeps every cell inside it.
+        for dims in [(1, 1), (5, 40), (60, 3)] {
+            let avail = Rectangle::<i32, Logical>::new((7, 9).into(), dims.into());
+            let many: Vec<Size<i32, Logical>> = (0..5).map(|_| (400, 300).into()).collect();
+            for r in spread_rects(avail, &many) {
+                assert!(r.loc.x >= avail.loc.x && r.loc.y >= avail.loc.y, "{dims:?}");
+                assert!(r.loc.x + r.size.w <= avail.loc.x + avail.size.w, "{dims:?}");
+                assert!(r.loc.y + r.size.h <= avail.loc.y + avail.size.h, "{dims:?}");
+            }
+        }
     }
 
     #[test]
