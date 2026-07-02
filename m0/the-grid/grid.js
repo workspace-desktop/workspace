@@ -87,6 +87,7 @@ const WORKSPACES = 4; // mirrors the Core's fixed set (Core1.GetSnapshot would c
 const PER_PAGE = 24; // 8 × 3
 const COLS = 8;
 const ICON = 88; // app icon px (GNOME's grid runs ~96 with airier cells)
+const FOLDER_MINI = Math.round(ICON * 0.41); // 2x2 folder preview icons, in proportion
 
 const app = new Gtk.Application({ application_id: 'org.theshell.Grid' });
 
@@ -356,7 +357,7 @@ app.connect('activate', () => {
             const mini = new Gtk.Grid({ row_spacing: 2, column_spacing: 2, halign: Gtk.Align.CENTER });
             const members = (layout.folders[fid].apps || []).map((id) => byId.get(id)).filter(Boolean);
             members.slice(0, 4).forEach((m, i) => {
-                mini.attach(appIcon(m, 36), i % 2, Math.floor(i / 2), 1, 1);
+                mini.attach(appIcon(m, FOLDER_MINI), i % 2, Math.floor(i / 2), 1, 1);
             });
             if (!members.length) mini.attach(Gtk.Image.new_from_icon_name('folder'), 0, 0, 1, 1);
             v.append(mini);
