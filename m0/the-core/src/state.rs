@@ -111,6 +111,12 @@ pub struct TheCore {
     pub pending_tab_release: bool,
     /// The overview state machine (M3 stage 1) + its persistent render chrome.
     pub overview: crate::overview::OverviewMode,
+    /// Type-erased "render the scene offscreen and save a PNG" hook, installed by
+    /// [`init_winit`](crate::winit::init_winit) (None on the TTY backend / in tests —
+    /// `Core1.Screenshot` then logs and no-ops). Deliberately NOT frame-coupled: the
+    /// nested window only gets host frames while visible. See [`crate::screenshot`].
+    #[allow(clippy::type_complexity)]
+    pub winit_screenshot: Option<Rc<dyn Fn(&mut TheCore, &std::path::Path)>>,
     /// Armed on a bare Super press; any other key (or a pointer button) turns the tap
     /// into a chord and disarms it. A Super release while armed toggles the overview.
     pub pending_super_overview: bool,
@@ -261,6 +267,7 @@ impl TheCore {
             always_float_apps: std::collections::HashSet::new(),
             pending_tab_release: false,
             overview: crate::overview::OverviewMode::default(),
+            winit_screenshot: None,
             pending_super_overview: false,
             pending_esc_release: false,
             pending_overview_releases: std::collections::HashSet::new(),
@@ -315,6 +322,14 @@ impl TheCore {
                             data.state.overview.dark = dark;
                             if data.state.overview_render_active() {
                                 data.state.queue_redraw();
+                            }
+                        }
+                        DbusCmd::Screenshot(path) => {
+                            // Clone the Rc out first so the hook can take &mut state.
+                            if let Some(hook) = data.state.winit_screenshot.clone() {
+                                hook(&mut data.state, std::path::Path::new(&path));
+                            } else {
+                                tracing::warn!("Core1.Screenshot: no render backend hook (TTY/tests)");
                             }
                         }
                         DbusCmd::FocusWindow(id) => data.state.focus_window_by_id(id),

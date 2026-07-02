@@ -60,6 +60,9 @@ pub enum DbusCmd {
     /// The desktop color-scheme read on the bus thread (portal Settings): `true` =
     /// prefer-dark. Seeds the overview backdrop theme.
     ThemeDetected(bool),
+    /// `Core1.Screenshot(path)` — dump the next composited frame to `path` as PNG
+    /// (dev/agent tooling; see src/screenshot.rs).
+    Screenshot(String),
     /// `Windows1.Activate(id, _timestamp)` — focus a window, switching to its
     /// workspace first if needed. (The timestamp is accepted per the spec but unused
     /// until focus-stealing prevention exists.)
@@ -207,6 +210,19 @@ impl Core1 {
     /// never stops the loop from the zbus thread.
     async fn quit(&self) -> zbus::fdo::Result<()> {
         self.cmd_tx.send(DbusCmd::Quit).map_err(to_fdo)?;
+        Ok(())
+    }
+
+    /// `Screenshot(s path)` — write the next composited frame to `path` as a PNG.
+    /// Returns immediately; the file appears when the next frame renders. A dev/agent
+    /// tool (the host compositor can't capture the nested session for us).
+    async fn screenshot(&self, path: &str) -> zbus::fdo::Result<()> {
+        if path.is_empty() {
+            return Err(zbus::fdo::Error::InvalidArgs("empty path".into()));
+        }
+        self.cmd_tx
+            .send(DbusCmd::Screenshot(path.to_string()))
+            .map_err(to_fdo)?;
         Ok(())
     }
 

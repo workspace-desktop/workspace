@@ -116,6 +116,9 @@ impl TheCore {
             tracing::info!(id, "Windows1.Activate: unknown window id");
             return;
         };
+        // A live move/resize drag must not fight the raise/focus below (same guard a
+        // workspace switch takes; set_overview also cancels, but only when it acts).
+        self.cancel_pointer_grab();
         if self.overview_showing() {
             self.set_overview(false, true);
         }

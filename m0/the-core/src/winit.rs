@@ -71,6 +71,18 @@ pub fn init_winit(
 
     state.space.map_output(&output, (0, 0));
 
+    // Install the offscreen screenshot hook (Core1.Screenshot): renders the current
+    // scene into a fresh texture on demand — never coupled to presented frames, which
+    // an occluded nested window stops receiving. Borrow safety: the hook is invoked
+    // from the bus-command dispatch (its own event source), never inside the winit
+    // Redraw handler, so the backend RefCell is free to borrow.
+    let shot_backend = Rc::clone(&backend);
+    let shot_output = output.clone();
+    data.state.winit_screenshot = Some(Rc::new(move |state: &mut TheCore, path: &std::path::Path| {
+        let mut b = shot_backend.borrow_mut();
+        crate::screenshot::capture_offscreen(state, b.renderer(), &shot_output, path);
+    }));
+
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
 
     // Becomes true after the first `bind()`. Until then the EGL surface has never
@@ -239,7 +251,7 @@ pub fn init_winit(
                         }
                         Ok((renderer, mut framebuffer)) => {
                         bound_once = true;
-                        if state.overview_render_active() {
+                        let res = if state.overview_render_active() {
                             // Overview mode: the scene is recomposed (backdrop, the
                             // shrunken rounded tile, the workspace strip, the bar on
                             // top) — hand the damage tracker the overview's element
@@ -308,7 +320,8 @@ pub fn init_winit(
                                 None
                             }
                         }
-                        }
+                        };
+                        res
                         }
                     };
 
