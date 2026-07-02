@@ -88,7 +88,14 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         }
         const hit = picked ? host.identify(picked) : null;
         if (!hit) {
-            rclick.set_state(Gtk.EventSequenceState.DENIED);
+            if (editor.isOpen()) {
+                // Editor open: release to the popup editor's gesture (discard + close).
+                rclick.set_state(Gtk.EventSequenceState.DENIED);
+            } else {
+                // Editor closed: quick-add at the click, with "Edit bar..." one entry away.
+                rclick.set_state(Gtk.EventSequenceState.CLAIMED);
+                openBackgroundMenu(x, y);
+            }
             return;
         }
         rclick.set_state(Gtk.EventSequenceState.CLAIMED);
@@ -127,7 +134,7 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         const ok =
             hit.kind === 'extension'
                 ? buildExtMenu(box, close, hit, x, y)
-                : buildSpacerMenu(box, close, hit);
+                : buildSpacerMenu(box, close, hit, x, y);
         if (!ok) return; // item vanished between click and menu — nothing to edit
         outer.append(box);
 
@@ -230,6 +237,8 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         nudgeRow.append(mkNudge(horiz ? '▶' : '▼', +1, 'Move later in slot'));
         box.append(nudgeRow);
 
+        box.append(makeAddHere(close, x, y));
+
         const rm = new Gtk.Button({ label: 'Remove from bar' });
         rm.add_css_class('destructive-action');
         rm.connect('clicked', () => {
@@ -241,11 +250,23 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         return true;
     }
 
+    // 'Add here...' for the item menus: swap to the quick-add picker anchored at the same
+    // click, so adding next to an existing item works without hunting for bar background —
+    // the insert lands on whichever side of the item was clicked, nudging it aside.
+    function makeAddHere(close, x, y) {
+        const b = new Gtk.Button({ label: 'Add here\u2026' });
+        b.connect('clicked', () => {
+            close();
+            openBackgroundMenu(x, y);
+        });
+        return b;
+    }
+
     // Per-spacer menu: grow/fixed (+ size steppers when fixed) and remove. spacerIndex is
     // stable across patches (array order never changes), so live re-reads stay valid. The
     // content re-renders IN PLACE on a grow/fixed switch, so the size steppers appear the
     // moment Fixed is chosen — no close-and-reopen dance.
-    function buildSpacerMenu(box, close, hit) {
+    function buildSpacerMenu(box, close, hit, x, y) {
         const nthSpacer = (items) => items.filter((it) => it && it.type === 'spacer')[hit.spacerIndex];
         if (!nthSpacer(currentItems())) return false;
 
@@ -281,6 +302,8 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
                 box.append(row);
             }
 
+            box.append(makeAddHere(close, x, y));
+
             const rm = new Gtk.Button({ label: 'Remove' });
             rm.add_css_class('destructive-action');
             rm.connect('clicked', () => {
@@ -291,6 +314,85 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         }
         render();
         return true;
+    }
+
+    // --- quick-add (background right-click, editor closed) -------------------------------
+
+    // Map a click (overlay coords) to the nearest insertion target: the slot under (or
+    // nearest to) the click along the bar's main axis, and the gap within it — items whose
+    // midpoint sits before the click stay before the insert. "Vaguely there": clicking just
+    // past the clock inserts just past the clock, clicking empty background inserts at that
+    // end of the nearest slot.
+    function insertTargetAt(x, y) {
+        const horiz = edge() === 'top' || edge() === 'bottom';
+        let best = null;
+        for (const slot of ['start', 'center', 'end']) {
+            const box = slots[slot];
+            if (!box) continue;
+            const [ok, sx, sy] = overlay.translate_coordinates(box, x, y);
+            if (!ok) continue;
+            const main = horiz ? sx : sy;
+            const extent = horiz ? box.get_width() : box.get_height();
+            const dist = main < 0 ? -main : main > extent ? main - extent : 0;
+            if (best && dist >= best.dist) continue;
+            let at = 0;
+            for (let ch = box.get_first_child(); ch; ch = ch.get_next_sibling()) {
+                if (!host.identify(ch)) continue;
+                const [ok2, mx, my] = ch.translate_coordinates(box, ch.get_width() / 2, ch.get_height() / 2);
+                if (ok2 && (horiz ? mx : my) <= main) at++;
+            }
+            best = { slot, at, dist };
+        }
+        return best; // null only with no slot boxes at all
+    }
+
+    // Background right-click menu: add any removed extension or a spacer at the click,
+    // plus the door into the full editor. The insert target is resolved at PICK time so
+    // the menu can sit open across a re-layout without going stale.
+    function openBackgroundMenu(x, y) {
+        const pop = transientPopover(x, y);
+        const list = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 2,
+            margin_top: 6,
+            margin_bottom: 6,
+            margin_start: 6,
+            margin_end: 6,
+        });
+        list.append(makeTitle('Add here'));
+        const add = (label, item) => {
+            const b = new Gtk.Button({ label });
+            b.connect('clicked', () => {
+                // Re-resolve at click time — the menu can outlive external edits. An
+                // extension re-enabled elsewhere while the menu sat open must not be
+                // inserted a second time; that click just closes the menu.
+                if (item.type === 'extension') {
+                    const now = host.listExtensions().find((e) => e.uuid === item.uuid);
+                    if (!now || now.enabled) return pop.popdown();
+                }
+                const t = insertTargetAt(x, y);
+                // Close only when the edit TOOK: a failed persist keeps the menu open
+                // so the failure is visible (same contract as the item menus).
+                if (t && !apply(insertAt(currentItems(), host.slotSequence(t.slot), t.slot, t.at, item))) {
+                    return;
+                }
+                pop.popdown();
+            });
+            list.append(b);
+        };
+        for (const e of host.listExtensions().filter((c) => !c.enabled)) {
+            add(e.name, { type: 'extension', uuid: e.uuid });
+        }
+        add('Spacer', { type: 'spacer', grow: true, size: 32 });
+        list.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL }));
+        const edit = new Gtk.Button({ label: 'Edit bar\u2026' });
+        edit.connect('clicked', () => {
+            pop.popdown();
+            if (!editor.isOpen()) editor.open(x, y);
+        });
+        list.append(edit);
+        pop.set_child(list);
+        pop.popup();
     }
 
     // --- insertion points (edit mode only) ----------------------------------------------
