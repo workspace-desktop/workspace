@@ -22,7 +22,7 @@ export function enable(ctx) {
         display._theshellDockCssInstalled = true;
         const css = new Gtk.CssProvider();
         css.load_from_string(
-            '.taskbar-item { padding: 2px; min-width: 16px; min-height: 16px; }' +
+            '.taskbar-item { padding: 0; min-width: 16px; min-height: 16px; }' +
                 '.taskbar-active { border-bottom: 2px solid rgba(80,110,255,0.95); border-radius: 0; }' +
                 '.taskbar-active-v { border-left: 2px solid rgba(80,110,255,0.95); border-radius: 0; }'
         );
@@ -60,10 +60,12 @@ export function enable(ctx) {
 
     const vertical = () => ctx.barEdge === 'left' || ctx.barEdge === 'right';
 
-    // Icon squares scale with the bar: nearly as wide as the bar itself (4px breathing
-    // room each side), so a thick dock gets big Ubuntu-style icons. size:0 (natural
-    // thickness) falls back to a comfortable dock default.
-    const iconSide = () => Math.max(24, (ctx.barSize > 0 ? ctx.barSize : 48) - 8);
+    // Icon squares scale with the bar: nearly as wide as the bar itself (3px breathing
+    // room each side), so a dock gets big Ubuntu-style icons at NORMAL widths — the
+    // square, the glyph and the button chrome must not each take their own bite, or a
+    // 48px bar ends up with ~30px artwork. size:0 (natural thickness) falls back to a
+    // comfortable dock default.
+    const iconSide = () => Math.max(20, (ctx.barSize > 0 ? ctx.barSize : 48) - 6);
 
     const readPins = () => {
         try {
@@ -163,7 +165,7 @@ export function enable(ctx) {
             btn.set_valign(Gtk.Align.CENTER);
             const side = iconSide();
             const img = Gtk.Image.new_from_gicon(iconOf(p));
-            img.set_pixel_size(Math.max(16, side - 10)); // 16 = icon-theme floor
+            img.set_pixel_size(Math.max(16, side - 6)); // 16 = icon-theme floor
             btn.set_size_request(side, side);
             btn.set_child(img);
             btn.set_tooltip_text(nameOf(p));
