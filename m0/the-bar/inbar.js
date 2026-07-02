@@ -113,7 +113,7 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
     function openItemMenu(hit, x, y) {
         let pop = null;
         const close = () => pop && pop.popdown();
-        const box = new Gtk.Box({
+        const outer = new Gtk.Box({
             orientation: Gtk.Orientation.VERTICAL,
             spacing: 6,
             margin_top: 8,
@@ -121,10 +121,26 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
             margin_start: 8,
             margin_end: 8,
         });
+        // The builders own `box` and may CLEAR it (the spacer menu re-renders in
+        // place), so the footer lives in `outer`, outside their reach.
+        const box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 6 });
         const ok = hit.kind === 'extension' ? buildExtMenu(box, close, hit) : buildSpacerMenu(box, close, hit);
         if (!ok) return; // item vanished between click and menu — nothing to edit
+        outer.append(box);
+
+        // Always-available door into edit mode: a right-click ON an item never reaches
+        // the bar-background gesture, and a fully-covered bar has no background left to
+        // right-click — so every item menu carries the entry.
+        outer.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL }));
+        const edit = new Gtk.Button({ label: 'Edit bar…' });
+        edit.connect('clicked', () => {
+            close();
+            if (!editor.isOpen()) editor.open(x, y); // anchor the editor at the original click
+        });
+        outer.append(edit);
+
         pop = transientPopover(x, y);
-        pop.set_child(box);
+        pop.set_child(outer);
         pop.popup();
     }
 
@@ -134,6 +150,35 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         const e = host.listExtensions().find((c) => c.uuid === hit.uuid);
         if (!e) return false;
         box.append(makeTitle(e.name));
+
+        // Extension-contributed entries (the `{ widget, contextMenu }` enable() shape,
+        // e.g. a taskbar's "Pin app") sit on top, above the generic placement rows.
+        const custom = host.contextMenuFor(hit.uuid);
+        if (custom.length) {
+            custom.forEach((item, i) => {
+                const b = new Gtk.Button({ label: item.label });
+                b.connect('clicked', () => {
+                    // Close FIRST: an activate() that opens its own grabbing popover
+                    // must not nest it under this menu's live grab (xdg-shell demands
+                    // grabbing popups parent the topmost grabbing popup).
+                    close();
+                    // Re-resolve at click time: the extension may have hot-reloaded or
+                    // been torn down while the menu sat open — the captured activate
+                    // would run a RETIRED instance against its disposed ctx and leak
+                    // every resource it acquires. Same-label same-position → current
+                    // instance's entry; anything else → the click quietly does nothing.
+                    const fresh = host.contextMenuFor(hit.uuid)[i];
+                    if (!fresh || fresh.label !== item.label) return;
+                    try {
+                        fresh.activate();
+                    } catch (err) {
+                        logError(err, `bar: '${item.label}' menu entry threw`);
+                    }
+                });
+                box.append(b);
+            });
+            box.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL }));
+        }
 
         box.append(
             makeChoiceRow([['Start', 'start'], ['Center', 'center'], ['End', 'end']], e.currentSlot, (slot) => {

@@ -57,6 +57,27 @@ export function disable() {}
 `enable(ctx)` builds your UI and returns its **single root widget**. The host mounts it
 into the slot from your manifest.
 
+The `{ widget, ... }` return shape carries optional capabilities. Today:
+
+- **`contextMenu()`** — called when the user right-clicks your bar item; return
+  `[{ label, activate }]` entries, shown at the TOP of the item's context menu (above
+  the generic move/remove rows and the "Edit bar…" entry). Re-invoked on every open, so
+  the entries can reflect live state. Throws are contained (a broken provider just
+  yields no extra entries).
+
+```js
+export function enable(ctx) {
+    const { Gtk } = ctx;
+    const widget = new Gtk.Label({ label: 'hi' });
+    return {
+        widget,
+        contextMenu: () => [
+            { label: 'Do the thing', activate: () => ctx.log('thing done') },
+        ],
+    };
+}
+```
+
 ## The `ctx` object
 
 Handed fresh to `enable()` on every (re)load:
