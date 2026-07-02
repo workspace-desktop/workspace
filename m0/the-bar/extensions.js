@@ -475,11 +475,13 @@ export class ExtensionHost {
     // The extension-contributed context-menu entries for `uuid`'s bar item, from the
     // `{ widget, contextMenu }` enable() shape: `[{ label, activate }]`, validated and
     // exception-contained — a broken provider yields [] instead of a broken menu.
-    contextMenuFor(uuid) {
+    // `(x, y)` are the right-click coordinates in the EXTENSION WIDGET's space (or -1
+    // when unknown), so a multi-item widget (a taskbar) can offer per-item entries.
+    contextMenuFor(uuid, x = -1, y = -1) {
         const e = this._exts.get(uuid);
         if (!e || typeof e.contextMenu !== 'function') return [];
         try {
-            const items = e.contextMenu() || [];
+            const items = e.contextMenu(x, y) || [];
             if (!Array.isArray(items)) return [];
             // SNAPSHOT into plain objects: the caller re-reads .label outside this
             // guard, and a throwing getter there would break the whole menu — the
@@ -495,6 +497,13 @@ export class ExtensionHost {
             logError(err, `[bar/ext ${uuid}] contextMenu() threw`);
             return [];
         }
+    }
+
+    // The mounted widget for `uuid` (the in-bar chrome translates click coordinates
+    // into its space for contextMenuFor), or null while unmounted.
+    extensionWidget(uuid) {
+        const e = this._exts.get(uuid);
+        return e ? e.widget : null;
     }
 
     // Identify the mounted item a widget belongs to (any descendant — e.g. a label deep in
@@ -696,6 +705,10 @@ export class ExtensionHost {
                 return id;
             },
             onCleanup: (fn) => cleanups.push(fn),
+
+            // Whether another extension is currently mounted on this bar — for soft
+            // integrations (the taskbar hides "Pin <app>" when the pinned dock is off).
+            extensionEnabled: (otherUuid) => this._exts.has(otherUuid),
 
             log: (...a) => log(`[bar/ext ${uuid}] ${a.join(' ')}`),
             logError: (e, m) => logError(e, `[bar/ext ${uuid}] ${m ?? ''}`),

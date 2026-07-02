@@ -59,12 +59,15 @@ into the slot from your manifest.
 
 The `{ widget, ... }` return shape carries optional capabilities. Today:
 
-- **`contextMenu()`** — called when the user right-clicks your bar item; return
+- **`contextMenu(x, y)`** — called when the user right-clicks your bar item; return
   `[{ label, activate }]` entries, shown at the TOP of the item's context menu (above
-  the generic move/remove rows and the "Edit bar…" entry). Re-invoked on every open, so
-  the entries can reflect live state. Throws are contained (a broken provider just
-  yields no extra entries). Both `contextMenu` and each entry's `activate` are invoked
-  with their OWN object as `this`, so plain methods work — no arrow functions required.
+  the generic move/remove rows and the "Edit bar…" entry). `x`/`y` are the click in
+  YOUR widget's coordinates (`-1` when unknown), so a multi-item widget (a taskbar)
+  can offer entries for the exact icon under the cursor. Re-invoked on every open —
+  and again at activation time — so the entries can reflect live state. Throws are
+  contained (a broken provider just yields no extra entries). Both `contextMenu` and
+  each entry's `activate` are invoked with their OWN object as `this`, so plain
+  methods work — no arrow functions required.
 
 ```js
 export function enable(ctx) {

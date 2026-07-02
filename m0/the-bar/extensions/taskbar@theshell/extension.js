@@ -1,0 +1,191 @@
+// Taskbar — the SHELL's running windows (org.theshell.Windows1), one square icon per
+// window: tooltip shows the title, click focuses it (the Core switches workspaces
+// first when it lives elsewhere), the active window carries an accent underline.
+// Right-click an icon (routed through the bar's item context menu): pin its app to
+// the pinned dock (entry hidden when that extension isn't on the bar) or close it.
+//
+// Windows1 may be absent (older Core, bus down): the taskbar renders nothing and
+// retries on the Core's Ready signal — never an error the user has to care about.
+
+// Pins are SHARED state with pinned-dock@theshell: one JSON file in that extension's
+// dataDir (both sides hardcode the uuid, which is the stable contract). This side only
+// APPENDS app pins; the dock owns rendering/unpinning and watches the file.
+const PINS_UUID = 'pinned-dock@theshell';
+
+const WINDOWS_IFACE = `
+<node>
+  <interface name="org.theshell.Windows1">
+    <method name="Activate">
+      <arg type="u" direction="in" name="id"/>
+      <arg type="u" direction="in" name="timestamp"/>
+    </method>
+    <method name="Close">
+      <arg type="u" direction="in" name="id"/>
+    </method>
+    <signal name="Changed"/>
+    <signal name="FocusChanged"><arg type="u" name="id"/></signal>
+  </interface>
+</node>`;
+
+const CORE_IFACE = `
+<node>
+  <interface name="org.theshell.Core1">
+    <signal name="Ready"/>
+  </interface>
+</node>`;
+
+export function enable(ctx) {
+    const { Gtk, Gdk, Gio, GLib } = ctx;
+
+    // The accent underline for the focused window's icon. Guarded on the DISPLAY
+    // object, not module state: a hot reload imports a fresh module (cache-busted
+    // URL), so a module-level flag would re-add one provider per reload forever.
+    const display = Gdk.Display.get_default();
+    if (display && !display._taskbarCssInstalled) {
+        display._taskbarCssInstalled = true;
+        const css = new Gtk.CssProvider();
+        css.load_from_string(
+            '.taskbar-item { padding: 2px; min-width: 28px; min-height: 28px; }' +
+                '.taskbar-active { border-bottom: 2px solid rgba(80,110,255,0.95); border-radius: 0; }'
+        );
+        Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+
+    const box = new Gtk.Box({ spacing: 2 });
+    let wins = []; // last Windows1 snapshot, in list order == box child order
+
+    const WindowsProxy = Gio.DBusProxy.makeProxyWrapper(WINDOWS_IFACE);
+    const proxy = WindowsProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Windows');
+    const CoreProxy = Gio.DBusProxy.makeProxyWrapper(CORE_IFACE);
+    const core = CoreProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Core');
+
+    const iconFor = (appId) => {
+        if (appId) {
+            const info = Gio.DesktopAppInfo.new(`${appId}.desktop`);
+            const icon = info && info.get_icon();
+            if (icon) return icon;
+        }
+        // Many app_ids double as icon names; the themed lookup falls back cleanly.
+        return Gio.ThemedIcon.new_from_names(appId ? [appId, 'application-x-executable'] : ['application-x-executable']);
+    };
+
+    const render = () => {
+        for (let c = box.get_first_child(); c; c = box.get_first_child()) box.remove(c);
+        for (const w of wins) {
+            const btn = new Gtk.Button();
+            btn.add_css_class('flat');
+            btn.add_css_class('taskbar-item');
+            if (w.focused) btn.add_css_class('taskbar-active');
+            const img = Gtk.Image.new_from_gicon(iconFor(w.app_id));
+            img.set_pixel_size(24);
+            btn.set_child(img);
+            btn.set_tooltip_text(w.title || w.app_id || `window ${w.id}`);
+            btn.connect('clicked', () =>
+                proxy.ActivateRemote(w.id, 0, (_r, err) => {
+                    if (err) ctx.logError(err, 'taskbar: Activate failed');
+                })
+            );
+            box.append(btn);
+        }
+    };
+
+    // The Windows property is served non-cached (EmitsChangedSignal=false), so read it
+    // through Properties.Get on every Changed — never through the proxy's stale cache.
+    const readWindows = () => {
+        Gio.DBus.session.call(
+            'org.theshell.Core',
+            '/org/theshell/Windows',
+            'org.freedesktop.DBus.Properties',
+            'Get',
+            new GLib.Variant('(ss)', ['org.theshell.Windows1', 'Windows']),
+            null,
+            Gio.DBusCallFlags.NONE,
+            -1,
+            null,
+            (conn, res) => {
+                try {
+                    const [value] = conn.call_finish(res).deepUnpack();
+                    const list = value.deepUnpack();
+                    wins = list.map((entry) => {
+                        const get = (k) => (entry[k] !== undefined ? entry[k].deepUnpack() : undefined);
+                        return {
+                            id: get('id'),
+                            title: get('title') || '',
+                            app_id: get('app_id') || '',
+                            workspace: get('workspace'),
+                            focused: get('focused') === true,
+                        };
+                    });
+                } catch (e) {
+                    // Windows1 absent (older Core / bus down): empty taskbar, no noise.
+                    wins = [];
+                }
+                render();
+            }
+        );
+    };
+
+    readWindows();
+    ctx.subscribeSignal(proxy, 'Changed', () => readWindows());
+    ctx.subscribeSignal(proxy, 'FocusChanged', () => readWindows());
+    ctx.subscribeSignal(core, 'Ready', () => readWindows()); // Core (re)started
+
+    // --- pin support (shared pins.json in the pinned dock's dataDir) -----------------
+
+    const pinsDir = GLib.build_filenamev([GLib.get_user_state_dir(), 'theshell', 'bar', PINS_UUID]);
+    const pinsPath = GLib.build_filenamev([pinsDir, 'pins.json']);
+    const pinApp = (appId) => {
+        let pins = [];
+        try {
+            const [ok, bytes] = GLib.file_get_contents(pinsPath);
+            if (ok) pins = JSON.parse(new TextDecoder().decode(bytes));
+        } catch (e) {
+            // missing/invalid → start fresh
+        }
+        if (!Array.isArray(pins)) pins = [];
+        if (pins.some((p) => p && p.kind === 'app' && p.app === appId)) return;
+        pins.push({ kind: 'app', app: appId });
+        try {
+            GLib.mkdir_with_parents(pinsDir, 0o755);
+            GLib.file_set_contents(pinsPath, `${JSON.stringify(pins, null, 2)}\n`);
+        } catch (e) {
+            ctx.logError(e, 'taskbar: could not write pins.json');
+        }
+    };
+
+    // Which window icon sits at extension-local x (the bar's context-menu router hands
+    // us click coordinates in our widget's space).
+    const windowAt = (x) => {
+        let i = 0;
+        for (let c = box.get_first_child(); c; c = c.get_next_sibling()) {
+            const [ok, b] = c.compute_bounds(box);
+            if (ok && x >= b.get_x() && x <= b.get_x() + b.get_width()) return wins[i];
+            i += 1;
+        }
+        return null;
+    };
+
+    return {
+        widget: box,
+        contextMenu: (x) => {
+            const w = windowAt(typeof x === 'number' ? x : -1);
+            if (!w) return [];
+            const entries = [];
+            if (w.app_id && ctx.extensionEnabled && ctx.extensionEnabled(PINS_UUID)) {
+                entries.push({ label: `Pin ${w.app_id}`, activate: () => pinApp(w.app_id) });
+            }
+            entries.push({
+                label: `Close “${(w.title || w.app_id || 'window').slice(0, 28)}”`,
+                activate: () =>
+                    proxy.CloseRemote(w.id, (_r, err) => {
+                        if (err) ctx.logError(err, 'taskbar: Close failed');
+                    }),
+            });
+            return entries;
+        },
+    };
+}
+
+export function disable() {
+    // All timers/signals were ctx-tracked; nothing else to free.
+}
