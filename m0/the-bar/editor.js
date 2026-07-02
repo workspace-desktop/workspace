@@ -223,11 +223,18 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
         popover.set_child(outer);
     }
 
-    // Room for the scrollable content: the monitor minus the bar itself, the footer and the
-    // popover chrome. A conservative fallback when the monitor is unknown (not yet mapped).
+    // Room for the scrollable content: the monitor minus the footer and popover chrome, and
+    // minus the bar itself only when the bar actually eats vertical space (top/bottom — keeps
+    // the live-previewed bar visible under the popover). A side bar's `size` is horizontal
+    // thickness, and a free bar can sit anywhere; both get the full monitor height. The cap
+    // only has to keep the popup no taller than the output: the compositor then slides it
+    // fully on-screen wherever the anchor is. Conservative fallback when the monitor is
+    // unknown (not yet mapped).
     function maxContentHeight() {
         const g = monitorGeometry(barWidget);
-        const barSize = cur().size > 0 ? cur().size : 32;
+        const c = cur();
+        const horizontal = c.mode !== 'free' && (c.edge === 'top' || c.edge === 'bottom');
+        const barSize = horizontal ? (c.size > 0 ? c.size : 32) : 0;
         const FOOTER_AND_CHROME = 120;
         return Math.max(160, (g ? g.height : 800) - barSize - FOOTER_AND_CHROME);
     }
