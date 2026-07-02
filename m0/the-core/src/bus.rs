@@ -60,8 +60,8 @@ pub enum DbusCmd {
     /// The desktop color-scheme read on the bus thread (portal Settings): `true` =
     /// prefer-dark. Seeds the overview backdrop theme.
     ThemeDetected(bool),
-    /// `Core1.Screenshot(path)` — dump the next composited frame to `path` as PNG
-    /// (dev/agent tooling; see src/screenshot.rs).
+    /// `Core1.Screenshot(name)` — capture the scene into the shell's private
+    /// screenshot directory (see src/screenshot.rs; the name is a sanitized basename).
     Screenshot(String),
     /// `Windows1.Activate(id, _timestamp)` — focus a window, switching to its
     /// workspace first if needed. (The timestamp is accepted per the spec but unused
@@ -213,17 +213,22 @@ impl Core1 {
         Ok(())
     }
 
-    /// `Screenshot(s path)` — write the next composited frame to `path` as a PNG.
-    /// Returns immediately; the file appears when the next frame renders. A dev/agent
+    /// `Screenshot(s name) → s path` — render the current scene offscreen and write
+    /// `$XDG_RUNTIME_DIR/theshell/screenshots/<name>.png`; returns the full path. The
+    /// name must be a bare filename (no '/', no '..') — the target directory is FIXED
+    /// and user-private, so a bus peer (e.g. a sandboxed app with session-bus access)
+    /// can never point the compositor at an arbitrary file to overwrite. A dev/agent
     /// tool (the host compositor can't capture the nested session for us).
-    async fn screenshot(&self, path: &str) -> zbus::fdo::Result<()> {
-        if path.is_empty() {
-            return Err(zbus::fdo::Error::InvalidArgs("empty path".into()));
+    async fn screenshot(&self, name: &str) -> zbus::fdo::Result<String> {
+        if name.is_empty() || name.contains('/') || name.contains("..") {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "name must be a bare filename (no '/', no '..')".into(),
+            ));
         }
         self.cmd_tx
-            .send(DbusCmd::Screenshot(path.to_string()))
+            .send(DbusCmd::Screenshot(name.to_string()))
             .map_err(to_fdo)?;
-        Ok(())
+        Ok(crate::screenshot::path_for(name).display().to_string())
     }
 
     /// Emitted once the Core's bus is up and serving.

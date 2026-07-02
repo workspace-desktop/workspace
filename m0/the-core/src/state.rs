@@ -324,10 +324,13 @@ impl TheCore {
                                 data.state.queue_redraw();
                             }
                         }
-                        DbusCmd::Screenshot(path) => {
-                            // Clone the Rc out first so the hook can take &mut state.
+                        DbusCmd::Screenshot(name) => {
+                            // The bus validated the bare name; the path is always inside
+                            // the shell's private screenshot dir. Clone the Rc out first
+                            // so the hook can take &mut state.
+                            let path = crate::screenshot::path_for(&name);
                             if let Some(hook) = data.state.winit_screenshot.clone() {
-                                hook(&mut data.state, std::path::Path::new(&path));
+                                hook(&mut data.state, &path);
                             } else {
                                 tracing::warn!("Core1.Screenshot: no render backend hook (TTY/tests)");
                             }

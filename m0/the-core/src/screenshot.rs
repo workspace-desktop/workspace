@@ -12,7 +12,7 @@
 //! sources as the live path) is rendered into a fresh offscreen GLES texture on
 //! demand and read back — works at any time, costs one extra full render.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::damage::OutputDamageTracker;
@@ -23,6 +23,26 @@ use smithay::output::Output;
 use smithay::utils::{Buffer as BufferCoord, Rectangle, Size, Transform};
 
 use crate::state::TheCore;
+
+/// The FIXED, user-private screenshot directory: `$XDG_RUNTIME_DIR/theshell/screenshots`
+/// (0700 runtime dir; tmpfs, so writes can't stall on slow media either). Falls back to
+/// /tmp per-uid when the runtime dir is unset (dev shells).
+pub fn shots_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("theshell").join("screenshots")
+}
+
+/// The full path a sanitized `name` lands at (".png" appended when missing).
+pub fn path_for(name: &str) -> PathBuf {
+    let file = if name.ends_with(".png") {
+        name.to_string()
+    } else {
+        format!("{name}.png")
+    };
+    shots_dir().join(file)
+}
 
 /// Render the current scene into an offscreen buffer and write `path` as PNG.
 /// Never panics — every failure is logged and swallowed (a broken screenshot must
@@ -106,6 +126,8 @@ pub fn capture_offscreen(state: &mut TheCore, renderer: &mut GlesRenderer, outpu
 /// Encode RGBA read-back bytes as a top-down opaque PNG. GL read-back is bottom-up,
 /// so rows are flipped; alpha is forced opaque (post-composite alpha is meaningless,
 /// and tiny-skia treats input as premultiplied — garbage alpha would tint pixels).
+/// The encode + file write run on a DETACHED thread: the GL read-back must happen on
+/// the calloop thread, but nothing after it may block compositing.
 fn write_png(bytes: &[u8], size: Size<i32, BufferCoord>, path: &Path) {
     let (w, h) = (size.w as usize, size.h as usize);
     if bytes.len() < w * h * 4 {
@@ -119,15 +141,29 @@ fn write_png(bytes: &[u8], size: Size<i32, BufferCoord>, path: &Path) {
             rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
         }
     }
-    let Some(int_size) = resvg::tiny_skia::IntSize::from_wh(w as u32, h as u32) else {
-        return; // guarded non-zero above
-    };
-    let Some(pixmap) = resvg::tiny_skia::Pixmap::from_vec(rgba, int_size) else {
-        tracing::warn!("screenshot: pixmap construction failed");
-        return;
-    };
-    match pixmap.save_png(path) {
-        Ok(()) => tracing::info!(?path, "screenshot written"),
-        Err(e) => tracing::warn!(error = %e, ?path, "screenshot: PNG write failed"),
+    let path = path.to_path_buf();
+    let spawned = std::thread::Builder::new()
+        .name("the-core-screenshot".into())
+        .spawn(move || {
+            if let Some(dir) = path.parent() {
+                if let Err(e) = std::fs::create_dir_all(dir) {
+                    tracing::warn!(error = %e, ?dir, "screenshot: cannot create directory");
+                    return;
+                }
+            }
+            let Some(int_size) = resvg::tiny_skia::IntSize::from_wh(w as u32, h as u32) else {
+                return; // guarded non-zero by the caller
+            };
+            let Some(pixmap) = resvg::tiny_skia::Pixmap::from_vec(rgba, int_size) else {
+                tracing::warn!("screenshot: pixmap construction failed");
+                return;
+            };
+            match pixmap.save_png(&path) {
+                Ok(()) => tracing::info!(?path, "screenshot written"),
+                Err(e) => tracing::warn!(error = %e, ?path, "screenshot: PNG write failed"),
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "screenshot: writer thread failed to spawn");
     }
 }
