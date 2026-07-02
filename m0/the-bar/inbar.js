@@ -363,10 +363,20 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         const add = (label, item) => {
             const b = new Gtk.Button({ label });
             b.connect('clicked', () => {
-                pop.popdown();
+                // Re-resolve at click time — the menu can outlive external edits. An
+                // extension re-enabled elsewhere while the menu sat open must not be
+                // inserted a second time; that click just closes the menu.
+                if (item.type === 'extension') {
+                    const now = host.listExtensions().find((e) => e.uuid === item.uuid);
+                    if (!now || now.enabled) return pop.popdown();
+                }
                 const t = insertTargetAt(x, y);
-                if (!t) return;
-                apply(insertAt(currentItems(), host.slotSequence(t.slot), t.slot, t.at, item));
+                // Close only when the edit TOOK: a failed persist keeps the menu open
+                // so the failure is visible (same contract as the item menus).
+                if (t && !apply(insertAt(currentItems(), host.slotSequence(t.slot), t.slot, t.at, item))) {
+                    return;
+                }
+                pop.popdown();
             });
             list.append(b);
         };
