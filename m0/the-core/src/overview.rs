@@ -449,7 +449,6 @@ pub fn window_at(state: &TheCore, full: Size<i32, Logical>, pos: Point<f64, Logi
         return None;
     }
     let lay = layout(full, 1.0);
-    let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
 
     let unmap = |dest: Rectangle<i32, Logical>| unmap_point(dest, full, pos);
 
