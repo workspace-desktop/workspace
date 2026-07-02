@@ -48,16 +48,18 @@ export function deriveSurface(bar) {
         anchors[perpEnd] = true;
     } // align center → only the edge anchor (centered, natural size)
 
-    // Exclusive zone: 'auto' reserves the bar's thickness (or its natural size when
-    // size:0); 'respect' = 0 (no reservation, but positioned in the free zone); 'ignore'
-    // = -1 (no reservation, ignores other bars); an explicit int passes through.
+    // Exclusive zone: 'auto' reserves the bar's MEASURED size (auto-natural), never the
+    // configured thickness — `size` is only a minimum (a size request), and content can
+    // legitimately exceed it (font scale, tall widgets). Reserving the configured number
+    // left the surplus unreserved, so a tucked-in dock crossed into the bar's bottom
+    // edge. 'respect' = 0 (no reservation, positioned in the free zone); 'ignore' = -1
+    // (no reservation, ignores other bars); an explicit int passes through.
     // (config.js already coerced a reserve request on a non-`fill` bar to 'respect'.)
     let exclusiveZone;
     if (bar.exclusive === 'respect') exclusiveZone = 0;
     else if (bar.exclusive === 'ignore') exclusiveZone = -1;
     else if (Number.isInteger(bar.exclusive)) exclusiveZone = bar.exclusive;
-    else if (bar.size > 0) exclusiveZone = bar.size; // 'auto' with a fixed thickness
-    else exclusiveZone = 'auto-natural'; // 'auto' + size:0 → reserve the natural size
+    else exclusiveZone = 'auto-natural'; // 'auto' → reserve what is actually on screen
 
     return {
         namespace: `theshell-bar:${bar.id}`,
