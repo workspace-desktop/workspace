@@ -254,11 +254,18 @@ app.connect('activate', () => {
 
     let pickedWindow = null;
     refreshUi = () => {
-        // A pick from a previous open (or a since-closed window) must not silently
-        // arm Capture with nothing visibly selected.
-        if (pickedWindow !== null && !windowsList.some((w) => w.id === pickedWindow)) {
+        // A pick from a previous open (or a since-closed / off-workspace window)
+        // must not silently arm Capture: the Core rejects stashed ids, so a
+        // stale pick would click through to nothing.
+        if (
+            pickedWindow !== null &&
+            !windowsList.some((w) => w.id === pickedWindow && w.workspace === activeWs)
+        ) {
             pickedWindow = null;
         }
+        // Every path that clears region re-enters here — keep the rubber band
+        // in sync so no uncapturable selection box lingers on screen.
+        if (region === null) rubber.set_visible(false);
         for (let c = modes.get_first_child(); c; c = modes.get_first_child()) modes.remove(c);
         for (const [label, m] of [
             ['Screen', 'screen'],
