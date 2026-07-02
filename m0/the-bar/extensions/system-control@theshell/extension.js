@@ -113,6 +113,32 @@ function buildHeader(ctx, life) {
     title.add_css_class('heading');
     row.append(title);
 
+    // Screenshot — opens the-shot (screen/window/region UI). the-shot is a unique
+    // GApplication, so a plain spawn shows or toggles the resident instance; the
+    // wrapper script resolves via THESHELL_ROOT (the supervisor exports it) with an
+    // in-tree fallback.
+    const shot = new Gtk.Button({ icon_name: 'camera-photo-symbolic', has_frame: false });
+    shot.set_tooltip_text('Screenshot');
+    shot.update_property([Gtk.AccessibleProperty.LABEL], ['Screenshot']);
+    shot.connect('clicked', () => {
+        const { Gio, GLib } = ctx;
+        try {
+            const root = GLib.getenv('THESHELL_ROOT');
+            const selfDir = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
+            const script = root
+                ? GLib.build_filenamev([root, 'the-shot', 'run-shot.sh'])
+                : GLib.build_filenamev([selfDir, '..', '..', '..', 'the-shot', 'run-shot.sh']);
+            const launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE);
+            const env = GLib.get_environ().filter((v) => !v.startsWith('CORE_WAYLAND_DISPLAY='));
+            env.push(`CORE_WAYLAND_DISPLAY=${GLib.getenv('WAYLAND_DISPLAY') || 'wayland-1'}`);
+            launcher.set_environ(env);
+            launcher.spawnv(['setsid', script]);
+        } catch (err) {
+            ctx.logError(err, 'system-control: could not open the screenshot UI');
+        }
+    });
+    row.append(shot);
+
     const settings = new Gtk.Button({ icon_name: 'emblem-system-symbolic', has_frame: false });
     settings.set_tooltip_text('Settings — coming soon');
     settings.set_sensitive(false);

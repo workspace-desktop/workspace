@@ -1,0 +1,379 @@
+#!/usr/bin/env -S gjs -m
+//
+// the-shot — the shell's screenshot UI, GNOME-style.
+//
+// A fullscreen overlay with a small control pill: capture the whole SCREEN, a
+// WINDOW (picked from the live Windows1 list), or a REGION (drag a rectangle on the
+// dimmed screen). Photos land in ~/Pictures/Screenshots/ with timestamped names.
+// The cursor toggle is a stub for now: the nested Core never composites a cursor
+// (the host draws it), so captures are cursor-less until the TTY backend's cursor
+// plane lands. VIDEO is deferred to wlr-screencopy (a real capture stream).
+//
+// Capture flow: the Core renders offscreen into its PRIVATE screenshot dir
+// (Core1.Screenshot / ScreenshotArea / ScreenshotWindow — fire-and-forget, path
+// returned up front), the-shot hides itself first (it must not be in the picture!),
+// polls for the file and MOVES it to ~/Pictures/Screenshots.
+//
+// Process model: unique GApplication (org.theshell.Shot) — first spawn shows, later
+// spawns (PrintScreen in the Core, the system-control camera button) toggle the
+// resident instance.
+
+import Gtk from 'gi://Gtk?version=4.0';
+import Gdk from 'gi://Gdk?version=4.0';
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+import system from 'system';
+
+const LayerShell = await import('gi://Gtk4LayerShell')
+    .then((m) => m.default)
+    .catch(() => null);
+
+const CoreProxy = Gio.DBusProxy.makeProxyWrapper(`
+<node><interface name="org.theshell.Core1">
+  <method name="Screenshot"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
+  <method name="ScreenshotArea">
+    <arg type="i" direction="in"/><arg type="i" direction="in"/>
+    <arg type="i" direction="in"/><arg type="i" direction="in"/>
+    <arg type="s" direction="in"/><arg type="s" direction="out"/>
+  </method>
+  <method name="ScreenshotWindow">
+    <arg type="u" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="out"/>
+  </method>
+</interface></node>`);
+const WorkspacesProxy = Gio.DBusProxy.makeProxyWrapper(`
+<node><interface name="org.theshell.Workspaces1">
+  <property name="ActiveWorkspace" type="u" access="read"/>
+</interface></node>`);
+
+const SAVE_DIR = GLib.build_filenamev([
+    GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES) ||
+        GLib.build_filenamev([GLib.get_home_dir(), 'Pictures']),
+    'Screenshots',
+]);
+
+const app = new Gtk.Application({ application_id: 'org.theshell.Shot' });
+
+let win = null;
+let visible = false;
+let core = null;
+let mode = 'screen'; // screen | window | region
+let region = null; // {x, y, w, h} from the drag
+let windowsList = []; // Windows1 snapshot for the window picker
+let activeWs = 0; // only active-workspace windows are on screen to capture
+let workspaces = null;
+let refreshUi = () => {};
+
+function show() {
+    if (!win) return;
+    region = null;
+    try {
+        activeWs = workspaces?.ActiveWorkspace ?? 0;
+    } catch (e) {
+        activeWs = 0;
+    }
+    refreshWindows(() => refreshUi());
+    visible = true;
+    win.set_visible(true);
+    win.present();
+}
+function hide() {
+    if (!win) return;
+    visible = false;
+    win.set_visible(false);
+}
+
+function refreshWindows(done) {
+    Gio.DBus.session.call(
+        'org.theshell.Core',
+        '/org/theshell/Windows',
+        'org.freedesktop.DBus.Properties',
+        'Get',
+        new GLib.Variant('(ss)', ['org.theshell.Windows1', 'Windows']),
+        null,
+        Gio.DBusCallFlags.NONE,
+        -1,
+        null,
+        (conn, res) => {
+            try {
+                const [value] = conn.call_finish(res).deepUnpack();
+                windowsList = value.deepUnpack().map((entry) => {
+                    const get = (k) => (entry[k] !== undefined ? entry[k].deepUnpack() : undefined);
+                    return {
+                        id: get('id'),
+                        title: get('title') || get('app_id') || `window ${get('id')}`,
+                        workspace: get('workspace'),
+                    };
+                });
+            } catch (e) {
+                windowsList = [];
+            }
+            done();
+        }
+    );
+}
+
+// Move the Core's private capture to ~/Pictures/Screenshots once it appears (the
+// call is fire-and-forget; poll briefly — failure means no file, reason in the
+// Core's log).
+function collect(privatePath) {
+    // Seconds + a monotonic suffix: two captures in the same calendar second must
+    // not overwrite each other.
+    const stamp = GLib.DateTime.new_now_local().format('%Y-%m-%d-%H%M%S');
+    const uniq = `${GLib.get_monotonic_time() % 1000000}`;
+    const dest = GLib.build_filenamev([SAVE_DIR, `Screenshot-${stamp}-${uniq}.png`]);
+    let tries = 0;
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
+        tries += 1;
+        if (GLib.file_test(privatePath, GLib.FileTest.EXISTS)) {
+            try {
+                GLib.mkdir_with_parents(SAVE_DIR, 0o755);
+                Gio.File.new_for_path(privatePath).move(
+                    Gio.File.new_for_path(dest),
+                    Gio.FileCopyFlags.OVERWRITE,
+                    null,
+                    null
+                );
+                print(`the-shot: saved ${dest}`);
+            } catch (e) {
+                logError(e, 'the-shot: could not move the capture');
+            }
+            return GLib.SOURCE_REMOVE;
+        }
+        if (tries > 20) {
+            log('the-shot: capture never appeared (see the Core log)');
+            return GLib.SOURCE_REMOVE;
+        }
+        return GLib.SOURCE_CONTINUE;
+    });
+}
+
+// Capture with the UI hidden first — the overlay must not photobomb. The Core
+// renders on demand, so a short settle delay after hiding is enough.
+function capture(kind, arg) {
+    hide();
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
+        const name = `shot-${GLib.get_monotonic_time()}`;
+        const cb = (res, err) => {
+            if (err) {
+                logError(err, 'the-shot: capture call failed');
+                return;
+            }
+            collect(`${res}`);
+        };
+        if (kind === 'screen') core.ScreenshotRemote(name, cb);
+        else if (kind === 'window') core.ScreenshotWindowRemote(arg, name, cb);
+        else if (kind === 'region')
+            core.ScreenshotAreaRemote(arg.x, arg.y, arg.w, arg.h, name, cb);
+        return GLib.SOURCE_REMOVE;
+    });
+}
+
+app.connect('activate', () => {
+    if (win) {
+        if (visible) hide();
+        else show();
+        return;
+    }
+    app.hold();
+
+    core = CoreProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Core');
+    workspaces = WorkspacesProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Workspaces');
+
+    win = new Gtk.ApplicationWindow({ application: app, title: 'Screenshot' });
+    if (LayerShell && LayerShell.is_supported()) {
+        LayerShell.init_for_window(win);
+        LayerShell.set_namespace(win, 'theshell-shot');
+        LayerShell.set_layer(win, LayerShell.Layer.OVERLAY);
+        for (const e of ['TOP', 'BOTTOM', 'LEFT', 'RIGHT']) {
+            LayerShell.set_anchor(win, LayerShell.Edge[e], true);
+        }
+        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND);
+        LayerShell.set_exclusive_zone(win, -1);
+    }
+
+    const css = new Gtk.CssProvider();
+    css.load_from_string(`
+        window.theshell-shot { background: rgba(10, 12, 16, 0.45); }
+        .shot-pill { background: rgba(24, 26, 32, 0.96); border-radius: 16px; padding: 14px; }
+        .shot-pill label { color: #e6e6ea; }
+        .shot-hint { color: rgba(230, 230, 234, 0.75); font-size: 12px; }
+        .shot-region { border: 2px solid rgba(80, 110, 255, 0.95);
+                       background: rgba(80, 110, 255, 0.15); }
+    `);
+    const display = Gdk.Display.get_default();
+    if (display) {
+        Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+    win.add_css_class('theshell-shot');
+
+    // A Fixed root so the region rectangle can be positioned freely; the pill floats
+    // bottom-centre via an overlay.
+    const overlay = new Gtk.Overlay();
+    const canvas = new Gtk.Fixed();
+    overlay.set_child(canvas);
+    win.set_child(overlay);
+
+    // The visible drag rectangle (region mode).
+    const rubber = new Gtk.Box();
+    rubber.add_css_class('shot-region');
+    rubber.set_visible(false);
+    canvas.put(rubber, 0, 0);
+
+    // --- the control pill --------------------------------------------------------
+    const pill = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL,
+        spacing: 10,
+        halign: Gtk.Align.CENTER,
+        valign: Gtk.Align.END,
+        margin_bottom: 48,
+    });
+    pill.add_css_class('shot-pill');
+    overlay.add_overlay(pill);
+
+    const modes = new Gtk.Box({ spacing: 6, halign: Gtk.Align.CENTER });
+    pill.append(modes);
+    const windowRow = new Gtk.Box({ spacing: 6, halign: Gtk.Align.CENTER });
+    pill.append(windowRow);
+    const hint = new Gtk.Label({ label: '' });
+    hint.add_css_class('shot-hint');
+    pill.append(hint);
+
+    const actions = new Gtk.Box({ spacing: 8, halign: Gtk.Align.CENTER });
+    pill.append(actions);
+    const cursorToggle = new Gtk.ToggleButton({ label: 'Show cursor', sensitive: false });
+    cursorToggle.set_tooltip_text(
+        'The nested Core never draws the cursor (the host does) — cursor compositing lands with the TTY backend'
+    );
+    actions.append(cursorToggle);
+    const snap = new Gtk.Button({ label: '📷  Capture' });
+    snap.add_css_class('suggested-action');
+    actions.append(snap);
+    const videoBtn = new Gtk.Button({ label: '🎥  Record', sensitive: false });
+    videoBtn.set_tooltip_text('Recording lands with wlr-screencopy (a real capture stream)');
+    actions.append(videoBtn);
+
+    let pickedWindow = null;
+    refreshUi = () => {
+        // A pick from a previous open (or a since-closed / off-workspace window)
+        // must not silently arm Capture: the Core rejects stashed ids, so a
+        // stale pick would click through to nothing.
+        if (
+            pickedWindow !== null &&
+            !windowsList.some((w) => w.id === pickedWindow && w.workspace === activeWs)
+        ) {
+            pickedWindow = null;
+        }
+        // Every path that clears region re-enters here — keep the rubber band
+        // in sync so no uncapturable selection box lingers on screen.
+        if (region === null) rubber.set_visible(false);
+        for (let c = modes.get_first_child(); c; c = modes.get_first_child()) modes.remove(c);
+        for (const [label, m] of [
+            ['Screen', 'screen'],
+            ['Window', 'window'],
+            ['Region', 'region'],
+        ]) {
+            const b = new Gtk.Button({ label });
+            if (mode === m) b.add_css_class('suggested-action');
+            b.connect('clicked', () => {
+                mode = m;
+                region = null;
+                rubber.set_visible(false);
+                refreshUi();
+            });
+            modes.append(b);
+        }
+        for (let c = windowRow.get_first_child(); c; c = windowRow.get_first_child())
+            windowRow.remove(c);
+        if (mode === 'window') {
+            // Only active-workspace windows are on screen to capture (the Core
+            // rejects stashed ids — no file would appear).
+            const here = windowsList.filter((w) => w.workspace === activeWs);
+            if (!here.length) windowRow.append(new Gtk.Label({ label: 'No windows' }));
+            for (const w of here.slice(0, 6)) {
+                const b = new Gtk.Button({ label: w.title.slice(0, 22) });
+                if (pickedWindow === w.id) b.add_css_class('suggested-action');
+                b.connect('clicked', () => {
+                    pickedWindow = w.id;
+                    refreshUi();
+                });
+                windowRow.append(b);
+            }
+        }
+        hint.set_label(
+            mode === 'region'
+                ? region
+                    ? `Region: ${region.w}×${region.h}`
+                    : 'Drag anywhere on the screen to select a region'
+                : mode === 'window'
+                  ? 'Pick a window (active workspace only), then Capture'
+                  : 'Captures the whole screen'
+        );
+        snap.set_sensitive(
+            mode === 'screen' ||
+                (mode === 'window' && pickedWindow !== null) ||
+                (mode === 'region' && region !== null)
+        );
+    };
+    refreshUi();
+
+    snap.connect('clicked', () => {
+        if (mode === 'screen') capture('screen');
+        else if (mode === 'window' && pickedWindow !== null) capture('window', pickedWindow);
+        else if (mode === 'region' && region) capture('region', region);
+    });
+
+    // --- region drag on the dimmed screen ------------------------------------------
+    const drag = new Gtk.GestureDrag();
+    let sx = 0;
+    let sy = 0;
+    drag.connect('drag-begin', (_g, x, y) => {
+        if (mode !== 'region') return;
+        sx = x;
+        sy = y;
+        rubber.set_visible(true);
+        canvas.move(rubber, x, y);
+        rubber.set_size_request(1, 1);
+    });
+    drag.connect('drag-update', (_g, dx, dy) => {
+        if (mode !== 'region') return;
+        const x = Math.min(sx, sx + dx);
+        const y = Math.min(sy, sy + dy);
+        canvas.move(rubber, x, y);
+        rubber.set_size_request(Math.max(1, Math.abs(dx)), Math.max(1, Math.abs(dy)));
+    });
+    drag.connect('drag-end', (_g, dx, dy) => {
+        if (mode !== 'region') return;
+        region = {
+            x: Math.round(Math.min(sx, sx + dx)),
+            y: Math.round(Math.min(sy, sy + dy)),
+            w: Math.round(Math.abs(dx)),
+            h: Math.round(Math.abs(dy)),
+        };
+        if (region.w < 4 || region.h < 4) region = null;
+        refreshUi();
+    });
+    canvas.add_controller(drag);
+
+    const keys = new Gtk.EventControllerKey();
+    keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE);
+    keys.connect('key-pressed', (_c, keyval) => {
+        if (keyval === Gdk.KEY_Escape) {
+            hide();
+            return true;
+        }
+        if (keyval === Gdk.KEY_Return && snap.get_sensitive()) {
+            snap.activate();
+            return true;
+        }
+        return false;
+    });
+    win.add_controller(keys);
+    win.connect('close-request', () => {
+        hide();
+        return true;
+    });
+
+    if (!ARGV.includes('--start-hidden')) show();
+});
+
+app.run([system.programInvocationName]);
