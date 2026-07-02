@@ -198,6 +198,7 @@ app.connect('activate', () => {
         // firing after the editor already applied the same change) so an open popover
         // isn't disturbed by a no-op configure.
         let _lastSig = null;
+        let _lastEdge = barCfg.edge; // edge flips notify orientation-aware extensions
         // Spacers depend on items + orientation, NOT the surface sig below (which omits
         // items). Tracked separately so a spacer-only preview still re-lays-out.
         let _lastItemsSig = JSON.stringify([barCfg.items || null, horizontal, barCfg.autoMount]);
@@ -226,6 +227,10 @@ app.connect('activate', () => {
             const horiz = d.orientation === 'horizontal';
             const ORIENT2 = horiz ? Gtk.Orientation.HORIZONTAL : Gtk.Orientation.VERTICAL;
             for (const w of [bar, slots.start, slots.center, slots.end]) w.set_orientation(ORIENT2);
+            if (cfg.edge !== _lastEdge) {
+                _lastEdge = cfg.edge;
+                host.notifyEdgeChanged(); // docks re-orient their icon stacks
+            }
             // Reset the inset to the new along-axis (clear all 4 first so a flipped edge
             // is clean).
             for (const m of ['margin_start', 'margin_end', 'margin_top', 'margin_bottom']) bar[m] = 0;
