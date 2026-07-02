@@ -205,6 +205,9 @@ impl TheCore {
         // a 220ms zoom is imperceptible.)
         let raw = self.overview_raw_progress();
         self.overview.showing = show;
+        // A state change from ANY source (bus, click, Esc) retires a half-done Super
+        // tap: its release must not immediately re-toggle what just happened.
+        self.pending_super_overview = false;
         self.overview.since = if !animate {
             None
         } else if raw < 1.0 {
@@ -641,12 +644,14 @@ where
         if dest.size.w <= 1 || dest.size.h <= 1 {
             continue;
         }
-        let scene = if i == state.active_workspace {
-            active_scene(renderer, &state.space, output, alpha)
-        } else {
-            stashed_scene(renderer, &state.workspaces[i].stashed, output, alpha)
-        };
-        wrap_into(scene, full, dest, &mut out);
+        // The ACTIVE workspace's thumb stays a framed panel: its surfaces already
+        // render in the tile right below, and emitting the same surface's elements
+        // (same ids) twice in one frame makes damage attribution ambiguous. The
+        // accent ring marks it; the tile IS its preview.
+        if i != state.active_workspace {
+            let scene = stashed_scene(renderer, &state.workspaces[i].stashed, output, alpha);
+            wrap_into(scene, full, dest, &mut out);
+        }
 
         // Base fill between the content and the ring: an empty workspace reads as a
         // framed panel, and the ring reads as a BORDER, not a slab.

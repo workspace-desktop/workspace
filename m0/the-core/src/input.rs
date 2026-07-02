@@ -230,12 +230,15 @@ impl TheCore {
                     return;
                 }
 
-                // While the overview owns the scene, PRESSES that don't land on the
+                // While the overview owns the SCREEN (including the 220ms zooms, when
+                // the scene is still miniatures), PRESSES that don't land on the
                 // Top/Overlay chrome (the bar keeps working) are overview UI: a
                 // thumbnail switches workspaces (staying in the overview), the tile or
                 // the backdrop leaves it. Nothing is forwarded — the windows on screen
-                // are miniatures, not real click targets. Releases never enter here.
-                if self.overview_showing()
+                // are miniatures, not real click targets. During the exit zoom presses
+                // are consumed but act on nothing (the user already chose to leave).
+                // Releases never enter here.
+                if self.overview_render_active()
                     && button_state == ButtonState::Pressed
                     && self
                         .chrome_surface_under(pointer.current_location())
@@ -243,7 +246,7 @@ impl TheCore {
                 {
                     let loc = pointer.current_location();
                     self.pending_overview_releases.insert(button);
-                    if button == BTN_LEFT {
+                    if button == BTN_LEFT && self.overview_showing() {
                         let size = self
                             .space
                             .outputs()

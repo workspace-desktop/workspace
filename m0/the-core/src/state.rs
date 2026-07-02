@@ -513,12 +513,14 @@ impl TheCore {
     /// What the POINTER should focus at `pos`: everything normally, chrome only while
     /// the overview owns the scene (windows are miniatures then — hovering the tile
     /// must not deliver wl_pointer focus to the window that happens to sit under the
-    /// unscaled coordinates).
+    /// unscaled coordinates). Keyed on RENDER-active, not the target stage: during the
+    /// 220ms exit zoom the screen still shows miniatures, so input must still treat
+    /// them as such.
     pub fn pointer_surface_under(
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        if self.overview_showing() {
+        if self.overview_render_active() {
             self.chrome_surface_under(pos)
         } else {
             self.surface_under(pos)
