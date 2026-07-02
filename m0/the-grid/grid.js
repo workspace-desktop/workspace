@@ -93,6 +93,7 @@ let visible = false;
 let layout = loadLayout();
 let apps = []; // discovery result
 let byId = new Map();
+let appsFresh = 0; // monotonic µs of the last discovery (cache window below)
 let ws = null; // Workspaces1 proxy
 let overview = null; // Overview1 proxy
 let activeWs = 0;
@@ -101,10 +102,30 @@ let weSetOverview = false;
 
 // `echo` = also drive the Core's Overview1 stage (false when we're FOLLOWING a
 // StateChanged that already happened — echoing it back would loop).
-function show(echo = true) {
-    if (!win) return;
+// (Re)run discovery. Synchronous (Gio.AppInfo.get_all reads every XDG data dir), so
+// callers keep it OFF the show path when a cached list exists — a stale cache
+// refreshes in an idle after the grid is already on screen.
+function refreshApps() {
     apps = discoverApps();
     byId = new Map(apps.map((a) => [a.id, a]));
+    appsFresh = GLib.get_monotonic_time();
+}
+
+function show(echo = true) {
+    if (!win) return;
+    if (!apps.length) {
+        refreshApps(); // first open: nothing to show without it
+    } else if (GLib.get_monotonic_time() - appsFresh > 30e6) {
+        // Show the cached list INSTANTLY; refresh + re-render right after first paint
+        // (new installs appear a beat later instead of freezing the click).
+        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            if (visible) {
+                refreshApps();
+                rebuild();
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+    }
     rebuild();
     visible = true;
     win.set_visible(true);
@@ -133,11 +154,11 @@ function toggle() {
 // ---- UI building ----------------------------------------------------------------------
 
 function appIcon(a, size) {
+    // Icon-less entries (AppImages carry no icon without unpacking) share one
+    // generic-executable placeholder.
     const img = a.icon
         ? Gtk.Image.new_from_gicon(a.icon)
-        : Gtk.Image.new_from_icon_name(
-              a.kind === 'appimage' ? 'application-x-executable' : 'application-x-executable'
-          );
+        : Gtk.Image.new_from_icon_name('application-x-executable');
     img.set_pixel_size(size);
     return img;
 }
