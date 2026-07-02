@@ -147,6 +147,16 @@ impl TheCore {
         self.refresh_windows_snapshot();
     }
 
+    /// `Windows1.MoveToWorkspace`: relocate by bus id (shares the overview drag's
+    /// move helper; the workspace index was validated on the bus thread).
+    pub fn move_window_by_id(&mut self, id: u32, ws: usize) {
+        let Some((window, _)) = self.window_by_id(id) else {
+            tracing::info!(id, "Windows1.MoveToWorkspace: unknown window id");
+            return;
+        };
+        self.move_window_to_workspace(&window, ws);
+    }
+
     /// `Windows1.Close`: ask the window to close (xdg send_close — a REQUEST; the
     /// client may prompt to save. The window leaves the snapshot when it really goes).
     pub fn close_window_by_id(&mut self, id: u32) {

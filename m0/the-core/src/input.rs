@@ -179,6 +179,23 @@ impl TheCore {
                 };
 
                 let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
+
+                // An armed overview drag follows the cursor; past the slop threshold it
+                // becomes a real drag (the renderer draws the ghost + drop feedback).
+                let mut drag_active = false;
+                if let Some(drag) = &mut self.overview.drag {
+                    drag.pos = pos;
+                    if !drag.started {
+                        let dx = pos.x - drag.press.x;
+                        let dy = pos.y - drag.press.y;
+                        drag.started = (dx * dx + dy * dy).sqrt() > crate::overview::DRAG_SLOP;
+                    }
+                    drag_active = drag.started;
+                }
+                if drag_active {
+                    self.queue_redraw();
+                }
+
                 let serial = SERIAL_COUNTER.next_serial();
                 let pointer = self.seat.get_pointer().unwrap();
                 let under = self.pointer_surface_under(pos);
@@ -227,6 +244,52 @@ impl TheCore {
                 if button_state == ButtonState::Released
                     && self.pending_overview_releases.remove(&button)
                 {
+                    if button == BTN_LEFT {
+                        if let Some(drag) = self.overview.drag.take() {
+                            let size = self
+                                .space
+                                .outputs()
+                                .next()
+                                .and_then(|o| self.space.output_geometry(o))
+                                .map(|g| g.size);
+                            if let Some(size) = size {
+                                let loc = pointer.current_location();
+                                if drag.started {
+                                    // DROP: on a workspace thumbnail → move the window
+                                    // there (staying in the overview); anywhere else →
+                                    // the drag just cancels.
+                                    if let crate::overview::OverviewHit::Thumb(i) =
+                                        crate::overview::hit(size, loc)
+                                    {
+                                        self.move_window_to_workspace(&drag.window, i);
+                                    }
+                                } else {
+                                    // A CLICK on a window miniature (never crossed the
+                                    // slop): activate it. In the tile that means focus
+                                    // + leave the overview; on a thumbnail it switches
+                                    // to that workspace (staying in the overview).
+                                    match drag.hit {
+                                        crate::overview::OverviewHit::Thumb(i) => {
+                                            self.activate_workspace(i as u32);
+                                            if self.focused_layer.is_some() {
+                                                self.refresh_layer_keyboard_focus();
+                                            }
+                                        }
+                                        _ => {
+                                            let id = crate::layout::window_state(&drag.window)
+                                                .map(|s| s.id as u32);
+                                            if let Some(id) = id {
+                                                self.focus_window_by_id(id); // focuses + leaves
+                                            } else {
+                                                self.set_overview(false, true);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            self.queue_redraw(); // ghost / feedback disappears
+                        }
+                    }
                     return;
                 }
 
@@ -254,19 +317,34 @@ impl TheCore {
                             .and_then(|o| self.space.output_geometry(o))
                             .map(|g| g.size);
                         if let Some(size) = size {
-                            match crate::overview::hit(size, loc) {
-                                crate::overview::OverviewHit::Thumb(i) => {
-                                    self.activate_workspace(i as u32);
-                                    // A workspace switch normally focuses the restored
-                                    // top window — but a keyboard-interactive layer
-                                    // (the launcher) is modal: give it its focus back.
-                                    if self.focused_layer.is_some() {
-                                        self.refresh_layer_keyboard_focus();
+                            let h = crate::overview::hit(size, loc);
+                            // A press ON a window miniature arms a potential drag; the
+                            // action (click-to-activate vs drop-to-move) resolves at
+                            // release. Presses on empty overview ground keep their
+                            // immediate click semantics.
+                            if let Some((window, _ws)) = crate::overview::window_at(self, size, loc) {
+                                self.overview.drag = Some(crate::overview::OverviewDrag {
+                                    window,
+                                    press: loc,
+                                    pos: loc,
+                                    started: false,
+                                    hit: h,
+                                });
+                            } else {
+                                match h {
+                                    crate::overview::OverviewHit::Thumb(i) => {
+                                        self.activate_workspace(i as u32);
+                                        // A switch normally focuses the restored top
+                                        // window — but a keyboard-interactive layer
+                                        // (the launcher) is modal: give focus back.
+                                        if self.focused_layer.is_some() {
+                                            self.refresh_layer_keyboard_focus();
+                                        }
                                     }
-                                }
-                                crate::overview::OverviewHit::Tile
-                                | crate::overview::OverviewHit::Backdrop => {
-                                    self.set_overview(false, true)
+                                    crate::overview::OverviewHit::Tile
+                                    | crate::overview::OverviewHit::Backdrop => {
+                                        self.set_overview(false, true)
+                                    }
                                 }
                             }
                         }

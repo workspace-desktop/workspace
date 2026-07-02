@@ -336,6 +336,9 @@ impl TheCore {
                         }
                         DbusCmd::FocusWindow(id) => data.state.focus_window_by_id(id),
                         DbusCmd::CloseWindow(id) => data.state.close_window_by_id(id),
+                        DbusCmd::MoveWindow { id, ws } => {
+                            data.state.move_window_by_id(id, ws as usize)
+                        }
                         DbusCmd::Quit => {
                             // Marshal only: flag the request and stop the loop. run() reads the
                             // flag after the loop returns and exits with the shutdown code.

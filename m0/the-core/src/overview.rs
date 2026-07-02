@@ -67,6 +67,8 @@ const FILL_LIGHT: [f32; 4] = [0.86, 0.88, 0.90, 1.0];
 /// Thumbnail ring colours: the active workspace gets the shell accent (same blue as
 /// the active stack tab), the rest a low-contrast outline.
 const RING_ACTIVE: [f32; 4] = [0.30, 0.55, 1.00, 1.0];
+/// Ring while a dragged window hovers the thumbnail (drop target feedback).
+const RING_DROP: [f32; 4] = [0.25, 0.85, 0.45, 1.0];
 const RING_IDLE_DARK: [f32; 4] = [0.32, 0.34, 0.38, 1.0];
 const RING_IDLE_LIGHT: [f32; 4] = [0.58, 0.60, 0.64, 1.0];
 
@@ -114,6 +116,25 @@ impl Default for OverviewChrome {
     }
 }
 
+/// A live window drag inside the overview: press on a window miniature (tile or a
+/// thumbnail), cross the slop threshold, drop on a workspace to move it there.
+#[derive(Clone)]
+pub struct OverviewDrag {
+    pub window: Window,
+    /// Where the press landed (drag starts only past DRAG_SLOP from here).
+    pub press: Point<f64, Logical>,
+    /// Current cursor position (the ghost follows it).
+    pub pos: Point<f64, Logical>,
+    /// True once the slop threshold was crossed — before that a release is a CLICK
+    /// (thumb switch / tile-or-backdrop close), after it a release is a DROP.
+    pub started: bool,
+    /// What the press landed on (drives the release-as-click action).
+    pub hit: OverviewHit,
+}
+
+/// Pointer travel (px) that turns a press into a drag instead of a click.
+pub const DRAG_SLOP: f64 = 6.0;
+
 /// The overview state machine (HIDDEN <-> WINDOW_PICKER; APP_GRID reserved).
 pub struct OverviewMode {
     /// Target stage: `true` = WINDOW_PICKER, `false` = HIDDEN. The eased progress
@@ -126,6 +147,8 @@ pub struct OverviewMode {
     /// bus thread ([`crate::bus::detect_dark_theme`] → `DbusCmd::ThemeDetected`).
     pub dark: bool,
     pub chrome: OverviewChrome,
+    /// In-flight window drag (input.rs drives it; the renderer draws its ghost).
+    pub drag: Option<OverviewDrag>,
 }
 
 impl Default for OverviewMode {
@@ -135,6 +158,7 @@ impl Default for OverviewMode {
             since: None,
             dark: true,
             chrome: OverviewChrome::default(),
+            drag: None,
         }
     }
 }
@@ -204,6 +228,7 @@ impl TheCore {
         // animate back. (Mirrored in raw-progress space; the easing asymmetry across
         // a 220ms zoom is imperceptible.)
         let raw = self.overview_raw_progress();
+        self.overview.drag = None; // a stage change abandons any in-flight drag
         self.overview.showing = show;
         // A state change from ANY source (bus, click, Esc) retires a half-done Super
         // tap: its release must not immediately re-toggle what just happened.
@@ -342,6 +367,74 @@ pub fn hit(full: Size<i32, Logical>, pos: Point<f64, Logical>) -> OverviewHit {
     } else {
         OverviewHit::Backdrop
     }
+}
+
+/// Inverse of the tile/thumbnail mapping: a screen point inside `dest` (a miniature
+/// of the `full` scene) back to SCENE coordinates; `None` outside `dest` or for
+/// degenerate rects. Pure — unit-tested against the forward layout().
+pub fn unmap_point(
+    dest: Rectangle<i32, Logical>,
+    full: Size<i32, Logical>,
+    pos: Point<f64, Logical>,
+) -> Option<Point<f64, Logical>> {
+    let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
+    if !dest.contains(p) || dest.size.w <= 0 || full.w <= 0 {
+        return None;
+    }
+    let s = dest.size.w as f64 / full.w as f64;
+    if s <= 0.0 {
+        return None;
+    }
+    Some(
+        (
+            (pos.x - dest.loc.x as f64) / s,
+            (pos.y - dest.loc.y as f64) / s,
+        )
+            .into(),
+    )
+}
+
+/// The WINDOW whose miniature sits under `pos` in the settled overview, if any:
+/// inverse-map the point out of the tile (active workspace, via Space::element_under)
+/// or out of a thumbnail (any workspace; stashed windows hit-test topmost-first
+/// against their stashed rects). Drives the drag's grab and its drop feedback.
+pub fn window_at(state: &TheCore, full: Size<i32, Logical>, pos: Point<f64, Logical>) -> Option<(Window, usize)> {
+    if full.w <= 0 || full.h <= 0 {
+        return None;
+    }
+    let lay = layout(full, 1.0);
+    let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
+
+    let unmap = |dest: Rectangle<i32, Logical>| unmap_point(dest, full, pos);
+
+    // Thumbnails first (they sit above the tile in z, though they never overlap).
+    for (i, th) in lay.thumbs.iter().enumerate() {
+        let Some(sp) = unmap(*th) else { continue };
+        let _ = sp;
+        if i == state.active_workspace {
+            // The active thumb RENDERS as a blank framed panel (its content is the
+            // tile); hit-testing windows there would create invisible drag targets.
+            return None;
+        }
+        // Stash order is back-to-front (it mirrors Space order): scan topmost-first.
+        for (w, loc) in state.workspaces[i].stashed.iter().rev() {
+            if !w.alive() {
+                continue;
+            }
+            let rect = Rectangle::new(*loc, w.geometry().size);
+            let spi: Point<i32, Logical> = (sp.x as i32, sp.y as i32).into();
+            if rect.contains(spi) {
+                return Some((w.clone(), i));
+            }
+        }
+        return None;
+    }
+
+    let sp = unmap(lay.tile)?;
+    state
+        .space
+        .element_under(sp)
+        .map(|(w, _)| (w.clone(), state.active_workspace))
 }
 
 // --- rendering -----------------------------------------------------------------------
@@ -589,6 +682,46 @@ where
 
     let mut out: Vec<OverviewElement<R>> = Vec::new();
 
+    // 0. The drag ghost, above everything: the dragged window's miniature following
+    //    the cursor at thumbnail scale (translucent — it's a proposal, not a window).
+    if let Some(drag) = state.overview.drag.clone() {
+        if drag.started && drag.window.alive() {
+            let gs = if full.w > 0 {
+                (lay.thumbs.first().map(|t| t.size.w).unwrap_or(160) as f64 / full.w as f64).max(0.05)
+            } else {
+                0.1
+            };
+            let gsize = drag.window.geometry().size;
+            let dest = Rectangle::<i32, Logical>::new(
+                (
+                    (drag.pos.x - gsize.w as f64 * gs / 2.0) as i32,
+                    (drag.pos.y - gsize.h as f64 * gs / 2.0) as i32,
+                )
+                    .into(),
+                (
+                    ((gsize.w as f64 * gs) as i32).max(1),
+                    ((gsize.h as f64 * gs) as i32).max(1),
+                )
+                    .into(),
+            );
+            let mut elems = Vec::new();
+            window_elements(renderer, &drag.window, (0, 0).into(), 0.85, &mut elems);
+            // The window tree renders at its own origin; wrap_into maps a FULL-scene
+            // rect, so hand it a pseudo-full of the window's size.
+            wrap_into(elems, gsize, dest, &mut out);
+        }
+    }
+    // The workspace a started drag currently hovers (its ring lights up as the drop target).
+    let drop_target = state
+        .overview
+        .drag
+        .as_ref()
+        .filter(|d| d.started)
+        .and_then(|d| match hit(full, d.pos) {
+            OverviewHit::Thumb(i) => Some(i),
+            _ => None,
+        });
+
     // 1. The bar (Top/Overlay layer chrome), unscaled above everything — INCLUDING
     //    its open popovers, which stay hit-testable in the overview and so must stay
     //    visible too.
@@ -666,7 +799,9 @@ where
         )));
 
         let ring_rect = inflate(dest, RING_W);
-        let color = if i == state.active_workspace {
+        let color = if drop_target == Some(i) {
+            RING_DROP
+        } else if i == state.active_workspace {
             RING_ACTIVE
         } else {
             ring_idle
@@ -800,6 +935,27 @@ mod tests {
             assert_eq!(lay.thumbs.len(), WORKSPACE_COUNT);
             let _ = hit(full, (0.0, 0.0).into());
         }
+    }
+
+    #[test]
+    fn unmap_point_inverts_the_miniature_mapping() {
+        let full = size(1920, 1080);
+        let lay = layout(full, 1.0);
+        // The centre of the tile unmaps to the centre of the scene.
+        let c = (
+            lay.tile.loc.x as f64 + lay.tile.size.w as f64 / 2.0,
+            lay.tile.loc.y as f64 + lay.tile.size.h as f64 / 2.0,
+        );
+        let sp = unmap_point(lay.tile, full, c.into()).unwrap();
+        assert!((sp.x - 960.0).abs() < 4.0, "x {}", sp.x);
+        assert!((sp.y - 540.0).abs() < 4.0, "y {}", sp.y);
+        // A thumbnail corner unmaps near the scene origin.
+        let th = lay.thumbs[0];
+        let sp0 = unmap_point(th, full, ((th.loc.x + 1) as f64, (th.loc.y + 1) as f64).into()).unwrap();
+        assert!(sp0.x >= 0.0 && sp0.x < 40.0 && sp0.y >= 0.0 && sp0.y < 40.0);
+        // Outside → None; degenerate → None.
+        assert!(unmap_point(lay.tile, full, (1.0, 1.0).into()).is_none());
+        assert!(unmap_point(Rectangle::default(), full, (0.0, 0.0).into()).is_none());
     }
 
     #[test]
