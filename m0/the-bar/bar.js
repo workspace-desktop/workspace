@@ -18,6 +18,9 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import { installUserTheme } from '../the-theme/theme.js';
+
+let _themeMonitor = null; // keeps the theme file watch alive
 import LayerShell from 'gi://Gtk4LayerShell';
 import system from 'system';
 
@@ -441,6 +444,8 @@ function installHandleCss() {
     const display = Gdk.Display.get_default();
     if (display) {
         Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+        // User theme (USER priority beats the built-ins above) — hot-reloaded.
+        _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib });
     }
 }
 

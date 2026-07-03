@@ -22,6 +22,9 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import { installUserTheme } from '../the-theme/theme.js';
+
+let _themeMonitor = null; // keeps the theme file watch alive
 import system from 'system';
 
 const LayerShell = await import('gi://Gtk4LayerShell')
@@ -243,6 +246,7 @@ app.connect('activate', () => {
     if (display) {
         Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
+    _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib });
     win.add_css_class('theshell-shot');
 
     // A Fixed root so the region rectangle can be positioned freely; the pill floats

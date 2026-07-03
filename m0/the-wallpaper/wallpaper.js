@@ -13,6 +13,9 @@ import Gdk from 'gi://Gdk?version=4.0';
 import GdkPixbuf from 'gi://GdkPixbuf';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import { installUserTheme } from '../the-theme/theme.js';
+
+let _themeMonitor = null; // keeps the theme file watch alive
 import LayerShell from 'gi://Gtk4LayerShell';
 import cairo from 'cairo';
 import system from 'system';
@@ -295,6 +298,7 @@ function installFallbackCss() {
             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         );
     }
+    _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib });
 }
 
 const app = new Gtk.Application({ application_id: 'org.theshell.Wallpaper' });
