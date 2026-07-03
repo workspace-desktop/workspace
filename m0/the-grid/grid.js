@@ -86,8 +86,93 @@ const WORKSPACES = 4; // mirrors the Core's fixed set (Core1.GetSnapshot would c
 // GNOME-ish density: fewer, BIGGER cells — the icons are the interface.
 const PER_PAGE = 24; // 8 × 3
 const COLS = 8;
-const ICON = 88; // app icon px (GNOME's grid runs ~96 with airier cells)
+const ICON = 96; // app icon px — GNOME's grid size
 const FOLDER_MINI = Math.round(ICON * 0.41); // 2x2 folder preview icons, in proportion
+
+// ---- Wallpaper + window minis for the workspace strip ---------------------------------
+//
+// The strip shows each workspace as a CARD: the actual wallpaper (read from the shell
+// config, same resolution rules as the-wallpaper's imageFor) with rudimentary window
+// minis from Windows1's geometry field. Real thumbnails stay a wlr-screencopy job.
+
+function wallpaperPath() {
+    try {
+        const path =
+            GLib.getenv('THESHELL_CONFIG') ||
+            GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
+        const [ok, bytes] = GLib.file_get_contents(path);
+        if (!ok) return null;
+        const wp = JSON.parse(new TextDecoder().decode(bytes)).wallpaper;
+        if (!wp || typeof wp !== 'object') return null;
+        const pick = (entry) => {
+            if (typeof entry === 'string') return entry;
+            if (entry && typeof entry === 'object') {
+                const v = entry.light || entry.dark;
+                return typeof v === 'string' ? v : null;
+            }
+            return null;
+        };
+        if (wp.source === 'folder') {
+            // Representative image: first file (sorted) in the folder — the strip is
+            // a preview, not a slideshow follower.
+            const dir = pick(wp.folder);
+            if (!dir) return null;
+            const d = Gio.File.new_for_path(dir);
+            const en = d.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+            const names = [];
+            try {
+                let info;
+                while ((info = en.next_file(null))) {
+                    const n = info.get_name();
+                    if (/[.](png|jpe?g|webp|avif)$/i.test(n)) names.push(n);
+                }
+            } finally {
+                en.close(null); // enumerators hold a kernel fd — never wait for GC
+            }
+            names.sort();
+            return names.length ? GLib.build_filenamev([dir, names[0]]) : null;
+        }
+        return pick(wp.default);
+    } catch (e) {
+        return null; // no config / unreadable folder -> flat cards, never a crash
+    }
+}
+
+const WindowsProxy = Gio.DBusProxy.makeProxyWrapper(`
+<node><interface name="org.theshell.Windows1">
+  <signal name="Changed"/>
+</interface></node>`);
+
+let winList = []; // [{ workspace, geometry: [x,y,w,h] }] — refreshed on show + Changed
+let winProxy = null; // module-level: a block-local proxy would be GC'd with its signal
+// Cached per OPEN (config reads + folder enumeration are sync disk I/O; the wallpaper
+// almost never changes mid-session, and a change lands on the next open).
+let wallFileCached = null;
+function refreshWindows(done) {
+    Gio.DBus.session.call(
+        'org.theshell.Core',
+        '/org/theshell/Windows',
+        'org.freedesktop.DBus.Properties',
+        'Get',
+        new GLib.Variant('(ss)', ['org.theshell.Windows1', 'Windows']),
+        null,
+        Gio.DBusCallFlags.NONE,
+        -1,
+        null,
+        (conn, res) => {
+            try {
+                const [value] = conn.call_finish(res).deepUnpack();
+                winList = value.deepUnpack().map((entry) => {
+                    const get = (k) => (entry[k] !== undefined ? entry[k].deepUnpack() : undefined);
+                    return { workspace: get('workspace'), geometry: get('geometry') };
+                });
+            } catch (e) {
+                winList = []; // older Core / bus down -> plain wallpaper cards
+            }
+            if (done) done();
+        }
+    );
+}
 
 const app = new Gtk.Application({ application_id: 'org.theshell.Grid' });
 
@@ -116,6 +201,11 @@ function refreshApps() {
 
 function show(echo = true) {
     if (!win) return;
+    wallFileCached = wallpaperPath(); // one sync read per open, not per rebuild
+    refreshWindows(() => {
+        if (visible) rebuildStrip(); // strip only — a full rebuild would stomp folder
+        // navigation the user may already be inside (this callback is async)
+    });
     if (appsFresh === 0) {
         refreshApps(); // first open: nothing to show without it (even a legit empty
         // result counts as done — zero-app sessions must not rescan every open)
@@ -233,6 +323,14 @@ app.connect('activate', () => {
     overview = OverviewProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Overview');
     try {
         activeWs = ws.ActiveWorkspace ?? 0;
+        try {
+            winProxy = WindowsProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Windows');
+            winProxy.connectSignal('Changed', () => {
+                if (visible) refreshWindows(() => visible && rebuildStrip());
+            });
+        } catch (e) {
+            // older Core: minis just stay as-of-open
+        }
     } catch (e) {
         activeWs = 0;
     }
@@ -270,7 +368,9 @@ app.connect('activate', () => {
         .grid-cell { border-radius: 16px; padding: 12px; }
         .grid-cell:hover { background: rgba(255, 255, 255, 0.08); }
         .grid-cell.drop-hover { background: rgba(80, 110, 255, 0.25); }
-        .ws-card { border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 8px;
+        .ws-mini { background-color: rgba(245, 246, 250, 0.85);
+            border: 1px solid rgba(20, 22, 28, 0.55); border-radius: 2px; }
+        .ws-card { padding: 0; border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 8px;
                    min-width: 130px; min-height: 76px; color: #dddddd; }
         .ws-card.active { border: 2px solid rgba(80, 110, 255, 0.95); }
         .ws-card.drop-hover { border: 2px solid rgba(64, 217, 115, 0.95); }
@@ -513,7 +613,7 @@ app.connect('activate', () => {
             row_spacing: 22,
             column_spacing: 22,
             halign: Gtk.Align.CENTER,
-            valign: Gtk.Align.START,
+            valign: Gtk.Align.CENTER,
             vexpand: true,
         });
         (f.apps || []).forEach((id, i) => {
@@ -525,13 +625,45 @@ app.connect('activate', () => {
     }
 
     // --- rebuild everything (strip, sort bar, pages) -----------------------------------
-    rebuild = () => {
-        closeFolderView();
-
-        // Workspace strip: cards are drop targets (launch there) and click-to-switch.
+    // Workspace strip: wallpaper cards (GNOME's app-grid row) with rudimentary
+    // window minis from Windows1 geometry; drop targets (launch there) and
+    // click-to-switch. Card keeps the monitor's aspect at a fixed height.
+    // Separate from rebuild() so async refreshes (show, Windows1.Changed) can
+    // re-render the strip without stomping page/folder navigation.
+    function rebuildStrip() {
         for (let c = strip.get_first_child(); c; c = strip.get_first_child()) strip.remove(c);
+        const mon = Gdk.Display.get_default()?.get_monitors()?.get_item(0);
+        const mg = mon ? mon.get_geometry() : { width: 1920, height: 1080 };
+        const CARD_H = 96;
+        const cardW = Math.max(64, Math.round((CARD_H * mg.width) / Math.max(1, mg.height)));
+        const wallFile = wallFileCached;
         for (let i = 0; i < WORKSPACES; i++) {
-            const card = new Gtk.Button({ label: `Workspace ${i + 1}` });
+            const card = new Gtk.Button();
+            card.set_size_request(cardW, CARD_H);
+            card.set_tooltip_text(`Workspace ${i + 1}`);
+            const over = new Gtk.Overlay();
+            if (wallFile) {
+                const pic = Gtk.Picture.new_for_filename(wallFile);
+                pic.set_content_fit(Gtk.ContentFit.COVER);
+                pic.set_size_request(cardW, CARD_H);
+                over.set_child(pic);
+            } else {
+                over.set_child(new Gtk.Box()); // flat card (the CSS fill shows)
+            }
+            // Window minis: workspace-local rects scaled into the card.
+            const minis = new Gtk.Fixed();
+            const sx = cardW / Math.max(1, mg.width);
+            const sy = CARD_H / Math.max(1, mg.height);
+            for (const w of winList) {
+                if (w.workspace !== i || !Array.isArray(w.geometry)) continue;
+                const [x, y, ww, wh] = w.geometry;
+                const box = new Gtk.Box();
+                box.add_css_class('ws-mini');
+                box.set_size_request(Math.max(4, Math.round(ww * sx)), Math.max(3, Math.round(wh * sy)));
+                minis.put(box, Math.round(x * sx), Math.round(y * sy));
+            }
+            over.add_overlay(minis);
+            card.set_child(over);
             card.add_css_class('flat');
             card.add_css_class('ws-card');
             if (i === activeWs) card.add_css_class('active');
@@ -558,6 +690,11 @@ app.connect('activate', () => {
             card.add_controller(drop);
             strip.append(card);
         }
+    }
+
+    rebuild = () => {
+        closeFolderView();
+        rebuildStrip();
 
         // Sort bar.
         for (let c = sortBar.get_first_child(); c; c = sortBar.get_first_child()) sortBar.remove(c);
@@ -594,7 +731,7 @@ app.connect('activate', () => {
                 row_spacing: 22,
                 column_spacing: 22,
                 halign: Gtk.Align.CENTER,
-                valign: Gtk.Align.START,
+                valign: Gtk.Align.CENTER, // big screens: the block floats centred, GNOME-style
                 vexpand: true,
                 hexpand: true,
             });
