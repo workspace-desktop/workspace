@@ -143,21 +143,27 @@ function buildHeader(ctx, life) {
     shot.set_tooltip_text('Screenshot');
     shot.update_property([Gtk.AccessibleProperty.LABEL], ['Screenshot']);
     shot.connect('clicked', () => {
-        const { Gio, GLib } = ctx;
-        try {
-            const root = GLib.getenv('THESHELL_ROOT');
-            const selfDir = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
-            const script = root
-                ? GLib.build_filenamev([root, 'the-shot', 'run-shot.sh'])
-                : GLib.build_filenamev([selfDir, '..', '..', '..', 'the-shot', 'run-shot.sh']);
-            const launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE);
-            const env = GLib.get_environ().filter((v) => !v.startsWith('CORE_WAYLAND_DISPLAY='));
-            env.push(`CORE_WAYLAND_DISPLAY=${GLib.getenv('WAYLAND_DISPLAY') || 'wayland-1'}`);
-            launcher.set_environ(env);
-            launcher.spawnv(['setsid', script]);
-        } catch (err) {
-            ctx.logError(err, 'system-control: could not open the screenshot UI');
-        }
+        // Ask the Core to open the-shot — the Core must spawn it so it inherits the
+        // private control fd captures flow over. Spawning run-shot.sh ourselves would
+        // give the-shot no control channel (and no way to capture).
+        ctx.Gio.DBus.session.call(
+            'org.theshell.Core',
+            '/org/theshell/Core',
+            'org.theshell.Core1',
+            'OpenScreenshotUI',
+            null,
+            null,
+            ctx.Gio.DBusCallFlags.NONE,
+            -1,
+            null,
+            (conn, res) => {
+                try {
+                    conn.call_finish(res);
+                } catch (err) {
+                    ctx.logError(err, 'system-control: could not open the screenshot UI');
+                }
+            }
+        );
     });
     row.append(shot);
 

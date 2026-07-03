@@ -40,6 +40,7 @@ calloop = { version = "0.14.4", features = ["executor", "futures-io", "signals"]
 
 # D-Bus service for the Shell Bus. zbus runs its own executor on a background
 # thread; marshal calls back to the compositor thread via calloop::channel.
+libc = "0.2"
 zbus = "5.16"
 async-io = "2"
 

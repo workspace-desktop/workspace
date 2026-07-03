@@ -31,18 +31,48 @@ const LayerShell = await import('gi://Gtk4LayerShell')
     .then((m) => m.default)
     .catch(() => null);
 
-const CoreProxy = Gio.DBusProxy.makeProxyWrapper(`
-<node><interface name="org.theshell.Core1">
-  <method name="Screenshot"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
-  <method name="ScreenshotArea">
-    <arg type="i" direction="in"/><arg type="i" direction="in"/>
-    <arg type="i" direction="in"/><arg type="i" direction="in"/>
-    <arg type="s" direction="in"/><arg type="s" direction="out"/>
-  </method>
-  <method name="ScreenshotWindow">
-    <arg type="u" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="out"/>
-  </method>
-</interface></node>`);
+// Screenshots go over the PRIVATE control channel (a socket the Core hands us at spawn
+// by fd inheritance, THESHELL_CONTROL_FD), never the session bus — so no other app can
+// reach the compositor's captures. Line protocol (see the-core/src/control.rs):
+//   FULL <name> | AREA <x> <y> <w> <h> <name> | WINDOW <id> <name>  ->  OK <path> | ERR <msg>
+let controlOut = null; // Gio.OutputStream
+let controlIn = null; // Gio.DataInputStream
+let controlConn = null; // kept alive
+function initControl() {
+    const fdStr = GLib.getenv('THESHELL_CONTROL_FD');
+    if (!fdStr) return false;
+    try {
+        const sock = Gio.Socket.new_from_fd(parseInt(fdStr, 10));
+        controlConn = sock.connection_factory_create_connection();
+        controlOut = controlConn.get_output_stream();
+        controlIn = new Gio.DataInputStream({ base_stream: controlConn.get_input_stream() });
+        return true;
+    } catch (e) {
+        logError(e, 'the-shot: control channel unavailable');
+        return false;
+    }
+}
+// One request → one reply. Captures are strictly sequential (user acts, waits), so a
+// single outstanding request is fine. cb(path, null) on OK, cb(null, message) on error.
+function controlRequest(line, cb) {
+    if (!controlOut) return cb(null, 'no control channel');
+    try {
+        controlOut.write_all(new TextEncoder().encode(`${line}\n`), null);
+        controlIn.read_line_async(GLib.PRIORITY_DEFAULT, null, (stream, res) => {
+            try {
+                const [reply] = stream.read_line_finish_utf8(res);
+                if (reply === null) return cb(null, 'control channel closed');
+                if (reply.startsWith('OK ')) return cb(reply.slice(3), null);
+                return cb(null, reply.startsWith('ERR ') ? reply.slice(4) : reply);
+            } catch (e) {
+                cb(null, e.message);
+            }
+        });
+    } catch (e) {
+        cb(null, e.message);
+    }
+}
+
 const WorkspacesProxy = Gio.DBusProxy.makeProxyWrapper(`
 <node><interface name="org.theshell.Workspaces1">
   <property name="ActiveWorkspace" type="u" access="read"/>
@@ -58,7 +88,6 @@ const app = new Gtk.Application({ application_id: 'org.theshell.Shot' });
 
 let win = null;
 let visible = false;
-let core = null;
 let mode = 'screen'; // screen | window | region
 let region = null; // {x, y, w, h} from the drag
 let windowsList = []; // Windows1 snapshot for the window picker
@@ -194,18 +223,20 @@ function capture(kind, arg) {
     ghost();
     GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
         const name = `shot-${GLib.get_monotonic_time()}`;
-        const cb = (res, err) => {
+        const req =
+            kind === 'screen'
+                ? `FULL ${name}`
+                : kind === 'window'
+                  ? `WINDOW ${arg} ${name}`
+                  : `AREA ${arg.x} ${arg.y} ${arg.w} ${arg.h} ${name}`;
+        controlRequest(req, (path, err) => {
             if (err) {
-                logError(err, 'the-shot: capture call failed');
+                logError(new Error(err), 'the-shot: capture failed');
                 hide();
                 return;
             }
-            collect(`${res}`);
-        };
-        if (kind === 'screen') core.ScreenshotRemote(name, cb);
-        else if (kind === 'window') core.ScreenshotWindowRemote(arg, name, cb);
-        else if (kind === 'region')
-            core.ScreenshotAreaRemote(arg.x, arg.y, arg.w, arg.h, name, cb);
+            collect(path);
+        });
         return GLib.SOURCE_REMOVE;
     });
 }
@@ -218,7 +249,12 @@ app.connect('activate', () => {
     }
     app.hold();
 
-    core = CoreProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Core');
+    if (!initControl()) {
+        // No control fd means the Core didn't spawn us (a stray manual launch), so we
+        // can't capture. The window picker / UI still shows; captures just report the
+        // missing channel.
+        log('the-shot: THESHELL_CONTROL_FD unset — captures unavailable');
+    }
     workspaces = WorkspacesProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Workspaces');
 
     win = new Gtk.ApplicationWindow({ application: app, title: 'Screenshot' });
