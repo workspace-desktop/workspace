@@ -123,6 +123,11 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
             makeGeomRow(box, 'H', c.height || 0, (v) => set({ height: clampPos(v) }), true);
         }
 
+        box.append(makeHeading('Corners'));
+        box.append(makeChoiceRow(
+            [['Square', 0], ['Soft', 8], ['Round', 12], ['Pill', 24]],
+            c.radius || 0, (radius) => set({ radius })));
+
         // Display: which layer the bar sits on (applies live) + how it reveals (config now;
         // the hide/overview behaviours render once their machinery lands — see CONFIG.md).
         box.append(makeHeading('Layer'));

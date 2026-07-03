@@ -24,12 +24,13 @@ const MODES = {
         exclusive: 'respect',
         size: 0,
         margin: 8,
+        radius: 12, // GNOME-dash rounding by default; radius: 0 opts out
         keyboard: 'none',
         layer: 'top',
     },
     // Floating BAR: a full-length strip detached from the edge by a margin (empty all around);
     // reserves nothing, windows pass under it.
-    floating: { length: 'fill', exclusive: 'ignore', size: 32, margin: 12, keyboard: 'none', layer: 'top' },
+    floating: { length: 'fill', exclusive: 'ignore', size: 32, margin: 12, radius: 12, keyboard: 'none', layer: 'top' },
     // Free floating: a content-or-fixed-size widget placed at an arbitrary x/y (offset from the
     // top-left corner), overlapping everything. Drag the whole bar to move it (the graphical
     // editor); width/height 0 = natural size.
@@ -185,6 +186,10 @@ export function resolveBar(rb) {
     bar.layer = LAYERS.includes(bar.layer) ? bar.layer : 'top';
     bar.keyboard = KEYBOARDS.includes(bar.keyboard) ? bar.keyboard : 'none';
     bar.size = Number.isFinite(bar.size) && bar.size >= 0 ? Math.round(bar.size) : 0;
+    // Corner radius of the bar surface (px, clamped 0..64). Presets: docks/floating
+    // round by default (the GNOME dash look); classic edge bars stay square.
+    bar.radius =
+        Number.isFinite(bar.radius) && bar.radius >= 0 ? Math.min(64, Math.round(bar.radius)) : 0;
     bar.stack = Number.isInteger(bar.stack) ? bar.stack : 0;
     // Free-placement geometry: non-negative ints; x/y offset, width/height (0 = natural).
     const geom = (v) => (Number.isFinite(v) && v >= 0 ? Math.round(v) : 0);
