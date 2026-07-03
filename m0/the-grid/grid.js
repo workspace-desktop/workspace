@@ -169,6 +169,7 @@ let winProxy = null; // module-level: a block-local proxy would be GC'd with its
 // almost never changes mid-session, and a change lands on the next open).
 let wallFileCached = null;
 let wallTexCached = null; // one shared, card-sized texture — never a full-res decode per card
+let wallTexTried = false;  // decode attempted this open — don't retry a failed/corrupt file per rebuild
 
 // Decode the wallpaper ONCE, downscaled to the card height, shared across all cards.
 // The strip cards are ~96px tall; Gtk.Picture.new_for_filename per card decoded the
@@ -241,6 +242,7 @@ function show(echo = true) {
     if (!win) return;
     wallFileCached = wallpaperPath(); // one sync read per open, not per rebuild
     wallTexCached = null; // re-decode once (lazily) against the possibly-changed file
+    wallTexTried = false;
     refreshWindows(() => {
         if (visible) rebuildStrip(); // strip only — a full rebuild would stomp folder
         // navigation the user may already be inside (this callback is async)
@@ -698,7 +700,10 @@ app.connect('activate', () => {
         const cardW = Math.max(64, Math.round((CARD_H * mg.width) / Math.max(1, mg.height)));
         // Decode the wallpaper once at card height, then share the texture across all
         // four cards (Picture.new_for_paintable just references it).
-        if (wallFileCached && !wallTexCached) wallTexCached = loadWallTexture(wallFileCached, CARD_H);
+        if (wallFileCached && !wallTexTried) {
+            wallTexTried = true; // one attempt per open — a corrupt file must not re-decode each rebuild
+            wallTexCached = loadWallTexture(wallFileCached, CARD_H);
+        }
         for (let i = 0; i < WORKSPACES; i++) {
             const card = new Gtk.Button();
             card.set_size_request(cardW, CARD_H);
