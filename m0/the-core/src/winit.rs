@@ -29,7 +29,23 @@ pub fn init_winit(
     let display_handle = &mut data.display_handle;
     let state = &mut data.state;
 
-    let (backend, winit) = winit::init::<GlesRenderer>()?;
+    // Nested window size: `THESHELL_WINIT_SIZE=WxH` (logical px) overrides the
+    // 1280x800 default, so the shell can be exercised at real monitor resolutions
+    // (1440p, 4K) without a TTY. Malformed values fall back to the default.
+    let size = std::env::var("THESHELL_WINIT_SIZE")
+        .ok()
+        .and_then(|v| {
+            let (w, h) = v.split_once(['x', 'X'])?;
+            Some((w.trim().parse::<f64>().ok()?, h.trim().parse::<f64>().ok()?))
+        })
+        .filter(|(w, h)| (*w >= 320.0 && *w <= 16384.0) && (*h >= 240.0 && *h <= 16384.0))
+        .unwrap_or((1280.0, 800.0));
+    let (backend, winit) = winit::init_from_attributes::<GlesRenderer>(
+        smithay::reexports::winit::window::Window::default_attributes()
+            .with_inner_size(smithay::reexports::winit::dpi::LogicalSize::new(size.0, size.1))
+            .with_title("the-core")
+            .with_visible(true),
+    )?;
     // The backend owns the nested window. It is shared (single calloop thread, so
     // `Rc<RefCell>` is sound and the borrows never overlap) between the winit
     // event source — which borrows it mutably to render each frame — and the

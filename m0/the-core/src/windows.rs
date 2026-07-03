@@ -20,7 +20,12 @@ use crate::state::TheCore;
 /// A window's Windows1 record: bus `id` (u32 per the spec — WinIds are minted from 1
 /// and monotonic, so the cast is collision-free for any realistic session), metadata,
 /// and where it lives.
-fn record(window: &Window, workspace: u32, focused_surface: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>) -> Option<WinRecord> {
+fn record(
+    window: &Window,
+    workspace: u32,
+    rect: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+    focused_surface: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
+) -> Option<WinRecord> {
     let id = layout::window_state(window)?.id as u32;
     let toplevel = window.toplevel()?;
     let surface = toplevel.wl_surface();
@@ -43,6 +48,7 @@ fn record(window: &Window, workspace: u32, focused_surface: Option<&smithay::ree
         app_id,
         workspace,
         focused: focused_surface == Some(surface),
+        geometry: (rect.loc.x, rect.loc.y, rect.size.w, rect.size.h),
     })
 }
 
@@ -58,7 +64,11 @@ impl TheCore {
 
         let mut records: Vec<WinRecord> = Vec::new();
         for w in self.space.elements() {
-            if let Some(r) = record(w, self.active_workspace as u32, focused.as_ref()) {
+            let rect = smithay::utils::Rectangle::new(
+                self.space.element_location(w).unwrap_or_default(),
+                w.geometry().size,
+            );
+            if let Some(r) = record(w, self.active_workspace as u32, rect, focused.as_ref()) {
                 records.push(r);
             }
         }
@@ -66,9 +76,10 @@ impl TheCore {
             if i == self.active_workspace {
                 continue; // its windows are in the Space, collected above
             }
-            for (w, _) in &ws.stashed {
+            for (w, loc) in &ws.stashed {
                 if w.alive() {
-                    if let Some(r) = record(w, i as u32, focused.as_ref()) {
+                    let rect = smithay::utils::Rectangle::new(*loc, w.geometry().size);
+                    if let Some(r) = record(w, i as u32, rect, focused.as_ref()) {
                         records.push(r);
                     }
                 }

@@ -251,7 +251,7 @@ every call — something GNOME's in-process model cannot do at all.
 
 | Member | Signature | Notes |
 |---|---|---|
-| `prop Windows` | `aa{sv}` (read) | each: `id(u)`, `title(s)`, `app_id(s)`, `workspace(u)`, `output(s)`, `focused(b)`, `states(as)` (`maximized`/`minimized`/`fullscreen`/`urgent`) |
+| `prop Windows` | `aa{sv}` (read) | each: `id(u)`, `title(s)`, `app_id(s)`, `workspace(u)`, `output(s)`, `focused(b)`, `states(as)` (`maximized`/`minimized`/`fullscreen`/`urgent`), `geometry((iiii))` (workspace-local logical x/y/w/h, best-effort — for rudimentary window minis) |
 | `prop Focused` | `u` (read) | focused window id (0 = none) |
 | `Activate` | `(u id, u timestamp) → ()` | |
 | `Close` | `(u id) → ()` | |
