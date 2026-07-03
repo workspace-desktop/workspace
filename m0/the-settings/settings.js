@@ -21,7 +21,11 @@ let _themeMonitor = null; // keeps the theme file watch alive
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
 const ROOT = GLib.getenv('THESHELL_ROOT') || GLib.build_filenamev([SELF_DIR, '..']);
 
-const THEME_TARGET = GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'theme.css']);
+// The picker manages the SAME file the theme loader reads: $THESHELL_THEME wins,
+// else the default user path — so picking a theme always affects this session.
+const THEME_TARGET =
+    GLib.getenv('THESHELL_THEME') ||
+    GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'theme.css']);
 const CONFIG_TARGET =
     GLib.getenv('THESHELL_CONFIG') ||
     GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
@@ -88,9 +92,31 @@ function readConfig() {
     }
 }
 
+// First existing packaged default, for seeding a missing user config: patching an
+// empty object would otherwise shadow every default the components rely on.
+function defaultConfig() {
+    for (const p of [
+        '/etc/xdg/theshell/config.json',
+        GLib.build_filenamev([ROOT, 'config', 'config.default.json']),
+    ]) {
+        const raw = readFile(p);
+        if (raw) {
+            try {
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === 'object') return parsed;
+            } catch (e) {
+                // fall through to the next candidate
+            }
+        }
+    }
+    return {};
+}
+
 function writeConfigPatch(patch) {
     try {
-        const cfg = readConfig();
+        const cfg = GLib.file_test(CONFIG_TARGET, GLib.FileTest.EXISTS)
+            ? readConfig()
+            : defaultConfig();
         Object.assign(cfg, patch);
         GLib.mkdir_with_parents(GLib.path_get_dirname(CONFIG_TARGET), 0o755);
         GLib.file_set_contents(CONFIG_TARGET, `${JSON.stringify(cfg, null, 2)}\n`);
@@ -110,6 +136,14 @@ function heading(text) {
     const l = new Gtk.Label({ label: text, xalign: 0 });
     l.add_css_class('title-2');
     return l;
+}
+
+function oops(message) {
+    try {
+        new Gtk.AlertDialog({ message: 'Could not save', detail: message }).show(win);
+    } catch (e) {
+        logError(e, 'the-settings: alert failed');
+    }
 }
 
 function dim(text) {
@@ -153,6 +187,7 @@ function appearancePanel() {
         row.set_child(h);
         row.connect('clicked', () => {
             if (applyTheme(t)) syncChecks();
+            else oops(`Writing ${THEME_TARGET} failed — check permissions/disk.`);
         });
         rows.set(t.id, check);
         group.append(row);
@@ -199,7 +234,9 @@ function wallpaperPanel() {
             try {
                 const path = d.open_finish(res)?.get_path();
                 if (!path) return;
-                writeConfigPatch({ wallpaper: { ...wp(), source: 'image', default: path } });
+                if (!writeConfigPatch({ wallpaper: { ...wp(), source: 'image', default: path } })) {
+                    oops(`Writing ${CONFIG_TARGET} failed — check permissions/disk.`);
+                }
                 syncCurrent();
             } catch (e) {
                 // dismissed
@@ -213,7 +250,10 @@ function wallpaperPanel() {
             try {
                 const path = d.select_folder_finish(res)?.get_path();
                 if (!path) return;
-                writeConfigPatch({ wallpaper: { ...wp(), source: 'folder', folder: path } });
+                // the-wallpaper reads folder as an object with per-theme keys.
+                if (!writeConfigPatch({ wallpaper: { ...wp(), source: 'folder', folder: { light: path, dark: path } } })) {
+                    oops(`Writing ${CONFIG_TARGET} failed — check permissions/disk.`);
+                }
                 syncCurrent();
             } catch (e) {
                 // dismissed
@@ -230,7 +270,9 @@ function wallpaperPanel() {
     const dd = Gtk.DropDown.new_from_strings(modes);
     dd.set_selected(Math.max(0, modes.indexOf(wp().mode || 'cover')));
     dd.connect('notify::selected', () => {
-        writeConfigPatch({ wallpaper: { ...wp(), mode: modes[dd.get_selected()] } });
+        if (!writeConfigPatch({ wallpaper: { ...wp(), mode: modes[dd.get_selected()] } })) {
+            oops(`Writing ${CONFIG_TARGET} failed — check permissions/disk.`);
+        }
         syncCurrent();
     });
     modeRow.append(dd);
