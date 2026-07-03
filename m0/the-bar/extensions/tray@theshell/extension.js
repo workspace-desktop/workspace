@@ -117,6 +117,9 @@ export function enable(ctx) {
             type: get('type', 'standard'),
             enabled: get('enabled', true) !== false,
             visible: get('visible', true) !== false,
+            // A lazy server returns children-display 'submenu' with EMPTY children;
+            // such placeholders must not surface as clickable leaves.
+            lazySubmenu: get('children-display', '') === 'submenu',
             children: (children || []).map((v) => parseLayout(v.deepUnpack())),
         };
     };
@@ -162,6 +165,7 @@ export function enable(ctx) {
                 if (!n.visible || n.type === 'separator') continue;
                 const label = prefix ? `${prefix} ▸ ${n.label}` : n.label;
                 if (n.children.length) walk(n.children, label);
+                else if (n.lazySubmenu) continue; // unfetched lazy submenu — not actionable
                 else if (n.enabled && n.label) out.push({ label, activate: () => menuEvent(it, n.id) });
             }
         };
@@ -205,10 +209,12 @@ export function enable(ctx) {
         });
     };
 
-    const addItem = (service, path) => {
+    const addItem = (service, path, registration = null) => {
         const key = canonKey(service, path);
         if (items.has(key)) return;
-        const it = { service, path, title: service, iconName: '', pixmap: null, itemIsMenu: false, menuPath: null, menu: null };
+        // `registration` is the exact string re-exposed via RegisteredStatusNotifierItems
+        // (watcher mode only) — kept so departure can prune it and signal Unregistered.
+        const it = { service, path, registration, title: service, iconName: '', pixmap: null, itemIsMenu: false, menuPath: null, menu: null };
         items.set(key, it);
         // The item's signals say "re-read me" (SNI items rarely emit PropertiesChanged).
         it.signalId = bus.signal_subscribe(
@@ -234,6 +240,12 @@ export function enable(ctx) {
         if (it.signalId) bus.signal_unsubscribe(it.signalId);
         if (it.menuSignalId) bus.signal_unsubscribe(it.menuSignalId);
         if (it.watchId) Gio.bus_unwatch_name(it.watchId);
+        // Watcher mode: stop advertising the departed item and tell mirroring hosts.
+        if (it.registration) {
+            const at = registered.indexOf(it.registration);
+            if (at >= 0) registered.splice(at, 1);
+            exported?.emit_signal('StatusNotifierItemUnregistered', new GLib.Variant('(s)', [it.registration]));
+        }
         render();
     };
 
@@ -262,7 +274,7 @@ export function enable(ctx) {
                 if (!r) return;
                 registered.push(`${r.service}${r.path}`);
                 exported?.emit_signal('StatusNotifierItemRegistered', new GLib.Variant('(s)', [`${r.service}${r.path}`]));
-                addItem(r.service, r.path);
+                addItem(r.service, r.path, `${r.service}${r.path}`);
             },
             RegisterStatusNotifierHostAsync(_args, invocation) {
                 invocation.return_value(null);
@@ -333,11 +345,25 @@ export function enable(ctx) {
             null);
     };
 
+    // Slot semantics matter: bus_acquired fires on CONNECTION (always — export the
+    // object there so it exists before any grant), name_acquired only when the name
+    // is actually ours, name_lost when it is taken/lost (including later transitions).
+    let watcherMode = false;
+    let hostMode = false;
     ownId = Gio.bus_own_name(
         Gio.BusType.SESSION, WATCHER_NAME, Gio.BusNameOwnerFlags.NONE,
-        () => becomeWatcher(),
-        () => ctx.log('tray: owning StatusNotifierWatcher'),
-        () => becomeHost() // taken (nested under another shell) -> mirror as a host
+        () => becomeWatcher(), // export only; harmless while the name belongs to another
+        () => {
+            watcherMode = true;
+            ctx.log('tray: owning StatusNotifierWatcher');
+        },
+        () => {
+            watcherMode = false;
+            if (!hostMode) {
+                hostMode = true; // taken (nested under another shell) -> mirror as a host
+                becomeHost();
+            }
+        }
     );
 
     // --- UI --------------------------------------------------------------------------------
