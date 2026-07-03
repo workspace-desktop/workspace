@@ -117,6 +117,28 @@ function buildHeader(ctx, life) {
     // GApplication, so a plain spawn shows or toggles the resident instance; the
     // wrapper script resolves via THESHELL_ROOT (the supervisor exports it) with an
     // in-tree fallback.
+    const settingsBtn = new Gtk.Button({ icon_name: 'emblem-system-symbolic', has_frame: false });
+    settingsBtn.set_tooltip_text('Settings');
+    settingsBtn.update_property([Gtk.AccessibleProperty.LABEL], ['Settings']);
+    settingsBtn.connect('clicked', () => {
+        const { Gio, GLib } = ctx;
+        try {
+            const root = GLib.getenv('THESHELL_ROOT');
+            const selfDir = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
+            const script = root
+                ? GLib.build_filenamev([root, 'the-settings', 'run-settings.sh'])
+                : GLib.build_filenamev([selfDir, '..', '..', '..', 'the-settings', 'run-settings.sh']);
+            const launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE);
+            const env = GLib.get_environ().filter((v) => !v.startsWith('CORE_WAYLAND_DISPLAY='));
+            env.push(`CORE_WAYLAND_DISPLAY=${GLib.getenv('WAYLAND_DISPLAY') || 'wayland-1'}`);
+            launcher.set_environ(env);
+            launcher.spawnv(['setsid', script]);
+        } catch (err) {
+            ctx.logError(err, '[system-control] could not launch Settings');
+        }
+    });
+    row.append(settingsBtn);
+
     const shot = new Gtk.Button({ icon_name: 'camera-photo-symbolic', has_frame: false });
     shot.set_tooltip_text('Screenshot');
     shot.update_property([Gtk.AccessibleProperty.LABEL], ['Screenshot']);
