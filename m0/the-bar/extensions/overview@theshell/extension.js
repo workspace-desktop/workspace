@@ -28,7 +28,7 @@ export function enable(ctx) {
         overview.ToggleRemote((_r, err) => {
             if (err) ctx.logError(err, 'overview: Toggle failed');
         });
-    btn.connect('clicked', toggle);
+    ctx.connect(btn, 'clicked', toggle); // guarded + freed on teardown, like every ctx wiring
 
     // The button reads as pressed while ANY overview stage is up (picker or grid),
     // whoever opened it — the Core's StateChanged is the truth, not our clicks.
