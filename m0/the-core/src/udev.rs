@@ -389,10 +389,16 @@ fn build_surfaces(
         // A smithay Output describing this monitor, mapped into the Space at the origin
         // (single-output for now; multi-output layout is a later concern).
         let (w, h) = mode.size();
+        // Real physical size (mm) from the connector's EDID when present, so DPI-aware
+        // clients compute density correctly instead of dividing by 0×0. (Output SCALE
+        // stays 1: the render path is pinned to scale 1.0, and advertising a scale the
+        // renderer doesn't honor would make HiDPI worse, not better — that's separate
+        // work.)
+        let phys = info.size().map(|(mw, mh)| (mw as i32, mh as i32)).unwrap_or((0, 0));
         let output = Output::new(
             format!("{:?}", info.interface()),
             PhysicalProperties {
-                size: (0, 0).into(),
+                size: phys.into(),
                 subpixel: Subpixel::Unknown,
                 make: "the-shell".into(),
                 model: "the-core (drm)".into(),

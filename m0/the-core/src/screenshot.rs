@@ -183,7 +183,14 @@ fn write_png(bytes: &[u8], size: Size<i32, BufferCoord>, path: &Path) {
             .spawn(move || {
                 while let Ok((rgba, w, h, path)) = rx.recv() {
                     if let Some(dir) = path.parent() {
-                        if let Err(e) = std::fs::create_dir_all(dir) {
+                        // 0700: screenshots can contain any window's pixels; don't rely
+                        // solely on the parent runtime dir's perms to keep them private.
+                        use std::os::unix::fs::DirBuilderExt;
+                        if let Err(e) = std::fs::DirBuilder::new()
+                            .recursive(true)
+                            .mode(0o700)
+                            .create(dir)
+                        {
                             tracing::warn!(error = %e, ?dir, "screenshot: cannot create directory");
                             continue;
                         }
