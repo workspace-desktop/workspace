@@ -41,8 +41,12 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }) {
         const dir = Gio.File.new_for_path(GLib.path_get_dirname(path));
         const monitor = dir.monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null);
         let debounce = 0;
-        monitor.connect('changed', (_m, f) => {
-            if (!f || f.get_basename() !== GLib.path_get_basename(path)) return;
+        monitor.connect('changed', (_m, f, otherFile) => {
+            // Atomic-save editors write a temp file and RENAME it over the target: the
+            // destination arrives as `otherFile`, so match either side.
+            const base = GLib.path_get_basename(path);
+            const hit = (g) => g && g.get_basename() === base;
+            if (!hit(f) && !hit(otherFile)) return;
             if (debounce) GLib.source_remove(debounce);
             debounce = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
                 debounce = 0;

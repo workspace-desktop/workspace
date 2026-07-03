@@ -355,7 +355,6 @@ app.connect('activate', () => {
     });
 
     win = new Gtk.ApplicationWindow({ application: app, title: 'Applications' });
-    win.add_css_class('theshell-grid');
     if (LayerShell && LayerShell.is_supported()) {
         LayerShell.init_for_window(win);
         LayerShell.set_namespace(win, 'theshell-grid');
