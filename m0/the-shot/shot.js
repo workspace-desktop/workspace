@@ -41,8 +41,15 @@ let controlConn = null; // kept alive
 function initControl() {
     const fdStr = GLib.getenv('THESHELL_CONTROL_FD');
     if (!fdStr) return false;
+    const fd = parseInt(fdStr, 10);
+    // Guard NaN / stdio: GJS coerces NaN to 0 crossing into C, so an unguarded value
+    // would wrap stdin (fd 0) as the "control socket". The Core passes fd 3.
+    if (!Number.isInteger(fd) || fd < 3) {
+        logError(new Error(`invalid THESHELL_CONTROL_FD: ${fdStr}`), 'the-shot');
+        return false;
+    }
     try {
-        const sock = Gio.Socket.new_from_fd(parseInt(fdStr, 10));
+        const sock = Gio.Socket.new_from_fd(fd);
         controlConn = sock.connection_factory_create_connection();
         controlOut = controlConn.get_output_stream();
         controlIn = new Gio.DataInputStream({ base_stream: controlConn.get_input_stream() });
@@ -243,6 +250,10 @@ function capture(kind, arg) {
 
 app.connect('activate', () => {
     if (win) {
+        // A resident instance that came up without a control channel (e.g. a manual
+        // launch before the Core) can't capture; retry now in case the environment is
+        // present on this activation.
+        if (!controlOut) initControl();
         if (visible) hide();
         else show();
         return;

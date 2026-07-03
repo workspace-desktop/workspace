@@ -27,13 +27,43 @@
 //! fire-and-forget on the compositor thread); the caller polls for it, exactly as the
 //! bus contract worked.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 
 use calloop::channel::Sender;
 
 use crate::bus::DbusCmd;
 use crate::screenshot::path_for;
+
+/// A request line is bounded: a valid one is short (a kind, a few ints, a bare name).
+/// A holder of the fd that never sends a newline must not grow the read buffer without
+/// limit — a line past this cap drops the connection.
+const MAX_LINE: usize = 4096;
+
+/// Read one newline-terminated line (newline stripped) into `buf`, capped at `MAX_LINE`.
+/// Returns the number of bytes consumed (including the newline): `Ok(0)` means clean EOF
+/// with nothing pending; `Err(InvalidData)` means the cap was exceeded (drop the peer).
+fn read_line_capped<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> std::io::Result<usize> {
+    buf.clear();
+    let mut byte = [0u8; 1];
+    let mut consumed = 0usize;
+    loop {
+        if r.read(&mut byte)? == 0 {
+            return Ok(consumed); // EOF
+        }
+        consumed += 1;
+        if byte[0] == b'\n' {
+            return Ok(consumed);
+        }
+        if buf.len() >= MAX_LINE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "control: request line exceeds cap",
+            ));
+        }
+        buf.push(byte[0]);
+    }
+}
 
 /// A `<name>` is safe iff it's a non-empty bare filename: no path separators, no `..`,
 /// no whitespace or control characters (whitespace would also break the line framing).
@@ -112,10 +142,19 @@ pub fn serve(stream: UnixStream, cmd_tx: Sender<DbusCmd>) {
                     return;
                 }
             };
-            let reader = BufReader::new(stream);
-            for line in reader.lines() {
-                let Ok(line) = line else { break };
-                let reply = handle(&line, &cmd_tx);
+            let mut reader = BufReader::new(stream);
+            let mut buf = Vec::new();
+            loop {
+                match read_line_capped(&mut reader, &mut buf) {
+                    Ok(0) => break, // EOF
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "control: dropping connection");
+                        break;
+                    }
+                }
+                let line = String::from_utf8_lossy(&buf);
+                let reply = handle(line.trim_end_matches('\r'), &cmd_tx);
                 if writeln!(writer, "{reply}").is_err() {
                     break;
                 }

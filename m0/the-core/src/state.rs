@@ -858,6 +858,13 @@ impl TheCore {
                     if libc::dup2(shot_fd, 3) < 0 {
                         return Err(std::io::Error::last_os_error());
                     }
+                    // dup2 clears CLOEXEC only when src != dst; when the kernel handed
+                    // us fd 3 as the socket, dup2(3,3) is a no-op and CLOEXEC survives,
+                    // which would close fd 3 at execve and silently break captures.
+                    // Clear it unconditionally.
+                    if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
                     Ok(())
                 });
             }
