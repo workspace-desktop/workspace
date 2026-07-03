@@ -54,6 +54,10 @@ pub enum DbusCmd {
     },
     /// `Overview1.Toggle` — flip HIDDEN <-> WINDOW_PICKER.
     OverviewToggle,
+    /// `Core1.OpenScreenshotUI` — spawn the-shot (or activate the resident instance).
+    /// The Core must be the one to spawn it, so the-shot inherits the private control fd
+    /// (captures live only there). The caller gets no capability — only a UI appears.
+    OpenScreenshotUI,
     /// `Overview1.SetState(state, animate)` — `state` pre-validated to 0..=2 on the
     /// bus thread (2 = APP_GRID, drawn by the grid client over the Core's backdrop).
     OverviewSet { state: u32, animate: bool },
@@ -224,6 +228,16 @@ impl Core1 {
         Ok(())
     }
 
+    /// `OpenScreenshotUI()` — ask the Core to open the screenshot UI (the-shot). The
+    /// Core must spawn it so it inherits the private control fd; a bar button (or the
+    /// PrintScreen key) triggers this. The caller receives no capture capability — only
+    /// the UI appears, and the user chooses whether to capture.
+    #[zbus(name = "OpenScreenshotUI")] // zbus would otherwise emit "OpenScreenshotUi"
+    async fn open_screenshot_ui(&self) -> zbus::fdo::Result<()> {
+        self.cmd_tx.send(DbusCmd::OpenScreenshotUI).map_err(to_fdo)?;
+        Ok(())
+    }
+
     /// `Screenshot(s name) → s path` — render the current scene offscreen and write
     /// `$XDG_RUNTIME_DIR/theshell/screenshots/<name>.png`; returns the full path. The
     /// name must be a bare filename (no '/', no '..') — the target directory is FIXED
@@ -236,6 +250,15 @@ impl Core1 {
     /// failed render/encode/write the file simply never appears and the reason is in
     /// the Core's log — poll for the file with a timeout.
     async fn screenshot(&self, name: &str) -> zbus::fdo::Result<String> {
+        // The session-bus screenshot methods are a DEV/verification escape hatch,
+        // OFF by default: in production captures go through the private control channel
+        // (fd-gated, see src/control.rs), so no session-bus peer can capture window
+        // pixels. THESHELL_DEV_BUS_SCREENSHOT=1 re-enables them for smoke tests.
+        if std::env::var_os("THESHELL_DEV_BUS_SCREENSHOT").is_none() {
+            return Err(zbus::fdo::Error::Failed(
+                "session-bus screenshots are disabled; use the private control channel".into(),
+            ));
+        }
         if name.is_empty() || name.contains('/') || name.contains("..") {
             return Err(zbus::fdo::Error::InvalidArgs(
                 "name must be a bare filename (no '/', no '..')".into(),
@@ -265,6 +288,15 @@ impl Core1 {
         h: i32,
         name: &str,
     ) -> zbus::fdo::Result<String> {
+        // The session-bus screenshot methods are a DEV/verification escape hatch,
+        // OFF by default: in production captures go through the private control channel
+        // (fd-gated, see src/control.rs), so no session-bus peer can capture window
+        // pixels. THESHELL_DEV_BUS_SCREENSHOT=1 re-enables them for smoke tests.
+        if std::env::var_os("THESHELL_DEV_BUS_SCREENSHOT").is_none() {
+            return Err(zbus::fdo::Error::Failed(
+                "session-bus screenshots are disabled; use the private control channel".into(),
+            ));
+        }
         if name.is_empty() || name.contains('/') || name.contains("..") {
             return Err(zbus::fdo::Error::InvalidArgs(
                 "name must be a bare filename (no '/', no '..')".into(),
@@ -287,6 +319,15 @@ impl Core1 {
     /// `ScreenshotWindow(u id, s name) → s path` — cropped to the window's current
     /// geometry (Windows1 ids). Same contract as Screenshot otherwise.
     async fn screenshot_window(&self, id: u32, name: &str) -> zbus::fdo::Result<String> {
+        // The session-bus screenshot methods are a DEV/verification escape hatch,
+        // OFF by default: in production captures go through the private control channel
+        // (fd-gated, see src/control.rs), so no session-bus peer can capture window
+        // pixels. THESHELL_DEV_BUS_SCREENSHOT=1 re-enables them for smoke tests.
+        if std::env::var_os("THESHELL_DEV_BUS_SCREENSHOT").is_none() {
+            return Err(zbus::fdo::Error::Failed(
+                "session-bus screenshots are disabled; use the private control channel".into(),
+            ));
+        }
         if name.is_empty() || name.contains('/') || name.contains("..") {
             return Err(zbus::fdo::Error::InvalidArgs(
                 "name must be a bare filename (no '/', no '..')".into(),

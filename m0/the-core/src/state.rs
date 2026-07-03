@@ -187,6 +187,10 @@ pub struct TheCore {
     /// `Overview1.StateChanged`) — which must NOT run on the calloop thread. `None` if
     /// no session bus was available at startup (or the emit thread couldn't spawn).
     pub bus_signal_tx: Option<std::sync::mpsc::Sender<BusSignal>>,
+    /// A clone of the calloop `DbusCmd` sender, so the private control channel's reader
+    /// thread (see [`crate::control`]) can marshal privileged captures onto the same
+    /// compositor-thread dispatch the session bus uses. `None` if the bus never started.
+    pub dbus_cmd_tx: Option<calloop::channel::Sender<DbusCmd>>,
 
     // Smithay protocol state.
     pub compositor_state: CompositorState,
@@ -259,7 +263,7 @@ impl TheCore {
         // Start the Shell Bus and bridge it onto this calloop loop. Bus method
         // calls arrive as DbusCmd on the channel and are applied here, on the
         // compositor thread; the returned sender lets us request signal emits.
-        let bus_signal_tx = Self::init_shell_bus(event_loop, shared.clone());
+        let (bus_signal_tx, dbus_cmd_tx) = Self::init_shell_bus(event_loop, shared.clone());
 
         Self {
             start_time,
@@ -302,6 +306,7 @@ impl TheCore {
             win_ids: WinIdAllocator::default(),
             shared,
             bus_signal_tx,
+            dbus_cmd_tx,
             socket_name,
             compositor_state,
             xdg_shell_state,
@@ -317,14 +322,22 @@ impl TheCore {
     }
 
     /// Spawn the Shell Bus on its own thread and insert its command channel into the
-    /// event loop. Returns a [`Sender`](std::sync::mpsc::Sender) for `ActiveChanged`
-    /// emit requests (drained by a dedicated thread, see below), or `None` if no
-    /// session bus is available (the compositor still runs).
+    /// event loop. Returns `(signal sender, DbusCmd sender clone)`: the first requests
+    /// `ActiveChanged`-style emits (drained by a dedicated thread, `None` if no session
+    /// bus is available), the second lets the private control channel marshal privileged
+    /// commands onto this same dispatch. The DbusCmd sender is `Some` even when the
+    /// session bus fails, because the calloop command source is inserted regardless — so
+    /// the control channel works with or without a session bus.
     fn init_shell_bus(
         event_loop: &mut EventLoop<'static, CalloopData>,
         shared: Arc<SharedState>,
-    ) -> Option<std::sync::mpsc::Sender<BusSignal>> {
+    ) -> (
+        Option<std::sync::mpsc::Sender<BusSignal>>,
+        Option<calloop::channel::Sender<DbusCmd>>,
+    ) {
         let (cmd_tx, cmd_channel) = channel::<DbusCmd>();
+        // Cloned before `bus::spawn` moves the original; the control channel gets this.
+        let control_cmd_tx = cmd_tx.clone();
 
         event_loop
             .handle()
@@ -336,6 +349,7 @@ impl TheCore {
                             data.state.set_workspace_layout(workspace as usize, kind)
                         }
                         DbusCmd::OverviewToggle => data.state.toggle_overview(),
+                        DbusCmd::OpenScreenshotUI => data.state.spawn_shot_ui(),
                         DbusCmd::OverviewSet { state, animate } => {
                             data.state.set_overview_stage(state, animate)
                         }
@@ -387,11 +401,11 @@ impl TheCore {
             Ok(Ok(conn)) => conn,
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, "shell bus failed to start; the Core runs without D-Bus");
-                return None;
+                return (None, Some(control_cmd_tx));
             }
             Err(_) => {
                 tracing::warn!("shell bus did not start in time; the Core runs without D-Bus");
-                return None;
+                return (None, Some(control_cmd_tx));
             }
         };
 
@@ -427,10 +441,10 @@ impl TheCore {
                     }
                 }
             }) {
-            Ok(_) => Some(sig_tx),
+            Ok(_) => (Some(sig_tx), Some(control_cmd_tx)),
             Err(e) => {
                 tracing::warn!(error = %e, "bus-emit thread failed to spawn; bus signals disabled");
-                None
+                (None, Some(control_cmd_tx))
             }
         }
     }
@@ -819,9 +833,56 @@ impl TheCore {
         }
         let mut command = std::process::Command::new(&script);
         command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
+
+        // Hand the-shot a PRIVATE control socket by fd inheritance: the screenshot
+        // methods live only on this channel (not the session bus), so possession of the
+        // fd is the capability. We keep the core end; the-shot's end is dup'd onto fd 3
+        // in the child and named via THESHELL_CONTROL_FD. A random app never gets this
+        // fd, so it can never reach the captures. Only wired when the DbusCmd dispatch
+        // exists (it always does once the bus was set up).
+        let control_pair = self.dbus_cmd_tx.as_ref().and_then(|_| {
+            std::os::unix::net::UnixStream::pair()
+                .map_err(|e| tracing::warn!(error = %e, "control: socketpair failed"))
+                .ok()
+        });
+        if let Some((_core_end, shot_end)) = &control_pair {
+            use std::os::unix::io::AsRawFd;
+            let shot_fd = shot_end.as_raw_fd();
+            command.env("THESHELL_CONTROL_FD", "3");
+            // pre_exec runs post-fork/pre-exec in the child: dup the inherited end onto
+            // fd 3 (dup2 clears CLOEXEC, so it survives exec). Only async-signal-safe
+            // calls here — dup2 qualifies.
+            unsafe {
+                use std::os::unix::process::CommandExt;
+                command.pre_exec(move || {
+                    if libc::dup2(shot_fd, 3) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // dup2 clears CLOEXEC only when src != dst; when the kernel handed
+                    // us fd 3 as the socket, dup2(3,3) is a no-op and CLOEXEC survives,
+                    // which would close fd 3 at execve and silently break captures.
+                    // Clear it unconditionally.
+                    if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+
         match command.spawn() {
             Ok(child) => {
                 self.shot_children.push(child);
+                // Serve the control channel on the core end; the-shot's end (fd 3) is
+                // now held by the child, so drop our copy. A transient the-shot (a
+                // re-spawn that just activates the resident and exits) closes its end at
+                // once and its reader thread ends; the resident's thread lives and serves.
+                if let (Some((core_end, shot_end)), Some(tx)) =
+                    (control_pair, self.dbus_cmd_tx.clone())
+                {
+                    drop(shot_end);
+                    crate::control::serve(core_end, tx);
+                }
                 let timer = Timer::from_duration(Duration::from_millis(800));
                 let _ = self.loop_handle.insert_source(timer, |_, _, data| {
                     data.state.reap_launchers();

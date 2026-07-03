@@ -2387,6 +2387,7 @@ dependencies = [
  "calloop 0.14.4",
  "cosmic-text",
  "freedesktop-icons",
+ "libc",
  "resvg",
  "smithay",
  "tracing",
