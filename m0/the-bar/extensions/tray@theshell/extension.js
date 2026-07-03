@@ -83,8 +83,9 @@ export function enable(ctx) {
     // never let a render throw escape (it runs from raw bus/name-watch callbacks that
     // the host's guard() does not wrap).
     let renderPending = 0;
+    let disposed = false; // set in onCleanup so a late removeItem can't re-arm the timer
     const scheduleRender = () => {
-        if (renderPending) return;
+        if (disposed || renderPending) return;
         renderPending = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 30, () => {
             renderPending = 0;
             try {
@@ -260,12 +261,14 @@ export function enable(ctx) {
         });
     };
 
+    // Returns true if the item is now tracked (newly added or already present), false if
+    // it was rejected by the cap — the watcher must not advertise what it didn't take.
     const addItem = (service, path, registration = null) => {
         const key = canonKey(service, path);
-        if (items.has(key)) return;
+        if (items.has(key)) return true;
         if (items.size >= MAX_ITEMS) {
             ctx.log(`tray: at ${MAX_ITEMS} items, ignoring ${key}`);
-            return;
+            return false;
         }
         // `registration` is the exact string re-exposed via RegisteredStatusNotifierItems
         // (watcher mode only) — kept so departure can prune it and signal Unregistered.
@@ -343,9 +346,11 @@ export function enable(ctx) {
                 if (!r) return;
                 const reg = `${r.service}${r.path}`;
                 if (registered.includes(reg)) return; // dedup: a re-register must not grow the array
+                // Advertise + signal ONLY what we actually took: addItem enforces the
+                // item cap, so a rejected item must not leave a phantom in `registered`.
+                if (!addItem(r.service, r.path, reg)) return;
                 registered.push(reg);
                 exported?.emit_signal('StatusNotifierItemRegistered', new GLib.Variant('(s)', [reg]));
-                addItem(r.service, r.path, reg);
             },
             RegisterStatusNotifierHostAsync(_args, invocation) {
                 invocation.return_value(null);
@@ -517,6 +522,14 @@ export function enable(ctx) {
     // torn down — a retired closure must not keep owning the watcher name or keep
     // resurrecting items into a dead widget tree.
     ctx.onCleanup(() => {
+        // Stop rendering FIRST: cancel the pending debounce and block re-arming, so the
+        // removeItem loop below (which calls scheduleRender) can't leave a timer that
+        // fires ~30ms later into a disposed widget tree.
+        disposed = true;
+        if (renderPending) {
+            GLib.source_remove(renderPending);
+            renderPending = 0;
+        }
         if (ownId) Gio.bus_unown_name(ownId);
         if (hostOwnId) Gio.bus_unown_name(hostOwnId);
         if (exported) {
