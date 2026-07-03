@@ -26,6 +26,7 @@
 
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
+import GdkPixbuf from 'gi://GdkPixbuf';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import { installUserTheme } from '../the-theme/theme.js';
@@ -46,6 +47,23 @@ const STATE_DIR = GLib.build_filenamev([GLib.get_user_state_dir(), 'theshell', '
 const STATE_PATH = GLib.build_filenamev([STATE_DIR, 'layout.json']);
 const SORTS = ['custom', 'alpha', 'newest', 'oldest'];
 
+// Coerce a parsed `folders` map to the { fid: { name:string, apps:[string] } } shape
+// every consumer assumes — a hand-edited layout.json with a null or non-object folder,
+// or a non-array `apps`, must degrade to a valid folder, not crash the grid on open
+// (the use sites run outside loadLayout's try/catch).
+function sanitizeFolders(raw) {
+    if (typeof raw !== 'object' || raw === null) return {};
+    const out = {};
+    for (const [fid, f] of Object.entries(raw)) {
+        if (typeof f !== 'object' || f === null) continue;
+        out[fid] = {
+            name: typeof f.name === 'string' ? f.name : 'Folder',
+            apps: Array.isArray(f.apps) ? f.apps.filter((id) => typeof id === 'string') : [],
+        };
+    }
+    return out;
+}
+
 // { sort, order: ["app:<id>" | "folder:<fid>", …], folders: { fid: { name, apps: [ids] } } }
 function loadLayout() {
     try {
@@ -55,8 +73,7 @@ function loadLayout() {
         return {
             sort: SORTS.includes(raw.sort) ? raw.sort : 'alpha',
             order: Array.isArray(raw.order) ? raw.order.filter((t) => typeof t === 'string') : [],
-            folders:
-                typeof raw.folders === 'object' && raw.folders !== null ? raw.folders : {},
+            folders: sanitizeFolders(raw.folders),
         };
     } catch (e) {
         return { sort: 'alpha', order: [], folders: {} };
@@ -151,6 +168,24 @@ let winProxy = null; // module-level: a block-local proxy would be GC'd with its
 // Cached per OPEN (config reads + folder enumeration are sync disk I/O; the wallpaper
 // almost never changes mid-session, and a change lands on the next open).
 let wallFileCached = null;
+let wallTexCached = null; // one shared, card-sized texture — never a full-res decode per card
+let wallTexTried = false;  // decode attempted this open — don't retry a failed/corrupt file per rebuild
+
+// Decode the wallpaper ONCE, downscaled to the card height, shared across all cards.
+// The strip cards are ~96px tall; Gtk.Picture.new_for_filename per card decoded the
+// full-resolution image (a 4K wallpaper ≈ 33 MB) four times per rebuild, and rebuild
+// runs on every Windows1.Changed. Gdk.Texture holds the decode; Picture.new_for_paintable
+// just references it.
+function loadWallTexture(path, targetH) {
+    if (!path) return null;
+    try {
+        const pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, -1, targetH, true);
+        return Gdk.Texture.new_for_pixbuf(pixbuf);
+    } catch (e) {
+        return null; // unreadable/corrupt image → flat card
+    }
+}
+
 function refreshWindows(done) {
     Gio.DBus.session.call(
         'org.theshell.Core',
@@ -206,6 +241,8 @@ function refreshApps() {
 function show(echo = true) {
     if (!win) return;
     wallFileCached = wallpaperPath(); // one sync read per open, not per rebuild
+    wallTexCached = null; // re-decode once (lazily) against the possibly-changed file
+    wallTexTried = false;
     refreshWindows(() => {
         if (visible) rebuildStrip(); // strip only — a full rebuild would stomp folder
         // navigation the user may already be inside (this callback is async)
@@ -329,8 +366,17 @@ app.connect('activate', () => {
         activeWs = ws.ActiveWorkspace ?? 0;
         try {
             winProxy = WindowsProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Windows');
+            // Debounce: a window drag emits a burst of Changed signals; coalesce so the
+            // strip refreshes once per settle, not once per event.
+            let changedDebounce = 0;
             winProxy.connectSignal('Changed', () => {
-                if (visible) refreshWindows(() => visible && rebuildStrip());
+                if (!visible) return;
+                if (changedDebounce) GLib.source_remove(changedDebounce);
+                changedDebounce = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
+                    changedDebounce = 0;
+                    if (visible) refreshWindows(() => visible && rebuildStrip());
+                    return GLib.SOURCE_REMOVE;
+                });
             });
         } catch (e) {
             // older Core: minis just stay as-of-open
@@ -652,15 +698,20 @@ app.connect('activate', () => {
         const mg = mon ? mon.get_geometry() : { width: 1920, height: 1080 };
         const CARD_H = 96;
         const cardW = Math.max(64, Math.round((CARD_H * mg.width) / Math.max(1, mg.height)));
-        const wallFile = wallFileCached;
+        // Decode the wallpaper once at card height, then share the texture across all
+        // four cards (Picture.new_for_paintable just references it).
+        if (wallFileCached && !wallTexTried) {
+            wallTexTried = true; // one attempt per open — a corrupt file must not re-decode each rebuild
+            wallTexCached = loadWallTexture(wallFileCached, CARD_H);
+        }
         for (let i = 0; i < WORKSPACES; i++) {
             const card = new Gtk.Button();
             card.set_size_request(cardW, CARD_H);
             card.set_overflow(Gtk.Overflow.HIDDEN); // clip the wallpaper to the rounded card
             card.set_tooltip_text(`Workspace ${i + 1}`);
             const over = new Gtk.Overlay();
-            if (wallFile) {
-                const pic = Gtk.Picture.new_for_filename(wallFile);
+            if (wallTexCached) {
+                const pic = Gtk.Picture.new_for_paintable(wallTexCached);
                 pic.set_content_fit(Gtk.ContentFit.COVER);
                 pic.set_size_request(cardW, CARD_H);
                 over.set_child(pic);

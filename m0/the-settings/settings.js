@@ -82,13 +82,17 @@ function applyTheme(t) {
 
 // --- config (wallpaper) helpers --------------------------------------------------------
 
+// Returns the parsed config, or the string 'corrupt' when the file exists but does
+// not parse — the caller must NOT patch-and-write over that, or it would replace the
+// user's whole config (bars and all) with just the changed key.
 function readConfig() {
+    const raw = readFile(CONFIG_TARGET);
+    if (raw === null) return {}; // absent → seeded from defaults by the writer
     try {
-        const raw = readFile(CONFIG_TARGET);
-        const parsed = raw ? JSON.parse(raw) : null;
-        return parsed && typeof parsed === 'object' ? parsed : {};
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? parsed : 'corrupt';
     } catch (e) {
-        return {}; // unreadable → start minimal; write preserves nothing broken
+        return 'corrupt';
     }
 }
 
@@ -114,9 +118,15 @@ function defaultConfig() {
 
 function writeConfigPatch(patch) {
     try {
-        const cfg = GLib.file_test(CONFIG_TARGET, GLib.FileTest.EXISTS)
+        const existing = GLib.file_test(CONFIG_TARGET, GLib.FileTest.EXISTS)
             ? readConfig()
             : defaultConfig();
+        if (existing === 'corrupt') {
+            // Refuse rather than clobber: merging into {} would destroy every other key.
+            oops(`${CONFIG_TARGET} is not valid JSON — fix or remove it first; not overwriting.`);
+            return false;
+        }
+        const cfg = existing;
         Object.assign(cfg, patch);
         GLib.mkdir_with_parents(GLib.path_get_dirname(CONFIG_TARGET), 0o755);
         GLib.file_set_contents(CONFIG_TARGET, `${JSON.stringify(cfg, null, 2)}\n`);
