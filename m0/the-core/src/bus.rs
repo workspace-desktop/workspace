@@ -105,6 +105,10 @@ pub struct WinRecord {
     pub app_id: String,
     pub workspace: u32,
     pub focused: bool,
+    /// Workspace-local logical rect (x, y, w, h) — best-effort, refreshed on the
+    /// same coarse lifecycle events as the rest of the snapshot. Consumers draw
+    /// rudimentary window minis from it (the app grid's workspace strip).
+    pub geometry: (i32, i32, i32, i32),
 }
 
 /// Lock-free snapshot the compositor keeps current so the bus thread can serve
@@ -450,6 +454,10 @@ impl Windows1 {
                 m.insert(
                     "states".into(),
                     OwnedValue::try_from(Value::from(Vec::<String>::new())).ok()?,
+                );
+                m.insert(
+                    "geometry".into(),
+                    OwnedValue::try_from(Value::from(w.geometry)).ok()?,
                 );
                 Some(m)
             })

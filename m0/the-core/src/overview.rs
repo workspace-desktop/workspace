@@ -49,6 +49,9 @@ const MARGIN: i32 = 24;
 const THUMB_GAP: i32 = 16;
 /// Gap between spread windows (and to the spread area's edges).
 const SPREAD_GAP: i32 = 24;
+/// Wallpaper opacity once the expose is settled — visible but clearly muted, so the
+/// spread windows read as the interface (GNOME dims about this hard).
+const WALLPAPER_DIM: f32 = 0.35;
 /// Ring width around a workspace thumbnail.
 const RING_W: i32 = 2;
 
@@ -142,8 +145,12 @@ pub struct OverviewMode {
     pub drag: Option<OverviewDrag>,
     /// True while the overview shows the APP_GRID stage (2): the grid CLIENT draws
     /// the workspace strip + grid as an overlay layer surface, so the Core renders
-    /// only the backdrop + shrunken tile and keeps its pointer gate out of the way.
+    /// only the backdrop and keeps its pointer gate out of the way.
     pub app_grid: bool,
+    /// True during an exit that STARTED in APP_GRID: the strip was ceded to the grid
+    /// client the whole time, so it must not pop in and play its slide-out during the
+    /// exit fade (the "blue squares scrolling up"). Cleared on the next entry.
+    pub exit_from_grid: bool,
 }
 
 impl Default for OverviewMode {
@@ -155,6 +162,7 @@ impl Default for OverviewMode {
             chrome: OverviewChrome::default(),
             drag: None,
             app_grid: false,
+            exit_from_grid: false,
         }
     }
 }
@@ -265,7 +273,12 @@ impl TheCore {
         let raw = self.overview_raw_progress();
         self.overview.drag = None; // a stage change abandons any in-flight drag
         self.overview.showing = show;
-        if !show {
+        if show {
+            self.overview.exit_from_grid = false;
+        } else {
+            // The strip stays ceded through an exit that started in APP_GRID — it was
+            // never on screen, so it must not flash its slide-out mid-fade.
+            self.overview.exit_from_grid = self.overview.app_grid;
             self.overview.app_grid = false; // leaving always lands on HIDDEN
         }
         // A state change from ANY source (bus, click, Esc) retires a half-done Super
@@ -783,7 +796,7 @@ where
     //    In the APP_GRID stage the grid CLIENT draws the workspace strip (as drop
     //    targets it owns), so the Core cedes it entirely.
     for i in 0..WORKSPACE_COUNT {
-        if state.overview.app_grid {
+        if state.overview.app_grid || state.overview.exit_from_grid {
             break;
         }
         let dest = lay.thumbs[i];
@@ -844,12 +857,15 @@ where
         }
     }
 
-    // 4. The 1:1 wallpaper, fading away with the zoom (gone when settled): entry
-    //    dissolves it into the backdrop while the windows fly to their cells; exit
-    //    brings it back before the plain scene takes over — no pop at t = 0.
-    if t < 1.0 && !state.overview.app_grid {
+    // 4. The 1:1 wallpaper, DIMMED behind the spread (GNOME keeps the desktop
+    //    visible under the expose, just muted): full strength at t = 0 easing to a
+    //    dim floor when settled, so entry dims it and exit hands back the plain
+    //    scene without a pop. The APP_GRID stage cedes the whole scene to the grid
+    //    client and keeps only the backdrop.
+    if !state.overview.app_grid {
+        let dim = 1.0 - t * (1.0 - WALLPAPER_DIM);
         let mut wp = Vec::new();
-        wallpaper_elements(renderer, output, 1.0 - t, &mut wp);
+        wallpaper_elements(renderer, output, dim, &mut wp);
         out.extend(wp.into_iter().map(OverviewElement::Layer));
     }
 
