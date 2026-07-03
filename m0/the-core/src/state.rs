@@ -129,6 +129,12 @@ pub struct TheCore {
     pub pending_esc_release: bool,
     /// Swallow-the-release flag for the PrintScreen that opened the screenshot UI.
     pub pending_print_release: bool,
+    /// `start_time`-relative instant of the last accepted screenshot. Each capture
+    /// renders the scene offscreen + blocks on glReadPixels on THIS (compositor)
+    /// thread; any session-bus peer can enqueue captures unboundedly, so we rate-limit
+    /// to keep a flood from starving input/frames. Dropped captures degrade cleanly:
+    /// the-shot already polls for the file with a timeout.
+    pub last_screenshot: Option<std::time::Duration>,
     /// Button codes whose PRESS the overview consumed (thumb/tile/backdrop click):
     /// exactly those releases are swallowed — even if that click closed the overview —
     /// while releases of buttons whose press was forwarded (the bar, or pressed before
@@ -283,6 +289,7 @@ impl TheCore {
             last_super_tap: None,
             pending_esc_release: false,
             pending_print_release: false,
+            last_screenshot: None,
             pending_overview_releases: std::collections::HashSet::new(),
             launcher_children: Vec::new(),
             shot_children: Vec::new(),
@@ -338,15 +345,23 @@ impl TheCore {
                                 data.state.queue_redraw();
                             }
                         }
-                        DbusCmd::Screenshot(name) => data.state.take_screenshot(None, &name),
+                        DbusCmd::Screenshot(name) => {
+                            if data.state.screenshot_rate_ok() {
+                                data.state.take_screenshot(None, &name);
+                            }
+                        }
                         DbusCmd::ScreenshotArea { x, y, w, h, name } => {
-                            data.state.take_screenshot(
-                                Some(Rectangle::new((x, y).into(), (w, h).into())),
-                                &name,
-                            );
+                            if data.state.screenshot_rate_ok() {
+                                data.state.take_screenshot(
+                                    Some(Rectangle::new((x, y).into(), (w, h).into())),
+                                    &name,
+                                );
+                            }
                         }
                         DbusCmd::ScreenshotWindow { id, name } => {
-                            data.state.screenshot_window(id, &name)
+                            if data.state.screenshot_rate_ok() {
+                                data.state.screenshot_window(id, &name);
+                            }
                         }
                         DbusCmd::FocusWindow(id) => data.state.focus_window_by_id(id),
                         DbusCmd::CloseWindow(id) => data.state.close_window_by_id(id),
@@ -815,6 +830,24 @@ impl TheCore {
             }
             Err(e) => tracing::warn!(?script, error = %e, "failed to spawn the screenshot UI"),
         }
+    }
+
+    /// Rate-gate for captures: at most one per [`SCREENSHOT_MIN_GAP`]. A capture is a
+    /// full offscreen render + a blocking read-back on this thread, so an unthrottled
+    /// bus peer looping captures would starve input and frames. The floor is far above
+    /// any human/UI cadence (the-shot fires one per user action), and a dropped capture
+    /// is handled by the-shot's existing file-poll timeout.
+    pub fn screenshot_rate_ok(&mut self) -> bool {
+        const SCREENSHOT_MIN_GAP: std::time::Duration = std::time::Duration::from_millis(50);
+        let now = self.start_time.elapsed();
+        if let Some(prev) = self.last_screenshot {
+            if now.saturating_sub(prev) < SCREENSHOT_MIN_GAP {
+                tracing::debug!("screenshot: rate-limited, dropping request");
+                return false;
+            }
+        }
+        self.last_screenshot = Some(now);
+        true
     }
 
     /// Run a screenshot (optionally cropped to a LOGICAL region) through the render

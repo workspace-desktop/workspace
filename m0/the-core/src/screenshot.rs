@@ -183,10 +183,21 @@ fn write_png(bytes: &[u8], size: Size<i32, BufferCoord>, path: &Path) {
             .spawn(move || {
                 while let Ok((rgba, w, h, path)) = rx.recv() {
                     if let Some(dir) = path.parent() {
-                        if let Err(e) = std::fs::create_dir_all(dir) {
+                        // 0700: screenshots can contain any window's pixels; don't rely
+                        // solely on the parent runtime dir's perms to keep them private.
+                        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                        if let Err(e) = std::fs::DirBuilder::new()
+                            .recursive(true)
+                            .mode(0o700)
+                            .create(dir)
+                        {
                             tracing::warn!(error = %e, ?dir, "screenshot: cannot create directory");
                             continue;
                         }
+                        // Force the exact mode: DirBuilder's mode is umask-masked and a
+                        // no-op on a dir a prior build already created 0755. This sets
+                        // 0700 unconditionally so the invariant holds either way.
+                        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
                     }
                     let Some(int_size) = resvg::tiny_skia::IntSize::from_wh(w as u32, h as u32)
                     else {
