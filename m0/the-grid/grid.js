@@ -120,10 +120,14 @@ function wallpaperPath() {
             const d = Gio.File.new_for_path(dir);
             const en = d.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
             const names = [];
-            let info;
-            while ((info = en.next_file(null))) {
-                const n = info.get_name();
-                if (/[.](png|jpe?g|webp|avif)$/i.test(n)) names.push(n);
+            try {
+                let info;
+                while ((info = en.next_file(null))) {
+                    const n = info.get_name();
+                    if (/[.](png|jpe?g|webp|avif)$/i.test(n)) names.push(n);
+                }
+            } finally {
+                en.close(null); // enumerators hold a kernel fd — never wait for GC
             }
             names.sort();
             return names.length ? GLib.build_filenamev([dir, names[0]]) : null;
@@ -140,6 +144,10 @@ const WindowsProxy = Gio.DBusProxy.makeProxyWrapper(`
 </interface></node>`);
 
 let winList = []; // [{ workspace, geometry: [x,y,w,h] }] — refreshed on show + Changed
+let winProxy = null; // module-level: a block-local proxy would be GC'd with its signal
+// Cached per OPEN (config reads + folder enumeration are sync disk I/O; the wallpaper
+// almost never changes mid-session, and a change lands on the next open).
+let wallFileCached = null;
 function refreshWindows(done) {
     Gio.DBus.session.call(
         'org.theshell.Core',
@@ -193,7 +201,11 @@ function refreshApps() {
 
 function show(echo = true) {
     if (!win) return;
-    refreshWindows(() => rebuild()); // strip minis reflect the world as of this open
+    wallFileCached = wallpaperPath(); // one sync read per open, not per rebuild
+    refreshWindows(() => {
+        if (visible) rebuildStrip(); // strip only — a full rebuild would stomp folder
+        // navigation the user may already be inside (this callback is async)
+    });
     if (appsFresh === 0) {
         refreshApps(); // first open: nothing to show without it (even a legit empty
         // result counts as done — zero-app sessions must not rescan every open)
@@ -312,9 +324,9 @@ app.connect('activate', () => {
     try {
         activeWs = ws.ActiveWorkspace ?? 0;
         try {
-            const winProxy = WindowsProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Windows');
+            winProxy = WindowsProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Windows');
             winProxy.connectSignal('Changed', () => {
-                if (visible) refreshWindows(() => rebuild());
+                if (visible) refreshWindows(() => visible && rebuildStrip());
             });
         } catch (e) {
             // older Core: minis just stay as-of-open
@@ -613,18 +625,18 @@ app.connect('activate', () => {
     }
 
     // --- rebuild everything (strip, sort bar, pages) -----------------------------------
-    rebuild = () => {
-        closeFolderView();
-
-        // Workspace strip: wallpaper cards (GNOME's app-grid row) with rudimentary
-        // window minis from Windows1 geometry; drop targets (launch there) and
-        // click-to-switch. Card keeps the monitor's aspect at a fixed height.
+    // Workspace strip: wallpaper cards (GNOME's app-grid row) with rudimentary
+    // window minis from Windows1 geometry; drop targets (launch there) and
+    // click-to-switch. Card keeps the monitor's aspect at a fixed height.
+    // Separate from rebuild() so async refreshes (show, Windows1.Changed) can
+    // re-render the strip without stomping page/folder navigation.
+    function rebuildStrip() {
         for (let c = strip.get_first_child(); c; c = strip.get_first_child()) strip.remove(c);
         const mon = Gdk.Display.get_default()?.get_monitors()?.get_item(0);
         const mg = mon ? mon.get_geometry() : { width: 1920, height: 1080 };
         const CARD_H = 96;
         const cardW = Math.max(64, Math.round((CARD_H * mg.width) / Math.max(1, mg.height)));
-        const wallFile = wallpaperPath();
+        const wallFile = wallFileCached;
         for (let i = 0; i < WORKSPACES; i++) {
             const card = new Gtk.Button();
             card.set_size_request(cardW, CARD_H);
@@ -678,6 +690,11 @@ app.connect('activate', () => {
             card.add_controller(drop);
             strip.append(card);
         }
+    }
+
+    rebuild = () => {
+        closeFolderView();
+        rebuildStrip();
 
         // Sort bar.
         for (let c = sortBar.get_first_child(); c; c = sortBar.get_first_child()) sortBar.remove(c);
