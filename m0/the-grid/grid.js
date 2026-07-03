@@ -382,7 +382,17 @@ app.connect('activate', () => {
                     background: rgba(255, 255, 255, 0.25); }
         .page-dot.current { background: rgba(255, 255, 255, 0.85); }
         .grid-label { color: #e4e4e8; font-size: 12px; }
-        .sort-bar button { min-height: 24px; }
+        /* The grid floats over a dark overlay — its chrome must read dark too, not
+           stock light theme buttons. Translucent pills, accent for the active sort. */
+        .sort-bar button { min-height: 24px; padding: 2px 16px; border-radius: 999px;
+                           border: none; box-shadow: none; background: rgba(255, 255, 255, 0.08);
+                           color: #e6e8ee; }
+        .sort-bar button:hover { background: rgba(255, 255, 255, 0.16); }
+        .sort-bar button.suggested-action { background: rgba(80, 110, 255, 0.92); color: #ffffff; }
+        window.theshell-grid .folder-head button { border: none; box-shadow: none;
+                           border-radius: 999px; background: rgba(255, 255, 255, 0.08); color: #e6e8ee; }
+        window.theshell-grid .folder-head button:hover { background: rgba(255, 255, 255, 0.16); }
+        window.theshell-grid .folder-head label { color: #e6e8ee; }
     `);
     const display = Gdk.Display.get_default();
     if (display) {
@@ -611,6 +621,7 @@ app.connect('activate', () => {
             closeFolderView();
             rebuild();
         });
+        head.add_css_class('folder-head');
         head.append(back);
         head.append(new Gtk.Label({ label: f.name, hexpand: true }));
         folderView.append(head);

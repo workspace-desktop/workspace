@@ -105,6 +105,8 @@ Handed fresh to `enable()` on every (re)load:
   track editor previews too. `ctx.onBarChanged(cb)` — called with `{ edge, size }` whenever
   either changes (auto-unsubscribed on teardown); geometry-aware widgets (docks) re-lay
   and re-scale themselves from it.
+- **Theming:** add the `theshell-menu` CSS class to any popover your extension opens —
+  user themes style all shell menus through it (see ../THEMING.md).
 - **Soft integrations:** `ctx.extensionEnabled(uuid)` — whether another extension is mounted
   on this bar (the taskbar hides "Pin <app>" when the pinned dock is off).
 - `ctx.uuid`, `ctx.dataDir` (a per-extension state dir).

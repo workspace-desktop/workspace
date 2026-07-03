@@ -19,6 +19,8 @@ export function enable(ctx) {
     });
     btn.update_property([Gtk.AccessibleProperty.LABEL], ['Windowing mode']);
     const pop = new Gtk.Popover();
+    pop.add_css_class('theshell-menu');
+    pop.add_css_class('tiling-menu');
     // Open the menu AWAY from the bar's edge so it isn't pushed off-screen (a bottom bar's
     // menu opens upward, a left bar's to the right, etc.). Re-read on each open so it tracks
     // a live edge flip (the bar editor reconciles the edge without restarting).
