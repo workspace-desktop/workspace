@@ -1,0 +1,10 @@
+{
+  "uuid": "tray@theshell",
+  "name": "System tray",
+  "description": "StatusNotifierItem / AppIndicator tray: app icons with real menus.",
+  "version": "1",
+  "position": "end",
+  "order": 90,
+  "auto-mount": true,
+  "api-version": 1
+}
