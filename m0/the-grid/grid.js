@@ -28,6 +28,9 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import { installUserTheme } from '../the-theme/theme.js';
+
+let _themeMonitor = null; // keeps the theme file watch alive
 import GObject from 'gi://GObject';
 import system from 'system';
 
@@ -186,6 +189,7 @@ let ws = null; // Workspaces1 proxy
 let overview = null; // Overview1 proxy
 let activeWs = 0;
 let rebuild = () => {};
+let rebuildStrip = () => {}; // reassigned in activate — show()'s async refresh calls it
 let weSetOverview = false;
 
 // `echo` = also drive the Core's Overview1 stage (false when we're FOLLOWING a
@@ -370,7 +374,7 @@ app.connect('activate', () => {
         .grid-cell.drop-hover { background: rgba(80, 110, 255, 0.25); }
         .ws-mini { background-color: rgba(245, 246, 250, 0.85);
             border: 1px solid rgba(20, 22, 28, 0.55); border-radius: 2px; }
-        .ws-card { padding: 0; border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 8px;
+        .ws-card { padding: 0; border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 12px;
                    min-width: 130px; min-height: 76px; color: #dddddd; }
         .ws-card.active { border: 2px solid rgba(80, 110, 255, 0.95); }
         .ws-card.drop-hover { border: 2px solid rgba(64, 217, 115, 0.95); }
@@ -383,6 +387,7 @@ app.connect('activate', () => {
     const display = Gdk.Display.get_default();
     if (display) {
         Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+        _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib });
     }
     win.add_css_class('theshell-grid');
 
@@ -630,7 +635,7 @@ app.connect('activate', () => {
     // click-to-switch. Card keeps the monitor's aspect at a fixed height.
     // Separate from rebuild() so async refreshes (show, Windows1.Changed) can
     // re-render the strip without stomping page/folder navigation.
-    function rebuildStrip() {
+    rebuildStrip = function rebuildStripImpl() {
         for (let c = strip.get_first_child(); c; c = strip.get_first_child()) strip.remove(c);
         const mon = Gdk.Display.get_default()?.get_monitors()?.get_item(0);
         const mg = mon ? mon.get_geometry() : { width: 1920, height: 1080 };
@@ -640,6 +645,7 @@ app.connect('activate', () => {
         for (let i = 0; i < WORKSPACES; i++) {
             const card = new Gtk.Button();
             card.set_size_request(cardW, CARD_H);
+            card.set_overflow(Gtk.Overflow.HIDDEN); // clip the wallpaper to the rounded card
             card.set_tooltip_text(`Workspace ${i + 1}`);
             const over = new Gtk.Overlay();
             if (wallFile) {
@@ -690,7 +696,7 @@ app.connect('activate', () => {
             card.add_controller(drop);
             strip.append(card);
         }
-    }
+    };
 
     rebuild = () => {
         closeFolderView();

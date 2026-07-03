@@ -19,6 +19,9 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import { installUserTheme } from '../the-theme/theme.js';
+
+let _themeMonitor = null; // keeps the theme file watch alive
 import system from 'system';
 
 // ---- Discovery (shared with the app grid) -----------------------------------
@@ -79,6 +82,8 @@ app.connect('activate', () => {
 
     const buildWindow = () => {
         win = new Gtk.ApplicationWindow({ application: app, title: 'Applications' });
+        win.add_css_class('theshell-launcher');
+        if (!_themeMonitor) _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib });
 
         // Layer-shell: an overlay surface, centred, that takes keyboard focus so
         // Up/Down/Enter/typing work. If the compositor has no wlr-layer-shell (e.g.
