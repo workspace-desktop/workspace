@@ -863,7 +863,14 @@ where
     //    scene without a pop. The APP_GRID stage cedes the whole scene to the grid
     //    client and keeps only the backdrop.
     if !state.overview.app_grid {
-        let dim = 1.0 - t * (1.0 - WALLPAPER_DIM);
+        // Exiting FROM the grid the wallpaper was not on screen at all (the grid
+        // client owned the scene), so it fades in from zero with the exit — jumping
+        // straight to the dim floor would pop.
+        let dim = if state.overview.exit_from_grid {
+            1.0 - t
+        } else {
+            1.0 - t * (1.0 - WALLPAPER_DIM)
+        };
         let mut wp = Vec::new();
         wallpaper_elements(renderer, output, dim, &mut wp);
         out.extend(wp.into_iter().map(OverviewElement::Layer));
