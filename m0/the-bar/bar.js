@@ -114,10 +114,7 @@ app.connect('activate', () => {
         }
     }
 
-    // Build ONE bar: its layer-shell window, slot boxes, extension host, resize
-    // handle, popup editor and in-bar chrome — everything closured per instance, so
-    // bars are fully independent (each mounts its own extension instances).
-    // Corner radius via dynamic classes: bars in this process may each use a different
+// Corner radius via dynamic classes: bars in this process may each use a different
 // radius, so one shared provider carries a `.bar-radius-<n>` rule per radius in use
 // (regenerated when a new value appears) and each bar wears its class.
 const _radiusRules = new Set();
@@ -128,22 +125,25 @@ function applyBarRadius(widget, radius) {
         if (cls.startsWith('bar-radius-')) widget.remove_css_class(cls);
     }
     if (r === 0) return;
-    if (!_radiusRules.has(r)) {
+    const display = Gdk.Display.get_default();
+    if (display && !_radiusRules.has(r)) {
+        // Record the radius only once its rule actually reached a display — adding it
+        // first would latch a missing rule forever if the display wasn't up yet.
         _radiusRules.add(r);
         const rules = [..._radiusRules]
             .map((v) => `.bar-radius-${v} { border-radius: ${v}px; }`)
             .join(' ');
-        const display = Gdk.Display.get_default();
-        if (display) {
-            if (_radiusProvider) Gtk.StyleContext.remove_provider_for_display(display, _radiusProvider);
-            _radiusProvider = new Gtk.CssProvider();
-            _radiusProvider.load_from_string(rules);
-            Gtk.StyleContext.add_provider_for_display(display, _radiusProvider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
-        }
+        if (_radiusProvider) Gtk.StyleContext.remove_provider_for_display(display, _radiusProvider);
+        _radiusProvider = new Gtk.CssProvider();
+        _radiusProvider.load_from_string(rules);
+        Gtk.StyleContext.add_provider_for_display(display, _radiusProvider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
     widget.add_css_class(`bar-radius-${r}`);
 }
 
+// Build ONE bar: its layer-shell window, slot boxes, extension host, resize
+// handle, popup editor and in-bar chrome — everything closured per instance, so
+// bars are fully independent (each mounts its own extension instances).
 function buildBar(cfg0) {
         let barCfg = cfg0;
 
@@ -163,9 +163,10 @@ function buildBar(cfg0) {
         bar.add_css_class('bar-surface');
         bar.set_overflow(Gtk.Overflow.HIDDEN); // clip children to the rounded outline
         applyBarRadius(bar, barCfg.radius || 0);
-        // A little inset along the bar so the first/last widgets aren't flush to the corners.
-        bar[horizontal ? 'margin_start' : 'margin_top'] = 8;
-        bar[horizontal ? 'margin_end' : 'margin_bottom'] = 8;
+        // A little inset along the bar so the first/last widgets aren't flush to the
+        // corners — as PADDING (inside the painted surface), never margins: the window
+        // behind is transparent, and margins would leave see-through end slivers.
+        bar.add_css_class(horizontal ? 'bar-surface-h' : 'bar-surface-v');
         // Pin the cross-axis thickness so async-loading (empty) slots don't balloon the
         // window to GTK's ~200px default; size 0 (auto) → a sane default thickness.
         // Content can still grow it past this floor. A free bar instead sizes to its
@@ -282,11 +283,9 @@ function buildBar(cfg0) {
                 liveSize = cfg.size;
                 host.notifyBarChanged(); // docks re-orient + re-scale their icon stacks
             }
-            // Reset the inset to the new along-axis (clear all 4 first so a flipped edge
-            // is clean).
-            for (const m of ['margin_start', 'margin_end', 'margin_top', 'margin_bottom']) bar[m] = 0;
-            bar[horiz ? 'margin_start' : 'margin_top'] = 8;
-            bar[horiz ? 'margin_end' : 'margin_bottom'] = 8;
+            // Re-orient the inset padding (see build: padding, never margins).
+            bar.remove_css_class(horiz ? 'bar-surface-v' : 'bar-surface-h');
+            bar.add_css_class(horiz ? 'bar-surface-h' : 'bar-surface-v');
             const thick = cfg.size > 0 ? cfg.size : 32;
             if (cfg.mode === 'free') {
                 // Free bars size to width×height (0 = natural on that axis); the
@@ -432,6 +431,8 @@ function installHandleCss() {
         // theme background and owns the corner radius (see applyBarRadius).
         '.theshell-bar-window { background-color: transparent; }' +
             '.bar-surface { background-color: @theme_bg_color; }' +
+            '.bar-surface-h { padding: 0 8px; }' +
+            '.bar-surface-v { padding: 8px 0; }' +
             '.bar-resize-handle { background-color: rgba(120,140,255,0.35); }' +
             '.bar-resize-handle:hover { background-color: rgba(120,140,255,0.7); }' +
             '.bar-insert-point { padding: 0 2px; min-width: 14px; min-height: 14px; font-size: 11px; color: rgba(120,140,255,0.8); background-color: rgba(120,140,255,0.10); border-radius: 4px; }' +
