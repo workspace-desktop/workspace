@@ -650,16 +650,28 @@ function buildMedia(ctx, life) {
         controls.append(next);
         card.append(controls);
 
+        // MPRIS metadata comes from arbitrary session apps: a malicious/buggy player
+        // can publish xesam:title as an int, which would throw out of set_label. Coerce
+        // every value to a string, and contain the whole render — this runs from a raw
+        // (unguarded) g-properties-changed handler, so an escaped throw would land in
+        // the GTK main loop.
+        const str = (v) => (typeof v === 'string' ? v : '');
         const render = () => {
-            const meta = proxy.get_cached_property('Metadata')?.deepUnpack() || {};
-            const t = meta['xesam:title'] ? meta['xesam:title'].deepUnpack() : '';
-            const artists = meta['xesam:artist'] ? meta['xesam:artist'].deepUnpack() : [];
-            title.set_label(t || busName.slice(MPRIS_PREFIX.length));
-            subtitle.set_label(Array.isArray(artists) ? artists.join(', ') : String(artists || ''));
-            const status = proxy.get_cached_property('PlaybackStatus')?.get_string()?.[0];
-            playpause.set_icon_name(status === 'Playing' ? 'media-playback-pause-symbolic' : 'media-playback-start-symbolic');
-            prev.set_sensitive(proxy.get_cached_property('CanGoPrevious')?.get_boolean() ?? true);
-            next.set_sensitive(proxy.get_cached_property('CanGoNext')?.get_boolean() ?? true);
+            try {
+                const meta = proxy.get_cached_property('Metadata')?.deepUnpack() || {};
+                const t = meta['xesam:title'] ? str(meta['xesam:title'].deepUnpack()) : '';
+                const artists = meta['xesam:artist'] ? meta['xesam:artist'].deepUnpack() : [];
+                title.set_label(t || busName.slice(MPRIS_PREFIX.length));
+                subtitle.set_label(
+                    Array.isArray(artists) ? artists.map(str).filter(Boolean).join(', ') : str(artists)
+                );
+                const status = proxy.get_cached_property('PlaybackStatus')?.get_string()?.[0];
+                playpause.set_icon_name(status === 'Playing' ? 'media-playback-pause-symbolic' : 'media-playback-start-symbolic');
+                prev.set_sensitive(proxy.get_cached_property('CanGoPrevious')?.get_boolean() ?? true);
+                next.set_sensitive(proxy.get_cached_property('CanGoNext')?.get_boolean() ?? true);
+            } catch (e) {
+                ctx.logError(e, '[system-control] MPRIS render failed');
+            }
         };
         wire(proxy, 'g-properties-changed', () => render());
         render();

@@ -68,7 +68,33 @@ export function enable(ctx) {
     let visibleOrder = []; // keys in on-screen order (row first, then overflow)
     let render = () => {};
 
+    // A hostile/looping app can register unbounded items; hard-cap the tracked set so
+    // it can never exhaust the bar's memory or the dbus match-rule quota.
+    const MAX_ITEMS = 64;
     const canonKey = (service, path) => `${service}|${path}`;
+
+    // Untrusted string from an SNI/dbusmenu variant: anything not a real string
+    // (an app sending Title/IconName as an int) becomes '' rather than reaching a GTK
+    // setter that throws on a non-string.
+    const str = (v) => (typeof v === 'string' ? v : '');
+
+    // Coalesced, exception-contained render: SNI apps emit a burst of signals per
+    // change, and each triggers a refresh — debounce so the row rebuilds once, and
+    // never let a render throw escape (it runs from raw bus/name-watch callbacks that
+    // the host's guard() does not wrap).
+    let renderPending = 0;
+    const scheduleRender = () => {
+        if (renderPending) return;
+        renderPending = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 30, () => {
+            renderPending = 0;
+            try {
+                render();
+            } catch (e) {
+                ctx.logError(e, 'tray: render failed');
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+    };
 
     // --- SNI property helpers -----------------------------------------------------------
     const getProps = (service, path, cb) => {
@@ -76,20 +102,30 @@ export function enable(ctx) {
             service, path, 'org.freedesktop.DBus.Properties', 'GetAll',
             new GLib.Variant('(s)', [ITEM_IFACE]), null, Gio.DBusCallFlags.NONE, -1, null,
             (conn, res) => {
+                let props = null;
                 try {
-                    cb(conn.call_finish(res).deepUnpack()[0]);
+                    props = conn.call_finish(res).deepUnpack()[0];
                 } catch (e) {
-                    cb(null); // item vanished mid-read
+                    props = null; // item vanished mid-read
                 }
+                cb(props); // OUTSIDE the try: a throw in cb must not re-enter cb(null)
             }
         );
     };
 
     // Largest ARGB32 pixmap -> RGBA Gdk.MemoryTexture (SNI pixmaps are network order).
+    // We display at 18px, so a hostile app can't force a giant allocation + swizzle
+    // loop on the main thread: reject anything past PIXMAP_MAX on either axis (a valid
+    // multi-megapixel icon is nonsense at tray size anyway).
+    const PIXMAP_MAX = 256;
     const textureFromPixmaps = (pixmaps) => {
         try {
             if (!Array.isArray(pixmaps) || !pixmaps.length) return null;
-            const [w, h, data] = pixmaps.reduce((a, b) => (b[0] * b[1] > a[0] * a[1] ? b : a));
+            const usable = pixmaps.filter(
+                (p) => Array.isArray(p) && p[0] > 0 && p[1] > 0 && p[0] <= PIXMAP_MAX && p[1] <= PIXMAP_MAX
+            );
+            if (!usable.length) return null;
+            const [w, h, data] = usable.reduce((a, b) => (b[0] * b[1] > a[0] * a[1] ? b : a));
             if (!(w > 0 && h > 0) || !data || data.length < w * h * 4) return null;
             const rgba = new Uint8Array(w * h * 4);
             for (let i = 0; i < w * h; i++) {
@@ -107,10 +143,23 @@ export function enable(ctx) {
     // --- dbusmenu client ----------------------------------------------------------------
     const stripMnemonic = (s) => (typeof s === 'string' ? s.replace(/_(?=.)/g, '') : '');
 
-    const parseLayout = (node) => {
+    // A hostile dbusmenu server controls the actual reply (the requested depth is a
+    // hint), so bound both depth and total node count — a deep tree would overflow the
+    // stack, a broad one would build thousands of Gtk.Buttons on right-click.
+    const MENU_MAX_DEPTH = 8;
+    const MENU_MAX_NODES = 256;
+    const parseLayout = (node, depth, budget) => {
         // node: (i a{sv} av)
         const [id, props, children] = node;
         const get = (k, d) => (props[k] !== undefined ? props[k].deepUnpack() : d);
+        const kids =
+            depth >= MENU_MAX_DEPTH
+                ? []
+                : (children || []).flatMap((v) => {
+                      if (budget.n >= MENU_MAX_NODES) return [];
+                      budget.n += 1;
+                      return [parseLayout(v.deepUnpack(), depth + 1, budget)];
+                  });
         return {
             id,
             label: stripMnemonic(get('label', '')),
@@ -120,7 +169,7 @@ export function enable(ctx) {
             // A lazy server returns children-display 'submenu' with EMPTY children;
             // such placeholders must not surface as clickable leaves.
             lazySubmenu: get('children-display', '') === 'submenu',
-            children: (children || []).map((v) => parseLayout(v.deepUnpack())),
+            children: kids,
         };
     };
 
@@ -133,7 +182,7 @@ export function enable(ctx) {
             (conn, res) => {
                 try {
                     const [, layout] = conn.call_finish(res).deepUnpack();
-                    it.menu = parseLayout(layout).children;
+                    it.menu = parseLayout(layout, 0, { n: 0 }).children;
                 } catch (e) {
                     it.menu = null; // no dbusmenu -> ContextMenu(x,y) fallback
                 }
@@ -198,20 +247,26 @@ export function enable(ctx) {
                 return;
             }
             const get = (k) => (props[k] !== undefined ? props[k].deepUnpack() : undefined);
-            it.title = get('Title') || get('Id') || it.service;
-            it.iconName = get('IconName') || '';
+            // Every value coerced at ingestion — a hostile app sending Title/IconName
+            // as a non-string can't reach a GTK setter that would throw.
+            it.title = str(get('Title')) || str(get('Id')) || it.service;
+            it.iconName = str(get('IconName'));
             it.pixmap = it.iconName ? null : textureFromPixmaps(get('IconPixmap'));
             it.itemIsMenu = get('ItemIsMenu') === true;
             const menu = get('Menu');
             it.menuPath = typeof menu === 'string' && menu !== '/' ? menu : null;
             fetchMenu(it);
-            render();
+            scheduleRender();
         });
     };
 
     const addItem = (service, path, registration = null) => {
         const key = canonKey(service, path);
         if (items.has(key)) return;
+        if (items.size >= MAX_ITEMS) {
+            ctx.log(`tray: at ${MAX_ITEMS} items, ignoring ${key}`);
+            return;
+        }
         // `registration` is the exact string re-exposed via RegisteredStatusNotifierItems
         // (watcher mode only) — kept so departure can prune it and signal Unregistered.
         const it = { service, path, registration, title: service, iconName: '', pixmap: null, itemIsMenu: false, menuPath: null, menu: null };
@@ -246,17 +301,31 @@ export function enable(ctx) {
             if (at >= 0) registered.splice(at, 1);
             exported?.emit_signal('StatusNotifierItemUnregistered', new GLib.Variant('(s)', [it.registration]));
         }
-        render();
+        scheduleRender();
     };
 
+    // A well-formed D-Bus object path: leading '/', dot-free components of [A-Za-z0-9_].
+    // A malformed path handed to signal_subscribe / bus_watch_name / bus.call spams
+    // GLib CRITICALs (and can throw out of the raw, unguarded Register handler), so a
+    // garbage registration is dropped here instead.
+    const validPath = (p) => typeof p === 'string' && /^\/([A-Za-z0-9_]+(\/[A-Za-z0-9_]+)*)?$/.test(p);
+
     // "service" from a registration: ":1.5", "org.foo", ":1.5/Path", or a bare "/Path"
-    // (sender-relative, per the appindicator convention).
+    // (sender-relative, per the appindicator convention). The service name is taken from
+    // the arg per that convention (not forced to the sender — KDE apps register a
+    // well-known name they own that differs from their unique sender); the PATH is
+    // validated so a malformed one can't reach the bus calls below.
     const resolveRegistration = (arg, sender) => {
         if (typeof arg !== 'string' || !arg) return null;
-        if (arg.startsWith('/')) return { service: sender, path: arg };
-        const slash = arg.indexOf('/');
-        if (slash > 0) return { service: arg.slice(0, slash), path: arg.slice(slash) };
-        return { service: arg, path: '/StatusNotifierItem' };
+        let r;
+        if (arg.startsWith('/')) r = { service: sender, path: arg };
+        else {
+            const slash = arg.indexOf('/');
+            r = slash > 0
+                ? { service: arg.slice(0, slash), path: arg.slice(slash) }
+                : { service: arg, path: '/StatusNotifierItem' };
+        }
+        return r.service && validPath(r.path) ? r : null;
     };
 
     // --- watcher OR host ------------------------------------------------------------------
@@ -272,9 +341,11 @@ export function enable(ctx) {
                 const r = resolveRegistration(arg, invocation.get_sender());
                 invocation.return_value(null);
                 if (!r) return;
-                registered.push(`${r.service}${r.path}`);
-                exported?.emit_signal('StatusNotifierItemRegistered', new GLib.Variant('(s)', [`${r.service}${r.path}`]));
-                addItem(r.service, r.path, `${r.service}${r.path}`);
+                const reg = `${r.service}${r.path}`;
+                if (registered.includes(reg)) return; // dedup: a re-register must not grow the array
+                registered.push(reg);
+                exported?.emit_signal('StatusNotifierItemRegistered', new GLib.Variant('(s)', [reg]));
+                addItem(r.service, r.path, reg);
             },
             RegisterStatusNotifierHostAsync(_args, invocation) {
                 invocation.return_value(null);

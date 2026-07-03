@@ -773,13 +773,30 @@ export class ExtensionHost {
             },
 
             // TRACKED resource primitives — each auto-freed on disable/reload.
+            // A one-shot callback (returns SOURCE_REMOVE, or is force-removed by guard()
+            // on throw) prunes its own id from `timeouts` the instant it fires — GLib
+            // recycles freed source ids, so a stale id left in the set would make
+            // `_dispose` source_remove() a since-recycled id belonging to ANOTHER
+            // extension's timer or a GTK frame source, silently cancelling it.
             timeoutAdd: (ms, cb) => {
-                const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, guard(uuid, cb));
+                let id = 0;
+                const g = guard(uuid, cb);
+                id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, (...a) => {
+                    const r = g(...a);
+                    if (r === GLib.SOURCE_REMOVE) timeouts.delete(id);
+                    return r;
+                });
                 timeouts.add(id);
                 return id;
             },
             timeoutAddSeconds: (s, cb) => {
-                const id = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, s, guard(uuid, cb));
+                let id = 0;
+                const g = guard(uuid, cb);
+                id = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, s, (...a) => {
+                    const r = g(...a);
+                    if (r === GLib.SOURCE_REMOVE) timeouts.delete(id);
+                    return r;
+                });
                 timeouts.add(id);
                 return id;
             },
