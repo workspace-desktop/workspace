@@ -152,6 +152,7 @@ function buildHeader(ctx, life) {
     power.add_css_class('destructive-action');
     power.update_property([Gtk.AccessibleProperty.LABEL], ['Exit Workspace']);
     const confirm = new Gtk.Popover();
+    confirm.add_css_class('theshell-menu');
     confirm.set_parent(power);
     const cbox = new Gtk.Box({
         orientation: Gtk.Orientation.VERTICAL,
@@ -749,6 +750,8 @@ export function enable(ctx) {
     btn.update_property([Gtk.AccessibleProperty.LABEL], ['System controls']);
 
     const pop = new Gtk.Popover();
+    pop.add_css_class('theshell-menu');
+    pop.add_css_class('quick-settings');
     const panel = new Gtk.Box({
         orientation: Gtk.Orientation.VERTICAL,
         spacing: 12,

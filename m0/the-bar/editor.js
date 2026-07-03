@@ -48,6 +48,8 @@ const POSITION = {
 // — so in-bar edits merge into the same pending preview while the editor is open.
 export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
     const popover = new Gtk.Popover();
+    popover.add_css_class('theshell-menu');
+    popover.add_css_class('bar-editor');
     popover.set_parent(barWidget);
     popover.set_autohide(false); // non-grabbing: lets the bar re-arrange live while open
     // Backstop: whatever closes the popover also hides the drag handle, so it can never linger
@@ -503,6 +505,7 @@ function appendExtensions(box, c, actions, set) {
     if (!hidden.length) addBtn.set_tooltip_text('All extensions are already on the bar');
     addBtn.connect('clicked', () => {
         const pop = new Gtk.Popover();
+        pop.add_css_class('theshell-menu');
         pop.set_parent(addBtn);
         pop.set_autohide(true);
         // Release the transient picker when it closes (click-outside cancel OR select-then-popdown),

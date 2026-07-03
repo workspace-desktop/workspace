@@ -109,6 +109,7 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
     // never to a widget an edit might unmount from under it.
     function transientPopover(x, y) {
         const pop = new Gtk.Popover();
+        pop.add_css_class('theshell-menu');
         pop.set_parent(overlay);
         pop.set_autohide(true);
         pop.set_position(POSITION[edge()] ?? Gtk.PositionType.BOTTOM);

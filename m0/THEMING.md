@@ -7,7 +7,8 @@ GTK CSS supports — colors, gradients, borders, shadows, transitions.
 
 Create `~/.config/theshell/theme.css` (or point `$THESHELL_THEME` at a file) and
 save. Edits apply **live** to every running component — no restarts. Delete the
-file to go back to stock. A starter theme ships at `config/theme.example.css`.
+file to go back to stock. A starter theme ships at `config/theme.example.css`, and three curated themes live in
+`config/themes/` (nord, sunset, mono) — copy any of them into place.
 
 ```css
 /* a gradient top bar */
@@ -44,6 +45,8 @@ Widgets:
 | `.grid-cell` / `.grid-label` | app grid cells and their labels |
 | `.page-dot` | app grid page dots |
 | `.sort-bar` | the app grid sort row |
+| `.theshell-menu` | every shell popover: bar editor, item/quick-add menus, tiling menu, quick settings (style its `> contents` node) |
+| `.bar-editor` / `.tiling-menu` / `.quick-settings` | the specific popovers, when one needs its own look |
 | `.shot-dim` / `.shot-pill` / `.shot-region` / `.shot-hint` | screenshot overlay chrome |
 | `.wp-dark` / `.wp-light` | wallpaper fallback fills |
 
