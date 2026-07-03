@@ -1,0 +1,506 @@
+// System tray — StatusNotifierItem / KStatusNotifierItem / AppIndicator host.
+//
+// Two acquisition modes, decided at enable():
+//  - The org.kde.StatusNotifierWatcher name is FREE (a real Workspace session): own it
+//    and implement the watcher — apps register their items directly with us.
+//  - The name is TAKEN (nested under another shell sharing the session bus): register
+//    as a HOST with the existing watcher and mirror its item list.
+//
+// Each item renders as a small square icon (themed name or ARGB32 pixmap). LEFT click
+// calls the item's Activate (or opens its menu when the item declares ItemIsMenu);
+// RIGHT click routes through the bar's item context menu (inbar) and shows the app's
+// REAL menu: a minimal com.canonical.dbusmenu client caches each item's layout
+// (top level + one submenu depth, refreshed on LayoutUpdated) and clicking an entry
+// sends the dbusmenu "clicked" event. Items without a dbusmenu fall back to the SNI
+// ContextMenu(x, y) call.
+//
+// `maxIcons` (persisted in this extension's dataDir) caps the visible row; the rest
+// collapse behind a pan-down arrow whose popover lists icon + title rows (left click
+// activates; known limit: overflow rows don't offer the per-app menu yet — raise the
+// cap to reach an app's menu).
+
+const WATCHER_NAME = 'org.kde.StatusNotifierWatcher';
+const WATCHER_PATH = '/StatusNotifierWatcher';
+const ITEM_IFACE = 'org.kde.StatusNotifierItem';
+const MENU_IFACE = 'com.canonical.dbusmenu';
+
+const WATCHER_XML = `
+<node>
+  <interface name="org.kde.StatusNotifierWatcher">
+    <method name="RegisterStatusNotifierItem"><arg type="s" direction="in"/></method>
+    <method name="RegisterStatusNotifierHost"><arg type="s" direction="in"/></method>
+    <property name="RegisteredStatusNotifierItems" type="as" access="read"/>
+    <property name="IsStatusNotifierHostRegistered" type="b" access="read"/>
+    <property name="ProtocolVersion" type="i" access="read"/>
+    <signal name="StatusNotifierItemRegistered"><arg type="s"/></signal>
+    <signal name="StatusNotifierItemUnregistered"><arg type="s"/></signal>
+    <signal name="StatusNotifierHostRegistered"/>
+  </interface>
+</node>`;
+
+export function enable(ctx) {
+    const { Gtk, Gdk, Gio, GLib } = ctx;
+    const bus = Gio.DBus.session;
+
+    // --- settings ---------------------------------------------------------------------
+    const settingsPath = GLib.build_filenamev([ctx.dataDir, 'settings.json']);
+    let maxIcons = 5;
+    try {
+        const [ok, bytes] = GLib.file_get_contents(settingsPath);
+        const parsed = ok ? JSON.parse(new TextDecoder().decode(bytes)) : null;
+        if (Number.isInteger(parsed?.maxIcons) && parsed.maxIcons > 0) maxIcons = parsed.maxIcons;
+    } catch (e) {
+        // defaults
+    }
+    const saveSettings = () => {
+        try {
+            GLib.file_set_contents(settingsPath, `${JSON.stringify({ maxIcons }, null, 2)}\n`);
+        } catch (e) {
+            ctx.logError(e, 'tray: could not write settings.json');
+        }
+    };
+
+    // --- state ------------------------------------------------------------------------
+    // key "service|path" -> { service, path, iconName, pixmap: Gdk.Texture|null, title,
+    //   itemIsMenu, menuPath, menu: [{id,label,enabled,children:[...]}], watchId }
+    const items = new Map();
+    const box = new Gtk.Box({ spacing: 2 });
+    let visibleOrder = []; // keys in on-screen order (row first, then overflow)
+    let render = () => {};
+
+    const canonKey = (service, path) => `${service}|${path}`;
+
+    // --- SNI property helpers -----------------------------------------------------------
+    const getProps = (service, path, cb) => {
+        bus.call(
+            service, path, 'org.freedesktop.DBus.Properties', 'GetAll',
+            new GLib.Variant('(s)', [ITEM_IFACE]), null, Gio.DBusCallFlags.NONE, -1, null,
+            (conn, res) => {
+                try {
+                    cb(conn.call_finish(res).deepUnpack()[0]);
+                } catch (e) {
+                    cb(null); // item vanished mid-read
+                }
+            }
+        );
+    };
+
+    // Largest ARGB32 pixmap -> RGBA Gdk.MemoryTexture (SNI pixmaps are network order).
+    const textureFromPixmaps = (pixmaps) => {
+        try {
+            if (!Array.isArray(pixmaps) || !pixmaps.length) return null;
+            const [w, h, data] = pixmaps.reduce((a, b) => (b[0] * b[1] > a[0] * a[1] ? b : a));
+            if (!(w > 0 && h > 0) || !data || data.length < w * h * 4) return null;
+            const rgba = new Uint8Array(w * h * 4);
+            for (let i = 0; i < w * h; i++) {
+                rgba[i * 4 + 0] = data[i * 4 + 1];
+                rgba[i * 4 + 1] = data[i * 4 + 2];
+                rgba[i * 4 + 2] = data[i * 4 + 3];
+                rgba[i * 4 + 3] = data[i * 4 + 0];
+            }
+            return Gdk.MemoryTexture.new(w, h, Gdk.MemoryFormat.R8G8B8A8, GLib.Bytes.new(rgba), w * 4);
+        } catch (e) {
+            return null; // malformed pixmap -> themed/generic icon instead
+        }
+    };
+
+    // --- dbusmenu client ----------------------------------------------------------------
+    const stripMnemonic = (s) => (typeof s === 'string' ? s.replace(/_(?=.)/g, '') : '');
+
+    const parseLayout = (node) => {
+        // node: (i a{sv} av)
+        const [id, props, children] = node;
+        const get = (k, d) => (props[k] !== undefined ? props[k].deepUnpack() : d);
+        return {
+            id,
+            label: stripMnemonic(get('label', '')),
+            type: get('type', 'standard'),
+            enabled: get('enabled', true) !== false,
+            visible: get('visible', true) !== false,
+            // A lazy server returns children-display 'submenu' with EMPTY children;
+            // such placeholders must not surface as clickable leaves.
+            lazySubmenu: get('children-display', '') === 'submenu',
+            children: (children || []).map((v) => parseLayout(v.deepUnpack())),
+        };
+    };
+
+    const fetchMenu = (it) => {
+        if (!it.menuPath) return;
+        bus.call(
+            it.service, it.menuPath, MENU_IFACE, 'GetLayout',
+            new GLib.Variant('(iias)', [0, 2, ['label', 'enabled', 'visible', 'type', 'children-display']]),
+            null, Gio.DBusCallFlags.NONE, -1, null,
+            (conn, res) => {
+                try {
+                    const [, layout] = conn.call_finish(res).deepUnpack();
+                    it.menu = parseLayout(layout).children;
+                } catch (e) {
+                    it.menu = null; // no dbusmenu -> ContextMenu(x,y) fallback
+                }
+            }
+        );
+    };
+
+    const menuEvent = (it, id) => {
+        bus.call(
+            it.service, it.menuPath, MENU_IFACE, 'Event',
+            new GLib.Variant('(isvu)', [id, 'clicked', new GLib.Variant('s', ''), Math.floor(Date.now() / 1000)]),
+            null, Gio.DBusCallFlags.NONE, -1, null,
+            (conn, res) => {
+                try {
+                    conn.call_finish(res);
+                } catch (e) {
+                    ctx.log(`tray: menu event failed for ${it.title || it.service}`);
+                }
+            }
+        );
+    };
+
+    // Flatten a cached dbusmenu into the bar's flat context-menu shape. One submenu
+    // level ("Parent ▸ Child"), separators and hidden/disabled entries skipped.
+    const menuEntries = (it) => {
+        const out = [];
+        const walk = (nodes, prefix) => {
+            for (const n of nodes) {
+                if (!n.visible || n.type === 'separator') continue;
+                const label = prefix ? `${prefix} ▸ ${n.label}` : n.label;
+                if (n.children.length) walk(n.children, label);
+                else if (n.lazySubmenu) continue; // unfetched lazy submenu — not actionable
+                else if (n.enabled && n.label) out.push({ label, activate: () => menuEvent(it, n.id) });
+            }
+        };
+        walk(it.menu || [], '');
+        return out;
+    };
+
+    // --- item lifecycle -----------------------------------------------------------------
+    const sniCall = (it, method) => {
+        bus.call(
+            it.service, it.path, ITEM_IFACE, method,
+            new GLib.Variant('(ii)', [0, 0]), null, Gio.DBusCallFlags.NONE, -1, null,
+            (conn, res) => {
+                try {
+                    conn.call_finish(res);
+                } catch (e) {
+                    // many items implement only a subset — a failed Activate is not an error
+                }
+            }
+        );
+    };
+
+    const refreshItem = (key) => {
+        const it = items.get(key);
+        if (!it) return;
+        getProps(it.service, it.path, (props) => {
+            if (!items.has(key)) return;
+            if (!props) {
+                removeItem(key);
+                return;
+            }
+            const get = (k) => (props[k] !== undefined ? props[k].deepUnpack() : undefined);
+            it.title = get('Title') || get('Id') || it.service;
+            it.iconName = get('IconName') || '';
+            it.pixmap = it.iconName ? null : textureFromPixmaps(get('IconPixmap'));
+            it.itemIsMenu = get('ItemIsMenu') === true;
+            const menu = get('Menu');
+            it.menuPath = typeof menu === 'string' && menu !== '/' ? menu : null;
+            fetchMenu(it);
+            render();
+        });
+    };
+
+    const addItem = (service, path, registration = null) => {
+        const key = canonKey(service, path);
+        if (items.has(key)) return;
+        // `registration` is the exact string re-exposed via RegisteredStatusNotifierItems
+        // (watcher mode only) — kept so departure can prune it and signal Unregistered.
+        const it = { service, path, registration, title: service, iconName: '', pixmap: null, itemIsMenu: false, menuPath: null, menu: null };
+        items.set(key, it);
+        // The item's signals say "re-read me" (SNI items rarely emit PropertiesChanged).
+        it.signalId = bus.signal_subscribe(
+            service, ITEM_IFACE, null, path, null, Gio.DBusSignalFlags.NONE,
+            () => refreshItem(key)
+        );
+        it.menuSignalId = bus.signal_subscribe(
+            service, MENU_IFACE, 'LayoutUpdated', null, null, Gio.DBusSignalFlags.NONE,
+            () => fetchMenu(it)
+        );
+        // Drop the item when its owner leaves the bus.
+        it.watchId = Gio.bus_watch_name(
+            Gio.BusType.SESSION, service, Gio.BusNameWatcherFlags.NONE,
+            null, () => removeItem(key)
+        );
+        refreshItem(key);
+    };
+
+    const removeItem = (key) => {
+        const it = items.get(key);
+        if (!it) return;
+        items.delete(key);
+        if (it.signalId) bus.signal_unsubscribe(it.signalId);
+        if (it.menuSignalId) bus.signal_unsubscribe(it.menuSignalId);
+        if (it.watchId) Gio.bus_unwatch_name(it.watchId);
+        // Watcher mode: stop advertising the departed item and tell mirroring hosts.
+        if (it.registration) {
+            const at = registered.indexOf(it.registration);
+            if (at >= 0) registered.splice(at, 1);
+            exported?.emit_signal('StatusNotifierItemUnregistered', new GLib.Variant('(s)', [it.registration]));
+        }
+        render();
+    };
+
+    // "service" from a registration: ":1.5", "org.foo", ":1.5/Path", or a bare "/Path"
+    // (sender-relative, per the appindicator convention).
+    const resolveRegistration = (arg, sender) => {
+        if (typeof arg !== 'string' || !arg) return null;
+        if (arg.startsWith('/')) return { service: sender, path: arg };
+        const slash = arg.indexOf('/');
+        if (slash > 0) return { service: arg.slice(0, slash), path: arg.slice(slash) };
+        return { service: arg, path: '/StatusNotifierItem' };
+    };
+
+    // --- watcher OR host ------------------------------------------------------------------
+    let ownId = 0;
+    let hostOwnId = 0;
+    let exported = null;
+    let watcherSubs = [];
+    const registered = []; // watcher mode: the service strings we re-expose
+
+    const becomeWatcher = () => {
+        const impl = {
+            RegisterStatusNotifierItemAsync([arg], invocation) {
+                const r = resolveRegistration(arg, invocation.get_sender());
+                invocation.return_value(null);
+                if (!r) return;
+                registered.push(`${r.service}${r.path}`);
+                exported?.emit_signal('StatusNotifierItemRegistered', new GLib.Variant('(s)', [`${r.service}${r.path}`]));
+                addItem(r.service, r.path, `${r.service}${r.path}`);
+            },
+            RegisterStatusNotifierHostAsync(_args, invocation) {
+                invocation.return_value(null);
+                exported?.emit_signal('StatusNotifierHostRegistered', null);
+            },
+            get RegisteredStatusNotifierItems() {
+                return registered.slice();
+            },
+            get IsStatusNotifierHostRegistered() {
+                return true; // we render what we register
+            },
+            get ProtocolVersion() {
+                return 0;
+            },
+        };
+        exported = Gio.DBusExportedObject.wrapJSObject(WATCHER_XML, impl);
+        exported.export(bus, WATCHER_PATH);
+    };
+
+    const becomeHost = () => {
+        // Mirror the existing watcher's items and follow its registration signals.
+        const readItems = () => {
+            bus.call(
+                WATCHER_NAME, WATCHER_PATH, 'org.freedesktop.DBus.Properties', 'Get',
+                new GLib.Variant('(ss)', [WATCHER_NAME, 'RegisteredStatusNotifierItems']),
+                null, Gio.DBusCallFlags.NONE, -1, null,
+                (conn, res) => {
+                    try {
+                        const [value] = conn.call_finish(res).deepUnpack();
+                        for (const s of value.deepUnpack()) {
+                            const r = resolveRegistration(s, null);
+                            if (r && r.service) addItem(r.service, r.path);
+                        }
+                    } catch (e) {
+                        // watcher without the property — items arrive via signals only
+                    }
+                }
+            );
+        };
+        watcherSubs.push(
+            bus.signal_subscribe(
+                null, WATCHER_NAME, 'StatusNotifierItemRegistered', WATCHER_PATH, null,
+                Gio.DBusSignalFlags.NONE,
+                (_c, sender, _p, _i, _s, params) => {
+                    const r = resolveRegistration(params.deepUnpack()[0], sender);
+                    if (r && r.service) addItem(r.service, r.path);
+                }
+            )
+        );
+        // Announce ourselves as a host (spec politeness; GNOME's watcher accepts any name).
+        const hostName = `org.kde.StatusNotifierHost-theshell-${GLib.get_monotonic_time() % 100000}`;
+        hostOwnId = Gio.bus_own_name(Gio.BusType.SESSION, hostName, Gio.BusNameOwnerFlags.NONE,
+            null,
+            () => {
+                bus.call(
+                    WATCHER_NAME, WATCHER_PATH, WATCHER_NAME, 'RegisterStatusNotifierHost',
+                    new GLib.Variant('(s)', [hostName]), null, Gio.DBusCallFlags.NONE, -1, null,
+                    (conn, res) => {
+                        try {
+                            conn.call_finish(res);
+                        } catch (e) {
+                            // watcher may reject hosts; item mirroring still works
+                        }
+                        readItems();
+                    }
+                );
+            },
+            null);
+    };
+
+    // Slot semantics matter: bus_acquired fires on CONNECTION (always — export the
+    // object there so it exists before any grant), name_acquired only when the name
+    // is actually ours, name_lost when it is taken/lost (including later transitions).
+    let watcherMode = false;
+    let hostMode = false;
+    ownId = Gio.bus_own_name(
+        Gio.BusType.SESSION, WATCHER_NAME, Gio.BusNameOwnerFlags.NONE,
+        () => becomeWatcher(), // export only; harmless while the name belongs to another
+        () => {
+            watcherMode = true;
+            ctx.log('tray: owning StatusNotifierWatcher');
+        },
+        () => {
+            watcherMode = false;
+            if (!hostMode) {
+                hostMode = true; // taken (nested under another shell) -> mirror as a host
+                becomeHost();
+            }
+        }
+    );
+
+    // --- UI --------------------------------------------------------------------------------
+    const ICON = 18;
+    const iconWidget = (it) => {
+        let img;
+        if (it.iconName) {
+            img = Gtk.Image.new_from_icon_name(it.iconName);
+        } else if (it.pixmap) {
+            img = Gtk.Image.new_from_paintable(it.pixmap);
+        } else {
+            img = Gtk.Image.new_from_icon_name('application-x-executable-symbolic');
+        }
+        img.set_pixel_size(ICON);
+        return img;
+    };
+
+    const leftClick = (it) => {
+        // ItemIsMenu says "my only interaction is the menu": route left = right there.
+        if (it.itemIsMenu) return; // inbar's right-click path renders it; a left click no-ops
+        sniCall(it, 'Activate');
+    };
+
+    render = () => {
+        for (let c = box.get_first_child(); c; c = box.get_first_child()) box.remove(c);
+        const all = [...items.entries()];
+        visibleOrder = all.map(([k]) => k);
+        const row = all.slice(0, maxIcons);
+        const rest = all.slice(maxIcons);
+        for (const [, it] of row) {
+            const btn = new Gtk.Button({ halign: Gtk.Align.CENTER, valign: Gtk.Align.CENTER });
+            btn.add_css_class('flat');
+            btn.add_css_class('taskbar-item');
+            btn.add_css_class('tray-item');
+            btn.set_tooltip_text(it.title);
+            btn.set_child(iconWidget(it));
+            btn.connect('clicked', () => leftClick(it));
+            box.append(btn);
+        }
+        if (rest.length) {
+            const more = new Gtk.MenuButton({
+                icon_name: 'pan-down-symbolic',
+                halign: Gtk.Align.CENTER,
+                valign: Gtk.Align.CENTER,
+            });
+            more.add_css_class('flat');
+            more.add_css_class('taskbar-item');
+            more.set_tooltip_text(`${rest.length} more`);
+            const pop = new Gtk.Popover();
+            pop.add_css_class('theshell-menu');
+            const list = new Gtk.Box({
+                orientation: Gtk.Orientation.VERTICAL,
+                spacing: 2,
+                margin_top: 6,
+                margin_bottom: 6,
+                margin_start: 6,
+                margin_end: 6,
+            });
+            for (const [, it] of rest) {
+                const b = new Gtk.Button();
+                b.add_css_class('flat');
+                const h = new Gtk.Box({ spacing: 8 });
+                h.append(iconWidget(it));
+                h.append(new Gtk.Label({ label: it.title, xalign: 0, hexpand: true }));
+                b.set_child(h);
+                b.connect('clicked', () => {
+                    pop.popdown();
+                    leftClick(it);
+                });
+                list.append(b);
+            }
+            pop.set_child(list);
+            more.set_popover(pop);
+            box.append(more);
+        }
+    };
+    render();
+
+    // Hot-reload safety: release every bus-side registration when this instance is
+    // torn down — a retired closure must not keep owning the watcher name or keep
+    // resurrecting items into a dead widget tree.
+    ctx.onCleanup(() => {
+        if (ownId) Gio.bus_unown_name(ownId);
+        if (hostOwnId) Gio.bus_unown_name(hostOwnId);
+        if (exported) {
+            try {
+                exported.unexport();
+            } catch (e) {
+                // already gone with the connection
+            }
+        }
+        for (const id of watcherSubs) bus.signal_unsubscribe(id);
+        watcherSubs = [];
+        for (const key of [...items.keys()]) removeItem(key);
+    });
+
+    // Right-click: the app's REAL menu for the icon under the cursor, then tray settings.
+    const itemAt = (x, y) => {
+        const vertical = ctx.barEdge === 'left' || ctx.barEdge === 'right';
+        const p = vertical ? y : x;
+        let i = 0;
+        for (let c = box.get_first_child(); c; c = c.get_next_sibling()) {
+            const [ok, b] = c.compute_bounds(box);
+            const lo = ok ? (vertical ? b.get_y() : b.get_x()) : 0;
+            const len = ok ? (vertical ? b.get_height() : b.get_width()) : 0;
+            if (ok && p >= lo && p <= lo + len) return items.get(visibleOrder[i]) || null;
+            i += 1;
+            if (i >= Math.min(maxIcons, visibleOrder.length)) return null; // the arrow
+        }
+        return null;
+    };
+
+    const SIZES = [3, 5, 8, 12];
+    const settingsEntry = () => ({
+        label: `Max icons: ${maxIcons} (cycle)`,
+        activate: () => {
+            maxIcons = SIZES[(SIZES.indexOf(maxIcons) + 1) % SIZES.length] || 5;
+            saveSettings();
+            render();
+        },
+    });
+
+    return {
+        widget: box,
+        contextMenu: (x, y) => {
+            const it = itemAt(typeof x === 'number' ? x : -1, typeof y === 'number' ? y : -1);
+            if (!it) return [settingsEntry()];
+            const entries = it.menu?.length
+                ? menuEntries(it)
+                : [{ label: `Menu of ${it.title}`, activate: () => sniCall(it, 'ContextMenu') }];
+            entries.push(settingsEntry());
+            return entries;
+        },
+    };
+}
+
+export function disable() {
+    // Bus names, signal subscriptions and item watches are released by the
+    // ctx.onCleanup registered in enable(); nothing global to free here.
+}
