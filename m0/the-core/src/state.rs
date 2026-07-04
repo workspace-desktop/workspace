@@ -223,6 +223,15 @@ pub struct TheCore {
     /// at each spawn; set when `apply_modal` grants.
     pub modal_claimed: bool,
 
+    /// The confirm currently in flight: the awaiting caller's one-shot reply, paired with
+    /// the SECRET namespace token minted for its prompt. The awaiting `Core1.Confirm` parks
+    /// on the reply until the-prompt reports the decision. Matching `RESULT`'s token against
+    /// THIS stored token (not the live `modal_ns`, which surface teardown clears) ties the
+    /// decision to the right prompt AND survives the prompt tearing down its surface before
+    /// the control message is processed. Resolved exactly once — on a matching `RESULT`, or
+    /// `cancel` if the prompt dies / is superseded — so the caller never hangs.
+    pub pending_confirm: Option<(async_channel::Sender<String>, String)>,
+
     // Smithay protocol state.
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
@@ -340,6 +349,7 @@ impl TheCore {
             dbus_cmd_tx,
             modal: None,
             pending_modal: None,
+            pending_confirm: None,
             modal_ns: None,
             prompt_child: None,
             modal_claimed: false,
@@ -387,9 +397,13 @@ impl TheCore {
                         DbusCmd::OverviewToggle => data.state.toggle_overview(),
                         DbusCmd::OpenScreenshotUI => data.state.spawn_shot_ui(),
                         DbusCmd::SetModal { ns, grant } => data.state.set_modal(ns, grant),
-                        DbusCmd::Confirm { title, body } => {
-                            data.state.spawn_prompt_ui(&title, &body)
+                        DbusCmd::Confirm { title, body, reply } => {
+                            data.state.spawn_prompt_ui(&title, &body, reply)
                         }
+                        DbusCmd::ModalResult { choice, ns } => {
+                            data.state.deliver_modal_result(choice, ns)
+                        }
+                        DbusCmd::PromptGone(token) => data.state.prompt_gone(token),
                         DbusCmd::OverviewSet { state, animate } => {
                             data.state.set_overview_stage(state, animate)
                         }
@@ -720,7 +734,59 @@ impl TheCore {
     fn clear_modal_state(&mut self) {
         self.pending_modal = None;
         self.modal_ns = None;
+        // NOTE: we deliberately do NOT resolve `pending_confirm` here. This runs on
+        // process-reap, which can race ahead of a `RESULT` still queued from the prompt's
+        // control thread — cancelling now would drop the real decision. The cancel-fallback
+        // is instead ordered after any RESULT via `DbusCmd::PromptGone` (see
+        // `deliver_prompt_gone`), which the serve thread emits on EOF.
         self.apply_modal(None); // releases the keyboard/pointer focus the dead modal held
+    }
+
+    /// A prompt's control channel closed. If its confirm is still pending (no matching
+    /// `RESULT` arrived — a crash / no decision), resolve it to `cancel` so `Core1.Confirm`
+    /// never hangs. Token-scoped so a superseded prompt's close can't cancel a newer one.
+    pub fn prompt_gone(&mut self, token: String) {
+        if matches!(&self.pending_confirm, Some((_, expected)) if *expected == token) {
+            if let Some((reply, _)) = self.pending_confirm.take() {
+                let _ = reply.try_send("cancel".to_string());
+            }
+        }
+    }
+
+    /// Route the-prompt's reported decision (`RESULT <choice> <ns>`) to the awaiting caller.
+    ///
+    /// Two independent checks tie the decision to the right, trusted prompt:
+    /// - `ns` must match the token stored WITH this pending confirm (minted for its prompt).
+    ///   A superseded prompt's late/buffered RESULT carries its own now-stale token, so it
+    ///   can't resolve a different prompt's request (no cross-talk). Matching the STORED
+    ///   token — not the live `modal_ns`, which surface teardown clears — means a RESULT that
+    ///   races the prompt's own surface-destroy still resolves correctly (no lost decision,
+    ///   no hang).
+    /// - `modal_claimed` must be set: the prompt actually HELD the un-spoofable modal. A
+    ///   prompt that never claimed (surface never mapped / grant refused) never became the
+    ///   trusted dialog, so its choice isn't consent — deny as `cancel`.
+    pub fn deliver_modal_result(&mut self, choice: String, ns: String) {
+        match &self.pending_confirm {
+            Some((_, expected)) if *expected == ns => {}
+            Some(_) => {
+                tracing::warn!("modal RESULT token does not match the pending confirm; ignoring");
+                return;
+            }
+            None => return,
+        }
+        let (reply, _) = self.pending_confirm.take().expect("checked Some above");
+        let answer = if !self.modal_claimed {
+            tracing::warn!("RESULT from a prompt that never held the modal; denying as cancel");
+            "cancel".to_string()
+        } else if matches!(choice.as_str(), "confirm" | "cancel" | "timeout") {
+            choice
+        } else {
+            // control.rs already constrains the token; clamp again so an out-of-contract
+            // value can never reach a D-Bus caller regardless of the producer.
+            tracing::warn!(%choice, "out-of-contract modal result; denying as cancel");
+            "cancel".to_string()
+        };
+        let _ = reply.try_send(answer);
     }
 
     /// Live, MAPPED layer surfaces whose namespace equals `ns`, across every output. The
@@ -1081,7 +1147,18 @@ impl TheCore {
     /// channel (`MODAL <ns>`), which no untrusted app can do. `title`/`body` reach it via
     /// env. Held in `prompt_child` (reaped in `reap_launchers` / killed on Drop) so a
     /// second confirm can tell a modal is already up.
-    pub fn spawn_prompt_ui(&mut self, title: &str, body: &str) {
+    ///
+    /// `reply` returns the user's decision to the caller. It is resolved EXACTLY ONCE on
+    /// every path: `cancel` on any early bail (busy / no script / no control fd), stashed in
+    /// `pending_confirm` with the prompt's token on success (delivered later on a
+    /// token-matched `RESULT`, or `cancel` if the prompt then dies) — so `Core1.Confirm`
+    /// never hangs.
+    pub fn spawn_prompt_ui(
+        &mut self,
+        title: &str,
+        body: &str,
+        reply: async_channel::Sender<String>,
+    ) {
         // One system modal at a time. The role is claimed ASYNCHRONOUSLY (the child sends
         // `MODAL` back over the socket), so gating on `self.modal`/`pending_modal` alone
         // races two back-to-back Confirms — both would pass before either claimed. Gate on
@@ -1101,6 +1178,7 @@ impl TheCore {
                     && self.modal_ns.is_none();
                 if !released {
                     tracing::warn!("a system modal is already active; ignoring the new confirm request");
+                    let _ = reply.try_send("cancel".to_string());
                     return;
                 }
                 if let Some(mut dying) = self.prompt_child.take() {
@@ -1132,6 +1210,7 @@ impl TheCore {
             Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {}
             _ => {
                 tracing::warn!(?script, "the-prompt not found/executable; not spawning");
+                let _ = reply.try_send("cancel".to_string());
                 return;
             }
         }
@@ -1144,6 +1223,7 @@ impl TheCore {
         // otherwise we'd spawn a doomed child that briefly holds the single-modal slot.
         let Some(control_pair) = self.attach_control_fd(&mut command) else {
             tracing::warn!("control fd unavailable; not spawning the-prompt");
+            let _ = reply.try_send("cancel".to_string());
             return;
         };
         match command.spawn() {
@@ -1152,24 +1232,34 @@ impl TheCore {
                 let (mut core_end, child_end) = control_pair;
                 if let Some(tx) = self.dbus_cmd_tx.clone() {
                     drop(child_end);
-                    // Hand the-prompt its per-spawn SECRET layer-surface namespace over the
+                    // Mint the per-spawn SECRET namespace and hand it to the-prompt over the
                     // private fd (never env — env leaks via /proc/<pid>/environ). the-prompt
-                    // maps its surface with this namespace and echoes it back as `MODAL <ns>`;
-                    // because only the fd holder learns the token, no other client can create
-                    // a surface that would match and steal the modal role.
+                    // maps its surface with this namespace and echoes it back as `MODAL <ns>`
+                    // / `RESULT <choice> <ns>`; because only the fd holder learns the token,
+                    // no other client can match it to steal the role or forge a decision.
+                    let token = modal_namespace_token();
                     use std::io::Write;
-                    if writeln!(core_end, "NS {}", modal_namespace_token()).is_err() {
-                        // Without its namespace the-prompt refuses and quits, so don't
-                        // leave it holding the single-modal slot: kill it and clear the
-                        // handle now, otherwise every confirm is rejected as "already
-                        // active" until reap_launchers next runs.
+                    if writeln!(core_end, "NS {token}").is_err() {
+                        // Without its namespace the-prompt refuses and quits, so don't leave
+                        // it holding the single-modal slot: kill it now, otherwise every
+                        // confirm is rejected as "already active" until reap next runs. The
+                        // caller's reply was not yet stashed, so answer it directly.
                         tracing::warn!("failed to send modal namespace to the-prompt; aborting it");
                         if let Some(mut child) = self.prompt_child.take() {
                             let _ = child.kill();
                             let _ = child.wait();
                         }
+                        let _ = reply.try_send("cancel".to_string());
                     } else {
-                        crate::control::serve(core_end, tx, crate::control::Channel::Modal);
+                        // The awaiting caller gets its answer via a token-matched `RESULT`
+                        // (or `cancel` via PromptGone if the prompt dies without one).
+                        self.pending_confirm = Some((reply, token.clone()));
+                        crate::control::serve(
+                            core_end,
+                            tx,
+                            crate::control::Channel::Modal,
+                            Some(token),
+                        );
                     }
                 }
                 let timer = Timer::from_duration(Duration::from_millis(800));
@@ -1178,7 +1268,10 @@ impl TheCore {
                     TimeoutAction::Drop
                 });
             }
-            Err(e) => tracing::warn!(?script, error = %e, "failed to spawn the-prompt"),
+            Err(e) => {
+                tracing::warn!(?script, error = %e, "failed to spawn the-prompt");
+                let _ = reply.try_send("cancel".to_string());
+            }
         }
     }
 
@@ -1212,7 +1305,8 @@ impl TheCore {
                     (control_pair, self.dbus_cmd_tx.clone())
                 {
                     drop(child_end);
-                    crate::control::serve(core_end, tx, crate::control::Channel::Screenshot);
+                    // No gone-token: the-shot has no pending confirm to resolve on exit.
+                    crate::control::serve(core_end, tx, crate::control::Channel::Screenshot, None);
                 }
                 let timer = Timer::from_duration(Duration::from_millis(800));
                 let _ = self.loop_handle.insert_source(timer, |_, _, data| {

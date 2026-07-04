@@ -23,6 +23,7 @@
 //!   WINDOW <id> <name>\n
 //!   MODAL <namespace>\n           -> OK\n | ERR <reason>\n   (S2, the-prompt only)
 //!   MODAL_OFF <namespace>\n       -> OK\n                    (same token clears the role)
+//!   RESULT <choice> <namespace>\n -> OK\n                    (the-prompt reports the decision)
 //! ```
 //! For the-prompt the Core WRITES first — `NS <token>\n`, the secret namespace the client
 //! must map its surface with and echo back as `MODAL <token>` (see the-core's
@@ -102,13 +103,38 @@ fn handle(line: &str, cmd_tx: &Sender<DbusCmd>, channel: Channel) -> String {
     };
     let args: Vec<&str> = it.collect();
 
-    let is_modal = kind == "MODAL" || kind == "MODAL_OFF";
+    let is_modal = kind == "MODAL" || kind == "MODAL_OFF" || kind == "RESULT";
     let permitted = match channel {
         Channel::Modal => is_modal,
         Channel::Screenshot => !is_modal,
     };
     if !permitted {
         return format!("ERR '{kind}' not permitted on this channel");
+    }
+
+    // `RESULT <choice> <namespace>` — the-prompt reports the user's decision
+    // (confirm/cancel/timeout) tagged with its secret namespace, so the Core can (a) hand it
+    // to the awaiting Confirm caller and (b) prove the decision came from the prompt that
+    // currently holds the modal (a superseded prompt's stale RESULT carries a different
+    // token and is dropped). Fire-and-forget: the reply is routed on the compositor thread.
+    if kind == "RESULT" {
+        let [choice, ns] = args[..] else {
+            return "ERR RESULT expects a choice and a namespace".into();
+        };
+        // Constrain to the documented decisions so a typo/unexpected token can't escape to
+        // D-Bus callers outside the `Core1.Confirm` contract (confirm/cancel/timeout).
+        if !matches!(choice, "confirm" | "cancel" | "timeout") {
+            return "ERR choice must be one of confirm|cancel|timeout".into();
+        }
+        if !valid_name(ns) {
+            return "ERR namespace must be a bare token".into();
+        }
+        return match cmd_tx
+            .send(DbusCmd::ModalResult { choice: choice.to_string(), ns: ns.to_string() })
+        {
+            Ok(()) => "OK".into(),
+            Err(_) => "ERR compositor gone".into(),
+        };
     }
 
     // S2 modal control, handled first — both take a namespace, unlike the captures.
@@ -185,7 +211,15 @@ fn handle(line: &str, cmd_tx: &Sender<DbusCmd>, channel: Channel) -> String {
 /// to prune. A transient the-shot (a re-spawn that just activates the resident instance
 /// and exits) closes its end immediately and its thread ends at once; the resident
 /// instance's thread lives and serves.
-pub fn serve(stream: UnixStream, cmd_tx: Sender<DbusCmd>, channel: Channel) {
+/// `gone_token`, if set (the modal channel passes the prompt's namespace token), makes the
+/// thread emit [`DbusCmd::PromptGone`] when the connection ends — AFTER every line it read,
+/// so a queued `RESULT` is always delivered before the Core's cancel-fallback fires.
+pub fn serve(
+    stream: UnixStream,
+    cmd_tx: Sender<DbusCmd>,
+    channel: Channel,
+    gone_token: Option<String>,
+) {
     let spawned = std::thread::Builder::new()
         .name("the-core-control".into())
         .spawn(move || {
@@ -193,6 +227,10 @@ pub fn serve(stream: UnixStream, cmd_tx: Sender<DbusCmd>, channel: Channel) {
                 Ok(w) => w,
                 Err(e) => {
                     tracing::warn!(error = %e, "control: cannot clone stream");
+                    // Still signal gone so a caller waiting on this prompt isn't left hanging.
+                    if let Some(tok) = gone_token {
+                        let _ = cmd_tx.send(DbusCmd::PromptGone(tok));
+                    }
                     return;
                 }
             };
@@ -212,6 +250,11 @@ pub fn serve(stream: UnixStream, cmd_tx: Sender<DbusCmd>, channel: Channel) {
                 if writeln!(writer, "{reply}").is_err() {
                     break;
                 }
+            }
+            // Connection closed (peer exited): tell the Core, so a still-pending confirm for
+            // this prompt resolves to `cancel`. Enqueued after any RESULT this thread read.
+            if let Some(tok) = gone_token {
+                let _ = cmd_tx.send(DbusCmd::PromptGone(tok));
             }
         });
     if let Err(e) = spawned {

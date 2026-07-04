@@ -83,7 +83,14 @@ let modalNs = null; // the secret namespace the Core assigned; MODAL_OFF must ec
 function finish(choice) {
     if (decided) return;
     decided = true;
-    if (modalNs) controlSend(`MODAL_OFF ${modalNs}`); // release the input grab before we go
+    // Report the decision to the Core (routed to the awaiting Confirm caller), THEN release
+    // the input grab, THEN go. Order matters: RESULT before MODAL_OFF so the caller has its
+    // answer before the modal tears down. The namespace tags the decision to THIS prompt so
+    // a stale/superseded RESULT can't resolve another prompt's request.
+    if (modalNs) {
+        controlSend(`RESULT ${choice} ${modalNs}`);
+        controlSend(`MODAL_OFF ${modalNs}`);
+    }
     print(`the-prompt: ${choice}`);
     if (win) win.set_visible(false);
     app.quit();
@@ -200,9 +207,12 @@ app.connect('activate', () => {
     });
     win.present();
 
-    // Safety: if we somehow never get input (e.g. no control channel), don't leave a
-    // dead modal grabbing the compositor — auto-cancel after a generous timeout.
-    GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 120, () => {
+    // Safety: if we somehow never get input (e.g. no control channel), don't leave a dead
+    // modal grabbing the compositor — auto-cancel after a timeout. A caller can shorten it
+    // (a consent prompt that should lapse quickly) via THESHELL_PROMPT_TIMEOUT (seconds);
+    // default 120, floored at 1.
+    const timeoutSecs = Math.max(1, parseInt(GLib.getenv('THESHELL_PROMPT_TIMEOUT'), 10) || 120);
+    GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, timeoutSecs, () => {
         finish('timeout');
         return GLib.SOURCE_REMOVE;
     });

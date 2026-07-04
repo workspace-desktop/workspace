@@ -65,8 +65,22 @@ pub enum DbusCmd {
     SetModal { ns: String, grant: bool },
     /// `Core1.Confirm(title, body)` — spawn the-prompt to show a system-modal confirm.
     /// The Core must spawn it so it inherits the control fd (and can claim the modal
-    /// role). The caller gets no capability; only a UI appears.
-    Confirm { title: String, body: String },
+    /// role). The caller gets no capability; only a UI appears. `reply` carries the user's
+    /// decision (`confirm`/`cancel`/`timeout`) back to the awaiting caller — the Core sends
+    /// exactly one value (even on a failed spawn, so the caller never hangs).
+    Confirm { title: String, body: String, reply: async_channel::Sender<String> },
+    /// The-prompt reported the user's decision over its control channel
+    /// (`RESULT <choice> <namespace>`). Routed to the pending [`Confirm`](Self::Confirm)
+    /// reply only if `ns` matches the currently-granted modal (so a superseded prompt's
+    /// stale decision can't resolve a different prompt's request).
+    ModalResult { choice: String, ns: String },
+    /// A prompt's control channel closed (its process exited). Sent by the serve thread on
+    /// EOF, AFTER any `RESULT` it read (same thread → in-order), carrying the prompt's token.
+    /// The Core resolves the still-pending confirm to `cancel` only if the token still
+    /// matches — so a decision that was already delivered isn't overwritten, and a crash with
+    /// no decision can't hang the caller. Ordering the fallback here (not on process-reap)
+    /// stops the reap from racing ahead of a queued `RESULT`.
+    PromptGone(String),
     /// `Overview1.SetState(state, animate)` — `state` pre-validated to 0..=2 on the
     /// bus thread (2 = APP_GRID, drawn by the grid client over the Core's backdrop).
     OverviewSet { state: u32, animate: bool },
@@ -257,17 +271,26 @@ impl Core1 {
     /// callers — logout, polkit, portal consent — over the private control channel), this
     /// is a DEV/verification hatch gated by `THESHELL_DEV_BUS_CONFIRM=1`, mirroring the
     /// session-bus screenshot gate.
-    async fn confirm(&self, title: &str, body: &str) -> zbus::fdo::Result<()> {
+    ///
+    /// Returns the user's decision: `confirm`, `cancel`, or `timeout`. The call blocks
+    /// until the modal is dismissed (S3 consumers — polkit auth, portal consent — need the
+    /// answer, not fire-and-forget). A failed spawn resolves to `cancel` so the caller
+    /// never hangs.
+    async fn confirm(&self, title: &str, body: &str) -> zbus::fdo::Result<String> {
         if std::env::var_os("THESHELL_DEV_BUS_CONFIRM").is_none() {
             return Err(zbus::fdo::Error::Failed(
                 "session-bus Confirm is disabled; a system modal may only be raised by the shell"
                     .into(),
             ));
         }
+        // Bounded(1): the Core sends exactly one decision. Awaiting recv() parks this bus
+        // task (not the compositor thread) until the modal resolves.
+        let (reply, rx) = async_channel::bounded(1);
         self.cmd_tx
-            .send(DbusCmd::Confirm { title: title.to_string(), body: body.to_string() })
+            .send(DbusCmd::Confirm { title: title.to_string(), body: body.to_string(), reply })
             .map_err(to_fdo)?;
-        Ok(())
+        // Sender dropped without a value (Core torn down) → treat as cancel.
+        Ok(rx.recv().await.unwrap_or_else(|_| "cancel".to_string()))
     }
 
     /// `Screenshot(s name) → s path` — render the current scene offscreen and write

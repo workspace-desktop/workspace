@@ -2382,6 +2382,7 @@ dependencies = [
 name = "the-core"
 version = "0.0.0"
 dependencies = [
+ "async-channel",
  "async-io",
  "bitflags 2.13.0",
  "calloop 0.14.4",
