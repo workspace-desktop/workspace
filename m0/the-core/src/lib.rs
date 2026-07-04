@@ -103,6 +103,11 @@ pub fn run() -> Result<bool, Box<dyn std::error::Error>> {
         "the-core is up — point clients at this WAYLAND_DISPLAY"
     );
 
+    // Bring up the consent portal / polkit-agent host (the-portal), resident for the whole
+    // session so it can own its D-Bus names. Headless (captures via the private control fd,
+    // no Wayland surface), so it runs on either backend.
+    data.state.spawn_portal();
+
     // Pre-warm the app launcher (hidden) so the first Super+Space is instant — it
     // just toggles this resident process rather than cold-starting gjs+GTK. Only on a
     // backend that can show it; the TTY backend gets it once its render path lands.

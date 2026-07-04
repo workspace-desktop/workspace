@@ -89,8 +89,19 @@ fn valid_name(name: &str) -> bool {
 pub enum Channel {
     /// the-shot: `FULL`/`AREA`/`WINDOW` captures only.
     Screenshot,
-    /// the-prompt: `MODAL`/`MODAL_OFF` only.
+    /// the-prompt: `MODAL`/`MODAL_OFF`/`RESULT` only.
     Modal,
+    /// the-portal (S3 consent broker): `CONFIRM` (ask consent, blocks for the decision) plus
+    /// captures — it brokers a portal Screenshot request into a consent prompt + a capture.
+    Portal,
+}
+
+/// Decode a base64 field (title/body arrive base64-encoded because the line protocol is
+/// whitespace-framed and human text contains spaces). `Err` on non-base64 or non-UTF-8.
+fn b64_decode(s: &str) -> Result<String, ()> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(s).map_err(|_| ())?;
+    String::from_utf8(bytes).map_err(|_| ())
 }
 
 /// Parse + dispatch one request line, returning the reply line body (without newline).
@@ -103,13 +114,38 @@ fn handle(line: &str, cmd_tx: &Sender<DbusCmd>, channel: Channel) -> String {
     };
     let args: Vec<&str> = it.collect();
 
-    let is_modal = kind == "MODAL" || kind == "MODAL_OFF" || kind == "RESULT";
     let permitted = match channel {
-        Channel::Modal => is_modal,
-        Channel::Screenshot => !is_modal,
+        Channel::Modal => matches!(kind, "MODAL" | "MODAL_OFF" | "RESULT"),
+        Channel::Screenshot => matches!(kind, "FULL" | "AREA" | "WINDOW"),
+        Channel::Portal => matches!(kind, "CONFIRM" | "FULL" | "AREA" | "WINDOW"),
     };
     if !permitted {
         return format!("ERR '{kind}' not permitted on this channel");
+    }
+
+    // `CONFIRM <base64 title> <base64 body>` — the-portal asks for a consent decision. Unlike
+    // the fire-and-forget verbs, this BLOCKS the serve thread until the user decides, then
+    // replies `OK <choice>` (confirm/cancel/timeout). It reuses the same modal machinery as
+    // the session-bus Confirm: one `DbusCmd::Confirm` whose reply we wait on here.
+    if kind == "CONFIRM" {
+        let [t, b] = args[..] else {
+            return "ERR CONFIRM expects base64 title and body".into();
+        };
+        let (Ok(title), Ok(body)) = (b64_decode(t), b64_decode(b)) else {
+            return "ERR CONFIRM title/body must be valid base64 UTF-8".into();
+        };
+        tracing::info!("control: CONFIRM received on portal channel; requesting consent modal");
+        let (reply, reply_rx) = async_channel::bounded(1);
+        if cmd_tx.send(DbusCmd::Confirm { title, body, reply }).is_err() {
+            return "ERR compositor gone".into();
+        }
+        // Park until the compositor delivers the decision (sender dropped → cancel). This is
+        // bounded, not indefinite: the-prompt always reports within its safety timeout
+        // (THESHELL_PROMPT_TIMEOUT, default 120s), and if it dies first the serve thread's
+        // `PromptGone` resolves the pending confirm to cancel.
+        let choice = reply_rx.recv_blocking().unwrap_or_else(|_| "cancel".to_string());
+        tracing::info!(%choice, "control: consent decided");
+        return format!("OK {choice}");
     }
 
     // `RESULT <choice> <namespace>` — the-prompt reports the user's decision

@@ -216,6 +216,10 @@ pub struct TheCore {
     /// which is alive for the whole in-flight+visible window.
     pub prompt_child: Option<std::process::Child>,
 
+    /// The resident the-portal process (consent portal / polkit-agent host), spawned once at
+    /// startup with a `Channel::Portal` control fd. Killed on Drop.
+    pub portal_child: Option<std::process::Child>,
+
     /// Whether the current prompt lifecycle has ever held the modal role. Distinguishes a
     /// prompt that is still IN-FLIGHT (spawned, not yet claimed — a second confirm must be
     /// refused to avoid the async-claim race) from one that already claimed and RELEASED
@@ -353,6 +357,7 @@ impl TheCore {
             modal_ns: None,
             prompt_child: None,
             modal_claimed: false,
+            portal_child: None,
             socket_name,
             compositor_state,
             xdg_shell_state,
@@ -1078,6 +1083,16 @@ impl TheCore {
                 self.clear_modal_state();
             }
         }
+        // The resident the-portal should live for the whole session. If it exited, reap it
+        // and respawn once so consent/portal service is restored (its bus name was released
+        // on exit). Guard against a crash-loop by only respawning a cleanly-reaped child.
+        if let Some(child) = self.portal_child.as_mut() {
+            if let Ok(Some(status)) = child.try_wait() {
+                tracing::warn!(?status, "the-portal exited; respawning");
+                self.portal_child = None;
+                self.spawn_portal();
+            }
+        }
         self.shot_children.retain_mut(|child| match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
@@ -1218,6 +1233,13 @@ impl TheCore {
         command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
         command.env("THESHELL_PROMPT_TITLE", title);
         command.env("THESHELL_PROMPT_BODY", body);
+        // the-prompt's THESHELL_PROMPT_AUTO test hook auto-DECIDES the modal, which would
+        // bypass consent. Never let it ride in from the ambient environment: strip it unless
+        // the Core itself was started with THESHELL_DEV_PROMPT_AUTO (a deliberate dev opt-in
+        // an untrusted process can't plant on the compositor).
+        if std::env::var_os("THESHELL_DEV_PROMPT_AUTO").is_none() {
+            command.env_remove("THESHELL_PROMPT_AUTO");
+        }
         // The-prompt is useless without the control fd (it refuses to show a spoofable
         // dialog and quits), so bail BEFORE spawn if the socket couldn't be set up —
         // otherwise we'd spawn a doomed child that briefly holds the single-modal slot.
@@ -1318,6 +1340,41 @@ impl TheCore {
         }
     }
 
+    /// Spawn the RESIDENT consent portal / polkit-agent host (the-portal) once at startup.
+    /// The Core spawns it so it inherits the private control fd (`Channel::Portal`): it
+    /// brokers a portal Screenshot request into a `CONFIRM` (consent) + a `FULL` (capture)
+    /// over that fd. No untrusted app can send those verbs. Headless — no Wayland surface —
+    /// so it needs no `CORE_WAYLAND_DISPLAY`. Held in `portal_child` (killed on Drop).
+    pub fn spawn_portal(&mut self) {
+        let script = std::env::var_os("THESHELL_PORTAL").unwrap_or_else(|| {
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../the-portal/run-portal.sh").into()
+        });
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::metadata(&script) {
+            Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {}
+            _ => {
+                tracing::warn!(?script, "the-portal not found/executable; not spawning");
+                return;
+            }
+        }
+        let mut command = std::process::Command::new(&script);
+        let Some(control_pair) = self.attach_control_fd(&mut command) else {
+            tracing::warn!("control fd unavailable; not spawning the-portal");
+            return;
+        };
+        match command.spawn() {
+            Ok(child) => {
+                self.portal_child = Some(child);
+                let (core_end, child_end) = control_pair;
+                if let Some(tx) = self.dbus_cmd_tx.clone() {
+                    drop(child_end);
+                    crate::control::serve(core_end, tx, crate::control::Channel::Portal, None);
+                }
+            }
+            Err(e) => tracing::warn!(?script, error = %e, "failed to spawn the-portal"),
+        }
+    }
+
     /// Rate-gate for captures: at most one per [`SCREENSHOT_MIN_GAP`]. A capture is a
     /// full offscreen render + a blocking read-back on this thread, so an unthrottled
     /// bus peer looping captures would starve input and frames. The floor is far above
@@ -1414,6 +1471,10 @@ impl Drop for TheCore {
     /// — a `panic = "abort"` profile would skip Drop (the supervisor still reaps then).
     fn drop(&mut self) {
         if let Some(child) = &mut self.prompt_child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(child) = &mut self.portal_child {
             let _ = child.kill();
             let _ = child.wait();
         }

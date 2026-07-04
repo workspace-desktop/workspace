@@ -202,6 +202,14 @@ app.connect('activate', () => {
     win.connect('realize', () => {
         GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
             controlSend(`MODAL ${ns}`);
+            // Test hook: auto-decide a short beat after claiming, so the confirm/cancel
+            // paths can be exercised without injecting a click. This bypasses consent, so the
+            // Core STRIPS THESHELL_PROMPT_AUTO from our env unless it was itself launched with
+            // THESHELL_DEV_PROMPT_AUTO — an ambient value can never reach us in production.
+            const auto = GLib.getenv('THESHELL_PROMPT_AUTO');
+            if (auto === 'confirm' || auto === 'cancel') {
+                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => (finish(auto), GLib.SOURCE_REMOVE));
+            }
             return GLib.SOURCE_REMOVE;
         });
     });
