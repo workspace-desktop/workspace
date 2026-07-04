@@ -58,6 +58,15 @@ pub enum DbusCmd {
     /// The Core must be the one to spawn it, so the-shot inherits the private control fd
     /// (captures live only there). The caller gets no capability — only a UI appears.
     OpenScreenshotUI,
+    /// Bless (`grant: true`) or clear (`grant: false`) the system modal by its secret,
+    /// per-spawn layer-surface namespace `ns` (S2). Reachable ONLY over the private control
+    /// channel (from a Core-spawned the-prompt). Clearing also requires the matching token,
+    /// so no other channel holder can drop an unrelated prompt's input isolation.
+    SetModal { ns: String, grant: bool },
+    /// `Core1.Confirm(title, body)` — spawn the-prompt to show a system-modal confirm.
+    /// The Core must spawn it so it inherits the control fd (and can claim the modal
+    /// role). The caller gets no capability; only a UI appears.
+    Confirm { title: String, body: String },
     /// `Overview1.SetState(state, animate)` — `state` pre-validated to 0..=2 on the
     /// bus thread (2 = APP_GRID, drawn by the grid client over the Core's backdrop).
     OverviewSet { state: u32, animate: bool },
@@ -235,6 +244,29 @@ impl Core1 {
     #[zbus(name = "OpenScreenshotUI")] // zbus would otherwise emit "OpenScreenshotUi"
     async fn open_screenshot_ui(&self) -> zbus::fdo::Result<()> {
         self.cmd_tx.send(DbusCmd::OpenScreenshotUI).map_err(to_fdo)?;
+        Ok(())
+    }
+
+    /// `Confirm(s title, s body)` — pop a system-modal confirm dialog (the-prompt). The
+    /// Core spawns the-prompt so it can claim the un-spoofable modal role (S2).
+    ///
+    /// This is OFF by default: the session bus can't tell a shell component from any
+    /// installed app, so an open `Confirm` would let any same-user process raise an
+    /// authentic-looking system prompt with attacker-chosen text (a phishing surface) and
+    /// grab pointer/keyboard. Until an authenticated trigger exists (S3 routes real
+    /// callers — logout, polkit, portal consent — over the private control channel), this
+    /// is a DEV/verification hatch gated by `THESHELL_DEV_BUS_CONFIRM=1`, mirroring the
+    /// session-bus screenshot gate.
+    async fn confirm(&self, title: &str, body: &str) -> zbus::fdo::Result<()> {
+        if std::env::var_os("THESHELL_DEV_BUS_CONFIRM").is_none() {
+            return Err(zbus::fdo::Error::Failed(
+                "session-bus Confirm is disabled; a system modal may only be raised by the shell"
+                    .into(),
+            ));
+        }
+        self.cmd_tx
+            .send(DbusCmd::Confirm { title: title.to_string(), body: body.to_string() })
+            .map_err(to_fdo)?;
         Ok(())
     }
 

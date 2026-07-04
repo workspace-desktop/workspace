@@ -15,7 +15,7 @@ use smithay::{
         },
     },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::SERIAL_COUNTER,
+    utils::{IsAlive, SERIAL_COUNTER},
 };
 
 use crate::grabs::GutterResizeGrab;
@@ -37,6 +37,13 @@ impl TheCore {
                     serial,
                     time,
                     |state, mods, keysym| {
+                        // While the system modal is up it owns the keyboard exclusively:
+                        // no compositor chord (Super+Space/F/T/M/G, Print, the Super-tap
+                        // overview) may fire — every key goes to the modal so it can't be
+                        // dismissed or worked around by a global shortcut.
+                        if state.modal.as_ref().is_some_and(|s| s.alive()) {
+                            return FilterResult::Forward;
+                        }
                         // Workspace mode SET keys (idempotent): Super+T = Tiling,
                         // Super+M = Mixed, Super+G = Floating. Act on press; swallow the
                         // matching release (tracked via pending_super_*_release) so the
@@ -262,6 +269,27 @@ impl TheCore {
                 // Any pointer button turns a held Super into a chord (drag/click), not
                 // an overview tap.
                 self.pending_super_overview = false;
+
+                // While the system modal is up it owns all pointer input: deliver the
+                // button straight to it (pointer_surface_under already focused it) and
+                // skip every compositor click path — overview hit-testing, the launcher
+                // guard, Super+drag window move/resize, tab clicks, window activation.
+                if self.modal.as_ref().is_some_and(|s| s.alive()) {
+                    pointer.button(
+                        self,
+                        &ButtonEvent { button, state: button_state, serial, time: event.time_msec() },
+                    );
+                    pointer.frame(self);
+                    // If that release ended a grab left over from before the modal opened,
+                    // pointer focus is still on the old surface — snap it to the modal now
+                    // (deferred by apply_modal via needs_pointer_refresh) so a stationary
+                    // click can't reach the client behind the scrim.
+                    if !self.seat.get_pointer().is_some_and(|p| p.is_grabbed()) {
+                        self.needs_pointer_refresh = false;
+                        self.refresh_pointer_focus();
+                    }
+                    return;
+                }
 
                 // Swallow ONLY the release whose matching press the overview consumed
                 // (per button code, and even if that click closed the overview). Every

@@ -21,7 +21,12 @@
 //!   FULL <name>\n                 -> OK <path>\n | ERR <reason>\n
 //!   AREA <x> <y> <w> <h> <name>\n
 //!   WINDOW <id> <name>\n
+//!   MODAL <namespace>\n           -> OK\n | ERR <reason>\n   (S2, the-prompt only)
+//!   MODAL_OFF <namespace>\n       -> OK\n                    (same token clears the role)
 //! ```
+//! For the-prompt the Core WRITES first — `NS <token>\n`, the secret namespace the client
+//! must map its surface with and echo back as `MODAL <token>` (see the-core's
+//! `spawn_prompt_ui`). The-shot never receives an `NS` line and never sends `MODAL`.
 //! `<name>` is a bare filename (no `/`, no `..`, no whitespace) — the same validation
 //! the bus enforced. The reply path is where the file WILL land (the capture is
 //! fire-and-forget on the compositor thread); the caller polls for it, exactly as the
@@ -74,17 +79,66 @@ fn valid_name(name: &str) -> bool {
         && !name.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// Which verbs a given control channel is allowed to use. The channel is scoped to the
+/// component the Core handed it to at spawn: the-shot may only capture, the-prompt may
+/// only drive the modal role. This is the boundary that stops one privileged component
+/// from reaching another's capability — e.g. the-shot cannot send `MODAL` to seize the
+/// input grab, and the-prompt cannot capture the screen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    /// the-shot: `FULL`/`AREA`/`WINDOW` captures only.
+    Screenshot,
+    /// the-prompt: `MODAL`/`MODAL_OFF` only.
+    Modal,
+}
+
 /// Parse + dispatch one request line, returning the reply line body (without newline).
 /// Never captures here — it marshals a [`DbusCmd`] to the compositor thread and reports
-/// the path the file will land at.
-fn handle(line: &str, cmd_tx: &Sender<DbusCmd>) -> String {
+/// the path the file will land at. `channel` scopes which verbs are permitted.
+fn handle(line: &str, cmd_tx: &Sender<DbusCmd>, channel: Channel) -> String {
     let mut it = line.split_whitespace();
     let Some(kind) = it.next() else {
         return "ERR empty request".into();
     };
-    // The name is always the LAST token; the fixed numeric fields sit between.
-    let rest: Vec<&str> = it.collect();
-    let Some((&name, nums)) = rest.split_last() else {
+    let args: Vec<&str> = it.collect();
+
+    let is_modal = kind == "MODAL" || kind == "MODAL_OFF";
+    let permitted = match channel {
+        Channel::Modal => is_modal,
+        Channel::Screenshot => !is_modal,
+    };
+    if !permitted {
+        return format!("ERR '{kind}' not permitted on this channel");
+    }
+
+    // S2 modal control, handled first — both take a namespace, unlike the captures.
+    // `MODAL <namespace>` blesses the-prompt's layer surface as the system modal;
+    // `MODAL_OFF <namespace>` clears it. The namespace is the per-spawn SECRET the Core minted for
+    // this client and sent it as the `NS <token>` handshake — echoing it back proves the
+    // request comes from the fd holder. A namespace is a bare, whitespace-free token, so
+    // valid_name is the right check. `OK` means the request was accepted onto the
+    // compositor thread; if the surface hasn't mapped yet the role applies on its commit
+    // (set_modal stashes it as pending), so a client can't distinguish "granted" from
+    // "pending" here — it doesn't need to (it holds the modal until MODAL_OFF regardless).
+    // Both MODAL and MODAL_OFF carry the secret token: granting proves the request came
+    // from the fd holder, and clearing proves the caller owns THIS modal (so no other
+    // channel holder can drop an unrelated prompt's input isolation).
+    if kind == "MODAL" || kind == "MODAL_OFF" {
+        let [ns] = args[..] else {
+            return format!("ERR {kind} expects a single namespace");
+        };
+        if !valid_name(ns) {
+            return "ERR namespace must be a bare token".into();
+        }
+        let grant = kind == "MODAL";
+        return match cmd_tx.send(DbusCmd::SetModal { ns: ns.to_string(), grant }) {
+            Ok(()) => "OK".into(),
+            Err(_) => "ERR compositor gone".into(),
+        };
+    }
+
+    // Screenshot kinds: the name is the LAST token; fixed numeric fields sit between.
+    let Some((&name, nums)) = args.split_last() else {
         return "ERR missing name".into();
     };
     if !valid_name(name) {
@@ -131,7 +185,7 @@ fn handle(line: &str, cmd_tx: &Sender<DbusCmd>) -> String {
 /// to prune. A transient the-shot (a re-spawn that just activates the resident instance
 /// and exits) closes its end immediately and its thread ends at once; the resident
 /// instance's thread lives and serves.
-pub fn serve(stream: UnixStream, cmd_tx: Sender<DbusCmd>) {
+pub fn serve(stream: UnixStream, cmd_tx: Sender<DbusCmd>, channel: Channel) {
     let spawned = std::thread::Builder::new()
         .name("the-core-control".into())
         .spawn(move || {
@@ -154,7 +208,7 @@ pub fn serve(stream: UnixStream, cmd_tx: Sender<DbusCmd>) {
                     }
                 }
                 let line = String::from_utf8_lossy(&buf);
-                let reply = handle(line.trim_end_matches('\r'), &cmd_tx);
+                let reply = handle(line.trim_end_matches('\r'), &cmd_tx, channel);
                 if writeln!(writer, "{reply}").is_err() {
                     break;
                 }
@@ -167,7 +221,22 @@ pub fn serve(stream: UnixStream, cmd_tx: Sender<DbusCmd>) {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_name;
+    use super::{handle, valid_name, Channel};
+    use crate::bus::DbusCmd;
+    use calloop::channel::channel;
+
+    #[test]
+    fn channels_are_scoped_to_their_component() {
+        let (tx, _rx) = channel::<DbusCmd>();
+        // the-shot's channel must not be able to seize the modal input grab.
+        assert!(handle("MODAL theshell-prompt-ab", &tx, Channel::Screenshot).starts_with("ERR"));
+        assert!(handle("MODAL_OFF theshell-prompt-ab", &tx, Channel::Screenshot).starts_with("ERR"));
+        // the-prompt's channel must not be able to capture the screen.
+        assert!(handle("FULL shot", &tx, Channel::Modal).contains("not permitted"));
+        assert!(handle("AREA 0 0 10 10 shot", &tx, Channel::Modal).contains("not permitted"));
+        // A permitted verb is not rejected for scope (MODAL on the modal channel queues OK).
+        assert!(!handle("MODAL theshell-prompt-ab", &tx, Channel::Modal).contains("not permitted"));
+    }
 
     #[test]
     fn name_validation_rejects_traversal_and_framing_breakers() {

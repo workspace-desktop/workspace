@@ -472,6 +472,16 @@ impl WlrLayerShellHandler for TheCore {
         }) {
             map.unmap_layer(&layer);
         }
+        // Crash-safety: if the destroyed surface was the system modal (the-prompt exited
+        // or died before sending MODAL_OFF), drop the role now. Otherwise a crashed prompt
+        // would leave `self.modal` pointing at a dead surface and wedge input recovery.
+        if self.modal.as_ref() == Some(surface.wl_surface()) {
+            self.modal = None;
+            self.modal_ns = None;
+            // The seat still holds the dead surface as pointer focus until the next motion;
+            // re-resolve it now so the first click after the modal goes to the real target.
+            self.refresh_pointer_focus();
+        }
         // The set of mapped layers changed: re-derive keyboard focus (the launcher
         // closing via Esc/launch returns focus to the window, or to another still-up
         // keyboard-interactive layer).
@@ -704,6 +714,11 @@ impl TheCore {
             self.queue_redraw();
         }
 
+        // If a modal role was requested before its surface reached the layer map, this
+        // commit may have just mapped it — apply the pending grant now (before the focus
+        // refresh below, which then early-returns because the modal holds the keyboard).
+        self.try_apply_pending_modal();
+
         // This commit may have mapped (attached a buffer to) a keyboard-interactive
         // layer surface like the launcher, or unmapped one (null buffer). Re-derive
         // keyboard focus from the current layer stack either way.
@@ -726,6 +741,11 @@ impl TheCore {
     ///   (or already cleared). If the user had moved focus to another window, we
     ///   respect that and just drop the saved state.
     pub(crate) fn refresh_layer_keyboard_focus(&mut self) {
+        // A system modal holds the keyboard exclusively (set_modal grabbed it); no
+        // layer/window focus change may take it while the modal is up.
+        if self.modal.as_ref().is_some_and(|s| s.alive()) {
+            return;
+        }
         let target = self.space.outputs().find_map(|output| {
             let map = layer_map_for_output(output);
             // `layers()` is bottom-to-top, so `rfind` gives the topmost match. Bind

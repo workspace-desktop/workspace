@@ -12,6 +12,7 @@ use crate::workspace::WORKSPACE_COUNT;
 use crate::CalloopData;
 use smithay::{
     backend::renderer::element::solid::SolidColorBuffer,
+    backend::renderer::utils::with_renderer_surface_state,
     desktop::{
         layer_map_for_output, LayerSurface as WlrDesktopLayerSurface, PopupManager, Space, Window,
         WindowSurfaceType,
@@ -30,7 +31,7 @@ use smithay::{
             Display, DisplayHandle,
         },
     },
-    utils::{Logical, Point, Rectangle},
+    utils::{IsAlive, Logical, Point, Rectangle},
     wayland::{
         compositor::{CompositorClientState, CompositorState},
         output::OutputManagerState,
@@ -191,6 +192,36 @@ pub struct TheCore {
     /// thread (see [`crate::control`]) can marshal privileged captures onto the same
     /// compositor-thread dispatch the session bus uses. `None` if the bus never started.
     pub dbus_cmd_tx: Option<calloop::channel::Sender<DbusCmd>>,
+    /// The SYSTEM MODAL surface (S2), or `None`. Set ONLY over the private control
+    /// channel (a `MODAL <ns>` request from the-prompt, which the Core spawned with the
+    /// control fd), so no untrusted app can claim it. While set, ALL pointer and
+    /// keyboard input routes to this surface and nothing else — a password/consent
+    /// prompt can't be clicked through, focus-stolen, or keylogged by another client.
+    pub modal: Option<WlSurface>,
+
+    /// A modal role requested for a namespace whose layer surface hasn't mapped yet.
+    /// The control-channel `MODAL` message and the client's Wayland surface commit race
+    /// through independent sockets; if the request wins, we stash the namespace here and
+    /// apply it from [`handle_layer_commit`](crate::handlers) the moment the surface maps.
+    pub pending_modal: Option<String>,
+
+    /// The secret namespace token of the currently-granted (or pending) modal. `MODAL_OFF`
+    /// must present the same token to clear the role, so no other control-channel holder
+    /// (e.g. the-shot) can drop an unrelated prompt's input isolation.
+    pub modal_ns: Option<String>,
+
+    /// The live the-prompt process, if one is up. The modal role is claimed
+    /// asynchronously (the child sends `MODAL` back over the socket), so gating a second
+    /// confirm on `self.modal` alone races two back-to-back spawns — gate on the PROCESS,
+    /// which is alive for the whole in-flight+visible window.
+    pub prompt_child: Option<std::process::Child>,
+
+    /// Whether the current prompt lifecycle has ever held the modal role. Distinguishes a
+    /// prompt that is still IN-FLIGHT (spawned, not yet claimed — a second confirm must be
+    /// refused to avoid the async-claim race) from one that already claimed and RELEASED
+    /// the role (sent `MODAL_OFF`, now just exiting — a second confirm may proceed). Reset
+    /// at each spawn; set when `apply_modal` grants.
+    pub modal_claimed: bool,
 
     // Smithay protocol state.
     pub compositor_state: CompositorState,
@@ -307,6 +338,11 @@ impl TheCore {
             shared,
             bus_signal_tx,
             dbus_cmd_tx,
+            modal: None,
+            pending_modal: None,
+            modal_ns: None,
+            prompt_child: None,
+            modal_claimed: false,
             socket_name,
             compositor_state,
             xdg_shell_state,
@@ -350,6 +386,10 @@ impl TheCore {
                         }
                         DbusCmd::OverviewToggle => data.state.toggle_overview(),
                         DbusCmd::OpenScreenshotUI => data.state.spawn_shot_ui(),
+                        DbusCmd::SetModal { ns, grant } => data.state.set_modal(ns, grant),
+                        DbusCmd::Confirm { title, body } => {
+                            data.state.spawn_prompt_ui(&title, &body)
+                        }
                         DbusCmd::OverviewSet { state, animate } => {
                             data.state.set_overview_stage(state, animate)
                         }
@@ -587,11 +627,180 @@ impl TheCore {
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        // A system modal captures ALL pointer input: nothing behind it is clickable.
+        // Resolve the exact (sub)surface under the cursor WITHIN the modal layer and its
+        // GLOBAL origin, using the same coordinate math as `surface_under`. (Returning the
+        // cursor position as the origin collapses surface-local coords to ~(0,0), so clicks
+        // never reach the centred buttons.) Only the modal's own surfaces are returned, so
+        // nothing behind it is reachable.
+        if let Some(modal) = self.modal.as_ref().filter(|s| s.alive()) {
+            return self.space.outputs().find_map(|output| {
+                let output_geo = self.space.output_geometry(output)?;
+                let layers = layer_map_for_output(output);
+                let layer = layers.layer_for_surface(modal, WindowSurfaceType::TOPLEVEL)?;
+                let layer_loc = layers.layer_geometry(layer)?.loc;
+                layer
+                    .surface_under(
+                        pos - output_geo.loc.to_f64() - layer_loc.to_f64(),
+                        WindowSurfaceType::ALL,
+                    )
+                    .map(|(s, p)| (s, (p + layer_loc + output_geo.loc).to_f64()))
+            });
+        }
         if self.overview_render_active() {
             self.chrome_surface_under(pos)
         } else {
             self.surface_under(pos)
         }
+    }
+
+    /// Bless the layer surface named `namespace` as the system modal, or clear it
+    /// (`None`). Called only from the private-control dispatch, so a random app can't
+    /// claim the role. Forces keyboard focus onto the modal (and restores focus when
+    /// cleared), and repaints.
+    /// Grant, defer, or clear the system-modal role for a control-channel `MODAL`/
+    /// `MODAL_OFF` request. `namespace` is the per-spawn SECRET token the Core minted for
+    /// the-prompt and handed it only over the private control fd (see `spawn_prompt_ui`) —
+    /// an untrusted app can't guess it, so it can't create a colliding layer surface to
+    /// hijack the role. If the surface hasn't mapped yet the request is stashed in
+    /// `pending_modal` and applied from `handle_layer_commit`; if *more than one* live
+    /// surface claims the token (a leaked-secret squat attempt), the role is refused
+    /// outright — failing closed (no grab) beats blessing the wrong client.
+    pub fn set_modal(&mut self, ns: String, grant: bool) {
+        if !grant {
+            // `MODAL_OFF <token>` must prove identity: only the client that holds the
+            // secret token owning the active (or pending) modal may clear it. Otherwise
+            // any other control-channel holder (e.g. the-shot) could drop an unrelated
+            // prompt's input isolation.
+            if self.modal_ns.as_deref() == Some(&ns) || self.pending_modal.as_deref() == Some(&ns)
+            {
+                self.pending_modal = None;
+                self.modal_ns = None;
+                self.apply_modal(None);
+            } else {
+                tracing::warn!("MODAL_OFF token does not match the active modal; ignoring");
+            }
+            return;
+        }
+        // A modal is EXCLUSIVE: once one is active (or pending), a grant for a different
+        // namespace is refused. Channel scoping already stops a non-prompt channel from
+        // sending MODAL at all; this is defence in depth and blocks a second the-prompt
+        // from preempting the first. A repeat grant for the same token is idempotent.
+        if let Some(current) = self.modal_ns.as_deref().or(self.pending_modal.as_deref()) {
+            if current != ns {
+                tracing::warn!("refusing MODAL grant: a different modal is already active");
+                return;
+            }
+        }
+        match self.find_modal_surfaces(&ns).as_slice() {
+            [surface] => {
+                self.pending_modal = None;
+                let surface = surface.clone();
+                self.modal_ns = Some(ns);
+                self.apply_modal(Some(surface));
+            }
+            [] => {
+                // The layer surface hasn't reached us yet; apply on its commit.
+                tracing::info!(namespace = %ns, "modal role pending (surface not mapped yet)");
+                self.pending_modal = Some(ns);
+            }
+            _ => {
+                tracing::warn!(namespace = %ns, "refusing modal role: multiple surfaces claim this namespace");
+                self.pending_modal = None;
+                self.apply_modal(None);
+            }
+        }
+    }
+
+    /// Force-clear ALL modal state because the owning the-prompt process is gone (crash /
+    /// SIGKILL, so no `MODAL_OFF` arrived). Called from the spawn guard and `reap_launchers`
+    /// when `try_wait` confirms the process died: without this, a stale `modal_ns` makes the
+    /// *next* prompt's grant hit the "already active" refusal and never get the input grab.
+    /// A still-live dead surface is cleaned up by `layer_destroyed` momentarily.
+    fn clear_modal_state(&mut self) {
+        self.pending_modal = None;
+        self.modal_ns = None;
+        self.apply_modal(None); // releases the keyboard/pointer focus the dead modal held
+    }
+
+    /// Live, MAPPED layer surfaces whose namespace equals `ns`, across every output. The
+    /// committed-buffer check matters: an unmapped (null-buffer) surface still shows in
+    /// `layers()`, and blessing an invisible surface would route all input to nothing and
+    /// wedge the session — so only a surface the user can actually see becomes the modal.
+    fn find_modal_surfaces(&self, ns: &str) -> Vec<WlSurface> {
+        self.space
+            .outputs()
+            .flat_map(|o| {
+                layer_map_for_output(o)
+                    .layers()
+                    .filter(|l| l.namespace() == ns)
+                    .filter(|l| {
+                        with_renderer_surface_state(l.wl_surface(), |s| s.buffer().is_some())
+                            .unwrap_or(false)
+                    })
+                    .map(|l| l.wl_surface().clone())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|s| s.alive())
+            .collect()
+    }
+
+    /// A pending modal (deferred because its surface hadn't mapped when the request
+    /// arrived) resolves here — called from `handle_layer_commit` after a layer maps.
+    pub(crate) fn try_apply_pending_modal(&mut self) {
+        let Some(ns) = self.pending_modal.clone() else {
+            return;
+        };
+        match self.find_modal_surfaces(&ns).as_slice() {
+            [surface] => {
+                self.pending_modal = None;
+                let surface = surface.clone();
+                self.modal_ns = Some(ns);
+                self.apply_modal(Some(surface));
+            }
+            [] => {} // still not mapped; stay pending
+            _ => {
+                tracing::warn!(namespace = %ns, "refusing modal role: multiple surfaces claim this namespace");
+                self.pending_modal = None;
+            }
+        }
+    }
+
+    /// Set/clear `self.modal` and move the keyboard grab accordingly. The role is what
+    /// `pointer_surface_under` and `refresh_layer_keyboard_focus` consult to force all
+    /// input to the modal (or, on clear, hand focus back).
+    fn apply_modal(&mut self, surface: Option<WlSurface>) {
+        let had = self.modal.is_some();
+        self.modal = surface.filter(|s| s.alive());
+        if self.modal.is_some() {
+            // This lifecycle has now held the role — so a later "process alive but role
+            // released" state reads as tearing-down, not still-in-flight.
+            self.modal_claimed = true;
+        }
+        tracing::info!(active = self.modal.is_some(), "modal role updated");
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            if let Some(modal) = self.modal.clone() {
+                // Grab the keyboard for the modal — focus can't be stolen while it's up.
+                keyboard.set_focus(self, Some(modal), serial);
+            } else if had {
+                // Cleared: hand focus back to whatever should have it now.
+                self.refresh_layer_keyboard_focus();
+            }
+        }
+        // Move pointer focus onto (or off) the modal now, so the very first click lands
+        // on it even if the cursor never moved after it appeared. The full-screen scrim
+        // means `pointer_surface_under` returns the modal wherever the cursor sits. While a
+        // button is held (an implicit client grab is in flight) refreshing now is a no-op —
+        // the grab holds focus — so defer it: the pointer-button path refreshes once that
+        // grab's release ends it, otherwise a stationary click after the release would hit
+        // the surface behind the modal, breaking isolation.
+        if self.seat.get_pointer().is_some_and(|p| p.is_grabbed()) {
+            self.needs_pointer_refresh = true;
+        } else {
+            self.refresh_pointer_focus();
+        }
+        self.queue_redraw();
     }
 
     /// The bounded area the active layout may use this frame: the non-exclusive
@@ -790,6 +999,19 @@ impl TheCore {
     /// non-zero exit. Drives both the post-spawn timer and the next-spawn backstop
     /// in [`Self::spawn_launcher`]; keeps `launcher_children` (and zombies) bounded.
     pub fn reap_launchers(&mut self) {
+        // The-prompt: reap it when it exits, and drop any modal role it never claimed so a
+        // prompt that died before mapping its surface can't wedge every future confirm.
+        if let Some(child) = self.prompt_child.as_mut() {
+            if let Ok(Some(status)) = child.try_wait() {
+                if !status.success() {
+                    tracing::warn!(?status, "the-prompt exited with an error");
+                }
+                self.prompt_child = None;
+                // Drop any role the prompt never cleared (crash before MODAL_OFF), so a
+                // stale namespace can't wedge every future confirm.
+                self.clear_modal_state();
+            }
+        }
         self.shot_children.retain_mut(|child| match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
@@ -819,6 +1041,147 @@ impl TheCore {
     /// Spawn (or toggle — it's a unique GApplication, a second spawn activates the
     /// resident instance) the screenshot UI. Fire-and-forget like the launcher spawn:
     /// a missing script logs and does nothing.
+    /// Attach a PRIVATE control socket to `command`: the child inherits its end on fd 3
+    /// (`THESHELL_CONTROL_FD`), we keep the Core end. Returns `(core_end, child_end)` —
+    /// the caller must hold `child_end` across `spawn()` (its raw fd is used in the
+    /// child's `pre_exec`), then drop it and [`control::serve`](crate::control::serve)
+    /// the `core_end`. `None` when the DbusCmd dispatch isn't up or the socketpair fails.
+    fn attach_control_fd(
+        &self,
+        command: &mut std::process::Command,
+    ) -> Option<(std::os::unix::net::UnixStream, std::os::unix::net::UnixStream)> {
+        self.dbus_cmd_tx.as_ref()?;
+        let (core_end, child_end) = std::os::unix::net::UnixStream::pair()
+            .map_err(|e| tracing::warn!(error = %e, "control: socketpair failed"))
+            .ok()?;
+        use std::os::unix::io::AsRawFd;
+        let child_fd = child_end.as_raw_fd();
+        command.env("THESHELL_CONTROL_FD", "3");
+        // pre_exec runs post-fork/pre-exec in the child: dup the inherited end onto fd 3.
+        // dup2 clears CLOEXEC only when src != dst, so clear it unconditionally — else a
+        // kernel-assigned fd 3 would close at execve and silently break the channel. Only
+        // async-signal-safe calls here; dup2/fcntl qualify.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            command.pre_exec(move || {
+                if libc::dup2(child_fd, 3) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Some((core_end, child_end))
+    }
+
+    /// Spawn the-prompt (S2) to show a system-modal confirm dialog. The Core spawns it so
+    /// it inherits the control fd — it blesses its own surface as the modal over that
+    /// channel (`MODAL <ns>`), which no untrusted app can do. `title`/`body` reach it via
+    /// env. Held in `prompt_child` (reaped in `reap_launchers` / killed on Drop) so a
+    /// second confirm can tell a modal is already up.
+    pub fn spawn_prompt_ui(&mut self, title: &str, body: &str) {
+        // One system modal at a time. The role is claimed ASYNCHRONOUSLY (the child sends
+        // `MODAL` back over the socket), so gating on `self.modal`/`pending_modal` alone
+        // races two back-to-back Confirms — both would pass before either claimed. Gate on
+        // the prompt PROCESS instead, alive for the whole in-flight+visible window. Reap a
+        // finished one first, and drop any role it never claimed (a prompt that died before
+        // mapping must not wedge every future confirm via a stuck `pending_modal`).
+        match self.prompt_child.as_mut().map(|c| c.try_wait()) {
+            Some(Ok(None)) => {
+                // Previous prompt still alive. If it holds/pends the role, or hasn't
+                // claimed yet (in-flight — refusing avoids the async-claim race), reject.
+                // But if it already claimed AND released (sent MODAL_OFF, now just exiting),
+                // free the slot: park the exiting process for async reaping and proceed, so
+                // back-to-back confirms in that brief teardown window aren't dropped.
+                let released = self.modal_claimed
+                    && self.modal.is_none()
+                    && self.pending_modal.is_none()
+                    && self.modal_ns.is_none();
+                if !released {
+                    tracing::warn!("a system modal is already active; ignoring the new confirm request");
+                    return;
+                }
+                if let Some(mut dying) = self.prompt_child.take() {
+                    // Kill and reap the superseded prompt BEFORE spawning its replacement:
+                    // while alive it still holds its private control fd, and its serve
+                    // thread would keep honoring MODAL/MODAL_OFF — letting a stale prompt
+                    // steal or drop the new prompt's grab during startup. It has already
+                    // released the role and is exiting, so this reaps almost immediately.
+                    let _ = dying.kill();
+                    let _ = dying.wait();
+                }
+            }
+            Some(_) => {
+                // The previous prompt already exited — reap it and force-clear any modal
+                // state it left behind (a crash without MODAL_OFF), so this new grant isn't
+                // refused by a stale `modal_ns`.
+                self.prompt_child = None;
+                self.clear_modal_state();
+            }
+            None => {}
+        }
+        // A fresh lifecycle begins: the new prompt has not claimed the role yet.
+        self.modal_claimed = false;
+        let script = std::env::var_os("THESHELL_PROMPT").unwrap_or_else(|| {
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../the-prompt/run-prompt.sh").into()
+        });
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::metadata(&script) {
+            Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {}
+            _ => {
+                tracing::warn!(?script, "the-prompt not found/executable; not spawning");
+                return;
+            }
+        }
+        let mut command = std::process::Command::new(&script);
+        command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
+        command.env("THESHELL_PROMPT_TITLE", title);
+        command.env("THESHELL_PROMPT_BODY", body);
+        // The-prompt is useless without the control fd (it refuses to show a spoofable
+        // dialog and quits), so bail BEFORE spawn if the socket couldn't be set up —
+        // otherwise we'd spawn a doomed child that briefly holds the single-modal slot.
+        let Some(control_pair) = self.attach_control_fd(&mut command) else {
+            tracing::warn!("control fd unavailable; not spawning the-prompt");
+            return;
+        };
+        match command.spawn() {
+            Ok(child) => {
+                self.prompt_child = Some(child);
+                let (mut core_end, child_end) = control_pair;
+                if let Some(tx) = self.dbus_cmd_tx.clone() {
+                    drop(child_end);
+                    // Hand the-prompt its per-spawn SECRET layer-surface namespace over the
+                    // private fd (never env — env leaks via /proc/<pid>/environ). the-prompt
+                    // maps its surface with this namespace and echoes it back as `MODAL <ns>`;
+                    // because only the fd holder learns the token, no other client can create
+                    // a surface that would match and steal the modal role.
+                    use std::io::Write;
+                    if writeln!(core_end, "NS {}", modal_namespace_token()).is_err() {
+                        // Without its namespace the-prompt refuses and quits, so don't
+                        // leave it holding the single-modal slot: kill it and clear the
+                        // handle now, otherwise every confirm is rejected as "already
+                        // active" until reap_launchers next runs.
+                        tracing::warn!("failed to send modal namespace to the-prompt; aborting it");
+                        if let Some(mut child) = self.prompt_child.take() {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                    } else {
+                        crate::control::serve(core_end, tx, crate::control::Channel::Modal);
+                    }
+                }
+                let timer = Timer::from_duration(Duration::from_millis(800));
+                let _ = self.loop_handle.insert_source(timer, |_, _, data| {
+                    data.state.reap_launchers();
+                    TimeoutAction::Drop
+                });
+            }
+            Err(e) => tracing::warn!(?script, error = %e, "failed to spawn the-prompt"),
+        }
+    }
+
     pub fn spawn_shot_ui(&mut self) {
         let script = std::env::var_os("THESHELL_SHOT").unwrap_or_else(|| {
             concat!(env!("CARGO_MANIFEST_DIR"), "/../the-shot/run-shot.sh").into()
@@ -833,55 +1196,23 @@ impl TheCore {
         }
         let mut command = std::process::Command::new(&script);
         command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
-
-        // Hand the-shot a PRIVATE control socket by fd inheritance: the screenshot
-        // methods live only on this channel (not the session bus), so possession of the
-        // fd is the capability. We keep the core end; the-shot's end is dup'd onto fd 3
-        // in the child and named via THESHELL_CONTROL_FD. A random app never gets this
-        // fd, so it can never reach the captures. Only wired when the DbusCmd dispatch
-        // exists (it always does once the bus was set up).
-        let control_pair = self.dbus_cmd_tx.as_ref().and_then(|_| {
-            std::os::unix::net::UnixStream::pair()
-                .map_err(|e| tracing::warn!(error = %e, "control: socketpair failed"))
-                .ok()
-        });
-        if let Some((_core_end, shot_end)) = &control_pair {
-            use std::os::unix::io::AsRawFd;
-            let shot_fd = shot_end.as_raw_fd();
-            command.env("THESHELL_CONTROL_FD", "3");
-            // pre_exec runs post-fork/pre-exec in the child: dup the inherited end onto
-            // fd 3 (dup2 clears CLOEXEC, so it survives exec). Only async-signal-safe
-            // calls here — dup2 qualifies.
-            unsafe {
-                use std::os::unix::process::CommandExt;
-                command.pre_exec(move || {
-                    if libc::dup2(shot_fd, 3) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    // dup2 clears CLOEXEC only when src != dst; when the kernel handed
-                    // us fd 3 as the socket, dup2(3,3) is a no-op and CLOEXEC survives,
-                    // which would close fd 3 at execve and silently break captures.
-                    // Clear it unconditionally.
-                    if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-        }
+        // A PRIVATE control socket on fd 3: the screenshot methods live only here (not
+        // the session bus), so possession of the fd is the capability. A random app
+        // never gets it, so it can never reach the captures.
+        let control_pair = self.attach_control_fd(&mut command);
 
         match command.spawn() {
             Ok(child) => {
                 self.shot_children.push(child);
-                // Serve the control channel on the core end; the-shot's end (fd 3) is
-                // now held by the child, so drop our copy. A transient the-shot (a
-                // re-spawn that just activates the resident and exits) closes its end at
-                // once and its reader thread ends; the resident's thread lives and serves.
-                if let (Some((core_end, shot_end)), Some(tx)) =
+                // Serve the control channel on the Core end; the-shot's end (fd 3) is now
+                // held by the child, so drop our copy. A transient the-shot (a re-spawn
+                // that just activates the resident and exits) closes its end at once and
+                // its reader thread ends; the resident's thread lives and serves.
+                if let (Some((core_end, child_end)), Some(tx)) =
                     (control_pair, self.dbus_cmd_tx.clone())
                 {
-                    drop(shot_end);
-                    crate::control::serve(core_end, tx);
+                    drop(child_end);
+                    crate::control::serve(core_end, tx, crate::control::Channel::Screenshot);
                 }
                 let timer = Timer::from_duration(Duration::from_millis(800));
                 let _ = self.loop_handle.insert_source(timer, |_, _, data| {
@@ -988,6 +1319,10 @@ impl Drop for TheCore {
     /// of the event loop. NOTE: the panic path relies on the default `panic = "unwind"`
     /// — a `panic = "abort"` profile would skip Drop (the supervisor still reaps then).
     fn drop(&mut self) {
+        if let Some(child) = &mut self.prompt_child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         for child in self.shot_children.iter_mut() {
             let _ = child.kill();
             let _ = child.wait();
@@ -1013,4 +1348,53 @@ pub struct ClientState {
 impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {}
     fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}
+
+/// A per-spawn, unguessable namespace for the-prompt's modal layer surface. The security
+/// of the modal role rests on this being secret: 128 bits from `/dev/urandom`, hex-encoded
+/// onto a `theshell-prompt-` prefix (kept for log/debug legibility). A local attacker who
+/// can't read the private control fd can't learn it, so can't squat a colliding surface.
+/// If the kernel RNG is somehow unreadable we fall back to a PID+monotonic mix — degraded
+/// (guessable) but the modal still functions; a missing `/dev/urandom` is not a real Linux.
+fn modal_namespace_token() -> String {
+    use std::io::Read;
+    let mut buf = [0u8; 16];
+    let ok = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_ok();
+    if !ok {
+        tracing::warn!("/dev/urandom unavailable; modal namespace falls back to a guessable token");
+        let pid = std::process::id() as u128;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mix = pid.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(nanos);
+        buf.copy_from_slice(&mix.to_le_bytes());
+    }
+    let mut s = String::from("theshell-prompt-");
+    for b in buf {
+        s.push(char::from_digit((b >> 4) as u32, 16).unwrap());
+        s.push(char::from_digit((b & 0xf) as u32, 16).unwrap());
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::modal_namespace_token;
+
+    #[test]
+    fn modal_namespace_token_is_unique_and_well_formed() {
+        let a = modal_namespace_token();
+        let b = modal_namespace_token();
+        // Prefix kept for log legibility; 16 bytes -> 32 hex chars of secret.
+        assert!(a.starts_with("theshell-prompt-"));
+        assert_eq!(a.len(), "theshell-prompt-".len() + 32);
+        assert!(a["theshell-prompt-".len()..].bytes().all(|c| c.is_ascii_hexdigit()));
+        // A bare, whitespace-free token (control.rs `valid_name` must accept it).
+        assert!(!a.contains('/') && !a.contains("..") && !a.chars().any(char::is_whitespace));
+        // Two draws must differ — a guessable/constant token would defeat the modal role.
+        assert_ne!(a, b);
+    }
 }

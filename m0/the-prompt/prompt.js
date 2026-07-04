@@ -1,0 +1,211 @@
+#!/usr/bin/env -S gjs -m
+//
+// the-prompt — the SECURE SYSTEM MODAL (S2).
+//
+// A privileged dialog the user can trust and no app can spoof, cover, or snoop. Consent
+// prompts, polkit password prompts and destructive confirms all ride this one surface.
+//
+// The security rests on a compositor-granted ROLE: the-prompt maps a full-screen OVERLAY
+// layer surface, then over the PRIVATE control channel (a socket the Core hands it at
+// spawn, by fd inheritance) sends `MODAL <namespace>` — the Core then routes ALL pointer
+// and keyboard input to this surface and nothing else, and refuses that role to any
+// client not on the private channel. An app can draw a look-alike window, but it can't
+// get the input grab or the top-most treatment, so the real prompt is unmistakable.
+//
+// This first consumer is a plain confirm (title + body + Cancel/Confirm). The Core spawns
+// it via Core1.Confirm; the title/body arrive by env, the chosen action is printed (result
+// routing back to a caller is a later addition). polkit auth + portal consent reuse this.
+
+import Gtk from 'gi://Gtk?version=4.0';
+import Gdk from 'gi://Gdk?version=4.0';
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+
+const LayerShell = await import('gi://Gtk4LayerShell')
+    .then((m) => m.default)
+    .catch(() => null);
+
+const TITLE = GLib.getenv('THESHELL_PROMPT_TITLE') || 'Confirm';
+const BODY = GLib.getenv('THESHELL_PROMPT_BODY') || 'Are you sure?';
+
+// ---- private control channel (same fd-passing as the-shot) ----------------------------
+// The Core hands us a SECRET, per-spawn layer-surface namespace over this fd as its first
+// line (`NS <token>`). We map our surface with it and echo it back (`MODAL <token>`); the
+// Core blesses only that namespace. Because the token never touches env (/proc-readable)
+// and only the fd holder learns it, no other client can create a surface that matches and
+// steal the modal role. Returns the namespace, or null if no usable channel.
+let controlOut = null;
+let controlConn = null;
+let controlIn = null;
+function initControl() {
+    const fdStr = GLib.getenv('THESHELL_CONTROL_FD');
+    if (!fdStr) return null;
+    const fd = parseInt(fdStr, 10);
+    if (!Number.isInteger(fd) || fd < 3) return null;
+    try {
+        const sock = Gio.Socket.new_from_fd(fd);
+        // Bound the synchronous handshake read: the Core writes `NS <token>` right after
+        // spawn, so if it hasn't arrived in a few seconds something is wrong — fail through
+        // the catch below rather than block the main thread forever (the 120s watchdog
+        // isn't armed yet at this point).
+        sock.set_timeout(5);
+        controlConn = sock.connection_factory_create_connection();
+        controlOut = controlConn.get_output_stream();
+        controlIn = new Gio.DataInputStream({ base_stream: controlConn.get_input_stream() });
+        const [line] = controlIn.read_line_utf8(null);
+        if (!line || !line.startsWith('NS ')) {
+            logError(new Error(`unexpected control handshake: ${line}`), 'the-prompt');
+            return null;
+        }
+        const ns = line.slice(3).trim();
+        return ns.length ? ns : null;
+    } catch (e) {
+        logError(e, 'the-prompt: control channel unavailable');
+        return null;
+    }
+}
+// Fire-and-forget control writes (bless / clear the modal). The reply is not needed —
+// set_modal is idempotent and the Core owns the outcome.
+function controlSend(line) {
+    if (!controlOut) return;
+    try {
+        controlOut.write_all(new TextEncoder().encode(`${line}\n`), null);
+    } catch (e) {
+        logError(e, 'the-prompt: control write failed');
+    }
+}
+
+const app = new Gtk.Application({ application_id: 'org.theshell.Prompt' });
+let win = null;
+let decided = false;
+let modalNs = null; // the secret namespace the Core assigned; MODAL_OFF must echo it back
+
+function finish(choice) {
+    if (decided) return;
+    decided = true;
+    if (modalNs) controlSend(`MODAL_OFF ${modalNs}`); // release the input grab before we go
+    print(`the-prompt: ${choice}`);
+    if (win) win.set_visible(false);
+    app.quit();
+}
+
+app.connect('activate', () => {
+    if (win) {
+        win.present();
+        return;
+    }
+    app.hold();
+    const ns = initControl();
+    // A system-security dialog without the compositor-granted modal role is spoofable —
+    // any app could cover or impersonate it. A missing control channel OR missing
+    // layer-shell both mean we can't get the role, so refuse to present rather than show a
+    // plain, coverable window that only LOOKS trusted.
+    if (!ns || !LayerShell || !LayerShell.is_supported()) {
+        logError(
+            new Error('no modal role available (control channel or layer-shell missing)'),
+            'the-prompt: refusing to show a spoofable dialog',
+        );
+        app.quit();
+        return;
+    }
+    modalNs = ns; // so finish() can clear the role with the matching token
+
+    // Default look (a user theme can restyle .theshell-prompt / .prompt-card via
+    // THEMING.md). The window itself is transparent; the scrim paints the dim.
+    const css = new Gtk.CssProvider();
+    css.load_from_string(`
+        window.theshell-prompt { background: transparent; }
+        .scrim { background: rgba(8, 9, 12, 0.55); }
+        .prompt-card {
+            background: #1c1f27; border: 1px solid rgba(255,255,255,0.08);
+            border-radius: 16px; padding: 22px 24px; min-width: 320px;
+            box-shadow: 0 18px 50px rgba(0,0,0,0.5);
+        }
+        .prompt-title { font-size: 1.15rem; font-weight: 700; color: #f0f1f5; }
+        .prompt-body { color: #b9bdca; }
+        .prompt-card button { border-radius: 999px; padding: 4px 18px; }
+    `);
+    const display = Gdk.Display.get_default();
+    if (display) {
+        Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+
+    win = new Gtk.ApplicationWindow({ application: app, title: 'System dialog' });
+    win.add_css_class('theshell-prompt');
+    // Guaranteed present by the guard above; map with the Core-assigned secret namespace.
+    LayerShell.init_for_window(win);
+    LayerShell.set_namespace(win, ns);
+    LayerShell.set_layer(win, LayerShell.Layer.OVERLAY);
+    for (const e of ['TOP', 'BOTTOM', 'LEFT', 'RIGHT']) {
+        LayerShell.set_anchor(win, LayerShell.Edge[e], true);
+    }
+    LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE);
+    LayerShell.set_exclusive_zone(win, -1);
+
+    // Full-screen dimmed scrim (the CSS paints it) with a centered card.
+    const scrim = new Gtk.Box({
+        halign: Gtk.Align.FILL,
+        valign: Gtk.Align.FILL,
+        hexpand: true,
+        vexpand: true,
+    });
+    scrim.add_css_class('scrim');
+    const card = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL,
+        spacing: 14,
+        halign: Gtk.Align.CENTER,
+        valign: Gtk.Align.CENTER,
+        margin_top: 24,
+        margin_bottom: 24,
+        margin_start: 28,
+        margin_end: 28,
+    });
+    card.add_css_class('prompt-card');
+    const title = new Gtk.Label({ label: TITLE, xalign: 0, wrap: true, max_width_chars: 40 });
+    title.add_css_class('prompt-title');
+    const body = new Gtk.Label({ label: BODY, xalign: 0, wrap: true, max_width_chars: 44 });
+    body.add_css_class('prompt-body');
+    const buttons = new Gtk.Box({ spacing: 10, halign: Gtk.Align.END, homogeneous: true, margin_top: 6 });
+    const cancel = new Gtk.Button({ label: 'Cancel' });
+    const confirm = new Gtk.Button({ label: 'Confirm' });
+    confirm.add_css_class('suggested-action');
+    cancel.connect('clicked', () => finish('cancel'));
+    confirm.connect('clicked', () => finish('confirm'));
+    buttons.append(cancel);
+    buttons.append(confirm);
+    card.append(title);
+    card.append(body);
+    card.append(buttons);
+
+    const overlay = new Gtk.Overlay();
+    overlay.set_child(scrim);
+    overlay.add_overlay(card);
+    win.set_child(overlay);
+
+    // Esc cancels, Enter confirms.
+    const keys = new Gtk.EventControllerKey();
+    keys.connect('key-pressed', (_c, keyval) => {
+        if (keyval === Gdk.KEY_Escape) return finish('cancel'), true;
+        if (keyval === Gdk.KEY_Return || keyval === Gdk.KEY_KP_Enter) return finish('confirm'), true;
+        return false;
+    });
+    win.add_controller(keys);
+
+    // Claim the modal role AFTER the surface maps, so the Core can find it by namespace.
+    win.connect('realize', () => {
+        GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            controlSend(`MODAL ${ns}`);
+            return GLib.SOURCE_REMOVE;
+        });
+    });
+    win.present();
+
+    // Safety: if we somehow never get input (e.g. no control channel), don't leave a
+    // dead modal grabbing the compositor — auto-cancel after a generous timeout.
+    GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 120, () => {
+        finish('timeout');
+        return GLib.SOURCE_REMOVE;
+    });
+});
+
+app.run([]);
