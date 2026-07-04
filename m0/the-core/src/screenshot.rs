@@ -45,26 +45,25 @@ pub fn path_for(name: &str) -> Option<PathBuf> {
     shots_dir().map(|d| d.join(file))
 }
 
-/// Render the current scene into an offscreen buffer and write `path` as PNG,
-/// optionally cropped to `region` (LOGICAL coordinates, clamped to the output —
-/// region and window captures share the full-scene render). Never panics — every
-/// failure is logged and swallowed (a broken screenshot must not cost a frame,
-/// let alone the session).
+/// Render the scene offscreen and return the RAW read-back pixels (`Abgr8888`, one extra
+/// full render) plus their size. Rows are BOTTOM-UP (GL read-back + the `Flipped180`
+/// tracker) — consumers flip as needed (`write_png` and the screencopy blit both do). This
+/// is the shared capture the PNG screenshot ([`capture_to_png`]) and `zwlr_screencopy`
+/// (see [`crate::screencopy`]) both build on. Returns `None` (logged) on any failure.
 pub fn capture_offscreen(
     state: &mut TheCore,
     renderer: &mut GlesRenderer,
     output: &Output,
     region: Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
-    path: &Path,
-) {
+) -> Option<(Vec<u8>, Size<i32, BufferCoord>)> {
     let Some(mode) = output.current_mode() else {
         tracing::warn!("screenshot: output has no mode");
-        return;
+        return None;
     };
     let size: Size<i32, BufferCoord> = (mode.size.w, mode.size.h).into();
     if size.w <= 0 || size.h <= 0 {
         tracing::warn!(?size, "screenshot: degenerate output size");
-        return;
+        return None;
     }
 
     let mut texture: smithay::backend::renderer::gles::GlesTexture =
@@ -72,14 +71,14 @@ pub fn capture_offscreen(
         Ok(t) => t,
         Err(e) => {
             tracing::warn!(error = ?e, "screenshot: offscreen buffer failed");
-            return;
+            return None;
         }
     };
     let mut fb = match renderer.bind(&mut texture) {
         Ok(f) => f,
         Err(e) => {
             tracing::warn!(error = ?e, "screenshot: offscreen bind failed");
-            return;
+            return None;
         }
     };
 
@@ -111,7 +110,7 @@ pub fn capture_offscreen(
     };
     if let Err(e) = rendered {
         tracing::warn!(error = %e, "screenshot: offscreen render failed");
-        return;
+        return None;
     }
 
     // Crop AFTER rendering the full scene: at scale 1.0 logical == buffer pixels,
@@ -126,7 +125,7 @@ pub fn capture_offscreen(
             let want = Rectangle::new((r.loc.x, r.loc.y).into(), (r.size.w, r.size.h).into());
             let Some(clamped) = want.intersection(full) else {
                 tracing::warn!(?r, "screenshot: region outside the output");
-                return;
+                return None;
             };
             Rectangle::new(
                 (clamped.loc.x, size.h - clamped.loc.y - clamped.size.h).into(),
@@ -139,7 +138,7 @@ pub fn capture_offscreen(
         Ok(m) => m,
         Err(e) => {
             tracing::warn!(error = ?e, "screenshot: copy_framebuffer failed");
-            return;
+            return None;
         }
     };
     drop(fb);
@@ -147,10 +146,24 @@ pub fn capture_offscreen(
         Ok(b) => b,
         Err(e) => {
             tracing::warn!(error = ?e, "screenshot: map_texture failed");
-            return;
+            return None;
         }
     };
-    write_png(bytes, copy_rect.size, path);
+    Some((bytes.to_vec(), copy_rect.size))
+}
+
+/// Render the scene and write it as a PNG (the `Core1.Screenshot` path). Thin wrapper over
+/// [`capture_offscreen`] + [`write_png`].
+pub fn capture_to_png(
+    state: &mut TheCore,
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    region: Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
+    path: &Path,
+) {
+    if let Some((bytes, size)) = capture_offscreen(state, renderer, output, region) {
+        write_png(&bytes, size, path);
+    }
 }
 
 /// Encode RGBA read-back bytes as a top-down opaque PNG. GL read-back is bottom-up,

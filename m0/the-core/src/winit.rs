@@ -97,9 +97,17 @@ pub fn init_winit(
     data.state.winit_screenshot = Some(Rc::new(
         move |state: &mut TheCore, region, path: &std::path::Path| {
             let mut b = shot_backend.borrow_mut();
-            crate::screenshot::capture_offscreen(state, b.renderer(), &shot_output, region, path);
+            crate::screenshot::capture_to_png(state, b.renderer(), &shot_output, region, path);
         },
     ));
+    // The raw-pixel sibling for zwlr_screencopy: renders the scene and returns the RGBA
+    // read-back for the compositor to blit into a client's shm buffer.
+    let cap_backend = Rc::clone(&backend);
+    let cap_output = output.clone();
+    data.state.winit_capture = Some(Rc::new(move |state: &mut TheCore, region| {
+        let mut b = cap_backend.borrow_mut();
+        crate::screenshot::capture_offscreen(state, b.renderer(), &cap_output, region)
+    }));
 
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
 

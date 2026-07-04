@@ -25,6 +25,7 @@ pub mod input;
 pub mod layout;
 pub mod overlay;
 pub mod overview;
+pub mod screencopy;
 pub mod screenshot;
 pub mod state;
 pub mod text;

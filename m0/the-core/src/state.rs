@@ -119,6 +119,18 @@ pub struct TheCore {
     #[allow(clippy::type_complexity)]
     pub winit_screenshot:
         Option<Rc<dyn Fn(&mut TheCore, Option<Rectangle<i32, Logical>>, &std::path::Path)>>,
+    /// The raw-pixel capture for `zwlr_screencopy` (see [`crate::screencopy`]): renders the
+    /// scene and returns the `Abgr8888` read-back (bottom-up) + its size, or `None`. Same
+    /// backend-renderer bridge as [`winit_screenshot`]; `None` off the winit backend.
+    #[allow(clippy::type_complexity)]
+    pub winit_capture: Option<
+        Rc<
+            dyn Fn(
+                &mut TheCore,
+                Option<Rectangle<i32, Logical>>,
+            ) -> Option<(Vec<u8>, smithay::utils::Size<i32, smithay::utils::Buffer>)>,
+        >,
+    >,
     /// Armed on a bare Super press; any other key (or a pointer button) turns the tap
     /// into a chord and disarms it. A Super release while armed toggles the overview.
     pub pending_super_overview: bool,
@@ -260,7 +272,15 @@ impl TheCore {
         let compositor_state = CompositorState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
-        let shm_state = ShmState::new::<Self>(&dh, vec![]);
+        // Abgr8888 (in addition to the always-present Argb/Xrgb) so a screencopy client can
+        // allocate a buffer matching the GL read-back and we blit it without a swizzle.
+        let shm_state = ShmState::new::<Self>(
+            &dh,
+            vec![smithay::reexports::wayland_server::protocol::wl_shm::Format::Abgr8888],
+        );
+        // zwlr_screencopy_manager_v1 (grim / screencast). smithay has no wrapper, so the
+        // global + its dispatch live in `crate::screencopy`.
+        dh.create_global::<Self, crate::screencopy::ScreencopyManager, ()>(3, ());
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let mut seat_state = SeatState::new();
         let data_device_state = DataDeviceState::new::<Self>(&dh);
@@ -333,6 +353,7 @@ impl TheCore {
             pending_tab_release: false,
             overview: crate::overview::OverviewMode::default(),
             winit_screenshot: None,
+            winit_capture: None,
             pending_super_overview: false,
             last_super_tap: None,
             pending_esc_release: false,
