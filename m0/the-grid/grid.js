@@ -265,6 +265,32 @@ function refreshApps() {
     appsFresh = GLib.get_monotonic_time();
 }
 
+// A short opacity tween so the grid fades in/out instead of hard-popping — it appears
+// over the Core's overview zoom, so a crossfade reads far better than a snap. One tick
+// source at a time; `done` runs at the end (guarded against a hide→show race).
+let fadeTick = 0;
+function fadeTo(target, done) {
+    if (!win) return;
+    if (fadeTick) {
+        GLib.source_remove(fadeTick);
+        fadeTick = 0;
+    }
+    const DUR = 180, STEP = 16;
+    const start = win.get_opacity();
+    let elapsed = 0;
+    fadeTick = GLib.timeout_add(GLib.PRIORITY_DEFAULT, STEP, () => {
+        elapsed += STEP;
+        const p = Math.min(1, elapsed / DUR);
+        win.set_opacity(start + (target - start) * p);
+        if (p >= 1) {
+            fadeTick = 0;
+            if (done) done();
+            return GLib.SOURCE_REMOVE;
+        }
+        return GLib.SOURCE_CONTINUE;
+    });
+}
+
 function show(echo = true) {
     if (!win) return;
     wpConfigCached = loadWpConfig(); // one sync config read per open, not per rebuild
@@ -289,8 +315,10 @@ function show(echo = true) {
     }
     rebuild();
     visible = true;
+    win.set_opacity(0); // fade in from transparent (fadeTo below) — no hard pop
     win.set_visible(true);
     win.present();
+    fadeTo(1);
     if (echo) {
         // Ask the Core for the APP_GRID stage (backdrop + tile behind us). Fire-and-
         // forget; an older Core rejects state 2 and the grid still works standalone.
@@ -301,7 +329,11 @@ function show(echo = true) {
 function hide(echo = true) {
     if (!win) return;
     visible = false;
-    win.set_visible(false);
+    // Fade out, then unmap — but only if we're still meant to be hidden (a show()
+    // during the fade re-maps and cancels this tick, so don't stomp it).
+    fadeTo(0, () => {
+        if (!visible) win.set_visible(false);
+    });
     if (echo && weSetOverview) {
         overview?.SetStateRemote(0, true, () => {});
     }
@@ -874,7 +906,15 @@ app.connect('activate', () => {
     });
 
     // First activation of the resident instance: show unless pre-warming.
-    if (!ARGV.includes('--start-hidden')) show();
+    if (!ARGV.includes('--start-hidden')) {
+        show();
+    } else {
+        // Pre-warm: pay the app discovery + first render NOW, while hidden, so the
+        // first real open is instant instead of blocking the click on a cold
+        // discoverApps() (~400-700ms). show() then finds the cache warm.
+        refreshApps();
+        rebuild();
+    }
 });
 
 app.run([system.programInvocationName]);

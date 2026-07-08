@@ -109,11 +109,13 @@ pub fn run() -> Result<bool, Box<dyn std::error::Error>> {
     // no Wayland surface), so it runs on either backend.
     data.state.spawn_portal();
 
-    // Pre-warm the app launcher (hidden) so the first Super+Space is instant — it
-    // just toggles this resident process rather than cold-starting gjs+GTK. Only on a
-    // backend that can show it; the TTY backend gets it once its render path lands.
+    // Pre-warm the app launcher AND the app grid (both hidden) so the first Super+Space
+    // / app-grid open is instant — each just toggles its resident process rather than
+    // cold-starting gjs+GTK (+ the grid's app discovery, ~1s). Only on a backend that
+    // can show them; the TTY backend gets them once its render path lands.
     if matches!(backend, Backend::Winit) {
         data.state.spawn_launcher(true);
+        data.state.spawn_grid(true);
     }
 
     event_loop.run(None, &mut data, move |data| {

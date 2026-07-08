@@ -161,6 +161,11 @@ pub struct TheCore {
     /// vec, which toggle_launcher treats as "the running launcher" (SIGUSR1 target);
     /// mixing them in would make Super+Space signal the wrong process.
     pub shot_children: Vec<std::process::Child>,
+    /// The pre-warmed app grid (the-grid), spawned hidden at startup so the first open
+    /// is instant (no cold gjs + app-discovery on the click path). It's a unique
+    /// GApplication — the dock button's spawn just activates this resident instance.
+    /// Reap-only tracking, like the launcher. See [`Self::spawn_grid`].
+    pub grid_children: Vec<std::process::Child>,
     /// The keyboard-interactive layer surface we currently treat as the keyboard-focus
     /// owner (e.g. the launcher), if any. Tracked so focus is only (re)assigned when
     /// the *owning layer* changes, never re-grabbed out from under a focus the user
@@ -362,6 +367,7 @@ impl TheCore {
             pending_overview_releases: std::collections::HashSet::new(),
             launcher_children: Vec::new(),
             shot_children: Vec::new(),
+            grid_children: Vec::new(),
             focused_layer: None,
             focus_before_layer: None,
             loop_handle,
@@ -1087,6 +1093,50 @@ impl TheCore {
         }
     }
 
+    /// Pre-warm the app grid (the-grid): spawn it hidden at startup so the first open
+    /// is instant instead of cold-starting gjs + app discovery (~1s) on the click path.
+    /// Mirrors [`Self::spawn_launcher`] — it's a unique GApplication, so the dock
+    /// button's later spawn just activates this resident instance. Fire-and-forget: a
+    /// missing/non-executable script logs and does nothing. Guarded against stacking a
+    /// second copy.
+    pub fn spawn_grid(&mut self, hidden: bool) {
+        self.reap_launchers(); // drop a finished prior grid first
+        if !self.grid_children.is_empty() {
+            return; // already running (pre-warmed or open)
+        }
+        let script = std::env::var_os("THESHELL_GRID").unwrap_or_else(|| {
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../the-grid/run-grid.sh").into()
+        });
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::metadata(&script) {
+            Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {}
+            Ok(_) => {
+                tracing::warn!(?script, "the-grid is not an executable file; not spawning");
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(?script, error = %e, "the-grid not found; not spawning");
+                return;
+            }
+        }
+        let mut command = std::process::Command::new(&script);
+        command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
+        if hidden {
+            command.arg("--start-hidden");
+        }
+        match command.spawn() {
+            Ok(child) => {
+                self.grid_children.push(child);
+                let timer = Timer::from_duration(Duration::from_millis(800));
+                let _ = self.loop_handle.insert_source(timer, |_, _, data| {
+                    data.state.reap_launchers();
+                    TimeoutAction::Drop
+                });
+            }
+            Err(e) => tracing::warn!(?script, error = %e, "failed to spawn the app grid"),
+        }
+    }
+
     /// Reap any finished launcher children (non-blocking `try_wait`), logging a
     /// non-zero exit. Drives both the post-spawn timer and the next-spawn backstop
     /// in [`Self::spawn_launcher`]; keeps `launcher_children` (and zombies) bounded.
@@ -1138,6 +1188,34 @@ impl TheCore {
                     false
                 }
             });
+        // If the pre-warmed grid died, respawn it hidden (like the-portal). The dock
+        // button's own spawn would recover it, but double-Super shows the grid purely by
+        // driving Overview1 state — a dead resident can't react to that StateChanged, so
+        // without a respawn double-Super would silently do nothing until a button press.
+        let grid_died = {
+            let before = self.grid_children.len();
+            self.grid_children.retain_mut(|child| match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        tracing::warn!(?status, "the app grid exited with an error");
+                    }
+                    false
+                }
+                Ok(None) => true,
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to poll app grid status");
+                    false
+                }
+            });
+            before > 0 && self.grid_children.is_empty()
+        };
+        if grid_died && self.udev.is_none() {
+            // udev.is_none() == the winit backend, the only one that pre-warms the grid.
+            // spawn_grid re-enters reap_launchers, but grid_children is empty there so it
+            // won't recurse into another respawn — it spawns and the vec is non-empty again.
+            tracing::warn!("the app grid exited; re-warming");
+            self.spawn_grid(true);
+        }
     }
 
     /// Spawn (or toggle — it's a unique GApplication, a second spawn activates the
@@ -1506,6 +1584,10 @@ impl Drop for TheCore {
         for child in &mut self.launcher_children {
             let _ = child.kill(); // SIGKILL — we're shutting down
             let _ = child.wait(); // reap the zombie
+        }
+        for child in &mut self.grid_children {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
