@@ -9,7 +9,7 @@ use smithay::{
         KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
     },
     input::{
-        keyboard::{keysyms, FilterResult},
+        keyboard::{keysyms, xkb, FilterResult},
         pointer::{
             AxisFrame, ButtonEvent, Focus, GrabStartData as PointerGrabStartData, MotionEvent,
         },
@@ -43,6 +43,78 @@ impl TheCore {
                         // dismissed or worked around by a global shortcut.
                         if state.modal.as_ref().is_some_and(|s| s.alive()) {
                             return FilterResult::Forward;
+                        }
+                        // Type-to-search: while the WINDOW_PICKER stage owns the screen,
+                        // keystrokes build a live filter query instead of reaching any
+                        // client. APP_GRID cedes the keyboard to the grid client, so only
+                        // the plain picker captures here. Modifier chords (Super+X,
+                        // Ctrl/Alt+key) fall through to the bindings below — only
+                        // unmodified text / edit keys are search input.
+                        if state.overview_showing() && !state.overview.app_grid {
+                            let sym = keysym.modified_sym().raw();
+                            let chord = mods.logo || mods.ctrl || mods.alt;
+                            // Esc while the picker owns the screen: a PRESS with a
+                            // non-empty query clears it (staying in the overview); an
+                            // empty query falls through to the Esc-leaves binding below.
+                            // Either way, the Esc RELEASE is swallowed HERE while still
+                            // showing — no stale `pending_esc_release` to leak later (that
+                            // flag is only for the leave path, whose release lands AFTER
+                            // the overview is already gone, so this guard is false then).
+                            if sym == keysyms::KEY_Escape {
+                                if pressed && !state.overview.search.is_empty() {
+                                    state.clear_overview_search();
+                                    state.queue_redraw();
+                                    return FilterResult::Intercept(());
+                                }
+                                if !pressed {
+                                    return FilterResult::Intercept(());
+                                }
+                            }
+                            if !chord {
+                                let printable =
+                                    char::from_u32(xkb::keysym_to_utf32(keysym.modified_sym()))
+                                        .filter(|c| !c.is_control());
+                                let is_edit = matches!(
+                                    sym,
+                                    keysyms::KEY_BackSpace
+                                        | keysyms::KEY_Return
+                                        | keysyms::KEY_KP_Enter
+                                        | keysyms::KEY_Left
+                                        | keysyms::KEY_Right
+                                );
+                                if is_edit || printable.is_some() {
+                                    let is_enter =
+                                        matches!(sym, keysyms::KEY_Return | keysyms::KEY_KP_Enter);
+                                    if pressed && !is_enter {
+                                        match sym {
+                                            keysyms::KEY_BackSpace => {
+                                                if state.overview.search.pop().is_some() {
+                                                    state.overview_search_changed();
+                                                }
+                                            }
+                                            keysyms::KEY_Left => state.overview_move_selection(-1),
+                                            keysyms::KEY_Right => state.overview_move_selection(1),
+                                            _ => {
+                                                if let Some(c) = printable {
+                                                    state.overview.search.push(c);
+                                                    state.overview_search_changed();
+                                                }
+                                            }
+                                        }
+                                    } else if !pressed && is_enter {
+                                        // Activate on RELEASE, not press: activation leaves the
+                                        // overview, so acting on the press would let THIS key's
+                                        // release (overview now gone, capture guard above false)
+                                        // fall through to the freshly focused client as a bare
+                                        // key-up. On the release we're still in the picker at the
+                                        // guard, so the whole event is intercepted below.
+                                        state.overview_activate_selection();
+                                    }
+                                    // Swallow BOTH press and release so a still-focused client
+                                    // never sees a half key event for a key the overview consumed.
+                                    return FilterResult::Intercept(());
+                                }
+                            }
                         }
                         // Workspace mode SET keys (idempotent): Super+T = Tiling,
                         // Super+M = Mixed, Super+G = Floating. Act on press; swallow the

@@ -23,7 +23,9 @@
 
 use std::time::Duration;
 
+use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::{
+    memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
     render_elements,
     solid::{SolidColorBuffer, SolidColorRenderElement},
     surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement},
@@ -33,7 +35,7 @@ use smithay::backend::renderer::element::{
 use smithay::backend::renderer::{ImportAll, ImportMem, Renderer};
 use smithay::desktop::{layer_map_for_output, Window};
 use smithay::output::Output;
-use smithay::utils::{IsAlive, Logical, Point, Rectangle, Size};
+use smithay::utils::{IsAlive, Logical, Point, Rectangle, Size, Transform};
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 
 use crate::overlay::ease_out_cubic;
@@ -72,6 +74,24 @@ const RING_DROP: [f32; 4] = [0.25, 0.85, 0.45, 1.0];
 const RING_IDLE_DARK: [f32; 4] = [0.32, 0.34, 0.38, 1.0];
 const RING_IDLE_LIGHT: [f32; 4] = [0.58, 0.60, 0.64, 1.0];
 
+// --- type-to-search ------------------------------------------------------------------
+/// Accent ring width around the keyboard-selected search match.
+const SEARCH_RING_W: i32 = 3;
+/// Scrim drawn OVER a window the query doesn't match (dims it out of the way).
+const SEARCH_SCRIM_DARK: [f32; 4] = [0.10, 0.11, 0.13, 0.62];
+const SEARCH_SCRIM_LIGHT: [f32; 4] = [0.82, 0.84, 0.87, 0.62];
+/// The search pill (query readout) background per theme.
+const SEARCH_PILL_DARK: [f32; 4] = [0.09, 0.10, 0.12, 0.92];
+const SEARCH_PILL_LIGHT: [f32; 4] = [0.97, 0.98, 0.99, 0.94];
+/// Pill query text colour per theme.
+const SEARCH_TEXT_DARK: [u8; 3] = [236, 238, 241];
+const SEARCH_TEXT_LIGHT: [u8; 3] = [28, 30, 34];
+/// Pill geometry: nominal width (clamped to the output), height, inner padding, font.
+const SEARCH_PILL_W: i32 = 460;
+const SEARCH_PILL_H: i32 = 44;
+const SEARCH_PILL_PAD: i32 = 16;
+const SEARCH_PILL_FONT: f32 = 20.0;
+
 render_elements! {
     /// Everything an overview frame is made of. Ordered front-to-back by the builder.
     pub OverviewElement<R> where R: ImportAll + ImportMem;
@@ -83,6 +103,8 @@ render_elements! {
     /// An unscaled 1:1 surface: Top/Overlay layer chrome (the bar), and the fading
     /// wallpaper during the entry/exit zoom.
     Layer = WaylandSurfaceRenderElement<R>,
+    /// Rasterized text (the type-to-search query pill).
+    Text = MemoryRenderBufferRenderElement<R>,
 }
 
 // --- state ---------------------------------------------------------------------------
@@ -93,6 +115,12 @@ pub struct OverviewChrome {
     backdrop: SolidColorBuffer,
     rings: Vec<SolidColorBuffer>,
     fills: Vec<SolidColorBuffer>,
+    /// Type-to-search chrome: one scrim per dimmed non-matching window (grown on
+    /// demand), the accent ring behind the selected match, and the query pill's
+    /// background. Persistent so their render-element ids stay stable per frame.
+    search_scrims: Vec<SolidColorBuffer>,
+    search_ring: SolidColorBuffer,
+    search_pill_bg: SolidColorBuffer,
 }
 
 impl Default for OverviewChrome {
@@ -106,6 +134,9 @@ impl Default for OverviewChrome {
             backdrop: SolidColorBuffer::new((0, 0), [0.0; 4]),
             rings: solids(),
             fills: solids(),
+            search_scrims: Vec::new(),
+            search_ring: SolidColorBuffer::new((0, 0), [0.0; 4]),
+            search_pill_bg: SolidColorBuffer::new((0, 0), [0.0; 4]),
         }
     }
 }
@@ -151,6 +182,16 @@ pub struct OverviewMode {
     /// client the whole time, so it must not pop in and play its slide-out during the
     /// exit fade (the "blue squares scrolling up"). Cleared on the next entry.
     pub exit_from_grid: bool,
+    /// Type-to-search query (empty = not searching). While the WINDOW_PICKER owns the
+    /// keyboard, typed characters build this; the exposé filters to windows whose
+    /// title or app_id contains it (case-insensitive). Cleared on leave.
+    pub search: String,
+    /// Index of the keyboard-selected match among the CURRENT matches (reading order);
+    /// clamped when the query changes. Meaningless when `search` is empty.
+    pub search_sel: usize,
+    /// Cached rasterized query pill (the string + text width it was drawn for, plus
+    /// its buffer), so the glyphs re-rasterize only when the query or width changes.
+    pub search_pill: Option<(String, i32, MemoryRenderBuffer)>,
 }
 
 impl Default for OverviewMode {
@@ -163,6 +204,9 @@ impl Default for OverviewMode {
             drag: None,
             app_grid: false,
             exit_from_grid: false,
+            search: String::new(),
+            search_sel: 0,
+            search_pill: None,
         }
     }
 }
@@ -239,6 +283,7 @@ impl TheCore {
             self.set_overview(want_show, animate); // emits StateChanged via stage()
         } else if grid_changed {
             self.overview.drag = None; // the strip just changed owners mid-gesture
+            self.clear_overview_search(); // the grid client owns the keyboard now
             self.queue_redraw();
             self.shared.set_overview(self.overview_stage());
             if let Some(tx) = &self.bus_signal_tx {
@@ -272,6 +317,7 @@ impl TheCore {
         // a 220ms zoom is imperceptible.)
         let raw = self.overview_raw_progress();
         self.overview.drag = None; // a stage change abandons any in-flight drag
+        self.clear_overview_search(); // a fresh entry/leave starts with no query
         self.overview.showing = show;
         if show {
             self.overview.exit_from_grid = false;
@@ -317,6 +363,66 @@ impl TheCore {
             }
         }
         tracing::info!(stage = self.overview_stage(), "overview");
+    }
+
+    /// Reset type-to-search to idle (no query, no selection, drop the cached pill).
+    pub fn clear_overview_search(&mut self) {
+        self.overview.search.clear();
+        self.overview.search_sel = 0;
+        self.overview.search_pill = None;
+    }
+
+    /// Called after the query string changed: the selection snaps back to the first
+    /// (top) result, GNOME-style, and the frame is redrawn.
+    pub fn overview_search_changed(&mut self) {
+        self.overview.search_sel = 0;
+        self.queue_redraw();
+    }
+
+    /// The active-workspace windows matching the current query, in reading order
+    /// (row-major spread order). Empty query yields no navigation set.
+    ///
+    /// Output-INDEPENDENT on purpose: it mirrors `spread_windows`' window set + order
+    /// (Space order, alive, has a location) WITHOUT the per-output geometry, so the
+    /// index into this list always matches the rendered selection even on a multi-output
+    /// setup. The query filters on title/app_id only — never geometry.
+    fn overview_match_windows(&self) -> Vec<Window> {
+        if self.overview.search.is_empty() {
+            return Vec::new();
+        }
+        let query = self.overview.search.to_lowercase();
+        self.space
+            .elements()
+            .filter(|w| w.alive())
+            .filter(|w| self.space.element_location(w).is_some())
+            .filter(|w| window_matches(w, &query))
+            .cloned()
+            .collect()
+    }
+
+    /// Move the search selection by `delta` (wrapping) among the current matches.
+    pub fn overview_move_selection(&mut self, delta: i32) {
+        let n = self.overview_match_windows().len();
+        if n == 0 {
+            return;
+        }
+        self.overview.search_sel = wrap_sel(self.overview.search_sel, delta, n);
+        self.queue_redraw();
+    }
+
+    /// Focus the selected search match and leave the overview. No-op when the query is
+    /// empty or nothing matches. The selection is clamped the same way the renderer
+    /// clamps it, so Enter can't no-op on a stale index while a match is ringed.
+    pub fn overview_activate_selection(&mut self) {
+        let matches = self.overview_match_windows();
+        if matches.is_empty() {
+            return;
+        }
+        let idx = self.overview.search_sel.min(matches.len() - 1);
+        let window = matches[idx].clone();
+        if let Some(id) = crate::layout::window_state(&window).map(|s| s.id as u32) {
+            self.focus_window_by_id(id); // focuses + leaves (which clears the query)
+        }
     }
 }
 
@@ -478,6 +584,53 @@ pub fn spread_windows(
         .zip(cells)
         .map(|((w, scene), cell)| (w, lerp_rect(scene, cell, t)))
         .collect()
+}
+
+/// A window's lowercased search haystack: `"<title> <app_id>"`. Empty for a window
+/// with no toplevel metadata. Read straight from the xdg toplevel state (same source
+/// as the Windows1 snapshot).
+pub fn window_search_text(window: &Window) -> String {
+    let Some(toplevel) = window.toplevel() else {
+        return String::new();
+    };
+    let (title, app_id) =
+        smithay::wayland::compositor::with_states(toplevel.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                .map(|d| {
+                    let g = d.lock().unwrap();
+                    (
+                        g.title.clone().unwrap_or_default(),
+                        g.app_id.clone().unwrap_or_default(),
+                    )
+                })
+                .unwrap_or_default()
+        });
+    format!("{title} {app_id}").to_lowercase()
+}
+
+/// Does `window` match the already-lowercased `query`? An empty query matches
+/// everything (no filter).
+pub fn window_matches(window: &Window, query_lower: &str) -> bool {
+    query_lower.is_empty() || window_search_text(window).contains(query_lower)
+}
+
+/// Wrap `cur + delta` into `0..n` (requires `n > 0`); `cur` is first clamped into
+/// range in case the match set shrank under it. Pure — the search-nav arithmetic.
+fn wrap_sel(cur: usize, delta: i32, n: usize) -> usize {
+    let n = n as i32;
+    let cur = (cur as i32).min(n - 1);
+    (((cur + delta) % n + n) % n) as usize
+}
+
+/// Grow `scrims` so index `idx` exists, then hand back that buffer. Reused slots keep
+/// a stable render-element id across frames (correct damage while the count holds).
+fn ensure_scrim(scrims: &mut Vec<SolidColorBuffer>, idx: usize) -> &mut SolidColorBuffer {
+    while scrims.len() <= idx {
+        scrims.push(SolidColorBuffer::new((0, 0), [0.0; 4]));
+    }
+    &mut scrims[idx]
 }
 
 /// What a click at `pos` lands on, tested against the SETTLED (t = 1) layout — the
@@ -792,6 +945,61 @@ where
         }
     }
 
+    // 1b. The type-to-search pill: the live query, centred near the top of the tile.
+    //     Drawn only while typing (the query is cleared on leave, so it never shows
+    //     during the exit zoom). Sits above the spread but below the bar.
+    if !state.overview.search.is_empty() {
+        let pill_w = SEARCH_PILL_W.min((full.w - 2 * MARGIN).max(1));
+        let px = (full.w - pill_w) / 2;
+        let py = (lay.tile.loc.y + 12).max(MARGIN);
+        let text_w = (pill_w - 2 * SEARCH_PILL_PAD).max(1);
+        // (Re)rasterize the query only when it (or the pill width) actually changed.
+        let query = state.overview.search.clone();
+        let stale =
+            !matches!(&state.overview.search_pill, Some((q, w, _)) if *q == query && *w == text_w);
+        if stale {
+            let rgb = if dark { SEARCH_TEXT_DARK } else { SEARCH_TEXT_LIGHT };
+            let rgba =
+                state
+                    .text_renderer
+                    .rasterize(&query, text_w, SEARCH_PILL_H, SEARCH_PILL_FONT, rgb, false);
+            let buf = MemoryRenderBuffer::from_slice(
+                &rgba,
+                Fourcc::Abgr8888,
+                (text_w, SEARCH_PILL_H),
+                1,
+                Transform::Normal,
+                None,
+            );
+            state.overview.search_pill = Some((query, text_w, buf));
+        }
+        // Text first (front), then its background (behind).
+        if let Some((_, _, buf)) = &state.overview.search_pill {
+            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                Point::<i32, Logical>::from((px + SEARCH_PILL_PAD, py))
+                    .to_physical_precise_round(1.0),
+                buf,
+                Some(alpha),
+                None,
+                None,
+                Kind::Unspecified,
+            ) {
+                out.push(OverviewElement::Text(e));
+            }
+        }
+        let pill_col = if dark { SEARCH_PILL_DARK } else { SEARCH_PILL_LIGHT };
+        let bg = &mut state.overview.chrome.search_pill_bg;
+        bg.update((pill_w, SEARCH_PILL_H), pill_col);
+        out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
+            bg,
+            Point::<i32, Logical>::from((px, py)).to_physical_precise_round(1.0),
+            1.0,
+            alpha,
+            Kind::Unspecified,
+        )));
+    }
+
     // 2. Workspace thumbnails: live content, ringed (ring sits BEHIND the content).
     //    In the APP_GRID stage the grid CLIENT draws the workspace strip (as drop
     //    targets it owns), so the Core cedes it entirely.
@@ -848,12 +1056,58 @@ where
     //    element order, so iterate the back-to-front spread reversed. In APP_GRID the
     //    grid client owns the whole scene; the Core keeps just the backdrop.
     if !state.overview.app_grid {
-        for (w, dest) in spread_windows(state, full, t).into_iter().rev() {
+        let query = state.overview.search.to_lowercase();
+        let searching = !query.is_empty();
+        let spread = spread_windows(state, full, t);
+        // Matches in reading order (spread == row-major window order). The selected
+        // one is ringed in accent; the rest are dimmed by a scrim.
+        let matches: Vec<usize> = spread
+            .iter()
+            .enumerate()
+            .filter(|(_, (w, _))| window_matches(w, &query))
+            .map(|(i, _)| i)
+            .collect();
+        let sel_spread = searching
+            .then(|| matches.get(state.overview.search_sel.min(matches.len().saturating_sub(1))))
+            .flatten()
+            .copied();
+        let scrim = if dark { SEARCH_SCRIM_DARK } else { SEARCH_SCRIM_LIGHT };
+        let mut scrim_slot = 0usize;
+        // Front-to-back element order, so iterate the back-to-front spread reversed.
+        for (i, (w, dest)) in spread.iter().enumerate().rev() {
+            // A non-matching window is dimmed by a scrim drawn IN FRONT of it (pushed
+            // before its surface elements, which are further back).
+            if searching && matches.binary_search(&i).is_err() {
+                let buf = ensure_scrim(&mut state.overview.chrome.search_scrims, scrim_slot);
+                buf.update(dest.size, scrim);
+                out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
+                    buf,
+                    dest.loc.to_physical_precise_round(1.0),
+                    1.0,
+                    alpha,
+                    Kind::Unspecified,
+                )));
+                scrim_slot += 1;
+            }
             let mut elems = Vec::new();
-            window_elements(renderer, &w, (0, 0).into(), 1.0, &mut elems);
+            window_elements(renderer, w, (0, 0).into(), 1.0, &mut elems);
             // The window tree renders at its own origin; wrap_into maps a FULL-scene
             // rect, so hand it a pseudo-full of the window's geometry size.
-            wrap_into(elems, w.geometry().size, dest, &mut out);
+            wrap_into(elems, w.geometry().size, *dest, &mut out);
+            // The selected match's accent ring sits BEHIND its surface (pushed after),
+            // so only the inflated border peeks out around the miniature.
+            if Some(i) == sel_spread {
+                let ring = inflate(*dest, SEARCH_RING_W);
+                let buf = &mut state.overview.chrome.search_ring;
+                buf.update(ring.size, RING_ACTIVE);
+                out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
+                    buf,
+                    ring.loc.to_physical_precise_round(1.0),
+                    1.0,
+                    alpha,
+                    Kind::Unspecified,
+                )));
+            }
         }
     }
 
@@ -1028,6 +1282,20 @@ mod tests {
             assert_eq!(lay.thumbs.len(), WORKSPACE_COUNT);
             let _ = hit(full, (0.0, 0.0).into());
         }
+    }
+
+    #[test]
+    fn wrap_sel_cycles_and_clamps() {
+        // forward wraps past the end, back wraps past the start
+        assert_eq!(wrap_sel(0, 1, 3), 1);
+        assert_eq!(wrap_sel(2, 1, 3), 0);
+        assert_eq!(wrap_sel(0, -1, 3), 2);
+        // a single match: any move stays put
+        assert_eq!(wrap_sel(0, 1, 1), 0);
+        assert_eq!(wrap_sel(0, -1, 1), 0);
+        // a stale selection past the (shrunk) match set is clamped in first
+        assert_eq!(wrap_sel(9, 0, 3), 2);
+        assert_eq!(wrap_sel(9, 1, 3), 0);
     }
 
     #[test]
