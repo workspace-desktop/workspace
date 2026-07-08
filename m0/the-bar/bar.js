@@ -239,6 +239,13 @@ function buildBar(cfg0) {
         }
         setHandleEdge(barCfg.edge);
 
+        // reveal: overview — the GNOME dash. The bar is a NORMAL always-mapped bar; the
+        // Core owns its visibility. A reveal:overview bar carries a `theshell-dash:`
+        // namespace (see surface.js), and the Core maps it into the scene only while the
+        // overview is open and unmaps it otherwise. the-bar deliberately does NOT try to
+        // hide the window itself: set_visible(false) on a mapped wlr-layer-shell toplevel
+        // tears down the surface and drops the WHOLE bar process's Wayland connection
+        // (every bar shares it), and hiding the content only leaves stale pixels behind.
         win.present();
 
         // Re-apply the bar's surface (edge / size / mode / layer / margins) to the LIVE

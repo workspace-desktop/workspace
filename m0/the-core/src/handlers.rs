@@ -472,6 +472,10 @@ impl WlrLayerShellHandler for TheCore {
         }) {
             map.unmap_layer(&layer);
         }
+        // A GNOME-dash we'd stashed (unmapped because the overview was closed) can be
+        // destroyed while stashed — drop it so we never try to re-map a dead surface.
+        self.hidden_dashes
+            .retain(|(_, l)| l.layer_surface() != &surface);
         // Crash-safety: if the destroyed surface was the system modal (the-prompt exited
         // or died before sending MODAL_OFF), drop the role now. Otherwise a crashed prompt
         // would leave `self.modal` pointing at a dead surface and wedge input recovery.
@@ -702,7 +706,16 @@ impl TheCore {
                 layer.layer_surface().send_configure();
             }
         }
+        // A GNOME-dash layer that just committed while it's still mapped: gate it on the
+        // overview. This is how a freshly-mapped dash gets HIDDEN after its first commit
+        // (the map above completes the handshake; then, overview closed, we unmap it).
+        let mapped_dash_committed = map
+            .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+            .is_some_and(|l| crate::state::is_dash_namespace(l.namespace()));
         drop(map);
+        if mapped_dash_committed {
+            self.reconcile_dash_layers();
+        }
 
         // A bar mapping / resizing / changing edge changes the work area (the
         // non-exclusive zone the tiling layout uses). Smithay's `arrange()` repositions

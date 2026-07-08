@@ -56,13 +56,16 @@ export function deriveSurface(bar) {
     // (no reservation, ignores other bars); an explicit int passes through.
     // (config.js already coerced a reserve request on a non-`fill` bar to 'respect'.)
     let exclusiveZone;
-    if (bar.exclusive === 'respect') exclusiveZone = 0;
+    if (bar.reveal === 'overview') exclusiveZone = -1; // dash floats over content, reserves
+    // nothing — the Core maps/unmaps it as the overview opens/closes, so a reserved zone
+    // would reflow every window on each toggle.
+    else if (bar.exclusive === 'respect') exclusiveZone = 0;
     else if (bar.exclusive === 'ignore') exclusiveZone = -1;
     else if (Number.isInteger(bar.exclusive)) exclusiveZone = bar.exclusive;
     else exclusiveZone = 'auto-natural'; // 'auto' → reserve what is actually on screen
 
     return {
-        namespace: `theshell-bar:${bar.id}`,
+        namespace: namespaceFor(bar),
         layer: bar.layer, // 'background'|'bottom'|'top'|'overlay'
         anchors,
         exclusiveZone, // number | 'auto-natural'
@@ -80,8 +83,16 @@ export function deriveSurface(bar) {
 // importable in headless tests).
 export function applyLayerShell(LayerShell, win, bar) {
     LayerShell.init_for_window(win);
-    LayerShell.set_namespace(win, `theshell-bar:${bar.id}`);
+    LayerShell.set_namespace(win, namespaceFor(bar));
     return updateLayerShell(LayerShell, win, bar);
+}
+
+// A reveal:overview bar (the GNOME dash) is tagged with a distinct namespace so the Core
+// can map it into the scene ONLY while the overview is open and unmap it otherwise —
+// the-bar can't hide a layer surface itself without crashing (set_visible(false) tears
+// down the shared Wayland connection). All other bars keep the plain `theshell-bar:` name.
+export function namespaceFor(bar) {
+    return bar.reveal === 'overview' ? `theshell-dash:${bar.id}` : `theshell-bar:${bar.id}`;
 }
 
 // (Re-)push the surface flags onto an ALREADY-initialised window. Safe to call on a live,

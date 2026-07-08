@@ -319,6 +319,8 @@ impl TheCore {
         self.overview.drag = None; // a stage change abandons any in-flight drag
         self.clear_overview_search(); // a fresh entry/leave starts with no query
         self.overview.showing = show;
+        // Map/unmap the GNOME-dash layers to match: shown only while the overview is.
+        self.reconcile_dash_layers();
         if show {
             self.overview.exit_from_grid = false;
         } else {

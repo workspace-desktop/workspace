@@ -18,6 +18,7 @@ use smithay::{
         WindowSurfaceType,
     },
     input::{Seat, SeatState},
+    output::Output,
     reexports::{
         calloop::{
             channel::{channel, Event},
@@ -44,6 +45,12 @@ use smithay::{
         socket::ListeningSocketSource,
     },
 };
+
+/// A GNOME-dash layer surface (a `reveal:overview` bar) — the-bar tags these so the Core
+/// can gate their visibility on the overview. Everything else keeps `theshell-bar:*`.
+pub fn is_dash_namespace(ns: &str) -> bool {
+    ns.starts_with("theshell-dash:")
+}
 
 /// The whole compositor state, owned on the single calloop thread.
 pub struct TheCore {
@@ -166,6 +173,11 @@ pub struct TheCore {
     /// GApplication — the dock button's spawn just activates this resident instance.
     /// Reap-only tracking, like the launcher. See [`Self::spawn_grid`].
     pub grid_children: Vec<std::process::Child>,
+    /// GNOME-dash layer surfaces (`reveal:overview` bars, namespace `theshell-dash:*`)
+    /// that we've UNMAPPED from their output's LayerMap because the overview is closed.
+    /// The client keeps them mapped its side; we stash them here so they can be re-mapped
+    /// (shown) the moment the overview opens. See [`Self::reconcile_dash_layers`].
+    pub hidden_dashes: Vec<(Output, WlrDesktopLayerSurface)>,
     /// The keyboard-interactive layer surface we currently treat as the keyboard-focus
     /// owner (e.g. the launcher), if any. Tracked so focus is only (re)assigned when
     /// the *owning layer* changes, never re-grabbed out from under a focus the user
@@ -368,6 +380,7 @@ impl TheCore {
             launcher_children: Vec::new(),
             shot_children: Vec::new(),
             grid_children: Vec::new(),
+            hidden_dashes: Vec::new(),
             focused_layer: None,
             focus_before_layer: None,
             loop_handle,
@@ -661,6 +674,40 @@ impl TheCore {
             .layer_under(WlrLayer::Overlay, pos - output_geo.loc.to_f64())
             .or_else(|| layers.layer_under(WlrLayer::Top, pos - output_geo.loc.to_f64()))
             .and_then(&layer_surface_under)
+    }
+
+    /// Show/hide GNOME-dash layers (`reveal:overview` bars, `theshell-dash:*`) to match
+    /// the overview: the bar keeps them mapped its side, but WE (un)map them from the
+    /// output's LayerMap so they only draw AND only take input while the overview is
+    /// showing. the-bar can't hide a layer surface itself — `set_visible(false)` on a
+    /// mapped wlr-layer-shell toplevel drops its whole Wayland connection. Idempotent;
+    /// safe to call on every overview toggle and on a dash's commit.
+    pub fn reconcile_dash_layers(&mut self) {
+        if self.overview.showing {
+            // Re-map every stashed dash (a dead surface just errors, harmless).
+            for (output, layer) in std::mem::take(&mut self.hidden_dashes) {
+                let mut map = layer_map_for_output(&output);
+                let _ = map.map_layer(&layer);
+            }
+        } else {
+            // Unmap every currently-mapped dash and stash it for the next open.
+            for output in self.space.outputs().cloned().collect::<Vec<_>>() {
+                let mut map = layer_map_for_output(&output);
+                let dashes: Vec<WlrDesktopLayerSurface> = map
+                    .layers()
+                    .filter(|l| is_dash_namespace(l.namespace()))
+                    .cloned()
+                    .collect();
+                for d in &dashes {
+                    map.unmap_layer(d);
+                }
+                drop(map);
+                for d in dashes {
+                    self.hidden_dashes.push((output.clone(), d));
+                }
+            }
+        }
+        self.queue_redraw();
     }
 
     /// What the POINTER should focus at `pos`: everything normally, chrome only while

@@ -63,11 +63,12 @@ const EDGES = ['top', 'bottom', 'left', 'right'];
 const ALIGNS = ['start', 'center', 'end'];
 const LAYERS = ['background', 'bottom', 'top', 'overlay'];
 const KEYBOARDS = ['none', 'on-demand', 'exclusive'];
-// Visibility / reveal behaviour. Only 'always' acts today; the rest are RESERVED so the
-// model + schema are complete (validated now, implemented later): 'autohide' = hidden
-// off-edge, slides out on mouse hover; 'dodge' = smart-hide under an overlapping or
-// fullscreen window; 'overview' = GNOME-dash style, revealed when the overview opens
-// (needs the overview state machine + a Shell Bus Overview signal — M3).
+// Visibility / reveal behaviour. 'always' and 'overview' act today; 'autohide' /
+// 'dodge' are RESERVED so the model + schema are complete (validated now, implemented
+// later): 'autohide' = hidden off-edge, slides out on mouse hover; 'dodge' = smart-hide
+// under an overlapping or fullscreen window; 'overview' = GNOME-dash style, hidden until
+// the overview opens (bar.js follows Overview1.StateChanged — keep it on layer:top so it
+// renders above the overview backdrop).
 const REVEALS = ['always', 'autohide', 'dodge', 'overview'];
 const SLOTS = ['start', 'center', 'end'];
 

@@ -78,14 +78,14 @@ Resolution per field: explicit value → mode preset → global default.
 
 ### `reveal` (visibility)
 
-Only `always` is implemented today; the rest are **reserved** (validated, no-op for now):
+`always` and `overview` work today; `autohide` / `dodge` are still **reserved** (validated, no-op for now):
 
 - `always` — normal, always visible.
 - `autohide` — hidden off the edge; slides out on mouse hover.
 - `dodge` — smart-hide: hidden when a window overlaps it, or an app is fullscreen.
-- `overview` — GNOME-dash style: revealed when the overview opens (sits behind the desktop until then). Pair with `"layer": "background"`. Needs the overview state machine + a Shell Bus Overview signal (M3).
+- `overview` — GNOME-dash style: hidden until the overview opens, shown while it is. Keep it on `"layer": "top"` (or `"overlay"`) — the overview draws its backdrop **over** the Background/Bottom layers, so a `background` bar would be dimmed and buried behind it (and unclickable). A `top`/`overlay` bar renders above the backdrop and stays interactive. The bar stays a normal always-mapped surface (tagged `theshell-dash:<id>`, floating so it reserves no space); **the Core** maps it into the scene only while the overview is showing and unmaps it otherwise (the-bar can't hide a layer surface itself without crashing). Configure it by right-clicking it from within the overview, where it appears.
 
-A macOS-style dock = `mode:dock` + `edge:bottom`. The GNOME dash = `mode:dock` + `layer:background` + `reveal:overview` + `edge:bottom`.
+A macOS-style dock = `mode:dock` + `edge:bottom`. The GNOME dash = `mode:dock` + `layer:top` + `reveal:overview` + `edge:bottom`.
 
 ## Items
 
