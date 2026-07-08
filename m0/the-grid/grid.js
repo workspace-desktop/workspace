@@ -115,7 +115,8 @@ const FOLDER_MINI = Math.round(ICON * 0.41); // 2x2 folder preview icons, in pro
 // config, same resolution rules as the-wallpaper's imageFor) with rudimentary window
 // minis from Windows1's geometry field. Real thumbnails stay a wlr-screencopy job.
 
-function wallpaperPath() {
+// Parse the `wallpaper` config once per open; null on any error → flat cards.
+function loadWpConfig() {
     try {
         const path =
             GLib.getenv('THESHELL_CONFIG') ||
@@ -123,39 +124,62 @@ function wallpaperPath() {
         const [ok, bytes] = GLib.file_get_contents(path);
         if (!ok) return null;
         const wp = JSON.parse(new TextDecoder().decode(bytes)).wallpaper;
-        if (!wp || typeof wp !== 'object') return null;
-        const pick = (entry) => {
-            if (typeof entry === 'string') return entry;
-            if (entry && typeof entry === 'object') {
-                const v = entry.light || entry.dark;
-                return typeof v === 'string' ? v : null;
-            }
-            return null;
-        };
-        if (wp.source === 'folder') {
-            // Representative image: first file (sorted) in the folder — the strip is
-            // a preview, not a slideshow follower.
-            const dir = pick(wp.folder);
-            if (!dir) return null;
-            const d = Gio.File.new_for_path(dir);
-            const en = d.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
-            const names = [];
-            try {
-                let info;
-                while ((info = en.next_file(null))) {
-                    const n = info.get_name();
-                    if (/[.](png|jpe?g|webp|avif)$/i.test(n)) names.push(n);
-                }
-            } finally {
-                en.close(null); // enumerators hold a kernel fd — never wait for GC
-            }
-            names.sort();
-            return names.length ? GLib.build_filenamev([dir, names[0]]) : null;
-        }
-        return pick(wp.default);
+        return wp && typeof wp === 'object' ? wp : null;
     } catch (e) {
-        return null; // no config / unreadable folder -> flat cards, never a crash
+        return null;
     }
+}
+
+const pickImg = (entry) => {
+    if (typeof entry === 'string') return entry;
+    if (entry && typeof entry === 'object') {
+        const v = entry.light || entry.dark;
+        return typeof v === 'string' ? v : null;
+    }
+    return null;
+};
+
+// A { default, outputs } scope → a path for this monitor: per-output override → default.
+function imgInScope(scope, connector) {
+    if (!scope || typeof scope !== 'object') return null;
+    const outputs = scope.outputs && typeof scope.outputs === 'object' ? scope.outputs : {};
+    return pickImg(connector ? outputs[connector] : null) || pickImg(scope.default);
+}
+
+// The representative image (first sorted file) in a folder, or null — the strip is a
+// preview, not a slideshow follower.
+function folderFirstImage(dir) {
+    if (!dir) return null;
+    try {
+        const en = Gio.File.new_for_path(dir).enumerate_children(
+            'standard::name', Gio.FileQueryInfoFlags.NONE, null);
+        const names = [];
+        try {
+            let info;
+            while ((info = en.next_file(null))) {
+                const n = info.get_name();
+                if (/[.](png|jpe?g|webp|avif|bmp|gif|svg)$/i.test(n)) names.push(n);
+            }
+        } finally {
+            en.close(null); // enumerators hold a kernel fd — never wait for GC
+        }
+        names.sort();
+        return names.length ? GLib.build_filenamev([dir, names[0]]) : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+// The wallpaper path a (monitor, workspace) resolves to — the same precedence as
+// the-wallpaper: per-workspace override → global per-output/default → folder preview.
+// This is why each strip card can show ITS OWN workspace's wallpaper.
+function resolveWallpaperPath(wp, connector, ws) {
+    if (!wp) return null;
+    const wss = wp.workspaces && typeof wp.workspaces === 'object' ? wp.workspaces : {};
+    const wsPath = imgInScope(wss[String(ws)], connector);
+    if (wsPath) return wsPath;
+    if (wp.source === 'folder') return folderFirstImage(pickImg(wp.folder));
+    return imgInScope(wp, connector);
 }
 
 const WindowsProxy = Gio.DBusProxy.makeProxyWrapper(`
@@ -167,9 +191,8 @@ let winList = []; // [{ workspace, geometry: [x,y,w,h] }] — refreshed on show 
 let winProxy = null; // module-level: a block-local proxy would be GC'd with its signal
 // Cached per OPEN (config reads + folder enumeration are sync disk I/O; the wallpaper
 // almost never changes mid-session, and a change lands on the next open).
-let wallFileCached = null;
-let wallTexCached = null; // one shared, card-sized texture — never a full-res decode per card
-let wallTexTried = false;  // decode attempted this open — don't retry a failed/corrupt file per rebuild
+let wpConfigCached = null; // parsed `wallpaper` config for this open
+let wallTexByPath = new Map(); // path -> Gdk.Texture|null, decoded once, shared across cards
 
 // Decode the wallpaper ONCE, downscaled to the card height, shared across all cards.
 // The strip cards are ~96px tall; Gtk.Picture.new_for_filename per card decoded the
@@ -178,12 +201,16 @@ let wallTexTried = false;  // decode attempted this open — don't retry a faile
 // just references it.
 function loadWallTexture(path, targetH) {
     if (!path) return null;
+    if (wallTexByPath.has(path)) return wallTexByPath.get(path); // shared across same-image cards
+    let tex = null;
     try {
         const pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, -1, targetH, true);
-        return Gdk.Texture.new_for_pixbuf(pixbuf);
+        tex = Gdk.Texture.new_for_pixbuf(pixbuf);
     } catch (e) {
-        return null; // unreadable/corrupt image → flat card
+        tex = null; // unreadable/corrupt image → flat card
     }
+    wallTexByPath.set(path, tex);
+    return tex;
 }
 
 function refreshWindows(done) {
@@ -240,9 +267,8 @@ function refreshApps() {
 
 function show(echo = true) {
     if (!win) return;
-    wallFileCached = wallpaperPath(); // one sync read per open, not per rebuild
-    wallTexCached = null; // re-decode once (lazily) against the possibly-changed file
-    wallTexTried = false;
+    wpConfigCached = loadWpConfig(); // one sync config read per open, not per rebuild
+    wallTexByPath.clear(); // re-decode against the (possibly changed) config on this open
     refreshWindows(() => {
         if (visible) rebuildStrip(); // strip only — a full rebuild would stomp folder
         // navigation the user may already be inside (this callback is async)
@@ -700,22 +726,22 @@ app.connect('activate', () => {
         for (let c = strip.get_first_child(); c; c = strip.get_first_child()) strip.remove(c);
         const mon = Gdk.Display.get_default()?.get_monitors()?.get_item(0);
         const mg = mon ? mon.get_geometry() : { width: 1920, height: 1080 };
+        const connector = mon ? mon.get_connector() : null; // per-monitor wallpaper key
         const CARD_H = 96;
         const cardW = Math.max(64, Math.round((CARD_H * mg.width) / Math.max(1, mg.height)));
-        // Decode the wallpaper once at card height, then share the texture across all
-        // four cards (Picture.new_for_paintable just references it).
-        if (wallFileCached && !wallTexTried) {
-            wallTexTried = true; // one attempt per open — a corrupt file must not re-decode each rebuild
-            wallTexCached = loadWallTexture(wallFileCached, CARD_H);
-        }
         for (let i = 0; i < WORKSPACES; i++) {
             const card = new Gtk.Button();
             card.set_size_request(cardW, CARD_H);
             card.set_overflow(Gtk.Overflow.HIDDEN); // clip the wallpaper to the rounded card
             card.set_tooltip_text(`Workspace ${i + 1}`);
             const over = new Gtk.Overlay();
-            if (wallTexCached) {
-                const pic = Gtk.Picture.new_for_paintable(wallTexCached);
+            // Each card shows ITS OWN workspace's wallpaper (per-monitor + per-workspace
+            // resolution). loadWallTexture caches by path, so cards that share an image
+            // decode it just once.
+            const wsPath = resolveWallpaperPath(wpConfigCached, connector, i);
+            const tex = loadWallTexture(wsPath, CARD_H);
+            if (tex) {
+                const pic = Gtk.Picture.new_for_paintable(tex);
                 pic.set_content_fit(Gtk.ContentFit.COVER);
                 pic.set_size_request(cardW, CARD_H);
                 over.set_child(pic);

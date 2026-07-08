@@ -72,19 +72,38 @@ function resolveTheme(wp) {
     return 'light';
 }
 
-// The image path for a monitor + theme: per-output override → default → null. An entry is
-// either a string (same image for both themes) or { light, dark }.
+// One image entry → a path for `theme`. An entry is either a string (same image for
+// both themes) or { light, dark }. `null` for anything else (never hand file_test a
+// non-string).
+function pickThemed(entry, theme) {
+    if (typeof entry === 'string') return entry;
+    if (entry && typeof entry === 'object') {
+        const v = entry[theme] || entry.light || entry.dark;
+        return typeof v === 'string' ? v : null;
+    }
+    return null;
+}
+
+// Resolve a `{ default, outputs }` scope to an image path for a monitor + theme:
+// per-output override → scope default → null.
+function imageInScope(scope, connector, theme) {
+    if (!scope || typeof scope !== 'object') return null;
+    const outputs = scope.outputs && typeof scope.outputs === 'object' ? scope.outputs : {};
+    return pickThemed(connector ? outputs[connector] : null, theme) || pickThemed(scope.default, theme);
+}
+
+// The PER-WORKSPACE image override for a monitor + theme, or null if this workspace has
+// no override (→ fall back to the global source: folder slideshow or global image). The
+// config's `workspaces` is a map keyed by workspace index: { "0": { default, outputs } }.
+function imageForWorkspace(wp, connector, theme, ws) {
+    const wss = wp.workspaces && typeof wp.workspaces === 'object' ? wp.workspaces : {};
+    return imageInScope(wss[String(ws)], connector, theme);
+}
+
+// The image path for a monitor + theme (global scope): per-output override → default →
+// null. (Per-workspace overrides are resolved separately in makeContent.)
 function imageFor(wp, connector, theme) {
-    const pick = (entry) => {
-        if (typeof entry === 'string') return entry;
-        if (entry && typeof entry === 'object') {
-            const v = entry[theme] || entry.light || entry.dark;
-            return typeof v === 'string' ? v : null; // never hand a non-string to file_test
-        }
-        return null;
-    };
-    const outputs = wp.outputs && typeof wp.outputs === 'object' ? wp.outputs : {};
-    return pick(connector ? outputs[connector] : null) || pick(wp.default);
+    return imageInScope(wp, connector, theme);
 }
 
 // Scaling modes → a canonical name. Familiar aliases accepted (zoom/fit/stretch/tiled).
@@ -232,7 +251,10 @@ function makeSlideshow(images, mode, interval, fade) {
     stack.add_child(start.widget);
     stack.set_visible_child(start.widget);
 
-    GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, interval, () => {
+    // Keep the tick id ON the widget so a content swap (per-workspace wallpaper change)
+    // can stop it — otherwise a removed slideshow's timer keeps ticking on a detached
+    // stack forever (a leak that also pins the textures).
+    stack._slideTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, interval, () => {
         idx = (idx + 1) % images.length;
         const next = makeImageWidget(images[idx], mode);
         if (!next) return GLib.SOURCE_CONTINUE; // skip an undecodable image, try the next tick
@@ -253,9 +275,32 @@ function makeSlideshow(images, mode, interval, fade) {
     return stack;
 }
 
-// The content widget for an output: a folder slideshow/random/static, or a single image.
-// Returns null when nothing is available (caller shows the solid color).
-function makeContent(wp, theme, mode, connector) {
+// A stable key for the content a workspace resolves to on a monitor. Two workspaces that
+// share the same (global) wallpaper get the same key, so switching between them skips a
+// rebuild and doesn't restart a running slideshow. Per-workspace overrides key by path.
+function contentKey(wp, theme, connector, ws) {
+    const wsPath = imageForWorkspace(wp, connector, theme, ws);
+    if (wsPath) return `ws:${wsPath}`;
+    if (resolveSource(wp) === 'folder') {
+        return `folder:${resolveFolder(wp, theme)}:${resolveRotation(wp)}`;
+    }
+    return `img:${imageFor(wp, connector, theme) || ''}`;
+}
+
+// The content widget for an output on workspace `ws`: a PER-WORKSPACE image override if
+// set, else the global folder slideshow/random/static or single image. Returns null when
+// nothing is available (caller shows the solid color).
+function makeContent(wp, theme, mode, connector, ws) {
+    // A per-workspace image override wins over the global source — it's always a single
+    // static image for that workspace. A missing file falls through to the global source
+    // rather than blanking the output.
+    const wsPath = imageForWorkspace(wp, connector, theme, ws);
+    if (wsPath) {
+        if (GLib.file_test(wsPath, GLib.FileTest.EXISTS)) {
+            return makeImageWidget(wsPath, mode);
+        }
+        log(`the-wallpaper: workspace ${ws} image not found for '${connector}': ${wsPath}`);
+    }
     if (resolveSource(wp) === 'folder') {
         let images = listImages(resolveFolder(wp, theme));
         if (images.length === 0 && theme === 'dark') {
@@ -302,8 +347,19 @@ function installFallbackCss() {
 }
 
 const app = new Gtk.Application({ application_id: 'org.theshell.Wallpaper' });
+// Each entry: { win, applyWorkspace } — applyWorkspace(ws) swaps that monitor's image.
 const _windows = [];
 let _configMonitor = null;
+
+// Workspaces1: the active workspace drives per-workspace wallpapers. Read the initial
+// value + follow ActiveChanged (same interface the bar/grid use).
+const WorkspacesProxy = Gio.DBusProxy.makeProxyWrapper(`
+<node><interface name="org.theshell.Workspaces1">
+  <property name="ActiveWorkspace" type="u" access="read"/>
+  <signal name="ActiveChanged"><arg type="u"/></signal>
+</interface></node>`);
+let _ws = null;
+let activeWs = 0;
 
 app.connect('activate', () => {
     if (!LayerShell.is_supported()) {
@@ -325,6 +381,19 @@ app.connect('activate', () => {
         log('the-wallpaper: wallpaper config changed; restarting to apply');
         app.quit();
     });
+    // Follow the active workspace so per-workspace wallpapers switch live. Seed from the
+    // property (may be unset until the first signal — 0 is a fine default); on a change,
+    // swap every monitor's image to the new workspace.
+    try {
+        _ws = WorkspacesProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Workspaces');
+        activeWs = _ws.ActiveWorkspace ?? 0;
+        _ws.connectSignal('ActiveChanged', (_p, _s, [id]) => {
+            activeWs = id;
+            for (const w of _windows) w.applyWorkspace(id);
+        });
+    } catch (e) {
+        logError(e, 'the-wallpaper: could not connect to Workspaces1 (per-workspace wallpaper off)');
+    }
     try {
         buildAll();
     } catch (e) {
@@ -340,27 +409,27 @@ function buildAll() {
     const monitors = display ? display.get_monitors() : null;
     const count = monitors ? monitors.get_n_items() : 0;
     if (count === 0) {
-        safeBuildOne(wp, theme, mode, null, 'default');
+        safeBuildOne(wp, theme, mode, null, 'default', activeWs);
         return;
     }
     for (let i = 0; i < count; i++) {
         const monitor = monitors.get_item(i);
         const connector = monitor.get_connector() || `monitor-${i}`;
-        safeBuildOne(wp, theme, mode, monitor, connector);
+        safeBuildOne(wp, theme, mode, monitor, connector, activeWs);
     }
-    log(`the-wallpaper: ${count} monitor(s), theme=${theme}, mode=${mode}`);
+    log(`the-wallpaper: ${count} monitor(s), theme=${theme}, mode=${mode}, workspace=${activeWs}`);
 }
 
 // Build one output, isolating failures so a single bad monitor/config can't abort the rest.
-function safeBuildOne(wp, theme, mode, monitor, connector) {
+function safeBuildOne(wp, theme, mode, monitor, connector, ws) {
     try {
-        buildOne(wp, theme, mode, monitor, connector);
+        buildOne(wp, theme, mode, monitor, connector, ws);
     } catch (e) {
         logError(e, `the-wallpaper: failed to build surface for '${connector}'`);
     }
 }
 
-function buildOne(wp, theme, mode, monitor, connector) {
+function buildOne(wp, theme, mode, monitor, connector, ws) {
     const win = new Gtk.ApplicationWindow({ application: app });
     LayerShell.init_for_window(win);
     LayerShell.set_namespace(win, `theshell-wallpaper:${connector}`);
@@ -373,24 +442,39 @@ function buildOne(wp, theme, mode, monitor, connector) {
 
     // A colored box always backs the surface, so letterbox margins (center/contain) and an
     // undecodable image fall back to the theme color instead of the compositor's black clear.
+    // The wallpaper image rides ABOVE it as an overlay child, so a per-workspace swap can
+    // add the new image on top before removing the old one (no color flash between).
     const base = new Gtk.Box();
     base.add_css_class(theme === 'dark' ? 'wp-dark' : 'wp-light');
-    const content = makeContent(wp, theme, mode, connector);
-    let child = base;
-    if (content) {
-        const overlay = new Gtk.Overlay();
-        overlay.set_child(base);
-        overlay.add_overlay(content);
-        child = overlay;
-    }
-    win.set_child(child);
+    const overlay = new Gtk.Overlay();
+    overlay.set_child(base);
+    win.set_child(overlay);
+
+    let curContent = null;
+    let curKey = null;
+    // Swap this monitor's wallpaper to workspace `wsIdx`, unless it resolves to the same
+    // wallpaper (then keep the current widget so a running slideshow isn't restarted).
+    const applyWorkspace = (wsIdx) => {
+        const key = contentKey(wp, theme, connector, wsIdx);
+        if (key === curKey) return;
+        curKey = key;
+        const next = makeContent(wp, theme, mode, connector, wsIdx);
+        if (next) overlay.add_overlay(next); // on top, BEFORE removing the old → no flash
+        if (curContent) {
+            if (curContent._slideTimer) GLib.source_remove(curContent._slideTimer);
+            overlay.remove_overlay(curContent);
+        }
+        curContent = next; // null → the base color shows through
+    };
+    applyWorkspace(ws);
+
     // Right-click the desktop → a context menu (Edit Wallpaper… launches the settings GUI).
     // Pass the settings path only if it exists, so a missing settings.js greys the item out
     // instead of offering a click that silently fails.
     const settings = GLib.file_test(SETTINGS_PATH, GLib.FileTest.EXISTS) ? SETTINGS_PATH : null;
-    attachDesktopMenu(child, settings, appendBar);
+    attachDesktopMenu(overlay, settings, appendBar);
     win.present();
-    _windows.push(win);
+    _windows.push({ win, applyWorkspace });
 }
 
 // Append a new (empty, opt-in) bar on `edge` to the USER config — the-bar's watcher

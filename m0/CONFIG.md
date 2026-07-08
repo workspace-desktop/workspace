@@ -168,6 +168,30 @@ monitor, behind all windows. Rendered by `the-wallpaper`.
   set → a subtle solid color.
 - `theme: "auto"` follows the GNOME color-scheme (dark/light); set `dark`/`light` to force it.
 
+### Per-workspace wallpaper
+
+Give a workspace its own wallpaper with a `workspaces` map keyed by workspace index
+(`"0"`–`"3"`). Each entry is its own `{ default, outputs }` scope, so you can vary the image
+per **workspace** and per **monitor** at once. `the-wallpaper` follows the active workspace
+and swaps the image live.
+
+```jsonc
+"wallpaper": {
+  "default": "/path/everywhere.jpg",       // used by any workspace with no override
+  "workspaces": {
+    "1": { "default": "/path/ws2.jpg" },                 // workspace 2, all monitors
+    "2": { "outputs": { "DP-1": "/path/ws3-dp1.jpg" } }  // workspace 3, only DP-1
+  }
+}
+```
+
+- Resolution for a `(monitor, workspace)`: `workspaces.<ws>.outputs.<connector>` →
+  `workspaces.<ws>.default` → global `outputs.<connector>` → global `default`.
+- A per-workspace entry is always a **single image** (it overrides even folder/slideshow
+  mode); workspaces with no override keep the global source (folder slideshow or image).
+- Omit `workspaces` entirely for the classic one-wallpaper-everywhere behavior — fully
+  back-compatible. The app-grid workspace thumbnails preview each workspace's resolved image.
+
 ### Folder source (slideshow / random)
 
 Set `"source": "folder"` to draw from a directory of images instead of a fixed file:
