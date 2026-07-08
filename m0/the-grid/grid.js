@@ -447,10 +447,14 @@ app.connect('activate', () => {
     }
     win.add_css_class('theshell-grid');
 
+    // The grid surface fills the whole output (exclusive_zone -1) so its dark backdrop
+    // covers everything, but a top bar (a Top-layer chrome, ~32px) is composited OVER
+    // it — so the workspace strip needs enough top clearance to sit BELOW the bar
+    // instead of being clipped under it (GNOME insets the app grid below the top bar).
     const root = new Gtk.Box({
         orientation: Gtk.Orientation.VERTICAL,
         spacing: 18,
-        margin_top: 24,
+        margin_top: 56,
         margin_bottom: 24,
         margin_start: 48,
         margin_end: 48,
