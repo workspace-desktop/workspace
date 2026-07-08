@@ -313,22 +313,48 @@ export function enable(ctx) {
     // garbage registration is dropped here instead.
     const validPath = (p) => typeof p === 'string' && /^\/([A-Za-z0-9_]+(\/[A-Za-z0-9_]+)*)?$/.test(p);
 
-    // "service" from a registration: ":1.5", "org.foo", ":1.5/Path", or a bare "/Path"
-    // (sender-relative, per the appindicator convention). The service name is taken from
-    // the arg per that convention (not forced to the sender — KDE apps register a
-    // well-known name they own that differs from their unique sender); the PATH is
-    // validated so a malformed one can't reach the bus calls below.
+    // A well-formed D-Bus BUS NAME (g_dbus_is_name rules): unique (":1.42", elements may
+    // start with a digit) or well-known ("org.foo.Bar", elements must not). Passing an
+    // invalid name as the `sender`/`name`/`bus_name` of signal_subscribe / bus_watch_name
+    // / bus.call is what spams the "assertion 'g_dbus_is_name (...)' failed" CRITICALs, so
+    // the service is validated before it can reach any bus call.
+    const UNIQUE_NAME = /^:[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$/;
+    const WELL_KNOWN_NAME = /^[A-Za-z_-][A-Za-z0-9_-]*(\.[A-Za-z_-][A-Za-z0-9_-]*)+$/;
+    const validBusName = (n) =>
+        typeof n === 'string' && n.length > 0 && n.length <= 255 &&
+        (UNIQUE_NAME.test(n) || WELL_KNOWN_NAME.test(n));
+
+    // A registered item, from a Register call OR a watcher's RegisteredStatusNotifierItems.
+    // Formats seen in the wild:
+    //   ":1.5@/org/ayatana/NotificationItem/x"  GNOME's watcher joins service + path with '@'
+    //   "org.foo"                               well-known name, default /StatusNotifierItem
+    //   "org.foo/Path" / ":1.5/Path"            appindicator service/path convention
+    //   "/Path"                                 sender-relative path (service is the caller)
+    // '@' is not legal in a bus name, so splitting on it first is unambiguous. Both the
+    // service (as a bus name) and the path are validated so a malformed registration —
+    // e.g. GNOME's "@"-joined form, which the old '/'-only split mangled into ":1.5@" —
+    // can't reach the bus calls below and flood CRITICALs.
     const resolveRegistration = (arg, sender) => {
         if (typeof arg !== 'string' || !arg) return null;
-        let r;
-        if (arg.startsWith('/')) r = { service: sender, path: arg };
-        else {
+        let service, path;
+        const at = arg.indexOf('@');
+        if (at >= 0) {
+            service = arg.slice(0, at);
+            path = arg.slice(at + 1);
+        } else if (arg.startsWith('/')) {
+            service = sender;
+            path = arg;
+        } else {
             const slash = arg.indexOf('/');
-            r = slash > 0
-                ? { service: arg.slice(0, slash), path: arg.slice(slash) }
-                : { service: arg, path: '/StatusNotifierItem' };
+            if (slash > 0) {
+                service = arg.slice(0, slash);
+                path = arg.slice(slash);
+            } else {
+                service = arg;
+                path = '/StatusNotifierItem';
+            }
         }
-        return r.service && validPath(r.path) ? r : null;
+        return validBusName(service) && validPath(path) ? { service, path } : null;
     };
 
     // --- watcher OR host ------------------------------------------------------------------
