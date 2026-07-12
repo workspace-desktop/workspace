@@ -190,6 +190,38 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
         });
         box.append(addSpacer);
 
+        // Delete the whole bar — a DESTRUCTIVE action, kept apart from Save/Discard and
+        // behind a confirm so a misclick never nukes a bar. Only shown when the caller
+        // supports it (older embeddings pass no `delete`).
+        if (typeof actions.delete === 'function') {
+            const deleteBtn = new Gtk.Button({ label: 'Delete bar…', margin_top: 8 });
+            deleteBtn.add_css_class('destructive-action');
+            deleteBtn.connect('clicked', () => {
+                const confirm = new Gtk.Popover();
+                confirm.add_css_class('theshell-menu');
+                confirm.set_parent(deleteBtn);
+                confirm.set_autohide(true);
+                confirm.connect('closed', () => confirm.unparent());
+                const cbox = new Gtk.Box({
+                    orientation: Gtk.Orientation.VERTICAL, spacing: 8,
+                    margin_top: 8, margin_bottom: 8, margin_start: 8, margin_end: 8,
+                });
+                cbox.append(new Gtk.Label({ label: 'Delete this bar?', xalign: 0 }));
+                const crow = new Gtk.Box({ spacing: 6, homogeneous: true });
+                const cancel = new Gtk.Button({ label: 'Cancel' });
+                const del = new Gtk.Button({ label: 'Delete' });
+                del.add_css_class('destructive-action');
+                cancel.connect('clicked', () => confirm.popdown());
+                del.connect('clicked', () => { confirm.popdown(); doDelete(); });
+                crow.append(cancel);
+                crow.append(del);
+                cbox.append(crow);
+                confirm.set_child(cbox);
+                confirm.popup();
+            });
+            box.append(deleteBtn);
+        }
+
         // Save commits; the left button discards a pending change, or just closes when clean
         // (so there's always a visible way out — the popover doesn't close on click-outside).
         const isDirty = dirty();
@@ -287,6 +319,15 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
         if (actions.commit(pending) === false) return;
         pending = {};
         closeEditor();
+    }
+    function doDelete() {
+        if (typeof actions.delete !== 'function') return;
+        // The bar is going away, so pending edits are moot. A failed delete keeps the
+        // editor open (like a failed Save) so the failure is visible. On success,
+        // actions.delete() synchronously reconciles the bars and destroys this widget
+        // tree, so do not touch the popover or handle afterward.
+        if (actions.delete() === false) return;
+        pending = {};
     }
     function revert() {
         // Clear pending BEFORE the discard: the disk reconcile it triggers re-enters

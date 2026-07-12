@@ -1,0 +1,55 @@
+// GJS regression checks for config persistence (config.js imports gi://GLib).
+// Run: gjs -m m0/the-bar/tests/config.test.gjs
+
+import GLib from 'gi://GLib';
+
+import { deleteBar, loadConfig } from '../config.js';
+
+function assert(condition, message) {
+    if (!condition) throw new Error(message);
+}
+
+const dir = GLib.dir_make_tmp('theshell-config-test-XXXXXX');
+const path = GLib.build_filenamev([dir, 'config.json']);
+const previous = GLib.getenv('THESHELL_CONFIG');
+
+try {
+    GLib.setenv('THESHELL_CONFIG', path, true);
+    const initial = {
+        version: 1,
+        unrelated: { keep: true },
+        bars: [
+            { id: 'top', mode: 'bar', custom: 'preserved' },
+            { id: 'dock', mode: 'dock' },
+        ],
+    };
+    GLib.file_set_contents(path, `${JSON.stringify(initial, null, 2)}\n`);
+
+    assert(deleteBar(path, 'dock'), 'deleting an existing bar should succeed');
+    let [, bytes] = GLib.file_get_contents(path);
+    let raw = JSON.parse(new TextDecoder().decode(bytes));
+    assert(raw.bars.length === 1 && raw.bars[0].id === 'top', 'only the selected bar is removed');
+    assert(raw.bars[0].custom === 'preserved', 'other bar values are preserved');
+    assert(raw.unrelated.keep === true, 'unrelated top-level values are preserved');
+
+    const beforeMissing = new TextDecoder().decode(bytes);
+    assert(!deleteBar(path, 'missing'), 'deleting a missing bar should fail');
+    [, bytes] = GLib.file_get_contents(path);
+    assert(new TextDecoder().decode(bytes) === beforeMissing, 'a missing id must not rewrite the file');
+
+    assert(deleteBar(path, 'top'), 'deleting the final bar should succeed');
+    assert(loadConfig(null).bars.length === 0, 'an explicit empty bars array must remain empty');
+
+    GLib.file_set_contents(path, '{"version":1,"bars":[null]}\n');
+    assert(loadConfig(null).bars.length === 1, 'a non-empty all-invalid array uses the fallback');
+
+    GLib.file_set_contents(path, '{"version":1}\n');
+    assert(loadConfig(null).bars.length === 1, 'a missing bars array uses the fallback');
+} finally {
+    if (previous === null) GLib.unsetenv('THESHELL_CONFIG');
+    else GLib.setenv('THESHELL_CONFIG', previous, true);
+    GLib.unlink(path);
+    GLib.rmdir(dir);
+}
+
+print('config.test.gjs: all assertions passed');

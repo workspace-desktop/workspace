@@ -25,7 +25,7 @@ import LayerShell from 'gi://Gtk4LayerShell';
 import system from 'system';
 
 import { ExtensionHost } from './extensions.js';
-import { loadConfig, resolveConfigPath, ensureUserConfig, writeBarEdit, resolveBar } from './config.js';
+import { loadConfig, resolveConfigPath, ensureUserConfig, writeBarEdit, deleteBar, resolveBar } from './config.js';
 import { applyLayerShell, updateLayerShell } from './surface.js';
 import { attachEditor } from './editor.js';
 import { attachInbar } from './inbar.js';
@@ -368,6 +368,18 @@ function buildBar(cfg0) {
             discard: () => {
                 rawBarCache = null;
                 syncBars();
+            },
+            // Delete this bar from the config. syncBars() then reconciles the running set
+            // and tears this instance down. Returns false (keeping the editor open) if the
+            // write fails, so a failed delete is visible.
+            delete: () => {
+                if (!writeTarget || !deleteBar(writeTarget, barCfg.id)) {
+                    log('the-bar: could not delete bar; not persisted');
+                    return false;
+                }
+                rawBarCache = null;
+                syncBars();
+                return true;
             },
             // Editor palette: every extension this bar knows about (mounted, or on-disk
             // but hidden), so "+ Add extension" can offer auto-mounted ones too.

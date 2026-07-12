@@ -4,9 +4,10 @@
 // supervisor via jq — parses it with zero extra deps). One file describes every Bar; a
 // Bar is ONE layer-shell surface = one edge row. See ../CONFIG.md for the schema.
 //
-// Reliability (this is OS-grade): the session ALWAYS boots. A missing/empty/unparseable
-// config, a too-new version, or a single malformed bar never kills the bar — we drop the
-// bad part with a log and fall back to today's single top bar.
+// Reliability (this is OS-grade): the session ALWAYS boots. A missing/unparseable config,
+// a too-new version, or a malformed bars collection never kills the bar — we drop the bad
+// part with a log and fall back to today's single top bar. An explicit `bars: []` is valid:
+// the editor uses it when the user deliberately deletes their final bar.
 
 import GLib from 'gi://GLib';
 
@@ -132,7 +133,11 @@ export function loadConfig(selfDir) {
         return builtinFallback();
     }
 
-    const rawBars = Array.isArray(raw.bars) ? raw.bars : [];
+    if (!Array.isArray(raw.bars)) {
+        log(`[config] ${path}: bars is not an array; using the built-in default`);
+        return builtinFallback();
+    }
+    const rawBars = raw.bars;
     const seenIds = new Set();
     const bars = [];
     for (const rb of rawBars) {
@@ -145,7 +150,9 @@ export function loadConfig(selfDir) {
         seenIds.add(bar.id);
         bars.push(bar);
     }
-    if (bars.length === 0) {
+    // An explicitly empty array means the user wants no bars. A non-empty array whose
+    // entries all failed validation is corrupt and still gets the boot-safe fallback.
+    if (bars.length === 0 && rawBars.length !== 0) {
         log(`[config] ${path}: no valid bars; using the built-in default`);
         return builtinFallback();
     }
@@ -256,6 +263,28 @@ export function writeBarEdit(path, barId, changes) {
         return GLib.file_set_contents(path, `${JSON.stringify(raw, null, 2)}\n`);
     } catch (e) {
         logError(e, `[config] writeBarEdit failed for '${barId}'`);
+        return false;
+    }
+}
+
+// Remove a bar entirely from the on-disk config (the editor's "Delete bar"). Preserves all
+// other config values. Returns true if the bar was present and the write succeeded.
+export function deleteBar(path, barId) {
+    if (!path || typeof barId !== 'string') return false;
+    try {
+        const [ok, bytes] = GLib.file_get_contents(path);
+        if (!ok) return false;
+        const raw = JSON.parse(new TextDecoder().decode(bytes));
+        if (typeof raw !== 'object' || raw === null || !Array.isArray(raw.bars)) return false;
+        const before = raw.bars.length;
+        raw.bars = raw.bars.filter((b) => !(b && typeof b === 'object' && b.id === barId));
+        if (raw.bars.length === before) {
+            log(`[config] deleteBar: no bar '${barId}' in ${path}`);
+            return false;
+        }
+        return GLib.file_set_contents(path, `${JSON.stringify(raw, null, 2)}\n`);
+    } catch (e) {
+        logError(e, `[config] deleteBar failed for '${barId}'`);
         return false;
     }
 }
