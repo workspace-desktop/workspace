@@ -41,6 +41,15 @@ pub const WORKSPACES_PATH: &str = "/org/theshell/Workspaces";
 pub const OVERVIEW_PATH: &str = "/org/theshell/Overview";
 pub const WINDOWS_PATH: &str = "/org/theshell/Windows";
 
+/// Which trusted system-modal UI the Core should spawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptMode {
+    Confirm,
+    Info,
+    Secret,
+    VisibleInput,
+}
+
 /// Commands the bus thread marshals to the compositor thread.
 #[derive(Debug, Clone)]
 pub enum DbusCmd {
@@ -68,12 +77,27 @@ pub enum DbusCmd {
     /// role). The caller gets no capability; only a UI appears. `reply` carries the user's
     /// decision (`confirm`/`cancel`/`timeout`) back to the awaiting caller — the Core sends
     /// exactly one value (even on a failed spawn, so the caller never hangs).
-    Confirm { title: String, body: String, reply: async_channel::Sender<String> },
+    /// Input modes reply with `SECRET:<base64>` (never plaintext in the Core) or `cancel`;
+    /// confirm mode replies `confirm`/`cancel`/`timeout`.
+    Confirm {
+        title: String,
+        body: String,
+        reply: async_channel::Sender<String>,
+        mode: PromptMode,
+    },
+    /// Cancel the current trusted prompt. Reachable only from the portal's inherited
+    /// capability channel, used for polkit's `CancelAuthentication` contract.
+    CancelPrompt,
     /// The-prompt reported the user's decision over its control channel
     /// (`RESULT <choice> <namespace>`). Routed to the pending [`Confirm`](Self::Confirm)
     /// reply only if `ns` matches the currently-granted modal (so a superseded prompt's
     /// stale decision can't resolve a different prompt's request).
     ModalResult { choice: String, ns: String },
+    /// The-prompt submitted a masked secret (`SECRET <base64> <namespace>`, password mode).
+    /// `secret_b64` stays base64 — the Core RELAYS it to the pending confirm reply as
+    /// `SECRET:<base64>` and never decodes, logs, or persists the plaintext. Token-matched
+    /// like [`ModalResult`](Self::ModalResult).
+    ModalSecret { secret_b64: String, ns: String },
     /// A prompt's control channel closed (its process exited). Sent by the serve thread on
     /// EOF, AFTER any `RESULT` it read (same thread → in-order), carrying the prompt's token.
     /// The Core resolves the still-pending confirm to `cancel` only if the token still
@@ -287,7 +311,12 @@ impl Core1 {
         // task (not the compositor thread) until the modal resolves.
         let (reply, rx) = async_channel::bounded(1);
         self.cmd_tx
-            .send(DbusCmd::Confirm { title: title.to_string(), body: body.to_string(), reply })
+            .send(DbusCmd::Confirm {
+                title: title.to_string(),
+                body: body.to_string(),
+                reply,
+                mode: PromptMode::Confirm,
+            })
             .map_err(to_fdo)?;
         // Sender dropped without a value (Core torn down) → treat as cancel.
         Ok(rx.recv().await.unwrap_or_else(|_| "cancel".to_string()))

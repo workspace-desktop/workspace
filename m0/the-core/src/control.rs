@@ -38,7 +38,7 @@ use std::os::unix::net::UnixStream;
 
 use calloop::channel::Sender;
 
-use crate::bus::DbusCmd;
+use crate::bus::{DbusCmd, PromptMode};
 use crate::screenshot::path_for;
 
 /// A request line is bounded: a valid one is short (a kind, a few ints, a bare name).
@@ -115,37 +115,79 @@ fn handle(line: &str, cmd_tx: &Sender<DbusCmd>, channel: Channel) -> String {
     let args: Vec<&str> = it.collect();
 
     let permitted = match channel {
-        Channel::Modal => matches!(kind, "MODAL" | "MODAL_OFF" | "RESULT"),
+        Channel::Modal => matches!(kind, "MODAL" | "MODAL_OFF" | "RESULT" | "SECRET"),
         Channel::Screenshot => matches!(kind, "FULL" | "AREA" | "WINDOW"),
-        Channel::Portal => matches!(kind, "CONFIRM" | "FULL" | "AREA" | "WINDOW"),
+        Channel::Portal => matches!(
+            kind,
+            "CONFIRM" | "INFO" | "AUTH" | "AUTH_ECHO" | "FULL" | "AREA" | "WINDOW"
+        ),
     };
     if !permitted {
         return format!("ERR '{kind}' not permitted on this channel");
     }
 
-    // `CONFIRM <base64 title> <base64 body>` — the-portal asks for a consent decision. Unlike
-    // the fire-and-forget verbs, this BLOCKS the serve thread until the user decides, then
-    // replies `OK <choice>` (confirm/cancel/timeout). It reuses the same modal machinery as
-    // the session-bus Confirm: one `DbusCmd::Confirm` whose reply we wait on here.
-    if kind == "CONFIRM" {
+    // `CONFIRM <b64 title> <b64 body>` (consent) / `AUTH <b64 title> <b64 body>` (polkit
+    // password) — the-portal raises the modal and BLOCKS the serve thread until the user
+    // responds. CONFIRM replies `OK <choice>` (confirm/cancel/timeout); AUTH replies
+    // `OK SECRET:<base64>` (the typed secret) or `OK cancel`. Both reuse one
+    // `DbusCmd::Confirm` whose reply we wait on here; `password` selects the entry variant.
+    if matches!(kind, "CONFIRM" | "INFO" | "AUTH" | "AUTH_ECHO") {
         let [t, b] = args[..] else {
-            return "ERR CONFIRM expects base64 title and body".into();
+            return format!("ERR {kind} expects base64 title and body");
         };
         let (Ok(title), Ok(body)) = (b64_decode(t), b64_decode(b)) else {
-            return "ERR CONFIRM title/body must be valid base64 UTF-8".into();
+            return format!("ERR {kind} title/body must be valid base64 UTF-8");
         };
-        tracing::info!("control: CONFIRM received on portal channel; requesting consent modal");
+        let mode = match kind {
+            "AUTH" => PromptMode::Secret,
+            "AUTH_ECHO" => PromptMode::VisibleInput,
+            "INFO" => PromptMode::Info,
+            _ => PromptMode::Confirm,
+        };
+        tracing::info!(?mode, "control: modal requested on portal channel");
         let (reply, reply_rx) = async_channel::bounded(1);
-        if cmd_tx.send(DbusCmd::Confirm { title, body, reply }).is_err() {
+        if cmd_tx.send(DbusCmd::Confirm { title, body, reply, mode }).is_err() {
             return "ERR compositor gone".into();
         }
-        // Park until the compositor delivers the decision (sender dropped → cancel). This is
-        // bounded, not indefinite: the-prompt always reports within its safety timeout
-        // (THESHELL_PROMPT_TIMEOUT, default 120s), and if it dies first the serve thread's
-        // `PromptGone` resolves the pending confirm to cancel.
-        let choice = reply_rx.recv_blocking().unwrap_or_else(|_| "cancel".to_string());
-        tracing::info!(%choice, "control: consent decided");
-        return format!("OK {choice}");
+        // Bounded by the-prompt's safety timeout (THESHELL_PROMPT_TIMEOUT, default 120s) +
+        // PromptGone (a crash → cancel), never indefinite.
+        let outcome = reply_rx.recv_blocking().unwrap_or_else(|_| "cancel".to_string());
+        // NEVER log an auth outcome — it may carry the secret. Log only that it resolved.
+        if matches!(mode, PromptMode::Secret | PromptMode::VisibleInput) {
+            tracing::info!(provided = outcome != "cancel", "control: auth secret collected");
+        } else {
+            tracing::info!(choice = %outcome, "control: consent decided");
+        }
+        return format!("OK {outcome}");
+    }
+
+    // `SECRET <namespace> [<base64 secret>]` — the-prompt submits a password-mode secret. The
+    // secret stays base64 (never decoded/logged here); we only validate framing and relay it,
+    // token-tagged, to the awaiting AUTH caller. The secret is LAST and OPTIONAL: an empty
+    // password base64-encodes to nothing and its trailing field collapses under whitespace
+    // framing, so an absent field means an EMPTY secret — PAM decides if that's acceptable.
+    if kind == "SECRET" {
+        let (ns, secret_b64) = match args[..] {
+            [ns] => (ns, ""),
+            [ns, s] => (ns, s),
+            _ => return "ERR SECRET expects a namespace and an optional base64 secret".into(),
+        };
+        if !valid_name(ns) {
+            return "ERR SECRET namespace must be a bare token".into();
+        }
+        let b64_ok = secret_b64
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'='));
+        if !b64_ok {
+            return "ERR SECRET secret must be base64".into();
+        }
+        return match cmd_tx.send(DbusCmd::ModalSecret {
+            secret_b64: secret_b64.to_string(),
+            ns: ns.to_string(),
+        }) {
+            Ok(()) => "OK".into(),
+            Err(_) => "ERR compositor gone".into(),
+        };
     }
 
     // `RESULT <choice> <namespace>` — the-prompt reports the user's decision
@@ -241,6 +283,33 @@ fn handle(line: &str, cmd_tx: &Sender<DbusCmd>, channel: Channel) -> String {
     format!("OK {}", path.display())
 }
 
+/// Start a portal authentication prompt without blocking the portal control reader.
+/// The reader must remain available for `CANCEL_AUTH` while the modal is visible.
+fn begin_portal_auth(
+    line: &str,
+    cmd_tx: &Sender<DbusCmd>,
+) -> Result<async_channel::Receiver<String>, String> {
+    let mut it = line.split_whitespace();
+    let kind = it.next().unwrap_or_default();
+    let args: Vec<_> = it.collect();
+    let [t, b] = args[..] else {
+        return Err(format!("ERR {kind} expects base64 title and body"));
+    };
+    let (Ok(title), Ok(body)) = (b64_decode(t), b64_decode(b)) else {
+        return Err(format!("ERR {kind} title/body must be valid base64 UTF-8"));
+    };
+    let mode = match kind {
+        "AUTH_ECHO" => PromptMode::VisibleInput,
+        "INFO" => PromptMode::Info,
+        _ => PromptMode::Secret,
+    };
+    let (reply, rx) = async_channel::bounded(1);
+    cmd_tx
+        .send(DbusCmd::Confirm { title, body, reply, mode })
+        .map_err(|_| "ERR compositor gone".to_string())?;
+    Ok(rx)
+}
+
 /// Serve the control protocol on `stream` (the core's end of the spawn-time socketpair)
 /// on a dedicated thread. The thread owns the connection and exits on EOF/error — when
 /// the peer (the-shot) exits, the socket closes and the thread ends, so there is nothing
@@ -272,6 +341,7 @@ pub fn serve(
             };
             let mut reader = BufReader::new(stream);
             let mut buf = Vec::new();
+            let auth_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             loop {
                 match read_line_capped(&mut reader, &mut buf) {
                     Ok(0) => break, // EOF
@@ -282,10 +352,74 @@ pub fn serve(
                     }
                 }
                 let line = String::from_utf8_lossy(&buf);
-                let reply = handle(line.trim_end_matches('\r'), &cmd_tx, channel);
+                let line = line.trim_end_matches('\r');
+
+                // Polkit cancellation can arrive while the original AUTH request is waiting
+                // for the secure modal. It deliberately has no separate wire reply: cancelling
+                // the Core prompt resolves the original AUTH with `OK cancel`.
+                if channel == Channel::Portal && line == "CANCEL_AUTH" {
+                    if auth_pending.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = cmd_tx.send(DbusCmd::CancelPrompt);
+                    }
+                    continue;
+                }
+
+                // AUTH is the one request whose reply is written by a waiter thread, leaving
+                // this reader free to receive CANCEL_AUTH. The portal serializes all ordinary
+                // requests, so no other reply can interleave while AUTH is pending.
+                let kind = line.split_whitespace().next().unwrap_or_default();
+                if channel == Channel::Portal && matches!(kind, "AUTH" | "AUTH_ECHO" | "INFO") {
+                    if auth_pending.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        if writeln!(writer, "ERR authentication prompt already pending").is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    match begin_portal_auth(line, &cmd_tx) {
+                        Ok(rx) => {
+                            let Ok(mut auth_writer) = writer.try_clone() else {
+                                auth_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+                                let _ = cmd_tx.send(DbusCmd::CancelPrompt);
+                                break;
+                            };
+                            let pending = auth_pending.clone();
+                            let spawned = std::thread::Builder::new()
+                                .name("the-core-auth-reply".into())
+                                .spawn(move || {
+                                    let outcome = rx
+                                        .recv_blocking()
+                                        .unwrap_or_else(|_| "cancel".to_string());
+                                    // Never log `outcome`: it may contain the base64 secret.
+                                    pending.store(false, std::sync::atomic::Ordering::SeqCst);
+                                    let _ = writeln!(auth_writer, "OK {outcome}");
+                                });
+                            if spawned.is_err() {
+                                auth_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+                                let _ = cmd_tx.send(DbusCmd::CancelPrompt);
+                                if writeln!(writer, "ERR cannot wait for authentication").is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(reply) => {
+                            auth_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+                            if writeln!(writer, "{reply}").is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let reply = handle(line, &cmd_tx, channel);
                 if writeln!(writer, "{reply}").is_err() {
                     break;
                 }
+            }
+            if channel == Channel::Portal
+                && auth_pending.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                let _ = cmd_tx.send(DbusCmd::CancelPrompt);
             }
             // Connection closed (peer exited): tell the Core, so a still-pending confirm for
             // this prompt resolves to `cancel`. Enqueued after any RESULT this thread read.
@@ -300,9 +434,13 @@ pub fn serve(
 
 #[cfg(test)]
 mod tests {
-    use super::{handle, valid_name, Channel};
-    use crate::bus::DbusCmd;
-    use calloop::channel::channel;
+    use super::{handle, serve, valid_name, Channel};
+    use crate::bus::{DbusCmd, PromptMode};
+    use calloop::channel::{channel, Event};
+    use calloop::EventLoop;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
 
     #[test]
     fn channels_are_scoped_to_their_component() {
@@ -327,5 +465,64 @@ mod tests {
         assert!(!valid_name("with space")); // would break line framing
         assert!(!valid_name("tab\tname"));
         assert!(!valid_name("nl\nname"));
+    }
+
+    #[test]
+    fn portal_auth_cancel_resolves_the_original_request() {
+        struct Driver {
+            pending: Option<async_channel::Sender<String>>,
+            mode: Option<PromptMode>,
+            cancelled: bool,
+        }
+
+        let (tx, rx) = channel::<DbusCmd>();
+        let (core, mut client) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        serve(core, tx, Channel::Portal, None);
+
+        let mut event_loop: EventLoop<Driver> = EventLoop::try_new().unwrap();
+        event_loop
+            .handle()
+            .insert_source(rx, |event, _, driver| {
+                if let Event::Msg(cmd) = event {
+                    match cmd {
+                        DbusCmd::Confirm { reply, mode, .. } => {
+                            driver.pending = Some(reply);
+                            driver.mode = Some(mode);
+                        }
+                        DbusCmd::CancelPrompt => {
+                            driver.cancelled = true;
+                            if let Some(reply) = driver.pending.take() {
+                                let _ = reply.try_send("cancel".into());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .unwrap();
+        let mut driver = Driver { pending: None, mode: None, cancelled: false };
+
+        writeln!(client, "AUTH VGl0bGU= UGFzc3dvcmQ=").unwrap();
+        for _ in 0..20 {
+            event_loop.dispatch(Some(Duration::from_millis(10)), &mut driver).unwrap();
+            if driver.pending.is_some() {
+                break;
+            }
+        }
+        assert_eq!(driver.mode, Some(PromptMode::Secret));
+
+        writeln!(client, "CANCEL_AUTH").unwrap();
+        for _ in 0..20 {
+            event_loop.dispatch(Some(Duration::from_millis(10)), &mut driver).unwrap();
+            if driver.cancelled {
+                break;
+            }
+        }
+        assert!(driver.cancelled);
+
+        let mut reply = String::new();
+        BufReader::new(client).read_line(&mut reply).unwrap();
+        assert_eq!(reply, "OK cancel\n");
     }
 }

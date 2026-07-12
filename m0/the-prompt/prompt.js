@@ -27,6 +27,10 @@ const LayerShell = await import('gi://Gtk4LayerShell')
 
 const TITLE = GLib.getenv('THESHELL_PROMPT_TITLE') || 'Confirm';
 const BODY = GLib.getenv('THESHELL_PROMPT_BODY') || 'Are you sure?';
+// 'confirm' (Cancel/Confirm), 'info' (Dismiss), 'password' (masked PAM response), or
+// 'text' (PAM echo-on response). Input leaves only over the private control fd.
+const requestedMode = GLib.getenv('THESHELL_PROMPT_MODE');
+const MODE = ['info', 'password', 'text'].includes(requestedMode) ? requestedMode : 'confirm';
 
 // ---- private control channel (same fd-passing as the-shot) ----------------------------
 // The Core hands us a SECRET, per-spawn layer-surface namespace over this fd as its first
@@ -92,6 +96,23 @@ function finish(choice) {
         controlSend(`MODAL_OFF ${modalNs}`);
     }
     print(`the-prompt: ${choice}`);
+    if (win) win.set_visible(false);
+    app.quit();
+}
+
+// Input mode: hand the response to the Core over the private fd as `SECRET <base64>`, then
+// release the grab and go. The response is base64'd (framing-safe) and NEVER printed,
+// logged, or put in argv/env — the control fd is its only exit.
+function submitSecret(text) {
+    if (decided) return;
+    decided = true;
+    if (modalNs) {
+        // namespace first, secret last: an empty password base64-encodes to nothing and its
+        // trailing field vanishes under whitespace framing, which the Core reads as empty.
+        controlSend(`SECRET ${modalNs} ${GLib.base64_encode(new TextEncoder().encode(text || ''))}`);
+        controlSend(`MODAL_OFF ${modalNs}`);
+    }
+    print('the-prompt: secret submitted');
     if (win) win.set_visible(false);
     app.quit();
 }
@@ -172,16 +193,42 @@ app.connect('activate', () => {
     title.add_css_class('prompt-title');
     const body = new Gtk.Label({ label: BODY, xalign: 0, wrap: true, max_width_chars: 44 });
     body.add_css_class('prompt-body');
-    const buttons = new Gtk.Box({ spacing: 10, halign: Gtk.Align.END, homogeneous: true, margin_top: 6 });
-    const cancel = new Gtk.Button({ label: 'Cancel' });
-    const confirm = new Gtk.Button({ label: 'Confirm' });
-    confirm.add_css_class('suggested-action');
-    cancel.connect('clicked', () => finish('cancel'));
-    confirm.connect('clicked', () => finish('confirm'));
-    buttons.append(cancel);
-    buttons.append(confirm);
     card.append(title);
     card.append(body);
+
+    // PAM input modes add an entry; echo-off uses PasswordEntry and echo-on uses Entry.
+    // Neither appears in fire-and-forget confirm mode.
+    let inputEntry = null;
+    const buttons = new Gtk.Box({ spacing: 10, halign: Gtk.Align.END, homogeneous: true, margin_top: 6 });
+    const cancel = new Gtk.Button({ label: 'Cancel' });
+    cancel.connect('clicked', () => finish('cancel'));
+    if (MODE === 'password' || MODE === 'text') {
+        inputEntry = MODE === 'password'
+            ? new Gtk.PasswordEntry({ show_peek_icon: true, hexpand: true, margin_top: 4 })
+            : new Gtk.Entry({ hexpand: true, margin_top: 4 });
+        inputEntry.set_property('placeholder-text', MODE === 'password' ? 'Password' : 'Response');
+        // 512 Unicode characters remain below the control protocol's 4096-byte line cap
+        // even at four UTF-8 bytes per character plus base64 expansion.
+        inputEntry.set_property('max-length', 512);
+        inputEntry.connect('activate', () => submitSecret(inputEntry.get_text()));
+        card.append(inputEntry);
+        const authBtn = new Gtk.Button({ label: 'Authenticate' });
+        authBtn.add_css_class('suggested-action');
+        authBtn.connect('clicked', () => submitSecret(inputEntry.get_text()));
+        buttons.append(cancel);
+        buttons.append(authBtn);
+    } else if (MODE === 'info') {
+        const dismiss = new Gtk.Button({ label: 'Dismiss' });
+        dismiss.add_css_class('suggested-action');
+        dismiss.connect('clicked', () => finish('confirm'));
+        buttons.append(dismiss);
+    } else {
+        const confirm = new Gtk.Button({ label: 'Confirm' });
+        confirm.add_css_class('suggested-action');
+        confirm.connect('clicked', () => finish('confirm'));
+        buttons.append(cancel);
+        buttons.append(confirm);
+    }
     card.append(buttons);
 
     const overlay = new Gtk.Overlay();
@@ -189,14 +236,19 @@ app.connect('activate', () => {
     overlay.add_overlay(card);
     win.set_child(overlay);
 
-    // Esc cancels, Enter confirms.
+    // Esc always cancels. Enter confirms (confirm mode) or submits the secret (password mode,
+    // though the entry's own `activate` usually fires first).
     const keys = new Gtk.EventControllerKey();
     keys.connect('key-pressed', (_c, keyval) => {
         if (keyval === Gdk.KEY_Escape) return finish('cancel'), true;
-        if (keyval === Gdk.KEY_Return || keyval === Gdk.KEY_KP_Enter) return finish('confirm'), true;
+        if (keyval === Gdk.KEY_Return || keyval === Gdk.KEY_KP_Enter) {
+            if (MODE === 'password' || MODE === 'text') return submitSecret(inputEntry.get_text()), true;
+            return finish('confirm'), true;
+        }
         return false;
     });
     win.add_controller(keys);
+    if (inputEntry) inputEntry.grab_focus();
 
     // Claim the modal role AFTER the surface maps, so the Core can find it by namespace.
     win.connect('realize', () => {
@@ -207,7 +259,10 @@ app.connect('activate', () => {
             // Core STRIPS THESHELL_PROMPT_AUTO from our env unless it was itself launched with
             // THESHELL_DEV_PROMPT_AUTO — an ambient value can never reach us in production.
             const auto = GLib.getenv('THESHELL_PROMPT_AUTO');
-            if (auto === 'confirm' || auto === 'cancel') {
+            if ((MODE === 'password' || MODE === 'text') && auto && auto.startsWith('secret:')) {
+                const s = auto.slice(7);
+                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => (submitSecret(s), GLib.SOURCE_REMOVE));
+            } else if (auto === 'confirm' || auto === 'cancel') {
                 GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => (finish(auto), GLib.SOURCE_REMOVE));
             }
             return GLib.SOURCE_REMOVE;

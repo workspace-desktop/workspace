@@ -16,6 +16,8 @@
 
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import Polkit from 'gi://Polkit';
+import PolkitAgent from 'gi://PolkitAgent';
 
 const BUS_NAME = 'org.freedesktop.impl.portal.desktop.theshell';
 const OBJECT_PATH = '/org/freedesktop/portal/desktop';
@@ -64,8 +66,11 @@ function readLine() {
         });
     });
 }
-function controlRequest(line) {
+function controlRequest(line, beforeSend = null) {
     const run = async () => {
+        // A queued authentication may have been cancelled while an earlier portal
+        // transaction was still using the connection. Skip it before it reaches Core.
+        if (beforeSend && beforeSend() === false) return 'OK cancel';
         controlOut.write_all(new TextEncoder().encode(`${line}\n`), null);
         return readLine(); // "OK <...>" | "ERR <reason>"
     };
@@ -75,6 +80,14 @@ function controlRequest(line) {
 }
 
 const b64 = (s) => GLib.base64_encode(new TextEncoder().encode(s));
+
+// Keep title+body comfortably under Core's 4096-byte request-line cap after base64.
+function capUtf8(value, maxBytes) {
+    const chars = Array.from(String(value || '')).slice(0, maxBytes);
+    const encoder = new TextEncoder();
+    while (chars.length && encoder.encode(chars.join('')).length > maxBytes) chars.pop();
+    return chars.join('');
+}
 
 // ---- the Screenshot impl interface -----------------------------------------------------
 const ScreenshotIface = `
@@ -237,6 +250,269 @@ const impl = {
     },
 };
 
+// ---- polkit AuthenticationAgent (S3) ---------------------------------------------------
+// polkit prompts on the SAME un-spoofable secure modal. We register on the system bus and
+// drive the supported PolkitAgent.Session abstraction, which owns the privileged helper/PAM
+// transport and notifies polkitd on success. We never see a privilege token; responses are
+// relayed straight from the modal to libpolkit-agent and never logged.
+const AGENT_PATH = '/org/theshell/PolkitAgent';
+const AgentIface = `
+<node>
+  <interface name="org.freedesktop.PolicyKit1.AuthenticationAgent">
+    <method name="BeginAuthentication">
+      <arg type="s" name="action_id" direction="in"/>
+      <arg type="s" name="message" direction="in"/>
+      <arg type="s" name="icon_name" direction="in"/>
+      <arg type="a{ss}" name="details" direction="in"/>
+      <arg type="s" name="cookie" direction="in"/>
+      <arg type="a(sa{sv})" name="identities" direction="in"/>
+    </method>
+    <method name="CancelAuthentication"><arg type="s" name="cookie" direction="in"/></method>
+  </interface>
+</node>`;
+
+// One live PolkitAgent.Session per authority cookie. The library owns the privileged helper
+// transport (including newer helper sockets), PAM escaping, and conversation framing.
+const inFlight = new Map();
+let agentObj = null; // keep the exported system-bus object alive
+
+function cancelControlPrompt() {
+    try {
+        // No standalone reply: the Core resolves the outstanding AUTH request as `OK cancel`.
+        controlOut.write_all(new TextEncoder().encode('CANCEL_AUTH\n'), null);
+    } catch (e) {
+        logError(e, 'the-portal: could not cancel the secure prompt');
+    }
+}
+
+async function requestInput(record, title, prompt, echoOn) {
+    try {
+        const kind = echoOn ? 'AUTH_ECHO' : 'AUTH';
+        const safeTitle = capUtf8(title, 256);
+        const safePrompt = capUtf8(prompt, 2200);
+        const reply = await controlRequest(
+            `${kind} ${b64(safeTitle)} ${b64(safePrompt)}`,
+            () => {
+                if (record.cancelled) return false;
+                record.modalPending = true;
+                return true;
+            },
+        );
+        if (record.cancelled) return null;
+        const m = /^OK SECRET:(.*)$/.exec(reply.trim());
+        if (!m) return null;
+        return new TextDecoder().decode(GLib.base64_decode(m[1]));
+    } finally {
+        record.modalPending = false;
+    }
+}
+
+async function showAuthenticationFailure(record, title, messages) {
+    const body = messages.length ? messages.join('\n\n') : 'Authentication failed.';
+    // Let the response prompt finish MODAL_OFF + process teardown before asking Core for
+    // the informational follow-up; the Core intentionally permits only one modal at a time.
+    await new Promise((resolve) => {
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
+            resolve();
+            return GLib.SOURCE_REMOVE;
+        });
+    });
+    try {
+        await controlRequest(
+            `INFO ${b64(capUtf8(title, 256))} ${b64(capUtf8(body, 2200))}`,
+            () => {
+                if (record.cancelled) return false;
+                record.modalPending = true;
+                return true;
+            },
+        );
+    } finally {
+        record.modalPending = false;
+    }
+}
+
+// Choose whom to authenticate as: prefer the current user (auth_self), else the first
+// resolvable unix-user identity (auth_admin). Polkit performs NSS resolution itself.
+function pickIdentity(identities) {
+    const myName = GLib.get_user_name();
+    let fallback = null;
+    for (const [kind, dict] of identities) {
+        if (kind !== 'unix-user' || !dict.uid) continue;
+        const uid = dict.uid.deep_unpack();
+        const identity = Polkit.UnixUser.new(uid);
+        if (identity.get_name() === myName) return identity;
+        if (!fallback && identity.get_name()) fallback = identity;
+    }
+    return fallback;
+}
+
+function runAuthSession(identity, cookie, title) {
+    return new Promise((resolve) => {
+        const session = PolkitAgent.Session.new(identity, cookie);
+        const record = {
+            session,
+            cancelled: false,
+            userCancelled: false,
+            modalPending: false,
+            promptPending: false,
+            sessionCompleted: false,
+            error: null,
+            messages: [],
+        };
+        inFlight.set(cookie, record);
+
+        const remember = (text) => {
+            if (!text) return;
+            record.messages.push(text.slice(0, 512));
+            if (record.messages.length > 4) record.messages.shift();
+        };
+        session.connect('show-info', (_session, text) => remember(text));
+        session.connect('show-error', (_session, text) => remember(text));
+        session.connect('request', (_session, request, echoOn) => {
+            if (record.cancelled || record.promptPending) {
+                session.cancel();
+                return;
+            }
+            record.promptPending = true;
+            const body = [...record.messages, request].filter(Boolean).join('\n\n');
+            record.messages.length = 0;
+            requestInput(record, title, body, echoOn)
+                .then((response) => {
+                    if (record.cancelled) return;
+                    if (response === null) {
+                        record.userCancelled = true;
+                        session.cancel();
+                    } else {
+                        session.response(response); // plaintext goes only to libpolkit-agent
+                    }
+                })
+                .catch((e) => {
+                    record.error = e;
+                    session.cancel();
+                })
+                .finally(() => {
+                    record.promptPending = false;
+                });
+        });
+        session.connect('completed', (_session, gainedAuthorization) => {
+            record.sessionCompleted = true;
+            resolve({
+                gainedAuthorization,
+                cancelled: record.cancelled || record.userCancelled,
+                error: record.error,
+                messages: [...record.messages],
+                record,
+            });
+        });
+        session.initiate();
+    });
+}
+
+const agentImpl = {
+    async BeginAuthenticationAsync(params, invocation) {
+        const [, message, , , cookie, identities] = params;
+        const identity = pickIdentity(identities);
+        if (!identity) {
+            invocation.return_dbus_error('org.freedesktop.PolicyKit1.Error.Failed', 'no usable identity');
+            return;
+        }
+        const title = message && message.length ? message : 'Authentication required';
+        if (inFlight.size !== 0) {
+            invocation.return_dbus_error(
+                'org.freedesktop.PolicyKit1.Error.Failed',
+                'another authentication is already active',
+            );
+            return;
+        }
+        let started = false;
+        try {
+            started = true;
+            const result = await runAuthSession(identity, cookie, title);
+            if (result.error) throw result.error;
+            if (result.cancelled) {
+                invocation.return_dbus_error('org.freedesktop.PolicyKit1.Error.Cancelled', 'authentication cancelled');
+                return;
+            }
+            if (!result.gainedAuthorization) {
+                await showAuthenticationFailure(result.record, 'Authentication failed', result.messages);
+                if (result.record.cancelled) {
+                    invocation.return_dbus_error('org.freedesktop.PolicyKit1.Error.Cancelled', 'authentication cancelled');
+                    return;
+                }
+            }
+            // Completion means the conversation ended; the session itself has already told
+            // polkitd whether authorization was gained. Failed credentials are not a D-Bus
+            // transport error, matching PolkitAgentSession's contract.
+            invocation.return_value(new GLib.Variant('()', []));
+        } catch (e) {
+            logError(e, 'the-portal: polkit BeginAuthentication failed');
+            invocation.return_dbus_error('org.freedesktop.PolicyKit1.Error.Failed', 'internal error');
+        } finally {
+            if (started) inFlight.delete(cookie);
+        }
+    },
+    CancelAuthentication(cookie) {
+        const record = inFlight.get(cookie);
+        if (!record) return;
+        record.cancelled = true;
+        if (record.modalPending) cancelControlPrompt();
+        if (!record.sessionCompleted) record.session.cancel();
+    },
+};
+
+// The unix-session subject this agent serves (env, else logind by pid).
+function currentSessionId(bus) {
+    const env = GLib.getenv('XDG_SESSION_ID');
+    if (env) return env;
+    try {
+        const [ok, stat] = GLib.file_get_contents('/proc/self/stat');
+        const pid = ok ? parseInt(new TextDecoder().decode(stat).split(' ')[0], 10) : 0;
+        const r = bus.call_sync('org.freedesktop.login1', '/org/freedesktop/login1',
+            'org.freedesktop.login1.Manager', 'GetSessionByPID', new GLib.Variant('(u)', [pid]),
+            null, Gio.DBusCallFlags.NONE, -1, null);
+        const sessionPath = r.deep_unpack()[0];
+        const p = bus.call_sync('org.freedesktop.login1', sessionPath,
+            'org.freedesktop.DBus.Properties', 'Get',
+            new GLib.Variant('(ss)', ['org.freedesktop.login1.Session', 'Id']),
+            null, Gio.DBusCallFlags.NONE, -1, null);
+        return p.deep_unpack()[0].deep_unpack();
+    } catch (e) {
+        logError(e, 'the-portal: could not resolve the session id');
+        return null;
+    }
+}
+
+function setupPolkitAgent() {
+    // Only become the session's polkit agent in an ACTUAL theshell session. Otherwise a
+    // dev/portal smoke on a foreign desktop (e.g. a nested Core under a GNOME login) could
+    // register our agent for that session and hijack its real polkit prompts.
+    const desktop = (GLib.getenv('XDG_CURRENT_DESKTOP') || '')
+        .split(':')
+        .map((name) => name.trim().toLowerCase());
+    if (!desktop.includes('workspace') && !desktop.includes('theshell')) {
+        log('the-portal: not a theshell session; skipping polkit agent registration');
+        return;
+    }
+    const bus = Gio.DBus.system;
+    const sid = currentSessionId(bus);
+    if (!sid) {
+        logError(new Error('no session id'), 'the-portal: polkit agent NOT registered');
+        return;
+    }
+    try {
+        agentObj = Gio.DBusExportedObject.wrapJSObject(AgentIface, agentImpl);
+        agentObj.export(bus, AGENT_PATH);
+        const subject = ['unix-session', { 'session-id': new GLib.Variant('s', sid) }];
+        bus.call_sync('org.freedesktop.PolicyKit1', '/org/freedesktop/PolicyKit1/Authority',
+            'org.freedesktop.PolicyKit1.Authority', 'RegisterAuthenticationAgent',
+            new GLib.Variant('((sa{sv})ss)', [subject, GLib.get_language_names()[0] || 'C', AGENT_PATH]),
+            null, Gio.DBusCallFlags.NONE, -1, null);
+        log(`the-portal: registered polkit authentication agent for session ${sid}`);
+    } catch (e) {
+        logError(e, 'the-portal: RegisterAuthenticationAgent failed');
+    }
+}
+
 const loop = new GLib.MainLoop(null, false);
 
 if (!initControl()) {
@@ -272,5 +548,9 @@ Gio.bus_own_name(
         loop.quit();
     },
 );
+
+// The polkit agent is independent of the session-bus portal name (it lives on the system
+// bus), so register it directly — the control fd is already up.
+setupPolkitAgent();
 
 loop.run();

@@ -442,11 +442,15 @@ impl TheCore {
                         DbusCmd::OverviewToggle => data.state.toggle_overview(),
                         DbusCmd::OpenScreenshotUI => data.state.spawn_shot_ui(),
                         DbusCmd::SetModal { ns, grant } => data.state.set_modal(ns, grant),
-                        DbusCmd::Confirm { title, body, reply } => {
-                            data.state.spawn_prompt_ui(&title, &body, reply)
+                        DbusCmd::Confirm { title, body, reply, mode } => {
+                            data.state.spawn_prompt_ui(&title, &body, reply, mode)
                         }
+                        DbusCmd::CancelPrompt => data.state.cancel_prompt(),
                         DbusCmd::ModalResult { choice, ns } => {
                             data.state.deliver_modal_result(choice, ns)
+                        }
+                        DbusCmd::ModalSecret { secret_b64, ns } => {
+                            data.state.deliver_modal_secret(secret_b64, ns)
                         }
                         DbusCmd::PromptGone(token) => data.state.prompt_gone(token),
                         DbusCmd::OverviewSet { state, animate } => {
@@ -866,6 +870,29 @@ impl TheCore {
             "cancel".to_string()
         };
         let _ = reply.try_send(answer);
+    }
+
+    /// Route a password-mode secret (`SECRET <base64> <ns>`) to the awaiting AUTH caller.
+    /// Same token + `modal_claimed` gate as [`deliver_modal_result`]. The secret is RELAYED
+    /// AS BASE64 (`SECRET:<base64>`) and is never decoded, logged, or otherwise inspected
+    /// here — the Core only forwards it from the trusted modal to the trusted caller.
+    pub fn deliver_modal_secret(&mut self, secret_b64: String, ns: String) {
+        match &self.pending_confirm {
+            Some((_, expected)) if *expected == ns => {}
+            Some(_) => {
+                tracing::warn!("modal SECRET token does not match the pending confirm; ignoring");
+                return;
+            }
+            None => return,
+        }
+        let (reply, _) = self.pending_confirm.take().expect("checked Some above");
+        if !self.modal_claimed {
+            // A prompt that never held the un-spoofable modal can't submit a trusted secret.
+            tracing::warn!("SECRET from a prompt that never held the modal; denying");
+            let _ = reply.try_send("cancel".to_string());
+            return;
+        }
+        let _ = reply.try_send(format!("SECRET:{secret_b64}"));
     }
 
     /// Live, MAPPED layer surfaces whose namespace equals `ns`, across every output. The
@@ -1319,6 +1346,7 @@ impl TheCore {
         title: &str,
         body: &str,
         reply: async_channel::Sender<String>,
+        mode: crate::bus::PromptMode,
     ) {
         // One system modal at a time. The role is claimed ASYNCHRONOUSLY (the child sends
         // `MODAL` back over the socket), so gating on `self.modal`/`pending_modal` alone
@@ -1379,6 +1407,21 @@ impl TheCore {
         command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
         command.env("THESHELL_PROMPT_TITLE", title);
         command.env("THESHELL_PROMPT_BODY", body);
+        // Set the mode explicitly — never inherit it from the compositor's ambient env.
+        match mode {
+            crate::bus::PromptMode::Confirm => {
+                command.env_remove("THESHELL_PROMPT_MODE");
+            }
+            crate::bus::PromptMode::Info => {
+                command.env("THESHELL_PROMPT_MODE", "info");
+            }
+            crate::bus::PromptMode::Secret => {
+                command.env("THESHELL_PROMPT_MODE", "password");
+            }
+            crate::bus::PromptMode::VisibleInput => {
+                command.env("THESHELL_PROMPT_MODE", "text");
+            }
+        }
         // the-prompt's THESHELL_PROMPT_AUTO test hook auto-DECIDES the modal, which would
         // bypass consent. Never let it ride in from the ambient environment: strip it unless
         // the Core itself was started with THESHELL_DEV_PROMPT_AUTO (a deliberate dev opt-in
@@ -1441,6 +1484,19 @@ impl TheCore {
                 let _ = reply.try_send("cancel".to_string());
             }
         }
+    }
+
+    /// Cancel the one active/pending trusted prompt and resolve its caller immediately.
+    /// The portal reaches this only through its inherited capability fd.
+    pub fn cancel_prompt(&mut self) {
+        if let Some((reply, _)) = self.pending_confirm.take() {
+            let _ = reply.try_send("cancel".to_string());
+        }
+        if let Some(mut child) = self.prompt_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.clear_modal_state();
     }
 
     pub fn spawn_shot_ui(&mut self) {
