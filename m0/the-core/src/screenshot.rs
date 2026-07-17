@@ -187,8 +187,9 @@ fn write_png(bytes: &[u8], size: Size<i32, BufferCoord>, path: &Path) {
     // ONE dedicated writer thread with a small bounded queue: a bus peer flooding
     // Screenshot can neither spawn unbounded threads nor pile up frame-sized buffers —
     // excess requests drop with a warn (each holds a full RGBA frame).
-    static WRITER: std::sync::OnceLock<std::sync::mpsc::SyncSender<(Vec<u8>, usize, usize, PathBuf)>> =
-        std::sync::OnceLock::new();
+    type WriteRequest = (Vec<u8>, usize, usize, PathBuf);
+    type Writer = std::sync::mpsc::SyncSender<WriteRequest>;
+    static WRITER: std::sync::OnceLock<Writer> = std::sync::OnceLock::new();
     let tx = WRITER.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize, usize, PathBuf)>(2);
         let spawned = std::thread::Builder::new()

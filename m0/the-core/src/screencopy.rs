@@ -1,6 +1,9 @@
-//! `zwlr_screencopy_v1` — client-facing screen capture (grim, screenshot/screencast
-//! portals). smithay 0.7 ships no handler, so the manager global and its dispatch live
-//! here, built on the same offscreen render as the PNG screenshot
+//! Dormant `zwlr_screencopy_v1` implementation. The global is intentionally not advertised:
+//! the protocol has no consent mechanism, so exposing it to every Wayland client would bypass
+//! the portal and permit capture flooding on the compositor thread. Once global filtering can
+//! bind it only to a portal-authorized client, this dispatch can provide the capture path.
+//! Smithay 0.7 ships no handler, so the manager and dispatch live here, built on the same
+//! offscreen render as the PNG screenshot
 //! ([`crate::screenshot::capture_offscreen`]).
 //!
 //! Flow: a client binds the manager and calls `capture_output` (optionally a region); we

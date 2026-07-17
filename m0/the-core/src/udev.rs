@@ -97,7 +97,17 @@ pub struct SurfaceData {
     pub compositor: GbmDrmCompositor,
     pub output: Output,
     pub pending: bool,
-    _global: GlobalId,
+    global: GlobalId,
+}
+
+/// Place newly discovered outputs immediately to the right of all existing outputs.
+fn rightmost_output_edge(outputs: &[(i32, i32)]) -> i32 {
+    outputs
+        .iter()
+        .map(|(x, width)| x.saturating_add(*width))
+        .max()
+        .unwrap_or(0)
+        .max(0)
 }
 
 /// Bring up the TTY backend and insert its event sources into the shared event loop.
@@ -331,6 +341,13 @@ fn build_surfaces(
     path: &std::path::Path,
 ) -> HashMap<crtc::Handle, SurfaceData> {
     let mut surfaces = HashMap::new();
+    let existing: Vec<(i32, i32)> = state
+        .space
+        .outputs()
+        .filter_map(|output| state.space.output_geometry(output))
+        .map(|geometry| (geometry.loc.x, geometry.size.w))
+        .collect();
+    let mut next_x = rightmost_output_edge(&existing);
     let res = match drm.resource_handles() {
         Ok(r) => r,
         Err(e) => {
@@ -386,8 +403,8 @@ fn build_surfaces(
             }
         };
 
-        // A smithay Output describing this monitor, mapped into the Space at the origin
-        // (single-output for now; multi-output layout is a later concern).
+        // A smithay Output describing this monitor. Outputs use a deterministic horizontal
+        // layout until a configurable monitor-layout policy lands.
         let (w, h) = mode.size();
         // Real physical size (mm) from the connector's EDID when present, so DPI-aware
         // clients compute density correctly instead of dividing by 0×0. (Output SCALE
@@ -408,9 +425,10 @@ fn build_surfaces(
         // interlace / 59.94-style rates), more accurate than vrefresh()*1000.
         let output_mode = OutputMode::from(mode);
         let global = output.create_global::<TheCore>(&state.display_handle);
-        output.change_current_state(Some(output_mode), None, None, Some((0, 0).into()));
+        let output_location = (next_x, 0);
+        output.change_current_state(Some(output_mode), None, None, Some(output_location.into()));
         output.set_preferred(output_mode);
-        state.space.map_output(&output, (0, 0));
+        state.space.map_output(&output, output_location);
 
         let allocator = GbmAllocator::new(
             gbm.clone(),
@@ -432,6 +450,7 @@ fn build_surfaces(
             Err(e) => {
                 tracing::warn!(error = %e, "udev: DrmCompositor::new failed");
                 state.space.unmap_output(&output);
+                state.display_handle.remove_global::<TheCore>(global);
                 continue;
             }
         };
@@ -444,9 +463,10 @@ fn build_surfaces(
                 compositor,
                 output,
                 pending: false,
-                _global: global,
+                global,
             },
         );
+        next_x = next_x.saturating_add(w as i32);
     }
     surfaces
 }
@@ -638,8 +658,9 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     };
     if let Some(backend) = udev.backends.remove(&node) {
         loop_handle.remove(backend.drm_token);
-        for surface in backend.surfaces.values() {
+        for (_, surface) in backend.surfaces {
             state_unmap(&mut state.space, &surface.output);
+            state.display_handle.remove_global::<TheCore>(surface.global);
         }
         if udev.primary_gpu == Some(node) {
             udev.primary_gpu = None;
@@ -651,4 +672,17 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
 /// Helper to unmap an output (kept separate so `device_removed`'s borrows stay simple).
 fn state_unmap(space: &mut smithay::desktop::Space<smithay::desktop::Window>, output: &Output) {
     space.unmap_output(output);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rightmost_output_edge;
+
+    #[test]
+    fn output_layout_starts_after_the_rightmost_edge() {
+        assert_eq!(rightmost_output_edge(&[]), 0);
+        assert_eq!(rightmost_output_edge(&[(0, 1920), (1920, 2560)]), 4480);
+        assert_eq!(rightmost_output_edge(&[(-1280, 1280), (0, 1920)]), 1920);
+        assert_eq!(rightmost_output_edge(&[(-1920, 1280)]), 0);
+    }
 }

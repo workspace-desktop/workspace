@@ -289,15 +289,16 @@ impl TheCore {
         let compositor_state = CompositorState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
-        // Abgr8888 (in addition to the always-present Argb/Xrgb) so a screencopy client can
-        // allocate a buffer matching the GL read-back and we blit it without a swizzle.
+        // Keep Abgr8888 available for the dormant, future portal-authorized screencopy
+        // path so it can accept the GL read-back without a swizzle.
         let shm_state = ShmState::new::<Self>(
             &dh,
             vec![smithay::reexports::wayland_server::protocol::wl_shm::Format::Abgr8888],
         );
-        // zwlr_screencopy_manager_v1 (grim / screencast). smithay has no wrapper, so the
-        // global + its dispatch live in `crate::screencopy`.
-        dh.create_global::<Self, crate::screencopy::ScreencopyManager, ()>(3, ());
+        // Do not advertise zwlr_screencopy globally: every Wayland client could otherwise
+        // bypass portal consent and repeatedly force synchronous full-scene readbacks on the
+        // compositor thread. Keep the implementation dormant until client authorization is
+        // tied to the portal's inherited capability.
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let mut seat_state = SeatState::new();
         let data_device_state = DataDeviceState::new::<Self>(&dh);
