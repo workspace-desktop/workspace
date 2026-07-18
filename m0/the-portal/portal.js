@@ -207,13 +207,93 @@ function waitForFile(path, tries) {
     });
 }
 
+// Resolve a D-Bus sender (unique name) to its host PID via the daemon.
+function senderPid(sender) {
+    try {
+        const reply = Gio.DBus.session.call_sync(
+            'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+            'GetConnectionUnixProcessID', new GLib.Variant('(s)', [sender]), null,
+            Gio.DBusCallFlags.NONE, -1, null);
+        return reply.deep_unpack()[0];
+    } catch (e) {
+        return null;
+    }
+}
+
+// [device, inode] of a file — identity a renamed copy cannot fake (unlike a basename).
+function fileIdentity(path) {
+    try {
+        const info = Gio.File.new_for_path(path)
+            .query_info('unix::device,unix::inode', Gio.FileQueryInfoFlags.NONE, null);
+        return [info.get_attribute_uint32('unix::device'), info.get_attribute_uint64('unix::inode')];
+    } catch (e) {
+        return null;
+    }
+}
+
+// Candidate locations of the REAL xdg-desktop-portal frontend binary (distro variance).
+// On an exotic layout none matches: the frontend then displays by its exe name instead
+// of the app_id — degraded, but never spoofable.
+const FRONTEND_BIN_IDS = [
+    '/usr/libexec/xdg-desktop-portal',
+    '/usr/lib/xdg-desktop-portal',
+    '/usr/bin/xdg-desktop-portal',
+    '/usr/local/bin/xdg-desktop-portal',
+].map(fileIdentity).filter(Boolean);
+
+// The caller-supplied app_id lands on the TRUSTED consent modal, so trust it only when
+// the sender is the real xdg-desktop-portal frontend (which validates caller identity,
+// especially for sandboxed apps). "Real" = it currently owns org.freedesktop.portal.Desktop
+// AND its /proc/<pid>/exe is the system binary by device+inode — a renamed copy of an
+// attacker-controlled binary passes neither check robustly.
+function isTrustedFrontend(sender) {
+    const pid = senderPid(sender);
+    if (!pid || pid !== senderPid('org.freedesktop.portal.Desktop')) return false;
+    const id = fileIdentity(`/proc/${pid}/exe`);
+    return !!id && FRONTEND_BIN_IDS.some(([d, i]) => d === id[0] && i === id[1]);
+}
+
+// Display name for a DIRECT caller (not routed through the frontend): NONE — an
+// unsandboxed process controls its own binary's name (copy it to "firefox" and the
+// basename lies), so the trusted modal shows FIXED untrusted wording. The real exe
+// goes to the log for forensics, never to the prompt.
+function pidExeName(pid) {
+    try {
+        return GLib.path_get_basename(GLib.file_read_link(`/proc/${pid}/exe`));
+    } catch (e) {
+        return null;
+    }
+}
+
+// Attacker-controlled strings must not forge or obscure log records: JSON.stringify
+// quotes + escapes controls, and bidi/zero-width format chars are neutralized.
+function escapeLogField(value) {
+    return JSON.stringify(value ?? '?')
+        .replace(/[\u200b-\u200f\u2028-\u2029\u202a-\u202e\u2066-\u2069]/g, '?');
+}
+
 const impl = {
     // GJS calls `<Method>Async(params, invocation)` for async completion — we return the
     // result only after the user has decided and (maybe) the capture has landed.
     async ScreenshotAsync(params, invocation) {
         // GJS hands async D-Bus methods the parameters already unpacked into an array:
         // [handle(o), app_id(s), parent_window(s), options(a{sv})].
-        const who = sanitizeAppId(params[1]);
+        //
+        // The app_id goes on the TRUSTED consent modal, so it must be trustworthy.
+        // Routed through xdg-desktop-portal it arrives validated (the front portal
+        // resolves the real app identity for sandboxed callers). Any OTHER caller
+        // reached this impl directly and self-declared its app_id — display the
+        // sender's VERIFIED process identity instead.
+        const sender = invocation.get_sender();
+        const routed = sender ? isTrustedFrontend(sender) : false;
+        // Trusted wording only for frontend-routed requests (the frontend validates
+        // the caller's identity). A direct caller gets fixed untrusted wording — no
+        // attacker-chosen string ever reaches the consent modal.
+        const who = routed ? sanitizeAppId(params[1]) : 'An unverified application';
+        if (!routed) {
+            const exe = escapeLogField(pidExeName(senderPid(sender)));
+            log(`the-portal: direct Screenshot caller (exe=${exe}); consent prompt shows fixed untrusted wording`);
+        }
         const body = `${who} wants to take a screenshot of the whole screen.`;
         try {
             log(`the-portal: Screenshot request from "${who}"; asking consent`);

@@ -70,7 +70,15 @@ const WorkspacesProxy = Gio.DBusProxy.makeProxyWrapper(WorkspacesIface);
 
 const app = new Gtk.Application({ application_id: 'org.theshell.Bar' });
 
+// GTK's 'activate' fires on EVERY org.gtk.Application.Activate D-Bus call — which any
+// session-bus peer can make (and every `gjs bar.js` relaunch does). Re-running the body
+// below would leak every bar window and stack duplicate config/theme monitors + D-Bus
+// proxies (a remote resource-exhaustion): build once, ever.
+let _started = false;
+
 app.connect('activate', () => {
+    if (_started) return;
+
     // Fail fast if the compositor doesn't speak wlr-layer-shell.
     if (!LayerShell.is_supported()) {
         printerr('the-bar: FATAL — compositor does not support wlr-layer-shell');
@@ -431,6 +439,10 @@ function buildBar(cfg0) {
 
     syncBars();
     watchConfig(() => syncBars());
+
+    // Mark started only after a SUCCESSFUL startup: if anything above throws, the
+    // next 'activate' must be allowed to retry rather than stay permanently stuck.
+    _started = true;
 });
 
 // Size request for a free bar: width×height (0 = natural on that axis), but the CROSS-axis
