@@ -234,6 +234,14 @@ impl XdgShellHandler for TheCore {
             else {
                 return;
             };
+            // Tiled windows resize via GUTTERS, not an xdg edge-drag: the grab's
+            // final configure would bypass the layout, leaving the window stuck at
+            // its drag size inside its tile (the tile rect never changes, so the
+            // layout diff never re-configures it back). Same gate as
+            // start_window_resize (the Super+right-drag path).
+            if !self.window_floats(&window) {
+                return;
+            }
             let Some(initial_window_location) = self.space.element_location(&window) else {
                 return;
             };

@@ -316,6 +316,19 @@ pub fn init_winit(
                             &mut state.tab_chrome,
                             1.0,
                         ));
+                        // A throttled icon decode must be retried on a LATER frame —
+                        // the loop is demand-driven, so without arming a redraw the
+                        // tab would keep its stale/absent icon indefinitely.
+                        if let Some(at) = state.tab_chrome.icon_retry_at() {
+                            let wait = at
+                                .saturating_duration_since(std::time::Instant::now())
+                                .max(Duration::from_millis(1));
+                            let timer = smithay::reexports::calloop::timer::Timer::from_duration(wait);
+                            let _ = state.loop_handle.insert_source(timer, |_, _, data| {
+                                data.state.queue_redraw();
+                                smithay::reexports::calloop::timer::TimeoutAction::Drop
+                            });
+                        }
                         overlays.extend(crate::overlay::tab_bar_elements::<GlesRenderer>(
                             &tab_bars,
                             &mut state.tab_buffers,

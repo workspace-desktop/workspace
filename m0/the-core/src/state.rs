@@ -248,6 +248,12 @@ pub struct TheCore {
     /// The resident the-portal process (consent portal / polkit-agent host), spawned once at
     /// startup with a `Channel::Portal` control fd. Killed on Drop.
     pub portal_child: Option<std::process::Child>,
+    /// Crash-loop guard for the portal respawn path (see [`Self::reap_launchers`]).
+    pub portal_guard: RespawnGuard,
+    /// Same for the pre-warmed app grid.
+    pub grid_guard: RespawnGuard,
+    /// Coalesce window for `OpenScreenshotUI` triggers (see [`Self::spawn_shot_ui`]).
+    pub last_shot_spawn: Option<std::time::Instant>,
 
     /// Whether the current prompt lifecycle has ever held the modal role. Distinguishes a
     /// prompt that is still IN-FLIGHT (spawned, not yet claimed — a second confirm must be
@@ -276,6 +282,75 @@ pub struct TheCore {
     pub popups: PopupManager,
 
     pub seat: Seat<Self>,
+}
+
+/// Crash-loop guard for resident components (the-portal, the pre-warmed grid).
+/// A child that dies within [`RespawnGuard::MIN_UPTIME`] counts as a "fast
+/// crash"; consecutive fast crashes back off exponentially (2/4/8/16s, capped)
+/// and after [`RespawnGuard::MAX_FAST_CRASHES`] the component is abandoned for
+/// the session — a persistently crashing child must not be fork+exec'd at ~1Hz
+/// forever (each spawn blocks the compositor thread, and for the portal it
+/// re-publishes privileged D-Bus names every time).
+#[derive(Default)]
+pub struct RespawnGuard {
+    consecutive_fast: u32,
+    spawned_at: Option<std::time::Instant>,
+    not_before: Option<std::time::Instant>,
+    gave_up: bool,
+}
+
+impl RespawnGuard {
+    const MIN_UPTIME: std::time::Duration = std::time::Duration::from_secs(5);
+    const MAX_FAST_CRASHES: u32 = 5;
+    const BACKOFF_CAP: std::time::Duration = std::time::Duration::from_secs(16);
+
+    /// Record a spawn (for uptime measurement on the next exit).
+    fn note_spawn(&mut self) {
+        self.spawned_at = Some(std::time::Instant::now());
+    }
+
+    /// Record an observed exit: classify fast/slow, set the backoff (or give up).
+    fn note_exit(&mut self) {
+        let fast = self
+            .spawned_at
+            .is_some_and(|t| t.elapsed() < Self::MIN_UPTIME);
+        self.consecutive_fast = if fast { self.consecutive_fast + 1 } else { 0 };
+        if self.consecutive_fast >= Self::MAX_FAST_CRASHES {
+            if !self.gave_up {
+                tracing::error!(
+                    "resident component crash-looping ({} fast crashes); \
+                     not respawning it again this session",
+                    self.consecutive_fast
+                );
+            }
+            self.gave_up = true;
+            return;
+        }
+        let secs = if self.consecutive_fast == 0 {
+            0
+        } else {
+            1u64 << self.consecutive_fast.min(4)
+        };
+        let delay = std::time::Duration::from_secs(secs).min(Self::BACKOFF_CAP);
+        self.not_before = Some(std::time::Instant::now() + delay);
+    }
+
+    fn gave_up(&self) -> bool {
+        self.gave_up
+    }
+
+    /// Still inside the MIN_UPTIME classification window of the last spawn — a
+    /// crash now would be "fast", so the reaper should keep watching promptly.
+    fn monitoring(&self) -> bool {
+        self.spawned_at
+            .is_some_and(|t| t.elapsed() < Self::MIN_UPTIME)
+    }
+
+    /// Time until a respawn is allowed, or `None` if one is allowed now.
+    fn wait_remaining(&self) -> Option<std::time::Duration> {
+        self.not_before
+            .and_then(|t| t.checked_duration_since(std::time::Instant::now()))
+    }
 }
 
 impl TheCore {
@@ -399,6 +474,9 @@ impl TheCore {
             prompt_child: None,
             modal_claimed: false,
             portal_child: None,
+            portal_guard: RespawnGuard::default(),
+            grid_guard: RespawnGuard::default(),
+            last_shot_spawn: None,
             socket_name,
             compositor_state,
             xdg_shell_state,
@@ -1240,14 +1318,42 @@ impl TheCore {
         match command.spawn() {
             Ok(child) => {
                 self.grid_children.push(child);
-                let timer = Timer::from_duration(Duration::from_millis(800));
-                let _ = self.loop_handle.insert_source(timer, |_, _, data| {
-                    data.state.reap_launchers();
-                    TimeoutAction::Drop
-                });
+                self.grid_guard.note_spawn();
+                self.arm_reap_watch();
             }
             Err(e) => tracing::warn!(?script, error = %e, "failed to spawn the app grid"),
         }
+    }
+
+    /// Arm the post-spawn reap timer, re-arming itself while any guarded resident
+    /// (portal, grid) is still inside its MIN_UPTIME classification window — a fast
+    /// crash is then OBSERVED within ~800ms of the real exit, so the crash-loop
+    /// guard classifies uptime at death, not at whenever the next unrelated spawn
+    /// happens to reap.
+    /// Arm the post-spawn reap timer, re-arming itself while any guarded resident
+    /// (portal, grid) is still inside its MIN_UPTIME classification window — a fast
+    /// crash is then OBSERVED within ~800ms of the real exit, so the crash-loop
+    /// guard classifies uptime at death, not at whenever the next unrelated spawn
+    /// happens to reap.
+    fn arm_reap_watch(&mut self) {
+        self.arm_reap_watch_in(Duration::from_millis(800));
+    }
+
+    fn arm_reap_watch_in(&mut self, delay: Duration) {
+        let timer = Timer::from_duration(delay);
+        let _ = self.loop_handle.insert_source(timer, |_, _, data| {
+            data.state.reap_launchers();
+            // Keep watching resident children for their whole life: a crash OUTSIDE
+            // the classification window must still be reaped and respawned (the
+            // deferred-respawn timers only cover the dead-and-waiting case) — but at
+            // an idle cadence, not the prompt 800ms the window needs.
+            if data.state.portal_guard.monitoring() || data.state.grid_guard.monitoring() {
+                data.state.arm_reap_watch();
+            } else if data.state.portal_child.is_some() || !data.state.grid_children.is_empty() {
+                data.state.arm_reap_watch_in(Duration::from_secs(5));
+            }
+            TimeoutAction::Drop
+        });
     }
 
     /// Reap any finished launcher children (non-blocking `try_wait`), logging a
@@ -1267,14 +1373,15 @@ impl TheCore {
                 self.clear_modal_state();
             }
         }
-        // The resident the-portal should live for the whole session. If it exited, reap it
-        // and respawn once so consent/portal service is restored (its bus name was released
-        // on exit). Guard against a crash-loop by only respawning a cleanly-reaped child.
+        // The resident the-portal should live for the whole session. On exit, reap and
+        // respawn through the crash-loop guard (backoff, then give up) — an unguarded
+        // respawn fork+exec's a persistently-crashing child at ~1Hz forever.
         if let Some(child) = self.portal_child.as_mut() {
             if let Ok(Some(status)) = child.try_wait() {
-                tracing::warn!(?status, "the-portal exited; respawning");
+                tracing::warn!(?status, "the-portal exited");
                 self.portal_child = None;
-                self.spawn_portal();
+                self.portal_guard.note_exit();
+                self.maybe_respawn_portal();
             }
         }
         self.shot_children.retain_mut(|child| match child.try_wait() {
@@ -1322,13 +1429,47 @@ impl TheCore {
             });
             before > 0 && self.grid_children.is_empty()
         };
-        if grid_died && self.udev.is_none() {
-            // udev.is_none() == the winit backend, the only one that pre-warms the grid.
-            // spawn_grid re-enters reap_launchers, but grid_children is empty there so it
-            // won't recurse into another respawn — it spawns and the vec is non-empty again.
-            tracing::warn!("the app grid exited; re-warming");
-            self.spawn_grid(true);
+        if grid_died {
+            self.grid_guard.note_exit();
+            self.maybe_respawn_grid();
         }
+    }
+
+    /// Respawn the-portal when the crash-loop guard allows it — immediately, or via a
+    /// deferred one-shot timer for the backoff window. Does nothing while one is
+    /// running or the guard has given up (a crash-looping portal stays down for the
+    /// session rather than fork+exec forever).
+    fn maybe_respawn_portal(&mut self) {
+        if self.portal_child.is_some() || self.portal_guard.gave_up() {
+            return;
+        }
+        if let Some(wait) = self.portal_guard.wait_remaining() {
+            let timer = Timer::from_duration(wait);
+            let _ = self.loop_handle.insert_source(timer, |_, _, data| {
+                data.state.maybe_respawn_portal();
+                TimeoutAction::Drop
+            });
+            return;
+        }
+        self.spawn_portal();
+    }
+
+    /// Same deferred respawn for the pre-warmed app grid. Only the winit backend
+    /// pre-warms it; without a respawn, double-Super would silently do nothing (the
+    /// grid drives Overview1 state purely by reacting to StateChanged).
+    fn maybe_respawn_grid(&mut self) {
+        if self.udev.is_some() || !self.grid_children.is_empty() || self.grid_guard.gave_up() {
+            return;
+        }
+        if let Some(wait) = self.grid_guard.wait_remaining() {
+            let timer = Timer::from_duration(wait);
+            let _ = self.loop_handle.insert_source(timer, |_, _, data| {
+                data.state.maybe_respawn_grid();
+                TimeoutAction::Drop
+            });
+            return;
+        }
+        self.spawn_grid(true);
     }
 
     /// Spawn (or toggle — it's a unique GApplication, a second spawn activates the
@@ -1539,6 +1680,17 @@ impl TheCore {
     }
 
     pub fn spawn_shot_ui(&mut self) {
+        // Coalesce triggers: every spawn fork+execs ON the compositor thread (a peer
+        // looping OpenScreenshotUI froze frames and piled up processes between reaps).
+        // the-shot is a unique GApplication — a trigger within the window adds nothing
+        // the first didn't already deliver.
+        if self
+            .last_shot_spawn
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.last_shot_spawn = Some(std::time::Instant::now());
         let script = std::env::var_os("THESHELL_SHOT").unwrap_or_else(|| {
             concat!(env!("CARGO_MANIFEST_DIR"), "/../the-shot/run-shot.sh").into()
         });
@@ -1606,11 +1758,15 @@ impl TheCore {
         match command.spawn() {
             Ok(child) => {
                 self.portal_child = Some(child);
+                self.portal_guard.note_spawn();
                 let (core_end, child_end) = control_pair;
                 if let Some(tx) = self.dbus_cmd_tx.clone() {
                     drop(child_end);
                     crate::control::serve(core_end, tx, crate::control::Channel::Portal, None);
                 }
+                // Arm the post-spawn reap watch so an immediate crash is observed
+                // promptly (and the crash-loop guard applied) — see arm_reap_watch.
+                self.arm_reap_watch();
             }
             Err(e) => tracing::warn!(?script, error = %e, "failed to spawn the-portal"),
         }
@@ -1783,6 +1939,7 @@ fn modal_namespace_token() -> String {
 #[cfg(test)]
 mod tests {
     use super::modal_namespace_token;
+    use super::RespawnGuard;
 
     #[test]
     fn modal_namespace_token_is_unique_and_well_formed() {
@@ -1796,5 +1953,23 @@ mod tests {
         assert!(!a.contains('/') && !a.contains("..") && !a.chars().any(char::is_whitespace));
         // Two draws must differ — a guessable/constant token would defeat the modal role.
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn respawn_guard_backs_off_then_gives_up() {
+        let mut g = RespawnGuard::default();
+        assert!(!g.gave_up());
+        // First fast crash (spawned seconds ago, dies immediately): a backoff
+        // window opens (no instant respawn) but the guard hasn't given up.
+        g.note_spawn();
+        g.note_exit();
+        assert!(g.wait_remaining().is_some());
+        assert!(!g.gave_up());
+        // Repeated fast crashes escalate until MAX_FAST_CRASHES -> gave up.
+        for _ in 1..RespawnGuard::MAX_FAST_CRASHES {
+            g.note_spawn();
+            g.note_exit();
+        }
+        assert!(g.gave_up());
     }
 }

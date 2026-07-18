@@ -199,6 +199,25 @@ pub struct TabChromeCache {
     /// buffer (`None` = no icon found, cached so we don't re-resolve the icon theme
     /// every frame). The size is part of the key so a tab-height change re-decodes.
     icons: HashMap<WinId, (String, i32, Option<MemoryRenderBuffer>)>,
+    /// Sliding-window rate limiter for icon decodes: `render_app_icon` does an
+    /// icon-theme lookup + fs read + PNG/SVG decode ON THE RENDER THREAD, and a
+    /// client cycling its app_id every commit would otherwise force one per frame
+    /// (sustained frame stalls = DoS). Burst of a few (a freshly-opened stack bar
+    /// decodes its icons immediately), then throttled — a cycling app_id converges
+    /// slowly instead of every frame.
+    icon_decode_times: std::collections::VecDeque<std::time::Instant>,
+    /// When a decode was throttled this pass: the earliest time a budget slot
+    /// frees. The render loop is demand-driven, so the caller must schedule a
+    /// redraw at this instant or the throttled tab keeps a stale/absent icon
+    /// indefinitely. Recomputed every pass (`None` = nothing throttled).
+    icon_retry_at: Option<std::time::Instant>,
+}
+
+impl TabChromeCache {
+    /// The instant a throttled icon decode may be retried (see the field doc).
+    pub fn icon_retry_at(&self) -> Option<std::time::Instant> {
+        self.icon_retry_at
+    }
 }
 
 /// Wrap a cached buffer as a Memory overlay element at a logical location.
@@ -254,6 +273,8 @@ where
 
     let sscale = Scale::from(scale);
     let mut out = Vec::new();
+    // Recomputed below: set iff a needed decode is throttled this pass.
+    cache.icon_retry_at = None;
     for bar in bars {
         for tab in &bar.tabs {
             let seg_h = tab.rect.size.h;
@@ -267,24 +288,47 @@ where
             let icon_size = (seg_h - TAB_ICON_INSET).max(1);
 
             // (Re)decode this window's app icon when its app_id OR the icon size
-            // (derived from the tab height) changes.
+            // (derived from the tab height) changes — RATE-LIMITED (see the cache
+            // doc): a client cycling its app_id must not force a theme lookup +
+            // decode on the render thread every frame. Over the budget the stale
+            // (or absent) icon simply stays until a later frame is allowed.
+            const ICON_DECODE_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+            const ICON_DECODE_BURST: usize = 8;
             let app_id = app_ids.get(&tab.win).cloned().unwrap_or_default();
             if !matches!(cache.icons.get(&tab.win), Some((a, sz, _)) if a == &app_id && *sz == icon_size)
             {
-                let buf = (!app_id.is_empty())
-                    .then(|| crate::icons::render_app_icon(&app_id, icon_size as u16))
-                    .flatten()
-                    .map(|rgba| {
-                        MemoryRenderBuffer::from_slice(
-                            &rgba,
-                            Fourcc::Abgr8888,
-                            (icon_size, icon_size),
-                            1,
-                            Transform::Normal,
-                            None,
-                        )
-                    });
-                cache.icons.insert(tab.win, (app_id, icon_size, buf));
+                let now = std::time::Instant::now();
+                while cache
+                    .icon_decode_times
+                    .front()
+                    .is_some_and(|t| now.duration_since(*t) > ICON_DECODE_WINDOW)
+                {
+                    cache.icon_decode_times.pop_front();
+                }
+                if cache.icon_decode_times.len() < ICON_DECODE_BURST {
+                    let buf = (!app_id.is_empty())
+                        .then(|| crate::icons::render_app_icon(&app_id, icon_size as u16))
+                        .flatten()
+                        .map(|rgba| {
+                            MemoryRenderBuffer::from_slice(
+                                &rgba,
+                                Fourcc::Abgr8888,
+                                (icon_size, icon_size),
+                                1,
+                                Transform::Normal,
+                                None,
+                            )
+                        });
+                    cache.icons.insert(tab.win, (app_id, icon_size, buf));
+                    cache.icon_decode_times.push_back(now);
+                } else {
+                    // Throttled: a slot frees when the oldest decode leaves the
+                    // window. The caller schedules a retry frame for then.
+                    cache.icon_retry_at = cache
+                        .icon_decode_times
+                        .front()
+                        .map(|t| *t + ICON_DECODE_WINDOW);
+                }
             }
 
             // The icon is shown only if it decoded AND the segment still leaves a
