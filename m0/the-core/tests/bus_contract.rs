@@ -53,6 +53,13 @@ fn shell_bus_contract_roundtrip() {
         eprintln!("no session bus available; skipping bus contract test");
         return;
     }
+    // Mutating methods are authorized against the caller's /proc cmdline
+    // (src/authz.rs): the test client IS this process, so allowlist the test
+    // binary itself. Set before the bus starts (the allowlist is built lazily on
+    // first use, in-process).
+    if let Ok(exe) = std::env::current_exe() {
+        std::env::set_var("THESHELL_BUS_AUTHZ_EXTRA", exe);
+    }
     // Unique per-run name so concurrent runs / leaked instances can't collide on
     // name acquisition and produce a spurious failure.
     let test_name = format!("org.theshell.CoreContractTest.p{}", std::process::id());

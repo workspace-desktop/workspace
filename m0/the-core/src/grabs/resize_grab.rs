@@ -13,7 +13,7 @@ use smithay::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::protocol::wl_surface::WlSurface,
     },
-    utils::{Logical, Point, Rectangle, Size},
+    utils::{IsAlive, Logical, Point, Rectangle, Size},
     wayland::{compositor, shell::xdg::SurfaceCachedState},
 };
 use std::cell::RefCell;
@@ -87,6 +87,13 @@ impl PointerGrab<TheCore> for ResizeSurfaceGrab {
     ) {
         // While the grab is active, no client has pointer focus.
         handle.motion(data, None, event);
+
+        // The window died mid-resize (remove_window normally cancels the grab
+        // first; this is the belt): stop configuring a dead toplevel.
+        if !self.window.alive() {
+            handle.unset_grab(self, data, event.serial, event.time, true);
+            return;
+        }
 
         let mut delta = event.location - self.start_data.location;
 
@@ -269,7 +276,12 @@ impl PointerGrab<TheCore> for ResizeSurfaceGrab {
     fn unset(&mut self, _data: &mut TheCore) {
         // Finish the resize on BOTH the normal button-release path and a
         // programmatic unset_grab (e.g. cancelling on a workspace switch), so the
-        // client is never left stuck in xdg_toplevel::State::Resizing.
+        // client is never left stuck in xdg_toplevel::State::Resizing. A dead
+        // window has no pending state to fix (and its surface data must not be
+        // touched) — skip it.
+        if !self.window.alive() {
+            return;
+        }
         let Some(xdg) = self.window.toplevel() else {
             return;
         };

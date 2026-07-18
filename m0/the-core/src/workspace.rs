@@ -24,6 +24,14 @@ impl TheCore {
     /// new active into the shared snapshot (so `GetSnapshot`/`ActiveWorkspace`
     /// read it), and emits `ActiveChanged`. No-op if already active.
     pub fn activate_workspace(&mut self, requested: u32) {
+        // A live system modal (the-prompt) holds ALL input exclusively (S2): a
+        // workspace switch re-maps windows and reassigns keyboard focus, which
+        // would steal the keyboard from the password/consent prompt. Refuse while
+        // one is up (covers the D-Bus path AND internal keybindings).
+        if self.modal.as_ref().is_some_and(|s| s.alive()) {
+            tracing::info!(requested, "workspace switch refused: a system modal is active");
+            return;
+        }
         let target = (requested as usize) % WORKSPACE_COUNT;
         if target == self.active_workspace {
             return;
@@ -499,6 +507,23 @@ impl TheCore {
     /// Remove a destroyed toplevel's window from the active space and from every
     /// inactive-workspace stash, matched by its surface.
     pub fn remove_window(&mut self, surface: &WlSurface) {
+        // Cancel the in-flight pointer grab ONLY when it holds THIS window: grab
+        // teardown re-maps its window into the authoritative Space
+        // (DragTileGrab::unset), which would resurrect a dead window into
+        // focus/hit-test/render paths. The grab's press focus is the dragged
+        // window's surface, so an exact match identifies it; an unrelated
+        // window's death must not cancel the user's live drag elsewhere. (A grab
+        // rooted on a SUBSURFACE of the dying window misses this match — the
+        // grabs' own alive() guards then end it on the next event instead.)
+        let grab_holds_window = self
+            .seat
+            .get_pointer()
+            .and_then(|p| p.grab_start_data())
+            .and_then(|sd| sd.focus)
+            .is_some_and(|(focus, _)| focus == *surface);
+        if grab_holds_window {
+            self.cancel_pointer_grab();
+        }
         let window = self
             .space
             .elements()

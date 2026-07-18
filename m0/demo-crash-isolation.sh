@@ -34,6 +34,13 @@ trap cleanup EXIT INT TERM
 echo "==> building the Core"
 ( cd "$HERE/the-core" && cargo build -q ) || exit 1
 
+# Mutating bus methods (the `Activate` below) are authorized against the caller's
+# /proc identity (m0/the-core/src/authz.rs): shell components pass by default;
+# this demo's busctl probes pass by opting busctl in as a dev caller. The Core
+# reads this at startup, so export it BEFORE launching.
+busctl_path="$(command -v busctl)" || { echo "FAIL: busctl is required for this demo" >&2; exit 1; }
+export THESHELL_BUS_AUTHZ_EXTRA="$busctl_path"
+
 echo "==> starting the Core (socket $SOCK)"
 ( cd "$HERE/the-core" && exec ./target/debug/the-core --winit ) >/tmp/m0-core.log 2>&1 &
 CORE_PID=$!

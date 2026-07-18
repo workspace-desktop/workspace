@@ -11,7 +11,7 @@ use smithay::{
         MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
     },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::{Logical, Point},
+    utils::{IsAlive, Logical, Point},
 };
 
 pub struct MoveSurfaceGrab {
@@ -30,6 +30,13 @@ impl PointerGrab<TheCore> for MoveSurfaceGrab {
     ) {
         // While the grab is active, no client has pointer focus.
         handle.motion(data, None, event);
+
+        // The window died mid-drag (remove_window normally cancels the grab first;
+        // this is the belt): never re-map a dead window into the authoritative Space.
+        if !self.window.alive() {
+            handle.unset_grab(self, data, event.serial, event.time, true);
+            return;
+        }
 
         let delta = event.location - self.start_data.location;
         let new_location = self.initial_window_location.to_f64() + delta;

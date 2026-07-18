@@ -98,10 +98,19 @@ pub enum Channel {
 
 /// Decode a base64 field (title/body arrive base64-encoded because the line protocol is
 /// whitespace-framed and human text contains spaces). `Err` on non-base64 or non-UTF-8.
+/// Control characters EXCEPT '\n' are rejected: the decoded text reaches `Command::env`
+/// (THESHELL_PROMPT_TITLE/BODY), which PANICS on an interior NUL — a crafted request
+/// would crash the compositor — and ESC/CSI would inject terminal escapes into logs.
+/// Newlines stay: polkit/PAM conversations legitimately join multiple prompt messages
+/// with "\n\n" (the-portal), and env values carry them fine.
 fn b64_decode(s: &str) -> Result<String, ()> {
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD.decode(s).map_err(|_| ())?;
-    String::from_utf8(bytes).map_err(|_| ())
+    let text = String::from_utf8(bytes).map_err(|_| ())?;
+    if text.chars().any(|c| c.is_control() && c != '\n') {
+        return Err(());
+    }
+    Ok(text)
 }
 
 /// Parse + dispatch one request line, returning the reply line body (without newline).
@@ -465,6 +474,21 @@ mod tests {
         assert!(!valid_name("with space")); // would break line framing
         assert!(!valid_name("tab\tname"));
         assert!(!valid_name("nl\nname"));
+    }
+
+    #[test]
+    fn b64_decode_rejects_nul_and_escapes_but_keeps_newlines() {
+        use super::b64_decode;
+        use base64::Engine;
+        let enc = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        assert_eq!(b64_decode(&enc("plain title")).unwrap(), "plain title");
+        // polkit/PAM conversations join messages with blank lines — keep them.
+        assert_eq!(b64_decode(&enc("line one\n\nline two")).unwrap(), "line one\n\nline two");
+        // Interior NUL would panic Command::env on prompt spawn.
+        assert!(b64_decode(&enc("bad\0title")).is_err());
+        // ESC/CSI would inject terminal escapes into logs.
+        assert!(b64_decode(&enc("bad\u{1b}[31mtitle")).is_err());
+        assert!(b64_decode("!!! not base64 !!!").is_err());
     }
 
     #[test]

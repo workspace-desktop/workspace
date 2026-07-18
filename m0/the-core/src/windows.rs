@@ -123,6 +123,14 @@ impl TheCore {
     /// lives on another one (the taskbar's click behaviour). Leaves the overview if
     /// it's open — activating a concrete window is a "take me there" action.
     pub fn focus_window_by_id(&mut self, id: u32) {
+        // A live system modal (the-prompt) holds ALL input exclusively (S2): a
+        // focus switch must never take the keyboard out from under it — that would
+        // keylog the password/consent prompt. Same guard refresh_layer_keyboard_focus
+        // takes; applies to the D-Bus path AND internal (overview/search) callers.
+        if self.modal.as_ref().is_some_and(|s| s.alive()) {
+            tracing::info!(id, "focus refused: a system modal is active");
+            return;
+        }
         let Some((_, ws)) = self.window_by_id(id) else {
             tracing::info!(id, "Windows1.Activate: unknown window id");
             return;

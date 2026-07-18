@@ -117,6 +117,20 @@ overview = ship a different process that claims `org.theshell.Overview`.
 
 ## 5. Registration & capability handshake
 
+> **M0 implementation status:** the full Registry1 handshake below is the endgame,
+> not what ships today. Today's predecessor: every **mutating** method
+> (`Core1.Quit`/`OpenScreenshotUI`, `Workspaces1.Activate`/`SetLayout`,
+> `Overview1.*` mutators, `Windows1.Activate`/`Close`/`MoveToWorkspace`) verifies
+> the caller's process identity on each call — sender unique-name →
+> `GetConnectionUnixProcessId` → `/proc/<pid>`: the caller must be a real `gjs`
+> interpreter (exe device+inode, not argv, so a dummy path mention doesn't pass)
+> executing an allowlisted component script (`-m the-bar/bar.js` /
+> `-m the-grid/grid.js`), or match a `THESHELL_BUS_AUTHZ_EXTRA` entry (dev/test
+> opt-in, e.g. busctl probes). Read paths (properties, `GetSnapshot`, signals)
+> are open. This stops sandboxed apps (flatpak/snap) from driving the shell; an
+> unsandboxed same-user process is out of scope (it already holds the user's
+> full privileges). See `m0/the-core/src/authz.rs`.
+
 ### 5.1 Flow
 
 ```

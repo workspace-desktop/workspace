@@ -242,6 +242,36 @@ fn to_fdo<E: std::fmt::Display>(e: E) -> zbus::fdo::Error {
     zbus::fdo::Error::Failed(e.to_string())
 }
 
+/// Authorize a PRIVILEGED (mutating) call: the sender must be a known shell
+/// component (see [`crate::authz`]). Fails CLOSED — a vanished sender, a failed
+/// pid lookup, or an unrecognized process all deny the call. Read-only members
+/// (properties, `GetSnapshot`, signals) are NOT gated; the mutating verbs are.
+///
+/// This is the M0 stand-in for the Registry1 capability handshake
+/// (shell-bus-api.md §5): instead of recorded per-component grants, the caller
+/// is verified by process identity on every call.
+async fn authorize_component(
+    header: &zbus::message::Header<'_>,
+    conn: &zbus::Connection,
+) -> zbus::fdo::Result<()> {
+    let sender = header.sender().ok_or_else(|| {
+        zbus::fdo::Error::AccessDenied("privileged call: missing sender".into())
+    })?;
+    let proxy = zbus::fdo::DBusProxy::new(conn).await.map_err(to_fdo)?;
+    let pid = proxy
+        .get_connection_unix_process_id(sender.to_owned().into())
+        .await
+        .map_err(to_fdo)?;
+    if crate::authz::pid_allowed(pid) {
+        Ok(())
+    } else {
+        tracing::warn!(%sender, pid, "shell bus: privileged call refused — not a shell component");
+        Err(zbus::fdo::Error::AccessDenied(
+            "privileged method: shell components only".into(),
+        ))
+    }
+}
+
 //
 // org.theshell.Core1 @ /org/theshell/Core
 //
@@ -269,8 +299,14 @@ impl Core1 {
 
     /// Ask the shell to exit cleanly (M0: quits the compositor, which ends the session;
     /// real power management is later). Marshals to the compositor thread and returns —
-    /// never stops the loop from the zbus thread.
-    async fn quit(&self) -> zbus::fdo::Result<()> {
+    /// never stops the loop from the zbus thread. PRIVILEGED: shell components only
+    /// (an arbitrary bus peer must not end the session).
+    async fn quit(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
         self.cmd_tx.send(DbusCmd::Quit).map_err(to_fdo)?;
         Ok(())
     }
@@ -278,9 +314,16 @@ impl Core1 {
     /// `OpenScreenshotUI()` — ask the Core to open the screenshot UI (the-shot). The
     /// Core must spawn it so it inherits the private control fd; a bar button (or the
     /// PrintScreen key) triggers this. The caller receives no capture capability — only
-    /// the UI appears, and the user chooses whether to capture.
+    /// the UI appears, and the user chooses whether to capture. PRIVILEGED: shell
+    /// components only (an unprivileged peer could fork-bomb the-shot on the
+    /// compositor thread by looping this).
     #[zbus(name = "OpenScreenshotUI")] // zbus would otherwise emit "OpenScreenshotUi"
-    async fn open_screenshot_ui(&self) -> zbus::fdo::Result<()> {
+    async fn open_screenshot_ui(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
         self.cmd_tx.send(DbusCmd::OpenScreenshotUI).map_err(to_fdo)?;
         Ok(())
     }
@@ -457,8 +500,14 @@ impl Workspaces1 {
     }
 
     /// `Activate(u id)` — marshal to the compositor; it decides the real new
-    /// active workspace and emits `ActiveChanged`.
-    async fn activate(&self, id: u32) -> zbus::fdo::Result<()> {
+    /// active workspace and emits `ActiveChanged`. PRIVILEGED: shell components only.
+    async fn activate(
+        &self,
+        id: u32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
         self.cmd_tx.send(DbusCmd::Activate(id)).map_err(to_fdo)?;
         Ok(())
     }
@@ -467,7 +516,15 @@ impl Workspaces1 {
     /// `mode` is one of `"floating"`, `"tiled"` (later: `"mixed"`, `"rows"`); an
     /// unknown mode is rejected with `InvalidArgs`. Like `Activate`, the call only
     /// marshals a [`DbusCmd`] to the compositor thread, which applies it.
-    async fn set_layout(&self, workspace: u32, mode: &str) -> zbus::fdo::Result<()> {
+    /// PRIVILEGED: shell components only.
+    async fn set_layout(
+        &self,
+        workspace: u32,
+        mode: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
         let kind = crate::layout::LayoutKind::from_mode(mode).ok_or_else(|| {
             zbus::fdo::Error::InvalidArgs(format!(
                 "unknown layout mode '{mode}' (expected floating|tiled)"
@@ -503,15 +560,29 @@ impl Overview1 {
         self.shared.overview()
     }
 
-    /// `Toggle()` — HIDDEN <-> WINDOW_PICKER, animated.
-    async fn toggle(&self) -> zbus::fdo::Result<()> {
+    /// `Toggle()` — HIDDEN <-> WINDOW_PICKER, animated. PRIVILEGED: shell
+    /// components only.
+    async fn toggle(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
         self.cmd_tx.send(DbusCmd::OverviewToggle).map_err(to_fdo)?;
         Ok(())
     }
 
     /// `SetState(u state, b animate)` — jump to a stage (0 HIDDEN / 1 WINDOW_PICKER /
     /// 2 APP_GRID; the grid client coordinates through this + StateChanged).
-    async fn set_state(&self, state: u32, animate: bool) -> zbus::fdo::Result<()> {
+    /// PRIVILEGED: shell components only.
+    async fn set_state(
+        &self,
+        state: u32,
+        animate: bool,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
         if state > 2 {
             return Err(zbus::fdo::Error::InvalidArgs(
                 "states: 0 HIDDEN, 1 WINDOW_PICKER, 2 APP_GRID".into(),
@@ -523,8 +594,14 @@ impl Overview1 {
         Ok(())
     }
 
-    /// `ShowAppGrid()` — jump straight to the APP_GRID stage.
-    async fn show_app_grid(&self) -> zbus::fdo::Result<()> {
+    /// `ShowAppGrid()` — jump straight to the APP_GRID stage. PRIVILEGED: shell
+    /// components only.
+    async fn show_app_grid(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
         self.cmd_tx
             .send(DbusCmd::OverviewSet { state: 2, animate: true })
             .map_err(to_fdo)?;
@@ -597,20 +674,44 @@ impl Windows1 {
 
     /// `Activate(u id, u timestamp)` — focus the window, switching workspaces if
     /// needed. The timestamp is spec-reserved for focus-stealing prevention.
-    async fn activate(&self, id: u32, _timestamp: u32) -> zbus::fdo::Result<()> {
+    /// PRIVILEGED: shell components only (an arbitrary peer must not steal focus —
+    /// see the modal isolation guarantee in src/state.rs).
+    async fn activate(
+        &self,
+        id: u32,
+        _timestamp: u32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
         self.cmd_tx.send(DbusCmd::FocusWindow(id)).map_err(to_fdo)?;
         Ok(())
     }
 
     /// `Close(u id)` — ask the window to close (a request, not a kill).
-    async fn close(&self, id: u32) -> zbus::fdo::Result<()> {
+    /// PRIVILEGED: shell components only (cross-app integrity).
+    async fn close(
+        &self,
+        id: u32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
         self.cmd_tx.send(DbusCmd::CloseWindow(id)).map_err(to_fdo)?;
         Ok(())
     }
 
     /// `MoveToWorkspace(u id, u ws)` — relocate a window to another workspace (the
     /// same operation as dropping its miniature on a workspace in the overview).
-    async fn move_to_workspace(&self, id: u32, ws: u32) -> zbus::fdo::Result<()> {
+    /// PRIVILEGED: shell components only.
+    async fn move_to_workspace(
+        &self,
+        id: u32,
+        ws: u32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
         if ws as usize >= self.shared.workspaces.len() {
             return Err(zbus::fdo::Error::InvalidArgs(format!(
                 "workspace {ws} out of range (0..{})",

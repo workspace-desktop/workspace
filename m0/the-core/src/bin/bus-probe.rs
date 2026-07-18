@@ -8,7 +8,10 @@
 //! is wired into the real compositor.
 //!
 //! ```text
-//! cargo run --bin bus-probe
+//! # Mutating methods (Activate) are authorized against the caller's /proc
+//! # identity (src/authz.rs); busctl is a dev caller, so opt it in FIRST —
+//! # the probe reads the allowlist at startup:
+//! THESHELL_BUS_AUTHZ_EXTRA="$(command -v busctl)" cargo run --bin bus-probe
 //! # in another shell:
 //! busctl --user introspect org.theshell.Core /org/theshell/Workspaces
 //! busctl --user call org.theshell.Core /org/theshell/Workspaces \

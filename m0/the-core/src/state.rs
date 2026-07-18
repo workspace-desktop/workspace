@@ -944,8 +944,46 @@ impl TheCore {
     /// input to the modal (or, on clear, hand focus back).
     fn apply_modal(&mut self, surface: Option<WlSurface>) {
         let had = self.modal.is_some();
+        // A RE-grant of the surface already holding the role is not a transition:
+        // running the grab-revocation below again would needlessly drop a popup or
+        // drag INSIDE the modal. Only a real change (None -> modal, or a different
+        // surface) tears down pre-existing grabs.
+        let regrant = had && self.modal.as_ref() == surface.as_ref();
         self.modal = surface.filter(|s| s.alive());
-        if self.modal.is_some() {
+        if self.modal.is_some() && !regrant {
+            // Granting: revoke any PRE-EXISTING grabs first. A popup keyboard grab
+            // installed before the prompt appeared would keep intercepting
+            // keystrokes (an active grab beats focus in delivery) and a pointer
+            // grab would keep clicks routed to its client — both break the modal's
+            // input isolation even with the set_focus below.
+            //
+            // Balance the pointer sequence BEFORE unsetting: the grab's client saw
+            // the initiating press, so it must see its release (routed through the
+            // grab — ClickGrab forwards to the client) before the grab is revoked,
+            // or the physical release goes to the modal and the old client keeps a
+            // stuck click/drag. (A second button pressed alongside is a rare edge
+            // the PointerHandle API doesn't let us enumerate; the initiating button
+            // covers real-world holds.)
+            if let Some(pointer) = self.seat.get_pointer() {
+                if let Some(start_data) = pointer.grab_start_data() {
+                    let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                    let time = self.start_time.elapsed().as_millis() as u32;
+                    pointer.button(
+                        self,
+                        &smithay::input::pointer::ButtonEvent {
+                            button: start_data.button,
+                            state: smithay::backend::input::ButtonState::Released,
+                            serial,
+                            time,
+                        },
+                    );
+                    pointer.frame(self);
+                    pointer.unset_grab(self, serial, time);
+                }
+            }
+            if let Some(keyboard) = self.seat.get_keyboard() {
+                keyboard.unset_grab(self);
+            }
             // This lifecycle has now held the role — so a later "process alive but role
             // released" state reads as tearing-down, not still-in-flight.
             self.modal_claimed = true;

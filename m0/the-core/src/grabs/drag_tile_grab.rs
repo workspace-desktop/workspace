@@ -17,7 +17,7 @@ use smithay::{
         MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
     },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::{Logical, Point},
+    utils::{IsAlive, Logical, Point},
 };
 
 /// BTN_LEFT from linux/input-event-codes.h.
@@ -48,6 +48,13 @@ impl PointerGrab<TheCore> for DragTileGrab {
     ) {
         // No client has pointer focus during the grab.
         handle.motion(data, None, event);
+
+        // The window died mid-drag (remove_window normally cancels the grab first;
+        // this is the belt): never re-map a dead window into the authoritative Space.
+        if !self.window.alive() {
+            handle.unset_grab(self, data, event.serial, event.time, true);
+            return;
+        }
 
         // Follow the cursor so the drag is visible; the engine re-tiles / snaps back
         // on release (end_drag_tile) — this free position is transient.
@@ -190,6 +197,14 @@ impl PointerGrab<TheCore> for DragTileGrab {
             return;
         }
         self.applied = true;
+
+        // The window died mid-drag: skip the snap-back re-map and the layout drop —
+        // both would act on (and re-insert into the Space) a dead window. Just tear
+        // down the preview.
+        if !self.window.alive() {
+            data.clear_drag_preview();
+            return;
+        }
 
         // Runs on a normal release AND a programmatic cancel (e.g. a workspace switch
         // mid-drag), so a tiled window is never left floated where the last motion

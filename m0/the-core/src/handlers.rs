@@ -269,6 +269,13 @@ impl XdgShellHandler for TheCore {
             return;
         };
 
+        // A live system modal holds the keyboard exclusively (S2): a popup keyboard
+        // grab from ANY other client would take input out from under the prompt.
+        // Only the modal's OWN popups (rooted at the modal surface) may grab.
+        if self.modal.as_ref().is_some_and(|m| m.alive() && *m != root) {
+            return;
+        }
+
         let grab = match self.popups.grab_popup(root, kind, &seat, serial) {
             Ok(grab) => grab,
             Err(_) => return,
