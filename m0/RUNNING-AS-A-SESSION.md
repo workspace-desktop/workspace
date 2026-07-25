@@ -1,12 +1,16 @@
 # Running the Workspace shell
 
-There are two ways to run the shell, and right now only the first one works:
+There are two ways to run the shell:
 
 1. **Nested** — as a window inside an existing desktop session (what the dev box and the
-   VM can do today).
+   VM can do today; the supported path).
 2. **As a real login session** — selectable in GDM/SDDM, drawing straight to the screen
-   on a bare TTY. **This does not work yet** — it needs a DRM/KMS backend the-core does
-   not have. See [§3](#3-booting-into-it-what-is-missing).
+   on a bare TTY via the-core's `--tty` (DRM/libseat) backend. **Experimental and not
+   yet boot-validated end-to-end**: the session plumbing is wired (backend pick,
+   deterministic socket, env propagation) but a real GDM/SDDM login has NOT been tested,
+   and the TTY render path still lacks a mouse cursor, linux-dmabuf, and the shell
+   chrome (overview/tab strips), so it is NOT daily-usable yet. See
+   [§3](#3-booting-into-it-what-is-missing).
 
 ---
 
@@ -67,7 +71,7 @@ cd m0/the-core && cargo build && cd ..
 # 4. boot the VM to its NORMAL desktop, open a terminal, and run the supervisor.
 #    It builds, launches the Core (a nested window), then the bar + launcher inside it,
 #    and keeps them alive.
-THESHELL_WAYLAND_DISPLAY=wayland-1 ./dev-supervisor.sh
+./dev-supervisor.sh   # binds theshell-0; THESHELL_WAYLAND_DISPLAY=name overrides
 ```
 
 A window opens running the shell. Everything works there: tiling, the bar, `Super+Space`
@@ -96,13 +100,17 @@ DesktopNames=Workspace
 ```
 
 `Exec=` points at a launcher script ([`session/theshell-session.sh`](session/theshell-session.sh))
-that sets up the session environment and then execs the compositor. Install both:
+that sets up the session environment and then execs the compositor. Install both with
+[`session/install-session.sh`](session/install-session.sh):
 
 ```sh
-sudo install -Dm755 session/theshell-session.sh /usr/local/bin/theshell-session
-sudo install -Dm644 session/theshell.desktop    /usr/share/wayland-sessions/theshell.desktop
+./session/install-session.sh   # installs a THESHELL_HOME-baked wrapper + the .desktop
 # log out → the login screen's session menu (gear icon) now lists "Workspace Shell"
 ```
+
+(The wrapper is needed because `Exec=` can't carry environment: it exports
+`THESHELL_HOME` pointing at this checkout so the session script finds the supervisor
+and components. Re-run the installer after moving the repo.)
 
 That's the whole registration. The catch is what `theshell-session` execs — see §3.
 
@@ -111,43 +119,34 @@ That's the whole registration. The catch is what `theshell-session` execs — se
 ## 3. Booting into it: what is missing
 
 When GDM hands control to the session script, **there is no compositor running** — the
-script *is* the compositor, and it must drive the GPU and inputs directly. the-core
-can't do that yet:
+script *is* the compositor, and it must drive the GPU and inputs directly. The plumbing
+for this now exists:
 
-- `the-core --winit` needs a host compositor to open a window in. At the login handoff
-  there isn't one, so winit has nothing to nest in and fails.
-- Driving the display directly needs a **DRM/KMS backend**, which the-core does not have
-  (`select_backend` in `the-core/src/lib.rs` accepts only `--winit`, or no argument, which
-  defaults to winit — every other backend arg is rejected).
+- `theshell-session.sh` auto-picks the backend: no host display → `THESHELL_BACKEND=tty`.
+- `dev-supervisor.sh` runs `the-core --tty`, tells it which socket to bind
+  (`THESHELL_BIND_SOCKET`, so clients and the Core always agree on the name), and — once
+  the Core is up — publishes `WAYLAND_DISPLAY` & friends to D-Bus-activated services and
+  the systemd user manager (`dbus-update-activation-environment --systemd`).
 
-A real-session backend (smithay calls this the **udev/tty backend**, see its `anvil`
-example) needs:
+The udev/DRM backend itself (libseat, udev, GBM/DrmCompositor, libinput, VT-switch) is
+staged in and renders real frames per VM logs. What still blocks daily use:
 
-| Piece | Does what |
+| Gap | Impact |
 |---|---|
-| **libseat** (or logind) | Get a seat + permission to open DRM/input devices without root |
-| **udev** | Discover the GPU(s) and input devices, handle hotplug |
-| **DRM/GBM/EGL** | Allocate scanout buffers and present frames to the monitor |
-| **libinput** | Read keyboard/mouse/touch from the seat's devices |
-| **VT handling** | Switch away/back (Ctrl+Alt+F-keys) without losing the GPU |
+| **No cursor rendered** on the DRM path | pointer is invisible |
+| **No `zwp_linux_dmabuf_v1`** | browsers / GL apps can't use GPU buffers |
+| **Shell chrome is winit-only** | overview, tab strips, drop pill don't draw on TTY |
+| **Screenshot/screencopy hooks winit-only** | no capture on TTY |
+| Pointer clamped to output 0; no connector hotplug | multi-monitor broken |
+| No lock screen / idle / XWayland | long tail |
 
-The good news: the per-frame render path (`render_output` + `OutputDamageTracker`) and
-all the window/layout/input-routing logic are backend-agnostic and already done — a udev
-backend reuses them unchanged. The new code is the device/seat/VT plumbing **plus** the
-DRM presentation side (a GBM swapchain / `DrmCompositor`, atomic commits, vblank-driven
-frame scheduling, hotplug) — real work, but none of it touches the shell's behaviour.
-
-Once that backend exists, `the-core` gains a `--tty` flag (in progress), `theshell-session`
-execs the supervisor with it, and the `.desktop` above boots straight into the shell.
-
-**This is the next milestone for "boot into it."** It's sizeable and needs real
-hardware/VM testing (seat + DRM behaviour differs between machines), so it's scoped as
-its own effort rather than folded into a smaller change.
+Once those land, the `.desktop` above boots straight into the shell.
 
 ---
 
 ## TL;DR
 
 - **VM today:** boot to the normal desktop, run `./dev-supervisor.sh` — shell runs nested.
-- **Boot into it (GDM/SDDM):** register `session/theshell.desktop` (mechanics above), but
-  it won't actually start until the-core gets a **DRM/udev backend** — the gating work.
+- **Boot into it (GDM/SDDM):** register `session/theshell.desktop` (mechanics above) and
+  the session starts on `--tty` — but it's experimental until the TTY render gaps in §3
+  close (cursor, dmabuf, chrome).

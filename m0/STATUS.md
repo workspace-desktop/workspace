@@ -30,7 +30,7 @@ Legend: ✅ done · 🟡 partial / in progress · ⬜ not started
 
 **the-core** (Rust / Smithay compositor)
 - ✅ Nested **winit** backend (the dev/nested path).
-- 🟡 **DRM/TTY** backend staged in — display + libinput + VT-switch all work per VM logs; live `--tty` blocked only by VM environment (DRM-master contention + weak GPU), not the shell. Not yet a daily-driver session path.
+- 🟡 **DRM/TTY** backend staged in — display + libinput + VT-switch all work per VM logs. Session plumbing implemented (untested at a real DM login): `theshell-session.sh` auto-picks `--tty` on a bare TTY, the supervisor pins the socket name (`THESHELL_BIND_SOCKET`) and propagates the session env to D-Bus/systemd. Not daily-usable: no cursor, no linux-dmabuf, no shell chrome on the TTY render path yet.
 - ✅ Tiling layouts (BSP / rows / mixed / floating), 4 workspaces, wlr-layer-shell, popup grab, re-tile when a bar's exclusive zone changes (#54).
 - ✅ Reliability pass: graceful render path, off-thread bus emit, no-panic-on-reachable-paths doctrine.
 

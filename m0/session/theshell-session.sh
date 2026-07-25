@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 #
 # Session launcher invoked by GDM/SDDM via theshell.desktop. Sets up the session
-# environment, then hands off to the supervisor (Core + bar + launcher).
+# environment, picks the backend, then hands off to the supervisor (Core + bar +
+# wallpaper).
 #
-# STATUS: the-core has only the nested --winit backend (no DRM/KMS), so it cannot yet
-# drive a real login session. When launched by a display manager — where no host
-# compositor exists — this fails fast with a clear pointer instead of an opaque winit
-# error. See m0/RUNNING-AS-A-SESSION.md §3. Once the DRM/udev backend lands, drop the
-# guard below and point the supervisor at that backend.
+# Backends (override with THESHELL_BACKEND=winit|tty):
+#   winit — nested in a host compositor (development; what running this script from an
+#           existing desktop's terminal gets you).
+#   tty   — DRM/KMS on a bare TTY under libseat: a real login session selected in the
+#           display manager. EXPERIMENTAL — see m0/RUNNING-AS-A-SESSION.md §3.
 
 set -u
 
@@ -21,13 +22,27 @@ export XDG_CURRENT_DESKTOP=Workspace
 export GDK_BACKEND=wayland
 export QT_QPA_PLATFORM=wayland
 
-# A real login session has no host compositor to nest in. Until the-core has a DRM
-# backend, refuse clearly rather than failing opaquely inside winit.
-if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "${DISPLAY:-}" ]; then
-    echo "theshell-session: the-core has no DRM/KMS backend yet, so it cannot run as a" >&2
-    echo "  standalone login session. Run it nested instead — see RUNNING-AS-A-SESSION.md." >&2
-    exit 1
+# Pick the backend from the environment: a display-manager login has no host compositor
+# to nest in (TTY); a terminal inside an existing desktop does (winit).
+if [ -z "${THESHELL_BACKEND:-}" ]; then
+    if [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; then
+        THESHELL_BACKEND=winit
+    else
+        THESHELL_BACKEND=tty
+    fi
+fi
+export THESHELL_BACKEND
+
+# A real session needs a D-Bus session bus (the Shell Bus, the portal, the polkit agent
+# all live on it). Display managers normally provide one via dbus-user-session; if not,
+# re-exec under dbus-run-session. The guard var makes sure this happens at most once.
+# TTY-only on purpose: a nested session shares the HOST's bus (portal, notifications,
+# and the dev tooling all live there) — wrapping it in a private bus would cut the
+# components off from the host's services.
+if [ "$THESHELL_BACKEND" = tty ] && [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] \
+    && [ -z "${THESHELL_DBUS_WRAPPED:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+    export THESHELL_DBUS_WRAPPED=1
+    exec dbus-run-session -- "$0" "$@"
 fi
 
-# Nested (a host compositor is present): hand off to the supervisor.
 exec "$THESHELL_HOME/dev-supervisor.sh"

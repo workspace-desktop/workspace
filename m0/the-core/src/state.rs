@@ -638,7 +638,20 @@ impl TheCore {
         display: Display<TheCore>,
         event_loop: &mut EventLoop<'static, CalloopData>,
     ) -> OsString {
-        let listening_socket = ListeningSocketSource::new_auto().unwrap();
+        // Honor an explicit socket name from the supervisor (THESHELL_BIND_SOCKET) so the
+        // session deterministically knows where to point clients — otherwise new_auto picks
+        // the first free wayland-N, which may not match what the supervisor exported (e.g. a
+        // live wayland-1 pushes us to wayland-2). libwayland's flock-based bind replaces a
+        // STALE leftover socket, so a name held by a crashed previous session still binds;
+        // a name held by a LIVE compositor fails — which is fatal at startup either way.
+        let listening_socket = match std::env::var_os("THESHELL_BIND_SOCKET") {
+            Some(name) if !name.is_empty() => {
+                let name = name.to_string_lossy().into_owned();
+                ListeningSocketSource::with_name(&name)
+                    .unwrap_or_else(|e| panic!("failed to bind wayland socket '{name}': {e}"))
+            }
+            _ => ListeningSocketSource::new_auto().unwrap(),
+        };
         let socket_name = listening_socket.socket_name().to_os_string();
         let loop_handle = event_loop.handle();
 

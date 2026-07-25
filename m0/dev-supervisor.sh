@@ -10,8 +10,10 @@
 # (shell-specification.md §5) is later.
 #
 # Usage:
-#   THESHELL_WAYLAND_DISPLAY=wayland-1 ./dev-supervisor.sh
-# where wayland-1 is the socket the Core advertises (check the Core's logs).
+#   ./dev-supervisor.sh                                    # nested (default w/ host session)
+#   THESHELL_BACKEND=tty ./dev-supervisor.sh               # DRM login session
+#   THESHELL_WAYLAND_DISPLAY=name ./dev-supervisor.sh      # override the socket name
+# Backend defaults to winit when a host display is present, tty otherwise.
 
 set -u
 # No job control, so a backgrounded `setsid foo &` does NOT fork — `$!` is the real
@@ -29,8 +31,22 @@ MIN_UPTIME=5
 MAX_FAST_CRASHES=5
 BACKOFF_CAP=16
 
-# Build once up front. Restarts respawn the existing binary — they don't rebuild.
-( cd "$HERE/the-core" && cargo build ) || { echo "[supervisor] build failed"; exit 1; }
+# Build once up front (dev convenience). Restarts respawn the existing binary — they
+# don't rebuild. A login session may have no toolchain in PATH: then we require a
+# pre-built binary instead of failing.
+if command -v cargo >/dev/null 2>&1; then
+    ( cd "$HERE/the-core" && cargo build ) || { echo "[supervisor] build failed"; exit 1; }
+else
+    echo "[supervisor] cargo not in PATH; using the pre-built binary"
+fi
+[ -x "$CORE_BIN" ] || {
+    # Fall back to the VM-bootstrap target dir: vm-bootstrap.sh builds into
+    # ~/.cache/workspace-target so a host-shared repo isn't clobbered, but its
+    # CARGO_TARGET_DIR doesn't survive into a later login session's environment.
+    if [ -x "${HOME:-/root}/.cache/workspace-target/debug/the-core" ]; then
+        CORE_BIN="$HOME/.cache/workspace-target/debug/the-core"
+    fi
+}
 [ -x "$CORE_BIN" ] || { echo "[supervisor] missing/!executable: $CORE_BIN"; exit 1; }
 
 # Capture the HOST display BEFORE overriding WAYLAND_DISPLAY: the-core --winit nests in
@@ -40,9 +56,33 @@ BACKOFF_CAP=16
 HOST_WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}"
 HOST_DISPLAY="${DISPLAY:-}"
 
-# Point clients at the Core's Wayland socket.
-export WAYLAND_DISPLAY="${THESHELL_WAYLAND_DISPLAY:-wayland-1}"
+# Backend: explicit THESHELL_BACKEND wins; else nest when a host compositor exists.
+BACKEND="${THESHELL_BACKEND:-}"
+if [ -z "$BACKEND" ]; then
+    if [ -n "$HOST_WAYLAND_DISPLAY" ] || [ -n "$HOST_DISPLAY" ]; then
+        BACKEND=winit
+    else
+        BACKEND=tty
+    fi
+fi
+echo "[supervisor] backend: $BACKEND"
+
+# Point clients at the Core's Wayland socket, and tell the Core to bind THAT name
+# (THESHELL_BIND_SOCKET) instead of auto-picking the first free wayland-N — a live
+# wayland-1 (e.g. a second session on the same runtime dir) would otherwise silently
+# push the Core to wayland-2 while clients try wayland-1. Default to a PROJECT-SPECIFIC
+# name: nested sessions share the host's runtime dir, where wayland-1 may already be
+# owned by another compositor (a name collision fails the bind outright). A stale
+# leftover socket from a crashed session is replaced by libwayland's flock-based bind,
+# so restarts re-bind the same name and clients keep working across Core restarts.
+export WAYLAND_DISPLAY="${THESHELL_WAYLAND_DISPLAY:-theshell-0}"
+export THESHELL_BIND_SOCKET="$WAYLAND_DISPLAY"
 export GDK_BACKEND=wayland
+# Session identity, defaulting when run from a dev terminal (the session script sets
+# these for real logins) so the D-Bus env propagation below exports meaningful values.
+export XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-wayland}"
+export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-Workspace}"
+export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland}"
 # The shell root, so components/extensions can locate sibling tools (e.g. the gear opening
 # the-wallpaper/settings.js) without hardcoding the repo layout.
 export THESHELL_ROOT="$HERE"
@@ -145,6 +185,38 @@ core_ready() {
     return 1
 }
 
+# One-shot (with retry): publish the session environment to D-Bus-activated services
+# and the systemd user manager, so apps NOT spawned by this supervisor (portal
+# frontends, dbus-activated apps) can still find the Core's display. TTY ONLY: nested
+# runs share the HOST's activation environment, and exporting our private socket into
+# it would misdirect every later D-Bus-activated host app to a dead display after the
+# dev session ends. The guard is set only on success so a transient D-Bus failure is
+# retried at the next component (re)start.
+ENV_PROPAGATED=0
+propagate_session_env() {
+    [ "$BACKEND" = tty ] || return 0
+    [ "$ENV_PROPAGATED" = 0 ] || return 0
+    local vars="WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE GDK_BACKEND QT_QPA_PLATFORM"
+    if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+        # --systemd also imports into the systemd user manager; fall back to plain
+        # D-Bus-only on non-systemd systems, and never fail the session over this.
+        if dbus-update-activation-environment --systemd $vars 2>/dev/null \
+            || dbus-update-activation-environment $vars 2>/dev/null; then
+            ENV_PROPAGATED=1
+        else
+            echo "[supervisor] WARNING: could not publish session env to D-Bus (will retry)"
+        fi
+    elif command -v systemctl >/dev/null 2>&1; then
+        if systemctl --user import-environment $vars 2>/dev/null; then
+            ENV_PROPAGATED=1
+        else
+            echo "[supervisor] WARNING: could not import session env into systemd --user (will retry)"
+        fi
+    else
+        ENV_PROPAGATED=1 # neither tool exists; nothing to retry with
+    fi
+}
+
 CORE_START=0
 BAR_START=0
 CORE_RESTART_AT=0
@@ -154,9 +226,15 @@ CORE_RESTART_AT=0
 # windows live in the Core's Wayland session, not the terminal; Ctrl-C still reaches the
 # supervisor, which orchestrates the teardown.)
 start_core() {
-    # Run with the HOST display (captured above), so --winit nests in the host compositor
-    # rather than the bar/launcher's WAYLAND_DISPLAY (which points at the-core's own socket).
-    WAYLAND_DISPLAY="$HOST_WAYLAND_DISPLAY" DISPLAY="$HOST_DISPLAY" setsid "$CORE_BIN" --winit &
+    if [ "$BACKEND" = tty ]; then
+        # DRM/KMS on a bare TTY under libseat. No host display to nest in — and we must
+        # NOT pass one, so the Core never mistakes our own socket for a host.
+        setsid env -u WAYLAND_DISPLAY -u DISPLAY "$CORE_BIN" --tty &
+    else
+        # Run with the HOST display (captured above), so --winit nests in the host compositor
+        # rather than the bar/launcher's WAYLAND_DISPLAY (which points at the-core's own socket).
+        WAYLAND_DISPLAY="$HOST_WAYLAND_DISPLAY" DISPLAY="$HOST_DISPLAY" setsid "$CORE_BIN" --winit &
+    fi
     CORE_PID=$!
     CORE_START=$(date +%s)
     CORE_RESTART_AT=$CORE_START
@@ -164,6 +242,7 @@ start_core() {
 }
 start_bar() {
     core_ready || echo "[supervisor] Core not ready in time; starting the-bar anyway"
+    propagate_session_env
     setsid gjs -m "$HERE/the-bar/bar.js" &
     BAR_PID=$!
     BAR_START=$(date +%s)
