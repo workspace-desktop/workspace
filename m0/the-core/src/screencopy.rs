@@ -34,6 +34,11 @@ pub type ScreencopyManager = ZwlrScreencopyManagerV1;
 #[derive(Debug, Default)]
 pub struct FrameState {
     pub region: Option<Rectangle<i32, Logical>>,
+    /// The requested output's geometry in SPACE coordinates at capture time. Screencopy
+    /// regions are OUTPUT-LOCAL, but the capture hook's contract is GLOBAL space
+    /// coordinates (it resolves the containing output and translates back) — this is
+    /// what lets a full-output capture land on the right monitor on multi-output.
+    pub output_geo: Option<Rectangle<i32, Logical>>,
 }
 
 impl GlobalDispatch<ZwlrScreencopyManagerV1, ()> for TheCore {
@@ -97,7 +102,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameState> for TheCore {
             // copy and copy_with_damage differ only in the (optional) damage event, which a
             // full read-back capture doesn't track — treat both as a full copy.
             Request::Copy { buffer } | Request::CopyWithDamage { buffer } => {
-                state.screencopy_do_copy(frame, &buffer, data.region);
+                state.screencopy_do_copy(frame, &buffer, data);
             }
             Request::Destroy => {}
             _ => {}
@@ -114,7 +119,11 @@ impl TheCore {
         region: Option<Rectangle<i32, Logical>>,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        let f = data_init.init(frame, FrameState { region });
+        // Resolve the output's space geometry up front, so the later copy can route
+        // the capture to THIS output (not whatever the hook would default to).
+        let output_geo = Output::from_resource(output)
+            .and_then(|out| self.space.output_geometry(&out));
+        let f = data_init.init(frame, FrameState { region, output_geo });
         let Some(size) = self.screencopy_frame_size(output, region) else {
             f.failed();
             return;
@@ -151,14 +160,22 @@ impl TheCore {
         &mut self,
         frame: &ZwlrScreencopyFrameV1,
         buffer: &WlBuffer,
-        region: Option<Rectangle<i32, Logical>>,
+        data: &FrameState,
     ) {
-        let Some(capture) = self.winit_capture.clone() else {
+        let Some(capture) = self.capture_hook.clone() else {
             tracing::warn!("screencopy: no capture backend (TTY backend?)");
             frame.failed();
             return;
         };
-        let Some((pixels, size)) = capture(self, region) else {
+        // Output-local region → global space coordinates (the hook's contract). A
+        // whole-output capture becomes the output's full geometry, so it routes to the
+        // RIGHT monitor on multi-output instead of the space's first.
+        let global_region = match (data.output_geo, data.region) {
+            (Some(geo), Some(r)) => Some(Rectangle::new(geo.loc + r.loc, r.size)),
+            (Some(geo), None) => Some(geo),
+            (None, r) => r, // output already gone; the hook will fail the frame
+        };
+        let Some((pixels, size)) = capture(self, global_region) else {
             frame.failed();
             return;
         };

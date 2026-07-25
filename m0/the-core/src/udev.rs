@@ -66,11 +66,15 @@ use crate::CalloopData;
 
 render_elements! {
     /// Everything the udev path draws into one frame: the software cursor (front-most,
-    /// so [`DrmCompositor`] can also try the hardware cursor plane on it) over the
-    /// space's windows + layer surfaces.
+    /// so [`DrmCompositor`] can also try the hardware cursor plane on it), then either
+    /// the overview's recomposed scene OR the shell chrome over the 1:1 space
+    /// composition. The chrome is built in GLOBAL space coordinates (shared with the
+    /// single-output winit path) and relocated into each output's local frame.
     UdevOutputElements<R, E> where R: ImportAll + ImportMem;
     Space=SpaceRenderElements<R, E>,
     Cursor=crate::cursor::CursorElements<R>,
+    Chrome=smithay::backend::renderer::element::utils::RelocateRenderElement<crate::overlay::OverlayElement<R>>,
+    Overview=crate::overview::OverviewElement<R>,
 }
 
 /// The concrete [`DrmCompositor`] we use: GBM allocator + framebuffer exporter on the
@@ -98,7 +102,12 @@ pub struct UdevData {
 pub struct DeviceBackend {
     pub drm: DrmDevice,
     pub gbm: GbmDevice<DrmDeviceFd>,
-    pub renderer: GlesRenderer,
+    /// `Option` so the render loop / capture hooks can TAKE the renderer out while
+    /// compositing: building a frame needs `&mut TheCore` (space, overview, overlay
+    /// caches), which is impossible while the renderer is borrowed through
+    /// `state.udev`. Always restored before the caller returns — a `None` left behind
+    /// means a re-entrant render was attempted (logged).
+    pub renderer: Option<GlesRenderer>,
     pub render_node: DrmNode,
     pub drm_token: RegistrationToken,
     pub surfaces: HashMap<crtc::Handle, SurfaceData>,
@@ -211,6 +220,24 @@ pub fn init_udev(
             data.state.process_input_event(event);
         })
         .map_err(|e| format!("udev: failed to insert the libinput source: {e}"))?;
+
+    // Screenshot (Core1.Screenshot) + raw capture (zwlr_screencopy) hooks: the same
+    // renderer-generic offscreen path the winit backend uses, borrowing whichever GPU
+    // drives the space's first output. Installed here (not in device_added) so they
+    // keep working across GPU hotplug — each call re-resolves the backend.
+    data.state.capture_hook = Some(std::rc::Rc::new(|state: &mut TheCore, region| {
+        capture_with(state, region, |state, renderer, output, local| {
+            crate::screenshot::capture_offscreen(state, renderer, output, local)
+        })
+        .flatten()
+    }));
+    data.state.screenshot_hook = Some(std::rc::Rc::new(
+        |state: &mut TheCore, region, path: &std::path::Path| {
+            capture_with(state, region, |state, renderer, output, local| {
+                crate::screenshot::capture_to_png(state, renderer, output, local, path);
+            });
+        },
+    ));
 
     tracing::info!("udev: backend up. RUST_LOG=the_core=debug shows key/pointer traffic.");
     Ok(())
@@ -350,7 +377,7 @@ fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu:
         DeviceBackend {
             drm,
             gbm,
-            renderer,
+            renderer: Some(renderer),
             render_node,
             drm_token,
             surfaces,
@@ -503,6 +530,78 @@ fn build_surfaces(
     surfaces
 }
 
+/// Run `f` with the renderer + [`Output`] of the GPU driving the output the capture
+/// targets (the screenshot/screencopy hooks). Checks the renderer out like
+/// [`render_surface`] and always puts it back. `None` when no GPU/output is up yet.
+///
+/// `region` arrives in GLOBAL space coordinates (what the bus/screencopy callers
+/// pass); the capture renderers expect output-LOCAL coordinates, so this resolves the
+/// containing output (falling back to the first) and translates the region across.
+pub(crate) fn capture_with<T>(
+    state: &mut TheCore,
+    region: Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
+    f: impl FnOnce(
+        &mut TheCore,
+        &mut GlesRenderer,
+        &Output,
+        Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
+    ) -> T,
+) -> Option<T> {
+    let (output, local_region) = {
+        let outputs: Vec<(Output, smithay::utils::Rectangle<i32, smithay::utils::Logical>)> = state
+            .space
+            .outputs()
+            .filter_map(|o| state.space.output_geometry(o).map(|g| (o.clone(), g)))
+            .collect();
+        let pick = |region: smithay::utils::Rectangle<i32, smithay::utils::Logical>| {
+            let center = region.loc
+                + smithay::utils::Point::<i32, smithay::utils::Logical>::from((
+                    region.size.w / 2,
+                    region.size.h / 2,
+                ));
+            outputs
+                .iter()
+                .find(|(_, geo)| geo.contains(center))
+                .or_else(|| outputs.first())
+        };
+        let (output, geo) = match &region {
+            Some(r) => pick(*r)?,
+            None => outputs.first()?,
+        };
+        let local = region.map(|mut r| {
+            r.loc -= geo.loc;
+            r
+        });
+        (output.clone(), local)
+    };
+    let node = {
+        let udev = state.udev.as_ref()?;
+        udev.backends.iter().find_map(|(node, backend)| {
+            backend
+                .surfaces
+                .values()
+                .any(|surface| surface.output == output)
+                .then_some(*node)
+        })?
+    };
+    let mut renderer = state
+        .udev
+        .as_mut()?
+        .backends
+        .get_mut(&node)?
+        .renderer
+        .take()?;
+    let out = f(state, &mut renderer, &output, local_region);
+    if let Some(backend) = state
+        .udev
+        .as_mut()
+        .and_then(|udev| udev.backends.get_mut(&node))
+    {
+        backend.renderer = Some(renderer);
+    }
+    Some(out)
+}
+
 /// Render every surface that has pending damage and isn't mid-flip. Scheduled by
 /// [`TheCore::queue_redraw`] on the next tick (so it never runs synchronously inside a
 /// client commit).
@@ -526,25 +625,52 @@ pub(crate) fn render(state: &mut TheCore) {
     }
 }
 
-/// Render a single surface: gather the output's elements, draw a frame, and (if anything
-/// changed) queue the page-flip + send frame callbacks so clients keep animating.
+/// Render a single surface: check out the renderer (so the rest of `state` stays
+/// reachable while compositing), gather the output's elements, draw a frame, and (if
+/// anything changed) queue the page-flip + send frame callbacks so clients keep
+/// animating. The renderer is ALWAYS put back before returning.
 fn render_surface(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
-    let now = state.start_time.elapsed();
-    let space = &state.space;
-    let Some(udev) = state.udev.as_mut() else {
-        return;
+    let (mut renderer, output) = {
+        let Some(udev) = state.udev.as_mut() else {
+            return;
+        };
+        let Some(backend) = udev.backends.get_mut(&node) else {
+            return;
+        };
+        let Some(surface) = backend.surfaces.get_mut(&crtc) else {
+            return;
+        };
+        if surface.pending {
+            return; // a flip is in flight; the vblank will re-render
+        }
+        let Some(renderer) = backend.renderer.take() else {
+            tracing::warn!("udev: renderer checked out (re-entrant render?); skipping frame");
+            return;
+        };
+        (renderer, surface.output.clone())
     };
-    let Some(backend) = udev.backends.get_mut(&node) else {
-        return;
-    };
-    let Some(surface) = backend.surfaces.get_mut(&crtc) else {
-        return;
-    };
-    if surface.pending {
-        return; // a flip is in flight; the vblank will re-render
+    paint_surface(state, &mut renderer, node, crtc, &output);
+    // Restore unconditionally — even if the GPU was hot-removed mid-frame (then the
+    // renderer dies with its backend, which is the correct lifecycle anyway).
+    if let Some(backend) = state
+        .udev
+        .as_mut()
+        .and_then(|udev| udev.backends.get_mut(&node))
+    {
+        backend.renderer = Some(renderer);
     }
-    let renderer = &mut backend.renderer;
-    let output = &surface.output;
+}
+
+/// The actual frame work for [`render_surface`], free to early-return: the caller
+/// restores the checked-out renderer no matter how we leave.
+fn paint_surface(
+    state: &mut TheCore,
+    renderer: &mut GlesRenderer,
+    node: DrmNode,
+    crtc: crtc::Handle,
+    output: &Output,
+) {
+    let now = state.start_time.elapsed();
 
     // The cursor is front-most: client surface when one is set, the embedded arrow for
     // named cursors, nothing when hidden — and only on the output the pointer is on.
@@ -553,13 +679,20 @@ fn render_surface(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
         .get_pointer()
         .map(|p| p.current_location())
         .unwrap_or_default();
+    let output_geo = state.space.output_geometry(output).unwrap_or_default();
     // A client-owned cursor surface animates via wl_surface.frame callbacks — it needs
     // `done` events like any other surface, or an animated cursor freezes on frame 1.
+    // Only from the output the pointer is actually ON (mirroring cursor_elements):
+    // callbacks from the other output would pace the client at the wrong vblank and
+    // accumulate phantom damage.
     let cursor_surface = match &state.cursor_status {
-        smithay::input::pointer::CursorImageStatus::Surface(s) => Some(s.clone()),
+        smithay::input::pointer::CursorImageStatus::Surface(s)
+            if output_geo.to_f64().contains(pointer_location) =>
+        {
+            Some(s.clone())
+        }
         _ => None,
     };
-    let output_geo = state.space.output_geometry(output).unwrap_or_default();
     let mut elements: Vec<UdevOutputElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>> =
         crate::cursor::cursor_elements(
             renderer,
@@ -571,19 +704,64 @@ fn render_surface(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
         .into_iter()
         .map(Into::into)
         .collect();
-    match space.render_elements_for_output(renderer, output, 1.0) {
-        Ok(e) => elements.extend(e.into_iter().map(Into::into)),
-        Err(e) => {
-            tracing::warn!(error = %e, "udev: gathering render elements failed");
-            return;
+
+    if state.overview_render_active() {
+        // Overview mode: the scene is recomposed (backdrop, the shrunken rounded tile,
+        // the workspace strip, the bar on top) — same builder as the winit path. The
+        // 1:1 overlays (drop pill, tab chrome) belong to the normal scene and are
+        // skipped with it.
+        let t = state.overview_t();
+        elements.extend(
+            crate::overview::overview_elements::<GlesRenderer>(state, renderer, output, t)
+                .into_iter()
+                .map(Into::into),
+        );
+    } else {
+        // The 1:1 scene + the shell chrome on top (drop pill, tab strips + labels,
+        // constraint tints) — the shared builder from the winit path. Chrome comes in
+        // GLOBAL space coordinates; relocate it into this output's local frame (the
+        // DrmCompositor culls what lands outside, so multi-monitor each CRTC shows
+        // only its own slice).
+        let shift = (-output_geo.loc.x, -output_geo.loc.y);
+        elements.extend(
+            crate::overlay::chrome_elements(state, renderer)
+                .into_iter()
+                .map(|e| {
+                    smithay::backend::renderer::element::utils::RelocateRenderElement::from_element(
+                        e,
+                        shift,
+                        smithay::backend::renderer::element::utils::Relocate::Relative,
+                    )
+                })
+                .map(Into::into),
+        );
+        match state.space.render_elements_for_output(renderer, output, 1.0) {
+            Ok(e) => elements.extend(e.into_iter().map(Into::into)),
+            Err(e) => {
+                tracing::warn!(error = %e, "udev: gathering render elements failed");
+                return;
+            }
         }
+    }
+
+    let frame = {
+        let Some(udev) = state.udev.as_mut() else {
+            return;
+        };
+        let Some(backend) = udev.backends.get_mut(&node) else {
+            return;
+        };
+        let Some(surface) = backend.surfaces.get_mut(&crtc) else {
+            return;
+        };
+        surface.compositor.render_frame::<GlesRenderer, _>(
+            renderer,
+            &elements,
+            [0.1, 0.1, 0.1, 1.0],
+            FrameFlags::DEFAULT,
+        )
     };
-    let frame = match surface.compositor.render_frame::<GlesRenderer, _>(
-        renderer,
-        &elements,
-        [0.1, 0.1, 0.1, 1.0],
-        FrameFlags::DEFAULT,
-    ) {
+    let frame = match frame {
         Ok(f) => f,
         Err(e) => {
             tracing::warn!(error = %e, "udev: render_frame failed");
@@ -593,12 +771,13 @@ fn render_surface(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
     // `throttle` is inert here (the scanout closure always matches) — just future-proofing; the
     // real anti-spin is the vblank-gated queue_frame loop below.
     let throttle = Some(Duration::from_millis(16));
+    let space = &state.space;
 
     if frame.is_empty {
         // Damage-less commit: no flip to queue, but STILL answer committed clients — else a
         // live bar anchor edit (an anchor change that doesn't repaint) never re-commits and
         // GTK4's frame clock stays frozen until an input event. A `wl_surface.frame` callback
-        // means "now is a good time to draw", NOT "your pixels changed". This is the new fix.
+        // means "now is a good time to draw", NOT "your pixels changed".
         for window in space.elements() {
             window.send_frame(output, now, throttle, |_, _| Some(output.clone()));
         }
@@ -614,30 +793,58 @@ fn render_surface(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
                 |_, _| Some(output.clone()),
             );
         }
-        return; // settled client → no flip → idle (no spin)
+    } else {
+        let queued = {
+            let Some(udev) = state.udev.as_mut() else {
+                return;
+            };
+            let Some(backend) = udev.backends.get_mut(&node) else {
+                return;
+            };
+            let Some(surface) = backend.surfaces.get_mut(&crtc) else {
+                return;
+            };
+            match surface.compositor.queue_frame(()) {
+                Ok(()) => {
+                    surface.pending = true;
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "udev: queue_frame failed");
+                    false
+                }
+            }
+        };
+        if !queued {
+            return;
+        }
+        // Damaged frame: answer clients after the flip is queued, so a damaged frame
+        // sends exactly one callback (no double-send).
+        for window in space.elements() {
+            window.send_frame(output, now, throttle, |_, _| Some(output.clone()));
+        }
+        for layer in layer_map_for_output(output).layers() {
+            layer.send_frame(output, now, throttle, |_, _| Some(output.clone()));
+        }
+        if let Some(cursor) = &cursor_surface {
+            smithay::desktop::utils::send_frames_surface_tree(
+                cursor,
+                output,
+                now,
+                throttle,
+                |_, _| Some(output.clone()),
+            );
+        }
     }
-    if let Err(e) = surface.compositor.queue_frame(()) {
-        tracing::warn!(error = %e, "udev: queue_frame failed");
-        return;
-    }
-    surface.pending = true;
-    // Damaged frame: answer clients after the flip is queued — unchanged from before, so a
-    // damaged frame sends exactly one callback (no double-send); only the damage-less branch
-    // above is new.
-    for window in space.elements() {
-        window.send_frame(output, now, throttle, |_, _| Some(output.clone()));
-    }
-    for layer in layer_map_for_output(output).layers() {
-        layer.send_frame(output, now, throttle, |_, _| Some(output.clone()));
-    }
-    if let Some(cursor) = &cursor_surface {
-        smithay::desktop::utils::send_frames_surface_tree(
-            cursor,
-            output,
-            now,
-            throttle,
-            |_, _| Some(output.clone()),
-        );
+
+    // Animations keep painting until they settle (bounded bursts, not a busy loop):
+    // the overview's entry/exit zoom and the drop pill's 120ms appear. Mirrors the
+    // winit path's continuation.
+    let overlay_anim_active = state.drag_preview_since.is_some_and(|since| {
+        state.start_time.elapsed().saturating_sub(since) < Duration::from_millis(120)
+    });
+    if (overlay_anim_active && state.drag_preview.is_some()) || state.overview_anim_active() {
+        state.queue_redraw();
     }
 }
 
@@ -750,11 +957,11 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     if state.dmabuf_main_node == Some(node) {
         state.dmabuf_main_node = None;
         let successor = state.udev.as_mut().and_then(|udev| {
-            udev
-                .backends
-                .iter_mut()
-                .next()
-                .map(|(n, b)| (*n, b.renderer.dmabuf_formats(), b.render_node))
+            udev.backends.iter_mut().next().and_then(|(n, b)| {
+                b.renderer
+                    .as_mut()
+                    .map(|r| (*n, r.dmabuf_formats(), b.render_node))
+            })
         });
         if let Some(old) = state.dmabuf_global.take() {
             state

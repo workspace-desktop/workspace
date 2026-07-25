@@ -111,16 +111,13 @@ pub fn run() -> Result<bool, Box<dyn std::error::Error>> {
     // no Wayland surface), so it runs on either backend.
     data.state.spawn_portal();
 
-    // Pre-warm the app launcher (hidden) so the first Super+Space is instant — it just
-    // toggles its resident process rather than cold-starting gjs+GTK. Layer-shell clients
-    // composite on both backends (space.render_elements_for_output includes layers), so
-    // this runs on TTY too. The GRID stays winit-only for now: it drives the Overview1
-    // APP_GRID state, whose render path is winit-only — pre-warming it on TTY would let
-    // double-Super activate an overview that never draws (input/render desync).
+    // Pre-warm the app launcher AND the app grid (both hidden) so the first Super+Space
+    // / double-Super open is instant — each just toggles its resident process rather
+    // than cold-starting gjs+GTK (+ the grid's app discovery, ~1s). Layer-shell clients
+    // composite via space.render_elements_for_output and the overview render path
+    // exists on both backends, so this runs on TTY too.
     data.state.spawn_launcher(true);
-    if matches!(backend, Backend::Winit) {
-        data.state.spawn_grid(true);
-    }
+    data.state.spawn_grid(true);
 
     event_loop.run(None, &mut data, move |data| {
         // Flush queued protocol events (e.g. layer-surface / xdg configures) to

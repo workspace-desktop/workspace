@@ -158,7 +158,14 @@ impl smithay::wayland::dmabuf::DmabufHandler for TheCore {
                     _ => udev.backends.values_mut().next(),
                 };
                 match backend {
-                    Some(b) => b.renderer.import_dmabuf(&dmabuf, None).is_ok(),
+                    Some(b) => b
+                        .renderer
+                        .as_mut()
+                        .map(|r| r.import_dmabuf(&dmabuf, None).is_ok())
+                        // Unreachable in practice: imports are dispatched on the same
+                        // single thread that checks the renderer out, never nested.
+                        // Fail closed anyway — a blind accept strands the buffer.
+                        .unwrap_or(false),
                     None => false,
                 }
             }

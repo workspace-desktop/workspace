@@ -105,7 +105,7 @@ pub fn init_winit(
     // Redraw handler, so the backend RefCell is free to borrow.
     let shot_backend = Rc::clone(&backend);
     let shot_output = output.clone();
-    data.state.winit_screenshot = Some(Rc::new(
+    data.state.screenshot_hook = Some(Rc::new(
         move |state: &mut TheCore, region, path: &std::path::Path| {
             let mut b = shot_backend.borrow_mut();
             crate::screenshot::capture_to_png(state, b.renderer(), &shot_output, region, path);
@@ -115,7 +115,7 @@ pub fn init_winit(
     // read-back for the compositor to blit into a client's shm buffer.
     let cap_backend = Rc::clone(&backend);
     let cap_output = output.clone();
-    data.state.winit_capture = Some(Rc::new(move |state: &mut TheCore, region| {
+    data.state.capture_hook = Some(Rc::new(move |state: &mut TheCore, region| {
         let mut b = cap_backend.borrow_mut();
         crate::screenshot::capture_offscreen(state, b.renderer(), &cap_output, region)
     }));
@@ -176,96 +176,9 @@ pub fn init_winit(
                     // *later* dispatch) re-arms the Timer cleanly for the next frame.
                     state.redraw_queued = false;
 
-                    // Animation progress for overlays (0..1 over ANIM_DURATION since
-                    // the preview zone appeared); 1.0 = no animation in flight.
-                    const ANIM_DURATION: Duration = Duration::from_millis(120);
-                    let progress = state
-                        .drag_preview_since
-                        .map(|since| {
-                            let elapsed = state.start_time.elapsed().saturating_sub(since);
-                            (elapsed.as_secs_f32() / ANIM_DURATION.as_secs_f32()).min(1.0)
-                        })
-                        .unwrap_or(1.0);
-
-                    // Gather scene overlays (drag drop pill, stack tab strips, future
-                    // extension actors) BEFORE borrowing the space — building them
-                    // mutates the buffers; the returned elements own their data.
-                    let mut overlays = crate::overlay::drop_pill_elements::<GlesRenderer>(
-                        state.drag_preview,
-                        &mut state.drop_pill,
-                        1.0,
-                        progress,
-                    );
-                    let tab_bars = state.with_layout(|layout, _, _| layout.tab_bars().to_vec());
-
-                    // Snapshot each window's title + app_id for the tab labels/icons
-                    // (built below, once the renderer is bound) — only when there's a
-                    // stack to label.
-                    let mut titles: std::collections::HashMap<crate::layout::WinId, String> =
-                        std::collections::HashMap::new();
-                    let mut app_ids: std::collections::HashMap<crate::layout::WinId, String> =
-                        std::collections::HashMap::new();
-                    if !tab_bars.is_empty() {
-                        for w in state.space.elements() {
-                            let Some(id) = crate::layout::window_state(w).map(|s| s.id) else {
-                                continue;
-                            };
-                            let Some(surface) = w.toplevel().map(|t| t.wl_surface().clone()) else {
-                                continue;
-                            };
-                            let (title, app_id) = smithay::wayland::compositor::with_states(
-                                &surface,
-                                |states| {
-                                    let d = states
-                                        .data_map
-                                        .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>();
-                                    match d {
-                                        Some(d) => {
-                                            let g = d.lock().unwrap();
-                                            (g.title.clone(), g.app_id.clone())
-                                        }
-                                        None => (None, None),
-                                    }
-                                },
-                            );
-                            titles.insert(id, title.unwrap_or_default());
-                            app_ids.insert(id, app_id.unwrap_or_default());
-                        }
-                    }
-
-                    // Tiles whose window can't satisfy its min/max size (it overflows
-                    // the tile, or can't fill it) — flagged with an amber indicator.
-                    let tile_rects = state.with_layout(|layout, _, _| layout.tiles());
-                    let constrained: Vec<_> = tile_rects
-                        .into_iter()
-                        .filter(|&(win, tile)| {
-                            let Some(surface) = state
-                                .space
-                                .elements()
-                                .find(|w| {
-                                    crate::layout::window_state(w).is_some_and(|s| s.id == win)
-                                })
-                                .and_then(|w| w.toplevel().map(|t| t.wl_surface().clone()))
-                            else {
-                                return false;
-                            };
-                            let (min, max) = smithay::wayland::compositor::with_states(
-                                &surface,
-                                |states| {
-                                    let mut cached = states
-                                        .cached_state
-                                        .get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
-                                    let c = cached.current();
-                                    (c.min_size, c.max_size)
-                                },
-                            );
-                            (min.w > 0 && tile.size.w < min.w)
-                                || (min.h > 0 && tile.size.h < min.h)
-                                || (max.w > 0 && tile.size.w > max.w)
-                                || (max.h > 0 && tile.size.h > max.h)
-                        })
-                        .collect();
-
+                    // The scene chrome (drop pill, tab strips + labels, constraint
+                    // tints) is gathered by crate::overlay::chrome_elements INSIDE the
+                    // bind below — it needs the bound renderer for texture imports.
                     let mut backend = backend.borrow_mut();
                     // buffer_age feeds the damage tracker so it can reuse the
                     // previous buffer's contents (only meaningful once bound — see
@@ -314,44 +227,9 @@ pub fn init_winit(
                                 }
                             }
                         } else {
-                        // Overlays render front-to-back (index 0 on top), so push the
-                        // tab LABELS before the solid tab BACKGROUNDS — the text must
-                        // sit on top of its segment fill. Labels need the renderer to
-                        // import their text textures, hence built here inside the bind.
-                        overlays.extend(crate::overlay::tab_label_elements(
-                            renderer,
-                            &tab_bars,
-                            &titles,
-                            &app_ids,
-                            &mut state.text_renderer,
-                            &mut state.tab_chrome,
-                            1.0,
-                        ));
-                        // A throttled icon decode must be retried on a LATER frame —
-                        // the loop is demand-driven, so without arming a redraw the
-                        // tab would keep its stale/absent icon indefinitely.
-                        if let Some(at) = state.tab_chrome.icon_retry_at() {
-                            let wait = at
-                                .saturating_duration_since(std::time::Instant::now())
-                                .max(Duration::from_millis(1));
-                            let timer = smithay::reexports::calloop::timer::Timer::from_duration(wait);
-                            let _ = state.loop_handle.insert_source(timer, |_, _, data| {
-                                data.state.queue_redraw();
-                                smithay::reexports::calloop::timer::TimeoutAction::Drop
-                            });
-                        }
-                        overlays.extend(crate::overlay::tab_bar_elements::<GlesRenderer>(
-                            &tab_bars,
-                            &mut state.tab_buffers,
-                            1.0,
-                        ));
-                        // The constraint tint sits closest to the window (added last =
-                        // bottom of the overlay stack), so tabs/labels stay on top.
-                        overlays.extend(crate::overlay::constraint_elements::<GlesRenderer>(
-                            &constrained,
-                            &mut state.constraint_buffers,
-                            1.0,
-                        ));
+                        // The 1:1 scene + the shell chrome on top (shared with the
+                        // udev render path — see crate::overlay::chrome_elements).
+                        let overlays = crate::overlay::chrome_elements(state, renderer);
                         match render_output::<_, crate::overlay::OverlayElement<GlesRenderer>, _, _>(
                             &output,
                             renderer,
@@ -429,7 +307,11 @@ pub fn init_winit(
                     // painting until it settles. This self-terminates at progress
                     // >= 1.0, so it's a bounded burst, not the old busy loop. The
                     // overview's entry/exit zoom rides the same scheme.
-                    if (progress < 1.0 && state.drag_preview.is_some())
+                    let overlay_anim_active = state.drag_preview_since.is_some_and(|since| {
+                        state.start_time.elapsed().saturating_sub(since)
+                            < Duration::from_millis(120)
+                    });
+                    if (overlay_anim_active && state.drag_preview.is_some())
                         || state.overview_anim_active()
                     {
                         state.queue_redraw();

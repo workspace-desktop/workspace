@@ -121,6 +121,10 @@ pub struct TheCore {
     /// Cached stack-tab chrome (title labels, the "×" glyph, app icons), rebuilt only
     /// when the underlying title/icon/width changes. See [`crate::overlay`].
     pub tab_chrome: crate::overlay::TabChromeCache,
+    /// True while an icon-decode retry Timer is in flight (see
+    /// [`crate::overlay::chrome_elements`]): the udev path calls the chrome builder once
+    /// per CRTC, and without the guard a throttled icon would arm one timer per monitor.
+    pub icon_retry_armed: bool,
     /// True between intercepting a `Super+T` press and its matching `t` release, so
     /// the release is swallowed too even if the user lets go of Super first (the
     /// client must not see an unmatched key-up). See [`crate::input`].
@@ -142,18 +146,20 @@ pub struct TheCore {
     pub pending_tab_release: bool,
     /// The overview state machine (M3 stage 1) + its persistent render chrome.
     pub overview: crate::overview::OverviewMode,
-    /// Type-erased "render the scene offscreen and save a PNG" hook, installed by
-    /// [`init_winit`](crate::winit::init_winit) (None on the TTY backend / in tests —
-    /// `Core1.Screenshot` then logs and no-ops). Deliberately NOT frame-coupled: the
-    /// nested window only gets host frames while visible. See [`crate::screenshot`].
+    /// Type-erased "render the scene offscreen and save a PNG" hook, installed by the
+    /// active backend (winit or udev; `None` in tests — `Core1.Screenshot` then logs
+    /// and no-ops). Deliberately NOT frame-coupled: the winit window only gets host
+    /// frames while visible, and a udev CRTC may be mid-flip. See [`crate::screenshot`].
     #[allow(clippy::type_complexity)]
-    pub winit_screenshot:
+    pub screenshot_hook:
         Option<Rc<dyn Fn(&mut TheCore, Option<Rectangle<i32, Logical>>, &std::path::Path)>>,
     /// The raw-pixel capture for `zwlr_screencopy` (see [`crate::screencopy`]): renders the
-    /// scene and returns the `Abgr8888` read-back (bottom-up) + its size, or `None`. Same
-    /// backend-renderer bridge as [`winit_screenshot`]; `None` off the winit backend.
+    /// scene and returns the `Abgr8888` read-back (top-down rows, matching the screencopy
+    /// blit) + its size, or `None`. Same backend-renderer bridge as [`screenshot_hook`];
+    /// `None` until a backend installs it. The region is in GLOBAL space coordinates
+    /// (multi-output backends resolve + translate it; single-output global == local).
     #[allow(clippy::type_complexity)]
-    pub winit_capture: Option<
+    pub capture_hook: Option<
         Rc<
             dyn Fn(
                 &mut TheCore,
@@ -466,6 +472,7 @@ impl TheCore {
             constraint_buffers: std::collections::HashMap::new(),
             text_renderer: crate::text::TextRenderer::new(),
             tab_chrome: crate::overlay::TabChromeCache::default(),
+            icon_retry_armed: false,
             pending_super_t_release: false,
             pending_super_space_release: false,
             pending_super_f_release: false,
@@ -474,8 +481,8 @@ impl TheCore {
             always_float_apps: std::collections::HashSet::new(),
             pending_tab_release: false,
             overview: crate::overview::OverviewMode::default(),
-            winit_screenshot: None,
-            winit_capture: None,
+            screenshot_hook: None,
+            capture_hook: None,
             pending_super_overview: false,
             last_super_tap: None,
             pending_esc_release: false,
@@ -1534,11 +1541,11 @@ impl TheCore {
         self.spawn_portal();
     }
 
-    /// Same deferred respawn for the pre-warmed app grid. Only the winit backend
-    /// pre-warms it; without a respawn, double-Super would silently do nothing (the
-    /// grid drives Overview1 state purely by reacting to StateChanged).
+    /// Same deferred respawn for the pre-warmed app grid. Without a respawn,
+    /// double-Super would silently do nothing (the grid drives Overview1 state purely
+    /// by reacting to StateChanged).
     fn maybe_respawn_grid(&mut self) {
-        if self.udev.is_some() || !self.grid_children.is_empty() || self.grid_guard.gave_up() {
+        if !self.grid_children.is_empty() || self.grid_guard.gave_up() {
             return;
         }
         if let Some(wait) = self.grid_guard.wait_remaining() {
@@ -1874,7 +1881,7 @@ impl TheCore {
     /// backend hook. The bus validated the name; the path is always inside the
     /// shell's private screenshot dir.
     pub fn take_screenshot(&mut self, region: Option<Rectangle<i32, Logical>>, name: &str) {
-        match (crate::screenshot::path_for(name), self.winit_screenshot.clone()) {
+        match (crate::screenshot::path_for(name), self.screenshot_hook.clone()) {
             (Some(path), Some(hook)) => hook(self, region, &path),
             (None, _) => tracing::warn!("Screenshot: XDG_RUNTIME_DIR unset"),
             (_, None) => tracing::warn!("Screenshot: no render backend hook (TTY/tests)"),

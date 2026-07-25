@@ -420,6 +420,151 @@ where
     out
 }
 
+/// All the shell chrome drawn over the 1:1 scene — the drag drop pill, stack tab
+/// strips + labels/icons, and the size-constraint tints — front-to-back. Shared by the
+/// winit and udev render paths; needs the renderer for text/icon texture imports.
+/// (The overview recomposes the whole scene instead — see [`crate::overview`].)
+pub fn chrome_elements(
+    state: &mut crate::state::TheCore,
+    renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+) -> Vec<OverlayElement<smithay::backend::renderer::gles::GlesRenderer>> {
+    use smithay::backend::renderer::gles::GlesRenderer;
+    use std::time::Duration;
+
+    // Animation progress for overlays (0..1 over ANIM_DURATION since the preview zone
+    // appeared); 1.0 = no animation in flight.
+    const ANIM_DURATION: Duration = Duration::from_millis(120);
+    let progress = state
+        .drag_preview_since
+        .map(|since| {
+            let elapsed = state.start_time.elapsed().saturating_sub(since);
+            (elapsed.as_secs_f32() / ANIM_DURATION.as_secs_f32()).min(1.0)
+        })
+        .unwrap_or(1.0);
+
+    // Gather scene overlays (drag drop pill, stack tab strips, future extension
+    // actors) BEFORE borrowing the space — building them mutates the buffers; the
+    // returned elements own their data.
+    let mut overlays = drop_pill_elements::<GlesRenderer>(
+        state.drag_preview,
+        &mut state.drop_pill,
+        1.0,
+        progress,
+    );
+    let tab_bars = state.with_layout(|layout, _, _| layout.tab_bars().to_vec());
+
+    // Snapshot each window's title + app_id for the tab labels/icons (built below,
+    // once the renderer is bound) — only when there's a stack to label.
+    let mut titles: HashMap<WinId, String> = HashMap::new();
+    let mut app_ids: HashMap<WinId, String> = HashMap::new();
+    if !tab_bars.is_empty() {
+        for w in state.space.elements() {
+            let Some(id) = crate::layout::window_state(w).map(|s| s.id) else {
+                continue;
+            };
+            let Some(surface) = w.toplevel().map(|t| t.wl_surface().clone()) else {
+                continue;
+            };
+            let (title, app_id) =
+                smithay::wayland::compositor::with_states(&surface, |states| {
+                    let d = states
+                        .data_map
+                        .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>();
+                    match d {
+                        Some(d) => {
+                            let g = d.lock().unwrap();
+                            (g.title.clone(), g.app_id.clone())
+                        }
+                        None => (None, None),
+                    }
+                });
+            titles.insert(id, title.unwrap_or_default());
+            app_ids.insert(id, app_id.unwrap_or_default());
+        }
+    }
+
+    // Tiles whose window can't satisfy its min/max size (it overflows the tile, or
+    // can't fill it) — flagged with an amber indicator.
+    let tile_rects = state.with_layout(|layout, _, _| layout.tiles());
+    let constrained: Vec<_> = tile_rects
+        .into_iter()
+        .filter(|&(win, tile)| {
+            let Some(surface) = state
+                .space
+                .elements()
+                .find(|w| crate::layout::window_state(w).is_some_and(|s| s.id == win))
+                .and_then(|w| w.toplevel().map(|t| t.wl_surface().clone()))
+            else {
+                return false;
+            };
+            let (min, max) = smithay::wayland::compositor::with_states(&surface, |states| {
+                let mut cached = states
+                    .cached_state
+                    .get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
+                let c = cached.current();
+                (c.min_size, c.max_size)
+            });
+            (min.w > 0 && tile.size.w < min.w)
+                || (min.h > 0 && tile.size.h < min.h)
+                || (max.w > 0 && tile.size.w > max.w)
+                || (max.h > 0 && tile.size.h > max.h)
+        })
+        .collect();
+
+    // Overlays render front-to-back (index 0 on top), so push the tab LABELS before
+    // the solid tab BACKGROUNDS — the text must sit on top of its segment fill.
+    // Labels need the renderer to import their text textures, hence built here.
+    overlays.extend(tab_label_elements(
+        renderer,
+        &tab_bars,
+        &titles,
+        &app_ids,
+        &mut state.text_renderer,
+        &mut state.tab_chrome,
+        1.0,
+    ));
+    // A throttled icon decode must be retried on a LATER frame — the loop is
+    // demand-driven, so without arming a redraw the tab would keep its stale/absent
+    // icon indefinitely. One timer at a time: the udev path runs this builder once per
+    // CRTC, and without the guard each monitor would arm its own.
+    if !state.icon_retry_armed {
+        if let Some(at) = state.tab_chrome.icon_retry_at() {
+            let wait = at
+                .saturating_duration_since(std::time::Instant::now())
+                .max(Duration::from_millis(1));
+            let timer = smithay::reexports::calloop::timer::Timer::from_duration(wait);
+            // Arm the guard only on a successful insert — a failed insert fires
+            // nothing, and a latched guard would suppress icon retries for the rest
+            // of the session.
+            if state
+                .loop_handle
+                .insert_source(timer, |_, _, data| {
+                    data.state.icon_retry_armed = false;
+                    data.state.queue_redraw();
+                    smithay::reexports::calloop::timer::TimeoutAction::Drop
+                })
+                .is_ok()
+            {
+                state.icon_retry_armed = true;
+            }
+        }
+    }
+    overlays.extend(tab_bar_elements::<GlesRenderer>(
+        &tab_bars,
+        &mut state.tab_buffers,
+        1.0,
+    ));
+    // The constraint tint sits closest to the window (added last = bottom of the
+    // overlay stack), so tabs/labels stay on top.
+    overlays.extend(constraint_elements::<GlesRenderer>(
+        &constrained,
+        &mut state.constraint_buffers,
+        1.0,
+    ));
+    overlays
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;

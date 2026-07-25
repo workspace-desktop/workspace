@@ -301,13 +301,6 @@ impl TheCore {
         if show == self.overview.showing {
             return;
         }
-        // The TTY render path doesn't composite the overview yet (winit-only): an
-        // invisible overview would still own the pointer and eat every window click.
-        // Refuse to enter rather than blind the session.
-        if show && self.udev.is_some() {
-            tracing::info!("overview is not available on the TTY backend yet");
-            return;
-        }
         // A live move/resize drag cannot meaningfully continue into (or out of) the
         // shrunken scene — end it cleanly first, same as a workspace switch does.
         self.cancel_pointer_grab();
