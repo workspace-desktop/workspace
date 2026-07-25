@@ -241,28 +241,17 @@ impl TheCore {
             InputEvent::PointerMotion { event, .. } => {
                 // Relative motion (libinput mice on the TTY backend; winit only ever
                 // emits the absolute variant). Accumulate the delta onto the current
-                // pointer location and clamp to the output so the cursor can't leave it.
-                let Some(output) = self.space.outputs().next() else {
-                    return;
-                };
-                let Some(output_geo) = self.space.output_geometry(output) else {
-                    return;
-                };
-                // A zero-size output would make the clamp bounds invalid (min > max),
-                // which `f64::clamp` panics on. Can't happen with a real DRM mode, but
-                // guard it — a panic here kills the session.
-                if output_geo.size.w <= 0 || output_geo.size.h <= 0 {
+                // pointer location and clamp to the visible outputs: the cursor can
+                // cross between monitors, but can't land in a mixed-resolution dead
+                // zone (where it wouldn't render and nothing would take focus).
+                if self.space.outputs().next().is_none() {
                     return;
                 }
                 let Some(pointer) = self.seat.get_pointer() else {
                     return;
                 };
 
-                let mut pos = pointer.current_location() + event.delta();
-                let max_x = (output_geo.loc.x + output_geo.size.w) as f64;
-                let max_y = (output_geo.loc.y + output_geo.size.h) as f64;
-                pos.x = pos.x.clamp(output_geo.loc.x as f64, max_x - 1.0);
-                pos.y = pos.y.clamp(output_geo.loc.y as f64, max_y - 1.0);
+                let pos = self.clamp_to_outputs(pointer.current_location() + event.delta());
 
                 let serial = SERIAL_COUNTER.next_serial();
                 let under = self.pointer_surface_under(pos);
@@ -282,14 +271,19 @@ impl TheCore {
                 }
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
-                let Some(output) = self.space.outputs().next() else {
+                // Absolute devices (tablets, touchpads in absolute mode, the nested
+                // winit pointer) map onto the union of all outputs — same frame the
+                // relative-motion clamp uses.
+                let Some(bbox) = self.outputs_bbox() else {
                     return;
                 };
-                let Some(output_geo) = self.space.output_geometry(output) else {
+                if bbox.size.w <= 0 || bbox.size.h <= 0 {
                     return;
-                };
+                }
 
-                let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
+                let pos = self.clamp_to_outputs(
+                    event.position_transformed(bbox.size) + bbox.loc.to_f64(),
+                );
 
                 // An armed overview drag follows the cursor; past the slop threshold it
                 // becomes a real drag (the renderer draws the ghost + drop feedback).

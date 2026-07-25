@@ -765,6 +765,66 @@ impl TheCore {
         socket_name
     }
 
+    /// The union bounding box of every mapped output, in space coordinates — the
+    /// frame the pointer is clamped to (multi-monitor: the cursor crosses between
+    /// outputs but can't be lost in dead space). `None` with no outputs.
+    pub fn outputs_bbox(&self) -> Option<Rectangle<i32, Logical>> {
+        let mut bbox: Option<Rectangle<i32, Logical>> = None;
+        for output in self.space.outputs() {
+            let Some(geo) = self.space.output_geometry(output) else {
+                continue;
+            };
+            bbox = Some(match bbox {
+                Some(b) => b.merge(geo),
+                None => geo,
+            });
+        }
+        bbox
+    }
+
+    /// Clamp a pointer position to the visible outputs: first to the union bbox, and
+    /// if that lands in a DEAD ZONE (mixed resolutions or a hotplug gap leave bbox
+    /// pixels that belong to no output — where the cursor wouldn't render and nothing
+    /// would take focus), snap to the nearest point on the nearest output.
+    pub fn clamp_to_outputs(&self, pos: Point<f64, Logical>) -> Point<f64, Logical> {
+        let geoms: Vec<Rectangle<i32, Logical>> = self
+            .space
+            .outputs()
+            .filter_map(|o| self.space.output_geometry(o))
+            .collect();
+        if geoms.is_empty() {
+            return pos;
+        }
+        let clamp_axis = |v: f64, lo: i32, hi: i32| {
+            if hi <= lo {
+                lo as f64
+            } else {
+                v.clamp(lo as f64, hi as f64 - 1.0)
+            }
+        };
+        let mut p = pos;
+        if let Some(bbox) = self.outputs_bbox() {
+            p.x = clamp_axis(p.x, bbox.loc.x, bbox.loc.x + bbox.size.w);
+            p.y = clamp_axis(p.y, bbox.loc.y, bbox.loc.y + bbox.size.h);
+        }
+        if geoms.iter().any(|g| g.to_f64().contains(p)) {
+            return p;
+        }
+        // Dead zone: nearest point on the nearest output.
+        let mut best = (f64::MAX, p);
+        for g in geoms {
+            let q = Point::from((
+                clamp_axis(p.x, g.loc.x, g.loc.x + g.size.w),
+                clamp_axis(p.y, g.loc.y, g.loc.y + g.size.h),
+            ));
+            let d = (p.x - q.x).powi(2) + (p.y - q.y).powi(2);
+            if d < best.0 {
+                best = (d, q);
+            }
+        }
+        best.1
+    }
+
     /// The surface (and its global location) under a given point, used for
     /// pointer focus. Hit-tests in the same z-order the output is composited:
     /// Overlay/Top layer surfaces (the bar) above windows, then windows, then

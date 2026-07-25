@@ -114,10 +114,12 @@ pub struct DeviceBackend {
 }
 
 /// One scanout output: its DRM compositor, the smithay [`Output`] (mapped into the
-/// `Space`), and whether a page-flip is currently in flight.
+/// `Space`), the connector driving it (so a disconnect can be reconciled), and whether
+/// a page-flip is currently in flight.
 pub struct SurfaceData {
     pub compositor: GbmDrmCompositor,
     pub output: Output,
+    pub connector: connector::Handle,
     pub pending: bool,
     global: GlobalId,
 }
@@ -205,9 +207,7 @@ pub fn init_udev(
             UdevEvent::Added { device_id, path } => {
                 device_added(&mut data.state, device_id, path, &hotplug_primary)
             }
-            UdevEvent::Changed { device_id } => {
-                tracing::info!(device_id, "udev: device changed")
-            }
+            UdevEvent::Changed { device_id } => device_changed(&mut data.state, device_id),
             UdevEvent::Removed { device_id } => device_removed(&mut data.state, device_id),
         })
         .map_err(|e| format!("udev: failed to insert the udev source: {e}"))?;
@@ -425,109 +425,162 @@ fn build_surfaces(
         if info.state() != connector::State::Connected {
             continue;
         }
-        let Some(mode) = info
-            .modes()
-            .iter()
-            .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
-            .or_else(|| info.modes().first())
-            .copied()
-        else {
-            tracing::warn!(connector = ?info.interface(), "udev: connected output has no modes");
-            continue;
-        };
-
-        // Pick a free CRTC reachable from one of the connector's encoders.
-        let mut chosen = None;
-        'find: for enc_handle in info.encoders() {
-            let Ok(enc) = drm.get_encoder(*enc_handle) else {
-                continue;
-            };
-            for crtc in res.filter_crtcs(enc.possible_crtcs()) {
-                if !used_crtcs.contains(&crtc) {
-                    chosen = Some(crtc);
-                    break 'find;
-                }
-            }
-        }
-        let Some(crtc) = chosen else {
-            tracing::warn!(connector = ?info.interface(), "udev: no free CRTC for output");
-            continue;
-        };
-
-        let drm_surface = match drm.create_surface(crtc, mode, &[conn_handle]) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, "udev: create_surface failed");
-                continue;
-            }
-        };
-
-        // A smithay Output describing this monitor. Outputs use a deterministic horizontal
-        // layout until a configurable monitor-layout policy lands.
-        let (w, h) = mode.size();
-        // Real physical size (mm) from the connector's EDID when present, so DPI-aware
-        // clients compute density correctly instead of dividing by 0×0. (Output SCALE
-        // stays 1: the render path is pinned to scale 1.0, and advertising a scale the
-        // renderer doesn't honor would make HiDPI worse, not better — that's separate
-        // work.)
-        let phys = info.size().map(|(mw, mh)| (mw as i32, mh as i32)).unwrap_or((0, 0));
-        let output = Output::new(
-            format!("{:?}", info.interface()),
-            PhysicalProperties {
-                size: phys.into(),
-                subpixel: Subpixel::Unknown,
-                make: "the-shell".into(),
-                model: "the-core (drm)".into(),
-            },
-        );
-        // From<DrmMode> derives the refresh precisely from clock/htotal/vtotal (handles
-        // interlace / 59.94-style rates), more accurate than vrefresh()*1000.
-        let output_mode = OutputMode::from(mode);
-        let global = output.create_global::<TheCore>(&state.display_handle);
-        let output_location = (next_x, 0);
-        output.change_current_state(Some(output_mode), None, None, Some(output_location.into()));
-        output.set_preferred(output_mode);
-        state.space.map_output(&output, output_location);
-
-        let allocator = GbmAllocator::new(
-            gbm.clone(),
-            GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
-        );
-        let exporter = GbmFramebufferExporter::new(gbm.clone(), Some(render_node));
-        let compositor = match GbmDrmCompositor::new(
-            &output,
-            drm_surface,
+        if let Some((crtc, surface)) = create_connector_surface(
+            &mut state.space,
+            &state.display_handle,
+            drm,
+            gbm,
+            renderer,
+            render_node,
+            &res,
+            conn_handle,
+            &mut used_crtcs,
+            &mut next_x,
             None,
-            allocator,
-            exporter,
-            [Fourcc::Argb8888, Fourcc::Xrgb8888],
-            renderer.dmabuf_formats(),
-            drm.cursor_size(),
-            Some(gbm.clone()),
         ) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(error = %e, "udev: DrmCompositor::new failed");
-                state.space.unmap_output(&output);
-                state.display_handle.remove_global::<TheCore>(global);
-                continue;
-            }
-        };
-
-        used_crtcs.insert(crtc);
-        tracing::info!(connector = ?info.interface(), width = w, height = h, "udev: scanout output up");
-        surfaces.insert(
-            crtc,
-            SurfaceData {
-                compositor,
-                output,
-                pending: false,
-                global,
-            },
-        );
-        next_x = next_x.saturating_add(w as i32);
+            surfaces.insert(crtc, surface);
+        }
     }
     surfaces
+}
+
+/// The mode to drive a connector at: PREFERRED when the EDID offers one, else the
+/// first advertised. Shared by surface creation and hotplug mode-change detection.
+fn pick_mode(
+    info: &smithay::reexports::drm::control::connector::Info,
+) -> Option<smithay::reexports::drm::control::Mode> {
+    info.modes()
+        .iter()
+        .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
+        .or_else(|| info.modes().first())
+        .copied()
+}
+
+/// Build the scanout stack for ONE connected connector: pick a mode + free CRTC, map a
+/// smithay [`Output`] into the space at `*next_x` (advancing it), and create the
+/// [`DrmCompositor`]. Shared by [`build_surfaces`] (initial open) and
+/// [`reconcile_connectors`] (hotplug). Takes the space + display handle directly
+/// (rather than `&mut TheCore`) so the hotplug path can call it while holding the
+/// per-GPU backend borrowed out of `state.udev`. `None` on any failure — one bad
+/// output must not take the others down.
+#[allow(clippy::too_many_arguments)]
+fn create_connector_surface(
+    space: &mut smithay::desktop::Space<smithay::desktop::Window>,
+    display_handle: &smithay::reexports::wayland_server::DisplayHandle,
+    drm: &mut DrmDevice,
+    gbm: &GbmDevice<DrmDeviceFd>,
+    renderer: &mut GlesRenderer,
+    render_node: DrmNode,
+    res: &smithay::reexports::drm::control::ResourceHandles,
+    conn_handle: connector::Handle,
+    used_crtcs: &mut HashSet<crtc::Handle>,
+    next_x: &mut i32,
+    at: Option<(i32, i32)>,
+) -> Option<(crtc::Handle, SurfaceData)> {
+    let info = drm.get_connector(conn_handle, false).ok()?;
+    let Some(mode) = pick_mode(&info) else {
+        tracing::warn!(connector = ?info.interface(), "udev: connected output has no modes");
+        return None;
+    };
+
+    // Pick a free CRTC reachable from one of the connector's encoders.
+    let mut chosen = None;
+    'find: for enc_handle in info.encoders() {
+        let Ok(enc) = drm.get_encoder(*enc_handle) else {
+            continue;
+        };
+        for crtc in res.filter_crtcs(enc.possible_crtcs()) {
+            if !used_crtcs.contains(&crtc) {
+                chosen = Some(crtc);
+                break 'find;
+            }
+        }
+    }
+    let Some(crtc) = chosen else {
+        tracing::warn!(connector = ?info.interface(), "udev: no free CRTC for output");
+        return None;
+    };
+
+    let drm_surface = match drm.create_surface(crtc, mode, &[conn_handle]) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(error = %e, "udev: create_surface failed");
+            return None;
+        }
+    };
+
+    // A smithay Output describing this monitor. Outputs use a deterministic horizontal
+    // layout until a configurable monitor-layout policy lands.
+    let (w, h) = mode.size();
+    // Real physical size (mm) from the connector's EDID when present, so DPI-aware
+    // clients compute density correctly instead of dividing by 0×0. (Output SCALE
+    // stays 1: the render path is pinned to scale 1.0, and advertising a scale the
+    // renderer doesn't honor would make HiDPI worse, not better — that's separate
+    // work.)
+    let phys = info.size().map(|(mw, mh)| (mw as i32, mh as i32)).unwrap_or((0, 0));
+    // interface() alone is just the connector TYPE — two HDMI monitors would collide.
+    // wl_output names must be unique per global (and the hotplug reconcile compares
+    // them), so include the connector id: "HDMI-A-1" style, matching other compositors.
+    let output = Output::new(
+        format!("{:?}-{}", info.interface(), info.interface_id()),
+        PhysicalProperties {
+            size: phys.into(),
+            subpixel: Subpixel::Unknown,
+            make: "the-shell".into(),
+            model: "the-core (drm)".into(),
+        },
+    );
+    // From<DrmMode> derives the refresh precisely from clock/htotal/vtotal (handles
+    // interlace / 59.94-style rates), more accurate than vrefresh()*1000.
+    let output_mode = OutputMode::from(mode);
+    let global = output.create_global::<TheCore>(display_handle);
+    // `at` pins the position (a mode-change rebuild returns the output to its old
+    // spot); otherwise append right of everything and advance the running edge.
+    let output_location = at.unwrap_or((*next_x, 0));
+    output.change_current_state(Some(output_mode), None, None, Some(output_location.into()));
+    output.set_preferred(output_mode);
+    space.map_output(&output, output_location);
+
+    let allocator = GbmAllocator::new(
+        gbm.clone(),
+        GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+    );
+    let exporter = GbmFramebufferExporter::new(gbm.clone(), Some(render_node));
+    let compositor = match GbmDrmCompositor::new(
+        &output,
+        drm_surface,
+        None,
+        allocator,
+        exporter,
+        [Fourcc::Argb8888, Fourcc::Xrgb8888],
+        renderer.dmabuf_formats(),
+        drm.cursor_size(),
+        Some(gbm.clone()),
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "udev: DrmCompositor::new failed");
+            space.unmap_output(&output);
+            display_handle.remove_global::<TheCore>(global);
+            return None;
+        }
+    };
+
+    used_crtcs.insert(crtc);
+    tracing::info!(connector = ?info.interface(), width = w, height = h, "udev: scanout output up");
+    // Advance the running edge past WHATEVER we just placed — a pinned mode-rebuild at
+    // its old spot must not be overlapped by a brand-new connector in the same event.
+    *next_x = (*next_x).max(output_location.0.saturating_add(w as i32));
+    Some((
+        crtc,
+        SurfaceData {
+            compositor,
+            output,
+            connector: conn_handle,
+            pending: false,
+            global,
+        },
+    ))
 }
 
 /// Run `f` with the renderer + [`Output`] of the GPU driving the output the capture
@@ -923,6 +976,233 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
             }
             // Borrow released — repaint (a full modeset, since reset_state set reset_pending).
             render(state);
+        }
+    }
+}
+
+/// A connector was plugged/unplugged (or a mode changed) on an already-open GPU:
+/// drop surfaces whose connector went away, create surfaces for newly connected
+/// connectors, then repaint. The renderer is checked out for the creation calls and
+/// always restored (see [`render_surface`]).
+fn device_changed(state: &mut TheCore, device_id: u64) {
+    let node = match DrmNode::from_dev_id(device_id) {
+        Ok(n) => n,
+        Err(_) => return,
+    };
+    let mut renderer = {
+        let Some(udev) = state.udev.as_mut() else {
+            return;
+        };
+        let Some(backend) = udev.backends.get_mut(&node) else {
+            return;
+        };
+        let Some(renderer) = backend.renderer.take() else {
+            tracing::warn!("udev: renderer checked out during hotplug; skipping reconcile");
+            return;
+        };
+        renderer
+    };
+    reconcile_connectors(state, &mut renderer, node);
+    if let Some(backend) = state
+        .udev
+        .as_mut()
+        .and_then(|udev| udev.backends.get_mut(&node))
+    {
+        backend.renderer = Some(renderer);
+    }
+    // The output set changed: reflow the active layout over the new work area
+    // (rehomed floating windows keep their shifted positions; tiled windows re-tile).
+    state.with_layout(|layout, space, area| layout.arrange(space, area));
+    state.queue_redraw();
+}
+
+/// Move every window whose bbox center sits inside `dead_geo` to the same relative
+/// spot within `target_geo` — the disconnect/failed-rebuild path, where those windows
+/// would otherwise sit outside every remaining output, inaccessible.
+fn rehome_stranded(
+    space: &mut smithay::desktop::Space<smithay::desktop::Window>,
+    dead_geo: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+    target_geo: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+) {
+    let stranded: Vec<smithay::desktop::Window> = space
+        .elements()
+        .filter(|w| {
+            let b = w.bbox();
+            let center = b.loc
+                + smithay::utils::Point::<i32, smithay::utils::Logical>::from((
+                    b.size.w / 2,
+                    b.size.h / 2,
+                ));
+            dead_geo.contains(center)
+        })
+        .cloned()
+        .collect();
+    for window in stranded {
+        let loc = space.element_location(&window).unwrap_or_default();
+        let new_loc = loc - dead_geo.loc + target_geo.loc;
+        space.map_element(window, new_loc, false);
+    }
+}
+
+fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: DrmNode) {
+    let Some(udev) = state.udev.as_mut() else {
+        return;
+    };
+    let Some(backend) = udev.backends.get_mut(&node) else {
+        return;
+    };
+    let res = match backend.drm.resource_handles() {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, "udev: resource_handles failed during hotplug");
+            return;
+        }
+    };
+    let connected: HashSet<connector::Handle> = res
+        .connectors()
+        .iter()
+        .filter_map(|h| backend.drm.get_connector(*h, false).ok())
+        .filter(|i| i.state() == connector::State::Connected)
+        .map(|i| i.handle())
+        .collect();
+
+    // Drop surfaces whose connector disconnected: unmap the output (its windows flow
+    // back onto the remaining outputs) and drop the wl_output global. Also drop a
+    // surface whose connector's MODE changed under it (monitor swap / EDID update):
+    // it keeps stale dimensions otherwise — the create pass below rebuilds it fresh
+    // AT THE SAME POSITION (so a mode change never reshuffles the desktop).
+    let mut dead: Vec<crtc::Handle> = backend
+        .surfaces
+        .iter()
+        .filter(|(_, surface)| !connected.contains(&surface.connector))
+        .map(|(crtc, _)| *crtc)
+        .collect();
+    let stale: Vec<crtc::Handle> = backend
+        .surfaces
+        .iter()
+        .filter(|(_, surface)| {
+            if !connected.contains(&surface.connector) {
+                return false; // already in `dead`
+            }
+            let Ok(info) = backend.drm.get_connector(surface.connector, false) else {
+                return false;
+            };
+            match pick_mode(&info) {
+                Some(mode) => surface.output.current_mode() != Some(OutputMode::from(mode)),
+                None => false,
+            }
+        })
+        .map(|(crtc, _)| *crtc)
+        .collect();
+    // Positions of mode-stale outputs, to rebuild them where they were. Keyed by
+    // connector so the create pass can find them after the surface is gone. The full
+    // geometry is kept so a FAILED rebuild can still rehome the windows it skipped.
+    let mut stale_locations: std::collections::HashMap<
+        connector::Handle,
+        smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+    > = std::collections::HashMap::new();
+    for crtc in &stale {
+        if let Some(surface) = backend.surfaces.get(crtc) {
+            if let Some(geo) = state.space.output_geometry(&surface.output) {
+                stale_locations.insert(surface.connector, geo);
+            }
+        }
+    }
+    dead.extend(stale.iter().copied());
+    // Names of every output GOING AWAY FOR GOOD — collected up front so the rehome
+    // target below never picks one (two connectors dying in the same event would
+    // otherwise pass a window from one dead output to the next). Mode-stale outputs
+    // are NOT in this set: they come right back at the same coordinates, so they're
+    // valid rehome targets — excluding them could leave NO target on a two-output
+    // disconnect+mode-change event.
+    let dead_names: HashSet<String> = dead
+        .iter()
+        .filter(|crtc| !stale.contains(crtc))
+        .filter_map(|crtc| backend.surfaces.get(crtc))
+        .map(|surface| surface.output.name())
+        .collect();
+    for crtc in dead {
+        if let Some(surface) = backend.surfaces.remove(&crtc) {
+            let is_mode_rebuild = stale_locations.contains_key(&surface.connector);
+            // Rehome windows stranded on a DISCONNECTED output BEFORE unmapping:
+            // unmap_output doesn't relocate elements, so a window wholly on the dead
+            // monitor would sit outside every remaining output, inaccessible. (A
+            // mode-rebuild output comes right back at the same spot — its windows
+            // stay put.)
+            if !is_mode_rebuild {
+                let dead_geo = state.space.output_geometry(&surface.output);
+                let target_geo = state
+                    .space
+                    .outputs()
+                    .filter(|o| !dead_names.contains(&o.name()))
+                    .find_map(|o| state.space.output_geometry(o));
+                if let (Some(dead_geo), Some(target_geo)) = (dead_geo, target_geo) {
+                    rehome_stranded(&mut state.space, dead_geo, target_geo);
+                }
+            }
+            state.space.unmap_output(&surface.output);
+            state.display_handle.remove_global::<TheCore>(surface.global);
+            tracing::info!(connector = ?surface.connector, "udev: output gone; surface dropped");
+        }
+    }
+
+    // Create surfaces for newly connected connectors (CRTCs in use by surviving
+    // surfaces stay reserved).
+    let mut used_crtcs: HashSet<crtc::Handle> = backend.surfaces.keys().copied().collect();
+    let existing: Vec<(i32, i32)> = state
+        .space
+        .outputs()
+        .filter_map(|output| state.space.output_geometry(output))
+        .map(|geometry| (geometry.loc.x, geometry.size.w))
+        .collect();
+    let mut next_x = rightmost_output_edge(&existing);
+    for conn_handle in res.connectors().to_vec() {
+        if !connected.contains(&conn_handle) {
+            continue;
+        }
+        if backend
+            .surfaces
+            .values()
+            .any(|surface| surface.connector == conn_handle)
+        {
+            continue; // already has a surface
+        }
+        if let Some((crtc, surface)) = create_connector_surface(
+            &mut state.space,
+            &state.display_handle,
+            &mut backend.drm,
+            &backend.gbm,
+            renderer,
+            backend.render_node,
+            &res,
+            conn_handle,
+            &mut used_crtcs,
+            &mut next_x,
+            stale_locations.get(&conn_handle).map(|g| (g.loc.x, g.loc.y)),
+        ) {
+            backend.surfaces.insert(crtc, surface);
+        }
+    }
+
+    // A stale rebuild that FAILED (driver error, no free CRTC, allocator) leaves its
+    // skipped windows on a now-outputless rectangle — rehome them like a disconnect.
+    let failed: Vec<smithay::utils::Rectangle<i32, smithay::utils::Logical>> = stale_locations
+        .iter()
+        .filter(|(conn, _)| {
+            !backend.surfaces.values().any(|s| &s.connector == *conn)
+        })
+        .map(|(_, geo)| *geo)
+        .collect();
+    if !failed.is_empty() {
+        let target_geo = state
+            .space
+            .outputs()
+            .find_map(|o| state.space.output_geometry(o));
+        if let Some(target_geo) = target_geo {
+            for dead_geo in failed {
+                tracing::warn!(?dead_geo, "udev: mode rebuild failed; rehoming stranded windows");
+                rehome_stranded(&mut state.space, dead_geo, target_geo);
+            }
         }
     }
 }
