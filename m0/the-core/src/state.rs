@@ -78,6 +78,12 @@ pub struct TheCore {
     /// re-enters the PointerHandle). The input handler refreshes after the current
     /// pointer dispatch returns. See [[smithay-pointer-grab-reentrancy]].
     pub needs_pointer_refresh: bool,
+    /// Latest client-requested cursor image (`wl_pointer.set_cursor` / cursor-shape).
+    /// Only the udev backend draws it — nested, the host compositor owns the pointer.
+    pub cursor_status: smithay::input::pointer::CursorImageStatus,
+    /// Lazily built embedded fallback-arrow buffer for named cursors on the udev path
+    /// (cached so the texture uploads once, not per frame). See [`crate::cursor`].
+    pub cursor_fallback: Option<smithay::backend::renderer::element::memory::MemoryRenderBuffer>,
     /// Live drag-to-tile preview: the drop zone + the rect to highlight, set by
     /// [`DragTileGrab`](crate::grabs::DragTileGrab) on each motion and cleared on
     /// release. Rendered as a translucent pill over the scene.
@@ -430,6 +436,8 @@ impl TheCore {
             shutdown_requested: false,
             redraw_queued: false,
             needs_pointer_refresh: false,
+            cursor_status: smithay::input::pointer::CursorImageStatus::default_named(),
+            cursor_fallback: None,
             drag_preview: None,
             drag_preview_since: None,
             drop_pill: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 0.0]),

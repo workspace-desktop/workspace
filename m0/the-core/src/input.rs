@@ -276,6 +276,10 @@ impl TheCore {
                     },
                 );
                 pointer.frame(self);
+                // The udev backend draws the cursor itself — every motion is damage.
+                if self.udev.is_some() {
+                    self.queue_redraw();
+                }
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
                 let Some(output) = self.space.outputs().next() else {
@@ -317,6 +321,11 @@ impl TheCore {
                     },
                 );
                 pointer.frame(self);
+                // The udev backend draws the cursor itself — every motion is damage.
+                // (The drag-redraw above covers the overview case; this is the normal one.)
+                if self.udev.is_some() {
+                    self.queue_redraw();
+                }
             }
             InputEvent::PointerButton { event, .. } => {
                 let pointer = self.seat.get_pointer().unwrap();

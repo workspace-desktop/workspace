@@ -904,8 +904,14 @@ impl SeatHandler for TheCore {
     fn cursor_image(
         &mut self,
         _seat: &Seat<Self>,
-        _image: smithay::input::pointer::CursorImageStatus,
+        image: smithay::input::pointer::CursorImageStatus,
     ) {
+        self.cursor_status = image;
+        // Only the udev backend draws the cursor (nested, the host compositor owns it),
+        // so only it needs a frame for the new image.
+        if self.udev.is_some() {
+            self.queue_redraw();
+        }
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {

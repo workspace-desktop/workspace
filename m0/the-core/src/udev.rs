@@ -7,9 +7,7 @@
 //! surface) actually appears on screen.
 //!
 //! Deferred to stage 4 (tracked):
-//!   - input routing into `process_input_event` (+ the relative-PointerMotion branch),
-//!   - VT-switch pause/resume of the DRM devices + libinput,
-//!   - hotplug robustness incl. `remove_global` on output teardown + per-output layout,
+//!   - hotplug robustness incl. connector change events + per-output layout,
 //!   - a lost-vblank watchdog so a missed page-flip can't freeze a surface,
 //!   - the mouse-tiling OVERLAYS (tab strips, drag previews, constraint tints): this
 //!     stage renders only the `Space` (windows + layer surfaces), not the
@@ -20,7 +18,8 @@
 //! on each vblank if more damage arrived. A per-surface `pending` flag suppresses drawing
 //! while a page-flip is in flight; the flip completion ([`DrmEvent::VBlank`]) clears it
 //! and re-renders. When a frame is empty (nothing changed) the loop goes idle until the
-//! next `queue_redraw`.
+//! next `queue_redraw`. The software cursor (see [`crate::cursor`]) is damage too:
+//! pointer motion queues a redraw, and the cursor element sits front-most in the frame.
 //!
 //! See `m0/RUNNING-AS-A-SESSION.md` §3 for the full backend plan.
 
@@ -41,11 +40,15 @@ use smithay::{
         },
         egl::{EGLContext, EGLDisplay},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
-        renderer::{gles::GlesRenderer, ImportDma},
+        renderer::{
+            element::surface::WaylandSurfaceRenderElement,
+            gles::GlesRenderer,
+            ImportAll, ImportDma, ImportMem,
+        },
         session::{libseat::LibSeatSession, Event as SessionEvent, Session},
         udev::{self, UdevBackend, UdevEvent},
     },
-    desktop::layer_map_for_output,
+    desktop::{space::SpaceRenderElements, layer_map_for_output},
     output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::{EventLoop, RegistrationToken},
@@ -54,11 +57,21 @@ use smithay::{
         rustix::fs::OFlags,
         wayland_server::backend::GlobalId,
     },
+    render_elements,
     utils::DeviceFd,
 };
 
 use crate::state::TheCore;
 use crate::CalloopData;
+
+render_elements! {
+    /// Everything the udev path draws into one frame: the software cursor (front-most,
+    /// so [`DrmCompositor`] can also try the hardware cursor plane on it) over the
+    /// space's windows + layer surfaces.
+    UdevOutputElements<R, E> where R: ImportAll + ImportMem;
+    Space=SpaceRenderElements<R, E>,
+    Cursor=crate::cursor::CursorElements<R>,
+}
 
 /// The concrete [`DrmCompositor`] we use: GBM allocator + framebuffer exporter on the
 /// device fd, no per-frame user data.
@@ -514,8 +527,33 @@ fn render_surface(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
     let renderer = &mut backend.renderer;
     let output = &surface.output;
 
-    let elements = match space.render_elements_for_output(renderer, output, 1.0) {
-        Ok(e) => e,
+    // The cursor is front-most: client surface when one is set, the embedded arrow for
+    // named cursors, nothing when hidden — and only on the output the pointer is on.
+    let pointer_location = state
+        .seat
+        .get_pointer()
+        .map(|p| p.current_location())
+        .unwrap_or_default();
+    // A client-owned cursor surface animates via wl_surface.frame callbacks — it needs
+    // `done` events like any other surface, or an animated cursor freezes on frame 1.
+    let cursor_surface = match &state.cursor_status {
+        smithay::input::pointer::CursorImageStatus::Surface(s) => Some(s.clone()),
+        _ => None,
+    };
+    let output_geo = state.space.output_geometry(output).unwrap_or_default();
+    let mut elements: Vec<UdevOutputElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>> =
+        crate::cursor::cursor_elements(
+            renderer,
+            &state.cursor_status,
+            &mut state.cursor_fallback,
+            pointer_location,
+            output_geo,
+        )
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    match space.render_elements_for_output(renderer, output, 1.0) {
+        Ok(e) => elements.extend(e.into_iter().map(Into::into)),
         Err(e) => {
             tracing::warn!(error = %e, "udev: gathering render elements failed");
             return;
@@ -548,6 +586,15 @@ fn render_surface(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
         for layer in layer_map_for_output(output).layers() {
             layer.send_frame(output, now, throttle, |_, _| Some(output.clone()));
         }
+        if let Some(cursor) = &cursor_surface {
+            smithay::desktop::utils::send_frames_surface_tree(
+                cursor,
+                output,
+                now,
+                throttle,
+                |_, _| Some(output.clone()),
+            );
+        }
         return; // settled client → no flip → idle (no spin)
     }
     if let Err(e) = surface.compositor.queue_frame(()) {
@@ -563,6 +610,15 @@ fn render_surface(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
     }
     for layer in layer_map_for_output(output).layers() {
         layer.send_frame(output, now, throttle, |_, _| Some(output.clone()));
+    }
+    if let Some(cursor) = &cursor_surface {
+        smithay::desktop::utils::send_frames_surface_tree(
+            cursor,
+            output,
+            now,
+            throttle,
+            |_, _| Some(output.clone()),
+        );
     }
 }
 
