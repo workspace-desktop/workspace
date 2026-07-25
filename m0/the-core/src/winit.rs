@@ -55,6 +55,17 @@ pub fn init_winit(
     // the way to reach `request_redraw()` from the detached redraw Timer.
     let backend = Rc::new(RefCell::new(backend));
 
+    // Advertise zwp_linux_dmabuf_v1 with the formats the nested renderer can import,
+    // so GPU-buffer clients (browsers, GTK4-GL, mpv) don't fall back to wl_shm.
+    // Nested there is no DRM node → a plain format list (no default feedback). Keep the
+    // backend reachable from state so dmabuf imports can be validated against THIS
+    // renderer (see DmabufHandler::dmabuf_imported).
+    {
+        use smithay::backend::renderer::ImportDma;
+        state.init_dmabuf_global(None, backend.borrow_mut().renderer().dmabuf_formats());
+        state.winit_backend = Some(Rc::clone(&backend));
+    }
+
     // Install the type-erased "ask the window to redraw" callback that
     // `TheCore::queue_redraw` drives through the Timer.
     let redraw_backend = Rc::clone(&backend);

@@ -12,6 +12,7 @@ use crate::workspace::WORKSPACE_COUNT;
 use crate::CalloopData;
 use smithay::{
     backend::renderer::element::solid::SolidColorBuffer,
+    backend::renderer::gles::GlesRenderer,
     backend::renderer::utils::with_renderer_surface_state,
     desktop::{
         layer_map_for_output, LayerSurface as WlrDesktopLayerSurface, PopupManager, Space, Window,
@@ -84,6 +85,22 @@ pub struct TheCore {
     /// Lazily built embedded fallback-arrow buffer for named cursors on the udev path
     /// (cached so the texture uploads once, not per frame). See [`crate::cursor`].
     pub cursor_fallback: Option<smithay::backend::renderer::element::memory::MemoryRenderBuffer>,
+    /// `zwp_linux_dmabuf_v1`: delegate state + the global (created by whichever backend
+    /// initializes first, advertising its renderer's formats). Without the global,
+    /// GPU-buffer clients (browsers, GTK4-GL, mpv, games) fall back to wl_shm.
+    pub dmabuf_state: smithay::wayland::dmabuf::DmabufState,
+    pub dmabuf_global: Option<smithay::wayland::dmabuf::DmabufGlobal>,
+    /// The udev GPU whose renderer created the dmabuf global (the primary GPU — its
+    /// formats/feedback are what clients allocate against), so import validation tests
+    /// against THAT renderer, not an arbitrary backend.
+    pub dmabuf_main_node: Option<smithay::backend::drm::DrmNode>,
+    /// The nested backend handle, kept so the dmabuf import path can validate buffers
+    /// against the winit renderer (it lives behind Rc<RefCell> for the render loop).
+    pub winit_backend: Option<
+        std::rc::Rc<
+            std::cell::RefCell<smithay::backend::winit::WinitGraphicsBackend<GlesRenderer>>,
+        >,
+    >,
     /// Live drag-to-tile preview: the drop zone + the rect to highlight, set by
     /// [`DragTileGrab`](crate::grabs::DragTileGrab) on each motion and cleared on
     /// release. Rendered as a translucent pill over the scene.
@@ -438,6 +455,10 @@ impl TheCore {
             needs_pointer_refresh: false,
             cursor_status: smithay::input::pointer::CursorImageStatus::default_named(),
             cursor_fallback: None,
+            dmabuf_state: smithay::wayland::dmabuf::DmabufState::new(),
+            dmabuf_global: None,
+            dmabuf_main_node: None,
+            winit_backend: None,
             drag_preview: None,
             drag_preview_since: None,
             drop_pill: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 0.0]),
@@ -637,6 +658,44 @@ impl TheCore {
                 (None, Some(control_cmd_tx))
             }
         }
+    }
+
+    /// Create the `zwp_linux_dmabuf_v1` global once (first backend to come up wins),
+    /// advertising the formats its renderer can import. `main_device` (a DRM render-node
+    /// dev_t) enables default feedback so clients pick the right GPU and modifiers;
+    /// nested there is no DRM node, so we advertise a plain format list instead.
+    /// Returns true when THIS call created the global (so the caller can record itself
+    /// as the validation renderer).
+    pub fn init_dmabuf_global(
+        &mut self,
+        main_device: Option<u64>,
+        formats: impl IntoIterator<Item = smithay::backend::allocator::Format>,
+    ) -> bool {
+        use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
+        if self.dmabuf_global.is_some() {
+            return false;
+        }
+        let formats: Vec<_> = formats.into_iter().collect();
+        if formats.is_empty() {
+            tracing::warn!("dmabuf: renderer reports no importable formats; global not created");
+            return false;
+        }
+        let global = match main_device
+            .and_then(|dev| DmabufFeedbackBuilder::new(dev, formats.clone()).build().ok())
+        {
+            Some(feedback) => self
+                .dmabuf_state
+                .create_global_with_default_feedback::<TheCore>(&self.display_handle, &feedback),
+            None => {
+                if main_device.is_some() {
+                    tracing::warn!("dmabuf: feedback build failed; falling back to a plain format list");
+                }
+                self.dmabuf_state
+                    .create_global::<TheCore>(&self.display_handle, formats)
+            }
+        };
+        self.dmabuf_global = Some(global);
+        true
     }
 
     /// Create the listening Wayland socket and wire both it and the display into

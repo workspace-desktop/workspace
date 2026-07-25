@@ -5,8 +5,8 @@
 
 use smithay::{
     backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
-    delegate_compositor, delegate_data_device, delegate_layer_shell, delegate_output,
-    delegate_seat, delegate_shm, delegate_xdg_shell,
+    delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_layer_shell,
+    delegate_output, delegate_seat, delegate_shm, delegate_xdg_shell,
     desktop::{
         find_popup_root_surface, layer_map_for_output, LayerSurface, PopupKeyboardGrab, PopupKind,
         PopupManager, PopupPointerGrab, Space, Window, WindowSurfaceType,
@@ -131,8 +131,53 @@ impl ShmHandler for TheCore {
     }
 }
 
+impl smithay::wayland::dmabuf::DmabufHandler for TheCore {
+    fn dmabuf_state(&mut self) -> &mut smithay::wayland::dmabuf::DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(
+        &mut self,
+        _global: &smithay::wayland::dmabuf::DmabufGlobal,
+        dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
+        notifier: smithay::wayland::dmabuf::ImportNotifier,
+    ) {
+        use smithay::backend::renderer::ImportDma;
+        // Eagerly test-import into the renderer that CREATED the global (clients
+        // allocate against its formats/feedback), so a bogus buffer fails HERE and the
+        // client falls back. udev: the primary GPU's backend, falling back to any live
+        // one after a hot-remove. winit: the nested renderer, kept reachable in state.
+        // No live renderer at all → FAIL the import: with every GPU gone there is no
+        // render path left to validate later, so accepting would strand the buffer.
+        let importable = match &mut self.udev {
+            Some(udev) => {
+                let backend = match self.dmabuf_main_node {
+                    Some(node) if udev.backends.contains_key(&node) => {
+                        udev.backends.get_mut(&node)
+                    }
+                    _ => udev.backends.values_mut().next(),
+                };
+                match backend {
+                    Some(b) => b.renderer.import_dmabuf(&dmabuf, None).is_ok(),
+                    None => false,
+                }
+            }
+            None => match &self.winit_backend {
+                Some(b) => b.borrow_mut().renderer().import_dmabuf(&dmabuf, None).is_ok(),
+                None => false,
+            },
+        };
+        if importable {
+            let _ = notifier.successful::<TheCore>();
+        } else {
+            notifier.failed();
+        }
+    }
+}
+
 delegate_compositor!(TheCore);
 delegate_shm!(TheCore);
+delegate_dmabuf!(TheCore);
 
 //
 // Xdg shell (application windows)

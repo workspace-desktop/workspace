@@ -159,10 +159,16 @@ pub fn init_udev(
     let libinput_backend = LibinputInputBackend::new(libinput_context);
 
     let udev_backend = UdevBackend::new(&seat_name)?;
-    let initial: Vec<(u64, PathBuf)> = udev_backend
+    let mut initial: Vec<(u64, PathBuf)> = udev_backend
         .device_list()
         .map(|(id, path)| (id, path.to_path_buf()))
         .collect();
+    // Open the PRIMARY GPU first: its renderer creates the dmabuf global + feedback,
+    // and udev's enumeration order is unspecified — without this, an offload GPU could
+    // win and clients would allocate against the wrong device.
+    if let Some(primary) = &primary_gpu_path {
+        initial.sort_by_key(|(_, path)| path != primary);
+    }
 
     data.state.udev = Some(UdevData {
         session,
@@ -300,6 +306,19 @@ fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu:
         .node_with_type(NodeType::Render)
         .and_then(|r| r.ok())
         .unwrap_or(node);
+
+    // Advertise zwp_linux_dmabuf_v1: the first GPU to come up publishes its import
+    // formats + default feedback keyed to its render node, so clients allocate buffers
+    // we can actually texture from (and the DrmCompositor can try to scan out). A
+    // second GPU's init call no-ops once the global exists. Record WHICH backend
+    // created it so import validation tests the advertised renderer, not an arbitrary
+    // one (init_udev opens the primary GPU first, so the winner is deterministic).
+    {
+        use smithay::backend::renderer::ImportDma;
+        if state.init_dmabuf_global(Some(render_node.dev_id()), renderer.dmabuf_formats()) {
+            state.dmabuf_main_node = Some(node);
+        }
+    }
 
     // Build a scanout surface per connected output.
     let surfaces = build_surfaces(state, &mut drm, &gbm, &mut renderer, render_node, &path);
@@ -722,6 +741,32 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
             udev.primary_gpu = None;
         }
         tracing::info!(?node, "udev: GPU removed");
+    }
+    // The GPU that created the dmabuf global went away: re-home the global to a
+    // surviving GPU so new clients don't allocate against a render node that no
+    // longer exists (import validation already falls back to any live backend via
+    // dmabuf_main_node). No survivor → tear the global down; device_added re-creates
+    // it if a GPU returns.
+    if state.dmabuf_main_node == Some(node) {
+        state.dmabuf_main_node = None;
+        let successor = state.udev.as_mut().and_then(|udev| {
+            udev
+                .backends
+                .iter_mut()
+                .next()
+                .map(|(n, b)| (*n, b.renderer.dmabuf_formats(), b.render_node))
+        });
+        if let Some(old) = state.dmabuf_global.take() {
+            state
+                .dmabuf_state
+                .destroy_global::<TheCore>(&state.display_handle, old);
+        }
+        if let Some((n, formats, render_node)) = successor {
+            if state.init_dmabuf_global(Some(render_node.dev_id()), formats) {
+                state.dmabuf_main_node = Some(n);
+                tracing::info!(?n, "udev: dmabuf global re-homed to surviving GPU");
+            }
+        }
     }
 }
 
