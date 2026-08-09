@@ -26,7 +26,7 @@ import system from 'system';
 
 import { ExtensionHost } from './extensions.js';
 import { loadConfig, resolveConfigPath, ensureUserConfig, writeBarEdit, deleteBar, resolveBar } from './config.js';
-import { applyLayerShell, updateLayerShell } from './surface.js';
+import { applyLayerShell, updateLayerShell, namespaceFor } from './surface.js';
 import { attachEditor } from './editor.js';
 import { attachInbar } from './inbar.js';
 
@@ -44,6 +44,11 @@ const CoreIface = `
       <arg type="a{sv}" direction="out" name="state"/>
     </method>
     <method name="Quit"/>
+    <method name="Confirm">
+      <arg type="s" direction="in" name="title"/>
+      <arg type="s" direction="in" name="body"/>
+      <arg type="s" direction="out" name="decision"/>
+    </method>
     <signal name="Ready"/>
   </interface>
 </node>`;
@@ -165,6 +170,10 @@ function buildBar(cfg0) {
         win.add_css_class('theshell-bar-window');
         // Layer-shell setup MUST happen before the window is realized/presented.
         const derived = applyLayerShell(LayerShell, win, barCfg);
+        // Track the live namespace so a reveal edit (always <-> overview) re-applies it —
+        // the Core gates dash layers by namespace, and set_namespace remaps the window
+        // itself when it changes.
+        let liveNamespace = derived.namespace;
 
         // The CenterBox + slot boxes follow the bar's orientation: horizontal for
         // top/bottom edges, vertical for left/right.
@@ -284,10 +293,16 @@ function buildBar(cfg0) {
                 inbarSync(); // markers back into the (possibly re-mounted) gaps
             }
             // mode + x/y/width/height are in the sig so a free-mode move/resize (which
-            // leaves edge/size/margin untouched) still re-commits.
-            const sig = JSON.stringify([cfg.mode, cfg.edge, cfg.length, cfg.align, cfg.exclusive, cfg.size, cfg.layer, cfg.margin, cfg.keyboard, cfg.x, cfg.y, cfg.width, cfg.height, cfg.radius]);
+            // leaves edge/size/margin untouched) still re-commits. reveal too: it
+            // changes the namespace (and nothing else), which the block below applies.
+            const sig = JSON.stringify([cfg.mode, cfg.edge, cfg.length, cfg.align, cfg.exclusive, cfg.size, cfg.layer, cfg.margin, cfg.keyboard, cfg.x, cfg.y, cfg.width, cfg.height, cfg.radius, cfg.reveal]);
             if (sig === _lastSig) return;
             _lastSig = sig;
+            const ns = namespaceFor(cfg);
+            if (ns !== liveNamespace) {
+                liveNamespace = ns;
+                LayerShell.set_namespace(win, ns); // remaps itself if mapped
+            }
             applyBarRadius(bar, cfg.radius || 0);
             const d = updateLayerShell(LayerShell, win, cfg);
             const horiz = d.orientation === 'horizontal';

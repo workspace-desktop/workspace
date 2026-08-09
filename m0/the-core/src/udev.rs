@@ -121,6 +121,15 @@ pub struct SurfaceData {
     pub output: Output,
     pub connector: connector::Handle,
     pub pending: bool,
+    /// Monotonic count of queued flips, captured by the lost-vblank watchdog so it only
+    /// resets the flip that ARMED it — without it, a watchdog for flip N could fire
+    /// during healthy flip N+1 (continuous damage) and reset a fine compositor.
+    pub frame_gen: u64,
+    /// The armed lost-vblank watchdog's calloop registration. At most one is
+    /// outstanding per surface: re-arming cancels the previous timer, and a completed
+    /// flip cancels it outright — otherwise continuous rendering would pile up one
+    /// live timer source per queued frame.
+    pub watchdog: Option<RegistrationToken>,
     global: GlobalId,
 }
 
@@ -578,6 +587,8 @@ fn create_connector_surface(
             output,
             connector: conn_handle,
             pending: false,
+            frame_gen: 0,
+            watchdog: None,
             global,
         },
     ))
@@ -788,7 +799,12 @@ fn paint_surface(
                 })
                 .map(Into::into),
         );
-        match state.space.render_elements_for_output(renderer, output, 1.0) {
+        // NOTE: space_render_elements (the free fn, also used by the winit path's
+        // render_output), NOT Space::render_elements_for_output — the latter positions
+        // layer surfaces at the output ORIGIN, ignoring the arranged layer geometry
+        // (state.location), which renders centered/docked layers top-left while
+        // hit-testing and the overview use the correct arranged position.
+        match smithay::desktop::space::space_render_elements(renderer, [&state.space], output, 1.0) {
             Ok(e) => elements.extend(e.into_iter().map(Into::into)),
             Err(e) => {
                 tracing::warn!(error = %e, "udev: gathering render elements failed");
@@ -860,6 +876,7 @@ fn paint_surface(
             match surface.compositor.queue_frame(()) {
                 Ok(()) => {
                     surface.pending = true;
+                    surface.frame_gen += 1;
                     true
                 }
                 Err(e) => {
@@ -870,6 +887,89 @@ fn paint_surface(
         };
         if !queued {
             return;
+        }
+        // Lost-vblank watchdog: if the flip-complete event never arrives (driver bug,
+        // wedged CRTC — seen on VirtualBox), `pending` would stay set and freeze this
+        // surface forever. Re-arm per queued flip (frame_gen): the timer only acts if
+        // THAT flip is still the one outstanding ~10 frames later.
+        let (gen, prev_watchdog) = {
+            let Some(udev) = state.udev.as_mut() else {
+                return;
+            };
+            let Some(backend) = udev.backends.get_mut(&node) else {
+                return;
+            };
+            let Some(surface) = backend.surfaces.get_mut(&crtc) else {
+                return;
+            };
+            (surface.frame_gen, surface.watchdog.take())
+        };
+        // Re-arming: the previous flip's timer is stale now — cancel it so continuous
+        // rendering keeps exactly one watchdog source alive per surface.
+        if let Some(token) = prev_watchdog {
+            state.loop_handle.remove(token);
+        }
+        {
+            let timer = smithay::reexports::calloop::timer::Timer::from_duration(
+                Duration::from_millis(170),
+            );
+            let registered = state.loop_handle.insert_source(timer, move |_, _, data| {
+                let force = {
+                    let Some(udev) = data.state.udev.as_mut() else {
+                        return smithay::reexports::calloop::timer::TimeoutAction::Drop;
+                    };
+                    let Some(backend) = udev.backends.get_mut(&node) else {
+                        return smithay::reexports::calloop::timer::TimeoutAction::Drop;
+                    };
+                    let Some(surface) = backend.surfaces.get_mut(&crtc) else {
+                        return smithay::reexports::calloop::timer::TimeoutAction::Drop;
+                    };
+                    if surface.frame_gen == gen {
+                        // A gen match means this firing timer IS the stored watchdog
+                        // (a newer flip would have cancelled it when re-arming). Its
+                        // token is spent once we return Drop — forget it so a later
+                        // re-arm doesn't remove() a dead token.
+                        surface.watchdog = None;
+                    }
+                    if surface.pending && surface.frame_gen == gen {
+                        tracing::warn!(?node, ?crtc, gen, "udev: vblank watchdog fired — resetting flip state");
+                        if let Err(e) = surface.compositor.reset_state() {
+                            tracing::warn!(error = %e, "udev: watchdog reset_state failed");
+                        }
+                        // Drain smithay's internal pending_frame: the lost vblank means
+                        // frame_submitted() never ran for it, and queue_frame refuses
+                        // to submit while one is set — without the drain every retry
+                        // just re-queues forever (same pattern as the VT-resume path).
+                        let _ = surface.compositor.frame_submitted();
+                        surface.pending = false;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if force {
+                    crate::udev::render(&mut data.state);
+                }
+                smithay::reexports::calloop::timer::TimeoutAction::Drop
+            });
+            match registered {
+                Ok(token) => {
+                    if let Some(surface) = state
+                        .udev
+                        .as_mut()
+                        .and_then(|udev| udev.backends.get_mut(&node))
+                        .and_then(|backend| backend.surfaces.get_mut(&crtc))
+                    {
+                        surface.watchdog = Some(token);
+                    }
+                }
+                // The watchdog is the only automatic recovery from a lost flip; if it
+                // can't be armed, a wedged CRTC will freeze this surface until the next
+                // damage — say so instead of failing silently.
+                Err(e) => {
+                    tracing::warn!(error = %e, ?node, ?crtc, "udev: failed to arm vblank watchdog — a lost flip won't auto-recover");
+                }
+            }
         }
         // Damaged frame: answer clients after the flip is queued, so a damaged frame
         // sends exactly one callback (no double-send).
@@ -918,6 +1018,11 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
             tracing::warn!(error = %e, "udev: frame_submitted failed");
         }
         surface.pending = false;
+        // The flip completed: the armed watchdog is moot — cancel it rather than let a
+        // stale timer fire (and be slab-checked) once per healthy frame.
+        if let Some(token) = surface.watchdog.take() {
+            state.loop_handle.remove(token);
+        }
     }
     // Per-frame Space housekeeping before the continuation render (see `render`).
     state.space.refresh();
@@ -1123,6 +1228,13 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
         .collect();
     for crtc in dead {
         if let Some(surface) = backend.surfaces.remove(&crtc) {
+            // The dropped surface's armed watchdog goes with it: the callback captures
+            // (node, crtc, gen), and a REBUILT surface on the same CRTC restarts
+            // frame_gen — a stale timer hitting the same early generation (both at 1
+            // on the initial mode rebuild) would reset a healthy in-flight flip.
+            if let Some(token) = surface.watchdog {
+                state.loop_handle.remove(token);
+            }
             let is_mode_rebuild = stale_locations.contains_key(&surface.connector);
             // Rehome windows stranded on a DISCONNECTED output BEFORE unmapping:
             // unmap_output doesn't relocate elements, so a window wholly on the dead
@@ -1221,6 +1333,10 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     if let Some(backend) = udev.backends.remove(&node) {
         loop_handle.remove(backend.drm_token);
         for (_, surface) in backend.surfaces {
+            // Same as the hotplug path: don't leak the armed watchdog timer.
+            if let Some(token) = surface.watchdog {
+                loop_handle.remove(token);
+            }
             state_unmap(&mut state.space, &surface.output);
             state.display_handle.remove_global::<TheCore>(surface.global);
         }

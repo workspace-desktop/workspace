@@ -71,7 +71,7 @@ cd m0/the-core && cargo build && cd ..
 # 4. boot the VM to its NORMAL desktop, open a terminal, and run the supervisor.
 #    It builds, launches the Core (a nested window), then the bar + launcher inside it,
 #    and keeps them alive.
-./dev-supervisor.sh   # binds theshell-0; THESHELL_WAYLAND_DISPLAY=name overrides
+./dev-supervisor.sh   # binds theshell-0 nested / wayland-0 on TTY; THESHELL_WAYLAND_DISPLAY overrides
 ```
 
 A window opens running the shell. Everything works there: tiling, the bar, `Super+Space`

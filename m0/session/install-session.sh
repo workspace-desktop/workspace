@@ -26,6 +26,15 @@ sudo chmod 755 /usr/local/bin/theshell-session
 
 sudo install -Dm644 "$HERE/theshell.desktop" /usr/share/wayland-sessions/theshell.desktop
 
+# xdg-desktop-portal backend + routing. Without these, a Workspace session has no
+# portal backend registered and every portal query (settings, inhibit, screenshot)
+# falls through to multi-second activation timeouts at login.
+sudo install -Dm644 "$M0/the-portal/theshell.portal" \
+    /usr/share/xdg-desktop-portal/portals/theshell.portal
+sudo install -Dm644 "$M0/the-portal/workspace-portals.conf" \
+    /usr/share/xdg-desktop-portal/workspace-portals.conf
+
 echo "Installed: /usr/local/bin/theshell-session (THESHELL_HOME=$M0)"
 echo "Installed: /usr/share/wayland-sessions/theshell.desktop"
+echo "Installed: portal backend + workspace-portals.conf"
 echo "Log out and pick 'Workspace Shell' in the session menu."

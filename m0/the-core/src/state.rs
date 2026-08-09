@@ -2050,7 +2050,25 @@ pub struct ClientState {
 
 impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {}
-    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+    fn disconnected(&self, _client_id: ClientId, reason: DisconnectReason) {
+        // Log WHY a client died — a protocol error kills the connection silently
+        // otherwise (the client just prints "Lost connection to Wayland compositor",
+        // which told us nothing when the launcher/grid kept dying on TTY).
+        match reason {
+            DisconnectReason::ProtocolError(err) => {
+                tracing::warn!(
+                    object = %err.object_id,
+                    interface = %err.object_interface,
+                    code = err.code,
+                    message = %err.message,
+                    "wayland client killed by protocol error"
+                );
+            }
+            DisconnectReason::ConnectionClosed => {
+                tracing::debug!("wayland client disconnected (closed)");
+            }
+        }
+    }
 }
 
 /// A per-spawn, unguessable namespace for the-prompt's modal layer surface. The security

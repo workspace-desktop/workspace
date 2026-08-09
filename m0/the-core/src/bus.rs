@@ -331,24 +331,25 @@ impl Core1 {
     /// `Confirm(s title, s body)` — pop a system-modal confirm dialog (the-prompt). The
     /// Core spawns the-prompt so it can claim the un-spoofable modal role (S2).
     ///
-    /// This is OFF by default: the session bus can't tell a shell component from any
-    /// installed app, so an open `Confirm` would let any same-user process raise an
-    /// authentic-looking system prompt with attacker-chosen text (a phishing surface) and
-    /// grab pointer/keyboard. Until an authenticated trigger exists (S3 routes real
-    /// callers — logout, polkit, portal consent — over the private control channel), this
-    /// is a DEV/verification hatch gated by `THESHELL_DEV_BUS_CONFIRM=1`, mirroring the
-    /// session-bus screenshot gate.
+    /// Authorized shell components (the strict gjs+script check, same as the other
+    /// mutators) may raise it — e.g. the bar's power menu confirming logout/reboot.
+    /// Arbitrary same-user apps stay locked out (an open Confirm would otherwise be a
+    /// phishing surface: authentic-looking modal, attacker-chosen text, input grab);
+    /// `THESHELL_DEV_BUS_CONFIRM=1` remains as the dev/verification hatch.
     ///
     /// Returns the user's decision: `confirm`, `cancel`, or `timeout`. The call blocks
     /// until the modal is dismissed (S3 consumers — polkit auth, portal consent — need the
     /// answer, not fire-and-forget). A failed spawn resolves to `cancel` so the caller
     /// never hangs.
-    async fn confirm(&self, title: &str, body: &str) -> zbus::fdo::Result<String> {
+    async fn confirm(
+        &self,
+        title: &str,
+        body: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<String> {
         if std::env::var_os("THESHELL_DEV_BUS_CONFIRM").is_none() {
-            return Err(zbus::fdo::Error::Failed(
-                "session-bus Confirm is disabled; a system modal may only be raised by the shell"
-                    .into(),
-            ));
+            authorize_component(&header, conn).await?;
         }
         // Bounded(1): the Core sends exactly one decision. Awaiting recv() parks this bus
         // task (not the compositor thread) until the modal resolves.

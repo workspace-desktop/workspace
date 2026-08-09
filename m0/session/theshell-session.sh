@@ -22,6 +22,24 @@ export XDG_CURRENT_DESKTOP=Workspace
 export GDK_BACKEND=wayland
 export QT_QPA_PLATFORM=wayland
 
+# Keyboard layout: the-core reads XKB_DEFAULT_* (falling back to hardcoded "us").
+# Seed them from the system configuration so the session types what the user expects
+# on a bare TTY (where nothing else sets them). Layout and variant are guarded
+# independently: an explicitly supplied value for either is never overwritten.
+if { [ -z "${XKB_DEFAULT_LAYOUT:-}" ] || [ -z "${XKB_DEFAULT_VARIANT:-}" ]; } \
+    && command -v localectl >/dev/null 2>&1; then
+    _localectl_status="$(localectl status 2>/dev/null)"
+    _xkb_layout="$(printf '%s\n' "$_localectl_status" | sed -n 's/.*X11 Layout:\s*//p' | tr -d ' ')"
+    _xkb_variant="$(printf '%s\n' "$_localectl_status" | sed -n 's/.*X11 Variant:\s*//p' | tr -d ' ')"
+    if [ -z "${XKB_DEFAULT_LAYOUT:-}" ] && [ -n "$_xkb_layout" ]; then
+        export XKB_DEFAULT_LAYOUT="$_xkb_layout"
+    fi
+    if [ -z "${XKB_DEFAULT_VARIANT:-}" ] && [ -n "$_xkb_variant" ]; then
+        export XKB_DEFAULT_VARIANT="$_xkb_variant"
+    fi
+    unset _localectl_status _xkb_layout _xkb_variant
+fi
+
 # Pick the backend from the environment: a display-manager login has no host compositor
 # to nest in (TTY); a terminal inside an existing desktop does (winit).
 if [ -z "${THESHELL_BACKEND:-}" ]; then

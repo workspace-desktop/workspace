@@ -173,16 +173,17 @@ function buildHeader(ctx, life) {
     settings.update_property([Gtk.AccessibleProperty.LABEL], ['Settings (coming soon)']);
     row.append(settings);
 
-    // Shutdown — a REAL exit of the shell (Core1.Quit), guarded by a confirm so a misclick
-    // can't end the session. Becomes real power management later.
+    // Power menu — Exit Workspace (Core1.Quit) plus real power actions through logind
+    // (Suspend / Reboot / Power Off). Destructive entries confirm on the FULL-SCREEN
+    // secure system modal (Core1.Confirm → the-prompt, un-spoofable + input-isolated),
+    // never an inline popover. Suspend needs no confirm (it's fully recoverable).
     const power = new Gtk.Button({ icon_name: 'system-shutdown-symbolic', has_frame: false });
-    power.set_tooltip_text('Exit Workspace');
-    power.add_css_class('destructive-action');
-    power.update_property([Gtk.AccessibleProperty.LABEL], ['Exit Workspace']);
-    const confirm = new Gtk.Popover();
-    confirm.add_css_class('theshell-menu');
-    confirm.set_parent(power);
-    const cbox = new Gtk.Box({
+    power.set_tooltip_text('Power');
+    power.update_property([Gtk.AccessibleProperty.LABEL], ['Power']);
+    const menu = new Gtk.Popover();
+    menu.add_css_class('theshell-menu');
+    menu.set_parent(power);
+    const mbox = new Gtk.Box({
         orientation: Gtk.Orientation.VERTICAL,
         spacing: 8,
         margin_top: 10,
@@ -190,33 +191,81 @@ function buildHeader(ctx, life) {
         margin_start: 10,
         margin_end: 10,
     });
-    cbox.append(new Gtk.Label({ label: 'Exit Workspace?' }));
-    const crow = new Gtk.Box({ spacing: 6, homogeneous: true });
-    const cancel = new Gtk.Button({ label: 'Cancel' });
-    const doExit = new Gtk.Button({ label: 'Exit' });
-    doExit.add_css_class('destructive-action');
-    ctx.connect(cancel, 'clicked', () => confirm.popdown());
-    ctx.connect(doExit, 'clicked', () => {
-        confirm.popdown();
-        try {
-            // ctx.core is the org.theshell.Core1 proxy; Quit stops the compositor, which the
-            // supervisor treats as "end the session" (exit code 42), not a crash to respawn.
-            ctx.core.QuitRemote((_r, err) => {
-                // The Core exits the instant it processes Quit, so the method reply can race the
-                // socket close — an expected "connection closed" here means shutdown SUCCEEDED,
-                // not a failure. Only log something unexpected.
-                if (err && !isClosedError(ctx, err)) ctx.logError(err, 'Core1.Quit failed');
-            });
-        } catch (e) {
-            ctx.logError(e, 'Core1.Quit threw');
+    mbox.append(new Gtk.Label({ label: 'Power', xalign: 0 }));
+
+    const run = (action) => {
+        if (action === 'exit') {
+            try {
+                // ctx.core is the org.theshell.Core1 proxy; Quit stops the compositor, which the
+                // supervisor treats as "end the session" (exit code 42), not a crash to respawn.
+                ctx.core.QuitRemote((_r, err) => {
+                    // The Core exits the instant it processes Quit, so the method reply can race the
+                    // socket close — an expected "connection closed" here means shutdown SUCCEEDED,
+                    // not a failure. Only log something unexpected.
+                    if (err && !isClosedError(ctx, err)) ctx.logError(err, 'Core1.Quit failed');
+                });
+            } catch (e) {
+                ctx.logError(e, 'Core1.Quit threw');
+            }
+        } else {
+            // logind Suspend/Reboot/PowerOff: (b interactive) — true lets polkit decide;
+            // our session's polkit agent answers any prompt on the secure modal.
+            ctx.Gio.DBus.system.call(
+                'org.freedesktop.login1',
+                '/org/freedesktop/login1',
+                'org.freedesktop.login1.Manager',
+                action,
+                new ctx.GLib.Variant('(b)', [true]),
+                null,
+                ctx.Gio.DBusCallFlags.NONE,
+                -1,
+                null,
+                (conn, res) => {
+                    try {
+                        conn.call_finish(res);
+                    } catch (err) {
+                        ctx.logError(err, `system-control: logind ${action} failed`);
+                    }
+                }
+            );
         }
-    });
-    crow.append(cancel);
-    crow.append(doExit);
-    cbox.append(crow);
-    confirm.set_child(cbox);
-    ctx.connect(power, 'clicked', () => confirm.popup());
-    life.onCleanup(() => confirm.unparent());
+    };
+
+    const addAction = (label, action, destructive, body) => {
+        const btn = new Gtk.Button({ label });
+        if (destructive) btn.add_css_class('destructive-action');
+        ctx.connect(btn, 'clicked', () => {
+            menu.popdown();
+            if (!destructive) {
+                run(action);
+                return;
+            }
+            // Confirm on the secure modal. The call blocks until the user decides; an
+            // error or anything but 'confirm' means do nothing (fail closed).
+            try {
+                ctx.core.ConfirmRemote(label, body, (decision, err) => {
+                    if (err) {
+                        if (!isClosedError(ctx, err))
+                            ctx.logError(err, `system-control: Confirm(${label}) failed`);
+                        return;
+                    }
+                    const choice = Array.isArray(decision) ? decision[0] : decision;
+                    if (choice === 'confirm') run(action);
+                });
+            } catch (e) {
+                ctx.logError(e, `system-control: Confirm(${label}) threw`);
+            }
+        });
+        mbox.append(btn);
+    };
+    addAction('Suspend', 'Suspend', false, '');
+    addAction('Exit Workspace', 'exit', true, 'Log out of the Workspace session and return to the login screen.');
+    addAction('Reboot', 'Reboot', true, 'Restart the computer.');
+    addAction('Power Off', 'PowerOff', true, 'Shut the computer down.');
+
+    menu.set_child(mbox);
+    ctx.connect(power, 'clicked', () => menu.popup());
+    life.onCleanup(() => menu.unparent());
     row.append(power);
 
     return row; // always visible

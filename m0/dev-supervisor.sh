@@ -67,15 +67,60 @@ if [ -z "$BACKEND" ]; then
 fi
 echo "[supervisor] backend: $BACKEND"
 
+# On a real TTY session, log to a FILE, not stdout: under GDM stdout is a pipe to the
+# session worker, and if that pipe ever fills/stops being read, any log write — e.g.
+# the teardown messages — blocks the supervisor mid-cleanup and the session never
+# ends. (Nested keeps the terminal.) Children inherit the fd, so the Core's tracing
+# lands here too.
+if [ "$BACKEND" = tty ]; then
+    LOG_DIR="${XDG_STATE_HOME:-${HOME:-/tmp}/.local/state}/theshell"
+    LOG_FILE="$LOG_DIR/session.log"
+    mkdir -p "$LOG_DIR" 2>/dev/null || true
+    # Never open a non-regular session.log: `>>` on a FIFO blocks until a reader
+    # appears, which would hang the login before the compositor starts — the exact
+    # failure the /dev/null fallback exists to prevent.
+    if [ -e "$LOG_FILE" ] && [ ! -f "$LOG_FILE" ]; then
+        exec >/dev/null 2>&1
+    else
+        # Bound growth: the log appends across session restarts, and verbose Core
+        # tracing would otherwise grow it without limit. Keep one 10MB generation.
+        if [ "$(stat -c %s "$LOG_FILE" 2>/dev/null || echo 0)" -gt 10485760 ]; then
+            mv -f "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || true
+        fi
+        # Probe writability first: `[ -d $LOG_DIR ]` doesn't prove the file is
+        # writable, and keeping GDM's pipe on a failed redirect re-creates the
+        # blocking-write hazard. If the log can't be opened, discard output.
+        if : >>"$LOG_FILE" 2>/dev/null; then
+            exec >>"$LOG_FILE" 2>&1
+            echo "[supervisor] logging to $LOG_FILE"
+        else
+            exec >/dev/null 2>&1
+        fi
+    fi
+fi
+
 # Point clients at the Core's Wayland socket, and tell the Core to bind THAT name
-# (THESHELL_BIND_SOCKET) instead of auto-picking the first free wayland-N — a live
-# wayland-1 (e.g. a second session on the same runtime dir) would otherwise silently
-# push the Core to wayland-2 while clients try wayland-1. Default to a PROJECT-SPECIFIC
-# name: nested sessions share the host's runtime dir, where wayland-1 may already be
-# owned by another compositor (a name collision fails the bind outright). A stale
-# leftover socket from a crashed session is replaced by libwayland's flock-based bind,
-# so restarts re-bind the same name and clients keep working across Core restarts.
-export WAYLAND_DISPLAY="${THESHELL_WAYLAND_DISPLAY:-theshell-0}"
+# (THESHELL_BIND_SOCKET) instead of auto-picking the first free wayland-N. The default
+# differs by backend:
+#   tty   → wayland-0: the standard name — snapd's wayland interface only bind-mounts
+#           /run/user/<uid>/wayland-0 into snap sandboxes, so a non-standard name makes
+#           EVERY snap (Firefox!) fail with EACCES. On a bare TTY it's free (the
+#           greeter runs under the gdm uid's own runtime dir).
+#   winit → theshell-0: nested shares the host's runtime dir, where wayland-0 is the
+#           host's own socket and wayland-1 may be taken too; a project-specific name
+#           never collides.
+# A stale leftover socket from a crashed session is replaced by libwayland's
+# flock-based bind, so restarts re-bind the same name and clients keep working.
+if [ -z "${THESHELL_WAYLAND_DISPLAY:-}" ]; then
+    if [ "$BACKEND" = tty ]; then
+        WAYLAND_DISPLAY=wayland-0
+    else
+        WAYLAND_DISPLAY=theshell-0
+    fi
+else
+    WAYLAND_DISPLAY="$THESHELL_WAYLAND_DISPLAY"
+fi
+export WAYLAND_DISPLAY
 export THESHELL_BIND_SOCKET="$WAYLAND_DISPLAY"
 export GDK_BACKEND=wayland
 # Session identity, defaulting when run from a dev terminal (the session script sets
@@ -155,6 +200,10 @@ cleanup() {
     reap "$CORE_PID" KILL
     reap "$BAR_PID" KILL
     reap "$WALL_PID" KILL
+    # Hand the console back to the greeter: with the compositor gone the session VT is
+    # a dead graphics-mode screen, and GDM doesn't reliably switch away from it. The
+    # greeter lives on tty1; a failure here (no chvt, no greeter) is harmless.
+    [ "$BACKEND" = tty ] && command -v chvt >/dev/null 2>&1 && chvt 1 2>/dev/null || true
     exit "${1:-0}"
 }
 # Trap HUP/QUIT too, not just INT/TERM: because each component is setsid'd into its own
