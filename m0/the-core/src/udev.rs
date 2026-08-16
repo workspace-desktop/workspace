@@ -586,6 +586,13 @@ fn mode_satisfies(current: Option<OutputMode>, want: crate::displays::SavedMode)
 /// standard prefix; the `Debug` derive would give `HDMIA`/`DisplayPort`, which
 /// matches neither other compositors nor this shell's own docs
 /// (`wallpaper.outputs."DP-1"` in CONFIG.md).
+///
+/// KNOWN LIMITATION (multi-GPU): connector ids are per-card, so two GPUs can
+/// each expose an `HDMI-A-1` and the names collide (in `displays.connected`,
+/// mirror lookups, and the wallpaper's config keys alike — the whole shell
+/// keys outputs this way, matching wlroots compositors). Deduplicating means
+/// changing the output-naming convention shell-wide; tracked for the
+/// multi-GPU stage.
 fn connector_name(info: &smithay::reexports::drm::control::connector::Info) -> String {
     format!("{}-{}", info.interface().as_str(), info.interface_id())
 }
@@ -1882,10 +1889,29 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     };
     if let Some(backend) = udev.backends.remove(&node) {
         loop_handle.remove(backend.drm_token);
+        // Names of every output going away with this GPU, so the window-rehome
+        // target below is never one of them.
+        let dying: HashSet<String> = backend
+            .surfaces
+            .values()
+            .map(|s| s.output.name())
+            .collect();
         for (_, surface) in backend.surfaces {
             // Same as the hotplug path: don't leak the armed watchdog timer.
             if let Some(token) = surface.watchdog {
                 loop_handle.remove(token);
+            }
+            // Rehome stranded windows BEFORE unmapping (mirrors the connector
+            // disconnect path): a window wholly on this GPU's output would
+            // otherwise sit outside every remaining output, inaccessible.
+            let dead_geo = state.space.output_geometry(&surface.output);
+            let target_geo = state
+                .space
+                .outputs()
+                .filter(|o| !dying.contains(&o.name()))
+                .find_map(|o| state.space.output_geometry(o));
+            if let (Some(dead_geo), Some(target_geo)) = (dead_geo, target_geo) {
+                rehome_stranded(&mut state.space, dead_geo, target_geo);
             }
             state_unmap(&mut state.space, &surface.output);
             state.display_handle.remove_global::<TheCore>(surface.global);
@@ -1928,7 +1954,13 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
             }
         }
     }
+    // Surviving outputs may need repositioning (a re-matched profile for the
+    // smaller set) and the desktop reflows over the reduced work area.
+    sync_surfaces_to_desired(state);
+    sync_mirror_positions(state);
+    state.with_layout(|layout, space, area| layout.arrange(space, area));
     state.refresh_outputs_snapshot();
+    state.queue_redraw();
 }
 
 /// Helper to unmap an output (kept separate so `device_removed`'s borrows stay simple).

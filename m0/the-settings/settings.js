@@ -200,6 +200,7 @@ function displaysPanel() {
     let readOnly = false; // nested (winit) backend: view, no Apply
     let revertTimerId = 0;
     let dragging = null;
+    let dirty = false; // unsaved edits: a Changed-signal reload must not eat them
 
     // --- model helpers ---
     const logicalSize = (o) => {
@@ -341,6 +342,7 @@ function displaysPanel() {
     };
 
     const markDirty = () => {
+        dirty = true;
         applyBtn.set_sensitive(!readOnly);
         canvas.queue_draw();
     };
@@ -687,6 +689,7 @@ function displaysPanel() {
                 status.set_label(readOnly ?
                     'Nested session — read-only view.' :
                     'Drag displays to arrange them, then Apply.');
+                dirty = false;
                 applyBtn.set_sensitive(false);
                 rebuildList();
                 rebuildDetails();
@@ -705,9 +708,11 @@ function displaysPanel() {
             try {
                 proxy = Gio.DBusProxy.new_for_bus_finish(res);
                 proxy.connect('g-signal', (_p, _sender, signal) => {
-                    // Hotplug etc. — refresh unless mid-drag (a reload would
-                    // stomp the arrangement being edited).
-                    if (signal === 'Changed' && !dragging && !revertTimerId) reload();
+                    // Hotplug etc. — refresh unless the user is mid-drag, mid-
+                    // countdown, or has UNSAVED EDITS (a reload would silently
+                    // discard them; they'll see fresh state after Apply/Revert).
+                    if (signal === 'Changed' && !dragging && !revertTimerId && !dirty) reload();
+                    else if (signal === 'Changed' && dirty) status.set_label('Displays changed — Apply or re-open to refresh.');
                 });
                 reload();
             } catch (e) {

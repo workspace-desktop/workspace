@@ -378,6 +378,10 @@ pub const REVERT_TIMEOUT_SECS: u64 = 30;
 pub struct LiveOutput {
     pub name: String,
     pub modes: Vec<SavedMode>,
+    /// The mode the output is actually running (None when disabled) — the
+    /// fallback footprint for overlap checks when a request omits the mode.
+    /// (The first advertised mode is NOT necessarily the current one.)
+    pub current_mode: Option<SavedMode>,
 }
 
 /// Validate an apply request against the live outputs. Returns the per-name
@@ -471,7 +475,7 @@ pub fn validate_apply(
             let mode = o.mode.or_else(|| {
                 live.iter()
                     .find(|l| l.name == o.name)
-                    .and_then(|l| l.modes.first().copied())
+                    .and_then(|l| l.current_mode.or_else(|| l.modes.first().copied()))
             });
             let (mut w, mut h) = mode.map(|m| (m.width, m.height)).unwrap_or((0, 0));
             if o.orientation.unwrap_or_default().swaps_dimensions() {
@@ -648,20 +652,30 @@ impl DisplayState {
                 }
             }
         }
-        // A mirror whose source is itself a mirror (possible via a stale
-        // profile edit): flatten to the source's source; a cycle degrades to
-        // extend. One pass suffices because chains are rejected at Apply.
+        // A mirror whose source is itself a mirror (possible via a hand-edited
+        // profile — Apply rejects chains): flatten every chain to its ROOT
+        // source by walking it with cycle detection. Any cycle member degrades
+        // to extend.
         let snapshot = self.mirrors.clone();
-        for (connector, src) in snapshot {
-            if let Some(deeper) = self.mirrors.get(&src).cloned() {
-                if deeper == connector {
-                    self.mirrors.remove(&connector); // 2-cycle: both extend
-                    self.mirrors.remove(&src);
-                } else {
-                    self.mirrors.insert(connector, deeper);
+        let mut resolved: HashMap<String, String> = HashMap::new();
+        for connector in snapshot.keys() {
+            let mut seen: HashSet<&str> = HashSet::new();
+            seen.insert(connector);
+            let mut cur: &str = connector;
+            let mut root: Option<&str> = None;
+            while let Some(next) = snapshot.get(cur) {
+                if !seen.insert(next) {
+                    root = None; // cycle: everyone on it extends
+                    break;
                 }
+                root = Some(next);
+                cur = next;
+            }
+            if let Some(root) = root {
+                resolved.insert(connector.clone(), root.to_string());
             }
         }
+        self.mirrors = resolved;
     }
 
     /// Fold a validated Apply request into `desired` (keyed by connector) and
@@ -776,6 +790,11 @@ impl crate::state::TheCore {
             .outputs()
             .map(|output| LiveOutput {
                 name: output.name(),
+                current_mode: output.current_mode().map(|m| SavedMode {
+                    width: m.size.w,
+                    height: m.size.h,
+                    refresh_mhz: m.refresh,
+                }),
                 modes: output
                     .user_data()
                     .get::<OutputMeta>()
@@ -807,6 +826,7 @@ impl crate::state::TheCore {
             }
             live.push(LiveOutput {
                 name: name.clone(),
+                current_mode: self.displays.desired.get(name).and_then(|c| c.mode),
                 modes: modes
                     .iter()
                     .map(|m| SavedMode {
@@ -1098,6 +1118,11 @@ mod tests {
     fn live(name: &str, modes: &[(i32, i32, i32)]) -> LiveOutput {
         LiveOutput {
             name: name.into(),
+            current_mode: modes.first().map(|&(w, h, r)| SavedMode {
+                width: w,
+                height: h,
+                refresh_mhz: r,
+            }),
             modes: modes
                 .iter()
                 .map(|&(w, h, r)| SavedMode {
@@ -1337,6 +1362,18 @@ mod tests {
         );
         ds.rederive();
         assert_eq!(ds.mirrors.get("DP-3").map(String::as_str), Some("DP-1"));
+        assert_eq!(ds.mirrors.get("DP-2").map(String::as_str), Some("DP-1"));
+        // A LONGER hand-edited chain (D→C→B→A) flattens fully to the root.
+        ds.connected.insert("DP-4".into(), id("D", "four", "4"));
+        ds.desired.insert(
+            "DP-4".into(),
+            MonitorConfig {
+                mirror_of: Some("DP-3".into()),
+                ..Default::default()
+            },
+        );
+        ds.rederive();
+        assert_eq!(ds.mirrors.get("DP-4").map(String::as_str), Some("DP-1"));
         // Cycle: A mirrors B, B mirrors A → both extend.
         ds.desired.clear();
         ds.desired.insert(
