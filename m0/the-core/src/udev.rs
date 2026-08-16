@@ -1566,6 +1566,54 @@ pub(crate) fn realize_output_config(state: &mut TheCore) {
     state.queue_redraw();
 }
 
+/// Post-realize verification: did the hardware actually accept the desired
+/// config? `None` = all good; `Some(problems)` = the apply must be rolled back
+/// and NOT persisted (a driver-refused mode or a failed surface rebuild would
+/// otherwise be saved as a "working" profile and restored forever).
+pub(crate) fn verify_realized(state: &TheCore) -> Option<String> {
+    let udev = state.udev.as_ref()?;
+    let live: HashSet<String> = udev
+        .backends
+        .values()
+        .flat_map(|b| b.surfaces.values().map(|s| s.output.name()))
+        .collect();
+    let mut problems: Vec<String> = Vec::new();
+    for name in state.displays.connected.keys() {
+        if state.displays.disabled.contains(name) {
+            continue;
+        }
+        if !live.contains(name) {
+            problems.push(format!("output '{name}' failed to come up"));
+            continue;
+        }
+        if let Some(want) = state.displays.desired.get(name).and_then(|d| d.mode) {
+            let satisfied = state
+                .space
+                .outputs()
+                .find(|o| &o.name() == name)
+                .is_some_and(|o| mode_satisfies(o.current_mode(), want));
+            if !satisfied {
+                problems.push(format!(
+                    "output '{name}' refused mode {}x{}@{}mHz",
+                    want.width, want.height, want.refresh_mhz
+                ));
+            }
+        }
+    }
+    // Someone must still host the desktop.
+    if !live
+        .iter()
+        .any(|n| !state.displays.mirrors.contains_key(n))
+    {
+        problems.push("no usable (non-mirror) output would remain".into());
+    }
+    if problems.is_empty() {
+        None
+    } else {
+        Some(problems.join("; "))
+    }
+}
+
 fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: DrmNode) {
     let Some(udev) = state.udev.as_mut() else {
         return;

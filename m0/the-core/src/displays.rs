@@ -104,11 +104,16 @@ impl Orientation {
     }
 }
 
-/// The desired configuration for one monitor. Persisted keyed by IDENTITY;
+/// The desired configuration for one monitor. Persisted BY IDENTITY;
 /// resolved at runtime to a connector. `mirror_of` names another monitor's
 /// identity key in the file (and an output name over the bus).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MonitorConfig {
+    /// The identity key (`make|model|serial`) this config belongs to. Runtime
+    /// uses it to notice a monitor SWAP on the same connector (the new panel
+    /// must not inherit the old one's settings); empty = unknown (legacy).
+    #[serde(default)]
+    pub identity: String,
     /// The connector this monitor was last seen on — a tie-break hint when two
     /// identical monitors (same EDID, zeroed serial) are present, never a
     /// requirement.
@@ -134,6 +139,7 @@ fn default_true() -> bool {
 impl Default for MonitorConfig {
     fn default() -> Self {
         Self {
+            identity: String::new(),
             connector: String::new(),
             mode: None,
             position: (0, 0),
@@ -146,15 +152,16 @@ impl Default for MonitorConfig {
 }
 
 /// One saved arrangement: the exact multiset of monitor identities it applies
-/// to, and the per-identity configuration.
+/// to, and one config PER MONITOR. A `Vec`, not a map keyed by identity: two
+/// IDENTICAL panels (same EDID, zeroed serial) must keep separate entries —
+/// each [`MonitorConfig`] carries its `identity` and its `connector` hint, and
+/// assignment disambiguates twins by the hint.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Profile {
     /// Sorted identity keys (duplicates kept — two identical panels are a
     /// different setup than one). This is the match key.
     pub fingerprint: Vec<String>,
-    /// Identity key → desired config. For duplicated identities the entries
-    /// are disambiguated by the `connector` hint at assignment time.
-    pub monitors: HashMap<String, MonitorConfig>,
+    pub monitors: Vec<MonitorConfig>,
 }
 
 /// The on-disk file: every arrangement this machine has seen and applied.
@@ -214,6 +221,13 @@ pub fn config_path() -> Option<PathBuf> {
 pub fn load(path: &std::path::Path) -> (DisplaysFile, bool) {
     match std::fs::read_to_string(path) {
         Ok(raw) => match serde_json::from_str::<DisplaysFile>(&raw) {
+            // A file from a NEWER shell version: don't half-parse it, and above
+            // all don't rewrite it as version 1 and drop the newer fields.
+            Ok(file) if file.version > DISPLAYS_VERSION => {
+                tracing::warn!(path = %path.display(), version = file.version,
+                    "displays: config from a newer version — running with defaults, refusing to overwrite it");
+                (DisplaysFile::default(), true)
+            }
             Ok(file) => (file, false),
             Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e,
@@ -240,29 +254,32 @@ pub fn save(path: &std::path::Path, file: &DisplaysFile) -> Result<(), String> {
     Ok(())
 }
 
-/// Assign a profile's per-identity configs to the connectors actually present.
+/// Assign a profile's per-monitor configs to the connectors actually present.
 ///
 /// `present` is connector → identity for every CONNECTED monitor. Matching is
 /// two-pass so duplicate identities behave sanely: first every (identity,
-/// connector) pair that matches the profile's stored connector hint claims its
+/// connector) pair that matches an entry's stored connector hint claims that
 /// entry, then remaining connectors claim any unclaimed entry with their
-/// identity. Returns connector → config; connectors with no matching entry are
-/// absent (callers fall back to defaults).
+/// identity (the port-swap case). Each entry is claimed at most once — twin
+/// panels each get their own. Returns connector → config; connectors with no
+/// matching entry are absent (callers fall back to defaults).
 pub fn assign_profile(
     profile: &Profile,
     present: &HashMap<String, MonitorIdentity>,
 ) -> HashMap<String, MonitorConfig> {
-    let mut claimed: HashSet<String> = HashSet::new(); // profile entry keys used
+    let mut used = vec![false; profile.monitors.len()];
     let mut out: HashMap<String, MonitorConfig> = HashMap::new();
 
     // Pass 1: exact (identity, connector-hint) matches.
     for (connector, identity) in present {
         let key = identity.key();
-        if let Some(cfg) = profile.monitors.get(&key) {
-            if cfg.connector == *connector && !claimed.contains(&key) {
-                claimed.insert(key);
-                out.insert(connector.clone(), cfg.clone());
-            }
+        if let Some(i) = (0..profile.monitors.len()).find(|&i| {
+            !used[i]
+                && profile.monitors[i].identity == key
+                && profile.monitors[i].connector == *connector
+        }) {
+            used[i] = true;
+            out.insert(connector.clone(), profile.monitors[i].clone());
         }
     }
     // Pass 2: identity-only matches for whoever is left (the port-swap case).
@@ -271,12 +288,11 @@ pub fn assign_profile(
             continue;
         }
         let key = identity.key();
-        if claimed.contains(&key) {
-            continue; // a duplicate identity, and its one entry is taken
-        }
-        if let Some(cfg) = profile.monitors.get(&key) {
-            claimed.insert(key);
-            out.insert(connector.clone(), cfg.clone());
+        if let Some(i) =
+            (0..profile.monitors.len()).find(|&i| !used[i] && profile.monitors[i].identity == key)
+        {
+            used[i] = true;
+            out.insert(connector.clone(), profile.monitors[i].clone());
         }
     }
     out
@@ -347,7 +363,16 @@ pub struct ApplyOutput {
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct ApplyRequest {
     pub outputs: Vec<ApplyOutput>,
+    /// `true` = confirm-gated: the change applies immediately but is NOT
+    /// persisted, and the compositor auto-reverts to the last confirmed
+    /// config after [`REVERT_TIMEOUT_SECS`] unless `Outputs1.Confirm` lands.
+    /// The settings UI always sets this; scripted callers may skip it.
+    #[serde(default)]
+    pub confirm: bool,
 }
+
+/// How long an unconfirmed apply survives before the compositor reverts it.
+pub const REVERT_TIMEOUT_SECS: u64 = 30;
 
 /// What Apply validation needs to know about one live output.
 pub struct LiveOutput {
@@ -514,6 +539,12 @@ pub struct DisplayState {
     /// `Output` to hang [`OutputMeta`] on) — kept so the settings UI can still
     /// offer modes when re-enabling, and Apply can validate them.
     pub offline: HashMap<String, Vec<ModeSnapshot>>,
+    /// A confirm-gated apply is outstanding: the LAST-CONFIRMED desired config
+    /// to restore if `Outputs1.Confirm` doesn't arrive in time (or `Revert`
+    /// does). The watchdog lives compositor-side so a crashed/closed settings
+    /// app can never strand an unusable layout — and nothing is persisted
+    /// until confirmed.
+    pub pending_revert: Option<HashMap<String, MonitorConfig>>,
 }
 
 impl DisplayState {
@@ -551,9 +582,15 @@ impl DisplayState {
         let Some(profile) = self.file.matching_profile(&fp) else {
             // No saved arrangement for this exact set: drop config for departed
             // monitors but KEEP the survivors' settings — plugging an unknown
-            // projector into a configured desk must not reset the desk.
+            // projector into a configured desk must not reset the desk. A
+            // "survivor" must match by IDENTITY too: a different panel swapped
+            // onto the same connector must not inherit the old one's settings.
             let connected = &self.connected;
-            self.desired.retain(|name, _| connected.contains_key(name));
+            self.desired.retain(|name, cfg| {
+                connected
+                    .get(name)
+                    .is_some_and(|id| cfg.identity.is_empty() || cfg.identity == id.key())
+            });
             self.rederive();
             return false;
         };
@@ -575,9 +612,16 @@ impl DisplayState {
             .iter()
             .map(|(conn, id)| (id.key(), conn.clone()))
             .collect();
+        // Two passes: the disabled set must be COMPLETE before any mirror
+        // checks its source against it (HashMap iteration order would
+        // otherwise let a mirror of a disabled source slip through).
         for (connector, cfg) in &self.desired {
             if !cfg.enabled {
                 self.disabled.insert(connector.clone());
+            }
+        }
+        for (connector, cfg) in &self.desired {
+            if !cfg.enabled {
                 continue;
             }
             if cfg.primary {
@@ -624,9 +668,25 @@ impl DisplayState {
     /// re-derive the runtime maps.
     pub fn apply_request(&mut self, req: &HashMap<String, ApplyOutput>) {
         let any_primary = req.values().any(|o| o.primary);
+        // A new primary dethrones the old one even when the old one isn't
+        // listed in this request — two primaries would make rederive's pick
+        // an iteration-order coin toss.
+        if any_primary {
+            for cfg in self.desired.values_mut() {
+                cfg.primary = false;
+            }
+        }
+        let identities: HashMap<String, String> = self
+            .connected
+            .iter()
+            .map(|(conn, id)| (conn.clone(), id.key()))
+            .collect();
         for (name, out) in req {
             let current = self.desired.entry(name.clone()).or_default();
             current.connector = name.clone();
+            if let Some(id) = identities.get(name) {
+                current.identity = id.clone();
+            }
             if let Some(m) = out.mode {
                 current.mode = Some(m);
             }
@@ -657,17 +717,18 @@ impl DisplayState {
         let Some(path) = self.path.clone() else {
             return;
         };
-        let mut monitors: HashMap<String, MonitorConfig> = HashMap::new();
         let by_connector: HashMap<String, String> = self
             .connected
             .iter()
             .map(|(conn, id)| (conn.clone(), id.key()))
             .collect();
+        let mut monitors: Vec<MonitorConfig> = Vec::new();
         for (connector, identity_key) in &by_connector {
             let Some(cfg) = self.desired.get(connector) else {
                 continue; // unconfigured output: leave it to defaults next time too
             };
             let mut cfg = cfg.clone();
+            cfg.identity = identity_key.clone();
             cfg.connector = connector.clone();
             // Persist mirror targets by IDENTITY so they survive port swaps.
             if let Some(src) = &cfg.mirror_of {
@@ -676,11 +737,12 @@ impl DisplayState {
                 }
                 // Already an identity key (profile round-trip): keep as-is.
             }
-            monitors.insert(identity_key.clone(), cfg);
+            monitors.push(cfg);
         }
         if monitors.is_empty() {
             return;
         }
+        monitors.sort_by(|a, b| a.connector.cmp(&b.connector)); // stable file output
         self.file.upsert_profile(Profile {
             fingerprint: self.current_fingerprint(),
             monitors,
@@ -758,10 +820,56 @@ impl crate::state::TheCore {
         live
     }
 
-    /// `Outputs1.Apply` — validate against live state, fold into the desired
-    /// config, realize on the hardware, persist the arrangement, publish the
-    /// new snapshot. Any validation error rejects the whole request; nothing
-    /// is partially applied.
+    /// The current effective per-output state in Apply-request form — used to
+    /// complete a PARTIAL request (the API contract: omitted outputs keep
+    /// their configuration), so validation always judges the full merged
+    /// layout, not just the outputs the caller listed.
+    fn current_apply_state(&self) -> Vec<ApplyOutput> {
+        let mut list: Vec<ApplyOutput> = self
+            .space
+            .outputs()
+            .map(|output| {
+                let name = output.name();
+                let geo = self.space.output_geometry(output);
+                ApplyOutput {
+                    mode: output.current_mode().map(|m| SavedMode {
+                        width: m.size.w,
+                        height: m.size.h,
+                        refresh_mhz: m.refresh,
+                    }),
+                    position: geo.map(|g| (g.loc.x, g.loc.y)),
+                    orientation: Some(Orientation::from_transform(output.current_transform())),
+                    enabled: true,
+                    mirror_of: self.displays.mirrors.get(&name).cloned(),
+                    primary: self.displays.primary.as_deref() == Some(name.as_str()),
+                    name,
+                }
+            })
+            .collect();
+        for name in self.displays.offline.keys() {
+            if list.iter().any(|o| &o.name == name) {
+                continue;
+            }
+            let cfg = self.displays.desired.get(name);
+            list.push(ApplyOutput {
+                name: name.clone(),
+                mode: cfg.and_then(|c| c.mode),
+                position: cfg.map(|c| c.position),
+                orientation: cfg.map(|c| c.orientation),
+                enabled: false,
+                mirror_of: None,
+                primary: false,
+            });
+        }
+        list
+    }
+
+    /// `Outputs1.Apply` — validate the merged layout, fold into the desired
+    /// config, realize on the hardware, VERIFY it took (rolling back if the
+    /// driver refused), then either persist (plain apply) or arm the
+    /// compositor-side revert watchdog (`confirm: true`). Any validation or
+    /// realization failure rejects the whole request; nothing is partially
+    /// applied and nothing broken is ever persisted.
     pub fn apply_outputs(&mut self, config_json: &str) -> Result<(), String> {
         if self.udev.is_none() {
             return Err(
@@ -771,11 +879,95 @@ impl crate::state::TheCore {
         }
         let req: ApplyRequest =
             serde_json::from_str(config_json).map_err(|e| format!("bad request JSON: {e}"))?;
+        // Complete the request with the current state of every omitted output.
+        let mut effective = req.clone();
+        for cur in self.current_apply_state() {
+            if !effective.outputs.iter().any(|o| o.name == cur.name) {
+                effective.outputs.push(cur);
+            }
+        }
         let live = self.live_outputs_for_validation();
-        let validated = validate_apply(&req, &live)?;
+        let validated = validate_apply(&effective, &live)?;
+
+        // The rollback target: the last CONFIRMED config. If a confirm window
+        // is already open, its stashed previous IS that target (a re-apply
+        // during the countdown must revert past both attempts).
+        self.cancel_display_revert_timer();
+        let last_confirmed = self
+            .displays
+            .pending_revert
+            .take()
+            .unwrap_or_else(|| self.displays.desired.clone());
+
         self.displays.apply_request(&validated);
         crate::udev::realize_output_config(self);
+        if let Some(problem) = crate::udev::verify_realized(self) {
+            tracing::warn!(%problem, "displays: apply did not take; rolling back");
+            self.displays.desired = last_confirmed;
+            self.displays.rederive();
+            crate::udev::realize_output_config(self);
+            self.refresh_outputs_snapshot();
+            return Err(format!("could not apply: {problem}"));
+        }
+
+        if req.confirm {
+            // Confirm-gated: nothing persists yet, and the compositor itself
+            // reverts if no Confirm arrives — a closed/crashed settings app
+            // can't strand an unusable layout.
+            self.displays.pending_revert = Some(last_confirmed);
+            let timer = smithay::reexports::calloop::timer::Timer::from_duration(
+                std::time::Duration::from_secs(REVERT_TIMEOUT_SECS),
+            );
+            match self.loop_handle.insert_source(timer, |_, _, data| {
+                data.state.display_revert_timer = None; // this source ends itself
+                // Err = "nothing to revert" (already confirmed/reverted): fine.
+                let _ = data.state.revert_pending_outputs("confirm timeout");
+                smithay::reexports::calloop::timer::TimeoutAction::Drop
+            }) {
+                Ok(token) => self.display_revert_timer = Some(token),
+                Err(e) => {
+                    // No watchdog is worse than no confirm window: persist
+                    // immediately rather than leave an unprotected pending state.
+                    tracing::warn!(error = %e, "displays: revert watchdog failed to arm; persisting immediately");
+                    self.displays.pending_revert = None;
+                    self.displays.save_current_profile();
+                }
+            }
+        } else {
+            self.displays.save_current_profile();
+        }
+        self.refresh_outputs_snapshot();
+        Ok(())
+    }
+
+    fn cancel_display_revert_timer(&mut self) {
+        if let Some(token) = self.display_revert_timer.take() {
+            self.loop_handle.remove(token);
+        }
+    }
+
+    /// `Outputs1.Confirm` — the user kept a confirm-gated apply: cancel the
+    /// watchdog and persist the arrangement.
+    pub fn confirm_outputs(&mut self) -> Result<(), String> {
+        if self.displays.pending_revert.take().is_none() {
+            return Err("nothing to confirm".into());
+        }
+        self.cancel_display_revert_timer();
         self.displays.save_current_profile();
+        self.refresh_outputs_snapshot();
+        Ok(())
+    }
+
+    /// `Outputs1.Revert` (or the watchdog): restore the last confirmed config.
+    pub fn revert_pending_outputs(&mut self, why: &str) -> Result<(), String> {
+        let Some(previous) = self.displays.pending_revert.take() else {
+            return Err("nothing to revert".into());
+        };
+        tracing::info!(why, "displays: reverting unconfirmed display configuration");
+        self.cancel_display_revert_timer();
+        self.displays.desired = previous;
+        self.displays.rederive();
+        crate::udev::realize_output_config(self);
         self.refresh_outputs_snapshot();
         Ok(())
     }
@@ -843,7 +1035,9 @@ impl crate::state::TheCore {
             })
             .collect();
         // Connected-but-disabled monitors: present them so the UI can offer to
-        // re-enable (they have no live Output).
+        // re-enable (they have no live Output). Their DESIRED geometry rides
+        // along — without it, re-enabling would round-trip position (0,0) and
+        // the default mode, dumping the monitor on top of the primary.
         for (name, modes) in &self.displays.offline {
             if outputs.iter().any(|o| &o.name == name) {
                 continue;
@@ -854,18 +1048,19 @@ impl crate::state::TheCore {
                 .get(name)
                 .cloned()
                 .unwrap_or_else(|| MonitorIdentity::from_connector(name));
+            let cfg = self.displays.desired.get(name);
             outputs.push(OutputSnapshot {
                 name: name.clone(),
                 make: identity.make,
                 model: identity.model,
                 serial: identity.serial,
-                x: 0,
-                y: 0,
+                x: cfg.map(|c| c.position.0).unwrap_or(0),
+                y: cfg.map(|c| c.position.1).unwrap_or(0),
                 width: 0,
                 height: 0,
-                current_mode: None,
+                current_mode: cfg.and_then(|c| c.mode),
                 modes: modes.clone(),
-                orientation: Orientation::Normal,
+                orientation: cfg.map(|c| c.orientation).unwrap_or_default(),
                 enabled: false,
                 mirror_of: None,
                 primary: false,
@@ -932,26 +1127,22 @@ mod tests {
         // Saved: LG on DP-1 at (0,0), Dell on HDMI-A-1 at (2560,0).
         let lg = id("GSM", "LG 27", "111");
         let dell = id("DEL", "U2720Q", "222");
-        let mut monitors = HashMap::new();
-        monitors.insert(
-            lg.key(),
-            MonitorConfig {
-                connector: "DP-1".into(),
-                position: (0, 0),
-                ..Default::default()
-            },
-        );
-        monitors.insert(
-            dell.key(),
-            MonitorConfig {
-                connector: "HDMI-A-1".into(),
-                position: (2560, 0),
-                ..Default::default()
-            },
-        );
         let profile = Profile {
             fingerprint: fingerprint(&[lg.clone(), dell.clone()]),
-            monitors,
+            monitors: vec![
+                MonitorConfig {
+                    identity: lg.key(),
+                    connector: "DP-1".into(),
+                    position: (0, 0),
+                    ..Default::default()
+                },
+                MonitorConfig {
+                    identity: dell.key(),
+                    connector: "HDMI-A-1".into(),
+                    position: (2560, 0),
+                    ..Default::default()
+                },
+            ],
         };
         // Replugged: LG now on HDMI-A-1, Dell on DP-1.
         let mut present = HashMap::new();
@@ -964,28 +1155,41 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_identities_prefer_their_saved_connector() {
+    fn twin_monitors_keep_separate_entries() {
+        // Two IDENTICAL panels (zeroed serial): each keeps its own saved
+        // config, disambiguated by the connector hint.
         let twin = id("AOC", "24B1", "");
-        let mut monitors = HashMap::new();
-        monitors.insert(
-            twin.key(),
-            MonitorConfig {
-                connector: "DP-2".into(),
-                position: (1920, 0),
-                ..Default::default()
-            },
-        );
         let profile = Profile {
             fingerprint: fingerprint(&[twin.clone(), twin.clone()]),
-            monitors,
+            monitors: vec![
+                MonitorConfig {
+                    identity: twin.key(),
+                    connector: "DP-1".into(),
+                    position: (0, 0),
+                    ..Default::default()
+                },
+                MonitorConfig {
+                    identity: twin.key(),
+                    connector: "DP-2".into(),
+                    position: (1920, 0),
+                    orientation: Orientation::Rotate90,
+                    ..Default::default()
+                },
+            ],
         };
         let mut present = HashMap::new();
         present.insert("DP-1".to_string(), twin.clone());
         present.insert("DP-2".to_string(), twin.clone());
         let assigned = assign_profile(&profile, &present);
-        // The single saved entry lands on its hinted connector, not both.
-        assert_eq!(assigned.len(), 1);
+        assert_eq!(assigned.len(), 2);
+        assert_eq!(assigned["DP-1"].position, (0, 0));
         assert_eq!(assigned["DP-2"].position, (1920, 0));
+        assert_eq!(assigned["DP-2"].orientation, Orientation::Rotate90);
+        // One twin unplugged: the remaining one still matches SOME entry.
+        let mut solo = HashMap::new();
+        solo.insert("DP-2".to_string(), twin.clone());
+        let assigned = assign_profile(&profile, &solo);
+        assert_eq!(assigned.len(), 1);
     }
 
     #[test]
@@ -1174,9 +1378,8 @@ mod tests {
                 }),
                 position: (100, 200),
                 orientation: Orientation::Rotate90,
-                enabled: true,
-                mirror_of: None,
                 primary: true,
+                ..Default::default()
             },
         );
         ds.save_current_profile();
@@ -1185,11 +1388,51 @@ mod tests {
         let profile = reloaded
             .matching_profile(&fingerprint(&[lg.clone()]))
             .expect("profile saved under the identity fingerprint");
-        let cfg = &profile.monitors[&lg.key()];
+        let cfg = profile
+            .monitors
+            .iter()
+            .find(|m| m.identity == lg.key())
+            .expect("entry keyed by identity");
         assert_eq!(cfg.position, (100, 200));
         assert_eq!(cfg.orientation, Orientation::Rotate90);
         assert!(cfg.primary);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn newer_version_files_are_protected() {
+        let dir =
+            std::env::temp_dir().join(format!("theshell-displays-newer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("displays.json");
+        std::fs::write(&path, r#"{"version": 99, "profiles": [], "future_field": 1}"#).unwrap();
+        let (file, protect) = load(&path);
+        assert!(protect, "a newer-version file must not be rewritten");
+        assert!(file.profiles.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn monitor_swap_on_same_connector_does_not_inherit_config() {
+        let mut ds = DisplayState::default();
+        let old = id("DEL", "U2720Q", "1");
+        let new = id("BNQ", "EX2780Q", "2");
+        ds.connected.insert("DP-1".into(), new.clone());
+        // Desired still carries the OLD panel's config (rotated, mirrored).
+        ds.desired.insert(
+            "DP-1".into(),
+            MonitorConfig {
+                identity: old.key(),
+                connector: "DP-1".into(),
+                orientation: Orientation::Rotate90,
+                ..Default::default()
+            },
+        );
+        assert!(!ds.resolve_from_profiles());
+        assert!(
+            !ds.desired.contains_key("DP-1"),
+            "a swapped-in panel must not inherit the old panel's settings"
+        );
     }
 
     #[test]

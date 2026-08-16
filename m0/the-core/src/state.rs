@@ -288,6 +288,9 @@ pub struct TheCore {
     /// per-connector config, and the live mirror/disabled/primary maps
     /// (see [`crate::displays`]).
     pub displays: crate::displays::DisplayState,
+    /// The armed confirm-window watchdog for an unconfirmed `Outputs1.Apply`
+    /// (fires [`Self::revert_pending_outputs`]). At most one outstanding.
+    pub display_revert_timer: Option<smithay::reexports::calloop::RegistrationToken>,
 
     /// Whether the current prompt lifecycle has ever held the modal role. Distinguishes a
     /// prompt that is still IN-FLIGHT (spawned, not yet claimed — a second confirm must be
@@ -517,6 +520,7 @@ impl TheCore {
             portal_child: None,
             portal_guard: RespawnGuard::default(),
             displays: crate::displays::DisplayState::new(),
+            display_revert_timer: None,
             grid_guard: RespawnGuard::default(),
             last_shot_spawn: None,
             socket_name,
@@ -612,6 +616,20 @@ impl TheCore {
                             };
                             // Bounded(1) with the caller parked on recv(): send_blocking
                             // cannot block; a vanished caller just drops the result.
+                            let _ = reply.send_blocking(msg);
+                        }
+                        DbusCmd::ConfirmOutputs { reply } => {
+                            let msg = match data.state.confirm_outputs() {
+                                Ok(()) => "ok".to_string(),
+                                Err(e) => format!("error: {e}"),
+                            };
+                            let _ = reply.send_blocking(msg);
+                        }
+                        DbusCmd::RevertOutputs { reply } => {
+                            let msg = match data.state.revert_pending_outputs("user request") {
+                                Ok(()) => "ok".to_string(),
+                                Err(e) => format!("error: {e}"),
+                            };
                             let _ = reply.send_blocking(msg);
                         }
                         DbusCmd::FocusWindow(id) => data.state.focus_window_by_id(id),
@@ -788,18 +806,30 @@ impl TheCore {
     /// The union bounding box of every mapped output, in space coordinates — the
     /// frame the pointer is clamped to (multi-monitor: the cursor crosses between
     /// outputs but can't be lost in dead space). `None` with no outputs.
+    ///
+    /// MIRROR outputs are excluded: a mirror overlaps its source's region and
+    /// contributes no desktop area — a projector with a LARGER mode than its
+    /// source would otherwise extend the bbox into space where the cursor can't
+    /// render. (If somehow every output is a mirror, fall back to all of them
+    /// rather than returning no frame at all.)
     pub fn outputs_bbox(&self) -> Option<Rectangle<i32, Logical>> {
-        let mut bbox: Option<Rectangle<i32, Logical>> = None;
-        for output in self.space.outputs() {
-            let Some(geo) = self.space.output_geometry(output) else {
-                continue;
-            };
-            bbox = Some(match bbox {
-                Some(b) => b.merge(geo),
-                None => geo,
-            });
-        }
-        bbox
+        let merge_all = |skip_mirrors: bool| {
+            let mut bbox: Option<Rectangle<i32, Logical>> = None;
+            for output in self.space.outputs() {
+                if skip_mirrors && self.displays.mirrors.contains_key(&output.name()) {
+                    continue;
+                }
+                let Some(geo) = self.space.output_geometry(output) else {
+                    continue;
+                };
+                bbox = Some(match bbox {
+                    Some(b) => b.merge(geo),
+                    None => geo,
+                });
+            }
+            bbox
+        };
+        merge_all(true).or_else(|| merge_all(false))
     }
 
     /// Clamp a pointer position to the visible outputs: first to the union bbox, and
@@ -807,11 +837,21 @@ impl TheCore {
     /// pixels that belong to no output — where the cursor wouldn't render and nothing
     /// would take focus), snap to the nearest point on the nearest output.
     pub fn clamp_to_outputs(&self, pos: Point<f64, Logical>) -> Point<f64, Logical> {
-        let geoms: Vec<Rectangle<i32, Logical>> = self
+        // Mirrors are excluded (matching outputs_bbox): the pointer lives on
+        // the real desktop, not in a projector's letterbox margin.
+        let mut geoms: Vec<Rectangle<i32, Logical>> = self
             .space
             .outputs()
+            .filter(|o| !self.displays.mirrors.contains_key(&o.name()))
             .filter_map(|o| self.space.output_geometry(o))
             .collect();
+        if geoms.is_empty() {
+            geoms = self
+                .space
+                .outputs()
+                .filter_map(|o| self.space.output_geometry(o))
+                .collect();
+        }
         if geoms.is_empty() {
             return pos;
         }

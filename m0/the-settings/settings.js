@@ -175,7 +175,10 @@ function dim(text) {
 // itself even if the user can't see this window (the timer fires regardless).
 
 const OUTPUTS_BUS = ['org.theshell.Core', '/org/theshell/Outputs', 'org.theshell.Outputs1'];
-const REVERT_SECONDS = 15;
+// Matches the COMPOSITOR's revert watchdog (displays::REVERT_TIMEOUT_SECS):
+// the countdown here is cosmetic — the Core reverts on its own if this app
+// dies or the user never answers, so a broken layout can't get stuck.
+const REVERT_SECONDS = 30;
 
 function displaysPanel() {
     const box = new Gtk.Box({
@@ -238,6 +241,8 @@ function displaysPanel() {
     };
 
     const buildRequest = (list) => ({
+        // confirm: the Core arms its own revert watchdog; Confirm/Revert below.
+        confirm: true,
         outputs: list.map((o) => {
             const out = { name: o.name, enabled: o.enabled, primary: o.primary };
             if (o.mode) out.mode = { width: o.mode.width, height: o.mode.height, refresh_mhz: o.mode.refresh_mhz };
@@ -611,21 +616,33 @@ function displaysPanel() {
             }
         });
     };
-    let pendingRevert = null;
-    const doRevert = () => {
-        const req = pendingRevert;
-        pendingRevert = null;
-        stopRevertTimer();
-        if (req) applyRequest(req, () => reload());
+    // Keep/Revert delegate to the COMPOSITOR (Outputs1.Confirm / .Revert): the
+    // Core holds the previous config and its own watchdog, so closing this
+    // window mid-countdown still auto-reverts.
+    const callSimple = (method, onDone) => {
+        proxy.call(method, null, Gio.DBusCallFlags.NONE, -1, null, (p, res) => {
+            try {
+                const [result] = p.call_finish(res).deep_unpack();
+                onDone(result);
+            } catch (e) {
+                onDone(`error: ${e.message}`);
+            }
+        });
     };
     keepBtn.connect('clicked', () => {
-        pendingRevert = null;
-        stopRevertTimer();
+        callSimple('Confirm', (result) => {
+            stopRevertTimer();
+            if (result !== 'ok') status.set_label(result);
+        });
     });
-    revertBtn.connect('clicked', doRevert);
-    const startRevertCountdown = (prevReq) => {
+    revertBtn.connect('clicked', () => {
+        callSimple('Revert', () => {
+            stopRevertTimer();
+            reload();
+        });
+    });
+    const startRevertCountdown = () => {
         stopRevertTimer();
-        pendingRevert = prevReq;
         let left = REVERT_SECONDS;
         revertLabel.set_label(`Keep these display settings? Reverting in ${left}s`);
         revertRow.set_visible(true);
@@ -633,7 +650,8 @@ function displaysPanel() {
             left -= 1;
             if (left <= 0) {
                 revertTimerId = 0; // this source ends itself
-                doRevert();
+                revertRow.set_visible(false);
+                reload(); // the Core reverted on its own timeout
                 return GLib.SOURCE_REMOVE;
             }
             revertLabel.set_label(`Keep these display settings? Reverting in ${left}s`);
@@ -642,11 +660,10 @@ function displaysPanel() {
     };
     applyBtn.connect('clicked', () => {
         if (!proxy || !current || !working) return;
-        const prevReq = buildRequest(toWorking(current));
         applyRequest(buildRequest(working), (result) => {
             if (result === 'ok') {
                 status.set_label('Applied.');
-                startRevertCountdown(prevReq);
+                startRevertCountdown();
                 reload();
             } else {
                 status.set_label(result);

@@ -136,6 +136,11 @@ pub enum DbusCmd {
         config_json: String,
         reply: async_channel::Sender<String>,
     },
+    /// `Outputs1.Confirm` — keep (and persist) a confirm-gated apply.
+    ConfirmOutputs { reply: async_channel::Sender<String> },
+    /// `Outputs1.Revert` — restore the last confirmed config now, instead of
+    /// waiting out the compositor's watchdog.
+    RevertOutputs { reply: async_channel::Sender<String> },
     /// A client asked the shell to exit (`Core1.Quit`). Stops the event loop; the process
     /// then exits with the shutdown code so the supervisor ends the session.
     Quit,
@@ -834,6 +839,43 @@ impl Outputs1 {
             })
             .map_err(to_fdo)?;
         // Sender dropped without a value (Core torn down) → report failure.
+        Ok(rx
+            .recv()
+            .await
+            .unwrap_or_else(|_| "error: compositor unavailable".to_string()))
+    }
+
+    /// `Confirm() → s` — keep a confirm-gated `Apply` (`{"confirm":true}`):
+    /// cancels the compositor's revert watchdog and persists the arrangement.
+    /// `"ok"` or `"error: nothing to confirm"`. PRIVILEGED.
+    async fn confirm(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<String> {
+        authorize_component(&header, conn).await?;
+        let (reply, rx) = async_channel::bounded(1);
+        self.cmd_tx
+            .send(DbusCmd::ConfirmOutputs { reply })
+            .map_err(to_fdo)?;
+        Ok(rx
+            .recv()
+            .await
+            .unwrap_or_else(|_| "error: compositor unavailable".to_string()))
+    }
+
+    /// `Revert() → s` — restore the last confirmed configuration immediately
+    /// (the watchdog would do the same at its timeout). PRIVILEGED.
+    async fn revert(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<String> {
+        authorize_component(&header, conn).await?;
+        let (reply, rx) = async_channel::bounded(1);
+        self.cmd_tx
+            .send(DbusCmd::RevertOutputs { reply })
+            .map_err(to_fdo)?;
         Ok(rx
             .recv()
             .await

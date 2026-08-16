@@ -469,10 +469,14 @@ impl TheCore {
 
     /// The (first) output's area not covered by exclusive layer surfaces, in
     /// global logical coordinates. Falls back to a default if there is no output.
+    /// MIRROR outputs are skipped — a mirror occupies its source's region (and
+    /// may be smaller, e.g. a projector); using it as the work area would
+    /// shrink the tiling grid to the projector's size.
     pub(crate) fn non_exclusive_geometry(&self) -> Rectangle<i32, Logical> {
         self.space
             .outputs()
-            .next()
+            .find(|o| !self.displays.mirrors.contains_key(&o.name()))
+            .or_else(|| self.space.outputs().next())
             .and_then(|o| {
                 let geo = self.space.output_geometry(o)?;
                 let zone = layer_map_for_output(o).non_exclusive_zone();

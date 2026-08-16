@@ -243,8 +243,15 @@ re-marshalling.
 | Member | Signature | Notes |
 |---|---|---|
 | `GetState` | `() → (s json)` | `{backend: "drm"\|"winit", outputs:[{name, make, model, serial, x, y, width, height, current_mode{width,height,refresh_mhz}, modes:[{width,height,refresh_mhz,preferred}], orientation, enabled, mirror_of, primary, mm_width, mm_height}]}`. Read path, not gated. |
-| `Apply` | `(s json) → (s result)` | `{outputs:[{name, mode?, position?[x,y], orientation?, enabled?, mirror_of?, primary?}]}` → `"ok"` or `"error: …"`. PRIVILEGED. Validated atomically (modes exist, mirrors acyclic — no chains, no overlap of extending outputs, ≥1 real output). `orientation` ∈ `normal\|90\|180\|270\|flipped\|flipped-90\|flipped-180\|flipped-270`. |
+| `Apply` | `(s json) → (s result)` | `{confirm?, outputs:[{name, mode?, position?[x,y], orientation?, enabled?, mirror_of?, primary?}]}` → `"ok"` or `"error: …"`. PRIVILEGED. Omitted outputs keep their config (the request is completed and the MERGED layout validated: modes exist, mirrors acyclic — no chains, no overlap of extending outputs, ≥1 real output). After applying, the Core VERIFIES the hardware took it and rolls back on refusal — a failed apply is never persisted. `orientation` ∈ `normal\|90\|180\|270\|flipped\|flipped-90\|flipped-180\|flipped-270`. |
+| `Confirm` | `() → (s result)` | Keep a `confirm: true` apply: cancels the Core's revert watchdog and persists. PRIVILEGED. |
+| `Revert` | `() → (s result)` | Restore the last confirmed config now. PRIVILEGED. |
 | `signal Changed` | `()` | hotplug / mode / layout / mirror change — re-fetch `GetState` |
+
+- **Confirm window**: with `confirm: true` the change applies immediately but is
+  NOT persisted; the Core auto-reverts after 30 s unless `Confirm` arrives. The
+  watchdog is compositor-side, so a crashed/closed settings app can never
+  strand an unusable layout.
 
 - **Mirroring**: any output may `mirror_of` an extending output (GNOME-style
   mirror-all is every secondary mirroring the primary; a mixed layout — desk
