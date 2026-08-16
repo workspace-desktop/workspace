@@ -218,3 +218,20 @@ Set `"source": "folder"` to draw from a directory of images instead of a fixed f
   startup; `static` shows the first (sorted by name). Empty folder → the solid color.
 - Folder mode applies to every monitor; the per-output `outputs.<connector>` overrides only
   apply in the single-image (`source: "image"`) mode.
+
+## Display configuration (`displays.json`)
+
+Displays are the one setting **not** in `config.json`: the Core owns them end-to-end.
+`~/.config/theshell/displays.json` (override: `$THESHELL_DISPLAYS`) stores one *profile
+per monitor set* — the set is fingerprinted by each monitor's **EDID identity**
+(`make|model|serial`), so a saved arrangement is restored whenever the same monitors are
+connected **whatever ports they're on** (rewiring the PC doesn't scramble the layout).
+Per monitor it records mode (`width`/`height`/`refresh_mhz`), `position`, `orientation`,
+`enabled`, `mirror_of` (identity of the cloned monitor, for mirror-all or a
+projector-clones-main-monitor mix), and `primary`.
+
+Nobody edits this file by hand in the normal flow: the **Displays** panel in
+`the-settings` talks to the Core's `org.theshell.Outputs1` bus API (`GetState` /
+`Apply` / `Changed`, see `../shell-bus-api.md` §7.4); a successful `Apply` persists the
+profile. The Core never overwrites an unparseable file (same never-clobber rule as the
+config writer), and a hand-edited file is picked up at the next boot/hotplug.

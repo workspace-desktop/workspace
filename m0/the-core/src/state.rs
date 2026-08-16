@@ -284,6 +284,11 @@ pub struct TheCore {
     /// Coalesce window for `OpenScreenshotUI` triggers (see [`Self::spawn_shot_ui`]).
     pub last_shot_spawn: Option<std::time::Instant>,
 
+    /// Display configuration policy: saved EDID-keyed profiles, the desired
+    /// per-connector config, and the live mirror/disabled/primary maps
+    /// (see [`crate::displays`]).
+    pub displays: crate::displays::DisplayState,
+
     /// Whether the current prompt lifecycle has ever held the modal role. Distinguishes a
     /// prompt that is still IN-FLIGHT (spawned, not yet claimed — a second confirm must be
     /// refused to avoid the async-claim race) from one that already claimed and RELEASED
@@ -511,6 +516,7 @@ impl TheCore {
             modal_claimed: false,
             portal_child: None,
             portal_guard: RespawnGuard::default(),
+            displays: crate::displays::DisplayState::new(),
             grid_guard: RespawnGuard::default(),
             last_shot_spawn: None,
             socket_name,
@@ -595,6 +601,19 @@ impl TheCore {
                                 data.state.screenshot_window(id, &name);
                             }
                         }
+                        DbusCmd::ApplyOutputs { config_json, reply } => {
+                            let result = data.state.apply_outputs(&config_json);
+                            let msg = match result {
+                                Ok(()) => "ok".to_string(),
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "Outputs1.Apply rejected");
+                                    format!("error: {e}")
+                                }
+                            };
+                            // Bounded(1) with the caller parked on recv(): send_blocking
+                            // cannot block; a vanished caller just drops the result.
+                            let _ = reply.send_blocking(msg);
+                        }
                         DbusCmd::FocusWindow(id) => data.state.focus_window_by_id(id),
                         DbusCmd::CloseWindow(id) => data.state.close_window_by_id(id),
                         DbusCmd::MoveWindow { id, ws } => {
@@ -653,6 +672,7 @@ impl TheCore {
                         }
                         BusSignal::WindowsChanged => bus::emit_windows_changed(&conn),
                         BusSignal::FocusChanged(id) => bus::emit_focus_changed(&conn, id),
+                        BusSignal::OutputsChanged => bus::emit_outputs_changed(&conn),
                     };
                     if let Err(e) = res {
                         tracing::warn!(error = %e, ?sig, "failed to emit a bus signal");

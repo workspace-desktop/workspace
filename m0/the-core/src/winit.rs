@@ -97,6 +97,13 @@ pub fn init_winit(
     output.set_preferred(mode);
 
     state.space.map_output(&output, (0, 0));
+    // Register with the display-config layer so Outputs1.GetState reports the
+    // nested output (read-only there: Apply refuses on this backend).
+    state.displays.connected.insert(
+        "winit".to_string(),
+        crate::edid::MonitorIdentity::from_connector("winit"),
+    );
+    state.refresh_outputs_snapshot();
 
     // Install the offscreen screenshot hook (Core1.Screenshot): renders the current
     // scene into a fresh texture on demand — never coupled to presented frames, which
@@ -151,6 +158,7 @@ pub fn init_winit(
                     // are all derived from the work area, which just changed).
                     state.with_layout(|layout, space, area| layout.arrange(space, area));
                     // The output geometry changed: repaint at the next frame.
+                    state.refresh_outputs_snapshot();
                     state.queue_redraw();
                 }
                 WinitEvent::Input(event) => state.process_input_event(event),

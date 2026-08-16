@@ -20,6 +20,8 @@ pub mod authz;
 pub mod bus;
 pub mod control;
 pub mod cursor;
+pub mod displays;
+pub mod edid;
 pub mod grabs;
 pub mod handlers;
 pub mod icons;

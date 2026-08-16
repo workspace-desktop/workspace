@@ -233,12 +233,29 @@ every call — something GNOME's in-process model cannot do at all.
   `"overlay-key-second"` for the double-tap → app-grid behavior. Components
   (overview-button, the keybinding) react; they don't reimplement tap detection.
 
-### 7.4 `org.theshell.Outputs1`
+### 7.4 `org.theshell.Outputs1` — IMPLEMENTED (JSON shape)
+
+At `/org/theshell/Outputs`. Implemented with JSON payloads instead of the
+originally sketched `aa{sv}`: the state nests (per-output mode lists), every
+shell component already speaks JSON, and the schema can grow without
+re-marshalling.
 
 | Member | Signature | Notes |
 |---|---|---|
-| `prop Outputs` | `aa{sv}` (read) | per-monitor: `name(s)`, `geometry(iiuu)`-as-keys `x,y,width,height`, `scale(d)`, `transform(u)`, `primary(b)`, `enabled(b)` |
-| `signal Changed` | `()` | hotplug / mode / layout change |
+| `GetState` | `() → (s json)` | `{backend: "drm"\|"winit", outputs:[{name, make, model, serial, x, y, width, height, current_mode{width,height,refresh_mhz}, modes:[{width,height,refresh_mhz,preferred}], orientation, enabled, mirror_of, primary, mm_width, mm_height}]}`. Read path, not gated. |
+| `Apply` | `(s json) → (s result)` | `{outputs:[{name, mode?, position?[x,y], orientation?, enabled?, mirror_of?, primary?}]}` → `"ok"` or `"error: …"`. PRIVILEGED. Validated atomically (modes exist, mirrors acyclic — no chains, no overlap of extending outputs, ≥1 real output). `orientation` ∈ `normal\|90\|180\|270\|flipped\|flipped-90\|flipped-180\|flipped-270`. |
+| `signal Changed` | `()` | hotplug / mode / layout / mirror change — re-fetch `GetState` |
+
+- **Mirroring**: any output may `mirror_of` an extending output (GNOME-style
+  mirror-all is every secondary mirroring the primary; a mixed layout — desk
+  extends, projector clones the main monitor — is one output with `mirror_of`).
+  The mirror shows a scaled, letterboxed copy and occupies no desktop area.
+- **Persistence**: a successful `Apply` saves the arrangement keyed by the SET
+  of connected monitors' EDID identities (`make|model|serial`) to
+  `~/.config/theshell/displays.json` (Core-owned; the settings app never writes
+  it). The arrangement is restored whenever the same monitors are seen again,
+  **whatever connectors they're plugged into**.
+- Output `scale` is not yet exposed: the render path is pinned to 1.0.
 
 ### 7.5 `org.theshell.Workspaces1`
 
