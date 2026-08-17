@@ -49,21 +49,38 @@ function build(_ctx) {
         });
     };
 
+    const showAbsent = () => {
+        note.set_label('');
+        holder.append(placeholder('preferences-system-notifications-symbolic',
+            'Notification service not running',
+            'The shell’s notification daemon serves toasts and history in a full session. Nested under another desktop, the host owns notifications.'));
+    };
+
     try {
         const Proxy = Gio.DBusProxy.makeProxyWrapper(IFACE);
         Proxy(Gio.DBus.session, 'org.freedesktop.Notifications', '/org/freedesktop/Notifications',
             (p, err) => {
                 if (err || !p.g_name_owner) {
-                    note.set_label('');
-                    holder.append(placeholder('preferences-system-notifications-symbolic',
-                        'Notification service not running',
-                        'The shell’s notification daemon serves toasts and history in a full session. Nested under another desktop, the host owns notifications.'));
+                    showAbsent();
                     return;
                 }
-                proxy = p;
-                note.set_label('Served by the-notifications (freedesktop spec; toasts top-right, history in the bar’s bell).');
-                holder.append(liveGroup);
-                sync();
+                // The fd.o name resolving is NOT enough: nested under a host
+                // desktop, the host daemon owns it without our shell interface.
+                // The first GetDnd doubles as the probe — controls appear only
+                // once it answers.
+                p.GetDndRemote((result, probeErr) => {
+                    if (probeErr) {
+                        showAbsent();
+                        return;
+                    }
+                    proxy = p;
+                    p.connectSignal('Changed', () => sync());
+                    note.set_label('Served by the-notifications (freedesktop spec; toasts top-right, history in the bar’s bell).');
+                    holder.append(liveGroup);
+                    syncing = true;
+                    dndSw.set_active(result?.[0] === true);
+                    syncing = false;
+                });
             });
     } catch (e) {
         note.set_label('Notification service unavailable.');

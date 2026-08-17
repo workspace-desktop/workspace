@@ -486,6 +486,7 @@ while true; do
             # desktop): that is a PERMANENT condition, don't respawn-spin.
             echo "[supervisor] the-notifications yielded the fd.o name; not respawning"
             NOTIF_DISABLED=1
+            NOTIF_PID="" # cleanup() must never TERM a reused pid
         elif [ "$up" -lt "$MIN_UPTIME" ] && [ $(( now - CORE_RESTART_AT )) -ge "$MIN_UPTIME" ]; then
             NOTIF_FAST=$((NOTIF_FAST + 1))
         else

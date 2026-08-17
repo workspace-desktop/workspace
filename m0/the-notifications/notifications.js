@@ -61,6 +61,7 @@ const SHELL_XML = `
   <interface name="org.theshell.Notifications1">
     <method name="History"><arg type="s" direction="out" name="json"/></method>
     <method name="Dismiss"><arg type="u" direction="in" name="id"/></method>
+    <method name="MarkRead"/>
     <method name="ClearHistory"/>
     <method name="SetDnd"><arg type="b" direction="in" name="enabled"/></method>
     <method name="GetDnd"><arg type="b" direction="out" name="enabled"/></method>
@@ -121,8 +122,12 @@ function iconWidget(n) {
     if (n.iconName) {
         if (n.iconName.startsWith('/')) {
             try {
-                img.set_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_size(n.iconName, 32, 32));
-                return img;
+                // Regular files only: a hostile path hint naming a FIFO or
+                // device node would hang or crash the loader in C.
+                if (GLib.file_test(n.iconName, GLib.FileTest.IS_REGULAR)) {
+                    img.set_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_size(n.iconName, 32, 32));
+                    return img;
+                }
             } catch (e) { /* fall through */ }
         } else {
             img.set_from_icon_name(n.iconName);
@@ -133,22 +138,34 @@ function iconWidget(n) {
     return img;
 }
 
-function closeToast(id, reason) {
+// Silent removal — no NotificationClosed. Used when a notification is
+// replaced (same id lives on) where a closed signal would confuse the client.
+function removeToast(id) {
     const t = liveToasts.get(id);
     if (!t) return;
     if (t.timer) GLib.source_remove(t.timer);
     liveToasts.delete(id);
     try { toastBox?.remove(t.widget); } catch (e) { /* already gone */ }
     maybeDropToastWindow();
+}
+
+function closeToast(id, reason) {
+    if (!liveToasts.has(id)) return;
+    removeToast(id);
     emitClosed(id, reason);
 }
 
 function showToast(n) {
     ensureToastWindow();
-    // Cap the stack: the oldest non-critical toast yields.
+    // Cap the stack: the oldest NON-critical toast yields; a critical alert is
+    // only evicted when the whole stack is critical.
     if (liveToasts.size >= MAX_TOASTS) {
-        const oldest = liveToasts.keys().next().value;
-        closeToast(oldest, 1);
+        let victim = null;
+        for (const [vid, t] of liveToasts) {
+            if (!t.critical) { victim = vid; break; }
+        }
+        if (victim === null) victim = liveToasts.keys().next().value;
+        closeToast(victim, 1);
     }
     const card = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 10 });
     card.add_css_class('toast');
@@ -194,7 +211,7 @@ function showToast(n) {
     card.add_controller(click);
 
     toastBox.append(card);
-    const entry = { widget: card, timer: 0 };
+    const entry = { widget: card, timer: 0, critical: n.urgency === URGENCY_CRITICAL };
     liveToasts.set(n.id, entry);
     const timeout = n.expireMs === 0 || n.urgency === URGENCY_CRITICAL
         ? 0 // sticky
@@ -222,7 +239,17 @@ function emitChanged() {
 
 function pixbufFromImageData(v) {
     try {
-        const [w, h, rowstride, hasAlpha, bps, channels, data] = v.deep_unpack();
+        const unpacked = v.deep_unpack();
+        if (!Array.isArray(unpacked) || unpacked.length !== 7) return null;
+        const [w, h, rowstride, hasAlpha, bps, channels, data] = unpacked;
+        // Validate BEFORE handing to C — new_from_bytes trusts the caller's
+        // geometry, and a huge w×h over a tiny byte array reads out of bounds
+        // where a JS try/catch can't save us.
+        if (bps !== 8 || (channels !== 3 && channels !== 4)) return null;
+        if (!Number.isInteger(w) || !Number.isInteger(h) || !Number.isInteger(rowstride)) return null;
+        if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return null;
+        if (rowstride < w * channels) return null;
+        if (!data || data.length < rowstride * (h - 1) + w * channels) return null;
         return GdkPixbuf.Pixbuf.new_from_bytes(
             new GLib.Bytes(data), GdkPixbuf.Colorspace.RGB, hasAlpha, bps, w, h, rowstride)
             .scale_simple(32, 32, GdkPixbuf.InterpType.BILINEAR);
@@ -233,8 +260,19 @@ function pixbufFromImageData(v) {
 
 const fdoService = {
     Notify(appName, replacesId, appIcon, summary, body, actions, hints, expireTimeout) {
-        const id = replacesId > 0 ? replacesId : nextId++;
-        if (replacesId > 0) closeToast(replacesId, 3);
+        // A KNOWN replaces_id updates that notification in place (same id, no
+        // NotificationClosed — the notification continues). An unknown one — a
+        // stale client surviving a daemon restart — gets a fresh id instead of
+        // colliding with our counter; either way the counter stays above every
+        // client-supplied id.
+        const known = replacesId > 0
+            && (liveToasts.has(replacesId) || history.some((e) => e.id === replacesId));
+        if (replacesId > 0 && replacesId < 0xffffffff && nextId <= replacesId) {
+            nextId = replacesId + 1;
+        }
+        if (nextId >= 0xffffffff) nextId = 1; // u32 wrap: 0 is reserved
+        const id = known ? replacesId : nextId++;
+        if (known) removeToast(id);
 
         const urgency = (() => {
             try { return hints.urgency?.deep_unpack?.() ?? 1; } catch (e) { return 1; }
@@ -265,7 +303,10 @@ const fdoService = {
             when: GLib.DateTime.new_now_local().format('%H:%M'),
             unread: true,
         };
-        // History first (DND still records), then maybe a toast.
+        // History first (DND still records), then maybe a toast. A replaced
+        // notification's old entry goes away — the update moves to the top.
+        const prev = history.findIndex((e) => e.id === id);
+        if (prev >= 0) history.splice(prev, 1);
         history.unshift({ ...n, pixbuf: undefined });
         if (history.length > MAX_HISTORY) history.length = MAX_HISTORY;
         const transient = (() => {
@@ -300,6 +341,14 @@ const shellService = {
         if (idx >= 0) history.splice(idx, 1);
         closeToast(id, 2);
         emitChanged();
+    },
+    MarkRead() {
+        // The center was opened: everything currently in history is read.
+        let dirty = false;
+        for (const e of history) {
+            if (e.unread) { e.unread = false; dirty = true; }
+        }
+        if (dirty) emitChanged();
     },
     ClearHistory() {
         history.length = 0;

@@ -9,6 +9,7 @@ const IFACE = `
   <interface name="org.theshell.Notifications1">
     <method name="History"><arg type="s" direction="out" name="json"/></method>
     <method name="Dismiss"><arg type="u" direction="in" name="id"/></method>
+    <method name="MarkRead"/>
     <method name="ClearHistory"/>
     <method name="SetDnd"><arg type="b" direction="in" name="enabled"/></method>
     <method name="GetDnd"><arg type="b" direction="out" name="enabled"/></method>
@@ -47,7 +48,14 @@ export function enable(ctx) {
     const refresh = () => {
         if (!proxy || disposed) return;
         proxy.HistoryRemote((result, err) => {
-            if (disposed || err) return;
+            if (disposed) return;
+            if (err) {
+                // Nested under a host desktop the fd.o name resolves but our
+                // shell interface doesn't exist — show the quiet dimmed bell.
+                icon.set_opacity(0.5);
+                return;
+            }
+            icon.set_opacity(1);
             try {
                 const parsed = JSON.parse(result[0]);
                 if (parsed && Array.isArray(parsed.notifications)) {
@@ -60,6 +68,7 @@ export function enable(ctx) {
 
     let popover = null;
     const openCenter = () => {
+        if (disposed) return;
         if (!popover) {
             popover = new Gtk.Popover();
             popover.add_css_class('theshell-menu');
@@ -112,9 +121,10 @@ export function enable(ctx) {
                 x.connect('clicked', () => {
                     proxy?.DismissRemote(n.id, () => {
                         refresh();
-                        // Rebuild the open panel with the item gone.
-                        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
-                            if (popover?.get_visible()) openCenter();
+                        // Rebuild the open panel with the item gone (tracked
+                        // timer: must not fire into a reloaded extension).
+                        ctx.timeoutAdd(120, () => {
+                            if (!disposed && popover?.get_visible()) openCenter();
                             return GLib.SOURCE_REMOVE;
                         });
                     });
@@ -137,9 +147,12 @@ export function enable(ctx) {
         }
         popover.set_child(v);
         popover.popup();
-        // Opening the center marks everything read (client-side; daemon keeps history).
+        // Opening the center marks everything read — in the DAEMON, so the
+        // state survives the next refresh and other bar instances agree; the
+        // local clear just makes the badge react instantly.
         for (const n of state.notifications) n.unread = false;
         sync();
+        proxy?.MarkReadRemote(() => {});
     };
     ctx.connect(button, 'clicked', openCenter);
 

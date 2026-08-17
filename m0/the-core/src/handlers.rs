@@ -27,8 +27,8 @@ use smithay::{
     wayland::{
         buffer::BufferHandler,
         compositor::{
-            get_parent, is_sync_subsurface, with_states, CompositorClientState, CompositorHandler,
-            CompositorState,
+            add_pre_commit_hook, get_parent, is_sync_subsurface, with_states,
+            CompositorClientState, CompositorHandler, CompositorState,
         },
         output::OutputHandler,
         selection::{
@@ -59,9 +59,51 @@ use crate::state::{ClientState, TheCore};
 // Compositor + buffers + shm
 //
 
+/// The id type keyed in [`TheCore::dead_layer_surfaces`] (a wl_surface's
+/// protocol object id).
+pub type SurfaceId = smithay::reexports::wayland_server::backend::ObjectId;
+
 impl CompositorHandler for TheCore {
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.compositor_state
+    }
+
+    fn new_surface(&mut self, surface: &WlSurface) {
+        // Upstream workaround (smithay 0.7.0): when a client destroys its
+        // zwlr_layer_surface role object, smithay resets the surface's cached
+        // layer state to size 0×0 with no anchors — but leaves its validating
+        // pre-commit hook installed. The client's LEGAL unmap sequence
+        // (zwlr destroy → wl_surface.attach(nil) → commit, exactly what
+        // gtk4-layer-shell sends on window destroy) then trips "width 0
+        // requested without setting left and right anchors" and the whole
+        // client connection is killed. Hooks run in registration order, so
+        // this one — registered at wl_surface creation, before any role
+        // exists — runs ahead of smithay's and legalizes the reset state for
+        // surfaces we know lost their layer role. Verified live: without this
+        // the notification daemon died the moment its last toast closed.
+        add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| {
+            if state.dead_layer_surfaces.is_empty()
+                || !state.dead_layer_surfaces.contains(&surface.id())
+            {
+                return;
+            }
+            with_states(surface, |states| {
+                use smithay::wayland::shell::wlr_layer::{Anchor, LayerSurfaceCachedState};
+                let mut guard = states.cached_state.get::<LayerSurfaceCachedState>();
+                let pending = guard.pending();
+                if (pending.size.w == 0 && !pending.anchor.anchored_horizontally())
+                    || (pending.size.h == 0 && !pending.anchor.anchored_vertically())
+                {
+                    // All four anchors make a 0×0 size legal ("stretch"); the
+                    // surface is role-less and unmapped, so nothing renders.
+                    pending.anchor = Anchor::all();
+                }
+            });
+        });
+    }
+
+    fn destroyed(&mut self, surface: &WlSurface) {
+        self.dead_layer_surfaces.remove(&surface.id());
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
@@ -523,6 +565,9 @@ impl WlrLayerShellHandler for TheCore {
             return;
         };
         tracing::info!(%namespace, ?_layer, "mapping layer surface");
+        // A remap on the same wl_surface (a fresh role after an earlier destroy)
+        // is live again — stop legalizing its commits.
+        self.dead_layer_surfaces.remove(&surface.wl_surface().id());
         // The first shell surface (bar/wallpaper) means the desktop is
         // assembling: fade the boot splash out under it.
         self.dismiss_boot_splash();
@@ -536,6 +581,10 @@ impl WlrLayerShellHandler for TheCore {
     }
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
+        // From here on this wl_surface's commits must dodge smithay's stale
+        // layer validation (see `new_surface` for the full story).
+        self.dead_layer_surfaces
+            .insert(surface.wl_surface().id());
         if let Some((mut map, layer)) = self.space.outputs().find_map(|o| {
             let map = layer_map_for_output(o);
             let layer = map
