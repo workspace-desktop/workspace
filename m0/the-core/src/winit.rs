@@ -244,7 +244,7 @@ pub fn init_winit(
                                         smithay::backend::renderer::element::solid::SolidColorRenderElement::from_buffer(
                                             &state.shutdown_fade_buffer,
                                             (0, 0),
-                                            1.0,
+                                            output.current_scale().fractional_scale(),
                                             alpha,
                                             smithay::backend::renderer::element::Kind::Unspecified,
                                         ),

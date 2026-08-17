@@ -704,10 +704,9 @@ fn create_connector_surface(
     // layout until a configurable monitor-layout policy lands.
     let (w, h) = mode.size();
     // Real physical size (mm) from the connector's EDID when present, so DPI-aware
-    // clients compute density correctly instead of dividing by 0×0. (Output SCALE
-    // stays 1: the render path is pinned to scale 1.0, and advertising a scale the
-    // renderer doesn't honor would make HiDPI worse, not better — that's separate
-    // work.)
+    // clients compute density correctly instead of dividing by 0×0. The output
+    // scale comes from the persisted profile (validated on Apply; CLAMPED here
+    // too — a hand-edited displays.json must not inject a degenerate scale).
     let phys = info.size().map(|(mw, mh)| (mw as i32, mh as i32)).unwrap_or((0, 0));
     // interface() alone is just the connector TYPE — two HDMI monitors would collide.
     // wl_output names must be unique per global (and the hotplug reconcile compares
@@ -755,7 +754,7 @@ fn create_connector_surface(
     let transform = desired
         .map(|d| d.orientation.to_transform())
         .unwrap_or(smithay::utils::Transform::Normal);
-    let scale = desired.map(|d| d.scale).unwrap_or(1.0);
+    let scale = desired.map(|d| d.scale).unwrap_or(1.0).clamp(0.5, 3.0);
     output.change_current_state(
         Some(output_mode),
         Some(transform),
@@ -795,14 +794,18 @@ fn create_connector_surface(
     // Advance the running edge past WHATEVER we just placed — a pinned mode-rebuild at
     // its old spot must not be overlapped by a brand-new connector in the same event.
     // A portrait transform swaps the logical footprint's dimensions.
-    let logical_w = if transform == smithay::utils::Transform::_90
-        || transform == smithay::utils::Transform::_270
-        || transform == smithay::utils::Transform::Flipped90
-        || transform == smithay::utils::Transform::Flipped270
-    {
-        h as i32
-    } else {
-        w as i32
+    let logical_w = {
+        let px = if transform == smithay::utils::Transform::_90
+            || transform == smithay::utils::Transform::_270
+            || transform == smithay::utils::Transform::Flipped90
+            || transform == smithay::utils::Transform::Flipped270
+        {
+            h as i32
+        } else {
+            w as i32
+        };
+        // The running edge is LOGICAL: a 4K panel at 200% occupies 1920.
+        (px as f64 / scale).round() as i32
     };
     *next_x = (*next_x).max(output_location.0.saturating_add(logical_w));
     Some((
@@ -1031,7 +1034,7 @@ fn paint_surface(
                     smithay::backend::renderer::element::solid::SolidColorRenderElement::from_buffer(
                         &state.shutdown_fade_buffer,
                         (0, 0),
-                        1.0,
+                        view_scale,
                         alpha,
                         smithay::backend::renderer::element::Kind::Unspecified,
                     ),
@@ -1692,6 +1695,27 @@ pub(crate) fn realize_output_config(state: &mut TheCore) {
     state.queue_redraw();
     // New scales must reach fractional-scale clients without a remap.
     state.update_preferred_scales();
+    // A shrunken logical desktop (scale up = smaller logical bounds) can
+    // strand the pointer outside every output until the next motion event —
+    // reclamp it now and re-resolve what's under it.
+    if let Some(pointer) = state.seat.get_pointer() {
+        let pos = pointer.current_location();
+        let clamped = state.clamp_to_outputs(pos);
+        if clamped != pos {
+            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            let under = state.pointer_surface_under(clamped);
+            pointer.motion(
+                state,
+                under,
+                &smithay::input::pointer::MotionEvent {
+                    location: clamped,
+                    serial,
+                    time: state.start_time.elapsed().as_millis() as u32,
+                },
+            );
+            pointer.frame(state);
+        }
+    }
 }
 
 /// Post-realize verification: did the hardware actually accept the desired

@@ -568,8 +568,6 @@ impl WlrLayerShellHandler for TheCore {
         // A remap on the same wl_surface (a fresh role after an earlier destroy)
         // is live again — stop legalizing its commits.
         self.dead_layer_surfaces.remove(&surface.wl_surface().id());
-        // New layer surfaces need their output's preferred fractional scale.
-        self.update_preferred_scales();
         // The first shell surface (bar/wallpaper) means the desktop is
         // assembling: fade the boot splash out under it.
         self.dismiss_boot_splash();
@@ -578,6 +576,9 @@ impl WlrLayerShellHandler for TheCore {
             tracing::warn!(?err, "failed to map layer surface");
         }
         drop(map);
+        // Now that the layer is IN the map, it can receive its output's
+        // preferred fractional scale.
+        self.update_preferred_scales();
         // A new anchored surface (e.g. the bar) changes the scene: repaint.
         self.queue_redraw();
     }
@@ -1102,13 +1103,31 @@ delegate_output!(TheCore);
 
 impl smithay::wayland::fractional_scale::FractionalScaleHandler for TheCore {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
-        // The surface hasn't entered an output yet — seed with the first
-        // output's scale (single-output sessions always right; multi-output
-        // gets corrected by update_preferred_scales when the surface maps).
-        let scale = self
+        // Seed from the output the surface is ACTUALLY on (walk to the root:
+        // popups/subsurfaces create their own fractional objects). Only a
+        // not-yet-mapped surface falls back to the first output — and gets
+        // corrected by update_preferred_scales the moment it maps.
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        let output = self
             .space
-            .outputs()
-            .next()
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+            .and_then(|w| self.space.outputs_for_element(w).first().cloned())
+            .or_else(|| {
+                self.space
+                    .outputs()
+                    .find(|o| {
+                        smithay::desktop::layer_map_for_output(o)
+                            .layer_for_surface(&root, WindowSurfaceType::ALL)
+                            .is_some()
+                    })
+                    .cloned()
+            })
+            .or_else(|| self.space.outputs().next().cloned());
+        let scale = output
             .map(|o| o.current_scale().fractional_scale())
             .unwrap_or(1.0);
         with_states(&surface, |states| {

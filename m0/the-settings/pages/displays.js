@@ -388,7 +388,13 @@ function buildPanel(ctx) {
         // that speak fractional-scale-v1; everything else integer-scales and
         // the compositor resamples.
         const scales = [1.0, 1.25, 1.5, 1.75, 2.0];
-        const curScale = Math.max(0, scales.findIndex((v) => Math.abs(v - (o.scale || 1.0)) < 0.01));
+        const cur = o.scale > 0 ? o.scale : 1.0;
+        // A hand-edited value (say 1.3) must show as itself, not silently as 100%.
+        if (!scales.some((v) => Math.abs(v - cur) < 0.01)) {
+            scales.push(cur);
+            scales.sort((a, b) => a - b);
+        }
+        const curScale = Math.max(0, scales.findIndex((v) => Math.abs(v - cur) < 0.01));
         details.append(choiceRow('Scale', scales.map((v) => `${Math.round(v * 100)} %`), curScale, (idx) => {
             o.scale = scales[idx];
             markDirty();

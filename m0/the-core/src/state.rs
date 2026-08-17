@@ -2241,8 +2241,23 @@ impl TheCore {
     /// output (re)configuration so a scale change reaches fractional-scale
     /// clients without a remap; integer-scale clients follow wl_output.
     pub fn update_preferred_scales(&mut self) {
-        use smithay::wayland::compositor::with_states;
+        use smithay::desktop::utils::with_surfaces_surface_tree;
         use smithay::wayland::fractional_scale::with_fractional_scale;
+        // Whole TREES, not just the root: subsurfaces and xdg popups carry
+        // their own wp_fractional_scale objects.
+        fn set_tree(
+            surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+            scale: f64,
+        ) {
+            with_surfaces_surface_tree(surface, |_, states| {
+                with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
+            });
+            for (popup, _) in smithay::desktop::PopupManager::popups_for_surface(surface) {
+                with_surfaces_surface_tree(popup.wl_surface(), |_, states| {
+                    with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
+                });
+            }
+        }
         let outputs: Vec<Output> = self.space.outputs().cloned().collect();
         for output in &outputs {
             let scale = output.current_scale().fractional_scale();
@@ -2251,9 +2266,7 @@ impl TheCore {
                 .map(|l| l.wl_surface().clone())
                 .collect();
             for surface in layers {
-                with_states(&surface, |states| {
-                    with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
-                });
+                set_tree(&surface, scale);
             }
         }
         let windows: Vec<smithay::desktop::Window> = self.space.elements().cloned().collect();
@@ -2267,9 +2280,7 @@ impl TheCore {
                 .first()
                 .map(|o| o.current_scale().fractional_scale())
                 .unwrap_or(1.0);
-            with_states(&surface, |states| {
-                with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
-            });
+            set_tree(&surface, scale);
         }
     }
 
