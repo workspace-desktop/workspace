@@ -34,6 +34,9 @@ export function enable(ctx) {
 
     const players = new Map(); // busName -> { status, title, artist }
     let active = null; // busName currently displayed
+    // Teardown gate: async D-Bus callbacks landing after dispose must not
+    // touch disposed widgets or re-arm bus watches that nobody will unwatch.
+    let disposed = false;
 
     const call = (name, method) => {
         Gio.DBus.session.call(name, MPRIS_PATH, PLAYER_IFACE, method, null, null,
@@ -72,6 +75,7 @@ export function enable(ctx) {
         Gio.DBus.session.call(name, MPRIS_PATH, 'org.freedesktop.DBus.Properties', 'GetAll',
             new GLib.Variant('(s)', [PLAYER_IFACE]), null,
             Gio.DBusCallFlags.NONE, -1, null, (c, res) => {
+                if (disposed) return;
                 try {
                     const [props] = c.call_finish(res).deep_unpack();
                     const meta = props.Metadata?.deep_unpack?.() || {};
@@ -91,7 +95,7 @@ export function enable(ctx) {
     // Track MPRIS names coming and going.
     const watchIds = new Map();
     const watchName = (name) => {
-        if (watchIds.has(name)) return;
+        if (disposed || watchIds.has(name)) return;
         const id = Gio.bus_watch_name(Gio.BusType.SESSION, name,
             Gio.BusNameWatcherFlags.NONE,
             () => refreshPlayer(name),
@@ -110,6 +114,7 @@ export function enable(ctx) {
         watchIds.set(name, id);
     };
     ctx.onCleanup(() => {
+        disposed = true;
         for (const id of watchIds.values()) Gio.bus_unwatch_name(id);
         watchIds.clear();
     });
@@ -118,6 +123,7 @@ export function enable(ctx) {
         Gio.DBus.session.call('org.freedesktop.DBus', '/org/freedesktop/DBus',
             'org.freedesktop.DBus', 'ListNames', null, null,
             Gio.DBusCallFlags.NONE, -1, null, (c, res) => {
+                if (disposed) return;
                 try {
                     const [names] = c.call_finish(res).deep_unpack();
                     for (const n of names) {
@@ -145,7 +151,9 @@ export function enable(ctx) {
                 return {
                     label: isPinned ? `Unpin ${short}` : `Pin ${short}`,
                     activate: () => {
-                        pinned = isPinned ? null : short;
+                        // Re-read at activation: `pinned` may have changed since
+                        // the menu was built (label refreshes on next open).
+                        pinned = pinned === short ? null : short;
                         try {
                             GLib.file_set_contents(pinPath, pinned || '');
                         } catch (e) { /* non-fatal */ }

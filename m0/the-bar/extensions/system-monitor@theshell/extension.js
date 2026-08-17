@@ -58,9 +58,10 @@ export function enable(ctx) {
 
     const hottest = () => {
         let best = null;
+        let en = null;
         try {
             const dir = Gio.File.new_for_path('/sys/class/hwmon');
-            const en = dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+            en = dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
             let info;
             while ((info = en.next_file(null))) {
                 const base = GLib.build_filenamev(['/sys/class/hwmon', info.get_name()]);
@@ -71,7 +72,10 @@ export function enable(ctx) {
                     if (Number.isFinite(c) && c > 1 && c < 130 && (!best || c > best)) best = c;
                 }
             }
-        } catch (e) { /* no hwmon */ }
+        } catch (e) { /* no hwmon */
+        } finally {
+            try { en?.close(null); } catch (e) { /* already closed */ }
+        }
         return best;
     };
 
@@ -122,20 +126,30 @@ export function enable(ctx) {
     tick();
     ctx.timeoutAddSeconds(TICK_SECONDS, tick);
 
+    // One reusable popover (a fresh one per click would pile up as hidden
+    // children); content rebuilt per open from CACHED values only — the click
+    // handler must not synchronously walk hwmon.
+    let popover = null;
     ctx.connect(button, 'clicked', () => {
-        const pop = new Gtk.Popover();
-        pop.add_css_class('theshell-menu');
+        if (!popover) {
+            popover = new Gtk.Popover();
+            popover.add_css_class('theshell-menu');
+            popover.set_parent(button);
+        }
         const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 4 });
         const row = (t) => v.append(new Gtk.Label({ label: t, xalign: 0 }));
         row(`CPU: ${last.cpu}%`);
         row(`Memory: ${last.mem}%`);
         row(`Network: ↓${rate(last.down)}/s  ↑${rate(last.up)}/s`);
-        const t = shown.temp ? last.temp : hottest();
-        if (t) row(`Hottest sensor: ${Math.round(t)}°C`);
-        pop.set_child(v);
-        pop.set_parent(button);
-        pop.popup();
-        pop.connect('closed', () => ctx.timeoutAdd(0, () => { pop.unparent(); return GLib.SOURCE_REMOVE; }));
+        if (last.temp) row(`Hottest sensor: ${Math.round(last.temp)}°C`);
+        popover.set_child(v);
+        popover.popup();
+    });
+    // Keep a temperature reading cached for the popover even when the bar
+    // label hides it (one hwmon walk per tick is already paid when shown).
+    ctx.timeoutAddSeconds(10, () => {
+        if (!shown.temp) last.temp = hottest();
+        return GLib.SOURCE_CONTINUE;
     });
 
     const toggle = (key, name) => ({

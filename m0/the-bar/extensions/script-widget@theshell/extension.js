@@ -57,7 +57,12 @@ export function enable(ctx) {
     GLib.mkdir_with_parents(scriptsDir, 0o755);
 
     const box = new Gtk.Box({ spacing: 6 });
-    const items = new Map(); // path -> { button, label, menu, timerArmed }
+    const items = new Map(); // path -> { button, label, menu, running, popover }
+    let disposed = false;
+    ctx.onCleanup(() => {
+        disposed = true;
+        items.clear(); // in-flight subprocess callbacks see an empty map and bail
+    });
 
     const runScript = (path, ui) => {
         // One in-flight run per script: a slow/hung script must not stack a
@@ -76,6 +81,7 @@ export function enable(ctx) {
             });
             proc.communicate_utf8_async(null, null, (p, res) => {
                 ui.running = false;
+                if (disposed) return;
                 try {
                     const [, stdout, stderr] = p.communicate_utf8_finish(res);
                     if (!items.has(path)) return; // removed while running
@@ -103,7 +109,14 @@ export function enable(ctx) {
 
     const openMenu = (path, ui) => {
         if (!ui.menu.length) { runScript(path, ui); return; }
+        // One popover per item, rebuilt per open — a new popover per click
+        // would pile up as hidden children of the button (leak).
+        if (ui.popover) {
+            ui.popover.unparent();
+            ui.popover = null;
+        }
         const pop = new Gtk.Popover();
+        ui.popover = pop;
         pop.add_css_class('theshell-menu');
         const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
         for (const entry of ui.menu.slice(0, 20)) {
@@ -127,7 +140,6 @@ export function enable(ctx) {
         pop.set_child(v);
         pop.set_parent(ui.button);
         pop.popup();
-        pop.connect('closed', () => ctx.timeoutAdd(0, () => { pop.unparent(); return GLib.SOURCE_REMOVE; }));
     };
 
     const addScript = (path) => {
@@ -149,20 +161,35 @@ export function enable(ctx) {
 
     const rescan = () => {
         const seen = new Set();
+        let en = null;
         try {
             const dir = Gio.File.new_for_path(scriptsDir);
-            const en = dir.enumerate_children(
-                'standard::name,standard::type,access::can-execute', Gio.FileQueryInfoFlags.NONE, null);
+            en = dir.enumerate_children(
+                'standard::name,standard::type,access::can-execute,unix::mode,unix::uid',
+                Gio.FileQueryInfoFlags.NONE, null);
+            const myUid = new Gio.Credentials().get_unix_user();
             let info;
             while ((info = en.next_file(null))) {
                 // Directories are "executable" too — only regular files are scripts.
                 if (info.get_file_type() !== Gio.FileType.REGULAR) continue;
                 if (!info.get_attribute_boolean('access::can-execute')) continue;
+                // Trust gate (mirrors the extension host's): only OUR files, and
+                // never group/world-writable — a writable-by-others executable in
+                // the data dir must not gain bar-process execution.
+                const uid = info.get_attribute_uint32('unix::uid');
+                const mode = info.get_attribute_uint32('unix::mode');
+                if (uid !== myUid || (mode & 0o022) !== 0) {
+                    ctx.log(`script-widget: skipping untrusted ${info.get_name()} (uid/permissions)`);
+                    continue;
+                }
                 const path = GLib.build_filenamev([scriptsDir, info.get_name()]);
                 seen.add(path);
                 if (!items.has(path)) addScript(path);
             }
-        } catch (e) { /* dir vanished: treat as empty */ }
+        } catch (e) { /* dir vanished: treat as empty */
+        } finally {
+            try { en?.close(null); } catch (e) { /* already closed */ }
+        }
         for (const [path, ui] of items) {
             if (!seen.has(path)) {
                 box.remove(ui.button);
@@ -187,7 +214,7 @@ export function enable(ctx) {
                 label: 'Open Scripts Folder',
                 activate: () => {
                     try {
-                        Gio.AppInfo.launch_default_for_uri(`file://${scriptsDir}`, null);
+                        Gio.AppInfo.launch_default_for_uri(GLib.filename_to_uri(scriptsDir, null), null);
                     } catch (e) { ctx.logError(e, 'script-widget: open folder failed'); }
                 },
             },

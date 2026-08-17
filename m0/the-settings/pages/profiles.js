@@ -27,9 +27,10 @@ const slugify = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace
 function listPresets() {
     const out = [];
     const dirPath = GLib.build_filenamev([ROOT, 'config', 'presets']);
+    let en = null;
     try {
         const dir = Gio.File.new_for_path(dirPath);
-        const en = dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+        en = dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
         let info;
         while ((info = en.next_file(null))) {
             const fname = info.get_name();
@@ -42,16 +43,20 @@ function listPresets() {
                 }
             } catch (e) { /* skip unparseable preset */ }
         }
-    } catch (e) { /* no presets shipped */ }
+    } catch (e) { /* no presets shipped */
+    } finally {
+        try { en?.close(null); } catch (e) { /* already closed */ }
+    }
     out.sort((a, b) => a.name.localeCompare(b.name));
     return out;
 }
 
 function listProfiles() {
     const out = [];
+    let en = null;
     try {
         const dir = Gio.File.new_for_path(PROFILES_DIR);
-        const en = dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+        en = dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
         let info;
         while ((info = en.next_file(null))) {
             const fname = info.get_name();
@@ -64,7 +69,10 @@ function listProfiles() {
                 }
             } catch (e) { /* skip unparseable */ }
         }
-    } catch (e) { /* no dir yet */ }
+    } catch (e) { /* no dir yet */
+    } finally {
+        try { en?.close(null); } catch (e) { /* already closed */ }
+    }
     out.sort((a, b) => a.name.localeCompare(b.name));
     return out;
 }

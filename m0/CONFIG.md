@@ -48,6 +48,7 @@ There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **mode
 | `length` | `fill` / `fit` / `"<n>%"` / `"<n>px"` | by mode | span the edge, hug content, or fixed |
 | `align` | `start` / `center` / `end` | `center` | position along the edge when `length ≠ fill` |
 | `size` | int px (`0` = auto) | by mode | thickness across the bar |
+| `radius` | int px | `0` | corner radius of the bar surface (also settable in the right-click editor) |
 | `margin` | int or `{top,right,bottom,left}` | `0` | gap from the edge (floating) |
 | `x` / `y` | int px (`≥ 0`) | `0` | **`free` only** — offset from the top-left corner (drag the bar to set) |
 | `width` / `height` | int px (`0` = natural) | `0` | **`free` only** — fixed size |

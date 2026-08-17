@@ -90,12 +90,13 @@ export function enable(ctx) {
     // The host caches properties at proxy init; force-refresh via Properties.Get
     // (dotted name → the GIO proxy routes it to the Properties interface).
     function refreshProps() {
-        if (!proxy) return;
+        if (!proxy || disposed) return;
         proxy.call(
             'org.freedesktop.DBus.Properties.GetAll',
             new GLib.Variant('(s)', ['org.theshell.Windows1']),
             Gio.DBusCallFlags.NONE, -1, null,
             (p, res) => {
+                if (disposed) return;
                 try {
                     const [props] = p.call_finish(res).deep_unpack();
                     for (const [k, v] of Object.entries(props)) {
