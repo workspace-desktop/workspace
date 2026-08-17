@@ -840,23 +840,28 @@ export function enable(ctx) {
 
     // --- the GNOME-style indicator aggregate -------------------------------------
     // The button shows LIVE STATUS icons (network with Wi-Fi strength, Bluetooth
-    // when connected, speaker volume level) instead of a static gear — the gear
-    // remains only until the first probe succeeds (machines without nmcli/wpctl
-    // keep a meaningful button). Self-contained lightweight polling: 10s + on
-    // panel open; each probe is optional and failure just hides its icon.
+    // when connected, speaker volume level). The strip is the button's child from
+    // the start with an inline gear placeholder that shows only while NO status
+    // icon does — so machines without nmcli/wpctl keep a meaningful button, and
+    // one whose last icon hides (Bluetooth disconnects) never goes blank.
+    // Self-contained lightweight polling: 10s + on panel open. All probes run
+    // under LC_ALL=C (nmcli localizes STATE, wpctl obeys LC_NUMERIC — "0,50" on
+    // this very machine's German locale), and each indicator carries a
+    // generation counter so a slow stale callback can't overwrite newer state.
     {
         const strip = new Gtk.Box({ spacing: 6 });
         const netIcon = new Gtk.Image({ icon_name: 'network-offline-symbolic', pixel_size: 14, visible: false });
         const btIcon = new Gtk.Image({ icon_name: 'bluetooth-active-symbolic', pixel_size: 14, visible: false });
         const volIcon = new Gtk.Image({ icon_name: 'audio-volume-high-symbolic', pixel_size: 14, visible: false });
+        const gearIcon = new Gtk.Image({ icon_name: 'emblem-system-symbolic', pixel_size: 14 });
         strip.append(netIcon);
         strip.append(btIcon);
         strip.append(volIcon);
-        let seeded = false;
-        const seed = () => {
-            if (seeded) return;
-            seeded = true;
-            btn.set_child(strip); // replaces the gear once real status exists
+        strip.append(gearIcon);
+        btn.set_child(strip);
+        const updateGear = () => {
+            gearIcon.set_visible(
+                !netIcon.get_visible() && !btIcon.get_visible() && !volIcon.get_visible());
         };
 
         const wifiStrengthIcon = (signal) => {
@@ -867,10 +872,18 @@ export function enable(ctx) {
             return 'network-wireless-signal-none-symbolic';
         };
 
+        let netGen = 0;
         const refreshNet = () => {
-            spawn(ctx, life, ['nmcli', '-t', '-f', 'TYPE,STATE', 'device'], (ok, out) => {
-                if (!ok) return; // no NM: keep the icon hidden
-                seed();
+            const g = ++netGen;
+            spawn(ctx, life, ['env', 'LC_ALL=C', 'nmcli', '-t', '-f', 'TYPE,STATE', 'device'], (ok, out) => {
+                if (g !== netGen) return; // a newer probe owns the icon now
+                if (!ok) {
+                    // NM gone (or restarting): stale "connected" would lie.
+                    netIcon.set_visible(false);
+                    netIcon.set_tooltip_text(null);
+                    updateGear();
+                    return;
+                }
                 const lines = out.trim().split('\n').map((l) => l.split(':'));
                 const wifiUp = lines.some(([t, s]) => t === 'wifi' && s?.startsWith('connected'));
                 const wiredUp = lines.some(([t, s]) =>
@@ -878,15 +891,23 @@ export function enable(ctx) {
                 netIcon.set_visible(true);
                 if (wifiUp) {
                     // Active AP strength for the true GNOME look.
-                    spawn(ctx, life, ['nmcli', '-t', '-f', 'IN-USE,SIGNAL', 'dev', 'wifi'], (ok2, out2) => {
-                        let signal = 100;
+                    spawn(ctx, life, ['env', 'LC_ALL=C', 'nmcli', '-t', '-f', 'IN-USE,SIGNAL', 'dev', 'wifi'], (ok2, out2) => {
+                        if (g !== netGen) return;
+                        let signal = null;
                         if (ok2) {
                             const act = out2.trim().split('\n').find((l) => l.startsWith('*'));
                             const s = parseInt(act?.split(':')[1] ?? '', 10);
-                            if (Number.isFinite(s)) signal = s;
+                            if (Number.isFinite(s)) signal = Math.max(0, Math.min(100, s));
                         }
-                        netIcon.set_from_icon_name(wifiStrengthIcon(signal));
-                        netIcon.set_tooltip_text(`Wi-Fi ${signal}%`);
+                        if (signal === null) {
+                            // Mid-transition / scan unavailable: an honest
+                            // generic beats a fabricated "excellent".
+                            netIcon.set_from_icon_name('network-wireless-symbolic');
+                            netIcon.set_tooltip_text('Wi-Fi');
+                        } else {
+                            netIcon.set_from_icon_name(wifiStrengthIcon(signal));
+                            netIcon.set_tooltip_text(`Wi-Fi ${signal}%`);
+                        }
                     });
                 } else if (wiredUp) {
                     netIcon.set_from_icon_name('network-wired-symbolic');
@@ -895,33 +916,48 @@ export function enable(ctx) {
                     netIcon.set_from_icon_name('network-offline-symbolic');
                     netIcon.set_tooltip_text('Offline');
                 }
+                updateGear();
             });
         };
 
+        let btGen = 0;
         const refreshBt = () => {
-            spawn(ctx, life, ['bluetoothctl', 'devices', 'Connected'], (ok, out) => {
-                // GNOME-style conditional: shown only while something is connected.
-                const n = ok ? out.trim().split('\n').filter((l) => l.startsWith('Device')).length : 0;
+            const g = ++btGen;
+            spawn(ctx, life, ['env', 'LC_ALL=C', 'bluetoothctl', 'devices', 'Connected'], (ok, out) => {
+                if (g !== btGen) return;
+                // GNOME-style conditional: shown only while something is
+                // connected. Count only real device lines (MAC-shaped).
+                const n = ok
+                    ? out.trim().split('\n')
+                        .filter((l) => /^Device ([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2} /.test(l)).length
+                    : 0;
                 btIcon.set_visible(n > 0);
-                if (n > 0) {
-                    seed();
-                    btIcon.set_tooltip_text(`Bluetooth: ${n} device${n === 1 ? '' : 's'}`);
-                }
+                btIcon.set_tooltip_text(n > 0 ? `Bluetooth: ${n} device${n === 1 ? '' : 's'}` : null);
+                updateGear();
             });
         };
 
+        let volGen = 0;
         const refreshVol = () => {
-            spawn(ctx, life, ['wpctl', 'get-volume', '@DEFAULT_AUDIO_SINK@'], (ok, out) => {
-                const m = ok && out.match(/Volume:\s*([0-9.]+)(\s*\[MUTED\])?/);
-                if (!m) return;
-                seed();
+            const g = ++volGen;
+            spawn(ctx, life, ['env', 'LC_ALL=C', 'wpctl', 'get-volume', '@DEFAULT_AUDIO_SINK@'], (ok, out) => {
+                if (g !== volGen) return;
+                // Comma accepted as defense-in-depth should LC_ALL not stick.
+                const m = ok && out.match(/Volume:\s*([0-9]+[.,]?[0-9]*)(\s*\[MUTED\])?/);
+                if (!m) {
+                    volIcon.set_visible(false);
+                    volIcon.set_tooltip_text(null);
+                    updateGear();
+                    return;
+                }
                 volIcon.set_visible(true);
-                const pct = Math.round(parseFloat(m[1]) * 100);
+                const pct = Math.round(parseFloat(m[1].replace(',', '.')) * 100);
                 volIcon.set_from_icon_name(m[2] ? 'audio-volume-muted-symbolic'
                     : pct < 34 ? 'audio-volume-low-symbolic'
                     : pct < 67 ? 'audio-volume-medium-symbolic'
                     : 'audio-volume-high-symbolic');
                 volIcon.set_tooltip_text(m[2] ? 'Muted' : `Volume ${pct}%`);
+                updateGear();
             });
         };
 
