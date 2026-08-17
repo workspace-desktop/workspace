@@ -70,6 +70,11 @@ const SHELL_XML = `
 </node>`;
 
 const MAX_TOASTS = 3;
+// GNOME-style fixed toast width. Without a cap, a WRAPPING GtkLabel reports
+// its full unwrapped width as its natural width — a long body ballooned the
+// layer surface across the whole screen and the compositor clamped it at the
+// output edge, hard-clipping the text (seen on the PR screenshot).
+const TOAST_WIDTH = 360;
 const MAX_HISTORY = 50;
 const DEFAULT_TIMEOUT_MS = 5000;
 const URGENCY_CRITICAL = 2;
@@ -169,15 +174,23 @@ function showToast(n) {
     }
     const card = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 10 });
     card.add_css_class('toast');
+    card.set_size_request(TOAST_WIDTH, -1);
     if (n.urgency === URGENCY_CRITICAL) card.add_css_class('toast-critical');
     card.append(iconWidget(n));
     const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2, hexpand: true });
-    const s = new Gtk.Label({ label: n.summary, xalign: 0, wrap: true });
+    // max_width_chars keeps each label's NATURAL width small so the card's
+    // fixed width wins; wrap_mode 2 (WORD_CHAR) lets unbreakable words
+    // ("Donaudampfschifffahrts…") wrap instead of forcing the card wider.
+    const s = new Gtk.Label({ label: n.summary, xalign: 0, wrap: true, max_width_chars: 28 });
     s.add_css_class('toast-summary');
+    s.set_wrap_mode?.(2);
+    s.set_ellipsize?.(3);
+    s.set_lines?.(2);
     v.append(s);
     if (n.body) {
-        const b = new Gtk.Label({ label: n.body, xalign: 0, wrap: true });
+        const b = new Gtk.Label({ label: n.body, xalign: 0, wrap: true, max_width_chars: 28 });
         b.add_css_class('toast-body');
+        b.set_wrap_mode?.(2);
         b.set_ellipsize?.(3);
         b.set_lines?.(3);
         v.append(b);

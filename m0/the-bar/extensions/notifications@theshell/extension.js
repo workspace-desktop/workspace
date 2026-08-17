@@ -100,14 +100,23 @@ export function enable(ctx) {
             for (const n of state.notifications.slice(0, 30)) {
                 const rowB = new Gtk.Box({ spacing: 8 });
                 const vv = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, hexpand: true });
+                // max_width_chars caps the wrapping labels' NATURAL width —
+                // without it one long body widens the whole popover until the
+                // compositor clips it (same bug as the daemon's toasts).
                 const top = new Gtk.Label({
                     label: n.app ? `${n.summary} — ${n.app}` : n.summary,
-                    xalign: 0, wrap: true,
+                    xalign: 0, wrap: true, max_width_chars: 30,
                 });
+                top.set_wrap_mode?.(2);
+                top.set_ellipsize?.(3);
+                top.set_lines?.(2);
                 if (n.unread) top.add_css_class('notif-unread');
                 vv.append(top);
                 if (n.body) {
-                    const b = new Gtk.Label({ label: n.body, xalign: 0, wrap: true });
+                    const b = new Gtk.Label({ label: n.body, xalign: 0, wrap: true, max_width_chars: 30 });
+                    b.set_wrap_mode?.(2);
+                    b.set_ellipsize?.(3);
+                    b.set_lines?.(2);
                     b.add_css_class('dim-label');
                     vv.append(b);
                 }
