@@ -167,6 +167,42 @@ function installFolder(srcPath) {
     return manifest;
 }
 
+// --- registry client (see docs/extension-registry.md) -----------------------------------
+
+const INDEX_URL = GLib.getenv('THESHELL_EXTENSION_INDEX') ||
+    'https://raw.githubusercontent.com/SilasVogt/workspace-extensions/main/index.json';
+
+export async function fetchIndex() {
+    // curl over GVfs http: universally present, HTTPS handled by the system.
+    const res = await runCmd(['curl', '-fsSL', '--max-time', '15', INDEX_URL]);
+    if (!res.ok) throw new Error('The extension registry is unreachable.');
+    const idx = JSON.parse(res.stdout);
+    if (!idx || !Array.isArray(idx.extensions)) throw new Error('Malformed registry index.');
+    return idx.extensions;
+}
+
+export async function installFromRegistry(entry) {
+    if (!entry.url || !entry.sha256) throw new Error('Registry entry is missing url/sha256.');
+    // https only — except loopback, so a local dev registry works.
+    if (!/^https:\/\//.test(entry.url) && !/^http:\/\/127\.0\.0\.1[:/]/.test(entry.url)) {
+        throw new Error('Registry downloads must be https.');
+    }
+    const tmp = GLib.build_filenamev([GLib.get_tmp_dir(), `theshell-registry-${GLib.random_int()}.zip`]);
+    try {
+        const res = await runCmd(['curl', '-fsSL', '--max-time', '60', '-o', tmp, entry.url]);
+        if (!res.ok) throw new Error('Download failed.');
+        const [ok, bytes] = GLib.file_get_contents(tmp);
+        if (!ok) throw new Error('Could not read the download.');
+        const sum = GLib.compute_checksum_for_bytes(GLib.ChecksumType.SHA256, bytes);
+        if (sum !== entry.sha256.toLowerCase()) {
+            throw new Error('Checksum mismatch — refusing to install (the download does not match the registry).');
+        }
+        return await installZip(tmp);
+    } finally {
+        try { Gio.File.new_for_path(tmp).delete(null); } catch (e) { /* gone */ }
+    }
+}
+
 function build(ctx) {
     const { widget, box } = page('Extensions',
         'Every bar widget is a hot-reloadable extension: changes load live, no restart. Two files make one — see the-bar/EXTENSIONS.md.');
@@ -301,10 +337,73 @@ function build(ctx) {
         cancel.connect('clicked', () => w.destroy());
         w.present();
     });
+    const browse = new Gtk.Button({ label: 'Browse Registry…' });
+    browse.connect('clicked', () => {
+        const w = new Gtk.Window({
+            transient_for: ctx.getWindow(), modal: true, title: 'Extension Registry',
+            default_width: 520, default_height: 480,
+        });
+        const v = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL, spacing: 10,
+            margin_top: 14, margin_bottom: 14, margin_start: 14, margin_end: 14,
+        });
+        const note = dim('Fetching the registry…');
+        v.append(note);
+        const listBox = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 6 });
+        const scroll = new Gtk.ScrolledWindow({ vexpand: true });
+        scroll.set_child(listBox);
+        v.append(scroll);
+        w.set_child(v);
+        w.present();
+        (async () => {
+            try {
+                const entries = await fetchIndex();
+                note.set_label(entries.length
+                    ? 'Installing runs the extension in your bar — install from authors you trust.'
+                    : 'The registry is empty.');
+                const installed = new Set(scanRoot(USER_DIR, 'user').map((e) => e.uuid));
+                for (const entry of entries) {
+                    const compatible = entry['api-version'] === undefined || entry['api-version'] === 1;
+                    const btn = new Gtk.Button({
+                        label: installed.has(entry.uuid) ? 'Reinstall' : 'Install',
+                        sensitive: compatible,
+                    });
+                    btn.connect('clicked', async () => {
+                        btn.set_sensitive(false);
+                        btn.set_label('Installing…');
+                        try {
+                            const m = await installFromRegistry(entry);
+                            btn.set_label('Installed ✓');
+                            status.set_label(`Installed ${m.name} — it hot-loads on the bar now.`);
+                            rebuild();
+                        } catch (e) {
+                            btn.set_sensitive(true);
+                            btn.set_label('Install');
+                            ctx.oops(`${e.message}`);
+                        }
+                    });
+                    const bits = [entry.version ? `v${entry.version}` : null,
+                        Number.isFinite(entry.downloads) ? `${entry.downloads.toLocaleString()} downloads` : null,
+                        entry.author || null,
+                        compatible ? null : 'needs a newer shell']
+                        .filter(Boolean).join(' · ');
+                    const r = row(entry.name || entry.uuid,
+                        `${entry.description || ''}${bits ? `\n${bits}` : ''}`, btn);
+                    const card = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
+                    card.add_css_class('settings-card');
+                    card.append(r);
+                    listBox.append(card);
+                }
+            } catch (e) {
+                note.set_label(`${e.message} (registry: ${INDEX_URL})`);
+            }
+        })();
+    });
     const docs = new Gtk.Button({ label: 'Developer Guide' });
     docs.add_css_class('flat');
     docs.connect('clicked', () => openFolder(GLib.build_filenamev([ROOT, 'the-bar', 'EXTENSIONS.md'])));
     bar.append(install);
+    bar.append(browse);
     bar.append(newBtn);
     bar.append(docs);
     box.append(bar);

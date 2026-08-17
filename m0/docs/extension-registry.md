@@ -1,0 +1,65 @@
+# Extension registry — index format + marketplace design
+
+The shell's Extensions page can browse and install from a remote registry.
+The registry contract is deliberately dumb: **one JSON index + zip downloads
+over HTTPS**, so it can be served three ways with the same client:
+
+1. **Now**: a plain git repo (e.g. `workspace-extensions`) with zips committed
+   and `index.json` at a raw URL. Zero infrastructure, works today.
+2. **Later**: a static site generator that builds `index.json` from submitted
+   extensions (CI validates manifests, computes hashes).
+3. **Eventually**: the real marketplace service (separate project) — same
+   index endpoint, plus download counting, search, ratings, moderation, and a
+   web UI. The `downloads` field lights up in the client automatically.
+
+The client reads `$THESHELL_EXTENSION_INDEX` (URL), defaulting to the
+project's registry repo.
+
+## index.json
+
+```jsonc
+{
+  "version": 1,
+  "extensions": [
+    {
+      "uuid": "coffee-timer@example",       // must match the zip's metadata.json
+      "name": "Coffee Timer",
+      "description": "One-line pitch shown in the browser.",
+      "version": "3",                        // string, compared as text
+      "api-version": 1,                      // client hides incompatible entries
+      "url": "https://…/coffee-timer@example-3.zip",
+      "sha256": "hex…",                      // REQUIRED; client verifies before install
+      "homepage": "https://…",               // optional
+      "author": "name",                      // optional
+      "downloads": 1234                      // optional; shown when present
+    }
+  ]
+}
+```
+
+Rules: `sha256` is mandatory — the client refuses to install a mismatching
+download, so a compromised mirror can't swap payloads while the index is
+intact. Unknown fields are ignored (additive evolution). Entries whose
+`api-version` doesn't match the bar's are shown greyed with a "needs a newer
+shell" note.
+
+## What the marketplace project (separate repo) needs to provide
+
+- `GET /index.json` — exactly the shape above (paginate later via `next` URL).
+- `GET /dl/<uuid>/<version>` — a counting redirect to the zip (this is where
+  download numbers come from; the static tiers just serve files directly).
+- Submission: upload zip → CI validation (manifest parses, uuid matches dir,
+  api-version sane, no symlinks in the archive) → moderation queue → index.
+- Web UI: browse/search, per-extension page (readme, screenshots, downloads).
+- Later: author accounts, signing (index-level signature covers the hashes,
+  so one signature protects every download), report/takedown flow.
+
+## Security model (client side, implemented)
+
+- HTTPS-only index and downloads (curl, no custom TLS handling).
+- sha256 verification of every download against the index before extraction.
+- Extraction is staged and re-keyed by the zip's OWN metadata uuid (the index
+  can't place files at arbitrary paths).
+- Install remains the same trust decision as today: extensions run in the
+  bar's process. The browser says so; the marketplace's moderation is a
+  filter, not a sandbox.
