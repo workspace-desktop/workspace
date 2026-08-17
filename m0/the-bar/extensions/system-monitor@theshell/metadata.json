@@ -1,0 +1,10 @@
+{
+  "uuid": "system-monitor@theshell",
+  "name": "System Monitor",
+  "description": "CPU, memory, and network throughput in the bar, with a detail popover. Right-click to choose which sensors show.",
+  "version": "1",
+  "position": "end",
+  "order": 15,
+  "api-version": 1,
+  "auto-mount": false
+}

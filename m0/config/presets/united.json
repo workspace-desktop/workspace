@@ -1,0 +1,77 @@
+{
+  "version": 1,
+  "name": "United",
+  "description": "Unity 7 lives: a slim top panel with the focused window's title on the left and indicators on the right, plus the left launcher \u2014 apps button on top, pinned and running apps below, in dark aubergine.",
+  "config": {
+    "version": 1,
+    "bars": [
+      {
+        "id": "united-panel",
+        "name": "Panel",
+        "enabled": true,
+        "output": "primary",
+        "mode": "bar",
+        "edge": "top",
+        "size": 26,
+        "exclusive": "auto",
+        "autoMount": false,
+        "items": [
+          {
+            "uuid": "window-title@theshell",
+            "slot": "start",
+            "order": 0
+          },
+          {
+            "uuid": "tray@theshell",
+            "slot": "end",
+            "order": 0
+          },
+          {
+            "uuid": "system-control@theshell",
+            "slot": "end",
+            "order": 1
+          },
+          {
+            "uuid": "clock@theshell",
+            "slot": "end",
+            "order": 2
+          }
+        ]
+      },
+      {
+        "id": "united-launcher",
+        "name": "Launcher",
+        "enabled": true,
+        "output": "primary",
+        "mode": "bar",
+        "edge": "left",
+        "size": 64,
+        "exclusive": "auto",
+        "stack": 1,
+        "autoMount": false,
+        "items": [
+          {
+            "uuid": "app-grid@theshell",
+            "slot": "start",
+            "order": 0
+          },
+          {
+            "uuid": "pinned-dock@theshell",
+            "slot": "start",
+            "order": 1
+          },
+          {
+            "uuid": "taskbar@theshell",
+            "slot": "start",
+            "order": 2
+          }
+        ]
+      }
+    ],
+    "wallpaper": {
+      "mode": "cover",
+      "theme": "auto"
+    }
+  },
+  "theme_css": ".bar-surface { background: rgba(44, 0, 30, 0.94); color: #f2ecf1; }\n.taskbar-active, .taskbar-active-v { border-color: #e95420; }\n"
+}

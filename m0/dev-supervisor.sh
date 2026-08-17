@@ -319,6 +319,8 @@ start_wallpaper() {
 AUTOSTART_PIDS=""
 launch_autostart() {
     local dir="${XDG_CONFIG_HOME:-$HOME/.config}/autostart" f name exec_line only not
+    # Test/nested sessions set this so smoke tests don't launch the user's apps.
+    [ -n "${THESHELL_NO_AUTOSTART:-}" ] && return 0
     [ -d "$dir" ] || return 0
     for f in "$dir"/*.desktop; do
         [ -e "$f" ] || continue
