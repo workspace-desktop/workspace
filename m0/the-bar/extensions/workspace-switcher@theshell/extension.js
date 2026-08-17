@@ -73,6 +73,18 @@ export function enable(ctx) {
     let proxy = null;
     const CELL_W = 34;
     const CELL_H = 22;
+    // The desk the mini-rects scale against: the bar's OWN monitor geometry
+    // (falls back to FHD until the widget is realized).
+    const deskSize = () => {
+        try {
+            const surface = container.get_root()?.get_surface?.();
+            const display = container.get_display();
+            const monitor = surface ? display?.get_monitor_at_surface?.(surface) : null;
+            const geo = monitor?.get_geometry?.();
+            if (geo?.width > 0) return { w: geo.width, h: geo.height };
+        } catch (e) { /* not realized yet */ }
+        return { w: 1920, h: 1080 };
+    };
     const syncPager = () => {
         cells.forEach((cell, i) => {
             if (i === active) cell.add_css_class('active');
@@ -86,13 +98,14 @@ export function enable(ctx) {
             area.add_css_class('ws-pager-cell');
             area.set_tooltip_text(`Workspace ${i + 1}`);
             area.set_draw_func((_a, cr, w, h) => {
-                // Tiny window outlines, scaled from a nominal 1920x1080 desk.
+                // Tiny window outlines, scaled against the bar's own output.
+                const desk = deskSize();
                 cr.setSourceRGBA(1, 1, 1, i === active ? 0.9 : 0.45);
                 for (const win of windows) {
                     if (win.workspace !== i) continue;
                     const [x, y, ww, wh] = win.geometry;
-                    const sx = (x / 1920) * w, sy = (y / 1080) * h;
-                    const sw = Math.max(2, (ww / 1920) * w), sh = Math.max(2, (wh / 1080) * h);
+                    const sx = (x / desk.w) * w, sy = (y / desk.h) * h;
+                    const sw = Math.max(2, (ww / desk.w) * w), sh = Math.max(2, (wh / desk.h) * h);
                     cr.rectangle(
                         Math.min(w - 2, Math.max(0, sx)),
                         Math.min(h - 2, Math.max(0, sy)),

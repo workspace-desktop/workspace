@@ -547,6 +547,24 @@ function installHandleCss() {
             '.bar-surface button:hover { background: alpha(currentColor, 0.12); }' +
             '.bar-surface button:active, .bar-surface button:checked { background: alpha(currentColor, 0.2); }' +
             '.bar-surface dropdown > button { background: alpha(currentColor, 0.08); }' +
+            // Shell popovers (.theshell-menu): a consistent dark look for EVERY
+            // menu the shell opens (calendar, tray menus, editor, quick
+            // settings) — without this they fall back to the GTK default light
+            // theme, which jars on dark bars. User themes override at USER
+            // priority as usual.
+            '.theshell-menu > contents { background: rgba(28,28,34,0.98); color: #eceaf0; border-radius: 14px; padding: 12px; border: 1px solid rgba(255,255,255,0.09); box-shadow: 0 8px 28px rgba(0,0,0,0.45); }' +
+            '.theshell-menu label { color: inherit; }' +
+            '.theshell-menu button { background: transparent; border: none; box-shadow: none; color: inherit; border-radius: 8px; padding: 4px 8px; }' +
+            '.theshell-menu button:hover { background: alpha(currentColor, 0.12); }' +
+            // Calendar popover (the clock): quiet grid, lit today.
+            '.cal-header { font-weight: 700; font-size: 1.06em; margin-bottom: 2px; }' +
+            '.theshell-menu calendar { background: transparent; color: inherit; border: none; }' +
+            '.theshell-menu calendar header { background: transparent; color: inherit; }' +
+            '.theshell-menu calendar .day-name { opacity: 0.55; font-size: 0.85em; }' +
+            '.theshell-menu calendar label.day-number { padding: 5px 7px; border-radius: 8px; }' +
+            '.theshell-menu calendar label.day-number.other-month { opacity: 0.35; }' +
+            '.theshell-menu calendar label.day-number.today { background: alpha(currentColor, 0.2); font-weight: 700; }' +
+            '.theshell-menu calendar label.day-number:selected { background: alpha(currentColor, 0.3); }' +
             // Workspace pill (GNOME style): capsule with one dot per workspace,
             // the active dot elongated and lit.
             '.ws-pill { background: alpha(currentColor, 0.12); border-radius: 99px; padding: 3px 7px; }' +
