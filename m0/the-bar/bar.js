@@ -565,6 +565,10 @@ function installHandleCss() {
             '.theshell-menu calendar label.day-number.other-month { opacity: 0.35; }' +
             '.theshell-menu calendar label.day-number.today { background: alpha(currentColor, 0.2); font-weight: 700; }' +
             '.theshell-menu calendar label.day-number:selected { background: alpha(currentColor, 0.3); }' +
+            // Notification bell: the unread badge + center rows.
+            '.notif-badge { background: #e95420; color: #ffffff; border-radius: 99px; font-size: 0.7em; font-weight: 700; padding: 0 4px; margin-left: -4px; margin-top: -6px; min-width: 12px; }' +
+            '.notif-unread { font-weight: 700; }' +
+            '.notif-when { font-size: 0.8em; }' +
             // Workspace pill (GNOME style): capsule with one dot per workspace,
             // the active dot elongated and lit.
             '.ws-pill { background: alpha(currentColor, 0.12); border-radius: 99px; padding: 3px 7px; }' +

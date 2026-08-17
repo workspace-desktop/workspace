@@ -178,6 +178,7 @@ command -v busctl >/dev/null 2>&1 && HAVE_BUSCTL=1
 CORE_PID=""
 BAR_PID=""
 WALL_PID=""
+NOTIF_PID=""
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
 reap() { # reap the whole process group led by PID (setsid made PID a group leader)
@@ -196,6 +197,7 @@ cleanup() {
     reap "$CORE_PID" TERM
     reap "$BAR_PID" TERM
     reap "$WALL_PID" TERM
+    reap "$NOTIF_PID" TERM
     # Autostart apps too: each is its own setsid group — tray agents and
     # daemons would otherwise outlive the session (they don't die with the
     # Wayland socket).
@@ -204,6 +206,7 @@ cleanup() {
     reap "$CORE_PID" KILL
     reap "$BAR_PID" KILL
     reap "$WALL_PID" KILL
+    reap "$NOTIF_PID" KILL
     for ap in $AUTOSTART_PIDS; do reap "$ap" KILL; done
     # Hand the console back to the greeter: with the compositor gone the session VT is
     # a dead graphics-mode screen, and GDM doesn't reliably switch away from it. The
@@ -309,6 +312,13 @@ start_wallpaper() {
     WALL_START=$(date +%s)
     echo "[supervisor] the-wallpaper started (pid $WALL_PID)"
 }
+start_notifications() {
+    core_ready || echo "[supervisor] Core not ready in time; starting the-notifications anyway"
+    setsid gjs -m "$HERE/the-notifications/notifications.js" &
+    NOTIF_PID=$!
+    NOTIF_START=$(date +%s)
+    echo "[supervisor] the-notifications started (pid $NOTIF_PID)"
+}
 
 # XDG autostart (~/.config/autostart/*.desktop) — what the Settings "Startup
 # Apps" page manages. Launched once after the desktop is up, unsupervised
@@ -365,9 +375,12 @@ BAR_FAST=0
 BAR_DISABLED=0
 WALL_FAST=0
 WALL_DISABLED=0
+NOTIF_FAST=0
+NOTIF_DISABLED=0
 start_core
 start_bar
 start_wallpaper
+start_notifications
 launch_autostart
 
 # Single supervision loop: poll both children so the trap always sees the live PIDs
@@ -458,6 +471,36 @@ while true; do
             echo "[supervisor] restarting the-wallpaper in ${b}s"
             sleep "$b"
             start_wallpaper
+        fi
+    fi
+
+    # --- the-notifications (non-critical: giving up just loses toasts) ---
+    if [ "$NOTIF_DISABLED" = 0 ] && ! kill -0 "$NOTIF_PID" 2>/dev/null; then
+        wait "$NOTIF_PID" 2>/dev/null
+        rc=$?
+        up=$(( $(date +%s) - NOTIF_START ))
+        echo "[supervisor] the-notifications exited (rc=$rc) after ${up}s"
+        now=$(date +%s)
+        if [ "$rc" -eq 0 ]; then
+            # rc=0 = the fd.o name is owned elsewhere (nested under a host
+            # desktop): that is a PERMANENT condition, don't respawn-spin.
+            echo "[supervisor] the-notifications yielded the fd.o name; not respawning"
+            NOTIF_DISABLED=1
+        elif [ "$up" -lt "$MIN_UPTIME" ] && [ $(( now - CORE_RESTART_AT )) -ge "$MIN_UPTIME" ]; then
+            NOTIF_FAST=$((NOTIF_FAST + 1))
+        else
+            NOTIF_FAST=0
+        fi
+        if [ "$NOTIF_DISABLED" = 0 ]; then
+            if [ "$NOTIF_FAST" -ge "$MAX_FAST_CRASHES" ]; then
+                echo "[supervisor] the-notifications crash-looped ${NOTIF_FAST}×; disabling it (session continues)"
+                NOTIF_DISABLED=1
+            else
+                b="$(backoff_for "$NOTIF_FAST")"
+                echo "[supervisor] restarting the-notifications in ${b}s"
+                sleep "$b"
+                start_notifications
+            fi
         fi
     fi
 done

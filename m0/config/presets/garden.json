@@ -40,6 +40,11 @@
             "uuid": "system-control@theshell",
             "slot": "end",
             "order": 1
+          },
+          {
+            "uuid": "notifications@theshell",
+            "slot": "end",
+            "order": 0
           }
         ]
       }
