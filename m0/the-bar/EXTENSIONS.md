@@ -96,6 +96,9 @@ Handed fresh to `enable()` on every (re)load:
   `ctx.setLayout(mode, wsId?)`, `ctx.onActiveChanged(cb)`. Errors are logged, never
   thrown into you.
 - **Raw proxies (escape hatch):** `ctx.core`, `ctx.workspaces`.
+- **Per-placement settings:** `ctx.settings` — the `items[].settings` blob from the
+  bar config for THIS placement (`{}` when unset), so one extension can render
+  differently per bar (the workspace switcher's `{"style": "pager"}`).
 - **Tracked resources** — use these so reload/unload frees everything for you:
   `ctx.timeoutAdd(ms, cb)`, `ctx.timeoutAddSeconds(s, cb)`, `ctx.connect(obj, sig, cb)`,
   `ctx.subscribeSignal(proxy, name, cb)`, `ctx.onCleanup(fn)`.

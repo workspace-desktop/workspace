@@ -756,6 +756,11 @@ export class ExtensionHost {
             core: this._core,
             workspaces: this._ws,
 
+            // Per-placement settings blob from the bar config (items[].settings),
+            // {} when unset — how one extension renders differently per bar
+            // (e.g. the workspace switcher's "dots" vs "pager" style).
+            settings: this._placement.get(uuid)?.settings || {},
+
             // Curated the-core helpers (no D-Bus boilerplate; errors logged, never thrown).
             currentWorkspace: () => this._currentWs,
             activateWorkspace: (id) =>

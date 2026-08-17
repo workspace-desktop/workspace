@@ -108,6 +108,75 @@ window.theshell-settings headerbar windowcontrols button {
   padding: 12px 12px 4px 12px;
 }
 
+/* --- controls: dark, integrated — never the stock white GTK pills ----------- */
+
+window.theshell-settings button {
+  background: alpha(currentColor, 0.09);
+  color: inherit;
+  border: 1px solid alpha(currentColor, 0.06);
+  border-radius: 8px;
+  box-shadow: none;
+  text-shadow: none;
+}
+
+window.theshell-settings button:hover {
+  background: alpha(currentColor, 0.15);
+}
+
+window.theshell-settings button:active,
+window.theshell-settings button:checked {
+  background: alpha(currentColor, 0.22);
+}
+
+window.theshell-settings button.flat {
+  background: transparent;
+  border: none;
+}
+
+window.theshell-settings button.flat:hover {
+  background: alpha(currentColor, 0.08);
+}
+
+window.theshell-settings button.suggested-action {
+  background: #3584e4;
+  color: #ffffff;
+  border: none;
+}
+
+window.theshell-settings button.suggested-action:hover {
+  background: #4a90e9;
+}
+
+window.theshell-settings button.destructive-action {
+  background: alpha(#c01c28, 0.85);
+  color: #ffffff;
+  border: none;
+}
+
+window.theshell-settings dropdown > button,
+window.theshell-settings spinbutton {
+  background: alpha(currentColor, 0.09);
+  color: inherit;
+  border: 1px solid alpha(currentColor, 0.06);
+  border-radius: 8px;
+}
+
+window.theshell-settings spinbutton button {
+  background: transparent;
+  border: none;
+}
+
+window.theshell-settings entry {
+  background: alpha(currentColor, 0.08);
+  color: inherit;
+  border: 1px solid alpha(currentColor, 0.08);
+  border-radius: 8px;
+}
+
+window.theshell-settings switch {
+  border-radius: 99px;
+}
+
 /* --- pages ------------------------------------------------------------------ */
 
 .settings-page-title {
