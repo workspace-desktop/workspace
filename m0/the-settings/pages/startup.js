@@ -53,7 +53,10 @@ function listEntries() {
 function setEnabled(entry, on) {
     if (!entry.kf) return false;
     try {
+        // Both disable conventions must agree: an entry disabled via the GNOME
+        // flag would otherwise stay disabled no matter what Hidden says.
         entry.kf.set_boolean('Desktop Entry', 'Hidden', !on);
+        entry.kf.set_boolean('Desktop Entry', 'X-GNOME-Autostart-enabled', on);
         entry.kf.save_to_file(entry.path);
         return true;
     } catch (e) {
@@ -66,7 +69,8 @@ function addApp(appInfo) {
     try {
         GLib.mkdir_with_parents(AUTOSTART_DIR, 0o755);
         const src = appInfo.get_filename?.();
-        const base = src ? GLib.path_get_basename(src) : `${appInfo.get_id() || 'app'}`;
+        let base = src ? GLib.path_get_basename(src) : `${appInfo.get_id() || 'app'}`;
+        if (!base.endsWith('.desktop')) base += '.desktop'; // listEntries only shows *.desktop
         const dest = GLib.build_filenamev([AUTOSTART_DIR, base]);
         if (src) {
             // Copy the app's own .desktop so Exec/Icon/etc. stay authoritative.

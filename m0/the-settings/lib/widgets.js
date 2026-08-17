@@ -282,6 +282,21 @@ const configMtime = () => {
     }
 };
 
+// REPLACE the whole config document (profile apply): unlike writeConfigPatch,
+// keys absent from `doc` are gone afterwards — a profile IS the complete
+// arrangement. Deliberately no merge and no corrupt-guard: the caller has
+// user confirmation for a destructive replace.
+export function replaceConfig(doc) {
+    try {
+        GLib.mkdir_with_parents(GLib.path_get_dirname(CONFIG_TARGET), 0o755);
+        GLib.file_set_contents(CONFIG_TARGET, `${JSON.stringify(doc, null, 2)}\n`);
+        return true;
+    } catch (e) {
+        logError(e, 'the-settings: could not replace config.json');
+        return false;
+    }
+}
+
 // Shallow top-level merge, atomic write. Returns false (without writing) when
 // the existing file is corrupt — never clobber the user's config — or when
 // ANOTHER writer (the bar's in-place editor, a second settings instance) got

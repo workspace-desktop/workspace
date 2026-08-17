@@ -82,8 +82,13 @@ function build(ctx) {
             'dev', 'wifi', 'list', '--rescan', rescan ? 'yes' : 'auto']);
         scanning = false;
         clearHolder(wifiHolder);
+        // The Rescan control must survive a failed scan, or a transient nmcli
+        // error leaves the page with no way to retry.
+        const rescanBtn = new Gtk.Button({ label: 'Rescan', halign: Gtk.Align.START });
+        rescanBtn.connect('clicked', () => scanWifi(true));
         if (!res.ok) {
-            wifiHolder.append(dim('Wi-Fi scan failed.'));
+            wifiHolder.append(dim('Wi-Fi scan failed — try Rescan.'));
+            wifiHolder.append(rescanBtn);
             return;
         }
         const g = group('Wi-Fi Networks', []);
@@ -120,8 +125,6 @@ function build(ctx) {
         }
         if (!seen.size) addRow(g._card, dim('No networks found.'));
         wifiHolder.append(g);
-        const rescanBtn = new Gtk.Button({ label: 'Rescan', halign: Gtk.Align.START });
-        rescanBtn.connect('clicked', () => scanWifi(true));
         wifiHolder.append(rescanBtn);
     };
 

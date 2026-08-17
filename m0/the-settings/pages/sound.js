@@ -65,24 +65,23 @@ function volumeRow(title, target, onStatus) {
     return r;
 }
 
-// Parse `wpctl status` device sections into [{id, name, isDefault}]. The
-// output uses box-drawing characters; match conservatively and fail to [].
+// Parse ONE `wpctl status` device section into [{id, name, isDefault}]. Every
+// section header (Sinks:, Sources:, Filters:, Streams:, …) carries the same
+// tree prefix, so headers — not tree glyphs — delimit sections: entering any
+// OTHER header ends ours (without this, the Sinks parse would keep collecting
+// sources and streams into the output-device list). Fails to [].
 function parseDevices(stdout, section) {
     const devices = [];
-    const lines = stdout.split('\n');
     let inSection = false;
-    for (const line of lines) {
-        if (line.includes(`${section}:`)) { inSection = true; continue; }
-        if (inSection) {
-            const m = line.match(/(\*)?\s+(\d+)\.\s+(.+?)\s+\[vol:/);
-            if (m) {
-                devices.push({ id: m[2], name: m[3].trim(), isDefault: !!m[1] });
-                continue;
-            }
-            // A non-device, non-blank structural line ends the section.
-            if (line.trim() && !line.match(/[│├└]/)) inSection = false;
-            if (line.trim() && line.match(/^\s*[A-Z][a-z]+:/)) inSection = false;
+    for (const line of stdout.split('\n')) {
+        const header = line.match(/[├└]─\s*([A-Za-z]+):/);
+        if (header) {
+            inSection = header[1] === section;
+            continue;
         }
+        if (!inSection) continue;
+        const m = line.match(/(\*)?\s+(\d+)\.\s+(.+?)\s+\[vol:/);
+        if (m) devices.push({ id: m[2], name: m[3].trim(), isDefault: !!m[1] });
     }
     return devices;
 }
@@ -139,7 +138,7 @@ function build(_ctx) {
         if (available === ok) return;
         available = ok;
         if (ok) {
-            note.set_label('Volumes apply instantly via WirePlumber. Devices and per-app volume are planned.');
+            note.set_label('Volumes and device switching apply instantly via WirePlumber.');
             // The audio stack came (back) up: drop the no-audio banner.
             if (holder._ph) {
                 holder.remove(holder._ph);

@@ -13,7 +13,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import { page, group, row, dim, readFile, readConfig, writeConfigPatch, addRow } from '../lib/widgets.js';
+import { page, group, row, dim, readFile, readConfig, replaceConfig, addRow } from '../lib/widgets.js';
 
 const PROFILES_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'profiles']);
 const THEME_TARGET =
@@ -50,6 +50,9 @@ function saveProfile(name) {
     try {
         GLib.mkdir_with_parents(PROFILES_DIR, 0o755);
         const path = GLib.build_filenamev([PROFILES_DIR, `${slugify(name)}.json`]);
+        if (GLib.file_test(path, GLib.FileTest.EXISTS)) {
+            return `A profile named “${name}” already exists — delete it first or pick another name.`;
+        }
         const snapshot = {
             version: 1,
             name,
@@ -65,17 +68,34 @@ function saveProfile(name) {
 }
 
 function applyProfile(profile) {
-    // Whole-document apply (not a shallow patch): a profile IS the complete
-    // arrangement. writeConfigPatch's top-level merge does exactly that when
-    // handed every top-level key.
-    if (!writeConfigPatch(profile.data.config)) {
-        return 'Writing config.json failed (corrupt file or a concurrent edit) — try again.';
+    // Validate BEFORE touching any file: a hand-edited profile must not be
+    // able to corrupt config.json or wipe the theme.
+    const cfg = profile.data?.config;
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+        return 'This profile file is missing a valid config object; not applying it.';
     }
-    try {
-        GLib.mkdir_with_parents(GLib.path_get_dirname(THEME_TARGET), 0o755);
-        GLib.file_set_contents(THEME_TARGET, profile.data.theme_css ?? '');
-    } catch (e) {
-        return `Bars applied, but the theme failed to write: ${e.message}`;
+    const hasTheme = typeof profile.data.theme_css === 'string';
+
+    // Theme first (with rollback): if the LAST write failed after the config
+    // was already replaced, the desktop would be left half-applied. Order +
+    // rollback keeps apply all-or-nothing.
+    const previousTheme = readFile(THEME_TARGET);
+    if (hasTheme) {
+        try {
+            GLib.mkdir_with_parents(GLib.path_get_dirname(THEME_TARGET), 0o755);
+            GLib.file_set_contents(THEME_TARGET, profile.data.theme_css);
+        } catch (e) {
+            return `Could not write the theme: ${e.message}`;
+        }
+    }
+    // Whole-document REPLACE, not a merge: a top-level key the profile doesn't
+    // carry must not survive from the current config (e.g. a wallpaper set
+    // after the snapshot was taken).
+    if (!replaceConfig(cfg)) {
+        if (hasTheme && previousTheme !== null) {
+            try { GLib.file_set_contents(THEME_TARGET, previousTheme); } catch (e) { /* best effort */ }
+        }
+        return 'Writing config.json failed — check permissions/disk.';
     }
     return null;
 }
