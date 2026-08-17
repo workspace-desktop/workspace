@@ -59,5 +59,10 @@ export default {
     icon: 'system-users-symbolic',
     group: 'System',
     keywords: ['user', 'account', 'password', 'login', 'avatar'],
+    sections: [
+        { title: "Password", keywords: ["change password"] },
+        { title: "Automatic login", keywords: ["autologin"] },
+        { title: "Hostname", keywords: ["computer name"] },
+    ],
     build,
 };

@@ -68,5 +68,9 @@ export default {
     icon: 'bluetooth-active-symbolic',
     group: 'Connectivity',
     keywords: ['bluetooth', 'pair', 'wireless', 'headphones', 'device'],
+    sections: [
+        { title: "Bluetooth adapter", keywords: ["radio", "on off"] },
+        { title: "Connected devices", keywords: ["pair", "headphones"] },
+    ],
     build,
 };

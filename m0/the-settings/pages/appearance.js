@@ -227,5 +227,10 @@ export default {
     icon: 'applications-graphics-symbolic',
     group: 'Display & Shell',
     keywords: ['theme', 'style', 'wallpaper', 'background', 'color', 'dark', 'css'],
+    sections: [
+        { title: "Theme", keywords: ["style", "dark", "css"] },
+        { title: "Wallpaper", keywords: ["background", "image"] },
+        { title: "Wallpaper scaling", keywords: ["zoom", "fit", "stretch", "tile"] },
+    ],
     build,
 };

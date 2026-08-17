@@ -59,5 +59,11 @@ export default {
     icon: 'input-keyboard-symbolic',
     group: 'Hardware',
     keywords: ['shortcut', 'keybinding', 'layout', 'xkb', 'repeat', 'super'],
+    sections: [
+        { title: "Keyboard layout", keywords: ["language", "xkb", "input source"] },
+        { title: "Shell shortcuts", keywords: ["keybinding", "hotkey", "super"] },
+        { title: "Custom shortcuts", keywords: ["keybinding", "bind"] },
+        { title: "Repeat rate", keywords: ["delay", "speed"] },
+    ],
     build,
 };

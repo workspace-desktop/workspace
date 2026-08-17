@@ -80,5 +80,14 @@ export default {
     icon: 'application-x-executable-symbolic',
     group: 'System',
     keywords: ['default', 'browser', 'mime', 'handler', 'open with', 'mail', 'files'],
+    sections: [
+        { title: "Default web browser", keywords: ["http", "firefox", "chrome"] },
+        { title: "Default mail app", keywords: ["mailto", "email"] },
+        { title: "Default file manager", keywords: ["files", "directory"] },
+        { title: "Default app for images", keywords: ["viewer", "photos"] },
+        { title: "Default app for music", keywords: ["audio player"] },
+        { title: "Default app for video", keywords: ["media player"] },
+        { title: "Default PDF app", keywords: ["documents"] },
+    ],
     build,
 };

@@ -135,5 +135,11 @@ export default {
     icon: 'view-paged-symbolic',
     group: 'Display & Shell',
     keywords: ['workspace', 'tiling', 'layout', 'overview', 'windows', 'virtual desktop'],
+    sections: [
+        { title: "Workspace layout", keywords: ["tiling", "bsp", "floating", "mixed", "rows"] },
+        { title: "Switch workspace", keywords: ["virtual desktop"] },
+        { title: "Hot corner", keywords: ["overview"] },
+        { title: "Active screen edges", keywords: ["edge tiling", "snap"] },
+    ],
     build,
 };

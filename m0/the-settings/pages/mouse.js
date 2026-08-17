@@ -42,5 +42,12 @@ export default {
     icon: 'input-mouse-symbolic',
     group: 'Hardware',
     keywords: ['pointer', 'cursor', 'touchpad', 'scroll', 'speed', 'tap'],
+    sections: [
+        { title: "Pointer speed", keywords: ["sensitivity", "dpi"] },
+        { title: "Mouse acceleration", keywords: ["accel", "profile"] },
+        { title: "Natural scrolling", keywords: ["scroll direction"] },
+        { title: "Tap to click", keywords: ["touchpad"] },
+        { title: "Two-finger scrolling", keywords: ["touchpad"] },
+    ],
     build,
 };

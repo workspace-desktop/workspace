@@ -56,5 +56,10 @@ export default {
     icon: 'alarm-symbolic',
     group: 'System',
     keywords: ['time', 'date', 'clock', 'timezone', 'ntp'],
+    sections: [
+        { title: "Time zone", keywords: ["timezone", "region"] },
+        { title: "Automatic time", keywords: ["ntp", "sync"] },
+        { title: "Clock format", keywords: ["12 hour", "24 hour"] },
+    ],
     build,
 };

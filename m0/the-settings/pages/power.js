@@ -76,5 +76,10 @@ export default {
     icon: 'battery-full-symbolic',
     group: 'Hardware',
     keywords: ['battery', 'suspend', 'power', 'energy', 'blank', 'profile'],
+    sections: [
+        { title: "Battery", keywords: ["charge", "percentage"] },
+        { title: "Screen blank", keywords: ["idle", "dpms", "timeout"] },
+        { title: "Power mode", keywords: ["performance", "power saver", "profile"] },
+    ],
     build,
 };

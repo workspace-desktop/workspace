@@ -29,5 +29,9 @@ export default {
     icon: 'preferences-system-notifications-symbolic',
     group: 'Display & Shell',
     keywords: ['notification', 'banner', 'do not disturb', 'dnd', 'alerts'],
+    sections: [
+        { title: "Do Not Disturb", keywords: ["dnd", "silence", "focus"] },
+        { title: "Notification sounds", keywords: ["alerts"] },
+    ],
     build,
 };

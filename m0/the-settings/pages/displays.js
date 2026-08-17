@@ -569,5 +569,14 @@ export default {
     icon: 'video-display-symbolic',
     group: 'Display & Shell',
     keywords: ['monitor', 'screen', 'resolution', 'refresh', 'rotate', 'mirror', 'projector', 'layout'],
+    sections: [
+        { title: 'Resolution', keywords: ['mode', 'size'] },
+        { title: 'Refresh Rate', keywords: ['hz', 'hertz'] },
+        { title: 'Orientation', keywords: ['rotate', 'portrait', 'landscape'] },
+        { title: 'Mirror displays', keywords: ['clone', 'projector', 'duplicate'] },
+        { title: 'Primary display', keywords: [] },
+        { title: 'Arrange displays', keywords: ['layout', 'position', 'drag'] },
+        { title: 'Enable or disable a display', keywords: ['off', 'turn off'] },
+    ],
     build: buildPanel,
 };

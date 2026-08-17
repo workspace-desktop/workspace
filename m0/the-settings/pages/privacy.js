@@ -35,5 +35,11 @@ export default {
     icon: 'system-lock-screen-symbolic',
     group: 'System',
     keywords: ['privacy', 'security', 'lock', 'camera', 'permissions', 'portal', 'screen'],
+    sections: [
+        { title: "Screen lock", keywords: ["lock screen", "idle"] },
+        { title: "Camera access", keywords: ["webcam", "permission"] },
+        { title: "Location services", keywords: ["gps"] },
+        { title: "Screen capture policy", keywords: ["screenshot", "recording", "consent"] },
+    ],
     build,
 };

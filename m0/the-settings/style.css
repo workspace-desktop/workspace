@@ -8,6 +8,21 @@ window.theshell-settings {
   color: #eceaf0;
 }
 
+/* Integrated dark headerbar — the stock light GTK titlebar on a dark app was
+ * the single biggest "not GNOME" tell. */
+window.theshell-settings headerbar,
+window.theshell-settings .titlebar {
+  background: #19191d;
+  color: #eceaf0;
+  border-bottom: 1px solid alpha(currentColor, 0.08);
+  box-shadow: none;
+  min-height: 42px;
+}
+
+window.theshell-settings headerbar windowcontrols button {
+  color: #eceaf0;
+}
+
 /* --- sidebar ---------------------------------------------------------------- */
 
 .settings-sidebar {
@@ -39,12 +54,45 @@ window.theshell-settings {
 /* Keep nav labels readable even in the backdrop (unfocused) state — GTK dims
  * sidebar rows harder than the content pane, which reads as broken. */
 .settings-sidebar row label {
-  opacity: 0.92;
+  opacity: 0.95;
+  color: #e4e2ea;
 }
 
 .settings-sidebar row:selected label {
   opacity: 1;
   font-weight: 600;
+}
+
+.settings-sidebar row:hover:not(:selected) {
+  background: alpha(currentColor, 0.06);
+  border-radius: 8px;
+}
+
+.settings-sidebar row {
+  transition: background 120ms ease;
+}
+
+/* Content rows get a subtle hover so the app feels alive, GNOME-style. */
+.settings-card > box.settings-row:hover {
+  background: alpha(currentColor, 0.03);
+}
+
+/* Deep-search results dropdown under the search entry. */
+.settings-search-results {
+  background: alpha(#000000, 0.25);
+  border-radius: 10px;
+  margin: 0 6px 8px 6px;
+  padding: 4px;
+}
+
+.settings-search-results row {
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.settings-search-result-page {
+  font-size: 0.8em;
+  opacity: 0.6;
 }
 
 .settings-sidebar row:selected .settings-nav-row,

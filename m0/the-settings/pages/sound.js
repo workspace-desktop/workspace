@@ -65,6 +65,59 @@ function volumeRow(title, target, onStatus) {
     return r;
 }
 
+// Parse `wpctl status` device sections into [{id, name, isDefault}]. The
+// output uses box-drawing characters; match conservatively and fail to [].
+function parseDevices(stdout, section) {
+    const devices = [];
+    const lines = stdout.split('\n');
+    let inSection = false;
+    for (const line of lines) {
+        if (line.includes(`${section}:`)) { inSection = true; continue; }
+        if (inSection) {
+            const m = line.match(/(\*)?\s+(\d+)\.\s+(.+?)\s+\[vol:/);
+            if (m) {
+                devices.push({ id: m[2], name: m[3].trim(), isDefault: !!m[1] });
+                continue;
+            }
+            // A non-device, non-blank structural line ends the section.
+            if (line.trim() && !line.match(/[│├└]/)) inSection = false;
+            if (line.trim() && line.match(/^\s*[A-Z][a-z]+:/)) inSection = false;
+        }
+    }
+    return devices;
+}
+
+function deviceRow(title, section, onStatus) {
+    const dd = Gtk.DropDown.new_from_strings(['—']);
+    let devices = [];
+    let syncing = false;
+    dd.connect('notify::selected', () => {
+        if (syncing) return;
+        const d = devices[dd.get_selected()];
+        if (d && !d.isDefault) runCmd(['wpctl', 'set-default', d.id]);
+    });
+    const r = row(title, null, dd);
+    r._refresh = async () => {
+        const res = await runCmd(['wpctl', 'status']);
+        if (!res.ok) { onStatus(false); return; }
+        const next = parseDevices(res.stdout, section);
+        if (!next.length) { r.set_visible(false); return; }
+        r.set_visible(true);
+        const changed = next.length !== devices.length ||
+            next.some((d, i) => devices[i]?.id !== d.id || devices[i]?.name !== d.name);
+        devices = next;
+        syncing = true;
+        if (changed) {
+            dd.set_model(Gtk.StringList.new(devices.map((d) => d.name)));
+        }
+        const def = devices.findIndex((d) => d.isDefault);
+        if (def >= 0) dd.set_selected(def);
+        syncing = false;
+        onStatus(true);
+    };
+    return r;
+}
+
 function build(_ctx) {
     const { widget, box } = page('Sound');
 
@@ -76,9 +129,11 @@ function build(_ctx) {
     holder.append(note);
 
     const out = volumeRow('Output volume', SINK, onStatus);
+    const outDev = deviceRow('Output device', 'Sinks', onStatus);
     const inp = volumeRow('Input volume', SOURCE, onStatus);
-    const g1 = group('Output', [out]);
-    const g2 = group('Input', [inp]);
+    const inpDev = deviceRow('Input device', 'Sources', onStatus);
+    const g1 = group('Output', [out, outDev]);
+    const g2 = group('Input', [inp, inpDev]);
 
     function onStatus(ok) {
         if (available === ok) return;
@@ -110,18 +165,21 @@ function build(_ctx) {
         }
     }
 
-    out._refresh();
-    inp._refresh();
-    // Re-poll while the page lives, so external changes (media keys) track.
-    const poll = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 3, () => {
-        if (!widget.get_mapped()) return GLib.SOURCE_CONTINUE;
+    const refreshAll = () => {
         out._refresh();
         inp._refresh();
+        outDev._refresh();
+        inpDev._refresh();
+    };
+    refreshAll();
+    // Re-poll while the page lives, so external changes (media keys) track.
+    const poll = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 3, () => {
+        if (widget.get_mapped()) refreshAll();
         return GLib.SOURCE_CONTINUE;
     });
     widget.connect('destroy', () => GLib.source_remove(poll));
 
-    box.append(dim('System sounds, output device switching, and per-application mixing arrive with the shell audio applet (M7).'));
+    box.append(dim('System sounds and per-application mixing arrive with the shell audio applet (M7).'));
     return widget;
 }
 
@@ -131,5 +189,12 @@ export default {
     icon: 'audio-volume-high-symbolic',
     group: 'Hardware',
     keywords: ['audio', 'volume', 'mute', 'microphone', 'speaker', 'output', 'input'],
+    sections: [
+        { title: "Output volume", keywords: ["speaker", "loudness"] },
+        { title: "Input volume", keywords: ["microphone", "mic"] },
+        { title: "Output device", keywords: ["speakers", "headphones", "sink"] },
+        { title: "Input device", keywords: ["microphone", "source"] },
+        { title: "Mute", keywords: ["silence"] },
+    ],
     build,
 };

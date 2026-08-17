@@ -137,5 +137,13 @@ export default {
     icon: 'view-grid-symbolic',
     group: 'Display & Shell',
     keywords: ['bar', 'panel', 'dock', 'taskbar', 'tray', 'widgets', 'edge'],
+    sections: [
+        { title: "Bar edge", keywords: ["top", "bottom", "position"] },
+        { title: "Bar mode", keywords: ["dock", "floating", "panel"] },
+        { title: "Bar thickness", keywords: ["size", "height"] },
+        { title: "Bar visibility", keywords: ["autohide", "reveal", "overview"] },
+        { title: "Add a bar", keywords: ["new panel", "new dock"] },
+        { title: "Remove a bar", keywords: ["delete panel"] },
+    ],
     build,
 };

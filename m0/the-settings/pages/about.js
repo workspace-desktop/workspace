@@ -84,5 +84,13 @@ export default {
     icon: 'help-about-symbolic',
     group: 'System',
     keywords: ['about', 'version', 'system', 'kernel', 'hardware', 'info'],
+    sections: [
+        { title: "Shell version", keywords: ["git", "build"] },
+        { title: "Operating system", keywords: ["distro", "os"] },
+        { title: "Kernel", keywords: [] },
+        { title: "Processor", keywords: ["cpu"] },
+        { title: "Memory", keywords: ["ram"] },
+        { title: "Disk", keywords: ["storage", "space"] },
+    ],
     build,
 };

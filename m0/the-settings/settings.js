@@ -41,13 +41,15 @@ import datetime from './pages/datetime.js';
 import users from './pages/users.js';
 import privacy from './pages/privacy.js';
 import about from './pages/about.js';
+import startup from './pages/startup.js';
+import profiles from './pages/profiles.js';
 
 // Sidebar order (groups appear in first-page order).
 const PAGES = [
     network, bluetooth,
-    displays, appearance, bars, multitasking, notifications,
+    displays, appearance, bars, profiles, multitasking, notifications,
     sound, power, keyboard, mouse,
-    apps, datetime, users, privacy, about,
+    apps, startup, datetime, users, privacy, about,
 ];
 
 let _themeMonitor = null; // keeps the theme file watch alive
@@ -162,6 +164,12 @@ app.connect('activate', () => {
     search.add_css_class('settings-search');
     sidebar.append(search);
 
+    // Deep-search results: individual SETTINGS inside pages (from each page's
+    // static `sections` index), GNOME-style — "Refresh Rate · Displays".
+    const results = new Gtk.ListBox({ selection_mode: Gtk.SelectionMode.NONE, visible: false });
+    results.add_css_class('settings-search-results');
+    sidebar.append(results);
+
     const nav = new Gtk.ListBox({ selection_mode: Gtk.SelectionMode.SINGLE });
     nav.add_css_class('navigation-sidebar');
     for (const pageMod of PAGES) {
@@ -196,14 +204,53 @@ app.connect('activate', () => {
             p.group.toLowerCase().includes(q) ||
             (p.keywords || []).some((k) => k.includes(q));
     });
+    const rebuildResults = () => {
+        let child = results.get_first_child();
+        while (child) {
+            const next = child.get_next_sibling();
+            results.remove(child);
+            child = next;
+        }
+        const q = search.get_text().trim().toLowerCase();
+        if (!q) {
+            results.set_visible(false);
+            return;
+        }
+        const matches = [];
+        for (const p of PAGES) {
+            for (const s of (p.sections || [])) {
+                const hay = [s.title, ...(s.keywords || [])].join(' ').toLowerCase();
+                if (hay.includes(q)) matches.push({ page: p, setting: s.title });
+                if (matches.length >= 8) break;
+            }
+            if (matches.length >= 8) break;
+        }
+        for (const m of matches) {
+            const row = new Gtk.ListBoxRow();
+            const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
+            v.append(new Gtk.Label({ label: m.setting, xalign: 0 }));
+            const pg = new Gtk.Label({ label: m.page.title, xalign: 0 });
+            pg.add_css_class('settings-search-result-page');
+            v.append(pg);
+            row.set_child(v);
+            row._page = m.page;
+            results.append(row);
+        }
+        results.set_visible(matches.length > 0);
+    };
+    results.connect('row-activated', (_l, row) => {
+        if (row?._page) {
+            const idx = PAGES.indexOf(row._page);
+            if (idx >= 0) nav.select_row(nav.get_row_at_index(idx));
+        }
+    });
+    // row-activated needs activatable rows; make clicks work via activate-on-single-click.
+    results.set_activate_on_single_click(true);
+
     search.connect('search-changed', () => {
         nav.invalidate_filter();
         nav.invalidate_headers();
-        // Jump to the first hit so typing + Enter feels immediate.
-        let row = nav.get_row_at_index(0);
-        while (row && !row.get_mapped() && row.get_index() < PAGES.length) {
-            row = nav.get_row_at_index(row.get_index() + 1);
-        }
+        rebuildResults();
     });
     search.connect('activate', () => {
         for (let i = 0; i < PAGES.length; i++) {

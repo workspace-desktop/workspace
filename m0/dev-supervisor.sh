@@ -305,6 +305,35 @@ start_wallpaper() {
     echo "[supervisor] the-wallpaper started (pid $WALL_PID)"
 }
 
+# XDG autostart (~/.config/autostart/*.desktop) — what the Settings "Startup
+# Apps" page manages. Launched once after the desktop is up, unsupervised
+# (user apps, not shell components): Hidden=true skipped, OnlyShowIn honored
+# against XDG_CURRENT_DESKTOP, NotShowIn honored, Exec field codes (%u %f …)
+# stripped. Parsing is grep-simple on purpose — a malformed entry is skipped,
+# never fatal.
+launch_autostart() {
+    local dir="${XDG_CONFIG_HOME:-$HOME/.config}/autostart" f name exec_line only not
+    [ -d "$dir" ] || return 0
+    for f in "$dir"/*.desktop; do
+        [ -e "$f" ] || continue
+        grep -qi '^Hidden=true' "$f" && continue
+        grep -qi '^X-GNOME-Autostart-enabled=false' "$f" && continue
+        only=$(grep -m1 '^OnlyShowIn=' "$f" | cut -d= -f2-)
+        if [ -n "$only" ] && ! printf '%s' "$only" | grep -q "$XDG_CURRENT_DESKTOP"; then
+            continue
+        fi
+        not=$(grep -m1 '^NotShowIn=' "$f" | cut -d= -f2-)
+        if [ -n "$not" ] && printf '%s' "$not" | grep -q "$XDG_CURRENT_DESKTOP"; then
+            continue
+        fi
+        exec_line=$(grep -m1 '^Exec=' "$f" | cut -d= -f2- | sed 's/ *%[a-zA-Z]//g')
+        [ -n "$exec_line" ] || continue
+        name=$(grep -m1 '^Name=' "$f" | cut -d= -f2-)
+        echo "[supervisor] autostart: ${name:-$f}"
+        setsid sh -c "$exec_line" &
+    done
+}
+
 # capped exponential backoff for the Nth consecutive fast crash (echoes the seconds).
 backoff_for() {
     local fast="$1" b=1
@@ -321,6 +350,7 @@ WALL_DISABLED=0
 start_core
 start_bar
 start_wallpaper
+launch_autostart
 
 # Single supervision loop: poll both children so the trap always sees the live PIDs
 # (backgrounding the loops would hide the PIDs from the trap in a subshell copy).
