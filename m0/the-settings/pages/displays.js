@@ -57,11 +57,13 @@ function buildPanel(ctx) {
         x: o.x,
         y: o.y,
         mode: o.current_mode ? { ...o.current_mode } :
-            (o.modes[0] ? { width: o.modes[0].width, height: o.modes[0].height, refresh_mhz: o.modes[0].refresh_mhz } : null),
+            (Array.isArray(o.modes) && o.modes[0]
+                ? { width: o.modes[0].width, height: o.modes[0].height, refresh_mhz: o.modes[0].refresh_mhz }
+                : null),
         orientation: o.orientation || 'normal',
         mirror_of: o.mirror_of || null,
         primary: !!o.primary,
-        modes: o.modes,
+        modes: Array.isArray(o.modes) ? o.modes : [],
         mm_width: o.mm_width,
         mm_height: o.mm_height,
     }));
@@ -499,6 +501,7 @@ function buildPanel(ctx) {
     function reload() {
         if (!proxy) return;
         proxy.call('GetState', null, Gio.DBusCallFlags.NONE, -1, null, (p, res) => {
+            if (!p) return; // page torn down mid-flight
             try {
                 const [json] = p.call_finish(res).deep_unpack();
                 const st = JSON.parse(json);
@@ -524,13 +527,16 @@ function buildPanel(ctx) {
         });
     }
 
+    let destroyed = false;
+    let signalId = 0;
     Gio.DBusProxy.new_for_bus(
         Gio.BusType.SESSION, Gio.DBusProxyFlags.NONE, null,
         OUTPUTS_BUS[0], OUTPUTS_BUS[1], OUTPUTS_BUS[2], null,
         (_src, res) => {
             try {
+                if (destroyed) return;
                 proxy = Gio.DBusProxy.new_for_bus_finish(res);
-                proxy.connect('g-signal', (_p, _sender, signal) => {
+                signalId = proxy.connect('g-signal', (_p, _sender, signal) => {
                     // Hotplug etc. — refresh unless the user is mid-drag, mid-
                     // countdown, or has UNSAVED EDITS (a reload would silently
                     // discard them; they'll see fresh state after Apply/Revert).
@@ -546,6 +552,14 @@ function buildPanel(ctx) {
     const scroller = new Gtk.ScrolledWindow({ hexpand: true, vexpand: true });
     scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC);
     scroller.set_child(box);
+    // Page teardown: stop the countdown and detach the hotplug handler so no
+    // callback touches disposed widgets.
+    scroller.connect('destroy', () => {
+        destroyed = true;
+        stopRevertTimer();
+        if (proxy && signalId) proxy.disconnect(signalId);
+        proxy = null;
+    });
     return scroller;
 }
 

@@ -4,7 +4,7 @@
 import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 
-import { page, group, infoRow, dim, plannedRow } from '../lib/widgets.js';
+import { page, group, infoRow, dim, plannedRow, runCmd } from '../lib/widgets.js';
 
 function build(_ctx) {
     const { widget, box } = page('Users');
@@ -22,9 +22,17 @@ function build(_ctx) {
     const name = new Gtk.Label({ label: display, xalign: 0 });
     name.add_css_class('title-2');
     v.append(name);
-    const sub = new Gtk.Label({ label: `${user} · Administrator`, xalign: 0 });
+    const sub = new Gtk.Label({ label: user, xalign: 0 });
     sub.add_css_class('dim-label');
     v.append(sub);
+    // Role from actual group membership, not an assumption.
+    (async () => {
+        const res = await runCmd(['id', '-Gn']);
+        if (!res.ok) return;
+        const groups = res.stdout.trim().split(/\s+/);
+        const admin = groups.includes('wheel') || groups.includes('sudo') || groups.includes('admin');
+        sub.set_label(`${user} · ${admin ? 'Administrator' : 'Standard user'}`);
+    })();
     hero.append(v);
     box.append(hero);
 

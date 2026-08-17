@@ -272,15 +272,35 @@ function defaultConfig() {
     return {};
 }
 
+const configMtime = () => {
+    try {
+        const info = Gio.File.new_for_path(CONFIG_TARGET)
+            .query_info('time::modified,time::modified-usec', Gio.FileQueryInfoFlags.NONE, null);
+        return `${info.get_attribute_uint64('time::modified')}.${info.get_attribute_uint32('time::modified-usec')}`;
+    } catch (e) {
+        return null; // absent file
+    }
+};
+
 // Shallow top-level merge, atomic write. Returns false (without writing) when
-// the existing file is corrupt — never clobber the user's config.
+// the existing file is corrupt — never clobber the user's config — or when
+// ANOTHER writer (the bar's in-place editor, a second settings instance) got
+// in between our read and write: the mtime is captured before reading and
+// checked just before writing, shrinking the read-modify-write race from
+// "whole edit" to microseconds. On a detected race nothing is written; the
+// caller reports and the user simply retries against fresh state.
 export function writeConfigPatch(patch) {
     try {
+        const before = configMtime();
         const existing = GLib.file_test(CONFIG_TARGET, GLib.FileTest.EXISTS)
             ? readConfig()
             : defaultConfig();
         if (existing === 'corrupt') return false;
         Object.assign(existing, patch);
+        if (configMtime() !== before) {
+            log('the-settings: config.json changed under us; not overwriting — retry');
+            return false;
+        }
         GLib.mkdir_with_parents(GLib.path_get_dirname(CONFIG_TARGET), 0o755);
         GLib.file_set_contents(CONFIG_TARGET, `${JSON.stringify(existing, null, 2)}\n`);
         return true;

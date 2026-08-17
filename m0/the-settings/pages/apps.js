@@ -36,15 +36,21 @@ function appRow(label, types, onError) {
     try {
         current = Gio.AppInfo.get_default_for_type(primary, false);
     } catch (e) { /* keep null */ }
-    const names = apps.map((a) => a.get_display_name());
-    const dd = Gtk.DropDown.new_from_strings(names);
     const curIdx = current ? apps.findIndex((a) => a.equal(current)) : -1;
-    dd.set_selected(Math.max(0, curIdx));
+    // No configured default: represent that honestly with a leading "(none)"
+    // entry instead of pretending the first app is the default — and so
+    // picking the first app is still a real change.
+    const unset = curIdx < 0;
+    const names = apps.map((a) => a.get_display_name());
+    const options = unset ? ['(none set)', ...names] : names;
+    const dd = Gtk.DropDown.new_from_strings(options);
+    dd.set_selected(unset ? 0 : curIdx);
     let ready = false;
     dd.connect('notify::selected', () => {
         if (!ready) return;
-        const app = apps[dd.get_selected()];
-        if (!app) return;
+        const idx = dd.get_selected() - (unset ? 1 : 0);
+        const app = apps[idx];
+        if (!app) return; // "(none set)" re-selected
         for (const t of types) {
             try {
                 app.set_as_default_for_type(t);

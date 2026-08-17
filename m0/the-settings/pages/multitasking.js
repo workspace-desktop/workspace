@@ -78,13 +78,17 @@ function build(ctx) {
         }
     };
 
+    let destroyed = false;
+    let signalId = 0;
     Gio.DBusProxy.new_for_bus(
         Gio.BusType.SESSION, Gio.DBusProxyFlags.NONE, null,
         'org.theshell.Core', '/org/theshell/Workspaces', 'org.theshell.Workspaces1', null,
         (_s, res) => {
             try {
+                if (destroyed) return;
                 proxy = Gio.DBusProxy.new_for_bus_finish(res);
                 const readActive = () => {
+                    if (destroyed) return;
                     proxy.call('org.freedesktop.DBus.Properties.Get',
                         new GLib.Variant('(ss)', ['org.theshell.Workspaces1', 'ActiveWorkspace']),
                         Gio.DBusCallFlags.NONE, -1, null, (p, r2) => {
@@ -98,7 +102,7 @@ function build(ctx) {
                             }
                         });
                 };
-                proxy.connect('g-signal', (_p, _sender, signal) => {
+                signalId = proxy.connect('g-signal', (_p, _sender, signal) => {
                     if (signal === 'ActiveChanged') readActive();
                 });
                 readActive();
@@ -108,6 +112,11 @@ function build(ctx) {
             }
         });
     rebuild(-1);
+    widget.connect('destroy', () => {
+        destroyed = true;
+        if (proxy && signalId) proxy.disconnect(signalId);
+        proxy = null;
+    });
 
     const hotCorner = new Gtk.Switch({ active: false });
     const edges = new Gtk.Switch({ active: true });

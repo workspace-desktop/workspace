@@ -36,16 +36,22 @@ function build(_ctx) {
                     holder.append(placeholder('battery-full-symbolic', 'No battery',
                         'This looks like a desktop. Battery status appears automatically on portable hardware.'));
                 } else {
-                    const pct = get('Percentage');
-                    const state = STATES[get('State') ?? 0] || 'Unknown';
                     note.set_label('Live status from UPower.');
-                    const bar = new Gtk.LevelBar({ min_value: 0, max_value: 100, value: pct ?? 0 });
+                    const bar = new Gtk.LevelBar({ min_value: 0, max_value: 100 });
                     bar.set_size_request(180, -1);
-                    const rows = [
-                        infoRow('Battery', `${Math.round(pct ?? 0)}% — ${state}`),
-                    ];
-                    holder.append(group('Battery', rows));
+                    const batRow = infoRow('Battery', '…');
+                    holder.append(group('Battery', [batRow]));
                     holder.append(bar);
+                    const sync = () => {
+                        const pct = get('Percentage');
+                        const state = STATES[get('State') ?? 0] || 'Unknown';
+                        bar.set_value(pct ?? 0);
+                        batRow._value.set_label(`${Math.round(pct ?? 0)}% — ${state}`);
+                    };
+                    sync();
+                    // Track charge/discharge live for the page's lifetime.
+                    const sig = proxy.connect('g-properties-changed', sync);
+                    widget.connect('destroy', () => proxy.disconnect(sig));
                 }
             } catch (e) {
                 note.set_label('');

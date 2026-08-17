@@ -54,8 +54,15 @@ let _themeMonitor = null; // keeps the theme file watch alive
 
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
 
-const app = new Gtk.Application({ application_id: 'org.theshell.Settings' });
+// HANDLES_COMMAND_LINE so `run-settings.sh sound` reaches the PRIMARY
+// instance even when Settings is already running: the remote invocation's
+// arguments are forwarded and the existing window switches page.
+const app = new Gtk.Application({
+    application_id: 'org.theshell.Settings',
+    flags: Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
+});
 let win = null;
+let selectPageById = null; // set once the window exists
 
 function oops(message) {
     try {
@@ -90,6 +97,14 @@ function buildPage(pageMod, ctx) {
     }
 }
 
+app.connect('command-line', (_a, commandLine) => {
+    // get_arguments() is the FULL argv — the page name is argv[1].
+    const args = commandLine.get_arguments().slice(1);
+    app.activate();
+    if (args[0] && selectPageById) selectPageById(args[0]);
+    return 0;
+});
+
 app.connect('activate', () => {
     if (win) {
         win.present();
@@ -102,6 +117,13 @@ app.connect('activate', () => {
         default_height: 700,
     });
     win.add_css_class('theshell-settings');
+    // Closing destroys the window (GTK default). Normally the app quits with
+    // its last window, but if anything holds the application alive, a later
+    // activation must rebuild rather than present() a disposed object.
+    win.connect('destroy', () => {
+        win = null;
+        selectPageById = null;
+    });
 
     // App stylesheet (APPLICATION priority) — the user's theme.css (USER
     // priority, installed below) can override any of its classes.
@@ -208,13 +230,17 @@ app.connect('activate', () => {
     split.append(stack);
     win.set_child(split);
 
-    // Open on Displays (the shell's flagship page), or the page named on the
-    // command line (`run-settings.sh sound`, gnome-control-center style).
-    const requested = PAGES.findIndex((p) => p.id === (ARGV[0] || '').toLowerCase());
-    const initialIdx = requested >= 0 ? requested : PAGES.indexOf(displays);
-    nav.select_row(nav.get_row_at_index(initialIdx >= 0 ? initialIdx : 0));
+    // Page routing (`run-settings.sh sound`, gnome-control-center style) —
+    // used at launch AND by later invocations via the command-line handler.
+    selectPageById = (id) => {
+        const idx = PAGES.findIndex((p) => p.id === `${id}`.toLowerCase());
+        if (idx >= 0) nav.select_row(nav.get_row_at_index(idx));
+    };
+
+    // Open on Displays (the shell's flagship page) by default.
+    nav.select_row(nav.get_row_at_index(Math.max(0, PAGES.indexOf(displays))));
 
     win.present();
 });
 
-app.run([]);
+app.run(['the-settings', ...ARGV]);

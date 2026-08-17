@@ -1,23 +1,42 @@
-// Bluetooth — live adapter/device status via bluetoothctl (BlueZ); pairing UI
-// is planned.
+// Bluetooth — live adapter/device status via bluetoothctl (BlueZ), refreshed
+// on a poll so power toggles and connects show up; pairing UI is planned.
 
 import Gtk from 'gi://Gtk?version=4.0';
+import GLib from 'gi://GLib';
 
 import { page, group, infoRow, dim, runCmd, placeholder, plannedRow } from '../lib/widgets.js';
 
 function build(_ctx) {
     const { widget, box } = page('Bluetooth');
 
-    const holder = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 12 });
-    box.append(holder);
     const note = dim('Reading Bluetooth status…');
-    holder.append(note);
+    box.append(note);
+    const statusHolder = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 12 });
+    box.append(statusHolder);
 
-    (async () => {
+    const sw = new Gtk.Switch({ active: true });
+    const pair = new Gtk.Button({ label: 'Pair New Device…' });
+    box.append(group('Coming soon', [
+        plannedRow('Bluetooth', 'Toggle the adapter', sw),
+        plannedRow('Devices', 'Scan, pair, connect, and trust devices', pair),
+    ]));
+
+    let refreshing = false;
+    const refresh = async () => {
+        if (refreshing) return;
+        refreshing = true;
         const show = await runCmd(['bluetoothctl', 'show']);
+        const devs = show.ok ? await runCmd(['bluetoothctl', 'devices', 'Connected']) : { ok: false, stdout: '' };
+        refreshing = false;
+        let child = statusHolder.get_first_child();
+        while (child) {
+            const next = child.get_next_sibling();
+            statusHolder.remove(child);
+            child = next;
+        }
         if (!show.ok || !show.stdout.includes('Controller')) {
             note.set_label('');
-            holder.append(placeholder('bluetooth-active-symbolic', 'No Bluetooth adapter',
+            statusHolder.append(placeholder('bluetooth-active-symbolic', 'No Bluetooth adapter',
                 'BlueZ (bluetoothctl) found no controller in this session. Status appears automatically when one is available.'));
             return;
         }
@@ -25,22 +44,20 @@ function build(_ctx) {
         const name = (show.stdout.match(/Alias:\s*(.+)/) || [])[1] || 'Adapter';
         note.set_label('Live status from BlueZ. Pairing and device management are planned.');
         const rows = [infoRow(name.trim(), powered ? 'On' : 'Off')];
-        const devs = await runCmd(['bluetoothctl', 'devices', 'Connected']);
         if (devs.ok) {
             for (const line of devs.stdout.trim().split('\n')) {
                 const m = line.match(/^Device\s+\S+\s+(.+)$/);
                 if (m) rows.push(infoRow(m[1], 'Connected'));
             }
         }
-        holder.append(group('Adapter', rows));
-
-        const sw = new Gtk.Switch({ active: powered });
-        const pair = new Gtk.Button({ label: 'Pair New Device…' });
-        holder.append(group('Coming soon', [
-            plannedRow('Bluetooth', 'Toggle the adapter', sw),
-            plannedRow('Devices', 'Scan, pair, connect, and trust devices', pair),
-        ]));
-    })();
+        statusHolder.append(group('Adapter', rows));
+    };
+    refresh();
+    const poll = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 10, () => {
+        if (widget.get_mapped()) refresh();
+        return GLib.SOURCE_CONTINUE;
+    });
+    widget.connect('destroy', () => GLib.source_remove(poll));
 
     return widget;
 }

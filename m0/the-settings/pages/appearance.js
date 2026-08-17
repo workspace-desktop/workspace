@@ -159,7 +159,9 @@ function build(ctx) {
         } else if (c.source === 'folder') {
             preview.set_visible(false);
             const f = typeof c.folder === 'string' ? c.folder : (c.folder?.light || c.folder?.dark || '—');
-            previewNote.set_label(`Folder: ${f}   ·   ${c.rotation || 'slideshow'}`);
+            // Rotation lives INSIDE the folder object (the-wallpaper's contract).
+            const rotation = (typeof c.folder === 'object' && c.folder?.rotation) || 'slideshow';
+            previewNote.set_label(`Folder: ${f}   ·   ${rotation}`);
         } else {
             preview.set_visible(false);
             previewNote.set_label('No wallpaper set.');

@@ -57,6 +57,11 @@ function volumeRow(title, target, onStatus) {
     });
     const r = row(title, null, controls);
     r._refresh = refresh;
+    // A pending debounce must not fire against a destroyed scale.
+    r.connect('destroy', () => {
+        if (pending) GLib.source_remove(pending);
+        pending = 0;
+    });
     return r;
 }
 
@@ -80,12 +85,23 @@ function build(_ctx) {
         available = ok;
         if (ok) {
             note.set_label('Volumes apply instantly via WirePlumber. Devices and per-app volume are planned.');
+            // The audio stack came (back) up: drop the no-audio banner.
+            if (holder._ph) {
+                holder.remove(holder._ph);
+                holder._ph = null;
+            }
             if (!g1.get_parent()) {
                 holder.append(g1);
                 holder.append(g2);
             }
         } else {
             note.set_label('');
+            // Symmetry with recovery: stale sliders must not sit next to a
+            // "no audio" banner when the stack goes away.
+            if (g1.get_parent()) {
+                holder.remove(g1);
+                holder.remove(g2);
+            }
             if (!holder._ph) {
                 holder._ph = placeholder('audio-volume-high-symbolic', 'No audio service',
                     'WirePlumber (wpctl) is not reachable from this session. Sound controls appear automatically when the audio stack is running.');
