@@ -569,11 +569,12 @@ function installHandleCss() {
             '.notif-badge { background: #e95420; color: #ffffff; border-radius: 99px; font-size: 0.7em; font-weight: 700; padding: 0 4px; margin-left: -4px; margin-top: -6px; min-width: 12px; }' +
             '.notif-unread { font-weight: 700; }' +
             '.notif-when { font-size: 0.8em; }' +
-            // Workspace pill (GNOME style): capsule with one dot per workspace,
-            // the active dot elongated and lit.
-            '.ws-pill { background: alpha(currentColor, 0.12); border-radius: 99px; padding: 3px 7px; }' +
-            '.ws-pill .ws-dot { min-width: 7px; min-height: 7px; padding: 0; margin: 0 1px; border-radius: 99px; background: alpha(currentColor, 0.45); }' +
-            '.ws-pill .ws-dot:hover { background: alpha(currentColor, 0.7); }' +
+            // Workspace pill (GNOME 45+ style): normally just the dots — the
+            // capsule background fades in on hover only; the active dot is
+            // elongated and lit. The pill doubles as the overview button.
+            '.ws-pill { background: transparent; border: none; border-radius: 99px; padding: 3px 7px; transition: background 150ms ease; }' +
+            '.ws-pill:hover { background: alpha(currentColor, 0.14); }' +
+            '.ws-pill .ws-dot { min-width: 7px; min-height: 7px; padding: 0; margin: 0 1px; border-radius: 99px; background: alpha(currentColor, 0.45); transition: min-width 150ms ease, background 150ms ease; }' +
             '.ws-pill .ws-dot.active { min-width: 18px; background: currentColor; }' +
             // Workspace pager (Plasma style): miniature screens, active lit.
             '.ws-pager-cell { background: alpha(currentColor, 0.10); border: 1px solid alpha(currentColor, 0.25); border-radius: 3px; }' +

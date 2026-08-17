@@ -887,6 +887,24 @@ app.connect('activate', () => {
         syncDots();
     };
 
+    // Clicking the darkened BACKDROP dismisses, GNOME-style. Every interactive
+    // element in the grid is a Gtk.Button (app icons, folder cards, dots, strip
+    // tiles) or lives in a Popover (context menus) — so a released click whose
+    // picked widget chain contains neither is empty space. Capture phase: the
+    // gesture must see clicks that no child claims, without stealing the ones
+    // they do.
+    const bgClick = new Gtk.GestureClick();
+    bgClick.set_propagation_phase(Gtk.PropagationPhase.CAPTURE);
+    bgClick.connect('released', (_g, nPress, x, y) => {
+        if (nPress !== 1) return;
+        let w = win.pick(x, y, Gtk.PickFlags.DEFAULT);
+        for (; w && w !== win; w = w.get_parent()) {
+            if (w instanceof Gtk.Button || w instanceof Gtk.Popover) return;
+        }
+        hide();
+    });
+    win.add_controller(bgClick);
+
     // Esc hides; PageUp/Down flip; close-request hides (stay resident).
     const keys = new Gtk.EventControllerKey();
     keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE);

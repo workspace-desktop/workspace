@@ -296,6 +296,53 @@ impl TheCore {
         }
     }
 
+    /// GNOME hot corner: shoving the pointer into the top-left corner of the
+    /// FIRST output toggles the overview (the workspace pill in the bar is the
+    /// same toggle; this is the mouse-slam path). Hysteresis: one toggle per
+    /// visit — the pointer must leave a larger re-arm zone before the corner
+    /// can fire again, so resting the cursor there doesn't strobe the stage.
+    pub fn check_hot_corner(&mut self, pos: smithay::utils::Point<f64, smithay::utils::Logical>) {
+        const TRIGGER: f64 = 2.0; // pointer pressed into the corner pixel-ish zone
+        const REARM: f64 = 48.0; // must retreat this far before the next trigger
+
+        let Some(geo) = self
+            .space
+            .outputs()
+            .next()
+            .cloned()
+            .and_then(|o| self.space.output_geometry(&o))
+        else {
+            return;
+        };
+        let dx = pos.x - geo.loc.x as f64;
+        let dy = pos.y - geo.loc.y as f64;
+
+        if self.hot_corner_inside {
+            if dx > REARM || dy > REARM {
+                self.hot_corner_inside = false;
+            }
+            return;
+        }
+        if dx <= TRIGGER && dy <= TRIGGER {
+            self.hot_corner_inside = true;
+            // The system modal owns ALL input while up — no stage flips under it.
+            if self.modal.as_ref().is_some_and(|s| s.alive()) {
+                return;
+            }
+            // Grabbed pointer (window move/resize) = the user is dragging, not
+            // asking for the overview.
+            if self.seat.get_pointer().is_some_and(|p| p.is_grabbed()) {
+                return;
+            }
+            if self.overview_stage() != 0 {
+                self.set_overview_stage(0, true);
+            } else {
+                self.set_overview_stage(1, true);
+            }
+            self.queue_redraw();
+        }
+    }
+
     /// Enter (`true`) or leave (`false`) the WINDOW_PICKER stage.
     pub fn set_overview(&mut self, show: bool, animate: bool) {
         if show == self.overview.showing {

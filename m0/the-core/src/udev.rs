@@ -148,8 +148,20 @@ pub struct SurfaceData {
     /// flip cancels it outright — otherwise continuous rendering would pile up one
     /// live timer source per queued frame.
     pub watchdog: Option<RegistrationToken>,
+    /// Consecutive watchdog recoveries with no real flip event in between. At
+    /// [`VBLANKLESS_AFTER`] the surface flips to vblank-less pacing.
+    pub watchdog_streak: u32,
+    /// True on hardware whose flip events never arrive (VirtualBox/vmwgfx):
+    /// instead of waiting out the 170 ms watchdog per frame (~6 fps), the
+    /// surface self-paces — a ~16 ms timer synthesizes the flip completion.
+    /// The first REAL vblank flips the surface straight back to event pacing.
+    pub vblankless: bool,
     global: GlobalId,
 }
+
+/// Consecutive lost-vblank recoveries before a surface stops waiting for flip
+/// events and self-paces (see `SurfaceData::vblankless`).
+const VBLANKLESS_AFTER: u32 = 3;
 
 /// Place newly discovered outputs immediately to the right of all existing outputs.
 fn rightmost_output_edge(outputs: &[(i32, i32)]) -> i32 {
@@ -169,6 +181,7 @@ pub fn init_udev(
     event_loop: &mut EventLoop<'static, CalloopData>,
     data: &mut CalloopData,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    data.state.perf.backend = "drm";
     let (session, session_notifier) = LibSeatSession::new()?;
     let seat_name = session.seat();
     tracing::info!(seat = %seat_name, "udev: acquired libseat session");
@@ -795,6 +808,8 @@ fn create_connector_surface(
             pending: false,
             frame_gen: 0,
             watchdog: None,
+            watchdog_streak: 0,
+            vblankless: false,
             global,
         },
     ))
@@ -941,6 +956,7 @@ fn paint_surface(
     output: &Output,
 ) {
     let now = state.start_time.elapsed();
+    let frame_started = std::time::Instant::now();
 
     // Mirroring: when this output is configured as a mirror, compose the SOURCE
     // output's scene instead of our own slice of the space (then scale it to fit
@@ -1128,6 +1144,7 @@ fn paint_surface(
     let space = &state.space;
 
     if frame.is_empty {
+        state.perf.record_skip();
         // Damage-less commit: no flip to queue, but STILL answer committed clients — else a
         // live bar anchor edit (an anchor change that doesn't repaint) never re-commits and
         // GTK4's frame clock stays frozen until an input event. A `wl_surface.frame` callback
@@ -1173,11 +1190,12 @@ fn paint_surface(
         if !queued {
             return;
         }
+        state.perf.record_frame(frame_started.elapsed());
         // Lost-vblank watchdog: if the flip-complete event never arrives (driver bug,
         // wedged CRTC — seen on VirtualBox), `pending` would stay set and freeze this
         // surface forever. Re-arm per queued flip (frame_gen): the timer only acts if
         // THAT flip is still the one outstanding ~10 frames later.
-        let (gen, prev_watchdog) = {
+        let (gen, prev_watchdog, vblankless) = {
             let Some(udev) = state.udev.as_mut() else {
                 return;
             };
@@ -1187,7 +1205,7 @@ fn paint_surface(
             let Some(surface) = backend.surfaces.get_mut(&crtc) else {
                 return;
             };
-            (surface.frame_gen, surface.watchdog.take())
+            (surface.frame_gen, surface.watchdog.take(), surface.vblankless)
         };
         // Re-arming: the previous flip's timer is stale now — cancel it so continuous
         // rendering keeps exactly one watchdog source alive per surface.
@@ -1195,8 +1213,10 @@ fn paint_surface(
             state.loop_handle.remove(token);
         }
         {
+            // Vblank-less surfaces self-pace at ~60 fps: the timer IS the frame
+            // clock, not a last-resort recovery.
             let timer = smithay::reexports::calloop::timer::Timer::from_duration(
-                Duration::from_millis(170),
+                Duration::from_millis(if vblankless { 16 } else { 170 }),
             );
             let registered = state.loop_handle.insert_source(timer, move |_, _, data| {
                 let force = {
@@ -1217,16 +1237,34 @@ fn paint_surface(
                         surface.watchdog = None;
                     }
                     if surface.pending && surface.frame_gen == gen {
-                        tracing::warn!(?node, ?crtc, gen, "udev: vblank watchdog fired — resetting flip state");
-                        if let Err(e) = surface.compositor.reset_state() {
-                            tracing::warn!(error = %e, "udev: watchdog reset_state failed");
+                        if surface.vblankless {
+                            // Synthetic flip completion: the flip itself succeeds
+                            // on this hardware, only its event never arrives. No
+                            // reset_state (the CRTC isn't wedged) and no warn spam
+                            // — this fires once per frame by design.
+                            let _ = surface.compositor.frame_submitted();
+                            surface.pending = false;
+                        } else {
+                            surface.watchdog_streak += 1;
+                            if surface.watchdog_streak >= VBLANKLESS_AFTER {
+                                surface.vblankless = true;
+                                tracing::info!(
+                                    ?node, ?crtc,
+                                    "udev: flip events never arrive (VM?) — switching to vblank-less pacing (~60 fps timer)"
+                                );
+                            }
+                            tracing::warn!(?node, ?crtc, gen, "udev: vblank watchdog fired — resetting flip state");
+                            if let Err(e) = surface.compositor.reset_state() {
+                                tracing::warn!(error = %e, "udev: watchdog reset_state failed");
+                            }
+                            // Drain smithay's internal pending_frame: the lost vblank
+                            // means frame_submitted() never ran for it, and queue_frame
+                            // refuses to submit while one is set — without the drain
+                            // every retry just re-queues forever (same pattern as the
+                            // VT-resume path).
+                            let _ = surface.compositor.frame_submitted();
+                            surface.pending = false;
                         }
-                        // Drain smithay's internal pending_frame: the lost vblank means
-                        // frame_submitted() never ran for it, and queue_frame refuses
-                        // to submit while one is set — without the drain every retry
-                        // just re-queues forever (same pattern as the VT-resume path).
-                        let _ = surface.compositor.frame_submitted();
-                        surface.pending = false;
                         true
                     } else {
                         false
@@ -1306,6 +1344,13 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
             tracing::warn!(error = %e, "udev: frame_submitted failed");
         }
         surface.pending = false;
+        // A REAL flip event: events work on this hardware — leave (or never
+        // enter) vblank-less pacing.
+        if surface.vblankless {
+            tracing::info!("udev: flip events resumed — leaving vblank-less pacing");
+        }
+        surface.vblankless = false;
+        surface.watchdog_streak = 0;
         // The flip completed: the armed watchdog is moot — cancel it rather than let a
         // stale timer fire (and be slab-checked) once per healthy frame.
         if let Some(token) = surface.watchdog.take() {

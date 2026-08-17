@@ -17,14 +17,9 @@
         "autoMount": false,
         "items": [
           {
-            "uuid": "overview@theshell",
-            "slot": "start",
-            "order": 0
-          },
-          {
             "uuid": "workspace-switcher@theshell",
             "slot": "start",
-            "order": 1
+            "order": 0
           },
           {
             "uuid": "clock@theshell",

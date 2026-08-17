@@ -18,7 +18,7 @@
         "autoMount": false,
         "items": [
           {
-            "uuid": "app-grid@theshell",
+            "uuid": "app-menu@theshell",
             "slot": "start",
             "order": 0
           },

@@ -1,0 +1,10 @@
+{
+  "uuid": "dash@theshell",
+  "name": "Dash",
+  "description": "Unity 7-style Dash: search bar, Recently Used + Installed sections, and a bottom lens bar (home, recents, applications, files, videos, music, photos).",
+  "version": "1",
+  "position": "start",
+  "order": 0,
+  "api-version": 1,
+  "auto-mount": false
+}
