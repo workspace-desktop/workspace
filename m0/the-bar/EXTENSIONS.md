@@ -126,6 +126,33 @@ one is torn down, so a syntax error mid-edit keeps the last-good version running
 removing the dir unloads it. File events are debounced, and a reload tears down all of
 your tracked resources — so e.g. the clock never ends up with two timers.
 
+## Distributing your extension
+
+The extension **directory is the package** — there is nothing to build.
+
+1. **Develop:** Settings → Extensions → *New Extension…* scaffolds a working
+   starter into `~/.local/share/theshell/bar/extensions/<uuid>/` and opens it.
+   Every save hot-reloads on the bar. (Or copy `the-bar/extension-template/`
+   by hand and edit `@UUID@`/`@NAME@`.)
+2. **Package:** zip the folder, named after the uuid:
+   `cd ~/.local/share/theshell/bar/extensions && zip -r my-thing@you.zip my-thing@you`
+3. **Install (your users):** Settings → Extensions → *Install…* (picks a .zip
+   or a folder), or simply unzip into the user extensions dir. The bar loads
+   it the moment the directory appears — no restart, no relogin.
+4. **Update:** ship a new zip — installing over the same uuid replaces the old
+   copy and hot-reloads. Bump `version` in metadata.json so users can tell
+   copies apart.
+5. **Override a built-in:** ship the same `uuid` as a built-in extension; the
+   user copy wins (delete it to get the built-in back, live).
+
+Compatibility: `api-version` must match the bar's (currently `1`). The bar
+skips — with a log, never a crash — any manifest it doesn't understand, so an
+extension for a future API degrades to "not loaded" on older shells.
+
+Trust: installing an extension is installing code that runs in the bar's
+process, with your session's privileges. Install from sources you trust — the
+same rule as GNOME extensions and Plasma widgets.
+
 ## Honest limits
 
 Extensions run **in-process**; GJS has no sandbox. The host guards every `ctx` callback

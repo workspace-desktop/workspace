@@ -43,11 +43,12 @@ import privacy from './pages/privacy.js';
 import about from './pages/about.js';
 import startup from './pages/startup.js';
 import profiles from './pages/profiles.js';
+import extensions from './pages/extensions.js';
 
 // Sidebar order (groups appear in first-page order).
 const PAGES = [
     network, bluetooth,
-    displays, appearance, bars, profiles, multitasking, notifications,
+    displays, appearance, bars, extensions, profiles, multitasking, notifications,
     sound, power, keyboard, mouse,
     apps, startup, datetime, users, privacy, about,
 ];
