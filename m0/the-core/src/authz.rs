@@ -67,16 +67,28 @@ fn allowlist() -> &'static Allowlist {
         // (exported by the supervisor/session script). Without this, every
         // privileged bus call from the bar/grid/settings fails AccessDenied on
         // any machine that isn't the build checkout.
+        //
+        // The root must be ABSOLUTE: a relative value would resolve against the
+        // Core's cwd, making the allowlist depend on launch context. (The env
+        // itself is trusted — whoever sets the Core's environment already
+        // controls its execution; the supervisor must point this at the
+        // installed, non-user-writable shell prefix.)
         if let Some(root) = std::env::var_os("THESHELL_ROOT") {
             let root = PathBuf::from(root);
-            for rel in [
-                "the-bar/bar.js",
-                "the-grid/grid.js",
-                "the-settings/settings.js",
-            ] {
-                if let Ok(real) = std::fs::canonicalize(root.join(rel)) {
-                    scripts.insert(real);
+            if root.is_absolute() {
+                for rel in [
+                    "the-bar/bar.js",
+                    "the-grid/grid.js",
+                    "the-settings/settings.js",
+                ] {
+                    if let Ok(real) = std::fs::canonicalize(root.join(rel)) {
+                        scripts.insert(real);
+                    }
                 }
+            } else {
+                tracing::warn!(
+                    "authz: THESHELL_ROOT is not absolute; ignoring it for the allowlist"
+                );
             }
         }
         // Honor the Core's component-path override for the grid: THESHELL_GRID

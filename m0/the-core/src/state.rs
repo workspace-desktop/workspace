@@ -299,8 +299,10 @@ pub struct TheCore {
     pub shutdown_fade_buffer: SolidColorBuffer,
     /// Boot splash: a "Workspace" wordmark centered on the first output while
     /// the session assembles; dismissed (fade-out) when the first layer surface
-    /// arrives (bar/wallpaper) or after a timeout. `None` = not yet dismissed.
-    pub boot_splash_dismissed: Option<std::time::Duration>,
+    /// arrives (bar/wallpaper) or after a timeout. `None` = not yet dismissed;
+    /// `Some((at, from_alpha))` — the fade-out starts from the alpha the
+    /// fade-in had actually reached (no brightness jump on fast startups).
+    pub boot_splash_dismissed: Option<(std::time::Duration, f32)>,
     /// Lazily rasterized wordmark (see overlay.rs; size in the tuple).
     pub boot_splash_buffer:
         Option<(smithay::backend::renderer::element::memory::MemoryRenderBuffer, (i32, i32))>,
@@ -410,6 +412,19 @@ impl TheCore {
         // Captured before `event_loop` is borrowed for the socket/bus sources; the
         // redraw Timer is armed through this from commit() and friends.
         let loop_handle = event_loop.handle();
+
+        // Boot-splash timeout backstop: a REAL timer — the alpha path only runs
+        // while frames render, so an idle session whose bar/wallpaper failed to
+        // start would otherwise show the wordmark forever.
+        if let Err(e) = loop_handle.insert_source(
+            smithay::reexports::calloop::timer::Timer::from_duration(Self::SPLASH_TIMEOUT),
+            |_, _, data| {
+                data.state.dismiss_boot_splash();
+                smithay::reexports::calloop::timer::TimeoutAction::Drop
+            },
+        ) {
+            tracing::warn!(error = %e, "boot splash: timeout backstop failed to arm");
+        }
 
         let compositor_state = CompositorState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
@@ -2101,33 +2116,38 @@ impl TheCore {
         Some(t * t) // ease-in: slow start, decisive finish
     }
 
+    const SPLASH_MAX_ALPHA: f32 = 0.85;
+
+    fn boot_splash_fade_in_alpha(&self) -> f32 {
+        Self::SPLASH_MAX_ALPHA * (self.start_time.elapsed().as_secs_f32() / 0.3).min(1.0)
+    }
+
     /// Dismiss the boot splash (first layer surface arrived — the desktop is
-    /// assembling); begins its fade-out. Idempotent.
+    /// assembling); begins its fade-out FROM the alpha the fade-in reached, so
+    /// a fast startup doesn't flash brighter before fading. Idempotent.
     pub fn dismiss_boot_splash(&mut self) {
         if self.boot_splash_dismissed.is_none() {
-            self.boot_splash_dismissed = Some(self.start_time.elapsed());
+            self.boot_splash_dismissed =
+                Some((self.start_time.elapsed(), self.boot_splash_fade_in_alpha()));
             self.queue_redraw();
         }
     }
 
     /// The splash wordmark's current alpha, `None` once fully faded out.
-    /// Auto-dismisses after [`Self::SPLASH_TIMEOUT`] so a broken component can
-    /// never leave the wordmark on screen forever.
+    /// The timeout backstop is a real timer (armed in `new()`) — this method
+    /// only runs while rendering, and an idle session with a failed
+    /// bar/wallpaper would otherwise never re-evaluate it.
     pub fn boot_splash_alpha(&mut self) -> Option<f32> {
         let now = self.start_time.elapsed();
-        if self.boot_splash_dismissed.is_none() && now > Self::SPLASH_TIMEOUT {
-            self.boot_splash_dismissed = Some(now);
-        }
-        const MAX: f32 = 0.85;
         match self.boot_splash_dismissed {
             // Quick fade-in (300ms) then steady.
-            None => Some(MAX * (now.as_secs_f32() / 0.3).min(1.0)),
-            Some(at) => {
+            None => Some(self.boot_splash_fade_in_alpha()),
+            Some((at, from)) => {
                 let t = now.saturating_sub(at).as_secs_f32() / Self::SPLASH_FADE.as_secs_f32();
                 if t >= 1.0 {
                     None
                 } else {
-                    Some(MAX * (1.0 - t) * (1.0 - t)) // ease-out fade
+                    Some(from * (1.0 - t) * (1.0 - t)) // ease-out fade
                 }
             }
         }
@@ -2135,13 +2155,15 @@ impl TheCore {
 
     /// Whether a splash/exit animation needs continued repaints.
     pub fn session_anim_active(&self) -> bool {
-        if self.shutdown_fade_started.is_some() {
-            return true;
+        // Only while the fade is actually progressing — once complete the loop
+        // is stopping and extra queued frames are waste.
+        if let Some(started) = self.shutdown_fade_started {
+            return self.start_time.elapsed().saturating_sub(started) < Self::SHUTDOWN_FADE;
         }
         match self.boot_splash_dismissed {
             // Fade-in phase.
             None => self.start_time.elapsed().as_secs_f32() < 0.35,
-            Some(at) => self.start_time.elapsed().saturating_sub(at) < Self::SPLASH_FADE,
+            Some((at, _)) => self.start_time.elapsed().saturating_sub(at) < Self::SPLASH_FADE,
         }
     }
 

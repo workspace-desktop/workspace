@@ -276,6 +276,7 @@ function buildBar(cfg0) {
         // re-slide). The exclusive zone is set from the start, so windows never
         // reflow during the slide — the bar just glides into its reserved band.
         // (Layer-shell margins may be negative: that's what puts it offscreen.)
+        let _slideTick = 0; // live while the login slide runs; a config edit cancels it
         if (!_slidIn.has(barCfg.id)) {
             _slidIn.add(barCfg.id);
             const EDGE = {
@@ -290,7 +291,7 @@ function buildBar(cfg0) {
             const SLIDE_MS = 380;
             let start = null;
             LayerShell.set_margin(win, EDGE[edge], -travel + finalMargin);
-            win.add_tick_callback((_w, clock) => {
+            _slideTick = win.add_tick_callback((_w, clock) => {
                 const now = clock.get_frame_time() / 1000;
                 if (start === null) start = now;
                 const t = Math.min(1, (now - start) / SLIDE_MS);
@@ -298,6 +299,7 @@ function buildBar(cfg0) {
                 LayerShell.set_margin(win, EDGE[edge], Math.round(-travel * (1 - ease) + finalMargin));
                 if (t >= 1) {
                     LayerShell.set_margin(win, EDGE[edge], finalMargin);
+                    _slideTick = 0;
                     return GLib.SOURCE_REMOVE;
                 }
                 return GLib.SOURCE_CONTINUE;
@@ -321,6 +323,13 @@ function buildBar(cfg0) {
         let inbarSync = () => {};
         let editorRefresh = () => {};
         function reconcileSurface(cfg) {
+            // A live edit supersedes the login slide: cancel it so the animation
+            // can't keep writing stale margins to a possibly-changed edge while
+            // updateLayerShell applies the new surface.
+            if (_slideTick) {
+                win.remove_tick_callback(_slideTick);
+                _slideTick = 0;
+            }
             // Orientation follows the edge (top/bottom = horizontal); derive it without
             // the full surface update so spacers re-apply even on an early-return.
             const horiz0 = cfg.edge === 'top' || cfg.edge === 'bottom';
