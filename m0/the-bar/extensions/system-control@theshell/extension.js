@@ -113,10 +113,9 @@ function buildHeader(ctx, life) {
     title.add_css_class('heading');
     row.append(title);
 
-    // Screenshot — opens the-shot (screen/window/region UI). the-shot is a unique
-    // GApplication, so a plain spawn shows or toggles the resident instance; the
-    // wrapper script resolves via THESHELL_ROOT (the supervisor exports it) with an
-    // in-tree fallback.
+    // Settings — opens the-settings (unique GApplication: a plain spawn shows or
+    // raises the resident instance). The wrapper script resolves via THESHELL_ROOT
+    // (the supervisor exports it) with an in-tree fallback.
     const settingsBtn = new Gtk.Button({ icon_name: 'emblem-system-symbolic', has_frame: false });
     settingsBtn.set_tooltip_text('Settings');
     settingsBtn.update_property([Gtk.AccessibleProperty.LABEL], ['Settings']);
@@ -167,11 +166,6 @@ function buildHeader(ctx, life) {
     });
     row.append(shot);
 
-    const settings = new Gtk.Button({ icon_name: 'emblem-system-symbolic', has_frame: false });
-    settings.set_tooltip_text('Settings — coming soon');
-    settings.set_sensitive(false);
-    settings.update_property([Gtk.AccessibleProperty.LABEL], ['Settings (coming soon)']);
-    row.append(settings);
 
     // Power menu — Exit Workspace (Core1.Quit) plus real power actions through logind
     // (Suspend / Reboot / Power Off). Destructive entries confirm on the FULL-SCREEN
