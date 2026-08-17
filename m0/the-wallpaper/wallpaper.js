@@ -13,6 +13,8 @@ import Gdk from 'gi://Gdk?version=4.0';
 import GdkPixbuf from 'gi://GdkPixbuf';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import GObject from 'gi://GObject';
+import Graphene from 'gi://Graphene';
 import { installUserTheme } from '../the-theme/theme.js';
 
 let _themeMonitor = null; // keeps the theme file watch alive
@@ -429,6 +431,70 @@ function safeBuildOne(wp, theme, mode, monitor, connector, ws) {
     }
 }
 
+// A one-child bin that can render its child scaled about the center — the
+// login entry animation (a tasteful zoom-settle) without any compositor
+// support: we scale the child in our own snapshot. Scale 1.0 = passthrough.
+const ZoomBin = GObject.registerClass(
+    class ZoomBin extends Gtk.Widget {
+        _init(child) {
+            super._init({ hexpand: true, vexpand: true, overflow: Gtk.Overflow.HIDDEN });
+            this.set_layout_manager(new Gtk.BinLayout());
+            this._scale = 1.0;
+            if (child) child.set_parent(this);
+        }
+
+        setScale(s) {
+            if (this._scale === s) return;
+            this._scale = s;
+            this.queue_draw();
+        }
+
+        vfunc_snapshot(snapshot) {
+            const s = this._scale;
+            if (s === 1.0) {
+                super.vfunc_snapshot(snapshot);
+                return;
+            }
+            const w = this.get_width();
+            const h = this.get_height();
+            snapshot.save();
+            snapshot.translate(new Graphene.Point({ x: (w * (1 - s)) / 2, y: (h * (1 - s)) / 2 }));
+            snapshot.scale(s, s);
+            super.vfunc_snapshot(snapshot);
+            snapshot.restore();
+        }
+
+        vfunc_dispose() {
+            let child = this.get_first_child();
+            while (child) {
+                const next = child.get_next_sibling();
+                child.unparent();
+                child = next;
+            }
+            super.vfunc_dispose();
+        }
+    });
+
+// The login entry: the wallpaper appears with a gentle zoom-settle (1.05 → 1)
+// and fade (0 → 1) over ~750ms, eased. Driven by the frame clock (a tick
+// callback), so it's smooth and stops costing anything once settled.
+const ENTRY_MS = 750;
+const ENTRY_ZOOM = 1.05;
+function animateEntry(zoomBin) {
+    zoomBin.set_opacity(0);
+    zoomBin.setScale(ENTRY_ZOOM);
+    let start = null;
+    zoomBin.add_tick_callback((_w, clock) => {
+        const now = clock.get_frame_time() / 1000; // ms
+        if (start === null) start = now;
+        const t = Math.min(1, (now - start) / ENTRY_MS);
+        const ease = 1 - (1 - t) ** 3; // ease-out cubic
+        zoomBin.set_opacity(ease);
+        zoomBin.setScale(ENTRY_ZOOM - (ENTRY_ZOOM - 1) * ease);
+        return t < 1 ? GLib.SOURCE_CONTINUE : GLib.SOURCE_REMOVE;
+    });
+}
+
 function buildOne(wp, theme, mode, monitor, connector, ws) {
     const win = new Gtk.ApplicationWindow({ application: app });
     LayerShell.init_for_window(win);
@@ -452,13 +518,23 @@ function buildOne(wp, theme, mode, monitor, connector, ws) {
 
     let curContent = null;
     let curKey = null;
+    let firstBuild = true;
     // Swap this monitor's wallpaper to workspace `wsIdx`, unless it resolves to the same
     // wallpaper (then keep the current widget so a running slideshow isn't restarted).
     const applyWorkspace = (wsIdx) => {
         const key = contentKey(wp, theme, connector, wsIdx);
         if (key === curKey) return;
         curKey = key;
-        const next = makeContent(wp, theme, mode, connector, wsIdx);
+        let next = makeContent(wp, theme, mode, connector, wsIdx);
+        // Login entry: the FIRST wallpaper zoom-settles + fades in. Workspace
+        // swaps keep the plain overlay crossfade (a zoom per switch would tire).
+        if (next && firstBuild) {
+            const bin = new ZoomBin(next);
+            if (next._slideTimer) bin._slideTimer = next._slideTimer; // teardown path reads it here
+            animateEntry(bin);
+            next = bin;
+        }
+        firstBuild = false;
         if (next) overlay.add_overlay(next); // on top, BEFORE removing the old → no flash
         if (curContent) {
             if (curContent._slideTimer) GLib.source_remove(curContent._slideTimer);

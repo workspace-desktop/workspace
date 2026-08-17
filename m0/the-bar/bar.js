@@ -157,6 +157,10 @@ function applyBarRadius(widget, radius) {
     widget.add_css_class(`bar-radius-${r}`);
 }
 
+// Bars that already played their login slide-in (per id, this process run) —
+// live reconcile rebuilds must not replay it.
+const _slidIn = new Set();
+
 // Build ONE bar: its layer-shell window, slot boxes, extension host, resize
 // handle, popup editor and in-bar chrome — everything closured per instance, so
 // bars are fully independent (each mounts its own extension instances).
@@ -264,6 +268,41 @@ function buildBar(cfg0) {
         // tears down the surface and drops the WHOLE bar process's Wayland connection
         // (every bar shares it), and hiding the content only leaves stale pixels behind.
         win.present();
+
+        // Login entry: the bar slides in from ITS edge (a top bar from above, a
+        // dock from its side) — ~380ms ease-out on the layer-shell margin, from
+        // -(thickness) to the configured margin. Only on the bar's FIRST build
+        // this process run (config edits reconcile in place and must not
+        // re-slide). The exclusive zone is set from the start, so windows never
+        // reflow during the slide — the bar just glides into its reserved band.
+        // (Layer-shell margins may be negative: that's what puts it offscreen.)
+        if (!_slidIn.has(barCfg.id)) {
+            _slidIn.add(barCfg.id);
+            const EDGE = {
+                top: LayerShell.Edge.TOP,
+                bottom: LayerShell.Edge.BOTTOM,
+                left: LayerShell.Edge.LEFT,
+                right: LayerShell.Edge.RIGHT,
+            };
+            const edge = barCfg.edge || 'top';
+            const finalMargin = derived.margins?.[edge] || 0;
+            const travel = (barCfg.size || 32) + finalMargin + 8;
+            const SLIDE_MS = 380;
+            let start = null;
+            LayerShell.set_margin(win, EDGE[edge], -travel + finalMargin);
+            win.add_tick_callback((_w, clock) => {
+                const now = clock.get_frame_time() / 1000;
+                if (start === null) start = now;
+                const t = Math.min(1, (now - start) / SLIDE_MS);
+                const ease = 1 - (1 - t) ** 3;
+                LayerShell.set_margin(win, EDGE[edge], Math.round(-travel * (1 - ease) + finalMargin));
+                if (t >= 1) {
+                    LayerShell.set_margin(win, EDGE[edge], finalMargin);
+                    return GLib.SOURCE_REMOVE;
+                }
+                return GLib.SOURCE_CONTINUE;
+            });
+        }
 
         // Re-apply the bar's surface (edge / size / mode / layer / margins) to the LIVE
         // window without rebuilding it — so editing stays instant and the editor popover

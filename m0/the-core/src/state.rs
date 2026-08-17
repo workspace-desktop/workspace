@@ -292,6 +292,19 @@ pub struct TheCore {
     /// (fires [`Self::revert_pending_outputs`]). At most one outstanding.
     pub display_revert_timer: Option<smithay::reexports::calloop::RegistrationToken>,
 
+    /// Session-exit fade: set (to the start instant, as start_time elapsed) by
+    /// `Core1.Quit`; the scene fades to black over ~320ms, THEN the loop stops.
+    pub shutdown_fade_started: Option<std::time::Duration>,
+    /// The full-desktop black rect the fade renders (resized to the outputs bbox).
+    pub shutdown_fade_buffer: SolidColorBuffer,
+    /// Boot splash: a "Workspace" wordmark centered on the first output while
+    /// the session assembles; dismissed (fade-out) when the first layer surface
+    /// arrives (bar/wallpaper) or after a timeout. `None` = not yet dismissed.
+    pub boot_splash_dismissed: Option<std::time::Duration>,
+    /// Lazily rasterized wordmark (see overlay.rs; size in the tuple).
+    pub boot_splash_buffer:
+        Option<(smithay::backend::renderer::element::memory::MemoryRenderBuffer, (i32, i32))>,
+
     /// Whether the current prompt lifecycle has ever held the modal role. Distinguishes a
     /// prompt that is still IN-FLIGHT (spawned, not yet claimed — a second confirm must be
     /// refused to avoid the async-claim race) from one that already claimed and RELEASED
@@ -521,6 +534,10 @@ impl TheCore {
             portal_guard: RespawnGuard::default(),
             displays: crate::displays::DisplayState::new(),
             display_revert_timer: None,
+            shutdown_fade_started: None,
+            shutdown_fade_buffer: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 1.0]),
+            boot_splash_dismissed: None,
+            boot_splash_buffer: None,
             grid_guard: RespawnGuard::default(),
             last_shot_spawn: None,
             socket_name,
@@ -638,11 +655,11 @@ impl TheCore {
                             data.state.move_window_by_id(id, ws as usize)
                         }
                         DbusCmd::Quit => {
-                            // Marshal only: flag the request and stop the loop. run() reads the
-                            // flag after the loop returns and exits with the shutdown code.
+                            // Fade the scene to black first (a session shouldn't
+                            // vanish mid-frame); the fade's completion — or its
+                            // safety timer — stops the loop with the shutdown flag.
                             tracing::info!("shutdown requested via Core1.Quit");
-                            data.state.shutdown_requested = true;
-                            data.state.loop_signal.stop();
+                            data.state.start_shutdown_fade();
                         }
                     }
                 }
@@ -2036,6 +2053,98 @@ impl TheCore {
     /// [`Timer`] that asks the nested winit window to redraw once. When nothing is
     /// queued the backend idles (this is what kills the old busy-loop). A no-op
     /// before the winit backend is up (probe/tests).
+    /// Begin the session-exit fade (idempotent). The scene fades to black over
+    /// [`Self::SHUTDOWN_FADE`]; completion (checked in the render path via
+    /// [`Self::shutdown_fade_alpha`]) stops the loop. A safety timer also stops
+    /// it ~2× later, so a session with no repainting output still exits.
+    pub fn start_shutdown_fade(&mut self) {
+        if self.shutdown_fade_started.is_some() {
+            return;
+        }
+        self.shutdown_fade_started = Some(self.start_time.elapsed());
+        let timer = smithay::reexports::calloop::timer::Timer::from_duration(
+            Self::SHUTDOWN_FADE * 2,
+        );
+        if let Err(e) = self.loop_handle.insert_source(timer, |_, _, data| {
+            data.state.finish_shutdown();
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        }) {
+            // No safety timer: exit immediately rather than risk hanging the logout.
+            tracing::warn!(error = %e, "shutdown fade: no safety timer; exiting now");
+            self.finish_shutdown();
+            return;
+        }
+        self.queue_redraw();
+    }
+
+    const SHUTDOWN_FADE: std::time::Duration = std::time::Duration::from_millis(320);
+    const SPLASH_FADE: std::time::Duration = std::time::Duration::from_millis(420);
+    const SPLASH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn finish_shutdown(&mut self) {
+        if !self.shutdown_requested {
+            self.shutdown_requested = true;
+            self.loop_signal.stop();
+        }
+    }
+
+    /// The current exit-fade alpha (0..1), or `None` when no fade is running.
+    /// Reaching 1.0 finishes the shutdown (the last black frame is on screen).
+    pub fn shutdown_fade_alpha(&mut self) -> Option<f32> {
+        let started = self.shutdown_fade_started?;
+        let t = (self.start_time.elapsed().saturating_sub(started)).as_secs_f32()
+            / Self::SHUTDOWN_FADE.as_secs_f32();
+        if t >= 1.0 {
+            self.finish_shutdown();
+            return Some(1.0);
+        }
+        Some(t * t) // ease-in: slow start, decisive finish
+    }
+
+    /// Dismiss the boot splash (first layer surface arrived — the desktop is
+    /// assembling); begins its fade-out. Idempotent.
+    pub fn dismiss_boot_splash(&mut self) {
+        if self.boot_splash_dismissed.is_none() {
+            self.boot_splash_dismissed = Some(self.start_time.elapsed());
+            self.queue_redraw();
+        }
+    }
+
+    /// The splash wordmark's current alpha, `None` once fully faded out.
+    /// Auto-dismisses after [`Self::SPLASH_TIMEOUT`] so a broken component can
+    /// never leave the wordmark on screen forever.
+    pub fn boot_splash_alpha(&mut self) -> Option<f32> {
+        let now = self.start_time.elapsed();
+        if self.boot_splash_dismissed.is_none() && now > Self::SPLASH_TIMEOUT {
+            self.boot_splash_dismissed = Some(now);
+        }
+        const MAX: f32 = 0.85;
+        match self.boot_splash_dismissed {
+            // Quick fade-in (300ms) then steady.
+            None => Some(MAX * (now.as_secs_f32() / 0.3).min(1.0)),
+            Some(at) => {
+                let t = now.saturating_sub(at).as_secs_f32() / Self::SPLASH_FADE.as_secs_f32();
+                if t >= 1.0 {
+                    None
+                } else {
+                    Some(MAX * (1.0 - t) * (1.0 - t)) // ease-out fade
+                }
+            }
+        }
+    }
+
+    /// Whether a splash/exit animation needs continued repaints.
+    pub fn session_anim_active(&self) -> bool {
+        if self.shutdown_fade_started.is_some() {
+            return true;
+        }
+        match self.boot_splash_dismissed {
+            // Fade-in phase.
+            None => self.start_time.elapsed().as_secs_f32() < 0.35,
+            Some(at) => self.start_time.elapsed().saturating_sub(at) < Self::SPLASH_FADE,
+        }
+    }
+
     pub fn queue_redraw(&mut self) {
         // Either backend can take a redraw: winit asks its nested window to repaint; the
         // TTY backend renders its DRM surfaces. No backend (bus-probe / tests) → no-op.

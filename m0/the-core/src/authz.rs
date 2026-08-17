@@ -62,6 +62,23 @@ fn allowlist() -> &'static Allowlist {
                 scripts.insert(real);
             }
         }
+        // RUNTIME component root: on a packaged/copied install the compile-time
+        // paths above don't exist — the components live under THESHELL_ROOT
+        // (exported by the supervisor/session script). Without this, every
+        // privileged bus call from the bar/grid/settings fails AccessDenied on
+        // any machine that isn't the build checkout.
+        if let Some(root) = std::env::var_os("THESHELL_ROOT") {
+            let root = PathBuf::from(root);
+            for rel in [
+                "the-bar/bar.js",
+                "the-grid/grid.js",
+                "the-settings/settings.js",
+            ] {
+                if let Ok(real) = std::fs::canonicalize(root.join(rel)) {
+                    scripts.insert(real);
+                }
+            }
+        }
         // Honor the Core's component-path override for the grid: THESHELL_GRID
         // points at the run script (see state.rs), and by the run-*.sh
         // convention the gjs module sits next to the REAL runner (the script
