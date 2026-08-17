@@ -31,6 +31,8 @@ pub struct PerfStats {
     hud_stamp: Option<Instant>,
     /// Which backend runs the session ("winit" / "drm"), for GetStats.
     pub backend: &'static str,
+    /// True while the 500 ms HUD-refresh redraw timer is registered.
+    pub hud_timer_armed: bool,
 }
 
 impl PerfStats {
@@ -43,6 +45,7 @@ impl PerfStats {
             hud_cache: None,
             hud_stamp: None,
             backend: "unknown",
+            hud_timer_armed: false,
         }
     }
 

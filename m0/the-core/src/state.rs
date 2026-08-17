@@ -626,6 +626,7 @@ impl TheCore {
                             if !enabled {
                                 data.state.perf.hud_cache = None;
                             }
+                            data.state.arm_hud_timer();
                             data.state.queue_redraw();
                         }
                         DbusCmd::OpenScreenshotUI => data.state.spawn_shot_ui(),
@@ -2195,6 +2196,33 @@ impl TheCore {
             // Fade-in phase.
             None => self.start_time.elapsed().as_secs_f32() < 0.35,
             Some((at, _)) => self.start_time.elapsed().saturating_sub(at) < Self::SPLASH_FADE,
+        }
+    }
+
+
+    /// While the perf HUD is on, a 500 ms repeating redraw keeps it LIVE — an
+    /// idle (demand-rendered) session would otherwise freeze the numbers at
+    /// their last value. Self-terminating: the timer drops itself the moment
+    /// the HUD is switched off. No-op if already armed.
+    pub fn arm_hud_timer(&mut self) {
+        if !self.perf.hud || self.perf.hud_timer_armed {
+            return;
+        }
+        let timer = smithay::reexports::calloop::timer::Timer::from_duration(
+            std::time::Duration::from_millis(500),
+        );
+        match self.loop_handle.insert_source(timer, |_, _, data| {
+            if !data.state.perf.hud {
+                data.state.perf.hud_timer_armed = false;
+                return smithay::reexports::calloop::timer::TimeoutAction::Drop;
+            }
+            data.state.queue_redraw();
+            smithay::reexports::calloop::timer::TimeoutAction::ToDuration(
+                std::time::Duration::from_millis(500),
+            )
+        }) {
+            Ok(_) => self.perf.hud_timer_armed = true,
+            Err(e) => tracing::warn!(error = ?e, "perf: HUD refresh timer failed to arm"),
         }
     }
 

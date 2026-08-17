@@ -310,7 +310,12 @@ export function enable(ctx) {
         pop.popup();
         search.grab_focus();
     });
-    ctx.onCleanup(() => pop.unparent());
+    ctx.onCleanup(() => {
+        // Popdown BEFORE unparenting: tearing a mapped popover out of the
+        // widget tree mid-display is undefined-behavior territory in GTK4.
+        pop.popdown();
+        pop.unparent();
+    });
 
     return {
         widget: btn,

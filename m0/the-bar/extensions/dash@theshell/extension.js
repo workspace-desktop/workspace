@@ -76,11 +76,29 @@ export function enable(ctx) {
 
     // Recent files, newest first: { uri, name, mime, exists }
     const recentFiles = () => {
+        // Per-item guards: one malformed recent entry must not empty every
+        // lens. get_modified() returns a GLib.DateTime in GTK4 — compare unix
+        // seconds, not wrapper objects (object subtraction is NaN). Private
+        // entries are the registering app's business, not the shell-wide Dash.
+        const ts = (it) => {
+            try {
+                const m = it.get_modified();
+                return typeof m === 'number' ? m : (m?.to_unix?.() ?? 0);
+            } catch (e) {
+                return 0;
+            }
+        };
         try {
             return Gtk.RecentManager.get_default()
                 .get_items()
-                .filter((it) => it.exists())
-                .sort((a, b) => b.get_modified() - a.get_modified())
+                .filter((it) => {
+                    try {
+                        return it.exists() && !it.get_private_hint();
+                    } catch (e) {
+                        return false;
+                    }
+                })
+                .sort((a, b) => ts(b) - ts(a))
                 .map((it) => ({
                     uri: it.get_uri(),
                     name: it.get_display_name() || it.get_short_name(),
@@ -306,7 +324,12 @@ export function enable(ctx) {
         pop.popup();
         search.grab_focus();
     });
-    ctx.onCleanup(() => pop.unparent());
+    ctx.onCleanup(() => {
+        // Popdown BEFORE unparenting: tearing a mapped popover out of the
+        // widget tree mid-display is undefined-behavior territory in GTK4.
+        pop.popdown();
+        pop.unparent();
+    });
 
     return {
         widget: btn,

@@ -318,12 +318,14 @@ impl TheCore {
         let dy = pos.y - geo.loc.y as f64;
 
         if self.hot_corner_inside {
-            if dx > REARM || dy > REARM {
+            // Negative = the pointer is on another output entirely; that
+            // re-arms too (and must never TRIGGER, below).
+            if dx > REARM || dy > REARM || dx < 0.0 || dy < 0.0 {
                 self.hot_corner_inside = false;
             }
             return;
         }
-        if dx <= TRIGGER && dy <= TRIGGER {
+        if (0.0..=TRIGGER).contains(&dx) && (0.0..=TRIGGER).contains(&dy) {
             self.hot_corner_inside = true;
             // The system modal owns ALL input while up — no stage flips under it.
             if self.modal.as_ref().is_some_and(|s| s.alive()) {
@@ -351,6 +353,9 @@ impl TheCore {
         // A live move/resize drag cannot meaningfully continue into (or out of) the
         // shrunken scene — end it cleanly first, same as a workspace switch does.
         self.cancel_pointer_grab();
+        // Residual wheel travel from the last visit must not fire an instant
+        // switch on the next one.
+        self.overview_scroll_accum = 0.0;
         // Mirror an in-flight animation instead of restarting its clock: reversing
         // mid-zoom must continue from the CURRENT frame, not snap to the far end and
         // animate back. (Mirrored in raw-progress space; the easing asymmetry across
@@ -1183,6 +1188,12 @@ where
         Kind::Unspecified,
     )));
 
+
+    // The perf HUD stays visible through the overview (that's when you're
+    // usually measuring) — front-most, same builder as the chrome path.
+    if let Some(e) = crate::overlay::hud_render_element(state, renderer) {
+        out.insert(0, OverviewElement::Text(e));
+    }
     out
 }
 

@@ -151,6 +151,10 @@ pub struct SurfaceData {
     /// Consecutive watchdog recoveries with no real flip event in between. At
     /// [`VBLANKLESS_AFTER`] the surface flips to vblank-less pacing.
     pub watchdog_streak: u32,
+    /// Consecutive REAL vblank events while in vblank-less mode — the exit
+    /// threshold mirrors the entry one, so intermittent event delivery can't
+    /// flap the surface between pacing modes every frame.
+    pub vblank_streak: u32,
     /// True on hardware whose flip events never arrive (VirtualBox/vmwgfx):
     /// instead of waiting out the 170 ms watchdog per frame (~6 fps), the
     /// surface self-paces — a ~16 ms timer synthesizes the flip completion.
@@ -182,6 +186,7 @@ pub fn init_udev(
     data: &mut CalloopData,
 ) -> Result<(), Box<dyn std::error::Error>> {
     data.state.perf.backend = "drm";
+    data.state.arm_hud_timer();
     let (session, session_notifier) = LibSeatSession::new()?;
     let seat_name = session.seat();
     tracing::info!(seat = %seat_name, "udev: acquired libseat session");
@@ -809,6 +814,7 @@ fn create_connector_surface(
             frame_gen: 0,
             watchdog: None,
             watchdog_streak: 0,
+            vblank_streak: 0,
             vblankless: false,
             global,
         },
@@ -1244,6 +1250,7 @@ fn paint_surface(
                             // — this fires once per frame by design.
                             let _ = surface.compositor.frame_submitted();
                             surface.pending = false;
+                            surface.vblank_streak = 0; // the real event didn't come
                         } else {
                             surface.watchdog_streak += 1;
                             if surface.watchdog_streak >= VBLANKLESS_AFTER {
@@ -1340,17 +1347,30 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
         let Some(surface) = backend.surfaces.get_mut(&crtc) else {
             return;
         };
-        if let Err(e) = surface.compositor.frame_submitted() {
-            tracing::warn!(error = %e, "udev: frame_submitted failed");
+        // Only submit if this flip wasn't already completed — in vblank-less
+        // mode the watchdog synthesizes the completion, and a LATE real vblank
+        // for the same flip must not double-submit (DrmCompositor expects
+        // exactly one frame_submitted per queued frame).
+        if surface.pending {
+            if let Err(e) = surface.compositor.frame_submitted() {
+                tracing::warn!(error = %e, "udev: frame_submitted failed");
+            }
+            surface.pending = false;
         }
-        surface.pending = false;
-        // A REAL flip event: events work on this hardware — leave (or never
-        // enter) vblank-less pacing.
-        if surface.vblankless {
-            tracing::info!("udev: flip events resumed — leaving vblank-less pacing");
-        }
-        surface.vblankless = false;
         surface.watchdog_streak = 0;
+        // Leaving vblank-less pacing mirrors the ENTRY threshold: several
+        // consecutive real events, not one — intermittent delivery must not
+        // flap the surface between pacing modes every frame.
+        if surface.vblankless {
+            surface.vblank_streak += 1;
+            if surface.vblank_streak >= VBLANKLESS_AFTER {
+                surface.vblankless = false;
+                surface.vblank_streak = 0;
+                tracing::info!("udev: flip events resumed — leaving vblank-less pacing");
+            }
+        } else {
+            surface.vblank_streak = 0;
+        }
         // The flip completed: the armed watchdog is moot — cancel it rather than let a
         // stale timer fire (and be slab-checked) once per healthy frame.
         if let Some(token) = surface.watchdog.take() {

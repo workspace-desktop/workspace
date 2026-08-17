@@ -989,12 +989,14 @@ export function enable(ctx) {
         // Do Not Disturb — event-driven from the notification daemon's shell
         // interface (Changed fires on every DND flip); one initial fetch.
         try {
-            const DndProxy = Gio.DBusProxy.makeProxyWrapper(`
+            // NOTE: enable() destructures only Gtk from ctx — Gio must come
+            // from ctx here or the whole block dies as a silent ReferenceError.
+            const DndProxy = ctx.Gio.DBusProxy.makeProxyWrapper(`
 <node><interface name="org.theshell.Notifications1">
   <method name="GetDnd"><arg type="b" direction="out" name="enabled"/></method>
   <signal name="Changed"/>
 </interface></node>`);
-            DndProxy(Gio.DBus.session, 'org.freedesktop.Notifications', '/org/freedesktop/Notifications',
+            DndProxy(ctx.Gio.DBus.session, 'org.freedesktop.Notifications', '/org/freedesktop/Notifications',
                 (p, err) => {
                     if (!life.alive() || err) return;
                     const syncDnd = () => p.GetDndRemote((result, e2) => {

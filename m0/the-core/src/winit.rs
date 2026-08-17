@@ -29,6 +29,7 @@ pub fn init_winit(
     let display_handle = &mut data.display_handle;
     let state = &mut data.state;
     state.perf.backend = "winit";
+    state.arm_hud_timer();
 
     // Nested window size: `THESHELL_WINIT_SIZE=WxH` (logical px) overrides the
     // 1280x800 default, so the shell can be exercised at real monitor resolutions
