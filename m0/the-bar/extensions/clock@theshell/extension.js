@@ -35,21 +35,18 @@ export function enable(ctx) {
             return GLib.SOURCE_CONTINUE;
         });
     } else {
-        // Align the tick to the minute so the label never lags a wall-clock
-        // minute, then tick every 60s.
-        const arm = () => {
-            const now = GLib.DateTime.new_now_local();
-            const wait = 60 - now.get_second();
-            ctx.timeoutAddSeconds(Math.max(1, wait), () => {
+        // A 1s heartbeat that re-renders only when the wall-clock MINUTE
+        // changes: unlike a fixed 60s timer this never drifts and survives
+        // DST jumps and manual clock changes (the check is a cheap compare).
+        let lastMinute = -1;
+        ctx.timeoutAddSeconds(1, () => {
+            const m = GLib.DateTime.new_now_local().get_minute();
+            if (m !== lastMinute) {
+                lastMinute = m;
                 render();
-                ctx.timeoutAddSeconds(60, () => {
-                    render();
-                    return GLib.SOURCE_CONTINUE;
-                });
-                return GLib.SOURCE_REMOVE;
-            });
-        };
-        arm();
+            }
+            return GLib.SOURCE_CONTINUE;
+        });
     }
 
     // --- calendar popover ---
@@ -72,15 +69,20 @@ export function enable(ctx) {
             todayBtn.add_css_class('flat');
             todayBtn.connect('clicked', () => {
                 const now = GLib.DateTime.new_now_local();
-                calendar.select_day(now);
+                calendar.set_date(now); // select_day is deprecated since 4.20
             });
             v.append(todayBtn);
             popover.set_child(v);
             popover.set_parent(button);
         }
+        if (popover.get_visible()) {
+            // Toggle: a second click on the clock dismisses.
+            popover.popdown();
+            return;
+        }
         const now = GLib.DateTime.new_now_local();
         headerDay.set_label(now.format('%A %e %B %Y').replace(/\s+/g, ' ').trim());
-        calendar.select_day(now); // re-center on today at every open
+        calendar.set_date(now); // re-center on today at every open
         popover.popup();
     };
     ctx.connect(button, 'clicked', openCalendar);

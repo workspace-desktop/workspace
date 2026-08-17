@@ -73,17 +73,20 @@ export function enable(ctx) {
     let proxy = null;
     const CELL_W = 34;
     const CELL_H = 22;
-    // The desk the mini-rects scale against: the bar's OWN monitor geometry
-    // (falls back to FHD until the widget is realized).
+    // The desk the mini-rects scale against: the bar's OWN monitor geometry,
+    // INCLUDING its global origin — Windows1 geometry is in global Space
+    // coordinates, so a secondary monitor's windows must be translated by the
+    // monitor's position before scaling. Falls back to FHD-at-origin until
+    // the widget is realized.
     const deskSize = () => {
         try {
             const surface = container.get_root()?.get_surface?.();
             const display = container.get_display();
             const monitor = surface ? display?.get_monitor_at_surface?.(surface) : null;
             const geo = monitor?.get_geometry?.();
-            if (geo?.width > 0) return { w: geo.width, h: geo.height };
+            if (geo?.width > 0) return { x: geo.x, y: geo.y, w: geo.width, h: geo.height };
         } catch (e) { /* not realized yet */ }
-        return { w: 1920, h: 1080 };
+        return { x: 0, y: 0, w: 1920, h: 1080 };
     };
     const syncPager = () => {
         cells.forEach((cell, i) => {
@@ -103,7 +106,12 @@ export function enable(ctx) {
                 cr.setSourceRGBA(1, 1, 1, i === active ? 0.9 : 0.45);
                 for (const win of windows) {
                     if (win.workspace !== i) continue;
-                    const [x, y, ww, wh] = win.geometry;
+                    const [gx, gy, ww, wh] = win.geometry;
+                    // Global → this-output-local; skip windows living on other outputs.
+                    const x = gx - desk.x;
+                    const y = gy - desk.y;
+                    const cx = x + ww / 2, cy = y + wh / 2;
+                    if (cx < 0 || cy < 0 || cx > desk.w || cy > desk.h) continue;
                     const sx = (x / desk.w) * w, sy = (y / desk.h) * h;
                     const sw = Math.max(2, (ww / desk.w) * w), sh = Math.max(2, (wh / desk.h) * h);
                     cr.rectangle(
