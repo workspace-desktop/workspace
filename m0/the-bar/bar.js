@@ -486,6 +486,12 @@ function installHandleCss() {
             '.bar-resize-handle:hover { background-color: rgba(120,140,255,0.7); }' +
             '.bar-insert-point { padding: 0 2px; min-width: 14px; min-height: 14px; font-size: 11px; color: rgba(120,140,255,0.8); background-color: rgba(120,140,255,0.10); border-radius: 4px; }' +
             '.bar-insert-point:hover { color: #ffffff; background-color: rgba(80,110,255,0.95); }' +
+            // Bars are layer-shell surfaces that NEVER hold keyboard focus, so
+            // GTK renders them permanently in :backdrop and dims every label and
+            // symbolic icon. A bar is not a background window — keep it at full
+            // contrast in backdrop.
+            '.bar-surface { color: @theme_fg_color; }' +
+            '.bar-surface:backdrop, .bar-surface:backdrop label, .bar-surface:backdrop image, .bar-surface:backdrop button { color: inherit; -gtk-icon-filter: none; opacity: 1; }' +
             // Bar chrome discipline: widgets' buttons/dropdowns must sit flat on
             // the surface, never as stock white pill buttons — quiet by default,
             // a soft wash on hover. (Themes restyle via the same classes.)

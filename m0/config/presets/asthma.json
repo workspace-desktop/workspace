@@ -58,5 +58,5 @@
       "theme": "auto"
     }
   },
-  "theme_css": ".bar-surface { background: rgba(42, 46, 50, 0.96); }\n"
+  "theme_css": ".bar-surface { background: rgba(42, 46, 50, 0.96); color: #eef0f2; }\n"
 }
