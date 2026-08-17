@@ -568,6 +568,8 @@ impl WlrLayerShellHandler for TheCore {
         // A remap on the same wl_surface (a fresh role after an earlier destroy)
         // is live again — stop legalizing its commits.
         self.dead_layer_surfaces.remove(&surface.wl_surface().id());
+        // New layer surfaces need their output's preferred fractional scale.
+        self.update_preferred_scales();
         // The first shell surface (bar/wallpaper) means the desktop is
         // assembling: fade the boot splash out under it.
         self.dismiss_boot_splash();

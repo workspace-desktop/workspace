@@ -522,7 +522,7 @@ pub fn chrome_elements(
         &app_ids,
         &mut state.text_renderer,
         &mut state.tab_chrome,
-        1.0,
+        oscale,
     ));
     // A throttled icon decode must be retried on a LATER frame — the loop is
     // demand-driven, so without arming a redraw the tab would keep its stale/absent
@@ -553,7 +553,7 @@ pub fn chrome_elements(
     overlays.extend(tab_bar_elements::<GlesRenderer>(
         &tab_bars,
         &mut state.tab_buffers,
-        1.0,
+        oscale,
     ));
     // The constraint tint sits closest to the window (added last = bottom of the
     // overlay stack), so tabs/labels stay on top.

@@ -397,6 +397,9 @@ pub struct LiveOutput {
     /// fallback footprint for overlap checks when a request omits the mode.
     /// (The first advertised mode is NOT necessarily the current one.)
     pub current_mode: Option<SavedMode>,
+    /// The output's CURRENT scale — the overlap footprint for a request that
+    /// omits `scale` (positions are logical, so footprints must be too).
+    pub scale: f64,
 }
 
 /// Validate an apply request against the live outputs. Returns the per-name
@@ -487,9 +490,11 @@ pub fn validate_apply(
         return Err("at least one output must be enabled and not a mirror".into());
     }
 
-    // No two enabled extending outputs may overlap. Sizes come from the
-    // requested (or current) mode with the orientation applied. Position is
-    // required for enabled non-mirror outputs when more than one extends.
+    // No two enabled extending outputs may overlap. Footprints are LOGICAL:
+    // the requested (or current) mode with the orientation applied, divided by
+    // the requested (or current) scale — positions live in logical space, so a
+    // 3840-wide panel at 200% occupies 1920, not 3840. Position is required
+    // for enabled non-mirror outputs when more than one extends.
     type Footprint<'a> = (&'a ApplyOutput, (i32, i32), (i32, i32));
     let extending: Vec<Footprint> = by_name
         .values()
@@ -504,6 +509,15 @@ pub fn validate_apply(
             if o.orientation.unwrap_or_default().swaps_dimensions() {
                 std::mem::swap(&mut w, &mut h);
             }
+            let scale = o
+                .scale
+                .or_else(|| live.iter().find(|l| l.name == o.name).map(|l| l.scale))
+                .filter(|s| *s > 0.0)
+                .unwrap_or(1.0);
+            let (w, h) = (
+                (w as f64 / scale).round() as i32,
+                (h as f64 / scale).round() as i32,
+            );
             (o, o.position.unwrap_or((0, 0)), (w, h))
         })
         .collect();
@@ -818,6 +832,7 @@ impl crate::state::TheCore {
             .outputs()
             .map(|output| LiveOutput {
                 name: output.name(),
+                scale: output.current_scale().fractional_scale(),
                 current_mode: output.current_mode().map(|m| SavedMode {
                     width: m.size.w,
                     height: m.size.h,
@@ -854,6 +869,12 @@ impl crate::state::TheCore {
             }
             live.push(LiveOutput {
                 name: name.clone(),
+                scale: self
+                    .displays
+                    .desired
+                    .get(name)
+                    .map(|c| c.scale)
+                    .unwrap_or(1.0),
                 current_mode: self.displays.desired.get(name).and_then(|c| c.mode),
                 modes: modes
                     .iter()
@@ -1150,6 +1171,7 @@ mod tests {
     fn live(name: &str, modes: &[(i32, i32, i32)]) -> LiveOutput {
         LiveOutput {
             name: name.into(),
+            scale: 1.0,
             current_mode: modes.first().map(|&(w, h, r)| SavedMode {
                 width: w,
                 height: h,
@@ -1286,6 +1308,31 @@ mod tests {
         // validation; apply_request skips the merge).
         let omitted = apply_json(r#"{"outputs":[{"name":"DP-1"}]}"#);
         assert!(validate_apply(&omitted, &outputs).is_ok());
+
+        // Overlap footprints are LOGICAL: two 4K panels at 200% side by side
+        // at logical x=1920 do NOT overlap (physical positions would).
+        let two4k = vec![
+            live("DP-1", &[(3840, 2160, 60000)]),
+            live("DP-2", &[(3840, 2160, 60000)]),
+        ];
+        let scaled_layout = apply_json(
+            r#"{"outputs":[
+                {"name":"DP-1","mode":{"width":3840,"height":2160,"refresh_mhz":60000},"position":[0,0],"scale":2.0},
+                {"name":"DP-2","mode":{"width":3840,"height":2160,"refresh_mhz":60000},"position":[1920,0],"scale":2.0}
+            ]}"#,
+        );
+        assert!(
+            validate_apply(&scaled_layout, &two4k).is_ok(),
+            "logical footprints at 200% must not be treated as overlapping"
+        );
+        // The same positions at 100% genuinely overlap.
+        let unscaled = apply_json(
+            r#"{"outputs":[
+                {"name":"DP-1","mode":{"width":3840,"height":2160,"refresh_mhz":60000},"position":[0,0]},
+                {"name":"DP-2","mode":{"width":3840,"height":2160,"refresh_mhz":60000},"position":[1920,0]}
+            ]}"#,
+        );
+        assert!(validate_apply(&unscaled, &two4k).is_err());
 
         let mut ds = DisplayState::default();
         ds.connected

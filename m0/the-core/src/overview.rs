@@ -1047,7 +1047,7 @@ where
         out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
             bg,
             Point::<i32, Logical>::from((px, py)).to_physical_precise_round(oscale),
-            1.0,
+            oscale,
             alpha,
             Kind::Unspecified,
         )));
@@ -1080,7 +1080,7 @@ where
         out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
             fbuf,
             dest.loc.to_physical_precise_round(oscale),
-            1.0,
+            oscale,
             alpha,
             Kind::Unspecified,
         )));
@@ -1098,7 +1098,7 @@ where
         out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
             buf,
             ring_rect.loc.to_physical_precise_round(oscale),
-            1.0,
+            oscale,
             alpha,
             Kind::Unspecified,
         )));
@@ -1136,7 +1136,7 @@ where
                 out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
                     buf,
                     dest.loc.to_physical_precise_round(oscale),
-                    1.0,
+                    oscale,
                     alpha,
                     Kind::Unspecified,
                 )));
@@ -1156,7 +1156,7 @@ where
                 out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
                     buf,
                     ring.loc.to_physical_precise_round(oscale),
-                    1.0,
+                    oscale,
                     alpha,
                     Kind::Unspecified,
                 )));
@@ -1189,7 +1189,7 @@ where
     out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
         bd,
         Point::<i32, Logical>::from((0, 0)).to_physical_precise_round(oscale),
-        1.0,
+        oscale,
         alpha,
         Kind::Unspecified,
     )));

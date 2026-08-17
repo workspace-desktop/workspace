@@ -44,10 +44,15 @@ function buildPanel(ctx) {
 
     // --- model helpers ---
     const logicalSize = (o) => {
+        // Logical = mode / scale (positions live in logical space) — a
+        // 3840-wide panel at 200% occupies 1920 in the layout, not 3840.
         const m = o.mode || { width: 1920, height: 1080 };
         const portrait = o.orientation === '90' || o.orientation === '270' ||
             o.orientation === 'flipped-90' || o.orientation === 'flipped-270';
-        return portrait ? { w: m.height, h: m.width } : { w: m.width, h: m.height };
+        const sc = o.scale > 0 ? o.scale : 1.0;
+        const w = Math.round((portrait ? m.height : m.width) / sc);
+        const h = Math.round((portrait ? m.width : m.height) / sc);
+        return { w, h };
     };
     const toWorking = (st) => st.outputs.map((o) => ({
         name: o.name,

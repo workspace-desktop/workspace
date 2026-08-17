@@ -97,7 +97,11 @@ impl TheCore {
                 tracing::warn!("bus-emit thread gone; dropped Windows1.FocusChanged");
             }
         }
-    }
+            // Windows move outputs through commits (map, tiling, drags): keep
+        // each surface's preferred fractional scale current. Dedup'd sends —
+        // smithay only emits on an actual change, so this is cheap.
+        self.update_preferred_scales();
+}
 
     /// Find a window by bus id: in the Space (active workspace) or any stash.
     /// Returns the window and the workspace it lives on.
