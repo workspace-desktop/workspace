@@ -25,13 +25,17 @@ export function enable(ctx) {
         return GLib.SOURCE_CONTINUE;
     });
 
-    // Left click: open a popover.
+    // Left click: open a popover (ONE reusable popover — a new one per click
+    // would pile up as hidden children of the button).
+    let popover = null;
     ctx.connect(button, 'clicked', () => {
-        const pop = new Gtk.Popover();
-        pop.add_css_class('theshell-menu');
-        pop.set_child(new Gtk.Label({ label: `You are on workspace ${ctx.currentWorkspace() + 1}` }));
-        pop.set_parent(button);
-        pop.popup();
+        if (!popover) {
+            popover = new Gtk.Popover();
+            popover.add_css_class('theshell-menu');
+            popover.set_parent(button);
+        }
+        popover.set_child(new Gtk.Label({ label: `You are on workspace ${ctx.currentWorkspace() + 1}` }));
+        popover.popup();
     });
 
     return {

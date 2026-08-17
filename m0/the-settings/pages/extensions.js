@@ -7,7 +7,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import { page, group, row, dim, readFile, readConfig, runCmd, addRow, ROOT } from '../lib/widgets.js';
+import { page, group, row, dim, readFile, readConfig, writeConfigPatch, runCmd, addRow, ROOT } from '../lib/widgets.js';
 
 const USER_DIR = GLib.build_filenamev([GLib.get_user_data_dir(), 'theshell', 'bar', 'extensions']);
 const BUILTIN_DIR = GLib.build_filenamev([ROOT, 'the-bar', 'extensions']);
@@ -17,7 +17,10 @@ const TEMPLATE_DIR = GLib.build_filenamev([ROOT, 'the-bar', 'extension-template'
 
 function copyRecursive(srcPath, destPath) {
     const src = Gio.File.new_for_path(srcPath);
-    const info = src.query_info('standard::type', Gio.FileQueryInfoFlags.NONE, null);
+    const info = src.query_info('standard::type', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+    // Symlinks are never copied: an extension package must be self-contained
+    // (and a link could smuggle content from — or later into — anywhere).
+    if (info.get_file_type() === Gio.FileType.SYMBOLIC_LINK) return;
     if (info.get_file_type() === Gio.FileType.DIRECTORY) {
         GLib.mkdir_with_parents(destPath, 0o755);
         let en = null;
@@ -39,7 +42,9 @@ function copyRecursive(srcPath, destPath) {
 
 function deleteRecursive(path) {
     const f = Gio.File.new_for_path(path);
-    const info = f.query_info('standard::type', Gio.FileQueryInfoFlags.NONE, null);
+    // NOFOLLOW: a symlinked directory must be deleted AS A LINK — following it
+    // would recursively destroy the link's target.
+    const info = f.query_info('standard::type', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
     if (info.get_file_type() === Gio.FileType.DIRECTORY) {
         let en = null;
         try {
@@ -55,10 +60,20 @@ function deleteRecursive(path) {
     f.delete(null);
 }
 
+// A uuid becomes a DIRECTORY NAME under the user root — reject anything
+// path-like before it can aim an install/delete at a parent directory.
+function safeUuid(uuid) {
+    return typeof uuid === 'string' &&
+        /^[A-Za-z0-9][A-Za-z0-9._@-]*$/.test(uuid) &&
+        !uuid.includes('..');
+}
+
 function readManifest(dir) {
     try {
         const m = JSON.parse(readFile(GLib.build_filenamev([dir, 'metadata.json'])));
-        return m && typeof m === 'object' && typeof m.uuid === 'string' ? m : null;
+        if (!m || typeof m !== 'object' || !safeUuid(m.uuid)) return null;
+        if (m.name !== undefined && typeof m.name !== 'string') m.name = String(m.name);
+        return m;
     } catch (e) {
         return null;
     }
@@ -120,9 +135,12 @@ function scaffold(name) {
     for (const f of ['metadata.json', 'extension.js']) {
         const src = readFile(GLib.build_filenamev([TEMPLATE_DIR, f]));
         if (src === null) throw new Error(`Template missing (${TEMPLATE_DIR}/${f}).`);
+        // metadata.json needs a JSON-safe name (quotes/backslashes escaped);
+        // the JS file only uses the name in comments, raw is fine there.
+        const safeName = f === 'metadata.json' ? JSON.stringify(name).slice(1, -1) : name;
         GLib.file_set_contents(
             GLib.build_filenamev([dest, f]),
-            src.replace(/@UUID@/g, uuid).replace(/@NAME@/g, name));
+            src.replace(/@UUID@/g, () => uuid).replace(/@NAME@/g, () => safeName));
     }
     return { uuid, dest };
 }
@@ -131,8 +149,23 @@ async function installZip(zipPath) {
     // Extract to a staging dir, find the extension root (the dir containing
     // metadata.json — either the zip root or a single top-level folder), then
     // move it into place under its uuid.
-    const staging = GLib.build_filenamev([GLib.get_tmp_dir(), `theshell-ext-install-${GLib.random_int()}`]);
-    GLib.mkdir_with_parents(staging, 0o755);
+    // ZIP-SLIP guard: entry paths come from the (untrusted) archive — refuse
+    // absolute paths and any '..' segment BEFORE extraction, or an entry like
+    // ../../.config/autostart/evil.desktop would land outside staging.
+    let listing = await runCmd(['bsdtar', '-tf', zipPath]);
+    if (!listing.ok) listing = await runCmd(['unzip', '-Z1', zipPath]);
+    if (!listing.ok) {
+        throw new Error('Could not read the archive (neither bsdtar nor unzip is available).');
+    }
+    for (const entry of listing.stdout.split('\n')) {
+        const p = entry.trim();
+        if (!p) continue;
+        if (p.startsWith('/') || p.split('/').includes('..') || p.includes('\\')) {
+            throw new Error('Archive rejected: it contains absolute or parent-directory paths.');
+        }
+    }
+    const staging = GLib.build_filenamev([GLib.get_tmp_dir(), `theshell-ext-install-${GLib.uuid_string_random()}`]);
+    GLib.mkdir_with_parents(staging, 0o700);
     try {
         let res = await runCmd(['bsdtar', '-xf', zipPath, '-C', staging]);
         if (!res.ok) res = await runCmd(['unzip', '-o', zipPath, '-d', staging]);
@@ -147,23 +180,48 @@ async function installZip(zipPath) {
             extRoot = found.path;
         }
         const manifest = readManifest(extRoot);
-        const dest = GLib.build_filenamev([USER_DIR, manifest.uuid]);
-        if (GLib.file_test(dest, GLib.FileTest.EXISTS)) deleteRecursive(dest);
-        GLib.mkdir_with_parents(USER_DIR, 0o755);
-        copyRecursive(extRoot, dest);
+        await placeInUserDir(extRoot, manifest.uuid);
         return manifest;
     } finally {
         try { deleteRecursive(staging); } catch (e) { /* best effort */ }
     }
 }
 
-function installFolder(srcPath) {
+// Copy into a sibling staging dir, normalize permissions (the bar's trust
+// gate rejects group/world-writable files, which zips readily carry), THEN
+// swap: the previous working copy is only removed once the new one fully
+// landed — a failed copy can't destroy an installed extension.
+async function placeInUserDir(srcRoot, uuid) {
+    GLib.mkdir_with_parents(USER_DIR, 0o755);
+    const staging = GLib.build_filenamev([USER_DIR, `.staging-${GLib.uuid_string_random()}`]);
+    try {
+        copyRecursive(srcRoot, staging);
+        await runCmd(['chmod', '-R', 'go-w', staging]);
+        const dest = GLib.build_filenamev([USER_DIR, uuid]);
+        if (GLib.file_test(dest, GLib.FileTest.IS_SYMLINK)) {
+            throw new Error('Refusing to replace a symlinked extension directory.');
+        }
+        if (GLib.file_test(dest, GLib.FileTest.EXISTS)) deleteRecursive(dest);
+        if (!Gio.File.new_for_path(staging).move(
+            Gio.File.new_for_path(dest), Gio.FileCopyFlags.NONE, null, null)) {
+            throw new Error('Could not move the staged install into place.');
+        }
+    } catch (e) {
+        try { deleteRecursive(staging); } catch (e2) { /* best effort */ }
+        throw e;
+    }
+}
+
+async function installFolder(srcPath) {
     const manifest = readManifest(srcPath);
     if (!manifest) throw new Error('That folder has no valid metadata.json.');
+    // Installing an extension onto itself would delete the source mid-copy.
     const dest = GLib.build_filenamev([USER_DIR, manifest.uuid]);
-    if (GLib.file_test(dest, GLib.FileTest.EXISTS)) deleteRecursive(dest);
-    GLib.mkdir_with_parents(USER_DIR, 0o755);
-    copyRecursive(srcPath, dest);
+    const canon = (p) => { try { return Gio.File.new_for_path(p).resolve_relative_path('.').get_path(); } catch (e) { return p; } };
+    if (canon(srcPath) === canon(dest)) {
+        throw new Error('That folder is already the installed copy.');
+    }
+    await placeInUserDir(srcPath, manifest.uuid);
     return manifest;
 }
 
@@ -187,7 +245,7 @@ export async function installFromRegistry(entry) {
     if (!/^https:\/\//.test(entry.url) && !/^http:\/\/127\.0\.0\.1[:/]/.test(entry.url)) {
         throw new Error('Registry downloads must be https.');
     }
-    const tmp = GLib.build_filenamev([GLib.get_tmp_dir(), `theshell-registry-${GLib.random_int()}.zip`]);
+    const tmp = GLib.build_filenamev([GLib.get_tmp_dir(), `theshell-registry-${GLib.uuid_string_random()}.zip`]);
     try {
         const res = await runCmd(['curl', '-fsSL', '--max-time', '60', '-o', tmp, entry.url]);
         if (!res.ok) throw new Error('Download failed.');
@@ -280,23 +338,31 @@ function build(ctx) {
 
     // --- toolbar: install / create ---
     const bar = new Gtk.Box({ spacing: 8 });
+    // One install at a time: two interleaved installs of the same uuid would
+    // race the delete/copy pair.
+    let installing = false;
+    const guarded = (fn) => async (...a) => {
+        if (installing) return;
+        installing = true;
+        try { await fn(...a); } finally { installing = false; }
+    };
     const install = new Gtk.Button({ label: 'Install…' });
     install.add_css_class('suggested-action');
     install.connect('clicked', () => {
         const dialog = new Gtk.FileDialog({ title: 'Install extension (.zip or folder)' });
-        dialog.open(ctx.getWindow(), null, async (d, res) => {
+        dialog.open(ctx.getWindow(), null, guarded(async (d, res) => {
             try {
                 const path = d.open_finish(res)?.get_path();
                 if (!path) return;
                 const manifest = path.endsWith('.zip')
                     ? await installZip(path)
-                    : installFolder(path);
+                    : await installFolder(path);
                 status.set_label(`Installed ${manifest.name} (${manifest.uuid}) — the bar loads it live.`);
                 rebuild();
             } catch (e) {
                 if (!`${e}`.includes('Dismissed')) ctx.oops(`Install failed: ${e.message}`);
             }
-        });
+        }));
     });
     const newBtn = new Gtk.Button({ label: 'New Extension…' });
     newBtn.connect('clicked', () => {
@@ -325,7 +391,24 @@ function build(ctx) {
             if (!name) return;
             try {
                 const { uuid, dest } = scaffold(name);
-                status.set_label(`Created ${uuid} — it's already on your bar; edit extension.js and save to see changes live.`);
+                // An opt-in bar (autoMount:false — every preset ships that way)
+                // only mounts EXPLICIT items: place the new extension on the
+                // first enabled bar so "create" always means "visible".
+                const cfg = readConfig();
+                let placedNote = 'it auto-mounts on your bar';
+                if (cfg !== 'corrupt' && Array.isArray(cfg.bars)) {
+                    const target = cfg.bars.find((b) => b.enabled !== false && b.autoMount === false);
+                    const anyAuto = cfg.bars.some((b) => b.enabled !== false && b.autoMount !== false);
+                    if (target && !anyAuto) {
+                        const bars = cfg.bars.map((b) => (b === target
+                            ? { ...b, items: [...(b.items || []), { uuid, slot: 'end', order: 99 }] }
+                            : b));
+                        placedNote = writeConfigPatch({ bars })
+                            ? `placed on “${target.name || target.id}”`
+                            : 'add it to a bar via right-click → Edit bar';
+                    }
+                }
+                status.set_label(`Created ${uuid} — ${placedNote}; edit extension.js and save to see changes live.`);
                 rebuild();
                 openFolder(dest);
             } catch (e) {
@@ -336,6 +419,23 @@ function build(ctx) {
         entry.connect('activate', submit);
         cancel.connect('clicked', () => w.destroy());
         w.present();
+    });
+    const installDir = new Gtk.Button({ label: 'From Folder…' });
+    installDir.connect('clicked', () => {
+        // A separate chooser: FileDialog.open() can't RETURN a directory
+        // (activating one navigates into it) — select_folder can.
+        const dialog = new Gtk.FileDialog({ title: 'Install extension from a folder' });
+        dialog.select_folder(ctx.getWindow(), null, guarded(async (d, res) => {
+            try {
+                const path = d.select_folder_finish(res)?.get_path();
+                if (!path) return;
+                const manifest = await installFolder(path);
+                status.set_label(`Installed ${manifest.name} (${manifest.uuid}) — the bar loads it live.`);
+                rebuild();
+            } catch (e) {
+                if (!`${e}`.includes('Dismissed')) ctx.oops(`Install failed: ${e.message}`);
+            }
+        }));
     });
     const browse = new Gtk.Button({ label: 'Browse Registry…' });
     browse.connect('clicked', () => {
@@ -368,7 +468,7 @@ function build(ctx) {
                         label: installed.has(entry.uuid) ? 'Reinstall' : 'Install',
                         sensitive: compatible,
                     });
-                    btn.connect('clicked', async () => {
+                    btn.connect('clicked', guarded(async () => {
                         btn.set_sensitive(false);
                         btn.set_label('Installing…');
                         try {
@@ -381,7 +481,7 @@ function build(ctx) {
                             btn.set_label('Install');
                             ctx.oops(`${e.message}`);
                         }
-                    });
+                    }));
                     const bits = [entry.version ? `v${entry.version}` : null,
                         Number.isFinite(entry.downloads) ? `${entry.downloads.toLocaleString()} downloads` : null,
                         entry.author || null,
@@ -403,6 +503,7 @@ function build(ctx) {
     docs.add_css_class('flat');
     docs.connect('clicked', () => openFolder(GLib.build_filenamev([ROOT, 'the-bar', 'EXTENSIONS.md'])));
     bar.append(install);
+    bar.append(installDir);
     bar.append(browse);
     bar.append(newBtn);
     bar.append(docs);
