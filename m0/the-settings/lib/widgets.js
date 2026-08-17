@@ -1,0 +1,291 @@
+// Shared widget toolkit for the-settings pages — the GNOME-settings look
+// (boxed row groups, labelled control rows, placeholder banners) built from
+// plain GTK4 + the app stylesheet (style.css). Every page composes these so
+// the whole app reads as one design.
+
+import Gtk from 'gi://Gtk?version=4.0';
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+
+export const readFile = (path) => {
+    try {
+        const [ok, bytes] = GLib.file_get_contents(path);
+        return ok ? new TextDecoder().decode(bytes) : null;
+    } catch (e) {
+        return null;
+    }
+};
+
+// Run a command asynchronously; resolves { ok, stdout, stderr }. Never
+// rejects — a missing binary resolves { ok: false } so pages degrade to
+// their fallback instead of breaking.
+export const runCmd = (argv) => new Promise((resolve) => {
+    try {
+        const proc = Gio.Subprocess.new(
+            argv,
+            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
+        );
+        proc.communicate_utf8_async(null, null, (p, res) => {
+            try {
+                const [, stdout, stderr] = p.communicate_utf8_finish(res);
+                resolve({ ok: p.get_successful(), stdout: stdout || '', stderr: stderr || '' });
+            } catch (e) {
+                resolve({ ok: false, stdout: '', stderr: `${e.message}` });
+            }
+        });
+    } catch (e) {
+        resolve({ ok: false, stdout: '', stderr: `${e.message}` });
+    }
+});
+
+// --- page scaffolding -------------------------------------------------------------------
+
+// The standard page container: title, optional subtitle, then content groups.
+// Returned wrapped in a ScrolledWindow so long pages never clip; content is
+// width-clamped and centered so rows don't stretch absurdly on wide windows.
+export function page(title, subtitle = null) {
+    const box = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL,
+        spacing: 14,
+        margin_top: 28,
+        margin_bottom: 36,
+        margin_start: 40,
+        margin_end: 40,
+        halign: Gtk.Align.CENTER,
+        hexpand: true,
+    });
+    box.set_size_request(620, -1);
+    const t = new Gtk.Label({ label: title, xalign: 0 });
+    t.add_css_class('settings-page-title');
+    box.append(t);
+    if (subtitle) box.append(dim(subtitle));
+
+    const scroller = new Gtk.ScrolledWindow({ hexpand: true, vexpand: true });
+    scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC);
+    scroller.set_child(box);
+    return { widget: scroller, box };
+}
+
+export function heading(text) {
+    const l = new Gtk.Label({ label: text, xalign: 0 });
+    l.add_css_class('title-2');
+    return l;
+}
+
+export function dim(text) {
+    const l = new Gtk.Label({ label: text, xalign: 0, wrap: true });
+    l.add_css_class('dim-label');
+    return l;
+}
+
+// A titled group of rows in a rounded card (the GNOME "boxed list").
+export function group(title, rows = []) {
+    const wrap = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 6, margin_top: 8 });
+    if (title) {
+        const t = new Gtk.Label({ label: title, xalign: 0 });
+        t.add_css_class('settings-group-title');
+        wrap.append(t);
+    }
+    const card = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
+    card.add_css_class('settings-card');
+    for (const r of rows) addRow(card, r);
+    wrap.append(card);
+    wrap._card = card;
+    return wrap;
+}
+
+export function addRow(card, row) {
+    if (card.get_first_child()) {
+        const sep = new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL });
+        sep.add_css_class('settings-row-sep');
+        card.append(sep);
+    }
+    card.append(row);
+}
+
+export function clearCard(card) {
+    let child = card.get_first_child();
+    while (child) {
+        const next = child.get_next_sibling();
+        card.remove(child);
+        child = next;
+    }
+}
+
+// The base row: title (+optional subtitle) on the left, a control on the right.
+export function row(title, subtitle = null, control = null) {
+    const h = new Gtk.Box({ spacing: 12 });
+    h.add_css_class('settings-row');
+    const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, hexpand: true, valign: Gtk.Align.CENTER });
+    v.append(new Gtk.Label({ label: title, xalign: 0, wrap: true }));
+    if (subtitle) {
+        const s = new Gtk.Label({ label: subtitle, xalign: 0, wrap: true });
+        s.add_css_class('dim-label');
+        s.add_css_class('settings-row-subtitle');
+        v.append(s);
+    }
+    h.append(v);
+    if (control) {
+        control.valign = Gtk.Align.CENTER;
+        h.append(control);
+    }
+    return h;
+}
+
+export function switchRow(title, subtitle, active, onToggle) {
+    const sw = new Gtk.Switch({ active });
+    sw.connect('notify::active', () => onToggle(sw.get_active(), sw));
+    const r = row(title, subtitle, sw);
+    r._switch = sw;
+    return r;
+}
+
+export function comboRow(title, subtitle, options, selectedIdx, onPick) {
+    const dd = Gtk.DropDown.new_from_strings(options);
+    dd.set_selected(Math.max(0, selectedIdx));
+    let ready = false;
+    dd.connect('notify::selected', () => { if (ready) onPick(dd.get_selected(), dd); });
+    ready = true;
+    const r = row(title, subtitle, dd);
+    r._dropdown = dd;
+    return r;
+}
+
+export function sliderRow(title, subtitle, value, onChange, { min = 0, max = 100, step = 5 } = {}) {
+    const scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, min, max, step);
+    scale.set_value(value);
+    scale.set_size_request(200, -1);
+    scale.set_draw_value(false);
+    let ready = false;
+    scale.connect('value-changed', () => { if (ready) onChange(scale.get_value(), scale); });
+    ready = true;
+    const r = row(title, subtitle, scale);
+    r._scale = scale;
+    return r;
+}
+
+export function spinRow(title, subtitle, value, onChange, { min = 0, max = 512, step = 1 } = {}) {
+    const spin = Gtk.SpinButton.new_with_range(min, max, step);
+    spin.set_value(value);
+    let ready = false;
+    spin.connect('value-changed', () => { if (ready) onChange(spin.get_value_as_int(), spin); });
+    ready = true;
+    return row(title, subtitle, spin);
+}
+
+export function buttonRow(title, subtitle, buttonLabel, onClick, { suggested = false } = {}) {
+    const btn = new Gtk.Button({ label: buttonLabel });
+    if (suggested) btn.add_css_class('suggested-action');
+    btn.connect('clicked', onClick);
+    return row(title, subtitle, btn);
+}
+
+export function infoRow(title, value) {
+    const l = new Gtk.Label({ label: value, xalign: 1, wrap: true, selectable: true });
+    l.add_css_class('dim-label');
+    const r = row(title, null, l);
+    r._value = l;
+    return r;
+}
+
+// A "Planned" pill for controls that exist in the design but aren't wired yet.
+export function plannedBadge(text = 'Planned') {
+    const l = new Gtk.Label({ label: text });
+    l.add_css_class('settings-badge');
+    l.valign = Gtk.Align.CENTER;
+    return l;
+}
+
+// A full placeholder section: honest about what's coming, styled, not sad.
+export function placeholder(iconName, title, body) {
+    const box = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL,
+        spacing: 10,
+        margin_top: 28,
+        margin_bottom: 20,
+        halign: Gtk.Align.CENTER,
+    });
+    const icon = Gtk.Image.new_from_icon_name(iconName);
+    icon.set_pixel_size(56);
+    icon.add_css_class('settings-placeholder-icon');
+    box.append(icon);
+    const t = new Gtk.Label({ label: title });
+    t.add_css_class('title-2');
+    box.append(t);
+    const b = new Gtk.Label({ label: body, wrap: true, justify: Gtk.Justification.CENTER, max_width_chars: 54 });
+    b.add_css_class('dim-label');
+    box.append(b);
+    box.append(plannedBadge());
+    const badge = box.get_last_child();
+    badge.halign = Gtk.Align.CENTER;
+    return box;
+}
+
+// A disabled preview control row: shows the intended UI, wired to nothing.
+export function plannedRow(title, subtitle, control) {
+    control.sensitive = false;
+    const h = row(title, subtitle, control);
+    const badge = plannedBadge();
+    // badge sits between the text and the disabled control
+    const kids = [];
+    let c = h.get_first_child();
+    while (c) { kids.push(c); c = c.get_next_sibling(); }
+    h.insert_child_after(badge, kids[0]);
+    return h;
+}
+
+// --- shared config plumbing (config.json, same contract as the-bar) ---------------------
+
+const CONFIG_TARGET =
+    GLib.getenv('THESHELL_CONFIG') ||
+    GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
+
+const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
+export const ROOT = GLib.getenv('THESHELL_ROOT') || GLib.build_filenamev([SELF_DIR, '..', '..']);
+export const configTarget = () => CONFIG_TARGET;
+
+// Parsed config, or the string 'corrupt' (callers must refuse to patch over it).
+export function readConfig() {
+    const raw = readFile(CONFIG_TARGET);
+    if (raw === null) return {};
+    try {
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? parsed : 'corrupt';
+    } catch (e) {
+        return 'corrupt';
+    }
+}
+
+function defaultConfig() {
+    for (const p of [
+        '/etc/xdg/theshell/config.json',
+        GLib.build_filenamev([ROOT, 'config', 'config.default.json']),
+    ]) {
+        const raw = readFile(p);
+        if (raw) {
+            try {
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === 'object') return parsed;
+            } catch (e) { /* next candidate */ }
+        }
+    }
+    return {};
+}
+
+// Shallow top-level merge, atomic write. Returns false (without writing) when
+// the existing file is corrupt — never clobber the user's config.
+export function writeConfigPatch(patch) {
+    try {
+        const existing = GLib.file_test(CONFIG_TARGET, GLib.FileTest.EXISTS)
+            ? readConfig()
+            : defaultConfig();
+        if (existing === 'corrupt') return false;
+        Object.assign(existing, patch);
+        GLib.mkdir_with_parents(GLib.path_get_dirname(CONFIG_TARGET), 0o755);
+        GLib.file_set_contents(CONFIG_TARGET, `${JSON.stringify(existing, null, 2)}\n`);
+        return true;
+    } catch (e) {
+        logError(e, 'the-settings: could not write config.json');
+        return false;
+    }
+}

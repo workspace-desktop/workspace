@@ -1,0 +1,138 @@
+/* the-settings — app stylesheet (APPLICATION priority).
+ * The user's theme.css loads at USER priority and can override any class here
+ * (all classes below are stable and documented in THEMING.md conventions).
+ * Colors lean on currentColor alpha so light and dark themes both work. */
+
+window.theshell-settings {
+  background: #1e1e22;
+  color: #eceaf0;
+}
+
+/* --- sidebar ---------------------------------------------------------------- */
+
+.settings-sidebar {
+  background: alpha(#000000, 0.18);
+  padding: 6px;
+}
+
+.settings-search {
+  margin: 6px 6px 10px 6px;
+  border-radius: 8px;
+}
+
+.settings-sidebar listview,
+.settings-sidebar list {
+  background: transparent;
+}
+
+.settings-nav-row {
+  border-radius: 8px;
+  padding: 7px 10px;
+  margin: 1px 4px;
+}
+
+.settings-nav-row image {
+  margin-right: 10px;
+  opacity: 0.75;
+}
+
+/* Keep nav labels readable even in the backdrop (unfocused) state — GTK dims
+ * sidebar rows harder than the content pane, which reads as broken. */
+.settings-sidebar row label {
+  opacity: 0.92;
+}
+
+.settings-sidebar row:selected label {
+  opacity: 1;
+  font-weight: 600;
+}
+
+.settings-sidebar row:selected .settings-nav-row,
+.settings-sidebar row:selected {
+  background: alpha(currentColor, 0.14);
+  border-radius: 8px;
+}
+
+.settings-nav-group {
+  font-size: 0.78em;
+  font-weight: 700;
+  opacity: 0.55;
+  padding: 12px 12px 4px 12px;
+}
+
+/* --- pages ------------------------------------------------------------------ */
+
+.settings-page-title {
+  font-size: 1.7em;
+  font-weight: 800;
+  margin-bottom: 2px;
+}
+
+.settings-group-title {
+  font-weight: 700;
+  opacity: 0.8;
+  margin-top: 8px;
+  margin-left: 4px;
+}
+
+.settings-card {
+  background: alpha(currentColor, 0.06);
+  border: 1px solid alpha(currentColor, 0.07);
+  border-radius: 14px;
+}
+
+.settings-row {
+  padding: 12px 16px;
+}
+
+.settings-row-sep {
+  background: alpha(currentColor, 0.08);
+  margin-left: 16px;
+  margin-right: 16px;
+}
+
+.settings-row-subtitle {
+  font-size: 0.86em;
+}
+
+.settings-badge {
+  background: alpha(#e5a50a, 0.22);
+  color: #f8d675;
+  border-radius: 99px;
+  padding: 2px 10px;
+  font-size: 0.75em;
+  font-weight: 700;
+}
+
+.settings-placeholder-icon {
+  opacity: 0.35;
+}
+
+/* theme cards on the Appearance page */
+.theme-swatch {
+  border-radius: 10px;
+  border: 1px solid alpha(currentColor, 0.15);
+}
+
+.theme-card {
+  border-radius: 12px;
+  padding: 8px;
+}
+
+.theme-card.selected {
+  background: alpha(currentColor, 0.12);
+}
+
+/* About page hero */
+.about-hero-title {
+  font-size: 1.5em;
+  font-weight: 800;
+}
+
+/* user avatar circle */
+.user-avatar {
+  background: alpha(currentColor, 0.15);
+  border-radius: 999px;
+  font-size: 1.6em;
+  font-weight: 800;
+}
