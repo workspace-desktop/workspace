@@ -1028,14 +1028,18 @@ fn paint_surface(
         // normal path — is skipped in this branch).
         if let Some(alpha) = state.shutdown_fade_alpha() {
             let geo = state.space.output_geometry(view_output).unwrap_or_default();
-            state.shutdown_fade_buffer.resize(geo.size);
+            // Alpha in the buffer color: full damage per fade frame (see
+            // overlay.rs for the dirty-rect story).
+            state
+                .shutdown_fade_buffer
+                .update(geo.size, [0.0, 0.0, 0.0, alpha]);
             elements.push(
                 crate::overview::OverviewElement::Chrome(
                     smithay::backend::renderer::element::solid::SolidColorRenderElement::from_buffer(
                         &state.shutdown_fade_buffer,
                         (0, 0),
                         view_scale,
-                        alpha,
+                        1.0,
                         smithay::backend::renderer::element::Kind::Unspecified,
                     ),
                 )

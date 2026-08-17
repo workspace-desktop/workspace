@@ -620,18 +620,24 @@ pub fn chrome_elements(
         }
     }
     // The exit fade covers EVERYTHING chrome-level (windows, bars, splash).
+    // The animated alpha is baked into the BUFFER color (update() bumps its
+    // commit): every fade frame is guaranteed full-surface damage, so strict
+    // dirty-rect scanouts (vmwgfx honors damage exactly) repaint the whole
+    // screen instead of smearing squares wherever other damage happened.
     if let Some(alpha) = state.shutdown_fade_alpha() {
         let bbox = state
             .outputs_bbox()
             .unwrap_or_else(|| Rectangle::from_size((4096, 4096).into()));
-        state.shutdown_fade_buffer.resize(bbox.size);
+        state
+            .shutdown_fade_buffer
+            .update(bbox.size, [0.0, 0.0, 0.0, alpha]);
         overlays.insert(
             0,
             OverlayElement::Solid(SolidColorRenderElement::from_buffer(
                 &state.shutdown_fade_buffer,
                 bbox.loc.to_physical_precise_round(Scale::from(oscale)),
                 Scale::from(oscale),
-                alpha,
+                1.0,
                 Kind::Unspecified,
             )),
         );

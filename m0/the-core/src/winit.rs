@@ -237,7 +237,11 @@ pub fn init_winit(
                             if let Some(alpha) = state.shutdown_fade_alpha() {
                                 let geo =
                                     state.space.output_geometry(&output).unwrap_or_default();
-                                state.shutdown_fade_buffer.resize(geo.size);
+                                // Alpha in the buffer color: full damage per fade
+                                // frame (see overlay.rs for the dirty-rect story).
+                                state
+                                    .shutdown_fade_buffer
+                                    .update(geo.size, [0.0, 0.0, 0.0, alpha]);
                                 elements.insert(
                                     0,
                                     crate::overview::OverviewElement::Chrome(
@@ -245,7 +249,7 @@ pub fn init_winit(
                                             &state.shutdown_fade_buffer,
                                             (0, 0),
                                             output.current_scale().fractional_scale(),
-                                            alpha,
+                                            1.0,
                                             smithay::backend::renderer::element::Kind::Unspecified,
                                         ),
                                     ),
