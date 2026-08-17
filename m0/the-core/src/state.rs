@@ -342,6 +342,11 @@ pub struct TheCore {
 
     // Smithay protocol state.
     pub compositor_state: CompositorState,
+    /// wp_fractional_scale_v1 + wp_viewporter — clients that speak them render
+    /// natively at fractional output scales (crisp text at 125%/150%) instead
+    /// of integer-scaling and being resampled.
+    pub fractional_scale_state: smithay::wayland::fractional_scale::FractionalScaleManagerState,
+    pub viewporter_state: smithay::wayland::viewporter::ViewporterState,
     pub xdg_shell_state: XdgShellState,
     pub layer_shell_state: WlrLayerShellState,
     pub shm_state: ShmState,
@@ -444,6 +449,9 @@ impl TheCore {
         }
 
         let compositor_state = CompositorState::new::<Self>(&dh);
+        let fractional_scale_state =
+            smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<Self>(&dh);
+        let viewporter_state = smithay::wayland::viewporter::ViewporterState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
         // Keep Abgr8888 available for the dormant, future portal-authorized screencopy
@@ -578,6 +586,8 @@ impl TheCore {
             last_shot_spawn: None,
             socket_name,
             compositor_state,
+            fractional_scale_state,
+            viewporter_state,
             xdg_shell_state,
             layer_shell_state,
             shm_state,
@@ -2223,6 +2233,43 @@ impl TheCore {
         }) {
             Ok(_) => self.perf.hud_timer_armed = true,
             Err(e) => tracing::warn!(error = ?e, "perf: HUD refresh timer failed to arm"),
+        }
+    }
+
+    /// Push every mapped surface's preferred FRACTIONAL scale (windows by the
+    /// output they sit on, layer surfaces by their output). Called after
+    /// output (re)configuration so a scale change reaches fractional-scale
+    /// clients without a remap; integer-scale clients follow wl_output.
+    pub fn update_preferred_scales(&mut self) {
+        use smithay::wayland::compositor::with_states;
+        use smithay::wayland::fractional_scale::with_fractional_scale;
+        let outputs: Vec<Output> = self.space.outputs().cloned().collect();
+        for output in &outputs {
+            let scale = output.current_scale().fractional_scale();
+            let layers: Vec<_> = smithay::desktop::layer_map_for_output(output)
+                .layers()
+                .map(|l| l.wl_surface().clone())
+                .collect();
+            for surface in layers {
+                with_states(&surface, |states| {
+                    with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
+                });
+            }
+        }
+        let windows: Vec<smithay::desktop::Window> = self.space.elements().cloned().collect();
+        for w in windows {
+            let Some(surface) = w.toplevel().map(|t| t.wl_surface().clone()) else {
+                continue;
+            };
+            let scale = self
+                .space
+                .outputs_for_element(&w)
+                .first()
+                .map(|o| o.current_scale().fractional_scale())
+                .unwrap_or(1.0);
+            with_states(&surface, |states| {
+                with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
+            });
         }
     }
 

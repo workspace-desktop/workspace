@@ -427,6 +427,7 @@ where
 pub fn chrome_elements(
     state: &mut crate::state::TheCore,
     renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+    oscale: f64,
 ) -> Vec<OverlayElement<smithay::backend::renderer::gles::GlesRenderer>> {
     use smithay::backend::renderer::gles::GlesRenderer;
     use std::time::Duration;
@@ -448,7 +449,7 @@ pub fn chrome_elements(
     let mut overlays = drop_pill_elements::<GlesRenderer>(
         state.drag_preview,
         &mut state.drop_pill,
-        1.0,
+        oscale,
         progress,
     );
     let tab_bars = state.with_layout(|layout, _, _| layout.tab_bars().to_vec());
@@ -559,11 +560,12 @@ pub fn chrome_elements(
     overlays.extend(constraint_elements::<GlesRenderer>(
         &constrained,
         &mut state.constraint_buffers,
-        1.0,
+        oscale,
     ));
 
-    // Perf HUD (front-most; shared with the overview composition).
-    if let Some(e) = hud_render_element(state, renderer) {
+    // Perf HUD (front-most; shared with the overview composition), at this
+    // output's scale.
+    if let Some(e) = hud_render_element(state, renderer, oscale) {
         overlays.insert(0, OverlayElement::Memory(e));
     }
 
@@ -606,7 +608,7 @@ pub fn chrome_elements(
             ));
             if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
-                loc.to_physical_precise_round(Scale::from(1.0)),
+                loc.to_physical_precise_round(Scale::from(oscale)),
                 buffer,
                 Some(alpha),
                 None,
@@ -627,8 +629,8 @@ pub fn chrome_elements(
             0,
             OverlayElement::Solid(SolidColorRenderElement::from_buffer(
                 &state.shutdown_fade_buffer,
-                bbox.loc.to_physical_precise_round(Scale::from(1.0)),
-                Scale::from(1.0),
+                bbox.loc.to_physical_precise_round(Scale::from(oscale)),
+                Scale::from(oscale),
                 alpha,
                 Kind::Unspecified,
             )),
@@ -648,6 +650,7 @@ pub fn chrome_elements(
 pub fn hud_render_element<R>(
     state: &mut crate::state::TheCore,
     renderer: &mut R,
+    oscale: f64,
 ) -> Option<MemoryRenderBufferRenderElement<R>>
 where
     R: ImportMem,
@@ -692,7 +695,7 @@ where
     let loc = Point::from((geo.loc.x + geo.size.w - w - 12, geo.loc.y + 40));
     MemoryRenderBufferRenderElement::from_buffer(
         renderer,
-        loc.to_physical_precise_round(Scale::from(1.0)),
+        loc.to_physical_precise_round(Scale::from(oscale)),
         buffer,
         None,
         None,

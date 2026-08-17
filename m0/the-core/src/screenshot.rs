@@ -98,7 +98,7 @@ pub fn capture_offscreen(
         // frame-transient and normally excluded from captures. The debug env
         // includes it — for verifying/documenting the chrome itself.
         let overlays = if std::env::var_os("THESHELL_CAPTURE_CHROME").is_some() {
-            crate::overlay::chrome_elements(state, renderer)
+            crate::overlay::chrome_elements(state, renderer, output.current_scale().fractional_scale())
         } else {
             Vec::new()
         };

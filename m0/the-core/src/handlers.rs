@@ -1097,3 +1097,24 @@ delegate_data_device!(TheCore);
 
 impl OutputHandler for TheCore {}
 delegate_output!(TheCore);
+
+impl smithay::wayland::fractional_scale::FractionalScaleHandler for TheCore {
+    fn new_fractional_scale(&mut self, surface: WlSurface) {
+        // The surface hasn't entered an output yet — seed with the first
+        // output's scale (single-output sessions always right; multi-output
+        // gets corrected by update_preferred_scales when the surface maps).
+        let scale = self
+            .space
+            .outputs()
+            .next()
+            .map(|o| o.current_scale().fractional_scale())
+            .unwrap_or(1.0);
+        with_states(&surface, |states| {
+            smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| {
+                fs.set_preferred_scale(scale);
+            });
+        });
+    }
+}
+smithay::delegate_fractional_scale!(TheCore);
+smithay::delegate_viewporter!(TheCore);

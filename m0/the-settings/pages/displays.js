@@ -63,6 +63,7 @@ function buildPanel(ctx) {
         orientation: o.orientation || 'normal',
         mirror_of: o.mirror_of || null,
         primary: !!o.primary,
+        scale: typeof o.scale === 'number' && o.scale > 0 ? o.scale : 1.0,
         modes: Array.isArray(o.modes) ? o.modes : [],
         mm_width: o.mm_width,
         mm_height: o.mm_height,
@@ -91,6 +92,7 @@ function buildPanel(ctx) {
             if (o.mode) out.mode = { width: o.mode.width, height: o.mode.height, refresh_mhz: o.mode.refresh_mhz };
             out.position = [o.x, o.y];
             out.orientation = o.orientation;
+            out.scale = o.scale || 1.0;
             if (o.mirror_of) out.mirror_of = o.mirror_of;
             return out;
         }),
@@ -374,6 +376,16 @@ function buildPanel(ctx) {
         const curOr = Math.max(0, orientations.findIndex(([v]) => v === o.orientation));
         details.append(choiceRow('Orientation', orientations.map(([, l]) => l), curOr, (idx) => {
             o.orientation = orientations[idx][0];
+            markDirty();
+        }));
+
+        // GNOME's scale steps. Fractional values render natively for clients
+        // that speak fractional-scale-v1; everything else integer-scales and
+        // the compositor resamples.
+        const scales = [1.0, 1.25, 1.5, 1.75, 2.0];
+        const curScale = Math.max(0, scales.findIndex((v) => Math.abs(v - (o.scale || 1.0)) < 0.01));
+        details.append(choiceRow('Scale', scales.map((v) => `${Math.round(v * 100)} %`), curScale, (idx) => {
+            o.scale = scales[idx];
             markDirty();
         }));
 

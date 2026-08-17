@@ -90,15 +90,24 @@ pub fn init_winit(
         },
     );
     let _global = output.create_global::<TheCore>(display_handle);
+    // Nested scale test lever: THESHELL_WINIT_SCALE=1.5 runs the whole session
+    // at a fractional scale without a TTY — the only way to eyeball HiDPI
+    // rendering (chrome placement, client crispness) on the host.
+    let winit_scale = std::env::var("THESHELL_WINIT_SCALE")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|s| (0.5..=3.0).contains(s))
+        .unwrap_or(1.0);
     output.change_current_state(
         Some(mode),
         Some(Transform::Flipped180),
-        None,
+        Some(smithay::output::Scale::Fractional(winit_scale)),
         Some((0, 0).into()),
     );
     output.set_preferred(mode);
 
     state.space.map_output(&output, (0, 0));
+    state.update_preferred_scales();
     // Register with the display-config layer so Outputs1.GetState reports the
     // nested output (read-only there: Apply refuses on this backend).
     state.displays.connected.insert(
@@ -259,7 +268,8 @@ pub fn init_winit(
                         } else {
                         // The 1:1 scene + the shell chrome on top (shared with the
                         // udev render path — see crate::overlay::chrome_elements).
-                        let overlays = crate::overlay::chrome_elements(state, renderer);
+                        let oscale = output.current_scale().fractional_scale();
+                        let overlays = crate::overlay::chrome_elements(state, renderer, oscale);
                         match render_output::<_, crate::overlay::OverlayElement<GlesRenderer>, _, _>(
                             &output,
                             renderer,

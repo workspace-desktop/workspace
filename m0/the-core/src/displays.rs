@@ -130,10 +130,19 @@ pub struct MonitorConfig {
     pub mirror_of: Option<String>,
     #[serde(default)]
     pub primary: bool,
+    /// Output scale (1.0 = 100%). Fractional values are honored (clients that
+    /// speak fractional-scale render natively; others integer-scale and the
+    /// compositor resamples).
+    #[serde(default = "default_scale")]
+    pub scale: f64,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_scale() -> f64 {
+    1.0
 }
 
 impl Default for MonitorConfig {
@@ -147,6 +156,7 @@ impl Default for MonitorConfig {
             enabled: true,
             mirror_of: None,
             primary: false,
+            scale: 1.0,
         }
     }
 }
@@ -323,6 +333,8 @@ pub struct OutputSnapshot {
     /// diagonal label ("27\"") from this.
     pub mm_width: i32,
     pub mm_height: i32,
+    /// Output scale (1.0 = 100%).
+    pub scale: f64,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -358,6 +370,9 @@ pub struct ApplyOutput {
     pub mirror_of: Option<String>,
     #[serde(default)]
     pub primary: bool,
+    /// Omitted = keep the output's current scale.
+    #[serde(default)]
+    pub scale: Option<f64>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -418,6 +433,14 @@ pub fn validate_apply(
                 return Err(format!(
                     "output '{}' has no mode {}x{}@{}mHz",
                     out.name, mode.width, mode.height, mode.refresh_mhz
+                ));
+            }
+        }
+        if let Some(scale) = out.scale {
+            if !scale.is_finite() || !(0.5..=3.0).contains(&scale) {
+                return Err(format!(
+                    "output '{}' scale {scale} out of range (0.5–3.0)",
+                    out.name
                 ));
             }
         }
@@ -712,6 +735,11 @@ impl DisplayState {
             }
             current.enabled = out.enabled;
             current.mirror_of = out.mirror_of.clone();
+            if let Some(scale) = out.scale {
+                // Two decimals: the UI speaks percent steps; stray float noise
+                // must not thrash the persisted profile.
+                current.scale = (scale * 100.0).round() / 100.0;
+            }
             if any_primary {
                 current.primary = out.primary;
             }
@@ -862,6 +890,7 @@ impl crate::state::TheCore {
                     enabled: true,
                     mirror_of: self.displays.mirrors.get(&name).cloned(),
                     primary: self.displays.primary.as_deref() == Some(name.as_str()),
+                    scale: Some(output.current_scale().fractional_scale()),
                     name,
                 }
             })
@@ -879,6 +908,7 @@ impl crate::state::TheCore {
                 enabled: false,
                 mirror_of: None,
                 primary: false,
+                scale: cfg.map(|c| c.scale),
             });
         }
         list
@@ -1050,6 +1080,7 @@ impl crate::state::TheCore {
                     enabled: true,
                     mm_width: phys.size.w,
                     mm_height: phys.size.h,
+                    scale: output.current_scale().fractional_scale(),
                     name,
                 }
             })
@@ -1086,6 +1117,7 @@ impl crate::state::TheCore {
                 primary: false,
                 mm_width: 0,
                 mm_height: 0,
+                scale: cfg.map(|c| c.scale).unwrap_or(1.0),
             });
         }
         outputs.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1234,6 +1266,37 @@ mod tests {
         );
         let v = validate_apply(&req, &live).expect("valid layout");
         assert_eq!(v["HDMI-A-2"].mirror_of.as_deref(), Some("DP-1"));
+    }
+
+    #[test]
+    fn validate_scale_range_and_apply_rounding() {
+        let outputs = vec![live("DP-1", &[(1920, 1080, 60000)])];
+        for bad in ["0.4", "3.5", "-1.0", "0.0"] {
+            let req = apply_json(&format!(
+                r#"{{"outputs":[{{"name":"DP-1","scale":{bad}}}]}}"#
+            ));
+            assert!(
+                validate_apply(&req, &outputs).unwrap_err().contains("scale"),
+                "scale {bad} must be rejected"
+            );
+        }
+        let ok = apply_json(r#"{"outputs":[{"name":"DP-1","scale":1.5}]}"#);
+        assert!(validate_apply(&ok, &outputs).is_ok());
+        // Omitted scale keeps the current one (Option stays None through
+        // validation; apply_request skips the merge).
+        let omitted = apply_json(r#"{"outputs":[{"name":"DP-1"}]}"#);
+        assert!(validate_apply(&omitted, &outputs).is_ok());
+
+        let mut ds = DisplayState::default();
+        ds.connected
+            .insert("DP-1".into(), id("Dell", "U2720Q", "123"));
+        let validated = validate_apply(
+            &apply_json(r#"{"outputs":[{"name":"DP-1","scale":1.249999}]}"#),
+            &outputs,
+        )
+        .unwrap();
+        ds.apply_request(&validated);
+        assert_eq!(ds.desired.get("DP-1").unwrap().scale, 1.25, "two-decimal snap");
     }
 
     #[test]

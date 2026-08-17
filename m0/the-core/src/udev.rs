@@ -755,10 +755,11 @@ fn create_connector_surface(
     let transform = desired
         .map(|d| d.orientation.to_transform())
         .unwrap_or(smithay::utils::Transform::Normal);
+    let scale = desired.map(|d| d.scale).unwrap_or(1.0);
     output.change_current_state(
         Some(output_mode),
         Some(transform),
-        None,
+        Some(smithay::output::Scale::Fractional(scale)),
         Some(output_location.into()),
     );
     output.set_preferred(output_mode);
@@ -996,6 +997,10 @@ fn paint_surface(
         }
         _ => None,
     };
+    // All elements are composed in the VIEW output's coordinate space (for a
+    // mirror: the source's), at ITS scale; the mirror wrapper below rescales
+    // the finished scene into this CRTC's physical frame.
+    let view_scale = view_output.current_scale().fractional_scale();
     let mut elements: Vec<UdevOutputElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>> =
         crate::cursor::cursor_elements(
             renderer,
@@ -1003,6 +1008,7 @@ fn paint_surface(
             &mut state.cursor_fallback,
             pointer_location,
             output_geo,
+            view_scale,
         )
         .into_iter()
         .map(Into::into)
@@ -1044,9 +1050,13 @@ fn paint_surface(
         // GLOBAL space coordinates; relocate it into this output's local frame (the
         // DrmCompositor culls what lands outside, so multi-monitor each CRTC shows
         // only its own slice).
-        let shift = (-output_geo.loc.x, -output_geo.loc.y);
+        // Relocate offsets are PHYSICAL: scale the logical output origin.
+        let shift = (
+            (-output_geo.loc.x as f64 * view_scale).round() as i32,
+            (-output_geo.loc.y as f64 * view_scale).round() as i32,
+        );
         elements.extend(
-            crate::overlay::chrome_elements(state, renderer)
+            crate::overlay::chrome_elements(state, renderer, view_scale)
                 .into_iter()
                 .map(|e| {
                     smithay::backend::renderer::element::utils::RelocateRenderElement::from_element(
@@ -1083,14 +1093,25 @@ fn paint_surface(
     let frame_elements: Vec<
         MirrorFrameElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>,
     > = if mirror_src.is_some() {
+        // PHYSICAL sizes on both sides: the composed source scene is in
+        // source-physical pixels (logical × source scale) and this CRTC's frame
+        // is dest-physical (logical × dest scale) — comparing logical sizes
+        // would mis-fit as soon as either side has a non-1 scale.
+        let dst_scale = output.current_scale().fractional_scale();
         let src_size = output_geo.size;
         let dst_size = state
             .space
             .output_geometry(output)
             .map(|g| g.size)
             .unwrap_or(src_size);
-        let (sw, sh) = (src_size.w.max(1) as f64, src_size.h.max(1) as f64);
-        let (tw, th) = (dst_size.w.max(1) as f64, dst_size.h.max(1) as f64);
+        let (sw, sh) = (
+            (src_size.w.max(1) as f64) * view_scale,
+            (src_size.h.max(1) as f64) * view_scale,
+        );
+        let (tw, th) = (
+            (dst_size.w.max(1) as f64) * dst_scale,
+            (dst_size.h.max(1) as f64) * dst_scale,
+        );
         let scale = (tw / sw).min(th / sh);
         let off_x = ((tw - sw * scale) / 2.0).round() as i32;
         let off_y = ((th - sh * scale) / 2.0).round() as i32;
@@ -1576,6 +1597,18 @@ pub(crate) fn sync_surfaces_to_desired(state: &mut TheCore) {
             output.change_current_state(None, Some(want_transform), None, None);
             tracing::info!(output = %name, transform = ?want_transform, "udev: orientation changed");
         }
+        let want_scale = desired.scale;
+        if (output.current_scale().fractional_scale() - want_scale).abs() > 0.001 {
+            output.change_current_state(
+                None,
+                None,
+                Some(smithay::output::Scale::Fractional(want_scale)),
+                None,
+            );
+            // Logical geometry changed: surfaces re-enter with the new scale
+            // and clients (integer or fractional) re-render accordingly.
+            tracing::info!(output = %name, scale = want_scale, "udev: scale changed");
+        }
         // Mirrors are positioned onto their source by sync_mirror_positions.
         if !state.displays.mirrors.contains_key(&name) {
             let want_loc: smithay::utils::Point<i32, smithay::utils::Logical> =
@@ -1657,6 +1690,8 @@ pub(crate) fn realize_output_config(state: &mut TheCore) {
     }
     state.with_layout(|layout, space, area| layout.arrange(space, area));
     state.queue_redraw();
+    // New scales must reach fractional-scale clients without a remap.
+    state.update_preferred_scales();
 }
 
 /// Post-realize verification: did the hardware actually accept the desired
