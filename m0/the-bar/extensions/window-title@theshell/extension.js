@@ -62,11 +62,17 @@ export function enable(ctx) {
         }
     };
 
+    // Proxy construction is async: if the extension is torn down (hot-reload,
+    // removal) before it lands, the callback must not register timers/signals
+    // into a disposed context.
+    let disposed = false;
+    ctx.onCleanup(() => { disposed = true; });
     try {
         const WindowsProxy = Gio.DBusProxy.makeProxyWrapper(WINDOWS_IFACE);
         WindowsProxy(
             Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Windows',
             (p, error) => {
+                if (disposed) return;
                 if (error) { showIdle(); return; }
                 proxy = p;
                 ctx.subscribeSignal(proxy, 'FocusChanged', sync);

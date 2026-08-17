@@ -28,9 +28,11 @@ export function enable(ctx) {
     const cpuTimes = () => {
         const line = (readFile('/proc/stat') || '').split('\n')[0] || '';
         const f = line.trim().split(/\s+/).slice(1).map(Number);
-        if (f.length < 4 || f.some(Number.isNaN)) return null;
+        if (f.length < 4 || f.slice(0, 4).some(Number.isNaN)) return null;
         const idle = f[3] + (f[4] || 0);
-        const total = f.reduce((a, b) => a + b, 0);
+        // Fields 8/9 (guest, guest_nice) are ALREADY included in user/nice —
+        // summing them double-counts VM guest time.
+        const total = f.slice(0, 8).reduce((a, b) => a + (b || 0), 0);
         return { idle, total };
     };
 

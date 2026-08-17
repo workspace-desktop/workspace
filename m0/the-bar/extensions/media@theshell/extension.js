@@ -49,7 +49,10 @@ export function enable(ctx) {
         // Pick: the pinned player if alive, else any Playing, else any player.
         const names = [...players.keys()];
         active =
-            (pinned && names.find((n) => n.startsWith(MPRIS_PREFIX + pinned))) ||
+            (pinned && names.find((n) => {
+                const id = n.slice(MPRIS_PREFIX.length).replace(/\.instance[-_]?\d+$/, '');
+                return id === pinned;
+            })) ||
             names.find((n) => players.get(n).status === 'Playing') ||
             names[0] || null;
         if (!active) {
@@ -93,7 +96,15 @@ export function enable(ctx) {
             Gio.BusNameWatcherFlags.NONE,
             () => refreshPlayer(name),
             () => {
+                // A departed player's watch must go too: browsers mint a NEW
+                // instance-suffixed name per launch, so keeping dead watches
+                // accumulates for the whole bar session.
                 players.delete(name);
+                const dead = watchIds.get(name);
+                if (dead !== undefined) {
+                    Gio.bus_unwatch_name(dead);
+                    watchIds.delete(name);
+                }
                 render();
             });
         watchIds.set(name, id);
@@ -126,7 +137,10 @@ export function enable(ctx) {
         widget: box,
         contextMenu: () => {
             const entries = [...players.keys()].map((name) => {
-                const short = name.slice(MPRIS_PREFIX.length).split('.')[0];
+                // Full identity minus the prefix and any per-launch instance
+                // suffix — truncating at the first dot would collapse every
+                // reverse-DNS player (io.bassi.Amberol → "io").
+                const short = name.slice(MPRIS_PREFIX.length).replace(/\.instance[-_]?\d+$/, '');
                 const isPinned = pinned === short;
                 return {
                     label: isPinned ? `Unpin ${short}` : `Pin ${short}`,

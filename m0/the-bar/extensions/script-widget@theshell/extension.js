@@ -38,9 +38,11 @@ function parseOutput(stdout) {
             if (!line || line === '---') continue;
             const [text, ...paramParts] = line.split('|');
             const params = {};
-            for (const p of paramParts.join('|').trim().split(/\s+/)) {
-                const eq = p.indexOf('=');
-                if (eq > 0) params[p.slice(0, eq)] = p.slice(eq + 1);
+            // Quote-aware: values with spaces use BitBar's quoting convention
+            // (bash="notify-send hello") — a bare \S+ split would truncate them.
+            const paramStr = paramParts.join('|').trim();
+            for (const m of paramStr.matchAll(/(\w+)=("([^"]*)"|'([^']*)'|(\S+))/g)) {
+                params[m[1]] = m[3] ?? m[4] ?? m[5] ?? '';
             }
             menu.push({ text: text.trim(), params });
         }
@@ -58,10 +60,22 @@ export function enable(ctx) {
     const items = new Map(); // path -> { button, label, menu, timerArmed }
 
     const runScript = (path, ui) => {
+        // One in-flight run per script: a slow/hung script must not stack a
+        // new child per tick (unbounded process storm). A 60s watchdog kills
+        // a truly wedged run so the slot frees up.
+        if (ui.running) return;
+        ui.running = true;
         try {
             const proc = Gio.Subprocess.new([path],
                 Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE);
+            ctx.timeoutAddSeconds(60, () => {
+                if (ui.running) {
+                    try { proc.force_exit(); } catch (e) { /* already dead */ }
+                }
+                return GLib.SOURCE_REMOVE;
+            });
             proc.communicate_utf8_async(null, null, (p, res) => {
+                ui.running = false;
                 try {
                     const [, stdout, stderr] = p.communicate_utf8_finish(res);
                     if (!items.has(path)) return; // removed while running
@@ -80,6 +94,7 @@ export function enable(ctx) {
                 } catch (e) { /* teardown race: ignore */ }
             });
         } catch (e) {
+            ui.running = false;
             ui.label.set_label('script?');
             ui.label.add_css_class('dim-label');
             ui.button.set_tooltip_text(`${e.message}`);
@@ -119,7 +134,7 @@ export function enable(ctx) {
         const label = new Gtk.Label({ label: '…' });
         const button = new Gtk.Button({ child: label });
         button.add_css_class('flat');
-        const ui = { button, label, menu: [] };
+        const ui = { button, label, menu: [], running: false };
         items.set(path, ui);
         ctx.connect(button, 'clicked', () => openMenu(path, ui));
         box.append(button);
@@ -137,9 +152,11 @@ export function enable(ctx) {
         try {
             const dir = Gio.File.new_for_path(scriptsDir);
             const en = dir.enumerate_children(
-                'standard::name,access::can-execute', Gio.FileQueryInfoFlags.NONE, null);
+                'standard::name,standard::type,access::can-execute', Gio.FileQueryInfoFlags.NONE, null);
             let info;
             while ((info = en.next_file(null))) {
+                // Directories are "executable" too — only regular files are scripts.
+                if (info.get_file_type() !== Gio.FileType.REGULAR) continue;
                 if (!info.get_attribute_boolean('access::can-execute')) continue;
                 const path = GLib.build_filenamev([scriptsDir, info.get_name()]);
                 seen.add(path);
