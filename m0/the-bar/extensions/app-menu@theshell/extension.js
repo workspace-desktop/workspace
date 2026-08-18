@@ -50,10 +50,17 @@ export function enable(ctx) {
 
     // One-time CSS (display-guarded: module state resets on reload).
     const display = Gdk.Display.get_default();
-    if (display && !display._theshellAppMenuCssInstalled) {
-        display._theshellAppMenuCssInstalled = true;
-        const css = new Gtk.CssProvider();
-        css.load_from_string(
+    if (display) {
+        // ONE provider per display, but the TEXT reloads on every enable — a
+        // hot-reloaded extension must be able to update its own styling
+        // (EXTENSIONS.md#hot-reload), not serve the old sheet until restart.
+        let provider = display._theshellAppMenuCssProvider;
+        if (!provider) {
+            provider = new Gtk.CssProvider();
+            display._theshellAppMenuCssProvider = provider;
+            Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+        }
+        provider.load_from_string(
             '.kickoff-sidebar { background: rgba(255,255,255,0.04); border-radius: 10px; padding: 4px; }' +
             '.kickoff-sidebar row { border-radius: 8px; padding: 7px 10px; }' +
             '.kickoff-sidebar row:selected { background: alpha(currentColor, 0.14); color: inherit; }' +
@@ -61,7 +68,6 @@ export function enable(ctx) {
             '.kickoff-app:hover { background: alpha(currentColor, 0.08); }' +
             '.kickoff-app label { font-size: 0.85em; }' +
             '.kickoff-power { border-radius: 8px; }');
-        Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
 
     const btn = new Gtk.Button({ halign: Gtk.Align.CENTER, valign: Gtk.Align.CENTER });
