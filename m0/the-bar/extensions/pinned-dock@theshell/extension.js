@@ -176,6 +176,25 @@ export function enable(ctx) {
 
     const load = () => {
         pins = readPins();
+        // First run only (no pins.json yet): seed from the placement's
+        // `settings.defaults` (desktop ids) — presets ship a sensible dock
+        // without ever fighting the user's own pin edits, which win forever
+        // after (the seed is persisted immediately). Missing apps are skipped.
+        if (pins.length === 0 && !GLib.file_test(pinsPath, GLib.FileTest.EXISTS)
+            && Array.isArray(ctx.settings?.defaults)) {
+            const seeded = [];
+            for (const id of ctx.settings.defaults) {
+                try {
+                    if (Gio.DesktopAppInfo.new(`${id}.desktop`)) {
+                        seeded.push({ kind: 'app', app: `${id}` });
+                    }
+                } catch (e) { /* not installed: skip */ }
+            }
+            if (seeded.length) {
+                pins = seeded;
+                writePins();
+            }
+        }
         render();
     };
     load();
