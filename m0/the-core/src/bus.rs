@@ -139,6 +139,8 @@ pub enum DbusCmd {
     },
     /// `Outputs1.Confirm` — keep (and persist) a confirm-gated apply.
     ConfirmOutputs { reply: async_channel::Sender<String> },
+    /// `Workspaces1.SetPolicy` — switch the workspace counting policy.
+    SetWorkspacePolicy(crate::workspace::WorkspacePolicy),
     /// `Diagnostics1.GetStats` — frame-timing snapshot as JSON.
     PerfStats { reply: async_channel::Sender<String> },
     /// `Diagnostics1.SetHud` — toggle the on-screen perf HUD.
@@ -157,6 +159,9 @@ pub enum DbusCmd {
 pub enum BusSignal {
     /// `Workspaces1.ActiveChanged(id)`.
     ActiveChanged(u32),
+    /// `Workspaces1.WorkspacesChanged(count)` — the workspace COUNT changed
+    /// (dynamic growth/collapse, policy change); re-render pills/pagers.
+    WorkspacesChanged(u32),
     /// `Overview1.StateChanged(state, progress)`.
     OverviewChanged { state: u32, progress: f64 },
     /// `Windows1.Changed` — the window list (or any window's metadata) changed.
@@ -203,12 +208,13 @@ pub struct SharedState {
     /// (the bar's slide-in, the wallpaper's zoom-settle) read it via the
     /// `Core1.ReducedAnimations` property and skip their entry animations.
     reduced_animations: std::sync::atomic::AtomicBool,
-    /// Fixed set of workspace ids for M0 (no dynamic-workspace policy yet).
-    pub workspaces: Vec<u32>,
+    /// Number of workspaces (ids are positional: 0..count). Dynamic policy
+    /// grows/shrinks it; the single writer is the compositor thread.
+    workspace_count: AtomicU32,
 }
 
 impl SharedState {
-    pub fn new(active: u32, workspaces: Vec<u32>) -> Arc<Self> {
+    pub fn new(active: u32, workspace_count: u32) -> Arc<Self> {
         Arc::new(Self {
             active: AtomicU32::new(active),
             overview: AtomicU32::new(0),
@@ -216,8 +222,16 @@ impl SharedState {
             windows: std::sync::Mutex::new(Vec::new()),
             outputs_json: std::sync::Mutex::new(r#"{"backend":"none","outputs":[]}"#.to_string()),
             reduced_animations: std::sync::atomic::AtomicBool::new(false),
-            workspaces,
+            workspace_count: AtomicU32::new(workspace_count),
         })
+    }
+
+    pub fn workspace_count(&self) -> u32 {
+        self.workspace_count.load(Ordering::SeqCst)
+    }
+
+    pub fn set_workspace_count(&self, count: u32) {
+        self.workspace_count.store(count, Ordering::SeqCst);
     }
 
     pub fn active(&self) -> u32 {
@@ -364,7 +378,10 @@ impl Core1 {
         );
         map.insert(
             "workspaces".to_string(),
-            OwnedValue::try_from(Value::from(self.shared.workspaces.clone())).map_err(to_fdo)?,
+            OwnedValue::try_from(Value::from(
+                (0..self.shared.workspace_count()).collect::<Vec<u32>>(),
+            ))
+            .map_err(to_fdo)?,
         );
         Ok(map)
     }
@@ -609,9 +626,47 @@ impl Workspaces1 {
         Ok(())
     }
 
+    /// Read-only `WorkspaceCount: u` — live count under the current policy.
+    /// Derived (`EmitsChangedSignal=false`); updates come via `WorkspacesChanged`.
+    #[zbus(property(emits_changed_signal = "false"))]
+    fn workspace_count(&self) -> u32 {
+        self.shared.workspace_count()
+    }
+
+    /// `SetPolicy(s mode, u count)` — `mode` ∈ `dynamic|fixed`; `count` is the
+    /// fixed size (ignored for dynamic; clamped 1..=16). Persisted. PRIVILEGED.
+    async fn set_policy(
+        &self,
+        mode: &str,
+        count: u32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
+        let policy = match mode {
+            "dynamic" => crate::workspace::WorkspacePolicy::Dynamic,
+            "fixed" => crate::workspace::WorkspacePolicy::Fixed {
+                count: count.clamp(1, 16) as usize,
+            },
+            _ => {
+                return Err(zbus::fdo::Error::InvalidArgs(
+                    "mode must be 'dynamic' or 'fixed'".into(),
+                ))
+            }
+        };
+        self.cmd_tx
+            .send(DbusCmd::SetWorkspacePolicy(policy))
+            .map_err(to_fdo)?;
+        Ok(())
+    }
+
     /// `ActiveChanged(u id)` — fired by the compositor via [`emit_active_changed`].
     #[zbus(signal)]
     async fn active_changed(emitter: &SignalEmitter<'_>, id: u32) -> zbus::Result<()>;
+
+    /// `WorkspacesChanged(u count)` — the workspace count changed.
+    #[zbus(signal)]
+    async fn workspaces_changed(emitter: &SignalEmitter<'_>, count: u32) -> zbus::Result<()>;
 }
 
 //
@@ -785,10 +840,10 @@ impl Windows1 {
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> zbus::fdo::Result<()> {
         authorize_component(&header, conn).await?;
-        if ws as usize >= self.shared.workspaces.len() {
+        if ws >= self.shared.workspace_count() {
             return Err(zbus::fdo::Error::InvalidArgs(format!(
                 "workspace {ws} out of range (0..{})",
-                self.shared.workspaces.len()
+                self.shared.workspace_count()
             )));
         }
         self.cmd_tx
@@ -1109,6 +1164,13 @@ pub fn emit_active_changed(conn: &Connection, id: u32) -> zbus::Result<()> {
     let object_server = conn.object_server();
     let iface = object_server.interface::<_, Workspaces1>(WORKSPACES_PATH)?;
     zbus::block_on(Workspaces1::active_changed(iface.signal_emitter(), id))
+}
+
+/// Emit `org.theshell.Workspaces1.WorkspacesChanged(count)` — bus-emit thread only.
+pub fn emit_workspaces_changed(conn: &Connection, count: u32) -> zbus::Result<()> {
+    let object_server = conn.object_server();
+    let iface = object_server.interface::<_, Workspaces1>(WORKSPACES_PATH)?;
+    zbus::block_on(Workspaces1::workspaces_changed(iface.signal_emitter(), count))
 }
 
 /// Emit `org.theshell.Overview1.StateChanged(state, progress)` from outside a handler.

@@ -58,9 +58,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing_subscriber::fmt().init();
     }
 
-    let workspaces = vec![0u32, 1, 2, 3];
-    let count = workspaces.len() as u32;
-    let shared = SharedState::new(0, workspaces);
+    let count = 4u32;
+    let shared = SharedState::new(0, count);
 
     // Bus -> probe command channel (lives on this thread).
     let (cmd_tx, cmd_channel) = channel::<DbusCmd>();

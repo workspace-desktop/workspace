@@ -57,6 +57,10 @@ impl TheCore {
     /// queue the `Changed` / `FocusChanged` signals. Idempotent and cheap — safe to
     /// call from every coarse "something about windows moved" site.
     pub fn refresh_windows_snapshot(&mut self) {
+        // The workspace population may have changed (map/close/move): keep the
+        // dynamic invariant before publishing the snapshot. Idempotent, cheap,
+        // and re-entrancy-guarded (activate paths call back into here).
+        self.ensure_workspace_invariant();
         let focused = self
             .seat
             .get_keyboard()

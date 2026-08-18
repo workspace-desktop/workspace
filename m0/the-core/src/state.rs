@@ -258,6 +258,14 @@ pub struct TheCore {
     // Minimal in-memory workspace state (no dynamic-workspace policy in M0).
     /// Index of the active workspace (`0..WORKSPACE_COUNT`).
     pub active_workspace: usize,
+    /// Workspace counting policy (dynamic like GNOME, or a fixed count).
+    /// Persisted in ~/.config/theshell/workspaces.json.
+    pub workspace_policy: crate::workspace::WorkspacePolicy,
+    /// Where a macOS-style fullscreened window returns to: window id → the
+    /// ORIGIN workspace's stable id (indexes shift; identities don't).
+    pub fullscreen_origins: std::collections::HashMap<crate::layout::WinId, u64>,
+    /// Re-entrancy guard for [`TheCore::ensure_workspace_invariant`].
+    pub workspace_invariant_running: bool,
     /// The fixed set of workspaces. Each owns its placement [`Layout`] and, while
     /// inactive, its stashed windows; the ACTIVE workspace keeps its windows in
     /// [`Self::space`] instead (so the `Space` stays authoritative for what is on
@@ -543,15 +551,19 @@ impl TheCore {
             tracing::info!("virtual GPU(s) detected — reduced animations, primary-plane compositing");
         }
 
-        // Minimal workspace state: WORKSPACE_COUNT workspaces, ids 0..N, active 0.
-        // Each defaults to a Floating layout (today's behaviour).
-        let workspace_ids: Vec<u32> = (0..WORKSPACE_COUNT as u32).collect();
-        let shared = SharedState::new(0, workspace_ids);
+        // Workspace policy: GNOME-style dynamic by default (starts with one
+        // workspace; the invariant grows it), or a persisted fixed count.
+        let workspace_policy = crate::workspace::WorkspacePolicy::load();
+        let initial_count = match workspace_policy {
+            crate::workspace::WorkspacePolicy::Dynamic => 1,
+            crate::workspace::WorkspacePolicy::Fixed { count } => count.clamp(1, 16),
+        };
+        let shared = SharedState::new(0, initial_count as u32);
         shared.set_reduced_animations(match std::env::var("THESHELL_REDUCED_ANIMATIONS") {
             Ok(v) => v == "1",
             Err(_) => virtual_gpu_detected,
         });
-        let workspaces = (0..WORKSPACE_COUNT)
+        let workspaces = (0..initial_count)
             .map(|_| Workspace::new_mixed())
             .collect();
 
@@ -616,6 +628,9 @@ impl TheCore {
             loop_handle,
             winit_redraw: None,
             active_workspace: 0,
+            workspace_policy,
+            fullscreen_origins: std::collections::HashMap::new(),
+            workspace_invariant_running: false,
             workspaces,
             win_ids: WinIdAllocator::default(),
             shared,
@@ -677,6 +692,9 @@ impl TheCore {
                 if let Event::Msg(cmd) = event {
                     match cmd {
                         DbusCmd::Activate(id) => data.state.activate_workspace(id),
+                        DbusCmd::SetWorkspacePolicy(policy) => {
+                            data.state.set_workspace_policy(policy)
+                        }
                         DbusCmd::SetLayout { workspace, kind } => {
                             data.state.set_workspace_layout(workspace as usize, kind)
                         }
@@ -812,6 +830,9 @@ impl TheCore {
                 while let Ok(sig) = sig_rx.recv() {
                     let res = match sig {
                         BusSignal::ActiveChanged(id) => bus::emit_active_changed(&conn, id),
+                        BusSignal::WorkspacesChanged(count) => {
+                            bus::emit_workspaces_changed(&conn, count)
+                        }
                         BusSignal::OverviewChanged { state, progress } => {
                             bus::emit_overview_changed(&conn, state, progress)
                         }
