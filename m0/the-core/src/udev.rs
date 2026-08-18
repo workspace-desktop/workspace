@@ -993,6 +993,24 @@ fn paint_surface(
         // skipped with it.
         let t = state.overview_t();
         let view_output = mirror_src.as_ref().unwrap_or(output);
+        // Exit fade over the overview (chrome_elements — which carries it on the
+        // normal path — is skipped in this branch).
+        if let Some(alpha) = state.shutdown_fade_alpha() {
+            let geo = state.space.output_geometry(view_output).unwrap_or_default();
+            state.shutdown_fade_buffer.resize(geo.size);
+            elements.push(
+                crate::overview::OverviewElement::Chrome(
+                    smithay::backend::renderer::element::solid::SolidColorRenderElement::from_buffer(
+                        &state.shutdown_fade_buffer,
+                        (0, 0),
+                        1.0,
+                        alpha,
+                        smithay::backend::renderer::element::Kind::Unspecified,
+                    ),
+                )
+                .into(),
+            );
+        }
         elements.extend(
             crate::overview::overview_elements::<GlesRenderer>(state, renderer, view_output, t)
                 .into_iter()
@@ -1263,7 +1281,10 @@ fn paint_surface(
     let overlay_anim_active = state.drag_preview_since.is_some_and(|since| {
         state.start_time.elapsed().saturating_sub(since) < Duration::from_millis(120)
     });
-    if (overlay_anim_active && state.drag_preview.is_some()) || state.overview_anim_active() {
+    if (overlay_anim_active && state.drag_preview.is_some())
+        || state.overview_anim_active()
+        || state.session_anim_active()
+    {
         state.queue_redraw();
     }
 }

@@ -561,6 +561,74 @@ pub fn chrome_elements(
         &mut state.constraint_buffers,
         1.0,
     ));
+
+    // --- session chrome: boot splash + exit fade (front-most of the chrome) ---
+    // The splash: a "Workspace" wordmark centered on the first output while the
+    // desktop assembles (dismissed when the first layer surface arrives).
+    if let Some(alpha) = state.boot_splash_alpha() {
+        const SPLASH_W: i32 = 420;
+        const SPLASH_H: i32 = 64;
+        if state.boot_splash_buffer.is_none() {
+            let rgba = state.text_renderer.rasterize(
+                "Workspace",
+                SPLASH_W,
+                SPLASH_H,
+                34.0,
+                [214, 212, 224],
+                true,
+            );
+            state.boot_splash_buffer = Some((
+                MemoryRenderBuffer::from_slice(
+                    &rgba,
+                    Fourcc::Abgr8888,
+                    (SPLASH_W, SPLASH_H),
+                    1,
+                    Transform::Normal,
+                    None,
+                ),
+                (SPLASH_W, SPLASH_H),
+            ));
+        }
+        let geo = state
+            .space
+            .outputs()
+            .next()
+            .and_then(|o| state.space.output_geometry(o));
+        if let (Some(geo), Some((buffer, (w, h)))) = (geo, state.boot_splash_buffer.as_ref()) {
+            let loc = Point::from((
+                geo.loc.x + (geo.size.w - w) / 2,
+                geo.loc.y + (geo.size.h - h) / 2,
+            ));
+            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                loc.to_physical_precise_round(Scale::from(1.0)),
+                buffer,
+                Some(alpha),
+                None,
+                None,
+                Kind::Unspecified,
+            ) {
+                overlays.insert(0, OverlayElement::Memory(e));
+            }
+        }
+    }
+    // The exit fade covers EVERYTHING chrome-level (windows, bars, splash).
+    if let Some(alpha) = state.shutdown_fade_alpha() {
+        let bbox = state
+            .outputs_bbox()
+            .unwrap_or_else(|| Rectangle::from_size((4096, 4096).into()));
+        state.shutdown_fade_buffer.resize(bbox.size);
+        overlays.insert(
+            0,
+            OverlayElement::Solid(SolidColorRenderElement::from_buffer(
+                &state.shutdown_fade_buffer,
+                bbox.loc.to_physical_precise_round(Scale::from(1.0)),
+                Scale::from(1.0),
+                alpha,
+                Kind::Unspecified,
+            )),
+        );
+    }
     overlays
 }
 

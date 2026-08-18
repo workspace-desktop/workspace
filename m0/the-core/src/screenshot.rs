@@ -94,6 +94,14 @@ pub fn capture_offscreen(
             .map(|_| ())
             .map_err(|e| format!("{e:?}"))
     } else {
+        // Shell chrome (drop pill, tab strips, boot splash, exit fade) is
+        // frame-transient and normally excluded from captures. The debug env
+        // includes it — for verifying/documenting the chrome itself.
+        let overlays = if std::env::var_os("THESHELL_CAPTURE_CHROME").is_some() {
+            crate::overlay::chrome_elements(state, renderer)
+        } else {
+            Vec::new()
+        };
         render_output::<_, crate::overlay::OverlayElement<GlesRenderer>, _, _>(
             output,
             renderer,
@@ -101,7 +109,7 @@ pub fn capture_offscreen(
             1.0,
             0,
             [&state.space],
-            &[],
+            &overlays,
             &mut tracker,
             [0.1, 0.1, 0.1, 1.0],
         )

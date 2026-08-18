@@ -217,9 +217,28 @@ pub fn init_winit(
                             // The normal overlays (drop pill, tab chrome) belong to
                             // the 1:1 scene and are skipped with it.
                             let t = state.overview_t();
-                            let elements = crate::overview::overview_elements::<GlesRenderer>(
+                            let mut elements = crate::overview::overview_elements::<GlesRenderer>(
                                 state, renderer, &output, t,
                             );
+                            // The exit fade must cover the overview too (logout
+                            // from the power menu while it's open).
+                            if let Some(alpha) = state.shutdown_fade_alpha() {
+                                let geo =
+                                    state.space.output_geometry(&output).unwrap_or_default();
+                                state.shutdown_fade_buffer.resize(geo.size);
+                                elements.insert(
+                                    0,
+                                    crate::overview::OverviewElement::Chrome(
+                                        smithay::backend::renderer::element::solid::SolidColorRenderElement::from_buffer(
+                                            &state.shutdown_fade_buffer,
+                                            (0, 0),
+                                            1.0,
+                                            alpha,
+                                            smithay::backend::renderer::element::Kind::Unspecified,
+                                        ),
+                                    ),
+                                );
+                            }
                             match damage_tracker.render_output(
                                 renderer,
                                 &mut framebuffer,
@@ -321,6 +340,7 @@ pub fn init_winit(
                     });
                     if (overlay_anim_active && state.drag_preview.is_some())
                         || state.overview_anim_active()
+                        || state.session_anim_active()
                     {
                         state.queue_redraw();
                     }

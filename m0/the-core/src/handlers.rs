@@ -523,6 +523,9 @@ impl WlrLayerShellHandler for TheCore {
             return;
         };
         tracing::info!(%namespace, ?_layer, "mapping layer surface");
+        // The first shell surface (bar/wallpaper) means the desktop is
+        // assembling: fade the boot splash out under it.
+        self.dismiss_boot_splash();
         let mut map = layer_map_for_output(&output);
         if let Err(err) = map.map_layer(&LayerSurface::new(surface, namespace)) {
             tracing::warn!(?err, "failed to map layer surface");
