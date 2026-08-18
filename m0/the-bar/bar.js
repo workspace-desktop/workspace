@@ -176,7 +176,9 @@ function applyAccent(config) {
         `.taskbar-active { border-bottom-color: ${hex}; }` +
         `.taskbar-active-v { border-left-color: ${hex}; }` +
         `.notif-badge { background: ${hex}; }` +
-        `.ws-pill .ws-dot.active { background: ${hex}; }`
+        `.ws-pill .ws-dot.active { background: ${hex}; }` +
+        `.quick-settings .qs-pill:checked { background: ${hex}; }` +
+        `.quick-settings scale highlight { background: ${hex}; }`
     );
     Gtk.StyleContext.add_provider_for_display(display, _accentProvider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
 }
@@ -669,6 +671,17 @@ function installHandleCss() {
             '.theshell-menu calendar header { background: transparent; color: inherit; }' +
             '.theshell-menu calendar .day-name { opacity: 0.55; font-size: 0.85em; }' +
             '.theshell-menu calendar .week-number { opacity: 0.45; font-size: 0.8em; font-weight: 700; }' +
+            // Quick settings, GNOME-46 language: round icon buttons up top, a
+            // grid of capsule toggles (accent-filled while ON), a fat slider.
+            '.quick-settings .qs-round { border-radius: 99px; min-width: 34px; min-height: 34px; padding: 7px; background: alpha(currentColor, 0.1); }' +
+            '.quick-settings .qs-round:hover { background: alpha(currentColor, 0.18); }' +
+            '.quick-settings .qs-pill { border-radius: 99px; padding: 10px 14px; background: alpha(currentColor, 0.1); }' +
+            '.quick-settings .qs-pill:hover { background: alpha(currentColor, 0.16); }' +
+            '.quick-settings .qs-pill:checked { background: #3584e4; color: #ffffff; }' +
+            '.quick-settings .qs-pill:checked:hover { background: #4a90e8; }' +
+            '.quick-settings scale trough { min-height: 14px; border-radius: 99px; background: alpha(currentColor, 0.15); }' +
+            '.quick-settings scale highlight { border-radius: 99px; background: #3584e4; }' +
+            '.quick-settings scale slider { min-width: 18px; min-height: 18px; border-radius: 99px; background: #ffffff; }' +
             '.theshell-menu calendar label.day-number { padding: 5px 7px; border-radius: 8px; }' +
             '.theshell-menu calendar label.day-number.other-month { opacity: 0.35; }' +
             '.theshell-menu calendar label.day-number.today { background: alpha(currentColor, 0.2); font-weight: 700; }' +

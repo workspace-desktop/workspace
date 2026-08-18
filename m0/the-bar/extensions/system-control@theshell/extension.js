@@ -117,6 +117,7 @@ function buildHeader(ctx, life) {
     // raises the resident instance). The wrapper script resolves via THESHELL_ROOT
     // (the supervisor exports it) with an in-tree fallback.
     const settingsBtn = new Gtk.Button({ icon_name: 'emblem-system-symbolic', has_frame: false });
+    settingsBtn.add_css_class('qs-round');
     settingsBtn.set_tooltip_text('Settings');
     settingsBtn.update_property([Gtk.AccessibleProperty.LABEL], ['Settings']);
     settingsBtn.connect('clicked', () => {
@@ -139,6 +140,7 @@ function buildHeader(ctx, life) {
     row.append(settingsBtn);
 
     const shot = new Gtk.Button({ icon_name: 'camera-photo-symbolic', has_frame: false });
+    shot.add_css_class('qs-round');
     shot.set_tooltip_text('Screenshot');
     shot.update_property([Gtk.AccessibleProperty.LABEL], ['Screenshot']);
     shot.connect('clicked', () => {
@@ -172,6 +174,7 @@ function buildHeader(ctx, life) {
     // secure system modal (Core1.Confirm → the-prompt, un-spoofable + input-isolated),
     // never an inline popover. Suspend needs no confirm (it's fully recoverable).
     const power = new Gtk.Button({ icon_name: 'system-shutdown-symbolic', has_frame: false });
+    power.add_css_class('qs-round');
     power.set_tooltip_text('Power');
     power.update_property([Gtk.AccessibleProperty.LABEL], ['Power']);
     const menu = new Gtk.Popover();
@@ -809,6 +812,118 @@ function buildMedia(ctx, life) {
 
 // --- assembly -------------------------------------------------------------------
 
+
+// --- the GNOME toggle grid ------------------------------------------------------
+// Two columns of pill toggles, GNOME-46 style: accent-filled while ON. Only
+// REAL, working switches — nothing decorative: Dark Style (the standard
+// color-scheme key), Do Not Disturb (the notification daemon), Bluetooth power
+// (bluetoothctl, when present), and Power Mode cycling (powerprofilesctl, when
+// present). Wired/Wi-Fi state lives in the network section below it.
+function buildToggleGrid(ctx, life) {
+    const { Gtk, Gio, GLib } = ctx;
+    const grid = new Gtk.Grid({ column_spacing: 8, row_spacing: 8, column_homogeneous: true });
+    let idx = 0;
+    const place = (w) => {
+        grid.attach(w, idx % 2, Math.floor(idx / 2), 1, 1);
+        idx += 1;
+    };
+    const pill = (iconName, text) => {
+        const b = new Gtk.ToggleButton();
+        b.add_css_class('qs-pill');
+        const h = new Gtk.Box({ spacing: 8 });
+        h.append(new Gtk.Image({ icon_name: iconName, pixel_size: 16 }));
+        const l = new Gtk.Label({ label: text, xalign: 0, hexpand: true, ellipsize: 3 });
+        h.append(l);
+        b.set_child(h);
+        return { b, l };
+    };
+
+    // Dark Style — org.gnome.desktop.interface color-scheme (same key the
+    // Appearance page writes; wallpaper theme:auto and GTK apps follow it).
+    try {
+        const src = Gio.SettingsSchemaSource.get_default();
+        if (src && src.lookup('org.gnome.desktop.interface', true)) {
+            const st = Gio.Settings.new('org.gnome.desktop.interface');
+            const { b } = pill('weather-clear-night-symbolic', 'Dark Style');
+            const sync = () => b.set_active(st.get_string('color-scheme') === 'prefer-dark');
+            sync();
+            ctx.connect(b, 'toggled', () => {
+                const want = b.get_active() ? 'prefer-dark' : 'default';
+                if (st.get_string('color-scheme') !== want) st.set_string('color-scheme', want);
+            });
+            ctx.connect(st, 'changed::color-scheme', sync);
+            place(b);
+        }
+    } catch (e) { ctx.logError(e, 'qs: dark style toggle'); }
+
+    // Do Not Disturb — the notification daemon's shell interface.
+    try {
+        const DndProxy = Gio.DBusProxy.makeProxyWrapper(`
+<node><interface name="org.theshell.Notifications1">
+  <method name="GetDnd"><arg type="b" direction="out" name="enabled"/></method>
+  <method name="SetDnd"><arg type="b" direction="in" name="enabled"/></method>
+  <signal name="Changed"/>
+</interface></node>`);
+        const { b } = pill('notifications-disabled-symbolic', 'Do Not Disturb');
+        let applying = false;
+        DndProxy(Gio.DBus.session, 'org.freedesktop.Notifications', '/org/freedesktop/Notifications',
+            (p, err) => {
+                if (!life.alive() || err) { b.set_sensitive(false); return; }
+                const sync = () => p.GetDndRemote((r, e2) => {
+                    if (!life.alive() || e2) return;
+                    applying = true;
+                    b.set_active(r?.[0] === true);
+                    applying = false;
+                });
+                ctx.subscribeSignal(p, 'Changed', sync);
+                sync();
+                ctx.connect(b, 'toggled', () => {
+                    if (!applying) p.SetDndRemote(b.get_active(), () => {});
+                });
+            });
+        place(b);
+    } catch (e) { ctx.logError(e, 'qs: dnd toggle'); }
+
+    // Bluetooth power — only when bluetoothctl exists AND a controller answers.
+    hasExe(ctx, life, 'bluetoothctl', (ok) => {
+        if (!ok || !life.alive()) return;
+        spawn(ctx, life, ['bluetoothctl', 'show'], (ok2, out) => {
+            if (!ok2 || !life.alive() || !out.includes('Controller')) return;
+            const { b } = pill('bluetooth-active-symbolic', 'Bluetooth');
+            b.set_active(/Powered:\s*yes/.test(out));
+            ctx.connect(b, 'toggled', () => {
+                spawn(ctx, life, ['bluetoothctl', 'power', b.get_active() ? 'on' : 'off'], () => {});
+            });
+            place(b);
+        });
+    });
+
+    // Power Mode — cycles balanced/power-saver/performance via powerprofilesctl.
+    hasExe(ctx, life, 'powerprofilesctl', (ok) => {
+        if (!ok || !life.alive()) return;
+        const { b, l } = pill('power-profile-balanced-symbolic', 'Power Mode');
+        const order = ['balanced', 'power-saver', 'performance'];
+        const relabel = () => spawn(ctx, life, ['powerprofilesctl', 'get'], (ok2, out) => {
+            if (!ok2 || !life.alive()) return;
+            const cur = out.trim();
+            l.set_label(`Power: ${cur.replace('power-saver', 'saver')}`);
+            b.set_active(cur !== 'balanced');
+        });
+        ctx.connect(b, 'clicked', () => {
+            spawn(ctx, life, ['powerprofilesctl', 'get'], (ok2, out) => {
+                if (!ok2 || !life.alive()) return;
+                const next = order[(order.indexOf(out.trim()) + 1) % order.length];
+                spawn(ctx, life, ['powerprofilesctl', 'set', next], relabel);
+            });
+        });
+        relabel();
+        life.onOpen(relabel);
+        place(b);
+    });
+
+    return grid;
+}
+
 export function enable(ctx) {
     const { Gtk } = ctx;
 
@@ -1038,7 +1153,7 @@ export function enable(ctx) {
 
     // Each builder is optional + isolated: a throw is caught and that section is dropped, so
     // one broken subsystem can never blank the panel.
-    for (const build of [buildHeader, buildBrightness, buildVolume, buildNetwork, buildMedia]) {
+    for (const build of [buildHeader, buildVolume, buildBrightness, buildToggleGrid, buildMedia, buildNetwork]) {
         let w = null;
         try {
             w = build(ctx, life);
