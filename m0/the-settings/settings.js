@@ -315,10 +315,11 @@ app.connect('activate', () => {
     };
     // Breakpoint on the MONITOR's logical width, not the window's: GTK never
     // lets the window shrink below its natural minimum, so the window width
-    // alone can never fall under the breakpoint (chicken and egg). Frame-tick
-    // watch (GdkSurface::layout proved unreliable under the nested
-    // compositor); runs only while frames are drawn.
-    win.add_tick_callback(() => {
+    // alone can never fall under the breakpoint (chicken and egg). A 500ms
+    // poll (GdkSurface::layout proved unreliable under the nested
+    // compositor); removed when the window dies.
+    const adaptiveTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+        if (!win) return GLib.SOURCE_REMOVE;
         let w = 0;
         try {
             const surface = win.get_surface();

@@ -181,54 +181,15 @@ fn rightmost_output_edge(outputs: &[(i32, i32)]) -> i32 {
 /// Returns once registered; [`crate::run`] drives the loop. Errors that mean the backend
 /// genuinely can't run (no seat, can't watch udev) propagate; a single bad GPU/output is
 /// logged and skipped, never fatal.
-/// The kernel driver name behind the first DRM card (`/sys/class/drm/card*/device/driver`),
-/// used only to recognize virtual GPUs for the reduced-animations policy.
-fn primary_drm_driver() -> Option<String> {
-    for entry in std::fs::read_dir("/sys/class/drm").ok()? {
-        let entry = entry.ok()?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with("card") || name.contains('-') {
-            continue;
-        }
-        if let Ok(link) = std::fs::read_link(entry.path().join("device/driver")) {
-            if let Some(driver) = link.file_name() {
-                return Some(driver.to_string_lossy().into_owned());
-            }
-        }
-    }
-    None
-}
-
 pub fn init_udev(
     event_loop: &mut EventLoop<'static, CalloopData>,
     data: &mut CalloopData,
 ) -> Result<(), Box<dyn std::error::Error>> {
     data.state.perf.backend = "drm";
     data.state.arm_hud_timer();
-    // Virtual-GPU detection ALWAYS runs: it drives the plane-offload
-    // workaround (broken vmwgfx cursor planes) regardless of any animation
-    // preference. The THESHELL_REDUCED_ANIMATIONS env only overrides the
-    // ANIMATION policy (=0 keeps animations on a VM; =1 forces them off on
-    // real hardware).
-    if let Some(driver) = primary_drm_driver() {
-        let virtual_gpu = matches!(
-            driver.as_str(),
-            "vmwgfx" | "virtio_gpu" | "virtio-gpu" | "vboxvideo" | "bochs-drm" | "bochs"
-                | "cirrus" | "qxl"
-        );
-        if virtual_gpu {
-            tracing::info!(%driver, "udev: virtual GPU — composing on the primary plane only");
-            data.state.virtual_gpu = true;
-            if std::env::var("THESHELL_REDUCED_ANIMATIONS").is_err() {
-                tracing::info!("udev: virtual GPU — reducing animations");
-                data.state.reduced_animations = true;
-            }
-        }
-    }
-    data.state
-        .shared
-        .set_reduced_animations(data.state.reduced_animations);
+    // Virtual-GPU policy is decided in TheCore::new (before the bus name is
+    // acquired — clients read ReducedAnimations exactly once at startup, so
+    // it must be correct before they can exist). Nothing to do here.
     let (session, session_notifier) = LibSeatSession::new()?;
     let seat_name = session.seat();
     tracing::info!(seat = %seat_name, "udev: acquired libseat session");

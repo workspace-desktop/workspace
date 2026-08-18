@@ -509,10 +509,48 @@ impl TheCore {
         let socket_name = Self::init_wayland_listener(display, event_loop);
         let loop_signal = event_loop.get_signal();
 
+        // Virtual-GPU detection happens HERE, before the bus name goes up:
+        // clients read Core1.ReducedAnimations exactly once at startup, so the
+        // value must be final before the supervisor can start them. All DRM
+        // cards must be virtual/software to qualify — a hybrid box with one
+        // real GPU keeps full animations and plane offloads.
+        let virtual_gpu_detected = {
+            let virt = |d: &str| {
+                matches!(
+                    d,
+                    "vmwgfx" | "virtio_gpu" | "virtio-gpu" | "vboxvideo" | "bochs-drm"
+                        | "bochs" | "cirrus" | "qxl" | "hyperv_drm" | "simpledrm"
+                )
+            };
+            let mut drivers: Vec<String> = Vec::new();
+            if let Ok(dir) = std::fs::read_dir("/sys/class/drm") {
+                for entry in dir.flatten() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy().into_owned();
+                    if !name.starts_with("card") || name.contains('-') {
+                        continue;
+                    }
+                    if let Ok(link) = std::fs::read_link(entry.path().join("device/driver")) {
+                        if let Some(driver) = link.file_name() {
+                            drivers.push(driver.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
+            !drivers.is_empty() && drivers.iter().all(|d| virt(d))
+        };
+        if virtual_gpu_detected {
+            tracing::info!("virtual GPU(s) detected — reduced animations, primary-plane compositing");
+        }
+
         // Minimal workspace state: WORKSPACE_COUNT workspaces, ids 0..N, active 0.
         // Each defaults to a Floating layout (today's behaviour).
         let workspace_ids: Vec<u32> = (0..WORKSPACE_COUNT as u32).collect();
         let shared = SharedState::new(0, workspace_ids);
+        shared.set_reduced_animations(match std::env::var("THESHELL_REDUCED_ANIMATIONS") {
+            Ok(v) => v == "1",
+            Err(_) => virtual_gpu_detected,
+        });
         let workspaces = (0..WORKSPACE_COUNT)
             .map(|_| Workspace::new_mixed())
             .collect();
@@ -565,9 +603,11 @@ impl TheCore {
             grid_children: Vec::new(),
             hidden_dashes: Vec::new(),
             perf: crate::perf::PerfStats::new(),
-            reduced_animations: std::env::var("THESHELL_REDUCED_ANIMATIONS")
-                .is_ok_and(|v| v == "1"),
-            virtual_gpu: false,
+            reduced_animations: match std::env::var("THESHELL_REDUCED_ANIMATIONS") {
+                Ok(v) => v == "1",
+                Err(_) => virtual_gpu_detected,
+            },
+            virtual_gpu: virtual_gpu_detected,
             hot_corner_inside: false,
             overview_scroll_accum: 0.0,
             dead_layer_surfaces: std::collections::HashSet::new(),
@@ -2125,8 +2165,10 @@ impl TheCore {
     /// before the winit backend is up (probe/tests).
     /// Begin the session-exit fade (idempotent). The scene fades to black over
     /// [`Self::SHUTDOWN_FADE`]; completion (checked in the render path via
-    /// [`Self::shutdown_fade_alpha`]) stops the loop. A safety timer also stops
-    /// it ~2× later, so a session with no repainting output still exits.
+    /// [`Self::shutdown_fade_alpha`]) stops the loop; the duration comes from
+    /// `self.shutdown_fade()` (shorter under reduced animations). A safety
+    /// timer also stops it ~2× later, so a session with no repainting output
+    /// still exits.
     pub fn start_shutdown_fade(&mut self) {
         if self.shutdown_fade_started.is_some() {
             return;
