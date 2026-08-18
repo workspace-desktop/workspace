@@ -518,6 +518,7 @@ export class ExtensionHost {
         }
         this._mountInSlot(slot, order, e.widget);
         e.mountedSlot = slot;
+        this._notifyContentChanged(); // a move can empty/populate a slot (center-slot detach)
     }
 
     _desiredSlot(uuid, manifest) {
@@ -666,14 +667,16 @@ export class ExtensionHost {
             }
         }
         this._spacers = [];
-        if (!Array.isArray(items)) return;
-        for (const it of items) {
-            if (!it || it.type !== 'spacer') continue;
-            const slot = this._slots[it.slot] ? it.slot : 'start';
-            const w = this._makeSpacer(it, horizontal);
-            this._mountInSlot(slot, it.order ?? 0, w);
-            this._spacers.push({ widget: w, slot });
+        if (Array.isArray(items)) {
+            for (const it of items) {
+                if (!it || it.type !== 'spacer') continue;
+                const slot = this._slots[it.slot] ? it.slot : 'start';
+                const w = this._makeSpacer(it, horizontal);
+                this._mountInSlot(slot, it.order ?? 0, w);
+                this._spacers.push({ widget: w, slot });
+            }
         }
+        this._notifyContentChanged(); // spacer add/remove can empty/populate a slot
     }
 
     // --- mounting (single item, no whole-bar rebuild) -------------------------------

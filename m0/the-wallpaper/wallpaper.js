@@ -183,7 +183,13 @@ function resolveFolder(wp, theme) {
 }
 
 function resolveSource(wp) {
-    return wp.source === 'folder' ? 'folder' : 'image';
+    // Explicit choice wins. UNSET defaults to the folder source: with no
+    // global image configured, "image" mode can only ever render the fallback
+    // fill — a fresh session with pictures in ~/Pictures/wallpaper should
+    // just show them (an empty folder still falls back to the fill).
+    if (wp.source === 'folder') return 'folder';
+    if (wp.source === 'image') return 'image';
+    return typeof wp.image === 'string' && wp.image ? 'image' : 'folder';
 }
 function resolveRotation(wp) {
     const r = wp.folder && wp.folder.rotation;

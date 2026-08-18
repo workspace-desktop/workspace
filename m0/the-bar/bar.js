@@ -226,6 +226,20 @@ function buildBar(cfg0) {
         bar.set_start_widget(slots.start);
         bar.set_center_widget(slots.center);
         bar.set_end_widget(slots.end);
+        // A CenterBox with a center widget measures SYMMETRICALLY: natural length =
+        // 2×max(start, end) + center, so a natural-sized (fit/free) bar whose center
+        // slot is empty doubles its surface — half of it blank capsule. Detach the
+        // center box while it has no children (the closure ref keeps it alive for
+        // re-attach); a stretched `fill` bar never shows the difference, but this
+        // keeps its measurement honest too. Editor insertion markers count as
+        // children, so an open editor re-attaches the slot and its "+" stays visible.
+        const syncCenterSlot = () => {
+            const want = !!slots.center.get_first_child();
+            const has = bar.get_center_widget() === slots.center;
+            if (want && !has) bar.set_center_widget(slots.center);
+            else if (!want && has) bar.set_center_widget(null);
+        };
+        syncCenterSlot();
 
         // The geometry extensions see (ctx.barEdge / ctx.barSize): tracks every reconcile,
         // INCLUDING live previews — the editor re-arranges the bar before saving, and a
@@ -492,13 +506,18 @@ function buildBar(cfg0) {
                 return true;
             },
         });
-        inbarSync = () => inbar.sync();
+        // Every marker/content mutation funnels through here: seat the "+" markers,
+        // THEN re-evaluate the center slot (markers are children, see syncCenterSlot).
+        inbarSync = () => {
+            inbar.sync();
+            syncCenterSlot();
+        };
         editorRefresh = (cfg) => editor.refreshBase(cfg);
         // Edit mode toggles the insertion points (markers exist only while the popover
         // shows); async extension mounts re-seat them.
-        editor.popover.connect('show', () => inbar.sync());
-        editor.popover.connect('closed', () => inbar.sync());
-        host.onContentChanged = () => inbar.sync();
+        editor.popover.connect('show', () => inbarSync());
+        editor.popover.connect('closed', () => inbarSync());
+        host.onContentChanged = () => inbarSync();
 
         return {
             /// Apply a fresh resolved config for this same bar id (live, in place).
