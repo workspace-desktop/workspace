@@ -206,20 +206,23 @@ pub fn init_udev(
 ) -> Result<(), Box<dyn std::error::Error>> {
     data.state.perf.backend = "drm";
     data.state.arm_hud_timer();
-    // GNOME-style reduced animations on virtual / software-rendered GPUs:
-    // every animation frame is a full llvmpipe composite on the calloop
-    // thread, which starves input (slow-motion cursor). Explicit env wins.
-    if std::env::var("THESHELL_REDUCED_ANIMATIONS").is_err() {
-        if let Some(driver) = primary_drm_driver() {
-            let virtual_gpu = matches!(
-                driver.as_str(),
-                "vmwgfx" | "virtio_gpu" | "virtio-gpu" | "vboxvideo" | "bochs-drm" | "bochs"
-                    | "cirrus" | "qxl"
-            );
-            if virtual_gpu {
-                tracing::info!(%driver, "udev: virtual GPU — reducing animations, composing on the primary plane only");
+    // Virtual-GPU detection ALWAYS runs: it drives the plane-offload
+    // workaround (broken vmwgfx cursor planes) regardless of any animation
+    // preference. The THESHELL_REDUCED_ANIMATIONS env only overrides the
+    // ANIMATION policy (=0 keeps animations on a VM; =1 forces them off on
+    // real hardware).
+    if let Some(driver) = primary_drm_driver() {
+        let virtual_gpu = matches!(
+            driver.as_str(),
+            "vmwgfx" | "virtio_gpu" | "virtio-gpu" | "vboxvideo" | "bochs-drm" | "bochs"
+                | "cirrus" | "qxl"
+        );
+        if virtual_gpu {
+            tracing::info!(%driver, "udev: virtual GPU — composing on the primary plane only");
+            data.state.virtual_gpu = true;
+            if std::env::var("THESHELL_REDUCED_ANIMATIONS").is_err() {
+                tracing::info!("udev: virtual GPU — reducing animations");
                 data.state.reduced_animations = true;
-                data.state.virtual_gpu = true;
             }
         }
     }
