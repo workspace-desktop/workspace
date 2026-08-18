@@ -427,6 +427,7 @@ where
 pub fn chrome_elements(
     state: &mut crate::state::TheCore,
     renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+    oscale: f64,
 ) -> Vec<OverlayElement<smithay::backend::renderer::gles::GlesRenderer>> {
     use smithay::backend::renderer::gles::GlesRenderer;
     use std::time::Duration;
@@ -437,6 +438,9 @@ pub fn chrome_elements(
     let progress = state
         .drag_preview_since
         .map(|since| {
+            if state.reduced_animations {
+                return 1.0; // pill appears settled — no per-frame composite burst
+            }
             let elapsed = state.start_time.elapsed().saturating_sub(since);
             (elapsed.as_secs_f32() / ANIM_DURATION.as_secs_f32()).min(1.0)
         })
@@ -448,7 +452,7 @@ pub fn chrome_elements(
     let mut overlays = drop_pill_elements::<GlesRenderer>(
         state.drag_preview,
         &mut state.drop_pill,
-        1.0,
+        oscale,
         progress,
     );
     let tab_bars = state.with_layout(|layout, _, _| layout.tab_bars().to_vec());
@@ -521,7 +525,7 @@ pub fn chrome_elements(
         &app_ids,
         &mut state.text_renderer,
         &mut state.tab_chrome,
-        1.0,
+        oscale,
     ));
     // A throttled icon decode must be retried on a LATER frame — the loop is
     // demand-driven, so without arming a redraw the tab would keep its stale/absent
@@ -552,18 +556,19 @@ pub fn chrome_elements(
     overlays.extend(tab_bar_elements::<GlesRenderer>(
         &tab_bars,
         &mut state.tab_buffers,
-        1.0,
+        oscale,
     ));
     // The constraint tint sits closest to the window (added last = bottom of the
     // overlay stack), so tabs/labels stay on top.
     overlays.extend(constraint_elements::<GlesRenderer>(
         &constrained,
         &mut state.constraint_buffers,
-        1.0,
+        oscale,
     ));
 
-    // Perf HUD (front-most; shared with the overview composition).
-    if let Some(e) = hud_render_element(state, renderer) {
+    // Perf HUD (front-most; shared with the overview composition), at this
+    // output's scale.
+    if let Some(e) = hud_render_element(state, renderer, oscale) {
         overlays.insert(0, OverlayElement::Memory(e));
     }
 
@@ -606,7 +611,7 @@ pub fn chrome_elements(
             ));
             if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
-                loc.to_physical_precise_round(Scale::from(1.0)),
+                loc.to_physical_precise_round(Scale::from(oscale)),
                 buffer,
                 Some(alpha),
                 None,
@@ -618,18 +623,24 @@ pub fn chrome_elements(
         }
     }
     // The exit fade covers EVERYTHING chrome-level (windows, bars, splash).
+    // The animated alpha is baked into the BUFFER color (update() bumps its
+    // commit): every fade frame is guaranteed full-surface damage, so strict
+    // dirty-rect scanouts (vmwgfx honors damage exactly) repaint the whole
+    // screen instead of smearing squares wherever other damage happened.
     if let Some(alpha) = state.shutdown_fade_alpha() {
         let bbox = state
             .outputs_bbox()
             .unwrap_or_else(|| Rectangle::from_size((4096, 4096).into()));
-        state.shutdown_fade_buffer.resize(bbox.size);
+        state
+            .shutdown_fade_buffer
+            .update(bbox.size, [0.0, 0.0, 0.0, alpha]);
         overlays.insert(
             0,
             OverlayElement::Solid(SolidColorRenderElement::from_buffer(
                 &state.shutdown_fade_buffer,
-                bbox.loc.to_physical_precise_round(Scale::from(1.0)),
-                Scale::from(1.0),
-                alpha,
+                bbox.loc.to_physical_precise_round(Scale::from(oscale)),
+                Scale::from(oscale),
+                1.0,
                 Kind::Unspecified,
             )),
         );
@@ -648,6 +659,7 @@ pub fn chrome_elements(
 pub fn hud_render_element<R>(
     state: &mut crate::state::TheCore,
     renderer: &mut R,
+    oscale: f64,
 ) -> Option<MemoryRenderBufferRenderElement<R>>
 where
     R: ImportMem,
@@ -692,7 +704,7 @@ where
     let loc = Point::from((geo.loc.x + geo.size.w - w - 12, geo.loc.y + 40));
     MemoryRenderBufferRenderElement::from_buffer(
         renderer,
-        loc.to_physical_precise_round(Scale::from(1.0)),
+        loc.to_physical_precise_round(Scale::from(oscale)),
         buffer,
         None,
         None,

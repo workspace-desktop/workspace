@@ -187,6 +187,9 @@ pub fn init_udev(
 ) -> Result<(), Box<dyn std::error::Error>> {
     data.state.perf.backend = "drm";
     data.state.arm_hud_timer();
+    // Virtual-GPU policy is decided in TheCore::new (before the bus name is
+    // acquired — clients read ReducedAnimations exactly once at startup, so
+    // it must be correct before they can exist). Nothing to do here.
     let (session, session_notifier) = LibSeatSession::new()?;
     let seat_name = session.seat();
     tracing::info!(seat = %seat_name, "udev: acquired libseat session");
@@ -704,10 +707,9 @@ fn create_connector_surface(
     // layout until a configurable monitor-layout policy lands.
     let (w, h) = mode.size();
     // Real physical size (mm) from the connector's EDID when present, so DPI-aware
-    // clients compute density correctly instead of dividing by 0×0. (Output SCALE
-    // stays 1: the render path is pinned to scale 1.0, and advertising a scale the
-    // renderer doesn't honor would make HiDPI worse, not better — that's separate
-    // work.)
+    // clients compute density correctly instead of dividing by 0×0. The output
+    // scale comes from the persisted profile (validated on Apply; CLAMPED here
+    // too — a hand-edited displays.json must not inject a degenerate scale).
     let phys = info.size().map(|(mw, mh)| (mw as i32, mh as i32)).unwrap_or((0, 0));
     // interface() alone is just the connector TYPE — two HDMI monitors would collide.
     // wl_output names must be unique per global (and the hotplug reconcile compares
@@ -755,10 +757,11 @@ fn create_connector_surface(
     let transform = desired
         .map(|d| d.orientation.to_transform())
         .unwrap_or(smithay::utils::Transform::Normal);
+    let scale = desired.map(|d| d.scale).unwrap_or(1.0).clamp(0.5, 3.0);
     output.change_current_state(
         Some(output_mode),
         Some(transform),
-        None,
+        Some(smithay::output::Scale::Fractional(scale)),
         Some(output_location.into()),
     );
     output.set_preferred(output_mode);
@@ -794,14 +797,18 @@ fn create_connector_surface(
     // Advance the running edge past WHATEVER we just placed — a pinned mode-rebuild at
     // its old spot must not be overlapped by a brand-new connector in the same event.
     // A portrait transform swaps the logical footprint's dimensions.
-    let logical_w = if transform == smithay::utils::Transform::_90
-        || transform == smithay::utils::Transform::_270
-        || transform == smithay::utils::Transform::Flipped90
-        || transform == smithay::utils::Transform::Flipped270
-    {
-        h as i32
-    } else {
-        w as i32
+    let logical_w = {
+        let px = if transform == smithay::utils::Transform::_90
+            || transform == smithay::utils::Transform::_270
+            || transform == smithay::utils::Transform::Flipped90
+            || transform == smithay::utils::Transform::Flipped270
+        {
+            h as i32
+        } else {
+            w as i32
+        };
+        // The running edge is LOGICAL: a 4K panel at 200% occupies 1920.
+        (px as f64 / scale).round() as i32
     };
     *next_x = (*next_x).max(output_location.0.saturating_add(logical_w));
     Some((
@@ -996,6 +1003,10 @@ fn paint_surface(
         }
         _ => None,
     };
+    // All elements are composed in the VIEW output's coordinate space (for a
+    // mirror: the source's), at ITS scale; the mirror wrapper below rescales
+    // the finished scene into this CRTC's physical frame.
+    let view_scale = view_output.current_scale().fractional_scale();
     let mut elements: Vec<UdevOutputElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>> =
         crate::cursor::cursor_elements(
             renderer,
@@ -1003,6 +1014,7 @@ fn paint_surface(
             &mut state.cursor_fallback,
             pointer_location,
             output_geo,
+            view_scale,
         )
         .into_iter()
         .map(Into::into)
@@ -1019,14 +1031,18 @@ fn paint_surface(
         // normal path — is skipped in this branch).
         if let Some(alpha) = state.shutdown_fade_alpha() {
             let geo = state.space.output_geometry(view_output).unwrap_or_default();
-            state.shutdown_fade_buffer.resize(geo.size);
+            // Alpha in the buffer color: full damage per fade frame (see
+            // overlay.rs for the dirty-rect story).
+            state
+                .shutdown_fade_buffer
+                .update(geo.size, [0.0, 0.0, 0.0, alpha]);
             elements.push(
                 crate::overview::OverviewElement::Chrome(
                     smithay::backend::renderer::element::solid::SolidColorRenderElement::from_buffer(
                         &state.shutdown_fade_buffer,
                         (0, 0),
+                        view_scale,
                         1.0,
-                        alpha,
                         smithay::backend::renderer::element::Kind::Unspecified,
                     ),
                 )
@@ -1044,9 +1060,13 @@ fn paint_surface(
         // GLOBAL space coordinates; relocate it into this output's local frame (the
         // DrmCompositor culls what lands outside, so multi-monitor each CRTC shows
         // only its own slice).
-        let shift = (-output_geo.loc.x, -output_geo.loc.y);
+        // Relocate offsets are PHYSICAL: scale the logical output origin.
+        let shift = (
+            (-output_geo.loc.x as f64 * view_scale).round() as i32,
+            (-output_geo.loc.y as f64 * view_scale).round() as i32,
+        );
         elements.extend(
-            crate::overlay::chrome_elements(state, renderer)
+            crate::overlay::chrome_elements(state, renderer, view_scale)
                 .into_iter()
                 .map(|e| {
                     smithay::backend::renderer::element::utils::RelocateRenderElement::from_element(
@@ -1083,14 +1103,25 @@ fn paint_surface(
     let frame_elements: Vec<
         MirrorFrameElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>,
     > = if mirror_src.is_some() {
+        // PHYSICAL sizes on both sides: the composed source scene is in
+        // source-physical pixels (logical × source scale) and this CRTC's frame
+        // is dest-physical (logical × dest scale) — comparing logical sizes
+        // would mis-fit as soon as either side has a non-1 scale.
+        let dst_scale = output.current_scale().fractional_scale();
         let src_size = output_geo.size;
         let dst_size = state
             .space
             .output_geometry(output)
             .map(|g| g.size)
             .unwrap_or(src_size);
-        let (sw, sh) = (src_size.w.max(1) as f64, src_size.h.max(1) as f64);
-        let (tw, th) = (dst_size.w.max(1) as f64, dst_size.h.max(1) as f64);
+        let (sw, sh) = (
+            (src_size.w.max(1) as f64) * view_scale,
+            (src_size.h.max(1) as f64) * view_scale,
+        );
+        let (tw, th) = (
+            (dst_size.w.max(1) as f64) * dst_scale,
+            (dst_size.h.max(1) as f64) * dst_scale,
+        );
         let scale = (tw / sw).min(th / sh);
         let off_x = ((tw - sw * scale) / 2.0).round() as i32;
         let off_y = ((th - sh * scale) / 2.0).round() as i32;
@@ -1120,6 +1151,7 @@ fn paint_surface(
         elements.into_iter().map(MirrorFrameElements::Direct).collect()
     };
 
+    let state_virtual_gpu = state.virtual_gpu;
     let frame = {
         let Some(udev) = state.udev.as_mut() else {
             return;
@@ -1134,7 +1166,14 @@ fn paint_surface(
             renderer,
             &frame_elements,
             [0.1, 0.1, 0.1, 1.0],
-            FrameFlags::DEFAULT,
+            // Virtual GPUs: no plane offloads — vmwgfx's cursor/overlay planes
+            // are unreliable (black-square cursor artifacts); GL-compose
+            // everything into the primary framebuffer instead.
+            if state_virtual_gpu {
+                FrameFlags::empty()
+            } else {
+                FrameFlags::DEFAULT
+            },
         )
     };
     let frame = match frame {
@@ -1576,6 +1615,18 @@ pub(crate) fn sync_surfaces_to_desired(state: &mut TheCore) {
             output.change_current_state(None, Some(want_transform), None, None);
             tracing::info!(output = %name, transform = ?want_transform, "udev: orientation changed");
         }
+        let want_scale = desired.scale;
+        if (output.current_scale().fractional_scale() - want_scale).abs() > 0.001 {
+            output.change_current_state(
+                None,
+                None,
+                Some(smithay::output::Scale::Fractional(want_scale)),
+                None,
+            );
+            // Logical geometry changed: surfaces re-enter with the new scale
+            // and clients (integer or fractional) re-render accordingly.
+            tracing::info!(output = %name, scale = want_scale, "udev: scale changed");
+        }
         // Mirrors are positioned onto their source by sync_mirror_positions.
         if !state.displays.mirrors.contains_key(&name) {
             let want_loc: smithay::utils::Point<i32, smithay::utils::Logical> =
@@ -1657,6 +1708,29 @@ pub(crate) fn realize_output_config(state: &mut TheCore) {
     }
     state.with_layout(|layout, space, area| layout.arrange(space, area));
     state.queue_redraw();
+    // New scales must reach fractional-scale clients without a remap.
+    state.update_preferred_scales();
+    // A shrunken logical desktop (scale up = smaller logical bounds) can
+    // strand the pointer outside every output until the next motion event —
+    // reclamp it now and re-resolve what's under it.
+    if let Some(pointer) = state.seat.get_pointer() {
+        let pos = pointer.current_location();
+        let clamped = state.clamp_to_outputs(pos);
+        if clamped != pos {
+            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            let under = state.pointer_surface_under(clamped);
+            pointer.motion(
+                state,
+                under,
+                &smithay::input::pointer::MotionEvent {
+                    location: clamped,
+                    serial,
+                    time: state.start_time.elapsed().as_millis() as u32,
+                },
+            );
+            pointer.frame(state);
+        }
+    }
 }
 
 /// Post-realize verification: did the hardware actually accept the desired

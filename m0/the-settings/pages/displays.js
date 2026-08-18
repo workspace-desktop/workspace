@@ -21,12 +21,12 @@ function buildPanel(ctx) {
         spacing: 12,
         margin_top: 28,
         margin_bottom: 36,
-        margin_start: 40,
-        margin_end: 40,
+        margin_start: 24,
+        margin_end: 24,
         halign: Gtk.Align.CENTER,
         hexpand: true,
     });
-    box.set_size_request(620, -1);
+    box.set_size_request(380, -1);
     const title = new Gtk.Label({ label: 'Displays', xalign: 0 });
     title.add_css_class('settings-page-title');
     box.append(title);
@@ -44,10 +44,15 @@ function buildPanel(ctx) {
 
     // --- model helpers ---
     const logicalSize = (o) => {
+        // Logical = mode / scale (positions live in logical space) — a
+        // 3840-wide panel at 200% occupies 1920 in the layout, not 3840.
         const m = o.mode || { width: 1920, height: 1080 };
         const portrait = o.orientation === '90' || o.orientation === '270' ||
             o.orientation === 'flipped-90' || o.orientation === 'flipped-270';
-        return portrait ? { w: m.height, h: m.width } : { w: m.width, h: m.height };
+        const sc = o.scale > 0 ? o.scale : 1.0;
+        const w = Math.round((portrait ? m.height : m.width) / sc);
+        const h = Math.round((portrait ? m.width : m.height) / sc);
+        return { w, h };
     };
     const toWorking = (st) => st.outputs.map((o) => ({
         name: o.name,
@@ -63,6 +68,7 @@ function buildPanel(ctx) {
         orientation: o.orientation || 'normal',
         mirror_of: o.mirror_of || null,
         primary: !!o.primary,
+        scale: typeof o.scale === 'number' && o.scale > 0 ? o.scale : 1.0,
         modes: Array.isArray(o.modes) ? o.modes : [],
         mm_width: o.mm_width,
         mm_height: o.mm_height,
@@ -91,6 +97,7 @@ function buildPanel(ctx) {
             if (o.mode) out.mode = { width: o.mode.width, height: o.mode.height, refresh_mhz: o.mode.refresh_mhz };
             out.position = [o.x, o.y];
             out.orientation = o.orientation;
+            out.scale = o.scale || 1.0;
             if (o.mirror_of) out.mirror_of = o.mirror_of;
             return out;
         }),
@@ -374,6 +381,22 @@ function buildPanel(ctx) {
         const curOr = Math.max(0, orientations.findIndex(([v]) => v === o.orientation));
         details.append(choiceRow('Orientation', orientations.map(([, l]) => l), curOr, (idx) => {
             o.orientation = orientations[idx][0];
+            markDirty();
+        }));
+
+        // GNOME's scale steps. Fractional values render natively for clients
+        // that speak fractional-scale-v1; everything else integer-scales and
+        // the compositor resamples.
+        const scales = [1.0, 1.25, 1.5, 1.75, 2.0];
+        const cur = o.scale > 0 ? o.scale : 1.0;
+        // A hand-edited value (say 1.3) must show as itself, not silently as 100%.
+        if (!scales.some((v) => Math.abs(v - cur) < 0.01)) {
+            scales.push(cur);
+            scales.sort((a, b) => a - b);
+        }
+        const curScale = Math.max(0, scales.findIndex((v) => Math.abs(v - cur) < 0.01));
+        details.append(choiceRow('Scale', scales.map((v) => `${Math.round(v * 100)} %`), curScale, (idx) => {
+            o.scale = scales[idx];
             markDirty();
         }));
 

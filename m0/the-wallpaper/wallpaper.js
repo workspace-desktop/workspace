@@ -475,12 +475,34 @@ const ZoomBin = GObject.registerClass(
         }
     });
 
+// GNOME-style reduced animations (Core1.ReducedAnimations — true on virtual/
+// software GPUs where every animation frame is a full software composite).
+// One synchronous read at startup: the supervisor starts us after the Core's
+// bus is up, and a missing/old Core just keeps animations on.
+const REDUCED_ANIMS = (() => {
+    try {
+        const r = Gio.DBus.session.call_sync(
+            'org.theshell.Core', '/org/theshell/Core',
+            'org.freedesktop.DBus.Properties', 'Get',
+            new GLib.Variant('(ss)', ['org.theshell.Core1', 'ReducedAnimations']),
+            null, Gio.DBusCallFlags.NONE, 1000, null);
+        return r.deep_unpack()[0].deep_unpack() === true;
+    } catch (e) {
+        return false;
+    }
+})();
+
 // The login entry: the wallpaper appears with a gentle zoom-settle (1.05 → 1)
 // and fade (0 → 1) over ~750ms, eased. Driven by the frame clock (a tick
 // callback), so it's smooth and stops costing anything once settled.
 const ENTRY_MS = 750;
 const ENTRY_ZOOM = 1.05;
 function animateEntry(zoomBin) {
+    if (REDUCED_ANIMS) {
+        zoomBin.set_opacity(1);
+        zoomBin.setScale(1);
+        return;
+    }
     zoomBin.set_opacity(0);
     zoomBin.setScale(ENTRY_ZOOM);
     let start = null;

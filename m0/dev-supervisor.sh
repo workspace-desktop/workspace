@@ -401,8 +401,15 @@ while true; do
             cleanup 0
         fi
         if [ "$up" -lt "$MIN_UPTIME" ]; then CORE_FAST=$((CORE_FAST + 1)); else CORE_FAST=0; fi
-        if [ "$CORE_FAST" -ge "$MAX_FAST_CRASHES" ]; then
-            echo "[supervisor] the-core crash-looped ${CORE_FAST}× within ${MIN_UPTIME}s; session unrecoverable"
+        # LOCKOUT GUARD: before declaring the session unrecoverable, try ONCE
+        # with the display profile in safe mode (scales forced to 100%) — a
+        # bad persisted scale must never keep the user out of their session.
+        if [ "$CORE_FAST" -ge "$MAX_FAST_CRASHES" ] && [ "${THESHELL_SAFE_DISPLAYS:-}" != "1" ]; then
+            echo "[supervisor] the-core crash-looped ${CORE_FAST}×; retrying with THESHELL_SAFE_DISPLAYS=1 (scales -> 100%)"
+            export THESHELL_SAFE_DISPLAYS=1
+            CORE_FAST=0
+        elif [ "$CORE_FAST" -ge "$MAX_FAST_CRASHES" ]; then
+            echo "[supervisor] the-core crash-looped ${CORE_FAST}× within ${MIN_UPTIME}s (even in safe-displays mode); session unrecoverable"
             cleanup 1
         fi
         # Reap the OLD Core's group before restarting: its launcher/apps are now

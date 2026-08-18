@@ -49,12 +49,14 @@ export function page(title, subtitle = null) {
         spacing: 14,
         margin_top: 28,
         margin_bottom: 36,
-        margin_start: 40,
-        margin_end: 40,
+        margin_start: 24,
+        margin_end: 24,
         halign: Gtk.Align.CENTER,
         hexpand: true,
     });
-    box.set_size_request(620, -1);
+    // Keep the floor LOW: at 150% scale a small screen has ~850 logical px
+    // total — a 620px page + sidebar simply didn't fit anymore.
+    box.set_size_request(380, -1);
     const t = new Gtk.Label({ label: title, xalign: 0 });
     t.add_css_class('settings-page-title');
     box.append(t);

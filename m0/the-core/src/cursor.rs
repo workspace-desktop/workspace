@@ -92,6 +92,7 @@ pub fn cursor_elements(
     fallback: &mut Option<MemoryRenderBuffer>,
     pointer_location: Point<f64, Logical>,
     output_geo: Rectangle<i32, Logical>,
+    scale: f64,
 ) -> Vec<CursorElements<GlesRenderer>> {
     if !output_geo.to_f64().contains(pointer_location) {
         return Vec::new();
@@ -111,8 +112,8 @@ pub fn cursor_elements(
             render_elements_from_surface_tree(
                 renderer,
                 surface,
-                pos.to_physical_precise_round(1.0),
-                1.0,
+                pos.to_physical_precise_round(scale),
+                scale,
                 1.0,
                 Kind::Cursor,
             )
@@ -121,7 +122,7 @@ pub fn cursor_elements(
             let buffer = fallback_buffer(fallback);
             let element = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
-                rel.to_physical(1.0),
+                rel.to_physical(scale),
                 buffer,
                 None,
                 None,

@@ -30,6 +30,11 @@ pub fn init_winit(
     let state = &mut data.state;
     state.perf.backend = "winit";
     state.arm_hud_timer();
+    // Nested runs on the host GPU (no auto-detection here), but the env
+    // override must still reach clients via Core1.ReducedAnimations.
+    state
+        .shared
+        .set_reduced_animations(state.reduced_animations);
 
     // Nested window size: `THESHELL_WINIT_SIZE=WxH` (logical px) overrides the
     // 1280x800 default, so the shell can be exercised at real monitor resolutions
@@ -90,15 +95,24 @@ pub fn init_winit(
         },
     );
     let _global = output.create_global::<TheCore>(display_handle);
+    // Nested scale test lever: THESHELL_WINIT_SCALE=1.5 runs the whole session
+    // at a fractional scale without a TTY — the only way to eyeball HiDPI
+    // rendering (chrome placement, client crispness) on the host.
+    let winit_scale = std::env::var("THESHELL_WINIT_SCALE")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|s| (0.5..=3.0).contains(s))
+        .unwrap_or(1.0);
     output.change_current_state(
         Some(mode),
         Some(Transform::Flipped180),
-        None,
+        Some(smithay::output::Scale::Fractional(winit_scale)),
         Some((0, 0).into()),
     );
     output.set_preferred(mode);
 
     state.space.map_output(&output, (0, 0));
+    state.update_preferred_scales();
     // Register with the display-config layer so Outputs1.GetState reports the
     // nested output (read-only there: Apply refuses on this backend).
     state.displays.connected.insert(
@@ -228,15 +242,19 @@ pub fn init_winit(
                             if let Some(alpha) = state.shutdown_fade_alpha() {
                                 let geo =
                                     state.space.output_geometry(&output).unwrap_or_default();
-                                state.shutdown_fade_buffer.resize(geo.size);
+                                // Alpha in the buffer color: full damage per fade
+                                // frame (see overlay.rs for the dirty-rect story).
+                                state
+                                    .shutdown_fade_buffer
+                                    .update(geo.size, [0.0, 0.0, 0.0, alpha]);
                                 elements.insert(
                                     0,
                                     crate::overview::OverviewElement::Chrome(
                                         smithay::backend::renderer::element::solid::SolidColorRenderElement::from_buffer(
                                             &state.shutdown_fade_buffer,
                                             (0, 0),
+                                            output.current_scale().fractional_scale(),
                                             1.0,
-                                            alpha,
                                             smithay::backend::renderer::element::Kind::Unspecified,
                                         ),
                                     ),
@@ -259,7 +277,8 @@ pub fn init_winit(
                         } else {
                         // The 1:1 scene + the shell chrome on top (shared with the
                         // udev render path — see crate::overlay::chrome_elements).
-                        let overlays = crate::overlay::chrome_elements(state, renderer);
+                        let oscale = output.current_scale().fractional_scale();
+                        let overlays = crate::overlay::chrome_elements(state, renderer, oscale);
                         match render_output::<_, crate::overlay::OverlayElement<GlesRenderer>, _, _>(
                             &output,
                             renderer,

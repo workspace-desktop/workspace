@@ -85,7 +85,12 @@ pub fn capture_offscreen(
     // Fresh tracker + age 0 = a full, damage-independent render of the same element
     // sources the live path uses (the shell overlays — drop pill, tab chrome — are
     // frame-transient and skipped).
-    let mut tracker = OutputDamageTracker::new((mode.size.w, mode.size.h), 1.0, Transform::Flipped180);
+    // Tracker at the OUTPUT's scale: element geometry resolves in physical
+    // pixels, matching the mode-sized buffer (a 150% output otherwise renders
+    // logical-sized elements into a physical-sized buffer — misaligned).
+    let oscale = output.current_scale().fractional_scale();
+    let mut tracker =
+        OutputDamageTracker::new((mode.size.w, mode.size.h), oscale, Transform::Flipped180);
     let rendered = if state.overview_render_active() {
         let t = state.overview_t();
         let elements = crate::overview::overview_elements::<GlesRenderer>(state, renderer, output, t);
@@ -98,7 +103,7 @@ pub fn capture_offscreen(
         // frame-transient and normally excluded from captures. The debug env
         // includes it — for verifying/documenting the chrome itself.
         let overlays = if std::env::var_os("THESHELL_CAPTURE_CHROME").is_some() {
-            crate::overlay::chrome_elements(state, renderer)
+            crate::overlay::chrome_elements(state, renderer, output.current_scale().fractional_scale())
         } else {
             Vec::new()
         };
@@ -121,16 +126,26 @@ pub fn capture_offscreen(
         return None;
     }
 
-    // Crop AFTER rendering the full scene: at scale 1.0 logical == buffer pixels,
-    // but the framebuffer rows are stored bottom-up (Flipped180 tracker), so the
-    // copy rect's Y must be mirrored for an on-screen-top region to come out top.
-    // NOTE: the intersection below unifies Logical and BufferCoord through bare
-    // `.into()`s — correct ONLY while the render path is hard-pinned to scale 1.0
-    // (it is, everywhere). HiDPI support must convert region * scale here.
+    // Crop AFTER rendering the full scene. The region arrives LOGICAL; the
+    // buffer is physical (mode-sized), so scale by the output factor before
+    // intersecting. Framebuffer rows are stored bottom-up (Flipped180
+    // tracker), so the copy rect's Y must be mirrored for an on-screen-top
+    // region to come out top.
     let copy_rect = match region {
         Some(r) => {
             let full = Rectangle::new((0, 0).into(), Size::from((size.w, size.h)));
-            let want = Rectangle::new((r.loc.x, r.loc.y).into(), (r.size.w, r.size.h).into());
+            let want = Rectangle::new(
+                (
+                    (r.loc.x as f64 * oscale).round() as i32,
+                    (r.loc.y as f64 * oscale).round() as i32,
+                )
+                    .into(),
+                (
+                    (r.size.w as f64 * oscale).round() as i32,
+                    (r.size.h as f64 * oscale).round() as i32,
+                )
+                    .into(),
+            );
             let Some(clamped) = want.intersection(full) else {
                 tracing::warn!(?r, "screenshot: region outside the output");
                 return None;

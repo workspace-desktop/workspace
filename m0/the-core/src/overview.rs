@@ -347,6 +347,9 @@ impl TheCore {
 
     /// Enter (`true`) or leave (`false`) the WINDOW_PICKER stage.
     pub fn set_overview(&mut self, show: bool, animate: bool) {
+        // Reduced animations (virtual/software GPU): every zoom frame is a
+        // full software composite — jump between stages instead.
+        let animate = animate && !self.reduced_animations;
         if show == self.overview.showing {
             return;
         }
@@ -781,6 +784,7 @@ fn surface_tree_with_popups<R>(
     surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
     loc: Point<i32, Logical>,
     alpha: f32,
+    oscale: f64,
     out: &mut Vec<WaylandSurfaceRenderElement<R>>,
 ) where
     R: Renderer + ImportAll,
@@ -791,8 +795,8 @@ fn surface_tree_with_popups<R>(
         out.extend(render_elements_from_surface_tree(
             renderer,
             popup.wl_surface(),
-            ploc.to_physical_precise_round(1.0),
-            1.0,
+            ploc.to_physical_precise_round(oscale),
+            oscale,
             alpha,
             Kind::Unspecified,
         ));
@@ -800,8 +804,8 @@ fn surface_tree_with_popups<R>(
     out.extend(render_elements_from_surface_tree(
         renderer,
         surface,
-        loc.to_physical_precise_round(1.0),
-        1.0,
+        loc.to_physical_precise_round(oscale),
+        oscale,
         alpha,
         Kind::Unspecified,
     ));
@@ -814,6 +818,7 @@ fn window_elements<R>(
     window: &Window,
     loc: Point<i32, Logical>,
     alpha: f32,
+    oscale: f64,
     out: &mut Vec<WaylandSurfaceRenderElement<R>>,
 ) where
     R: Renderer + ImportAll,
@@ -823,7 +828,7 @@ fn window_elements<R>(
         return;
     };
     let loc = loc - window.geometry().loc;
-    surface_tree_with_popups(renderer, &surface, loc, alpha, out);
+    surface_tree_with_popups(renderer, &surface, loc, alpha, oscale, out);
 }
 
 /// A stashed (inactive) workspace's WINDOWS — rudimentary, deliberately wallpaper-
@@ -836,6 +841,7 @@ fn stashed_scene<R>(
     renderer: &mut R,
     stashed: &[(Window, Point<i32, Logical>)],
     alpha: f32,
+    oscale: f64,
 ) -> Vec<WaylandSurfaceRenderElement<R>>
 where
     R: Renderer + ImportAll,
@@ -844,7 +850,7 @@ where
     let mut v = Vec::new();
     for (w, loc) in stashed.iter().rev() {
         if w.alive() {
-            window_elements(renderer, w, *loc, alpha, &mut v);
+            window_elements(renderer, w, *loc, alpha, oscale, &mut v);
         }
     }
     v
@@ -855,6 +861,7 @@ fn wallpaper_elements<R>(
     renderer: &mut R,
     output: &Output,
     alpha: f32,
+    oscale: f64,
     out: &mut Vec<WaylandSurfaceRenderElement<R>>,
 ) where
     R: Renderer + ImportAll,
@@ -866,7 +873,7 @@ fn wallpaper_elements<R>(
             let Some(g) = map.layer_geometry(l) else {
                 continue;
             };
-            surface_tree_with_popups(renderer, l.wl_surface(), g.loc, alpha, out);
+            surface_tree_with_popups(renderer, l.wl_surface(), g.loc, alpha, oscale, out);
         }
     }
 }
@@ -878,6 +885,7 @@ fn wrap_into<R>(
     elems: Vec<WaylandSurfaceRenderElement<R>>,
     full: Size<i32, Logical>,
     dest: Rectangle<i32, Logical>,
+    oscale: f64,
     out: &mut Vec<OverviewElement<R>>,
 ) where
     R: Renderer + ImportAll + ImportMem,
@@ -890,11 +898,11 @@ fn wrap_into<R>(
         x: dest.size.w as f64 / full.w as f64,
         y: dest.size.h as f64 / full.h as f64,
     };
-    let dest_phys = dest.to_physical_precise_round(1.0);
+    let dest_phys = dest.to_physical_precise_round(oscale);
     for e in elems {
         let scaled = RescaleRenderElement::from_element(e, (0, 0).into(), scale);
         let moved = RelocateRenderElement::from_element(scaled, dest_phys.loc, Relocate::Relative);
-        if let Some(cropped) = CropRenderElement::from_element(moved, 1.0, dest_phys) {
+        if let Some(cropped) = CropRenderElement::from_element(moved, oscale, dest_phys) {
             out.push(OverviewElement::Scene(cropped));
         }
     }
@@ -925,6 +933,7 @@ where
     let Some(out_geo) = state.space.output_geometry(output) else {
         return Vec::new();
     };
+    let oscale = output.current_scale().fractional_scale();
     let full = out_geo.size;
     let lay = layout(full, t);
     let alpha = t; // overview chrome fades in with the zoom
@@ -958,10 +967,10 @@ where
                     .into(),
             );
             let mut elems = Vec::new();
-            window_elements(renderer, &drag.window, (0, 0).into(), 0.85, &mut elems);
+            window_elements(renderer, &drag.window, (0, 0).into(), 0.85, oscale, &mut elems);
             // The window tree renders at its own origin; wrap_into maps a FULL-scene
             // rect, so hand it a pseudo-full of the window's size.
-            wrap_into(elems, gsize, dest, &mut out);
+            wrap_into(elems, gsize, dest, oscale, &mut out);
         }
     }
     // The workspace a started drag currently hovers (its ring lights up as the drop target).
@@ -986,7 +995,7 @@ where
                     continue;
                 };
                 let mut elems = Vec::new();
-                surface_tree_with_popups(renderer, l.wl_surface(), g.loc, 1.0, &mut elems);
+                surface_tree_with_popups(renderer, l.wl_surface(), g.loc, 1.0, oscale, &mut elems);
                 out.extend(elems.into_iter().map(OverviewElement::Layer));
             }
         }
@@ -1025,7 +1034,7 @@ where
             if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 Point::<i32, Logical>::from((px + SEARCH_PILL_PAD, py))
-                    .to_physical_precise_round(1.0),
+                    .to_physical_precise_round(oscale),
                 buf,
                 Some(alpha),
                 None,
@@ -1040,8 +1049,8 @@ where
         bg.update((pill_w, SEARCH_PILL_H), pill_col);
         out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
             bg,
-            Point::<i32, Logical>::from((px, py)).to_physical_precise_round(1.0),
-            1.0,
+            Point::<i32, Logical>::from((px, py)).to_physical_precise_round(oscale),
+            oscale,
             alpha,
             Kind::Unspecified,
         )));
@@ -1063,8 +1072,8 @@ where
         // (same ids) twice in one frame makes damage attribution ambiguous. The
         // accent ring marks it; the tile IS its preview.
         if i != state.active_workspace {
-            let scene = stashed_scene(renderer, &state.workspaces[i].stashed, alpha);
-            wrap_into(scene, full, dest, &mut out);
+            let scene = stashed_scene(renderer, &state.workspaces[i].stashed, alpha, oscale);
+            wrap_into(scene, full, dest, oscale, &mut out);
         }
 
         // Base fill between the content and the ring: an empty workspace reads as a
@@ -1073,8 +1082,8 @@ where
         fbuf.update(dest.size, fill);
         out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
             fbuf,
-            dest.loc.to_physical_precise_round(1.0),
-            1.0,
+            dest.loc.to_physical_precise_round(oscale),
+            oscale,
             alpha,
             Kind::Unspecified,
         )));
@@ -1091,8 +1100,8 @@ where
         buf.update(ring_rect.size, color);
         out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
             buf,
-            ring_rect.loc.to_physical_precise_round(1.0),
-            1.0,
+            ring_rect.loc.to_physical_precise_round(oscale),
+            oscale,
             alpha,
             Kind::Unspecified,
         )));
@@ -1129,18 +1138,18 @@ where
                 buf.update(dest.size, scrim);
                 out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
                     buf,
-                    dest.loc.to_physical_precise_round(1.0),
-                    1.0,
+                    dest.loc.to_physical_precise_round(oscale),
+                    oscale,
                     alpha,
                     Kind::Unspecified,
                 )));
                 scrim_slot += 1;
             }
             let mut elems = Vec::new();
-            window_elements(renderer, w, (0, 0).into(), 1.0, &mut elems);
+            window_elements(renderer, w, (0, 0).into(), 1.0, oscale, &mut elems);
             // The window tree renders at its own origin; wrap_into maps a FULL-scene
             // rect, so hand it a pseudo-full of the window's geometry size.
-            wrap_into(elems, w.geometry().size, *dest, &mut out);
+            wrap_into(elems, w.geometry().size, *dest, oscale, &mut out);
             // The selected match's accent ring sits BEHIND its surface (pushed after),
             // so only the inflated border peeks out around the miniature.
             if Some(i) == sel_spread {
@@ -1149,8 +1158,8 @@ where
                 buf.update(ring.size, RING_ACTIVE);
                 out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
                     buf,
-                    ring.loc.to_physical_precise_round(1.0),
-                    1.0,
+                    ring.loc.to_physical_precise_round(oscale),
+                    oscale,
                     alpha,
                     Kind::Unspecified,
                 )));
@@ -1173,7 +1182,7 @@ where
             1.0 - t * (1.0 - WALLPAPER_DIM)
         };
         let mut wp = Vec::new();
-        wallpaper_elements(renderer, output, dim, &mut wp);
+        wallpaper_elements(renderer, output, dim, oscale, &mut wp);
         out.extend(wp.into_iter().map(OverviewElement::Layer));
     }
 
@@ -1182,8 +1191,8 @@ where
     bd.update(full, [bg[0], bg[1], bg[2], 1.0]);
     out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
         bd,
-        Point::<i32, Logical>::from((0, 0)).to_physical_precise_round(1.0),
-        1.0,
+        Point::<i32, Logical>::from((0, 0)).to_physical_precise_round(oscale),
+        oscale,
         alpha,
         Kind::Unspecified,
     )));
@@ -1191,7 +1200,7 @@ where
 
     // The perf HUD stays visible through the overview (that's when you're
     // usually measuring) — front-most, same builder as the chrome path.
-    if let Some(e) = crate::overlay::hud_render_element(state, renderer) {
+    if let Some(e) = crate::overlay::hud_render_element(state, renderer, oscale) {
         out.insert(0, OverviewElement::Text(e));
     }
     out

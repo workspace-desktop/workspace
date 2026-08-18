@@ -199,6 +199,10 @@ pub struct SharedState {
     /// The Outputs1 snapshot, pre-serialized JSON (see [`crate::displays::StateSnapshot`]).
     /// Same clone-out contract as `windows`.
     outputs_json: std::sync::Mutex<String>,
+    /// GNOME-style reduced-animations policy (virtual/software GPU) — clients
+    /// (the bar's slide-in, the wallpaper's zoom-settle) read it via the
+    /// `Core1.ReducedAnimations` property and skip their entry animations.
+    reduced_animations: std::sync::atomic::AtomicBool,
     /// Fixed set of workspace ids for M0 (no dynamic-workspace policy yet).
     pub workspaces: Vec<u32>,
 }
@@ -211,6 +215,7 @@ impl SharedState {
             focused_window: AtomicU32::new(0),
             windows: std::sync::Mutex::new(Vec::new()),
             outputs_json: std::sync::Mutex::new(r#"{"backend":"none","outputs":[]}"#.to_string()),
+            reduced_animations: std::sync::atomic::AtomicBool::new(false),
             workspaces,
         })
     }
@@ -253,6 +258,16 @@ impl SharedState {
     /// Compositor (single writer): store the fresh outputs snapshot; returns
     /// whether it actually changed (so the caller only queues a signal for
     /// real changes). A poisoned lock degrades to "changed".
+    pub fn set_reduced_animations(&self, on: bool) {
+        self.reduced_animations
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn reduced_animations(&self) -> bool {
+        self.reduced_animations
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn update_outputs(&self, next: String) -> bool {
         match self.outputs_json.lock() {
             Ok(mut cur) => {
@@ -334,6 +349,13 @@ struct Core1 {
 #[zbus::interface(name = "org.theshell.Core1")]
 impl Core1 {
     /// Returns `a{sv}` with at least `{ active_workspace: u, workspaces: au }`.
+        /// `ReducedAnimations` — true on virtual/software GPUs: shell components
+    /// should skip entry animations (the compositor already jumps its own).
+    #[zbus(property(emits_changed_signal = "false"))]
+    fn reduced_animations(&self) -> bool {
+        self.shared.reduced_animations()
+    }
+
     async fn get_snapshot(&self) -> zbus::fdo::Result<HashMap<String, OwnedValue>> {
         let mut map: HashMap<String, OwnedValue> = HashMap::new();
         map.insert(

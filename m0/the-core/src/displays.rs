@@ -130,10 +130,19 @@ pub struct MonitorConfig {
     pub mirror_of: Option<String>,
     #[serde(default)]
     pub primary: bool,
+    /// Output scale (1.0 = 100%). Fractional values are honored (clients that
+    /// speak fractional-scale render natively; others integer-scale and the
+    /// compositor resamples).
+    #[serde(default = "default_scale")]
+    pub scale: f64,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_scale() -> f64 {
+    1.0
 }
 
 impl Default for MonitorConfig {
@@ -147,6 +156,7 @@ impl Default for MonitorConfig {
             enabled: true,
             mirror_of: None,
             primary: false,
+            scale: 1.0,
         }
     }
 }
@@ -267,6 +277,16 @@ pub fn assign_profile(
     profile: &Profile,
     present: &HashMap<String, MonitorIdentity>,
 ) -> HashMap<String, MonitorConfig> {
+    // Lockout guard (`THESHELL_SAFE_DISPLAYS=1`, exported by the supervisor
+    // after a boot crash-loop): apply the saved profile but force every scale
+    // to 100% — a bad persisted scale must never brick the session.
+    let safe = std::env::var("THESHELL_SAFE_DISPLAYS").is_ok_and(|v| v == "1");
+    let sanitize = move |mut cfg: MonitorConfig| {
+        if safe {
+            cfg.scale = 1.0;
+        }
+        cfg
+    };
     let mut used = vec![false; profile.monitors.len()];
     let mut out: HashMap<String, MonitorConfig> = HashMap::new();
 
@@ -279,7 +299,7 @@ pub fn assign_profile(
                 && profile.monitors[i].connector == *connector
         }) {
             used[i] = true;
-            out.insert(connector.clone(), profile.monitors[i].clone());
+            out.insert(connector.clone(), sanitize(profile.monitors[i].clone()));
         }
     }
     // Pass 2: identity-only matches for whoever is left (the port-swap case).
@@ -292,7 +312,7 @@ pub fn assign_profile(
             (0..profile.monitors.len()).find(|&i| !used[i] && profile.monitors[i].identity == key)
         {
             used[i] = true;
-            out.insert(connector.clone(), profile.monitors[i].clone());
+            out.insert(connector.clone(), sanitize(profile.monitors[i].clone()));
         }
     }
     out
@@ -323,6 +343,8 @@ pub struct OutputSnapshot {
     /// diagonal label ("27\"") from this.
     pub mm_width: i32,
     pub mm_height: i32,
+    /// Output scale (1.0 = 100%).
+    pub scale: f64,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -358,6 +380,9 @@ pub struct ApplyOutput {
     pub mirror_of: Option<String>,
     #[serde(default)]
     pub primary: bool,
+    /// Omitted = keep the output's current scale.
+    #[serde(default)]
+    pub scale: Option<f64>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -382,6 +407,9 @@ pub struct LiveOutput {
     /// fallback footprint for overlap checks when a request omits the mode.
     /// (The first advertised mode is NOT necessarily the current one.)
     pub current_mode: Option<SavedMode>,
+    /// The output's CURRENT scale — the overlap footprint for a request that
+    /// omits `scale` (positions are logical, so footprints must be too).
+    pub scale: f64,
 }
 
 /// Validate an apply request against the live outputs. Returns the per-name
@@ -418,6 +446,14 @@ pub fn validate_apply(
                 return Err(format!(
                     "output '{}' has no mode {}x{}@{}mHz",
                     out.name, mode.width, mode.height, mode.refresh_mhz
+                ));
+            }
+        }
+        if let Some(scale) = out.scale {
+            if !scale.is_finite() || !(0.5..=3.0).contains(&scale) {
+                return Err(format!(
+                    "output '{}' scale {scale} out of range (0.5–3.0)",
+                    out.name
                 ));
             }
         }
@@ -464,9 +500,11 @@ pub fn validate_apply(
         return Err("at least one output must be enabled and not a mirror".into());
     }
 
-    // No two enabled extending outputs may overlap. Sizes come from the
-    // requested (or current) mode with the orientation applied. Position is
-    // required for enabled non-mirror outputs when more than one extends.
+    // No two enabled extending outputs may overlap. Footprints are LOGICAL:
+    // the requested (or current) mode with the orientation applied, divided by
+    // the requested (or current) scale — positions live in logical space, so a
+    // 3840-wide panel at 200% occupies 1920, not 3840. Position is required
+    // for enabled non-mirror outputs when more than one extends.
     type Footprint<'a> = (&'a ApplyOutput, (i32, i32), (i32, i32));
     let extending: Vec<Footprint> = by_name
         .values()
@@ -481,6 +519,15 @@ pub fn validate_apply(
             if o.orientation.unwrap_or_default().swaps_dimensions() {
                 std::mem::swap(&mut w, &mut h);
             }
+            let scale = o
+                .scale
+                .or_else(|| live.iter().find(|l| l.name == o.name).map(|l| l.scale))
+                .filter(|s| *s > 0.0)
+                .unwrap_or(1.0);
+            let (w, h) = (
+                (w as f64 / scale).round() as i32,
+                (h as f64 / scale).round() as i32,
+            );
             (o, o.position.unwrap_or((0, 0)), (w, h))
         })
         .collect();
@@ -712,6 +759,11 @@ impl DisplayState {
             }
             current.enabled = out.enabled;
             current.mirror_of = out.mirror_of.clone();
+            if let Some(scale) = out.scale {
+                // Two decimals: the UI speaks percent steps; stray float noise
+                // must not thrash the persisted profile.
+                current.scale = (scale * 100.0).round() / 100.0;
+            }
             if any_primary {
                 current.primary = out.primary;
             }
@@ -790,6 +842,7 @@ impl crate::state::TheCore {
             .outputs()
             .map(|output| LiveOutput {
                 name: output.name(),
+                scale: output.current_scale().fractional_scale(),
                 current_mode: output.current_mode().map(|m| SavedMode {
                     width: m.size.w,
                     height: m.size.h,
@@ -826,6 +879,12 @@ impl crate::state::TheCore {
             }
             live.push(LiveOutput {
                 name: name.clone(),
+                scale: self
+                    .displays
+                    .desired
+                    .get(name)
+                    .map(|c| c.scale)
+                    .unwrap_or(1.0),
                 current_mode: self.displays.desired.get(name).and_then(|c| c.mode),
                 modes: modes
                     .iter()
@@ -862,6 +921,7 @@ impl crate::state::TheCore {
                     enabled: true,
                     mirror_of: self.displays.mirrors.get(&name).cloned(),
                     primary: self.displays.primary.as_deref() == Some(name.as_str()),
+                    scale: Some(output.current_scale().fractional_scale()),
                     name,
                 }
             })
@@ -879,6 +939,7 @@ impl crate::state::TheCore {
                 enabled: false,
                 mirror_of: None,
                 primary: false,
+                scale: cfg.map(|c| c.scale),
             });
         }
         list
@@ -1050,6 +1111,7 @@ impl crate::state::TheCore {
                     enabled: true,
                     mm_width: phys.size.w,
                     mm_height: phys.size.h,
+                    scale: output.current_scale().fractional_scale(),
                     name,
                 }
             })
@@ -1086,6 +1148,7 @@ impl crate::state::TheCore {
                 primary: false,
                 mm_width: 0,
                 mm_height: 0,
+                scale: cfg.map(|c| c.scale).unwrap_or(1.0),
             });
         }
         outputs.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1118,6 +1181,7 @@ mod tests {
     fn live(name: &str, modes: &[(i32, i32, i32)]) -> LiveOutput {
         LiveOutput {
             name: name.into(),
+            scale: 1.0,
             current_mode: modes.first().map(|&(w, h, r)| SavedMode {
                 width: w,
                 height: h,
@@ -1234,6 +1298,62 @@ mod tests {
         );
         let v = validate_apply(&req, &live).expect("valid layout");
         assert_eq!(v["HDMI-A-2"].mirror_of.as_deref(), Some("DP-1"));
+    }
+
+    #[test]
+    fn validate_scale_range_and_apply_rounding() {
+        let outputs = vec![live("DP-1", &[(1920, 1080, 60000)])];
+        for bad in ["0.4", "3.5", "-1.0", "0.0"] {
+            let req = apply_json(&format!(
+                r#"{{"outputs":[{{"name":"DP-1","scale":{bad}}}]}}"#
+            ));
+            assert!(
+                validate_apply(&req, &outputs).unwrap_err().contains("scale"),
+                "scale {bad} must be rejected"
+            );
+        }
+        let ok = apply_json(r#"{"outputs":[{"name":"DP-1","scale":1.5}]}"#);
+        assert!(validate_apply(&ok, &outputs).is_ok());
+        // Omitted scale keeps the current one (Option stays None through
+        // validation; apply_request skips the merge).
+        let omitted = apply_json(r#"{"outputs":[{"name":"DP-1"}]}"#);
+        assert!(validate_apply(&omitted, &outputs).is_ok());
+
+        // Overlap footprints are LOGICAL: two 4K panels at 200% side by side
+        // at logical x=1920 do NOT overlap (physical positions would).
+        let two4k = vec![
+            live("DP-1", &[(3840, 2160, 60000)]),
+            live("DP-2", &[(3840, 2160, 60000)]),
+        ];
+        let scaled_layout = apply_json(
+            r#"{"outputs":[
+                {"name":"DP-1","mode":{"width":3840,"height":2160,"refresh_mhz":60000},"position":[0,0],"scale":2.0},
+                {"name":"DP-2","mode":{"width":3840,"height":2160,"refresh_mhz":60000},"position":[1920,0],"scale":2.0}
+            ]}"#,
+        );
+        assert!(
+            validate_apply(&scaled_layout, &two4k).is_ok(),
+            "logical footprints at 200% must not be treated as overlapping"
+        );
+        // The same positions at 100% genuinely overlap.
+        let unscaled = apply_json(
+            r#"{"outputs":[
+                {"name":"DP-1","mode":{"width":3840,"height":2160,"refresh_mhz":60000},"position":[0,0]},
+                {"name":"DP-2","mode":{"width":3840,"height":2160,"refresh_mhz":60000},"position":[1920,0]}
+            ]}"#,
+        );
+        assert!(validate_apply(&unscaled, &two4k).is_err());
+
+        let mut ds = DisplayState::default();
+        ds.connected
+            .insert("DP-1".into(), id("Dell", "U2720Q", "123"));
+        let validated = validate_apply(
+            &apply_json(r#"{"outputs":[{"name":"DP-1","scale":1.249999}]}"#),
+            &outputs,
+        )
+        .unwrap();
+        ds.apply_request(&validated);
+        assert_eq!(ds.desired.get("DP-1").unwrap().scale, 1.25, "two-decimal snap");
     }
 
     #[test]

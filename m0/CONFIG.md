@@ -222,6 +222,11 @@ Set `"source": "folder"` to draw from a directory of images instead of a fixed f
 
 ## Display configuration (`displays.json`)
 
+Each monitor entry also carries `scale` (default `1.0`; `1.25`/`1.5`/`1.75`/`2.0`
+from the settings UI, any 0.5–3.0 value by hand). Fractional scales render
+natively for clients speaking `wp-fractional-scale-v1` (GTK4 does); everything
+else integer-scales and the compositor resamples.
+
 Displays are the one setting **not** in `config.json`: the Core owns them end-to-end.
 `~/.config/theshell/displays.json` (override: `$THESHELL_DISPLAYS`) stores one *profile
 per monitor set* — the set is fingerprinted by each monitor's **EDID identity**

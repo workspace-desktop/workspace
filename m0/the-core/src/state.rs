@@ -209,6 +209,16 @@ pub struct TheCore {
     pub hidden_dashes: Vec<(Output, WlrDesktopLayerSurface)>,
     /// Frame-timing diagnostics (Diagnostics1 + the perf HUD).
     pub perf: crate::perf::PerfStats,
+    /// GNOME-style reduced animations: set on virtual/software GPUs (vmwgfx,
+    /// virtio, …) where every animation frame is a full software composite
+    /// that starves input. Stage changes jump, fades run very short. Override
+    /// with THESHELL_REDUCED_ANIMATIONS=1/0.
+    pub reduced_animations: bool,
+    /// True when the primary GPU is a virtual one (vmwgfx & friends). Beyond
+    /// reduced animations, this disables DRM plane offloads: virtual cursor/
+    /// overlay planes are notoriously broken (the classic "black squares
+    /// around the cursor" on vmwgfx) — compose everything on the primary.
+    pub virtual_gpu: bool,
     /// Hot-corner hysteresis: true while the pointer sits in the top-left
     /// trigger zone, so one shove toggles the overview exactly once and the
     /// pointer must leave the (larger) re-arm zone before it can fire again.
@@ -342,6 +352,11 @@ pub struct TheCore {
 
     // Smithay protocol state.
     pub compositor_state: CompositorState,
+    /// wp_fractional_scale_v1 + wp_viewporter — clients that speak them render
+    /// natively at fractional output scales (crisp text at 125%/150%) instead
+    /// of integer-scaling and being resampled.
+    pub fractional_scale_state: smithay::wayland::fractional_scale::FractionalScaleManagerState,
+    pub viewporter_state: smithay::wayland::viewporter::ViewporterState,
     pub xdg_shell_state: XdgShellState,
     pub layer_shell_state: WlrLayerShellState,
     pub shm_state: ShmState,
@@ -444,6 +459,9 @@ impl TheCore {
         }
 
         let compositor_state = CompositorState::new::<Self>(&dh);
+        let fractional_scale_state =
+            smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<Self>(&dh);
+        let viewporter_state = smithay::wayland::viewporter::ViewporterState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
         // Keep Abgr8888 available for the dormant, future portal-authorized screencopy
@@ -491,10 +509,48 @@ impl TheCore {
         let socket_name = Self::init_wayland_listener(display, event_loop);
         let loop_signal = event_loop.get_signal();
 
+        // Virtual-GPU detection happens HERE, before the bus name goes up:
+        // clients read Core1.ReducedAnimations exactly once at startup, so the
+        // value must be final before the supervisor can start them. All DRM
+        // cards must be virtual/software to qualify — a hybrid box with one
+        // real GPU keeps full animations and plane offloads.
+        let virtual_gpu_detected = {
+            let virt = |d: &str| {
+                matches!(
+                    d,
+                    "vmwgfx" | "virtio_gpu" | "virtio-gpu" | "vboxvideo" | "bochs-drm"
+                        | "bochs" | "cirrus" | "qxl" | "hyperv_drm" | "simpledrm"
+                )
+            };
+            let mut drivers: Vec<String> = Vec::new();
+            if let Ok(dir) = std::fs::read_dir("/sys/class/drm") {
+                for entry in dir.flatten() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy().into_owned();
+                    if !name.starts_with("card") || name.contains('-') {
+                        continue;
+                    }
+                    if let Ok(link) = std::fs::read_link(entry.path().join("device/driver")) {
+                        if let Some(driver) = link.file_name() {
+                            drivers.push(driver.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
+            !drivers.is_empty() && drivers.iter().all(|d| virt(d))
+        };
+        if virtual_gpu_detected {
+            tracing::info!("virtual GPU(s) detected — reduced animations, primary-plane compositing");
+        }
+
         // Minimal workspace state: WORKSPACE_COUNT workspaces, ids 0..N, active 0.
         // Each defaults to a Floating layout (today's behaviour).
         let workspace_ids: Vec<u32> = (0..WORKSPACE_COUNT as u32).collect();
         let shared = SharedState::new(0, workspace_ids);
+        shared.set_reduced_animations(match std::env::var("THESHELL_REDUCED_ANIMATIONS") {
+            Ok(v) => v == "1",
+            Err(_) => virtual_gpu_detected,
+        });
         let workspaces = (0..WORKSPACE_COUNT)
             .map(|_| Workspace::new_mixed())
             .collect();
@@ -547,6 +603,11 @@ impl TheCore {
             grid_children: Vec::new(),
             hidden_dashes: Vec::new(),
             perf: crate::perf::PerfStats::new(),
+            reduced_animations: match std::env::var("THESHELL_REDUCED_ANIMATIONS") {
+                Ok(v) => v == "1",
+                Err(_) => virtual_gpu_detected,
+            },
+            virtual_gpu: virtual_gpu_detected,
             hot_corner_inside: false,
             overview_scroll_accum: 0.0,
             dead_layer_surfaces: std::collections::HashSet::new(),
@@ -578,6 +639,8 @@ impl TheCore {
             last_shot_spawn: None,
             socket_name,
             compositor_state,
+            fractional_scale_state,
+            viewporter_state,
             xdg_shell_state,
             layer_shell_state,
             shm_state,
@@ -2102,15 +2165,17 @@ impl TheCore {
     /// before the winit backend is up (probe/tests).
     /// Begin the session-exit fade (idempotent). The scene fades to black over
     /// [`Self::SHUTDOWN_FADE`]; completion (checked in the render path via
-    /// [`Self::shutdown_fade_alpha`]) stops the loop. A safety timer also stops
-    /// it ~2× later, so a session with no repainting output still exits.
+    /// [`Self::shutdown_fade_alpha`]) stops the loop; the duration comes from
+    /// `self.shutdown_fade()` (shorter under reduced animations). A safety
+    /// timer also stops it ~2× later, so a session with no repainting output
+    /// still exits.
     pub fn start_shutdown_fade(&mut self) {
         if self.shutdown_fade_started.is_some() {
             return;
         }
         self.shutdown_fade_started = Some(self.start_time.elapsed());
         let timer = smithay::reexports::calloop::timer::Timer::from_duration(
-            Self::SHUTDOWN_FADE * 2,
+            self.shutdown_fade() * 2,
         );
         if let Err(e) = self.loop_handle.insert_source(timer, |_, _, data| {
             data.state.finish_shutdown();
@@ -2128,6 +2193,24 @@ impl TheCore {
     const SPLASH_FADE: std::time::Duration = std::time::Duration::from_millis(420);
     const SPLASH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+    /// The exit-fade duration under the current animation policy: very short
+    /// (but still a visible confirmation) when animations are reduced.
+    fn shutdown_fade(&self) -> std::time::Duration {
+        if self.reduced_animations {
+            std::time::Duration::from_millis(100)
+        } else {
+            Self::SHUTDOWN_FADE
+        }
+    }
+
+    fn splash_fade(&self) -> std::time::Duration {
+        if self.reduced_animations {
+            std::time::Duration::from_millis(120)
+        } else {
+            Self::SPLASH_FADE
+        }
+    }
+
     fn finish_shutdown(&mut self) {
         if !self.shutdown_requested {
             self.shutdown_requested = true;
@@ -2140,7 +2223,7 @@ impl TheCore {
     pub fn shutdown_fade_alpha(&mut self) -> Option<f32> {
         let started = self.shutdown_fade_started?;
         let t = (self.start_time.elapsed().saturating_sub(started)).as_secs_f32()
-            / Self::SHUTDOWN_FADE.as_secs_f32();
+            / self.shutdown_fade().as_secs_f32();
         if t >= 1.0 {
             self.finish_shutdown();
             return Some(1.0);
@@ -2175,7 +2258,7 @@ impl TheCore {
             // Quick fade-in (300ms) then steady.
             None => Some(self.boot_splash_fade_in_alpha()),
             Some((at, from)) => {
-                let t = now.saturating_sub(at).as_secs_f32() / Self::SPLASH_FADE.as_secs_f32();
+                let t = now.saturating_sub(at).as_secs_f32() / self.splash_fade().as_secs_f32();
                 if t >= 1.0 {
                     None
                 } else {
@@ -2190,12 +2273,12 @@ impl TheCore {
         // Only while the fade is actually progressing — once complete the loop
         // is stopping and extra queued frames are waste.
         if let Some(started) = self.shutdown_fade_started {
-            return self.start_time.elapsed().saturating_sub(started) < Self::SHUTDOWN_FADE;
+            return self.start_time.elapsed().saturating_sub(started) < self.shutdown_fade();
         }
         match self.boot_splash_dismissed {
             // Fade-in phase.
             None => self.start_time.elapsed().as_secs_f32() < 0.35,
-            Some((at, _)) => self.start_time.elapsed().saturating_sub(at) < Self::SPLASH_FADE,
+            Some((at, _)) => self.start_time.elapsed().saturating_sub(at) < self.splash_fade(),
         }
     }
 
@@ -2223,6 +2306,54 @@ impl TheCore {
         }) {
             Ok(_) => self.perf.hud_timer_armed = true,
             Err(e) => tracing::warn!(error = ?e, "perf: HUD refresh timer failed to arm"),
+        }
+    }
+
+    /// Push every mapped surface's preferred FRACTIONAL scale (windows by the
+    /// output they sit on, layer surfaces by their output). Called after
+    /// output (re)configuration so a scale change reaches fractional-scale
+    /// clients without a remap; integer-scale clients follow wl_output.
+    pub fn update_preferred_scales(&mut self) {
+        use smithay::desktop::utils::with_surfaces_surface_tree;
+        use smithay::wayland::fractional_scale::with_fractional_scale;
+        // Whole TREES, not just the root: subsurfaces and xdg popups carry
+        // their own wp_fractional_scale objects.
+        fn set_tree(
+            surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+            scale: f64,
+        ) {
+            with_surfaces_surface_tree(surface, |_, states| {
+                with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
+            });
+            for (popup, _) in smithay::desktop::PopupManager::popups_for_surface(surface) {
+                with_surfaces_surface_tree(popup.wl_surface(), |_, states| {
+                    with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
+                });
+            }
+        }
+        let outputs: Vec<Output> = self.space.outputs().cloned().collect();
+        for output in &outputs {
+            let scale = output.current_scale().fractional_scale();
+            let layers: Vec<_> = smithay::desktop::layer_map_for_output(output)
+                .layers()
+                .map(|l| l.wl_surface().clone())
+                .collect();
+            for surface in layers {
+                set_tree(&surface, scale);
+            }
+        }
+        let windows: Vec<smithay::desktop::Window> = self.space.elements().cloned().collect();
+        for w in windows {
+            let Some(surface) = w.toplevel().map(|t| t.wl_surface().clone()) else {
+                continue;
+            };
+            let scale = self
+                .space
+                .outputs_for_element(&w)
+                .first()
+                .map(|o| o.current_scale().fractional_scale())
+                .unwrap_or(1.0);
+            set_tree(&surface, scale);
         }
     }
 
