@@ -29,10 +29,17 @@ export function enable(ctx) {
     const { Gtk, Gio, GLib, Gdk } = ctx;
 
     const display = Gdk.Display.get_default();
-    if (display && !display._theshellDashCssInstalled) {
-        display._theshellDashCssInstalled = true;
-        const css = new Gtk.CssProvider();
-        css.load_from_string(
+    if (display) {
+        // ONE provider per display, but the TEXT reloads on every enable — a
+        // hot-reloaded extension must be able to update its own styling
+        // (EXTENSIONS.md#hot-reload), not serve the old sheet until restart.
+        let provider = display._theshellDashCssProvider;
+        if (!provider) {
+            provider = new Gtk.CssProvider();
+            display._theshellDashCssProvider = provider;
+            Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+        }
+        provider.load_from_string(
             // Unity 7's Dash: a big aubergine-translucent sheet, light text.
             'popover.dash-panel > contents { background: rgba(34, 12, 30, 0.96); color: #e8e2ea; border-radius: 10px; border: 1px solid rgba(255,255,255,0.08); }' +
             '.dash-search { background: rgba(255,255,255,0.10); color: #f2edf5; border: 1px solid rgba(255,255,255,0.16); border-radius: 7px; min-height: 34px; }' +
@@ -46,7 +53,6 @@ export function enable(ctx) {
             '.dash-lens { border-radius: 6px; padding: 6px 18px; background: transparent; border: none; color: rgba(255,255,255,0.75); }' +
             '.dash-lens:hover { background: rgba(255,255,255,0.10); }' +
             '.dash-lens.active { background: rgba(255,255,255,0.16); color: #ffffff; }');
-        Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
 
     const btn = new Gtk.Button({ halign: Gtk.Align.CENTER, valign: Gtk.Align.CENTER });
@@ -352,8 +358,6 @@ export function enable(ctx) {
     });
 
     outer.append(v);
-    lensBar.set_halign(Gtk.Align.FILL);
-    lensBar.set_homogeneous(false);
     const lensCenter = new Gtk.Box({ halign: Gtk.Align.CENTER, hexpand: true });
     // Re-home the lens buttons into a centered row inside the full-width bar.
     lensCenter.append(lensBar);
