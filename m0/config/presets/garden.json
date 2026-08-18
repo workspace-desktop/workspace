@@ -82,8 +82,8 @@
           },
           {
             "uuid": "app-grid@theshell",
-            "slot": "end",
-            "order": 0
+            "slot": "start",
+            "order": 99
           }
         ]
       }

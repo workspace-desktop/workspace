@@ -217,6 +217,28 @@ impl TheCore {
         self.overview.showing
     }
 
+    /// Chrome insets for the overview scene on the FIRST output: (top, bottom).
+    /// Top = the exclusive band (the bar) above the work area; bottom = the
+    /// tallest mapped GNOME-dash layer (reveal:overview bars are exclusive -1,
+    /// so the work area doesn't know about them).
+    pub fn overview_insets(&self) -> (i32, i32) {
+        let Some(output) = self.space.outputs().next() else {
+            return (0, 0);
+        };
+        let geo = self.space.output_geometry(output).unwrap_or_default();
+        let work = self.non_exclusive_geometry();
+        let top = (work.loc.y - geo.loc.y).max(0);
+        let map = smithay::desktop::layer_map_for_output(output);
+        let bottom = map
+            .layers()
+            .filter(|l| l.namespace().starts_with("theshell-dash:"))
+            .filter_map(|l| map.layer_geometry(l))
+            .map(|g| (geo.size.h - g.loc.y).max(0))
+            .max()
+            .unwrap_or(0);
+        (top, bottom)
+    }
+
     /// Raw transition progress in `[0, 1]`; `1.0` = settled.
     fn overview_raw_progress(&self) -> f32 {
         self.overview
@@ -503,8 +525,16 @@ fn lerp_rect(a: Rectangle<i32, Logical>, b: Rectangle<i32, Logical>, t: f32) -> 
     )
 }
 
-pub fn layout(full: Size<i32, Logical>, t: f32, workspaces: usize) -> OverviewLayout {
+pub fn layout(
+    full: Size<i32, Logical>,
+    t: f32,
+    workspaces: usize,
+    insets: (i32, i32),
+) -> OverviewLayout {
     let workspaces = workspaces.max(1);
+    // Chrome insets: the top bar overlays the strip band and the GNOME dash
+    // overlays the bottom — the scene must fit BETWEEN them, like GNOME.
+    let (top_inset, bottom_inset) = (insets.0.max(0), insets.1.max(0));
     // A degenerate output (mid-resize, tests) collapses everything to the full rect —
     // guards every division below.
     if full.w <= 0 || full.h <= 0 {
@@ -518,9 +548,9 @@ pub fn layout(full: Size<i32, Logical>, t: f32, workspaces: usize) -> OverviewLa
     // the largest size that fits below it while KEEPING THE OUTPUT'S ASPECT (one
     // uniform scale on both axes, so the tile is a true miniature of the screen).
     let strip_h = ((full.h as f32) * 0.13).clamp(56.0, 140.0) as i32;
-    let top = MARGIN + strip_h + MARGIN;
+    let top = top_inset + MARGIN + strip_h + MARGIN;
     let avail_w = (full.w - 2 * MARGIN).max(1);
-    let avail_h = (full.h - top - MARGIN).max(1);
+    let avail_h = (full.h - top - MARGIN - bottom_inset).max(1);
     let s = (avail_w as f32 / full.w as f32).min(avail_h as f32 / full.h as f32);
     let tw = ((full.w as f32 * s).round() as i32).max(1);
     let th = ((full.h as f32 * s).round() as i32).max(1);
@@ -541,7 +571,7 @@ pub fn layout(full: Size<i32, Logical>, t: f32, workspaces: usize) -> OverviewLa
     let total = n * thw + (n - 1) * THUMB_GAP;
     let x0 = (full.w - total) / 2;
     // The strip slides down from just above the screen edge as t goes 0 → 1.
-    let ty = lerp_i(-(thh + RING_W), MARGIN + (strip_h - thh) / 2, t);
+    let ty = lerp_i(-(thh + RING_W), top_inset + MARGIN + (strip_h - thh) / 2, t);
     let thumbs = (0..n)
         .map(|i| Rectangle::new((x0 + i * (thw + THUMB_GAP), ty).into(), (thw, thh).into()))
         .collect();
@@ -618,7 +648,7 @@ pub fn spread_windows(
     full: Size<i32, Logical>,
     t: f32,
 ) -> Vec<(Window, Rectangle<i32, Logical>)> {
-    let avail = layout(full, 1.0, state.workspaces.len()).tile;
+    let avail = layout(full, 1.0, state.workspaces.len(), state.overview_insets()).tile;
     let windows: Vec<(Window, Rectangle<i32, Logical>)> = state
         .space
         .elements()
@@ -693,8 +723,13 @@ pub enum OverviewHit {
     Backdrop,
 }
 
-pub fn hit(full: Size<i32, Logical>, pos: Point<f64, Logical>, workspaces: usize) -> OverviewHit {
-    let lay = layout(full, 1.0, workspaces);
+pub fn hit(
+    full: Size<i32, Logical>,
+    pos: Point<f64, Logical>,
+    workspaces: usize,
+    insets: (i32, i32),
+) -> OverviewHit {
+    let lay = layout(full, 1.0, workspaces, insets);
     let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
     for (i, r) in lay.thumbs.iter().enumerate() {
         if r.contains(p) {
@@ -741,7 +776,7 @@ pub fn window_at(state: &TheCore, full: Size<i32, Logical>, pos: Point<f64, Logi
     if full.w <= 0 || full.h <= 0 {
         return None;
     }
-    let lay = layout(full, 1.0, state.workspaces.len());
+    let lay = layout(full, 1.0, state.workspaces.len(), state.overview_insets());
 
     // Thumbnails first (they sit above the spread in z, though they never overlap).
     for (i, th) in lay.thumbs.iter().enumerate() {
@@ -936,7 +971,7 @@ where
     };
     let oscale = output.current_scale().fractional_scale();
     let full = out_geo.size;
-    let lay = layout(full, t, state.workspaces.len());
+    let lay = layout(full, t, state.workspaces.len(), state.overview_insets());
     let alpha = t; // overview chrome fades in with the zoom
     let dark = state.overview.dark;
     let bg = if dark { BACKDROP_DARK } else { BACKDROP_LIGHT };
@@ -980,7 +1015,7 @@ where
         .drag
         .as_ref()
         .filter(|d| d.started)
-        .and_then(|d| match hit(full, d.pos, state.workspaces.len()) {
+        .and_then(|d| match hit(full, d.pos, state.workspaces.len(), state.overview_insets()) {
             OverviewHit::Thumb(i) => Some(i),
             _ => None,
         });
@@ -1231,7 +1266,7 @@ mod tests {
     fn settled_tile_keeps_aspect_and_fits() {
         for (w, h) in [(1920, 1080), (1072, 800), (2560, 1440), (800, 1280)] {
             let full = size(w, h);
-            let lay = layout(full, 1.0, WORKSPACE_COUNT);
+            let lay = layout(full, 1.0, WORKSPACE_COUNT, (0, 0));
             // aspect held (uniform scale, ±1px rounding)
             let sx = lay.tile.size.w as f64 / w as f64;
             let sy = lay.tile.size.h as f64 / h as f64;
@@ -1250,7 +1285,7 @@ mod tests {
     #[test]
     fn thumbs_hold_aspect_fit_and_dont_overlap_tile() {
         let full = size(1920, 1080);
-        let lay = layout(full, 1.0, WORKSPACE_COUNT);
+        let lay = layout(full, 1.0, WORKSPACE_COUNT, (0, 0));
         assert_eq!(lay.thumbs.len(), WORKSPACE_COUNT);
         for (i, th) in lay.thumbs.iter().enumerate() {
             let sx = th.size.w as f64 / 1920.0;
@@ -1268,15 +1303,15 @@ mod tests {
     #[test]
     fn zoom_interpolates_from_full_output() {
         let full = size(1920, 1080);
-        let start = layout(full, 0.0, WORKSPACE_COUNT);
+        let start = layout(full, 0.0, WORKSPACE_COUNT, (0, 0));
         assert_eq!(start.tile, Rectangle::new((0, 0).into(), full));
         // thumbs start fully above the screen edge
         for th in &start.thumbs {
             assert!(th.loc.y + th.size.h <= 0);
         }
         // monotonic-ish shrink
-        let a = layout(full, 0.5, WORKSPACE_COUNT).tile;
-        let b = layout(full, 1.0, WORKSPACE_COUNT).tile;
+        let a = layout(full, 0.5, WORKSPACE_COUNT, (0, 0)).tile;
+        let b = layout(full, 1.0, WORKSPACE_COUNT, (0, 0)).tile;
         assert!(a.size.w > b.size.w && a.size.w < full.w);
     }
 
@@ -1331,20 +1366,20 @@ mod tests {
     #[test]
     fn hit_maps_thumbs_tile_backdrop() {
         let full = size(1920, 1080);
-        let lay = layout(full, 1.0, WORKSPACE_COUNT);
+        let lay = layout(full, 1.0, WORKSPACE_COUNT, (0, 0));
         for (i, th) in lay.thumbs.iter().enumerate() {
             let c = (
                 (th.loc.x + th.size.w / 2) as f64,
                 (th.loc.y + th.size.h / 2) as f64,
             );
-            assert_eq!(hit(full, c.into(), WORKSPACE_COUNT), OverviewHit::Thumb(i));
+            assert_eq!(hit(full, c.into(), WORKSPACE_COUNT, (0, 0)), OverviewHit::Thumb(i));
         }
         let tc = (
             (lay.tile.loc.x + lay.tile.size.w / 2) as f64,
             (lay.tile.loc.y + lay.tile.size.h / 2) as f64,
         );
-        assert_eq!(hit(full, tc.into(), WORKSPACE_COUNT), OverviewHit::Tile);
-        assert_eq!(hit(full, (1.0, (1080 - 2) as f64).into(), WORKSPACE_COUNT), OverviewHit::Backdrop);
+        assert_eq!(hit(full, tc.into(), WORKSPACE_COUNT, (0, 0)), OverviewHit::Tile);
+        assert_eq!(hit(full, (1.0, (1080 - 2) as f64).into(), WORKSPACE_COUNT, (0, 0)), OverviewHit::Backdrop);
     }
 
     #[test]
@@ -1352,10 +1387,10 @@ mod tests {
         // (Smithay's Size asserts non-negative at construction, so negative axes can't
         // reach layout(); zero-size is the real mid-resize hazard.)
         for full in [size(0, 0), size(100, 0), size(0, 100), size(1, 1), size(30, 30)] {
-            let lay = layout(full, 1.0, WORKSPACE_COUNT);
-            let _ = layout(full, 0.5, WORKSPACE_COUNT);
+            let lay = layout(full, 1.0, WORKSPACE_COUNT, (0, 0));
+            let _ = layout(full, 0.5, WORKSPACE_COUNT, (0, 0));
             assert_eq!(lay.thumbs.len(), WORKSPACE_COUNT);
-            let _ = hit(full, (0.0, 0.0).into(), WORKSPACE_COUNT);
+            let _ = hit(full, (0.0, 0.0).into(), WORKSPACE_COUNT, (0, 0));
         }
     }
 
@@ -1376,7 +1411,7 @@ mod tests {
     #[test]
     fn unmap_point_inverts_the_miniature_mapping() {
         let full = size(1920, 1080);
-        let lay = layout(full, 1.0, WORKSPACE_COUNT);
+        let lay = layout(full, 1.0, WORKSPACE_COUNT, (0, 0));
         // The centre of the tile unmaps to the centre of the scene.
         let c = (
             lay.tile.loc.x as f64 + lay.tile.size.w as f64 / 2.0,
