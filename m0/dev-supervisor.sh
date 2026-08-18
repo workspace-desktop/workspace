@@ -282,6 +282,22 @@ CORE_RESTART_AT=0
 # on the group-kill teardown. (Detaching from the controlling terminal is fine: the
 # windows live in the Core's Wayland session, not the terminal; Ctrl-C still reaches the
 # supervisor, which orchestrates the teardown.)
+# Login sound (GNOME's desktop-login), fire-and-forget: only on the real TTY
+# session, only if the file exists, and `"loginSound": false` in config.json
+# opts out. Failure is silent — audio must never gate the session.
+if [ "$BACKEND" = tty ]; then
+    _cfg="${THESHELL_CONFIG:-$HOME/.config/theshell/config.json}"
+    if ! grep -q '"loginSound"[[:space:]]*:[[:space:]]*false' "$_cfg" 2>/dev/null; then
+        for _snd in /usr/share/sounds/freedesktop/stereo/service-login.oga \
+                    /usr/share/sounds/gnome/default/alerts/click.ogg; do
+        if [ -f "$_snd" ]; then
+            ( sleep 3; paplay "$_snd" ) >/dev/null 2>&1 &
+            break
+        fi
+        done
+    fi
+fi
+
 start_core() {
     if [ "$BACKEND" = tty ]; then
         # DRM/KMS on a bare TTY under libseat. No host display to nest in — and we must
