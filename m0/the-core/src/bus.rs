@@ -211,6 +211,10 @@ pub struct SharedState {
     /// Number of workspaces (ids are positional: 0..count). Dynamic policy
     /// grows/shrinks it; the single writer is the compositor thread.
     workspace_count: AtomicU32,
+    /// The current counting policy as JSON (`{"policy":"dynamic"}` /
+    /// `{"policy":"fixed","count":n}`) — the settings page initializes its
+    /// controls from this instead of guessing.
+    workspace_policy_json: std::sync::Mutex<String>,
 }
 
 impl SharedState {
@@ -223,7 +227,21 @@ impl SharedState {
             outputs_json: std::sync::Mutex::new(r#"{"backend":"none","outputs":[]}"#.to_string()),
             reduced_animations: std::sync::atomic::AtomicBool::new(false),
             workspace_count: AtomicU32::new(workspace_count),
+            workspace_policy_json: std::sync::Mutex::new(r#"{"policy":"dynamic"}"#.into()),
         })
+    }
+
+    pub fn set_workspace_policy_json(&self, json: String) {
+        if let Ok(mut guard) = self.workspace_policy_json.lock() {
+            *guard = json;
+        }
+    }
+
+    pub fn workspace_policy_json(&self) -> String {
+        self.workspace_policy_json
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| r#"{"policy":"dynamic"}"#.into())
     }
 
     pub fn workspace_count(&self) -> u32 {
@@ -633,6 +651,14 @@ impl Workspaces1 {
         self.shared.workspace_count()
     }
 
+    /// Read-only `Policy: s` — the counting policy as JSON
+    /// (`{"policy":"dynamic"}` / `{"policy":"fixed","count":n}`). Derived;
+    /// re-read after `WorkspacesChanged`.
+    #[zbus(property(emits_changed_signal = "false"))]
+    fn policy(&self) -> String {
+        self.shared.workspace_policy_json()
+    }
+
     /// `SetPolicy(s mode, u count)` — `mode` ∈ `dynamic|fixed`; `count` is the
     /// fixed size (ignored for dynamic; clamped 1..=16). Persisted. PRIVILEGED.
     async fn set_policy(
@@ -840,12 +866,10 @@ impl Windows1 {
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> zbus::fdo::Result<()> {
         authorize_component(&header, conn).await?;
-        if ws >= self.shared.workspace_count() {
-            return Err(zbus::fdo::Error::InvalidArgs(format!(
-                "workspace {ws} out of range (0..{})",
-                self.shared.workspace_count()
-            )));
-        }
+        // No range check here: the count changes on the compositor thread and
+        // signals are async — a caller acting on a fresh WorkspacesChanged
+        // could still be rejected against a stale snapshot. The compositor
+        // validates authoritatively (and logs) anyway.
         self.cmd_tx
             .send(DbusCmd::MoveWindow { id, ws })
             .map_err(to_fdo)?;

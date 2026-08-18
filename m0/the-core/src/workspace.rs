@@ -623,6 +623,25 @@ impl TheCore {
         }
         self.workspace_invariant_running = true;
         let before = self.workspaces.len();
+        let index_before = self.active_workspace;
+        // An ACTIVE but emptied fullscreen home (its window died) must not
+        // linger as a ghost: step off it first so compaction can take it.
+        if self.workspaces[self.active_workspace].fullscreen_home
+            && !self.workspace_occupied(self.active_workspace)
+        {
+            if self.workspaces.len() > 1 {
+                let fallback = if self.active_workspace > 0 {
+                    self.active_workspace - 1
+                } else {
+                    1
+                };
+                self.activate_workspace(fallback as u32);
+            } else {
+                // Sole survivor: it IS the session's workspace now — demote it
+                // to an ordinary empty one instead of ghosting the flag.
+                self.workspaces[self.active_workspace].fullscreen_home = false;
+            }
+        }
         let active_id = self.workspaces[self.active_workspace].stable_id;
 
         match self.workspace_policy {
@@ -646,6 +665,10 @@ impl TheCore {
                 }
             }
             crate::workspace::WorkspacePolicy::Dynamic => {
+                // A fullscreened window must be able to come HOME: workspaces
+                // referenced as fullscreen origins are pinned even while empty.
+                let pinned: std::collections::HashSet<u64> =
+                    self.fullscreen_origins.values().copied().collect();
                 // Occupancy snapshot first (mutation below shifts indexes).
                 let occupied: Vec<bool> = (0..self.workspaces.len())
                     .map(|i| self.workspace_occupied(i))
@@ -654,14 +677,30 @@ impl TheCore {
                 for (i, ws) in self.workspaces.iter().enumerate() {
                     let is_active = ws.stable_id == active_id;
                     let is_last = i == occupied.len() - 1;
-                    let removable_tail = ws.fullscreen_home; // orphaned home: always collapsible
-                    keep.push(occupied[i] || is_active || (is_last && !removable_tail));
+                    // An orphaned fullscreen home is ALWAYS collapsible — it
+                    // exists solely for its (now gone) window.
+                    let orphan_home = ws.fullscreen_home && !occupied[i] && !is_active;
+                    keep.push(
+                        !orphan_home
+                            && (occupied[i]
+                                || is_active
+                                || is_last
+                                || pinned.contains(&ws.stable_id)),
+                    );
                 }
                 let mut it = keep.iter();
                 self.workspaces.retain(|_| *it.next().expect("lockstep"));
                 if self.workspaces.is_empty() {
                     self.workspaces.push(crate::layout::Workspace::new_mixed());
                 }
+                // Re-anchor the active INDEX before the trailing-empty check:
+                // workspace_occupied treats the (stale) active index as the
+                // live Space, which would miscount a now-shifted tail.
+                self.active_workspace = self
+                    .workspaces
+                    .iter()
+                    .position(|w| w.stable_id == active_id)
+                    .unwrap_or_else(|| self.active_workspace.min(self.workspaces.len() - 1));
                 // Exactly one trailing empty: append when the tail is occupied
                 // (or is a fullscreen home, which must not double as "the empty").
                 let last = self.workspaces.len() - 1;
@@ -680,6 +719,15 @@ impl TheCore {
 
         let now = self.workspaces.len();
         self.shared.set_active(self.active_workspace as u32);
+        if self.active_workspace != index_before {
+            // Compaction renumbered the active workspace: the bar tracks its
+            // index via ActiveChanged, not WorkspacesChanged.
+            if let Some(tx) = &self.bus_signal_tx {
+                let _ = tx.send(crate::bus::BusSignal::ActiveChanged(
+                    self.active_workspace as u32,
+                ));
+            }
+        }
         if now != before {
             self.shared.set_workspace_count(now as u32);
             if let Some(tx) = &self.bus_signal_tx {
@@ -688,6 +736,13 @@ impl TheCore {
             self.queue_redraw(); // pills/pagers and the overview strip re-render
         }
         self.workspace_invariant_running = false;
+        // A structural change may have been published MID-mutation by the
+        // re-entrant paths (the guard makes them no-ops, but activate paths
+        // still publish snapshots). One fresh publish after settling; the
+        // nested invariant call it triggers finds nothing to do.
+        if now != before || self.active_workspace != index_before {
+            self.refresh_windows_snapshot();
+        }
     }
 
     /// Whether workspace `idx` holds any window (live windows only).
@@ -728,7 +783,12 @@ impl TheCore {
         }
         self.workspace_policy = policy;
         policy.save();
+        self.shared
+            .set_workspace_policy_json(serde_json::to_string(&policy).unwrap_or_default());
         self.ensure_workspace_invariant();
+        // Folded/renumbered windows must publish immediately, not on the next
+        // unrelated commit.
+        self.refresh_windows_snapshot();
         tracing::info!(?policy, count = self.workspaces.len(), "workspace policy set");
     }
 
@@ -746,11 +806,9 @@ impl TheCore {
         let Some(st) = layout::window_state(window) else {
             return false;
         };
-        // Alone on its workspace already? Fullscreen in place — a second
-        // workspace for the same lone window would just shuffle indexes.
-        if self.space.elements().count() == 1 {
-            return false;
-        }
+        // Even a LONE window moves to a dedicated home: staying in a Mixed/
+        // Tiled layout would let the next launched window re-tile the
+        // "fullscreen" one. (Its old workspace empties and collapses.)
         self.cancel_pointer_grab();
         let origin_id = self.workspaces[self.active_workspace].stable_id;
         self.fullscreen_origins.insert(st.id, origin_id);
@@ -806,7 +864,7 @@ impl TheCore {
             .workspaces
             .iter()
             .position(|w| w.stable_id == origin_id)
-            .unwrap_or(0);
+            .unwrap_or(0); // origins are pinned; 0 is a never-panic fallback
         self.move_window_to_workspace(window, target);
         self.activate_workspace(target as u32);
         self.ensure_workspace_invariant();

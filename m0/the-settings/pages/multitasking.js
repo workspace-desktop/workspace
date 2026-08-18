@@ -116,6 +116,28 @@ function build(ctx) {
             try {
                 if (destroyed) return;
                 proxy = Gio.DBusProxy.new_for_bus_finish(res);
+                // Initialize the policy controls from the compositor's actual
+                // persisted policy BEFORE arming SetPolicy — otherwise opening
+                // this page on a fixed-8 setup would show Dynamic and one
+                // stray click would fold four workspaces.
+                proxy.call('org.freedesktop.DBus.Properties.Get',
+                    new GLib.Variant('(ss)', ['org.theshell.Workspaces1', 'Policy']),
+                    Gio.DBusCallFlags.NONE, -1, null, (pp, rp) => {
+                        try {
+                            const [v] = pp.call_finish(rp).deep_unpack();
+                            const pol = JSON.parse(v.deep_unpack());
+                            if (pol.policy === 'fixed') {
+                                policyDd.set_selected(1);
+                                countSpin.set_value(Math.max(1, Math.min(16, pol.count || 4)));
+                                countSpin.set_sensitive(true);
+                            } else {
+                                policyDd.set_selected(0);
+                                countSpin.set_sensitive(false);
+                            }
+                        } catch (e) { /* old core: keep defaults, stay disarmed */ }
+                        policyReady = true;
+                    });
+
                 const readActive = () => {
                     if (destroyed) return;
                     proxy.call('org.freedesktop.DBus.Properties.Get',
@@ -133,7 +155,6 @@ function build(ctx) {
                                         const [v] = p.call_finish(r2).deep_unpack();
                                         rebuild(v.deep_unpack());
                                         status.set_label('Workspaces are live — layouts apply instantly.');
-                                        policyReady = true;
                                     } catch (e) {
                                         rebuild(-1);
                                         status.set_label('Workspace service unavailable — showing defaults.');

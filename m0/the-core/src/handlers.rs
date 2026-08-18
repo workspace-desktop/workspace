@@ -270,7 +270,20 @@ impl XdgShellHandler for TheCore {
             .space
             .elements()
             .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
-            .cloned();
+            .cloned()
+            .or_else(|| {
+                // A fullscreen window can die while STASHED (session logic
+                // moved on) — its origin record must not leak either way.
+                self.workspaces.iter().find_map(|ws| {
+                    ws.stashed
+                        .iter()
+                        .map(|(w, _)| w)
+                        .find(|w| {
+                            w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface())
+                        })
+                        .cloned()
+                })
+            });
         if let Some(w) = dead.as_ref() {
             if let Some(st) = crate::layout::window_state(w) {
                 self.fullscreen_origins.remove(&st.id);
@@ -295,20 +308,34 @@ impl XdgShellHandler for TheCore {
             .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
             .cloned()
         else {
-            // Not mapped on the active workspace (or not mapped yet): just ack
-            // the state so the client isn't left waiting.
+            // Stashed on an inactive workspace (or not mapped yet): fullscreen
+            // in place — state + output size — without yanking the user there.
+            // It shows fullscreen when its workspace is next activated.
+            let size = self
+                .space
+                .outputs()
+                .next()
+                .and_then(|o| self.space.output_geometry(o))
+                .map(|g| g.size);
             surface.with_pending_state(|st| {
                 st.states.set(XdgState::Fullscreen);
+                if let Some(size) = size {
+                    st.size = Some(size);
+                }
             });
             surface.send_configure();
             return;
         };
-        // Remember the pre-fullscreen placement for the return leg.
+        // Remember the pre-fullscreen placement for the return leg — only the
+        // FIRST time (a re-request while fullscreen must not overwrite the
+        // original placement with the fullscreen geometry).
         let prev = Rectangle::new(
             self.space.element_location(&window).unwrap_or_default(),
             window.geometry().size,
         );
-        crate::layout::set_prefullscreen_geometry(&window, Some(prev));
+        if crate::layout::prefullscreen_geometry(&window).is_none() {
+            crate::layout::set_prefullscreen_geometry(&window, Some(prev));
+        }
 
         // macOS behavior under the dynamic policy: the window gets a workspace
         // of its own (no-op under Fixed or when it is already alone).

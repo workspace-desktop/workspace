@@ -563,6 +563,9 @@ impl TheCore {
             Ok(v) => v == "1",
             Err(_) => virtual_gpu_detected,
         });
+        shared.set_workspace_policy_json(
+            serde_json::to_string(&workspace_policy).unwrap_or_default(),
+        );
         let workspaces = (0..initial_count)
             .map(|_| Workspace::new_mixed())
             .collect();
