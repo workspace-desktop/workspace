@@ -668,6 +668,7 @@ function installHandleCss() {
             '.theshell-menu calendar { background: transparent; color: inherit; border: none; }' +
             '.theshell-menu calendar header { background: transparent; color: inherit; }' +
             '.theshell-menu calendar .day-name { opacity: 0.55; font-size: 0.85em; }' +
+            '.theshell-menu calendar .week-number { opacity: 0.45; font-size: 0.8em; font-weight: 700; }' +
             '.theshell-menu calendar label.day-number { padding: 5px 7px; border-radius: 8px; }' +
             '.theshell-menu calendar label.day-number.other-month { opacity: 0.35; }' +
             '.theshell-menu calendar label.day-number.today { background: alpha(currentColor, 0.2); font-weight: 700; }' +
