@@ -77,6 +77,19 @@ render_elements! {
     Overview=crate::overview::OverviewElement<R>,
 }
 
+render_elements! {
+    /// The frame actually handed to the [`DrmCompositor`]: the normal per-output scene
+    /// (`Direct`), or — when this output MIRRORS another — the SOURCE output's scene
+    /// scaled to fit and centered (letterboxed) on this CRTC (`Scaled`). A separate
+    /// wrapper union because the scaled arm nests the base union and a type can't
+    /// contain itself.
+    MirrorFrameElements<R, E> where R: ImportAll + ImportMem;
+    Direct=UdevOutputElements<R, E>,
+    Scaled=smithay::backend::renderer::element::utils::RelocateRenderElement<
+        smithay::backend::renderer::element::utils::RescaleRenderElement<UdevOutputElements<R, E>>,
+    >,
+}
+
 /// The concrete [`DrmCompositor`] we use: GBM allocator + framebuffer exporter on the
 /// device fd, no per-frame user data.
 type GbmDrmCompositor =
@@ -111,6 +124,11 @@ pub struct DeviceBackend {
     pub render_node: DrmNode,
     pub drm_token: RegistrationToken,
     pub surfaces: HashMap<crtc::Handle, SurfaceData>,
+    /// Connector names last seen CONNECTED on this GPU (including disabled
+    /// ones, which have no surface) — the per-GPU slice of
+    /// `displays.connected`, so hotplug/removal can retire exactly its own
+    /// entries from the global identity map.
+    pub known_connectors: HashSet<String>,
 }
 
 /// One scanout output: its DRM compositor, the smithay [`Output`] (mapped into the
@@ -357,7 +375,8 @@ fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu:
     }
 
     // Build a scanout surface per connected output.
-    let surfaces = build_surfaces(state, &mut drm, &gbm, &mut renderer, render_node, &path);
+    let (surfaces, known_connectors) =
+        build_surfaces(state, &mut drm, &gbm, &mut renderer, render_node, &path);
 
     // Insert the vblank source (drives the per-surface render loop).
     let vblank_node = node;
@@ -390,9 +409,16 @@ fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu:
             render_node,
             drm_token,
             surfaces,
+            known_connectors,
         },
     );
     tracing::info!(path = %path.display(), outputs = count, "udev: GPU opened + scanout ready");
+
+    // A restored profile may reposition outputs that were built before this GPU
+    // came up (multi-GPU), and mirrors need pinning onto their sources.
+    sync_surfaces_to_desired(state);
+    sync_mirror_positions(state);
+    state.refresh_outputs_snapshot();
 
     // Kick the first frame on each new surface so the vblank loop starts turning.
     render(state);
@@ -407,26 +433,27 @@ fn build_surfaces(
     renderer: &mut GlesRenderer,
     render_node: DrmNode,
     path: &std::path::Path,
-) -> HashMap<crtc::Handle, SurfaceData> {
+) -> (HashMap<crtc::Handle, SurfaceData>, HashSet<String>) {
     let mut surfaces = HashMap::new();
-    let existing: Vec<(i32, i32)> = state
-        .space
-        .outputs()
-        .filter_map(|output| state.space.output_geometry(output))
-        .map(|geometry| (geometry.loc.x, geometry.size.w))
-        .collect();
-    let mut next_x = rightmost_output_edge(&existing);
+    let mut known: HashSet<String> = HashSet::new();
     let res = match drm.resource_handles() {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(path = %path.display(), error = %e, "udev: resource_handles failed");
-            return surfaces;
+            return (surfaces, known);
         }
     };
 
-    let mut used_crtcs: HashSet<crtc::Handle> = HashSet::new();
-    let connectors: Vec<connector::Handle> = res.connectors().to_vec();
-    for conn_handle in connectors {
+    // Enumerate connected connectors WITH their monitor identities first: the
+    // set of identities is the profile-match key, and a matched profile decides
+    // each output's mode/position/orientation/enabled before anything is built.
+    let mut conns: Vec<(
+        connector::Handle,
+        String,
+        crate::edid::MonitorIdentity,
+        Vec<crate::displays::ModeSnapshot>,
+    )> = Vec::new();
+    for conn_handle in res.connectors().to_vec() {
         let info = match drm.get_connector(conn_handle, false) {
             Ok(i) => i,
             Err(_) => continue,
@@ -434,6 +461,51 @@ fn build_surfaces(
         if info.state() != connector::State::Connected {
             continue;
         }
+        let name = connector_name(&info);
+        let identity = read_identity(drm, conn_handle, &name);
+        let modes = info
+            .modes()
+            .iter()
+            .map(|m| {
+                let om = OutputMode::from(*m);
+                crate::displays::ModeSnapshot {
+                    width: om.size.w,
+                    height: om.size.h,
+                    refresh_mhz: om.refresh,
+                    preferred: m.mode_type().contains(ModeTypeFlags::PREFERRED),
+                }
+            })
+            .collect();
+        conns.push((conn_handle, name, identity, modes));
+    }
+
+    for (_, name, identity, _) in &conns {
+        state.displays.connected.insert(name.clone(), identity.clone());
+        known.insert(name.clone());
+    }
+    if state.displays.resolve_from_profiles() {
+        tracing::info!("displays: restoring the saved arrangement for this monitor set");
+    }
+
+    let existing: Vec<(i32, i32)> = state
+        .space
+        .outputs()
+        .filter_map(|output| state.space.output_geometry(output))
+        .map(|geometry| (geometry.loc.x, geometry.size.w))
+        .collect();
+    let mut next_x = rightmost_output_edge(&existing);
+    let mut used_crtcs: HashSet<crtc::Handle> = HashSet::new();
+    for (conn_handle, name, identity, modes) in conns {
+        if state.displays.disabled.contains(&name) {
+            tracing::info!(connector = %name, "udev: output disabled by saved configuration");
+            state.displays.offline.insert(name, modes);
+            continue;
+        }
+        state.displays.offline.remove(&name);
+        let desired = state.displays.desired.get(&name).cloned();
+        // A saved position pins the output there; mirrors are re-pinned onto
+        // their source by sync_mirror_positions afterwards.
+        let at = desired.as_ref().map(|d| d.position);
         if let Some((crtc, surface)) = create_connector_surface(
             &mut state.space,
             &state.display_handle,
@@ -445,12 +517,14 @@ fn build_surfaces(
             conn_handle,
             &mut used_crtcs,
             &mut next_x,
-            None,
+            at,
+            identity,
+            desired.as_ref(),
         ) {
             surfaces.insert(crtc, surface);
         }
     }
-    surfaces
+    (surfaces, known)
 }
 
 /// The mode to drive a connector at: PREFERRED when the EDID offers one, else the
@@ -463,6 +537,94 @@ fn pick_mode(
         .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
         .or_else(|| info.modes().first())
         .copied()
+}
+
+/// [`pick_mode`], preferring a DESIRED mode (from a saved profile or an
+/// `Outputs1.Apply`): exact pixel size with the nearest refresh. A desired mode
+/// the connector no longer offers (projector swapped for another model on the
+/// same identity? EDID lies?) falls back to the preferred mode rather than
+/// failing the output.
+fn pick_mode_with(
+    info: &smithay::reexports::drm::control::connector::Info,
+    desired: Option<crate::displays::SavedMode>,
+) -> Option<smithay::reexports::drm::control::Mode> {
+    if let Some(want) = desired {
+        let best = info
+            .modes()
+            .iter()
+            .filter(|m| {
+                let (w, h) = m.size();
+                i32::from(w) == want.width && i32::from(h) == want.height
+            })
+            .min_by_key(|m| (OutputMode::from(**m).refresh - want.refresh_mhz).abs())
+            .copied();
+        if best.is_some() {
+            return best;
+        }
+        tracing::warn!(
+            connector = ?info.interface(),
+            want_w = want.width,
+            want_h = want.height,
+            "udev: saved mode no longer offered; using the preferred mode"
+        );
+    }
+    pick_mode(info)
+}
+
+/// Whether an output's CURRENT mode satisfies a desired one. Refresh compares
+/// with the same ±500 mHz tolerance Apply validation uses, so a hand-written
+/// `60000` matches the EDID's `59940` instead of oscillating rebuilds.
+fn mode_satisfies(current: Option<OutputMode>, want: crate::displays::SavedMode) -> bool {
+    current.is_some_and(|m| {
+        m.size.w == want.width
+            && m.size.h == want.height
+            && (m.refresh - want.refresh_mhz).abs() <= 500
+    })
+}
+
+/// The kernel-style connector name (`HDMI-A-1`, `DP-2`): `as_str()` gives the
+/// standard prefix; the `Debug` derive would give `HDMIA`/`DisplayPort`, which
+/// matches neither other compositors nor this shell's own docs
+/// (`wallpaper.outputs."DP-1"` in CONFIG.md).
+///
+/// KNOWN LIMITATION (multi-GPU): connector ids are per-card, so two GPUs can
+/// each expose an `HDMI-A-1` and the names collide (in `displays.connected`,
+/// mirror lookups, and the wallpaper's config keys alike — the whole shell
+/// keys outputs this way, matching wlroots compositors). Deduplicating means
+/// changing the output-naming convention shell-wide; tracked for the
+/// multi-GPU stage.
+fn connector_name(info: &smithay::reexports::drm::control::connector::Info) -> String {
+    format!("{}-{}", info.interface().as_str(), info.interface_id())
+}
+
+/// Read and parse the connector's EDID blob for a stable monitor identity.
+/// Any failure (no EDID property, unreadable blob, garbage content) falls back
+/// to a connector-name identity — settings then persist per-port for that
+/// monitor instead of per-panel, which is the best that can be done.
+fn read_identity(drm: &DrmDevice, conn_handle: connector::Handle, name: &str) -> crate::edid::MonitorIdentity {
+    let edid = (|| {
+        let props = drm.get_properties(conn_handle).ok()?;
+        for (prop, value) in props.iter() {
+            let Ok(info) = drm.get_property(*prop) else {
+                continue;
+            };
+            if info.name().to_bytes() != b"EDID" {
+                continue;
+            }
+            // The raw value of a blob property is the blob id; 0 = no EDID.
+            if *value == 0 {
+                return None;
+            }
+            return drm.get_property_blob(*value).ok();
+        }
+        None
+    })();
+    edid.as_deref()
+        .and_then(crate::edid::parse)
+        .unwrap_or_else(|| {
+            tracing::debug!(connector = name, "udev: no usable EDID; using connector identity");
+            crate::edid::MonitorIdentity::from_connector(name)
+        })
 }
 
 /// Build the scanout stack for ONE connected connector: pick a mode + free CRTC, map a
@@ -485,9 +647,11 @@ fn create_connector_surface(
     used_crtcs: &mut HashSet<crtc::Handle>,
     next_x: &mut i32,
     at: Option<(i32, i32)>,
+    identity: crate::edid::MonitorIdentity,
+    desired: Option<&crate::displays::MonitorConfig>,
 ) -> Option<(crtc::Handle, SurfaceData)> {
     let info = drm.get_connector(conn_handle, false).ok()?;
-    let Some(mode) = pick_mode(&info) else {
+    let Some(mode) = pick_mode_with(&info, desired.and_then(|d| d.mode)) else {
         tracing::warn!(connector = ?info.interface(), "udev: connected output has no modes");
         return None;
     };
@@ -530,23 +694,55 @@ fn create_connector_surface(
     // interface() alone is just the connector TYPE — two HDMI monitors would collide.
     // wl_output names must be unique per global (and the hotplug reconcile compares
     // them), so include the connector id: "HDMI-A-1" style, matching other compositors.
+    let name = connector_name(&info);
+    // Advertise the REAL monitor (EDID make/model) so clients and the settings UI
+    // show "LG Electronics 27GL850" instead of a placeholder.
     let output = Output::new(
-        format!("{:?}-{}", info.interface(), info.interface_id()),
+        name,
         PhysicalProperties {
             size: phys.into(),
             subpixel: Subpixel::Unknown,
-            make: "the-shell".into(),
-            model: "the-core (drm)".into(),
+            make: identity.make.clone(),
+            model: identity.model.clone(),
         },
     );
+    // Stash the identity + full mode list for the Outputs1 snapshot and Apply
+    // validation (smithay's Output doesn't retain the preferred flag per mode).
+    output
+        .user_data()
+        .insert_if_missing(|| crate::displays::OutputMeta {
+            identity,
+            modes: info
+                .modes()
+                .iter()
+                .map(|m| {
+                    let om = OutputMode::from(*m);
+                    crate::displays::ModeSnapshot {
+                        width: om.size.w,
+                        height: om.size.h,
+                        refresh_mhz: om.refresh,
+                        preferred: m.mode_type().contains(ModeTypeFlags::PREFERRED),
+                    }
+                })
+                .collect(),
+        });
     // From<DrmMode> derives the refresh precisely from clock/htotal/vtotal (handles
     // interlace / 59.94-style rates), more accurate than vrefresh()*1000.
     let output_mode = OutputMode::from(mode);
     let global = output.create_global::<TheCore>(display_handle);
     // `at` pins the position (a mode-change rebuild returns the output to its old
-    // spot); otherwise append right of everything and advance the running edge.
+    // spot, a saved profile restores its arrangement); otherwise append right of
+    // everything and advance the running edge.
     let output_location = at.unwrap_or((*next_x, 0));
-    output.change_current_state(Some(output_mode), None, None, Some(output_location.into()));
+    let transform = desired
+        .map(|d| d.orientation.to_transform())
+        .unwrap_or(smithay::utils::Transform::Normal);
+    output.change_current_state(
+        Some(output_mode),
+        Some(transform),
+        None,
+        Some(output_location.into()),
+    );
     output.set_preferred(output_mode);
     space.map_output(&output, output_location);
 
@@ -579,7 +775,17 @@ fn create_connector_surface(
     tracing::info!(connector = ?info.interface(), width = w, height = h, "udev: scanout output up");
     // Advance the running edge past WHATEVER we just placed — a pinned mode-rebuild at
     // its old spot must not be overlapped by a brand-new connector in the same event.
-    *next_x = (*next_x).max(output_location.0.saturating_add(w as i32));
+    // A portrait transform swaps the logical footprint's dimensions.
+    let logical_w = if transform == smithay::utils::Transform::_90
+        || transform == smithay::utils::Transform::_270
+        || transform == smithay::utils::Transform::Flipped90
+        || transform == smithay::utils::Transform::Flipped270
+    {
+        h as i32
+    } else {
+        w as i32
+    };
+    *next_x = (*next_x).max(output_location.0.saturating_add(logical_w));
     Some((
         crtc,
         SurfaceData {
@@ -736,14 +942,25 @@ fn paint_surface(
 ) {
     let now = state.start_time.elapsed();
 
+    // Mirroring: when this output is configured as a mirror, compose the SOURCE
+    // output's scene instead of our own slice of the space (then scale it to fit
+    // this CRTC below). A vanished source (unplugged mid-frame) degrades to the
+    // normal extend path.
+    let mirror_src: Option<Output> = state
+        .displays
+        .mirror_source(&output.name())
+        .and_then(|src| state.space.outputs().find(|o| &o.name() == src).cloned());
+    let view_output = mirror_src.as_ref().unwrap_or(output);
+
     // The cursor is front-most: client surface when one is set, the embedded arrow for
-    // named cursors, nothing when hidden — and only on the output the pointer is on.
+    // named cursors, nothing when hidden — and only on the output the pointer is on
+    // (for a mirror: the output the SOURCE scene is on, so the cursor mirrors too).
     let pointer_location = state
         .seat
         .get_pointer()
         .map(|p| p.current_location())
         .unwrap_or_default();
-    let output_geo = state.space.output_geometry(output).unwrap_or_default();
+    let output_geo = state.space.output_geometry(view_output).unwrap_or_default();
     // A client-owned cursor surface animates via wl_surface.frame callbacks — it needs
     // `done` events like any other surface, or an animated cursor freezes on frame 1.
     // Only from the output the pointer is actually ON (mirroring cursor_elements):
@@ -775,8 +992,9 @@ fn paint_surface(
         // 1:1 overlays (drop pill, tab chrome) belong to the normal scene and are
         // skipped with it.
         let t = state.overview_t();
+        let view_output = mirror_src.as_ref().unwrap_or(output);
         elements.extend(
-            crate::overview::overview_elements::<GlesRenderer>(state, renderer, output, t)
+            crate::overview::overview_elements::<GlesRenderer>(state, renderer, view_output, t)
                 .into_iter()
                 .map(Into::into),
         );
@@ -804,7 +1022,12 @@ fn paint_surface(
         // layer surfaces at the output ORIGIN, ignoring the arranged layer geometry
         // (state.location), which renders centered/docked layers top-left while
         // hit-testing and the overview use the correct arranged position.
-        match smithay::desktop::space::space_render_elements(renderer, [&state.space], output, 1.0) {
+        match smithay::desktop::space::space_render_elements(
+            renderer,
+            [&state.space],
+            mirror_src.as_ref().unwrap_or(output),
+            1.0,
+        ) {
             Ok(e) => elements.extend(e.into_iter().map(Into::into)),
             Err(e) => {
                 tracing::warn!(error = %e, "udev: gathering render elements failed");
@@ -812,6 +1035,50 @@ fn paint_surface(
             }
         }
     }
+
+    // Mirror presentation: the composed source scene is in SOURCE-local
+    // coordinates; scale it uniformly to fit this CRTC and center it
+    // (letterboxing the rest — the clear color shows through). An exact-fit
+    // mirror (same resolution) skips the wrapper entirely.
+    let frame_elements: Vec<
+        MirrorFrameElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>,
+    > = if mirror_src.is_some() {
+        let src_size = output_geo.size;
+        let dst_size = state
+            .space
+            .output_geometry(output)
+            .map(|g| g.size)
+            .unwrap_or(src_size);
+        let (sw, sh) = (src_size.w.max(1) as f64, src_size.h.max(1) as f64);
+        let (tw, th) = (dst_size.w.max(1) as f64, dst_size.h.max(1) as f64);
+        let scale = (tw / sw).min(th / sh);
+        let off_x = ((tw - sw * scale) / 2.0).round() as i32;
+        let off_y = ((th - sh * scale) / 2.0).round() as i32;
+        if (scale - 1.0).abs() < f64::EPSILON && off_x == 0 && off_y == 0 {
+            elements.into_iter().map(MirrorFrameElements::Direct).collect()
+        } else {
+            elements
+                .into_iter()
+                .map(|e| {
+                    let scaled =
+                        smithay::backend::renderer::element::utils::RescaleRenderElement::from_element(
+                            e,
+                            (0, 0).into(),
+                            scale,
+                        );
+                    MirrorFrameElements::Scaled(
+                        smithay::backend::renderer::element::utils::RelocateRenderElement::from_element(
+                            scaled,
+                            (off_x, off_y),
+                            smithay::backend::renderer::element::utils::Relocate::Relative,
+                        ),
+                    )
+                })
+                .collect()
+        }
+    } else {
+        elements.into_iter().map(MirrorFrameElements::Direct).collect()
+    };
 
     let frame = {
         let Some(udev) = state.udev.as_mut() else {
@@ -825,7 +1092,7 @@ fn paint_surface(
         };
         surface.compositor.render_frame::<GlesRenderer, _>(
             renderer,
-            &elements,
+            &frame_elements,
             [0.1, 0.1, 0.1, 1.0],
             FrameFlags::DEFAULT,
         )
@@ -1115,9 +1382,15 @@ fn device_changed(state: &mut TheCore, device_id: u64) {
     {
         backend.renderer = Some(renderer);
     }
+    // A re-matched profile may reposition/re-mode SURVIVING outputs too (the
+    // second monitor of a saved pair coming back), and mirrors re-pin onto
+    // their sources.
+    sync_surfaces_to_desired(state);
+    sync_mirror_positions(state);
     // The output set changed: reflow the active layout over the new work area
     // (rehomed floating windows keep their shifted positions; tiled windows re-tile).
     state.with_layout(|layout, space, area| layout.arrange(space, area));
+    state.refresh_outputs_snapshot();
     state.queue_redraw();
 }
 
@@ -1149,6 +1422,205 @@ fn rehome_stranded(
     }
 }
 
+/// Bring every SURVIVING surface in line with the desired display config IN
+/// PLACE: mode via [`DrmCompositor::use_mode`] (no output teardown — clients
+/// keep their wl_output, no flicker of remap), orientation, and position.
+/// Enable/disable transitions are NOT handled here; [`reconcile_connectors`]
+/// tears down / creates surfaces for those. A failed in-place mode change is
+/// logged and left for reconcile's desired-aware stale check to rebuild.
+pub(crate) fn sync_surfaces_to_desired(state: &mut TheCore) {
+    let targets: Vec<(DrmNode, crtc::Handle)> = state
+        .udev
+        .as_ref()
+        .map(|udev| {
+            udev.backends
+                .iter()
+                .flat_map(|(node, b)| b.surfaces.keys().map(move |crtc| (*node, *crtc)))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (node, crtc) in targets {
+        let Some((output, conn)) = state
+            .udev
+            .as_ref()
+            .and_then(|u| u.backends.get(&node))
+            .and_then(|b| b.surfaces.get(&crtc))
+            .map(|s| (s.output.clone(), s.connector))
+        else {
+            continue;
+        };
+        let name = output.name();
+        let Some(desired) = state.displays.desired.get(&name).cloned() else {
+            continue;
+        };
+        if !desired.enabled {
+            continue; // reconcile tears it down
+        }
+        if let Some(want) = desired.mode {
+            if !mode_satisfies(output.current_mode(), want) {
+                let picked = state
+                    .udev
+                    .as_mut()
+                    .and_then(|u| u.backends.get_mut(&node))
+                    .and_then(|b| b.drm.get_connector(conn, false).ok())
+                    .and_then(|info| pick_mode_with(&info, Some(want)));
+                let applied = picked.and_then(|m| {
+                    state
+                        .udev
+                        .as_mut()
+                        .and_then(|u| u.backends.get_mut(&node))
+                        .and_then(|b| b.surfaces.get_mut(&crtc))
+                        .map(|s| (m, s.compositor.use_mode(m)))
+                });
+                match applied {
+                    Some((m, Ok(()))) => {
+                        output.change_current_state(Some(OutputMode::from(m)), None, None, None);
+                        tracing::info!(output = %name, mode = ?m.size(), "udev: mode changed in place");
+                    }
+                    Some((_, Err(e))) => {
+                        tracing::warn!(error = %e, output = %name,
+                            "udev: in-place mode change failed; the output will be rebuilt");
+                    }
+                    None => {}
+                }
+            }
+        }
+        let want_transform = desired.orientation.to_transform();
+        if output.current_transform() != want_transform {
+            output.change_current_state(None, Some(want_transform), None, None);
+            tracing::info!(output = %name, transform = ?want_transform, "udev: orientation changed");
+        }
+        // Mirrors are positioned onto their source by sync_mirror_positions.
+        if !state.displays.mirrors.contains_key(&name) {
+            let want_loc: smithay::utils::Point<i32, smithay::utils::Logical> =
+                desired.position.into();
+            if state.space.output_geometry(&output).map(|g| g.loc) != Some(want_loc) {
+                output.change_current_state(None, None, None, Some(want_loc));
+                state.space.map_output(&output, want_loc);
+            }
+        }
+    }
+}
+
+/// Pin every mirror output's position onto its source, so the mirror shows the
+/// source's slice of the space (wl_output.enter, pointer clamping, and window
+/// placement all agree that the mirror occupies the SAME region — it
+/// contributes no desktop area of its own).
+pub(crate) fn sync_mirror_positions(state: &mut TheCore) {
+    let pairs: Vec<(String, String)> = state
+        .displays
+        .mirrors
+        .iter()
+        .map(|(m, s)| (m.clone(), s.clone()))
+        .collect();
+    for (mirror, source) in pairs {
+        let Some(src_geo) = state
+            .space
+            .outputs()
+            .find(|o| o.name() == source)
+            .cloned()
+            .and_then(|o| state.space.output_geometry(&o))
+        else {
+            continue; // source gone: the render path already degrades to extend
+        };
+        let Some(mirror_out) = state.space.outputs().find(|o| o.name() == mirror).cloned() else {
+            continue;
+        };
+        if state.space.output_geometry(&mirror_out).map(|g| g.loc) != Some(src_geo.loc) {
+            mirror_out.change_current_state(None, None, None, Some(src_geo.loc));
+            state.space.map_output(&mirror_out, src_geo.loc);
+        }
+    }
+}
+
+/// Make the hardware match `state.displays.desired` after an `Outputs1.Apply`:
+/// in-place changes first (mode/orientation/position — no teardown), then a
+/// reconcile pass per GPU for enable/disable transitions (and any mode change
+/// that could only be satisfied by a rebuild), then mirror pinning and the
+/// usual post-layout housekeeping.
+pub(crate) fn realize_output_config(state: &mut TheCore) {
+    sync_surfaces_to_desired(state);
+    let nodes: Vec<DrmNode> = state
+        .udev
+        .as_ref()
+        .map(|u| u.backends.keys().copied().collect())
+        .unwrap_or_default();
+    for node in nodes {
+        let Some(mut renderer) = state
+            .udev
+            .as_mut()
+            .and_then(|u| u.backends.get_mut(&node))
+            .and_then(|b| b.renderer.take())
+        else {
+            tracing::warn!("udev: renderer checked out during config apply; skipping GPU");
+            continue;
+        };
+        reconcile_connectors(state, &mut renderer, node);
+        if let Some(b) = state
+            .udev
+            .as_mut()
+            .and_then(|u| u.backends.get_mut(&node))
+        {
+            b.renderer = Some(renderer);
+        }
+    }
+    sync_mirror_positions(state);
+    let outputs: Vec<Output> = state.space.outputs().cloned().collect();
+    for output in outputs {
+        layer_map_for_output(&output).arrange();
+    }
+    state.with_layout(|layout, space, area| layout.arrange(space, area));
+    state.queue_redraw();
+}
+
+/// Post-realize verification: did the hardware actually accept the desired
+/// config? `None` = all good; `Some(problems)` = the apply must be rolled back
+/// and NOT persisted (a driver-refused mode or a failed surface rebuild would
+/// otherwise be saved as a "working" profile and restored forever).
+pub(crate) fn verify_realized(state: &TheCore) -> Option<String> {
+    let udev = state.udev.as_ref()?;
+    let live: HashSet<String> = udev
+        .backends
+        .values()
+        .flat_map(|b| b.surfaces.values().map(|s| s.output.name()))
+        .collect();
+    let mut problems: Vec<String> = Vec::new();
+    for name in state.displays.connected.keys() {
+        if state.displays.disabled.contains(name) {
+            continue;
+        }
+        if !live.contains(name) {
+            problems.push(format!("output '{name}' failed to come up"));
+            continue;
+        }
+        if let Some(want) = state.displays.desired.get(name).and_then(|d| d.mode) {
+            let satisfied = state
+                .space
+                .outputs()
+                .find(|o| &o.name() == name)
+                .is_some_and(|o| mode_satisfies(o.current_mode(), want));
+            if !satisfied {
+                problems.push(format!(
+                    "output '{name}' refused mode {}x{}@{}mHz",
+                    want.width, want.height, want.refresh_mhz
+                ));
+            }
+        }
+    }
+    // Someone must still host the desktop.
+    if !live
+        .iter()
+        .any(|n| !state.displays.mirrors.contains_key(n))
+    {
+        problems.push("no usable (non-mirror) output would remain".into());
+    }
+    if problems.is_empty() {
+        None
+    } else {
+        Some(problems.join("; "))
+    }
+}
+
 fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: DrmNode) {
     let Some(udev) = state.udev.as_mut() else {
         return;
@@ -1163,38 +1635,111 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
             return;
         }
     };
-    let connected: HashSet<connector::Handle> = res
-        .connectors()
-        .iter()
-        .filter_map(|h| backend.drm.get_connector(*h, false).ok())
-        .filter(|i| i.state() == connector::State::Connected)
-        .map(|i| i.handle())
-        .collect();
 
-    // Drop surfaces whose connector disconnected: unmap the output (its windows flow
-    // back onto the remaining outputs) and drop the wl_output global. Also drop a
-    // surface whose connector's MODE changed under it (monitor swap / EDID update):
-    // it keeps stale dimensions otherwise — the create pass below rebuilds it fresh
+    // Enumerate connected connectors WITH identities — the same profile-match
+    // inputs as build_surfaces, so a hotplug that recreates a known monitor set
+    // restores its saved arrangement.
+    let mut current: Vec<(
+        connector::Handle,
+        String,
+        crate::edid::MonitorIdentity,
+        Vec<crate::displays::ModeSnapshot>,
+    )> = Vec::new();
+    for h in res.connectors() {
+        let Ok(info) = backend.drm.get_connector(*h, false) else {
+            continue;
+        };
+        if info.state() != connector::State::Connected {
+            continue;
+        }
+        let name = connector_name(&info);
+        let identity = read_identity(&backend.drm, *h, &name);
+        let modes = info
+            .modes()
+            .iter()
+            .map(|m| {
+                let om = OutputMode::from(*m);
+                crate::displays::ModeSnapshot {
+                    width: om.size.w,
+                    height: om.size.h,
+                    refresh_mhz: om.refresh,
+                    preferred: m.mode_type().contains(ModeTypeFlags::PREFERRED),
+                }
+            })
+            .collect();
+        current.push((*h, name, identity, modes));
+    }
+    let connected: HashSet<connector::Handle> = current.iter().map(|c| c.0).collect();
+    let current_names: HashSet<String> = current.iter().map(|c| c.1.clone()).collect();
+
+    // Retire departed connectors from the global identity map, register new
+    // arrivals, and re-resolve the saved profiles when the SET changed (an
+    // unchanged set — e.g. a pure mode-change event — must not clobber a
+    // freshly bus-applied configuration).
+    let mut set_changed = false;
+    for gone in backend.known_connectors.difference(&current_names) {
+        state.displays.connected.remove(gone);
+        state.displays.offline.remove(gone);
+        set_changed = true;
+    }
+    for (_, name, identity, _) in &current {
+        if state.displays.connected.get(name) != Some(identity) {
+            set_changed = true;
+        }
+        state.displays.connected.insert(name.clone(), identity.clone());
+    }
+    backend.known_connectors = current_names;
+    if set_changed && state.displays.resolve_from_profiles() {
+        tracing::info!("displays: restoring the saved arrangement for this monitor set");
+    }
+
+    // Drop surfaces whose connector disconnected — or which the user DISABLED:
+    // unmap the output (its windows flow back onto the remaining outputs) and
+    // drop the wl_output global. Also drop a surface whose connector's MODE (or
+    // monitor identity — a swap on the same port) changed under it: it keeps
+    // stale dimensions otherwise — the create pass below rebuilds it fresh
     // AT THE SAME POSITION (so a mode change never reshuffles the desktop).
     let mut dead: Vec<crtc::Handle> = backend
         .surfaces
         .iter()
-        .filter(|(_, surface)| !connected.contains(&surface.connector))
+        .filter(|(_, surface)| {
+            !connected.contains(&surface.connector)
+                || state.displays.disabled.contains(&surface.output.name())
+        })
         .map(|(crtc, _)| *crtc)
         .collect();
     let stale: Vec<crtc::Handle> = backend
         .surfaces
         .iter()
         .filter(|(_, surface)| {
-            if !connected.contains(&surface.connector) {
+            let name = surface.output.name();
+            if !connected.contains(&surface.connector) || state.displays.disabled.contains(&name) {
                 return false; // already in `dead`
+            }
+            // A different monitor now answers on this connector: rebuild so the
+            // advertised identity/mode list match the new panel.
+            let live_identity = state.displays.connected.get(&name);
+            let meta_identity = surface
+                .output
+                .user_data()
+                .get::<crate::displays::OutputMeta>()
+                .map(|m| &m.identity);
+            if let (Some(live), Some(meta)) = (live_identity, meta_identity) {
+                if live != meta {
+                    return true;
+                }
             }
             let Ok(info) = backend.drm.get_connector(surface.connector, false) else {
                 return false;
             };
-            match pick_mode(&info) {
-                Some(mode) => surface.output.current_mode() != Some(OutputMode::from(mode)),
-                None => false,
+            match state.displays.desired.get(&name).and_then(|d| d.mode) {
+                // A desired mode is judged with tolerance — an in-place
+                // use_mode applied it already; don't rebuild-loop over mHz.
+                Some(want) => !mode_satisfies(surface.output.current_mode(), want),
+                None => match pick_mode(&info) {
+                    Some(mode) => surface.output.current_mode() != Some(OutputMode::from(mode)),
+                    None => false,
+                },
             }
         })
         .map(|(crtc, _)| *crtc)
@@ -1259,7 +1804,8 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
     }
 
     // Create surfaces for newly connected connectors (CRTCs in use by surviving
-    // surfaces stay reserved).
+    // surfaces stay reserved). Disabled connectors get no surface — only an
+    // offline record so the settings UI can still list and re-enable them.
     let mut used_crtcs: HashSet<crtc::Handle> = backend.surfaces.keys().copied().collect();
     let existing: Vec<(i32, i32)> = state
         .space
@@ -1268,10 +1814,7 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
         .map(|geometry| (geometry.loc.x, geometry.size.w))
         .collect();
     let mut next_x = rightmost_output_edge(&existing);
-    for conn_handle in res.connectors().to_vec() {
-        if !connected.contains(&conn_handle) {
-            continue;
-        }
+    for (conn_handle, name, identity, modes) in current {
         if backend
             .surfaces
             .values()
@@ -1279,6 +1822,18 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
         {
             continue; // already has a surface
         }
+        if state.displays.disabled.contains(&name) {
+            state.displays.offline.insert(name, modes);
+            continue;
+        }
+        state.displays.offline.remove(&name);
+        let desired = state.displays.desired.get(&name).cloned();
+        // A mode-rebuild returns to its previous spot; otherwise a saved
+        // position pins the output there; otherwise append to the right.
+        let at = stale_locations
+            .get(&conn_handle)
+            .map(|g| (g.loc.x, g.loc.y))
+            .or_else(|| desired.as_ref().map(|d| d.position));
         if let Some((crtc, surface)) = create_connector_surface(
             &mut state.space,
             &state.display_handle,
@@ -1290,7 +1845,9 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
             conn_handle,
             &mut used_crtcs,
             &mut next_x,
-            stale_locations.get(&conn_handle).map(|g| (g.loc.x, g.loc.y)),
+            at,
+            identity,
+            desired.as_ref(),
         ) {
             backend.surfaces.insert(crtc, surface);
         }
@@ -1332,14 +1889,40 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     };
     if let Some(backend) = udev.backends.remove(&node) {
         loop_handle.remove(backend.drm_token);
+        // Names of every output going away with this GPU, so the window-rehome
+        // target below is never one of them.
+        let dying: HashSet<String> = backend
+            .surfaces
+            .values()
+            .map(|s| s.output.name())
+            .collect();
         for (_, surface) in backend.surfaces {
             // Same as the hotplug path: don't leak the armed watchdog timer.
             if let Some(token) = surface.watchdog {
                 loop_handle.remove(token);
             }
+            // Rehome stranded windows BEFORE unmapping (mirrors the connector
+            // disconnect path): a window wholly on this GPU's output would
+            // otherwise sit outside every remaining output, inaccessible.
+            let dead_geo = state.space.output_geometry(&surface.output);
+            let target_geo = state
+                .space
+                .outputs()
+                .filter(|o| !dying.contains(&o.name()))
+                .find_map(|o| state.space.output_geometry(o));
+            if let (Some(dead_geo), Some(target_geo)) = (dead_geo, target_geo) {
+                rehome_stranded(&mut state.space, dead_geo, target_geo);
+            }
             state_unmap(&mut state.space, &surface.output);
             state.display_handle.remove_global::<TheCore>(surface.global);
         }
+        // Retire this GPU's connectors from the display-identity map (its
+        // monitors are gone with it) and re-resolve for whatever remains.
+        for name in &backend.known_connectors {
+            state.displays.connected.remove(name);
+            state.displays.offline.remove(name);
+        }
+        state.displays.resolve_from_profiles();
         if udev.primary_gpu == Some(node) {
             udev.primary_gpu = None;
         }
@@ -1371,6 +1954,13 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
             }
         }
     }
+    // Surviving outputs may need repositioning (a re-matched profile for the
+    // smaller set) and the desktop reflows over the reduced work area.
+    sync_surfaces_to_desired(state);
+    sync_mirror_positions(state);
+    state.with_layout(|layout, space, area| layout.arrange(space, area));
+    state.refresh_outputs_snapshot();
+    state.queue_redraw();
 }
 
 /// Helper to unmap an output (kept separate so `device_removed`'s borrows stay simple).

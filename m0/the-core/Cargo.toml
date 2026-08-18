@@ -49,6 +49,10 @@ base64 = "0.22"
 # Used by the interactive resize grab's ResizeEdge (matches smithay's bitflags).
 bitflags = "2"
 
+# Display-configuration persistence (displays.json) + the Outputs1 JSON payloads.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 cosmic-text = "0.17"

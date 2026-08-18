@@ -33,6 +33,12 @@ Legend: ✅ done · 🟡 partial / in progress · ⬜ not started
 - 🟡 **DRM/TTY** backend staged in — display + libinput + VT-switch all work per VM logs. Session plumbing implemented (untested at a real DM login): `theshell-session.sh` auto-picks `--tty` on a bare TTY, the supervisor pins the socket name (`THESHELL_BIND_SOCKET`) and propagates the session env to D-Bus/systemd. Not daily-usable: no cursor, no linux-dmabuf, no shell chrome on the TTY render path yet.
 - ✅ Tiling layouts (BSP / rows / mixed / floating), 4 workspaces, wlr-layer-shell, popup grab, re-tile when a bar's exclusive zone changes (#54).
 - ✅ Reliability pass: graceful render path, off-thread bus emit, no-panic-on-reachable-paths doctrine.
+- ✅ **Display configuration**: EDID monitor identity (`src/edid.rs`), per-monitor-set
+  profiles persisted/restored across port swaps (`src/displays.rs` → `displays.json`),
+  `Outputs1` bus API, in-place mode/orientation/position apply (`DrmCompositor::use_mode`,
+  no output teardown), disable/enable, and **per-output mirroring** (scaled + letterboxed
+  source clone on the DRM render path; mirror-all = every secondary mirroring the primary).
+  Kernel-style connector names (`HDMI-A-1`, was `HDMIA-1`).
 
 **the-bar** (GJS / GTK4 layer-shell)
 - ✅ Extension host (#33); config-driven single **Bar** with modes — any edge, fill/dock/floating, size, exclusive (#51); hot-reload.
@@ -46,6 +52,16 @@ Legend: ✅ done · 🟡 partial / in progress · ⬜ not started
 - Single image **or** folder source: **slideshow** (crossfade) / **random** / static (#59).
 - Settings UI: gear → Wallpaper… (theme, source, images/folders, rotation, interval, fade, scaling) (#57, #60).
 - Crash-safe on bad config/folders; hot-reload throughout.
+
+**the-settings** (GJS / GTK4)
+- ✅ **Displays panel**: monitor layout canvas (drag-to-arrange with snapping), per-monitor
+  resolution / refresh rate / orientation, enable/disable, primary, Join/Mirror modes
+  **plus per-output "mirror of X"** (extend the desk while the projector clones the main
+  monitor — the mirror is scaled + letterboxed). Apply with a 15 s keep/revert countdown.
+  Backed by the Core's `org.theshell.Outputs1` (`GetState`/`Apply`/`Changed`); applied
+  arrangements persist per **EDID-identified monitor set** in `displays.json` and are
+  restored across port swaps (see `CONFIG.md`). Read-only when nested (winit).
+- ✅ Appearance (theme picker) + Wallpaper panels (#57, #60, #104–#106).
 
 **Infrastructure**
 - ✅ Config-driven supervisor (`dev-supervisor.sh`) — setsid process groups, crash-loop backoff, ordered reap; supervises core + bar + wallpaper.

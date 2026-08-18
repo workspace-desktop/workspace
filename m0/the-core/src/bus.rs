@@ -40,6 +40,7 @@ pub const CORE_PATH: &str = "/org/theshell/Core";
 pub const WORKSPACES_PATH: &str = "/org/theshell/Workspaces";
 pub const OVERVIEW_PATH: &str = "/org/theshell/Overview";
 pub const WINDOWS_PATH: &str = "/org/theshell/Windows";
+pub const OUTPUTS_PATH: &str = "/org/theshell/Outputs";
 
 /// Which trusted system-modal UI the Core should spawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +128,19 @@ pub enum DbusCmd {
     CloseWindow(u32),
     /// `Windows1.MoveToWorkspace(id, ws)` — relocate a window (`ws` pre-validated).
     MoveWindow { id: u32, ws: u32 },
+    /// `Outputs1.Apply(config_json)` — reconfigure the outputs (mode / position /
+    /// orientation / enabled / mirror / primary). The compositor validates and applies
+    /// on its thread; `reply` carries `"ok"` or `"error: <reason>"` back to the
+    /// awaiting caller (bounded(1), sent exactly once).
+    ApplyOutputs {
+        config_json: String,
+        reply: async_channel::Sender<String>,
+    },
+    /// `Outputs1.Confirm` — keep (and persist) a confirm-gated apply.
+    ConfirmOutputs { reply: async_channel::Sender<String> },
+    /// `Outputs1.Revert` — restore the last confirmed config now, instead of
+    /// waiting out the compositor's watchdog.
+    RevertOutputs { reply: async_channel::Sender<String> },
     /// A client asked the shell to exit (`Core1.Quit`). Stops the event loop; the process
     /// then exits with the shutdown code so the supervisor ends the session.
     Quit,
@@ -144,6 +158,8 @@ pub enum BusSignal {
     WindowsChanged,
     /// `Windows1.FocusChanged(id)` — keyboard focus moved to window `id` (0 = none).
     FocusChanged(u32),
+    /// `Outputs1.Changed` — hotplug, mode, layout, or mirror change; re-fetch GetState.
+    OutputsChanged,
 }
 
 /// One toplevel's Windows1 record (spec §7.6). `output`/`states` are additive fields
@@ -175,6 +191,9 @@ pub struct SharedState {
     /// sides only ever take it for a clone/compare-and-store, never across blocking
     /// work, so contention is bounded to microseconds.
     windows: std::sync::Mutex<Vec<WinRecord>>,
+    /// The Outputs1 snapshot, pre-serialized JSON (see [`crate::displays::StateSnapshot`]).
+    /// Same clone-out contract as `windows`.
+    outputs_json: std::sync::Mutex<String>,
     /// Fixed set of workspace ids for M0 (no dynamic-workspace policy yet).
     pub workspaces: Vec<u32>,
 }
@@ -186,6 +205,7 @@ impl SharedState {
             overview: AtomicU32::new(0),
             focused_window: AtomicU32::new(0),
             windows: std::sync::Mutex::new(Vec::new()),
+            outputs_json: std::sync::Mutex::new(r#"{"backend":"none","outputs":[]}"#.to_string()),
             workspaces,
         })
     }
@@ -215,6 +235,31 @@ impl SharedState {
 
     pub fn focused_window(&self) -> u32 {
         self.focused_window.load(Ordering::SeqCst)
+    }
+
+    /// The Outputs1 snapshot for the read path (clone-out, no state held).
+    pub fn outputs_snapshot(&self) -> String {
+        self.outputs_json
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| r#"{"backend":"none","outputs":[]}"#.to_string())
+    }
+
+    /// Compositor (single writer): store the fresh outputs snapshot; returns
+    /// whether it actually changed (so the caller only queues a signal for
+    /// real changes). A poisoned lock degrades to "changed".
+    pub fn update_outputs(&self, next: String) -> bool {
+        match self.outputs_json.lock() {
+            Ok(mut cur) => {
+                if *cur == next {
+                    false
+                } else {
+                    *cur = next;
+                    true
+                }
+            }
+            Err(_) => true,
+        }
     }
 
     /// Compositor (single writer): store the fresh snapshot + focused id, returning
@@ -743,6 +788,105 @@ impl Windows1 {
     async fn focus_changed(emitter: &SignalEmitter<'_>, id: u32) -> zbus::Result<()>;
 }
 
+//
+// org.theshell.Outputs1 @ /org/theshell/Outputs  (shell-bus-api.md §7.4)
+//
+
+struct Outputs1 {
+    shared: Arc<SharedState>,
+    cmd_tx: Sender<DbusCmd>,
+}
+
+#[zbus::interface(name = "org.theshell.Outputs1")]
+impl Outputs1 {
+    /// `GetState() → s` — the full display state as JSON (see
+    /// `crate::displays::StateSnapshot`): per output the connector name, the
+    /// monitor's EDID identity (make/model/serial), geometry, the current mode,
+    /// EVERY available mode, orientation, enabled, mirror target, and primary.
+    /// JSON (not `aa{sv}`) deliberately: the payload nests (mode lists), every
+    /// consumer in this shell speaks JSON, and the schema can grow without
+    /// re-marshalling. Read path: served from the compositor-maintained
+    /// snapshot, not gated.
+    async fn get_state(&self) -> String {
+        self.shared.outputs_snapshot()
+    }
+
+    /// `Apply(s config_json) → s` — reconfigure outputs. The payload is
+    /// `{"outputs":[{name, mode?{width,height,refresh_mhz}, position?[x,y],
+    /// orientation?, enabled?, mirror_of?, primary?}]}`; outputs omitted from
+    /// the request keep their current configuration. Returns `"ok"` or
+    /// `"error: <reason>"` (validation happens on the compositor thread against
+    /// live state). A successful apply persists the arrangement for THIS set of
+    /// monitors (EDID-keyed), so it is restored whenever the same monitors are
+    /// seen again — whatever ports they're on. PRIVILEGED: shell components
+    /// only (an arbitrary peer must not black out or rearrange the desktop).
+    async fn apply(
+        &self,
+        config_json: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<String> {
+        authorize_component(&header, conn).await?;
+        // Size cap: this string is parsed on the compositor thread.
+        if config_json.len() > 64 * 1024 {
+            return Err(zbus::fdo::Error::InvalidArgs("config too large".into()));
+        }
+        let (reply, rx) = async_channel::bounded(1);
+        self.cmd_tx
+            .send(DbusCmd::ApplyOutputs {
+                config_json: config_json.to_string(),
+                reply,
+            })
+            .map_err(to_fdo)?;
+        // Sender dropped without a value (Core torn down) → report failure.
+        Ok(rx
+            .recv()
+            .await
+            .unwrap_or_else(|_| "error: compositor unavailable".to_string()))
+    }
+
+    /// `Confirm() → s` — keep a confirm-gated `Apply` (`{"confirm":true}`):
+    /// cancels the compositor's revert watchdog and persists the arrangement.
+    /// `"ok"` or `"error: nothing to confirm"`. PRIVILEGED.
+    async fn confirm(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<String> {
+        authorize_component(&header, conn).await?;
+        let (reply, rx) = async_channel::bounded(1);
+        self.cmd_tx
+            .send(DbusCmd::ConfirmOutputs { reply })
+            .map_err(to_fdo)?;
+        Ok(rx
+            .recv()
+            .await
+            .unwrap_or_else(|_| "error: compositor unavailable".to_string()))
+    }
+
+    /// `Revert() → s` — restore the last confirmed configuration immediately
+    /// (the watchdog would do the same at its timeout). PRIVILEGED.
+    async fn revert(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<String> {
+        authorize_component(&header, conn).await?;
+        let (reply, rx) = async_channel::bounded(1);
+        self.cmd_tx
+            .send(DbusCmd::RevertOutputs { reply })
+            .map_err(to_fdo)?;
+        Ok(rx
+            .recv()
+            .await
+            .unwrap_or_else(|_| "error: compositor unavailable".to_string()))
+    }
+
+    /// `Changed()` — hotplug / mode / layout / mirror change; re-fetch GetState.
+    #[zbus(signal)]
+    async fn changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+}
+
 /// Build and serve the bus on a dedicated background thread under the well-known
 /// name [`BUS_NAME`]. See [`spawn_named`].
 pub fn spawn(
@@ -834,7 +978,14 @@ fn build(
                 cmd_tx: cmd_tx.clone(),
             },
         )?
-        .serve_at(WINDOWS_PATH, Windows1 { shared, cmd_tx })?
+        .serve_at(
+            WINDOWS_PATH,
+            Windows1 {
+                shared: shared.clone(),
+                cmd_tx: cmd_tx.clone(),
+            },
+        )?
+        .serve_at(OUTPUTS_PATH, Outputs1 { shared, cmd_tx })?
         .build()
 }
 
@@ -912,4 +1063,11 @@ pub fn emit_focus_changed(conn: &Connection, id: u32) -> zbus::Result<()> {
     let object_server = conn.object_server();
     let iface = object_server.interface::<_, Windows1>(WINDOWS_PATH)?;
     zbus::block_on(Windows1::focus_changed(iface.signal_emitter(), id))
+}
+
+/// Emit `org.theshell.Outputs1.Changed` (bus-emit thread only).
+pub fn emit_outputs_changed(conn: &Connection) -> zbus::Result<()> {
+    let object_server = conn.object_server();
+    let iface = object_server.interface::<_, Outputs1>(OUTPUTS_PATH)?;
+    zbus::block_on(Outputs1::changed(iface.signal_emitter()))
 }

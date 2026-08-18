@@ -55,6 +55,8 @@ fn allowlist() -> &'static Allowlist {
         for path in [
             concat!(env!("CARGO_MANIFEST_DIR"), "/../the-bar/bar.js"),
             concat!(env!("CARGO_MANIFEST_DIR"), "/../the-grid/grid.js"),
+            // The settings app calls Outputs1.Apply (display configuration).
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../the-settings/settings.js"),
         ] {
             if let Ok(real) = std::fs::canonicalize(path) {
                 scripts.insert(real);
