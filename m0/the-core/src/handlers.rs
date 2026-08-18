@@ -183,7 +183,15 @@ impl CompositorHandler for TheCore {
                 // away (refresh_layer_keyboard_focus drains it).
                 self.pending_map_focus = Some(win);
             } else {
-                self.focus_new_window(&win);
+                // Focus OUTSIDE the commit dispatch: set_focus fans out enter/
+                // leave + configures to arbitrary clients, and doing that from
+                // inside a client's commit handler is the same re-entrancy
+                // family as the historical pointer-grab freeze. An idle runs
+                // on the next loop turn with no dispatch on the stack.
+                let handle = self.loop_handle.clone();
+                handle.insert_idle(move |data| {
+                    data.state.focus_new_window(&win);
+                });
             }
         }
 
