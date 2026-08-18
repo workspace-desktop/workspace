@@ -1103,6 +1103,32 @@ fn paint_surface(
         }
     }
 
+    // Virtual GPUs: force FULL-FRAME damage. VirtualBox's emulated VMSVGA
+    // wedges the whole display engine on partial-damage uploads (kernel spams
+    // `vmwgfx ... Failed to open channel`, the screen dies with black squares
+    // around the cursor first) — so a transparent full-screen solid rides at
+    // the BOTTOM of every frame, its buffer updated per frame so its damage
+    // commit bumps and the tracker reports the whole output dirty. The full
+    // frame is the case the vblank-less pacing was already tuned for; real
+    // hardware never takes this branch.
+    if state.virtual_gpu {
+        state
+            .damage_all_buffer
+            .update(output_geo.size, [0.0, 0.0, 0.0, 0.0]);
+        elements.push(
+            crate::overview::OverviewElement::Chrome(
+                smithay::backend::renderer::element::solid::SolidColorRenderElement::from_buffer(
+                    &state.damage_all_buffer,
+                    (0, 0),
+                    view_scale,
+                    1.0,
+                    smithay::backend::renderer::element::Kind::Unspecified,
+                ),
+            )
+            .into(),
+        );
+    }
+
     // Mirror presentation: the composed source scene is in SOURCE-local
     // coordinates; scale it uniformly to fit this CRTC and center it
     // (letterboxing the rest — the clear color shows through). An exact-fit

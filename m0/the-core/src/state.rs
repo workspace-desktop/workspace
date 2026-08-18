@@ -331,6 +331,14 @@ pub struct TheCore {
     pub shutdown_fade_started: Option<std::time::Duration>,
     /// The full-desktop black rect the fade renders (resized to the outputs bbox).
     pub shutdown_fade_buffer: SolidColorBuffer,
+    /// Virtual-GPU damage forcer: a fully TRANSPARENT full-screen solid whose
+    /// buffer is `update()`d every rendered frame — each update bumps its damage
+    /// commit, so the damage tracker reports the whole output dirty and the
+    /// commit's damage clips are full-frame. VirtualBox's emulated VMSVGA wedges
+    /// the display engine on partial-damage uploads (kernel: `vmwgfx ... Failed
+    /// to open channel`, the black-squares-then-black crash); full frames only
+    /// never exercise that path. Unused (never updated) on real hardware.
+    pub damage_all_buffer: SolidColorBuffer,
     /// Boot splash: a "Workspace" wordmark centered on the first output while
     /// the session assembles; dismissed (fade-out) when the first layer surface
     /// arrives (bar/wallpaper) or after a timeout. `None` = not yet dismissed;
@@ -650,6 +658,7 @@ impl TheCore {
             display_revert_timer: None,
             shutdown_fade_started: None,
             shutdown_fade_buffer: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 1.0]),
+            damage_all_buffer: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 0.0]),
             boot_splash_dismissed: None,
             boot_splash_buffer: None,
             grid_guard: RespawnGuard::default(),
