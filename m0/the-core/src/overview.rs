@@ -503,13 +503,14 @@ fn lerp_rect(a: Rectangle<i32, Logical>, b: Rectangle<i32, Logical>, t: f32) -> 
     )
 }
 
-pub fn layout(full: Size<i32, Logical>, t: f32) -> OverviewLayout {
+pub fn layout(full: Size<i32, Logical>, t: f32, workspaces: usize) -> OverviewLayout {
+    let workspaces = workspaces.max(1);
     // A degenerate output (mid-resize, tests) collapses everything to the full rect —
     // guards every division below.
     if full.w <= 0 || full.h <= 0 {
         return OverviewLayout {
             tile: Rectangle::new((0, 0).into(), full),
-            thumbs: vec![Rectangle::default(); WORKSPACE_COUNT],
+            thumbs: vec![Rectangle::default(); workspaces],
         };
     }
 
@@ -531,7 +532,7 @@ pub fn layout(full: Size<i32, Logical>, t: f32) -> OverviewLayout {
     // Thumbnails: the output's aspect at strip height, shrunk if four don't fit.
     let mut thh = strip_h;
     let mut thw = ((thh as f32 * full.w as f32 / full.h as f32).round() as i32).max(1);
-    let n = WORKSPACE_COUNT as i32;
+    let n = workspaces as i32;
     let fit_w = ((avail_w - (n - 1) * THUMB_GAP) / n).max(1);
     if thw > fit_w {
         thw = fit_w;
@@ -617,7 +618,7 @@ pub fn spread_windows(
     full: Size<i32, Logical>,
     t: f32,
 ) -> Vec<(Window, Rectangle<i32, Logical>)> {
-    let avail = layout(full, 1.0).tile;
+    let avail = layout(full, 1.0, state.workspaces.len()).tile;
     let windows: Vec<(Window, Rectangle<i32, Logical>)> = state
         .space
         .elements()
@@ -692,8 +693,8 @@ pub enum OverviewHit {
     Backdrop,
 }
 
-pub fn hit(full: Size<i32, Logical>, pos: Point<f64, Logical>) -> OverviewHit {
-    let lay = layout(full, 1.0);
+pub fn hit(full: Size<i32, Logical>, pos: Point<f64, Logical>, workspaces: usize) -> OverviewHit {
+    let lay = layout(full, 1.0, workspaces);
     let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
     for (i, r) in lay.thumbs.iter().enumerate() {
         if r.contains(p) {
@@ -740,7 +741,7 @@ pub fn window_at(state: &TheCore, full: Size<i32, Logical>, pos: Point<f64, Logi
     if full.w <= 0 || full.h <= 0 {
         return None;
     }
-    let lay = layout(full, 1.0);
+    let lay = layout(full, 1.0, state.workspaces.len());
 
     // Thumbnails first (they sit above the spread in z, though they never overlap).
     for (i, th) in lay.thumbs.iter().enumerate() {
@@ -935,7 +936,7 @@ where
     };
     let oscale = output.current_scale().fractional_scale();
     let full = out_geo.size;
-    let lay = layout(full, t);
+    let lay = layout(full, t, state.workspaces.len());
     let alpha = t; // overview chrome fades in with the zoom
     let dark = state.overview.dark;
     let bg = if dark { BACKDROP_DARK } else { BACKDROP_LIGHT };
@@ -979,7 +980,7 @@ where
         .drag
         .as_ref()
         .filter(|d| d.started)
-        .and_then(|d| match hit(full, d.pos) {
+        .and_then(|d| match hit(full, d.pos, state.workspaces.len()) {
             OverviewHit::Thumb(i) => Some(i),
             _ => None,
         });
@@ -1059,7 +1060,19 @@ where
     // 2. Workspace thumbnails: live content, ringed (ring sits BEHIND the content).
     //    In the APP_GRID stage the grid CLIENT draws the workspace strip (as drop
     //    targets it owns), so the Core cedes it entirely.
-    for i in 0..WORKSPACE_COUNT {
+    // Grow the per-workspace chrome buffer pools to the LIVE count (dynamic
+    // workspaces append; stale extras are harmless — ids stay stable).
+    {
+        let n = state.workspaces.len();
+        let chrome = &mut state.overview.chrome;
+        while chrome.rings.len() < n {
+            chrome.rings.push(SolidColorBuffer::new((0, 0), [0.0; 4]));
+        }
+        while chrome.fills.len() < n {
+            chrome.fills.push(SolidColorBuffer::new((0, 0), [0.0; 4]));
+        }
+    }
+    for i in 0..state.workspaces.len() {
         if state.overview.app_grid || state.overview.exit_from_grid {
             break;
         }
@@ -1218,7 +1231,7 @@ mod tests {
     fn settled_tile_keeps_aspect_and_fits() {
         for (w, h) in [(1920, 1080), (1072, 800), (2560, 1440), (800, 1280)] {
             let full = size(w, h);
-            let lay = layout(full, 1.0);
+            let lay = layout(full, 1.0, WORKSPACE_COUNT);
             // aspect held (uniform scale, ±1px rounding)
             let sx = lay.tile.size.w as f64 / w as f64;
             let sy = lay.tile.size.h as f64 / h as f64;
@@ -1237,7 +1250,7 @@ mod tests {
     #[test]
     fn thumbs_hold_aspect_fit_and_dont_overlap_tile() {
         let full = size(1920, 1080);
-        let lay = layout(full, 1.0);
+        let lay = layout(full, 1.0, WORKSPACE_COUNT);
         assert_eq!(lay.thumbs.len(), WORKSPACE_COUNT);
         for (i, th) in lay.thumbs.iter().enumerate() {
             let sx = th.size.w as f64 / 1920.0;
@@ -1255,15 +1268,15 @@ mod tests {
     #[test]
     fn zoom_interpolates_from_full_output() {
         let full = size(1920, 1080);
-        let start = layout(full, 0.0);
+        let start = layout(full, 0.0, WORKSPACE_COUNT);
         assert_eq!(start.tile, Rectangle::new((0, 0).into(), full));
         // thumbs start fully above the screen edge
         for th in &start.thumbs {
             assert!(th.loc.y + th.size.h <= 0);
         }
         // monotonic-ish shrink
-        let a = layout(full, 0.5).tile;
-        let b = layout(full, 1.0).tile;
+        let a = layout(full, 0.5, WORKSPACE_COUNT).tile;
+        let b = layout(full, 1.0, WORKSPACE_COUNT).tile;
         assert!(a.size.w > b.size.w && a.size.w < full.w);
     }
 
@@ -1318,20 +1331,20 @@ mod tests {
     #[test]
     fn hit_maps_thumbs_tile_backdrop() {
         let full = size(1920, 1080);
-        let lay = layout(full, 1.0);
+        let lay = layout(full, 1.0, WORKSPACE_COUNT);
         for (i, th) in lay.thumbs.iter().enumerate() {
             let c = (
                 (th.loc.x + th.size.w / 2) as f64,
                 (th.loc.y + th.size.h / 2) as f64,
             );
-            assert_eq!(hit(full, c.into()), OverviewHit::Thumb(i));
+            assert_eq!(hit(full, c.into(), WORKSPACE_COUNT), OverviewHit::Thumb(i));
         }
         let tc = (
             (lay.tile.loc.x + lay.tile.size.w / 2) as f64,
             (lay.tile.loc.y + lay.tile.size.h / 2) as f64,
         );
-        assert_eq!(hit(full, tc.into()), OverviewHit::Tile);
-        assert_eq!(hit(full, (1.0, (1080 - 2) as f64).into()), OverviewHit::Backdrop);
+        assert_eq!(hit(full, tc.into(), WORKSPACE_COUNT), OverviewHit::Tile);
+        assert_eq!(hit(full, (1.0, (1080 - 2) as f64).into(), WORKSPACE_COUNT), OverviewHit::Backdrop);
     }
 
     #[test]
@@ -1339,10 +1352,10 @@ mod tests {
         // (Smithay's Size asserts non-negative at construction, so negative axes can't
         // reach layout(); zero-size is the real mid-resize hazard.)
         for full in [size(0, 0), size(100, 0), size(0, 100), size(1, 1), size(30, 30)] {
-            let lay = layout(full, 1.0);
-            let _ = layout(full, 0.5);
+            let lay = layout(full, 1.0, WORKSPACE_COUNT);
+            let _ = layout(full, 0.5, WORKSPACE_COUNT);
             assert_eq!(lay.thumbs.len(), WORKSPACE_COUNT);
-            let _ = hit(full, (0.0, 0.0).into());
+            let _ = hit(full, (0.0, 0.0).into(), WORKSPACE_COUNT);
         }
     }
 
@@ -1363,7 +1376,7 @@ mod tests {
     #[test]
     fn unmap_point_inverts_the_miniature_mapping() {
         let full = size(1920, 1080);
-        let lay = layout(full, 1.0);
+        let lay = layout(full, 1.0, WORKSPACE_COUNT);
         // The centre of the tile unmaps to the centre of the scene.
         let c = (
             lay.tile.loc.x as f64 + lay.tile.size.w as f64 / 2.0,

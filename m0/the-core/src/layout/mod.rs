@@ -343,6 +343,13 @@ pub struct Workspace {
     pub layout: Box<dyn Layout>,
     /// Windows of this workspace while it is INACTIVE, with last-known location.
     pub stashed: Vec<(Window, Point<i32, Logical>)>,
+    /// Stable identity, unique for the session. Dynamic workspaces insert and
+    /// collapse — INDEXES shift, so anything that must survive a reshuffle
+    /// (the active marker, a fullscreen window's way home) tracks this id.
+    pub stable_id: u64,
+    /// A workspace created solely to host one macOS-style fullscreen window.
+    /// Collapsed when the window unfullscreens or dies (whatever the policy).
+    pub fullscreen_home: bool,
 }
 
 impl Workspace {
@@ -351,6 +358,8 @@ impl Workspace {
         Self {
             layout: Box::new(floating::Floating),
             stashed: Vec::new(),
+            stable_id: next_workspace_id(),
+            fullscreen_home: false,
         }
     }
 
@@ -360,8 +369,17 @@ impl Workspace {
         Self {
             layout: Box::new(mixed::Mixed::new()),
             stashed: Vec::new(),
+            stable_id: next_workspace_id(),
+            fullscreen_home: false,
         }
     }
+}
+
+/// Session-unique workspace ids (see [`Workspace::stable_id`]).
+fn next_workspace_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// The layout modes a workspace can be in. [`Floating`](LayoutKind::Floating) and
@@ -490,6 +508,35 @@ pub fn set_force_float(window: &Window, force: bool) {
             cell.borrow_mut().force_float = force;
         }
     });
+}
+
+/// Pre-fullscreen placement memory (macOS-style fullscreen return leg): the
+/// window's location+size before `fullscreen_request`, cleared on the way
+/// back. Same `with_states`/`RefCell` userdata mechanism as [`WindowState`].
+struct PreFullscreen(RefCell<Option<Rectangle<i32, Logical>>>);
+
+pub fn set_prefullscreen_geometry(window: &Window, geo: Option<Rectangle<i32, Logical>>) {
+    let Some(toplevel) = window.toplevel() else {
+        return;
+    };
+    with_states(toplevel.wl_surface(), |states| {
+        states
+            .data_map
+            .insert_if_missing(|| PreFullscreen(RefCell::new(None)));
+        if let Some(cell) = states.data_map.get::<PreFullscreen>() {
+            *cell.0.borrow_mut() = geo;
+        }
+    });
+}
+
+pub fn prefullscreen_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> {
+    let toplevel = window.toplevel()?;
+    with_states(toplevel.wl_surface(), |states| {
+        states
+            .data_map
+            .get::<PreFullscreen>()
+            .and_then(|cell| *cell.0.borrow())
+    })
 }
 
 /// Read the per-window [`WindowState`], if one has been minted for `window`.

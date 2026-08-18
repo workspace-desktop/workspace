@@ -264,11 +264,143 @@ impl XdgShellHandler for TheCore {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        // A window that dies while macOS-fullscreened must not leak its origin
+        // record; its dedicated workspace collapses via the invariant.
+        let dead = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
+            .cloned()
+            .or_else(|| {
+                // A fullscreen window can die while STASHED (session logic
+                // moved on) — its origin record must not leak either way.
+                self.workspaces.iter().find_map(|ws| {
+                    ws.stashed
+                        .iter()
+                        .map(|(w, _)| w)
+                        .find(|w| {
+                            w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface())
+                        })
+                        .cloned()
+                })
+            });
+        if let Some(w) = dead.as_ref() {
+            if let Some(st) = crate::layout::window_state(w) {
+                self.fullscreen_origins.remove(&st.id);
+            }
+        }
         // Reap the window from the active space AND every inactive-workspace
         // stash. Space::refresh() only reaps the active space, so without this a
         // window closed while on another workspace would linger (and be re-mapped
         // dead on the next switch).
         self.remove_window(surface.wl_surface());
+    }
+
+    fn fullscreen_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
+    ) {
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
+        let Some(window) = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
+            .cloned()
+        else {
+            // Stashed on an inactive workspace (or not mapped yet): fullscreen
+            // in place — state + output size — without yanking the user there.
+            // It shows fullscreen when its workspace is next activated.
+            let size = self
+                .space
+                .outputs()
+                .next()
+                .and_then(|o| self.space.output_geometry(o))
+                .map(|g| g.size);
+            surface.with_pending_state(|st| {
+                st.states.set(XdgState::Fullscreen);
+                if let Some(size) = size {
+                    st.size = Some(size);
+                }
+            });
+            surface.send_configure();
+            return;
+        };
+        // Remember the pre-fullscreen placement for the return leg — only the
+        // FIRST time (a re-request while fullscreen must not overwrite the
+        // original placement with the fullscreen geometry).
+        let prev = Rectangle::new(
+            self.space.element_location(&window).unwrap_or_default(),
+            window.geometry().size,
+        );
+        if crate::layout::prefullscreen_geometry(&window).is_none() {
+            crate::layout::set_prefullscreen_geometry(&window, Some(prev));
+        }
+
+        // macOS behavior under the dynamic policy: the window gets a workspace
+        // of its own (no-op under Fixed or when it is already alone).
+        let moved = self.fullscreen_to_new_workspace(&window);
+
+        let out_geo = self
+            .space
+            .outputs_for_element(&window)
+            .first()
+            .cloned()
+            .or_else(|| self.space.outputs().next().cloned())
+            .and_then(|o| self.space.output_geometry(&o))
+            .unwrap_or(prev);
+        surface.with_pending_state(|st| {
+            st.states.set(XdgState::Fullscreen);
+            st.size = Some(out_geo.size);
+        });
+        surface.send_configure();
+        // Pin it to the output origin so the fullscreen buffer covers the
+        // output (its stash location already is the origin when it moved).
+        if !moved {
+            self.space.map_element(window.clone(), out_geo.loc, true);
+        }
+        self.queue_redraw();
+        self.refresh_windows_snapshot();
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
+        let window = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
+            .cloned()
+            .or_else(|| {
+                self.workspaces.iter().find_map(|ws| {
+                    ws.stashed
+                        .iter()
+                        .map(|(w, _)| w)
+                        .find(|w| {
+                            w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface())
+                        })
+                        .cloned()
+                })
+            });
+        let prev = window
+            .as_ref()
+            .and_then(crate::layout::prefullscreen_geometry);
+        surface.with_pending_state(|st| {
+            st.states.unset(XdgState::Fullscreen);
+            st.size = prev.map(|r| r.size);
+        });
+        surface.send_configure();
+        if let Some(window) = window {
+            crate::layout::set_prefullscreen_geometry(&window, None);
+            // Return leg (no-op if it never moved).
+            self.return_from_fullscreen_workspace(&window);
+            if let Some(prev) = prev {
+                if self.space.elements().any(|w| w == &window) {
+                    self.space.map_element(window.clone(), prev.loc, true);
+                }
+            }
+        }
+        self.queue_redraw();
+        self.refresh_windows_snapshot();
     }
 
     fn reposition_request(

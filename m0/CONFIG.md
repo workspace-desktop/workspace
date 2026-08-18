@@ -220,6 +220,14 @@ Set `"source": "folder"` to draw from a directory of images instead of a fixed f
 - Folder mode applies to every monitor; the per-output `outputs.<connector>` overrides only
   apply in the single-image (`source: "image"`) mode.
 
+## Workspaces (`workspaces.json`)
+
+`~/.config/theshell/workspaces.json` (override: `$THESHELL_WORKSPACES`) stores the
+counting policy: `{"policy":"dynamic"}` (GNOME-style: grows as used, one always
+empty at the end, empties collapse when left — the default) or
+`{"policy":"fixed","count":4}`. Under the dynamic policy, fullscreening a window
+moves it to a workspace of its own, macOS-style, and returns it on unfullscreen.
+
 ## Display configuration (`displays.json`)
 
 Each monitor entry also carries `scale` (default `1.0`; `1.25`/`1.5`/`1.75`/`2.0`

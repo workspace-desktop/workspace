@@ -28,6 +28,35 @@ function build(ctx) {
     box.append(status);
 
     let proxy = null;
+    let wsCount = 4;
+
+    // Workspace counting policy — GNOME-style dynamic, or a fixed number.
+    const policyDd = Gtk.DropDown.new_from_strings(['Dynamic (like GNOME)', 'Fixed number']);
+    const countSpin = Gtk.SpinButton.new_with_range(1, 16, 1);
+    countSpin.set_value(4);
+    countSpin.set_sensitive(false);
+    let policyReady = false; // don't fire SetPolicy while initializing
+    const sendPolicy = () => {
+        if (!proxy || !policyReady) return;
+        const fixed = policyDd.get_selected() === 1;
+        countSpin.set_sensitive(fixed);
+        proxy.call('SetPolicy',
+            new GLib.Variant('(su)', [fixed ? 'fixed' : 'dynamic', countSpin.get_value_as_int()]),
+            Gio.DBusCallFlags.NONE, -1, null, (p, res) => {
+                try { p.call_finish(res); } catch (e) {
+                    status.set_label(`Could not set workspace policy: ${e.message}`);
+                }
+            });
+    };
+    policyDd.connect('notify::selected', sendPolicy);
+    countSpin.connect('value-changed', sendPolicy);
+    const policyControls = new Gtk.Box({ spacing: 8 });
+    policyControls.append(policyDd);
+    policyControls.append(countSpin);
+    box.append(group('Workspace behaviour', [
+        row('Workspaces', 'Dynamic grows as you use them, with one always empty at the end', policyControls),
+    ]));
+
     const wsCard = group('Workspaces', []);
     box.append(wsCard);
 
@@ -39,10 +68,10 @@ function build(ctx) {
             card.remove(child);
             child = next;
         }
-        // M0: four fixed workspaces. Layout PER WORKSPACE via SetLayout; the
-        // bus has no layout READ yet, so dropdowns start unset ("—") and only
-        // reflect what the user picks here. (Live read is on the bus roadmap.)
-        for (let ws = 0; ws < 4; ws++) {
+        // Layout PER WORKSPACE via SetLayout; the bus has no layout READ yet,
+        // so dropdowns start unset ("—") and only reflect what the user picks
+        // here. Row count follows the live workspace count.
+        for (let ws = 0; ws < wsCount; ws++) {
             const label = ws === active ? `Workspace ${ws + 1} — active` : `Workspace ${ws + 1}`;
             const dd = Gtk.DropDown.new_from_strings(['—', ...LAYOUT_LABELS]);
             dd.set_selected(0);
@@ -87,23 +116,54 @@ function build(ctx) {
             try {
                 if (destroyed) return;
                 proxy = Gio.DBusProxy.new_for_bus_finish(res);
+                // Initialize the policy controls from the compositor's actual
+                // persisted policy BEFORE arming SetPolicy — otherwise opening
+                // this page on a fixed-8 setup would show Dynamic and one
+                // stray click would fold four workspaces.
+                proxy.call('org.freedesktop.DBus.Properties.Get',
+                    new GLib.Variant('(ss)', ['org.theshell.Workspaces1', 'Policy']),
+                    Gio.DBusCallFlags.NONE, -1, null, (pp, rp) => {
+                        try {
+                            const [v] = pp.call_finish(rp).deep_unpack();
+                            const pol = JSON.parse(v.deep_unpack());
+                            if (pol.policy === 'fixed') {
+                                policyDd.set_selected(1);
+                                countSpin.set_value(Math.max(1, Math.min(16, pol.count || 4)));
+                                countSpin.set_sensitive(true);
+                            } else {
+                                policyDd.set_selected(0);
+                                countSpin.set_sensitive(false);
+                            }
+                        } catch (e) { /* old core: keep defaults, stay disarmed */ }
+                        policyReady = true;
+                    });
+
                 const readActive = () => {
                     if (destroyed) return;
                     proxy.call('org.freedesktop.DBus.Properties.Get',
-                        new GLib.Variant('(ss)', ['org.theshell.Workspaces1', 'ActiveWorkspace']),
-                        Gio.DBusCallFlags.NONE, -1, null, (p, r2) => {
+                        new GLib.Variant('(ss)', ['org.theshell.Workspaces1', 'WorkspaceCount']),
+                        Gio.DBusCallFlags.NONE, -1, null, (pc, rc) => {
                             try {
-                                const [v] = p.call_finish(r2).deep_unpack();
-                                rebuild(v.deep_unpack());
-                                status.set_label('Four fixed workspaces (dynamic workspaces are planned).');
-                            } catch (e) {
-                                rebuild(-1);
-                                status.set_label('Workspace service unavailable — showing defaults.');
-                            }
+                                const [cv] = pc.call_finish(rc).deep_unpack();
+                                wsCount = Math.max(1, Math.min(64, cv.deep_unpack()));
+                            } catch (e) { /* keep the last count */ }
+                            proxy.call('org.freedesktop.DBus.Properties.Get',
+                                new GLib.Variant('(ss)', ['org.theshell.Workspaces1', 'ActiveWorkspace']),
+                                Gio.DBusCallFlags.NONE, -1, null, (p, r2) => {
+                                    if (destroyed) return;
+                                    try {
+                                        const [v] = p.call_finish(r2).deep_unpack();
+                                        rebuild(v.deep_unpack());
+                                        status.set_label('Workspaces are live — layouts apply instantly.');
+                                    } catch (e) {
+                                        rebuild(-1);
+                                        status.set_label('Workspace service unavailable — showing defaults.');
+                                    }
+                                });
                         });
                 };
                 signalId = proxy.connect('g-signal', (_p, _sender, signal) => {
-                    if (signal === 'ActiveChanged') readActive();
+                    if (signal === 'ActiveChanged' || signal === 'WorkspacesChanged') readActive();
                 });
                 readActive();
             } catch (e) {
@@ -118,14 +178,13 @@ function build(ctx) {
         proxy = null;
     });
 
-    const hotCorner = new Gtk.Switch({ active: false });
     const edges = new Gtk.Switch({ active: true });
     box.append(group('Behaviour', [
-        plannedRow('Hot corner', 'Open the overview by hitting the top-left corner', hotCorner),
+        row('Hot corner', 'The top-left corner opens the overview (always on)', dim('Built in')),
         plannedRow('Active screen edges', 'Drag a window to an edge to tile it', edges),
     ]));
 
-    box.append(dim('Dynamic workspaces (add/remove as you go) and per-workspace names are on the M6 roadmap.'));
+    box.append(dim('Fullscreen apps get a workspace of their own under the dynamic policy, macOS-style.'));
     return widget;
 }
 

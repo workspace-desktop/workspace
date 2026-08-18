@@ -13,7 +13,7 @@
 // Styling lives in the bar's stylesheet / user theme via .ws-pill, .ws-dot,
 // .ws-pager-cell (+ .active) so themes can restyle both looks.
 
-const WS_COUNT = 4; // M0: fixed four workspaces (dynamic workspaces are M6)
+const WS_FALLBACK = 4; // used until Workspaces1 answers (and without a Core)
 
 const WINDOWS_IFACE = `
 <node>
@@ -30,6 +30,14 @@ const OVERVIEW_IFACE = `
   <signal name="StateChanged"><arg type="u"/><arg type="d"/></signal>
 </interface></node>`;
 
+const WORKSPACES_IFACE = `
+<node><interface name="org.theshell.Workspaces1">
+  <property name="ActiveWorkspace" type="u" access="read"/>
+  <property name="WorkspaceCount" type="u" access="read"/>
+  <signal name="ActiveChanged"><arg type="u"/></signal>
+  <signal name="WorkspacesChanged"><arg type="u"/></signal>
+</interface></node>`;
+
 export function enable(ctx) {
     const { Gtk, Gdk, GLib, Gio } = ctx;
     const style = ctx.settings?.style === 'pager' ? 'pager' : 'dots';
@@ -38,8 +46,9 @@ export function enable(ctx) {
     if (style === 'pager') container.add_css_class('ws-pager');
 
     let active = ctx.currentWorkspace() || 0;
+    let count = WS_FALLBACK; // live-updated from Workspaces1 (dynamic policy)
 
-    const clamp = (ws) => Math.max(0, Math.min(WS_COUNT - 1, ws));
+    const clamp = (ws) => Math.max(0, Math.min(count - 1, ws));
     const switchTo = (ws) => ctx.activateWorkspace(clamp(ws));
 
     // Scroll anywhere on the widget walks workspaces (GNOME pill behavior).
@@ -52,6 +61,10 @@ export function enable(ctx) {
         return true;
     });
     container.add_controller(scroll);
+
+    // Rebuild hooks (dynamic workspaces change the COUNT live).
+    let rebuildDots = null;
+    let rebuildCells = null;
 
     // --- dots style -----------------------------------------------------------
     const dots = [];
@@ -71,12 +84,18 @@ export function enable(ctx) {
         pill.set_tooltip_text('Overview');
         pill.update_property([Gtk.AccessibleProperty.LABEL], ['Overview']);
         const wrap = new Gtk.Box({ spacing: 3, valign: Gtk.Align.CENTER });
-        for (let i = 0; i < WS_COUNT; i++) {
-            const dot = new Gtk.Box();
-            dot.add_css_class('ws-dot');
-            dots.push(dot);
-            wrap.append(dot);
-        }
+        rebuildDots = () => {
+            for (let c = wrap.get_first_child(); c; c = wrap.get_first_child()) wrap.remove(c);
+            dots.length = 0;
+            for (let i = 0; i < count; i++) {
+                const dot = new Gtk.Box();
+                dot.add_css_class('ws-dot');
+                dots.push(dot);
+                wrap.append(dot);
+            }
+            syncDots();
+        };
+        rebuildDots();
         pill.set_child(wrap);
         try {
             const OverviewProxy = Gio.DBusProxy.makeProxyWrapper(OVERVIEW_IFACE);
@@ -123,7 +142,10 @@ export function enable(ctx) {
         });
     };
     if (style === 'pager') {
-        for (let i = 0; i < WS_COUNT; i++) {
+        rebuildCells = () => {
+        for (const c of cells) container.remove(c);
+        cells.length = 0;
+        for (let i = 0; i < count; i++) {
             const area = new Gtk.DrawingArea({ content_width: CELL_W, content_height: CELL_H });
             area.add_css_class('ws-pager-cell');
             area.set_tooltip_text(`Workspace ${i + 1}`);
@@ -154,6 +176,9 @@ export function enable(ctx) {
             cells.push(area);
             container.append(area);
         }
+        syncPager();
+        };
+        rebuildCells();
         const refreshWindows = () => {
             if (!proxy) return;
             proxy.call('org.freedesktop.DBus.Properties.Get',
@@ -189,6 +214,31 @@ export function enable(ctx) {
         if (style === 'dots') syncDots();
         else syncPager();
     });
+
+    // Live workspace COUNT (dynamic policy grows/collapses): initial property
+    // read + WorkspacesChanged subscription, rebuilding the row on change.
+    {
+        let disposedWs = false;
+        ctx.onCleanup(() => { disposedWs = true; });
+        const applyCount = (n) => {
+            if (!Number.isInteger(n) || n < 1 || n > 64 || n === count) return;
+            count = n;
+            active = clamp(active);
+            if (rebuildDots) rebuildDots();
+            if (rebuildCells) rebuildCells();
+        };
+        try {
+            const WsProxy = Gio.DBusProxy.makeProxyWrapper(WORKSPACES_IFACE);
+            WsProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Workspaces',
+                (p, error) => {
+                    if (disposedWs || error) return;
+                    ctx.subscribeSignal(p, 'WorkspacesChanged', (_p, _s, [n]) => applyCount(Number(n)));
+                    try {
+                        applyCount(Number(p.WorkspaceCount));
+                    } catch (e) { /* property cache not primed: signal will sync */ }
+                });
+        } catch (e) { /* nested without a Core: fallback count */ }
+    }
 
     return container;
 }

@@ -14,8 +14,60 @@ use smithay::utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER};
 use crate::layout::{self, LayoutKind, LayoutSnapshot};
 use crate::state::TheCore;
 
-/// Fixed number of workspaces in M0 (plan §5: "a fixed set of, say, 4").
+/// Default FIXED workspace count (plan §5's "a fixed set of, say, 4") — used
+/// when the policy is `Fixed` with no persisted count.
 pub const WORKSPACE_COUNT: usize = 4;
+
+/// Workspace counting policy: GNOME-style dynamic (grow as used, exactly one
+/// trailing empty, empties collapse when left) or a fixed count.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "policy", rename_all = "lowercase")]
+pub enum WorkspacePolicy {
+    Dynamic,
+    Fixed { count: usize },
+}
+
+impl Default for WorkspacePolicy {
+    fn default() -> Self {
+        WorkspacePolicy::Dynamic
+    }
+}
+
+impl WorkspacePolicy {
+    fn path() -> std::path::PathBuf {
+        if let Ok(p) = std::env::var("THESHELL_WORKSPACES") {
+            return p.into();
+        }
+        let base = std::env::var("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                    .join(".config")
+            });
+        base.join("theshell").join("workspaces.json")
+    }
+
+    /// Load the persisted policy; any problem (missing, malformed) = default.
+    pub fn load() -> Self {
+        std::fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// Persist (best-effort — a read-only config dir must not break the shell).
+    pub fn save(&self) {
+        let path = Self::path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            if let Err(e) = std::fs::write(&path, json) {
+                tracing::warn!(error = %e, "workspaces: could not persist policy");
+            }
+        }
+    }
+}
 
 impl TheCore {
     /// Switch to workspace `requested` (wrapped into `0..WORKSPACE_COUNT`).
@@ -32,7 +84,7 @@ impl TheCore {
             tracing::info!(requested, "workspace switch refused: a system modal is active");
             return;
         }
-        let target = (requested as usize) % WORKSPACE_COUNT;
+        let target = (requested as usize).min(self.workspaces.len().saturating_sub(1));
         if target == self.active_workspace {
             return;
         }
@@ -128,6 +180,8 @@ impl TheCore {
 
         // Windows changed workspaces (and focus likely moved) — refresh Windows1.
         self.refresh_windows_snapshot();
+        // Leaving an empty dynamic workspace collapses it (GNOME).
+        self.ensure_workspace_invariant();
     }
 
     /// Swap workspace `idx`'s layout to `kind`, re-absorbing its existing windows.
@@ -155,7 +209,7 @@ impl TheCore {
     ///
     /// Out-of-range `idx` is ignored (no panic on a stray bus call).
     pub fn set_workspace_layout(&mut self, idx: usize, kind: LayoutKind) {
-        if idx >= WORKSPACE_COUNT {
+        if idx >= self.workspaces.len() {
             tracing::warn!(idx, "SetLayout: workspace index out of range");
             return;
         }
@@ -362,7 +416,7 @@ impl TheCore {
     /// active/stashed source and target; a same-workspace drop is a no-op. The window
     /// keeps its current location. The overview stays as-is (the caller decides).
     pub fn move_window_to_workspace(&mut self, window: &Window, target: usize) {
-        if target >= WORKSPACE_COUNT {
+        if target >= self.workspaces.len() {
             // Both callers pre-validate (drag via hit(), the bus via workspaces.len());
             // a silent wrap would land the window somewhere unexpected if that ever
             // regresses — fail loudly instead.
@@ -553,5 +607,266 @@ impl TheCore {
             }
         }
         self.refresh_windows_snapshot(); // a window is gone (Windows1)
+    }
+
+    /// Enforce the workspace-counting policy. Idempotent and cheap; called
+    /// after anything that changes the window population or the active index.
+    ///
+    /// Dynamic (GNOME): empty workspaces collapse — except the ACTIVE one (it
+    /// collapses when left) and one trailing empty, which always exists. A
+    /// [`Workspace::fullscreen_home`] that lost its window collapses even at
+    /// the tail. Fixed(n): exactly n workspaces; shrinking folds the removed
+    /// workspaces' windows into the last kept one.
+    pub fn ensure_workspace_invariant(&mut self) {
+        if self.workspace_invariant_running {
+            return; // activate_workspace inside the FIXED branch re-enters
+        }
+        self.workspace_invariant_running = true;
+        let before = self.workspaces.len();
+        let index_before = self.active_workspace;
+        // An ACTIVE but emptied fullscreen home (its window died) must not
+        // linger as a ghost: step off it first so compaction can take it.
+        if self.workspaces[self.active_workspace].fullscreen_home
+            && !self.workspace_occupied(self.active_workspace)
+        {
+            if self.workspaces.len() > 1 {
+                let fallback = if self.active_workspace > 0 {
+                    self.active_workspace - 1
+                } else {
+                    1
+                };
+                self.activate_workspace(fallback as u32);
+            } else {
+                // Sole survivor: it IS the session's workspace now — demote it
+                // to an ordinary empty one instead of ghosting the flag.
+                self.workspaces[self.active_workspace].fullscreen_home = false;
+            }
+        }
+        let active_id = self.workspaces[self.active_workspace].stable_id;
+
+        match self.workspace_policy {
+            crate::workspace::WorkspacePolicy::Fixed { count } => {
+                let count = count.clamp(1, 16);
+                if self.active_workspace >= count {
+                    self.activate_workspace(count as u32 - 1);
+                }
+                while self.workspaces.len() > count {
+                    let ws = self.workspaces.pop().expect("len > count >= 1");
+                    // Fold the removed workspace's windows into the last kept
+                    // one (GNOME's static-workspace behaviour on shrink).
+                    for (w, loc) in ws.stashed {
+                        if w.alive() {
+                            self.adopt_window_into(count - 1, w, loc);
+                        }
+                    }
+                }
+                while self.workspaces.len() < count {
+                    self.workspaces.push(crate::layout::Workspace::new_mixed());
+                }
+            }
+            crate::workspace::WorkspacePolicy::Dynamic => {
+                // A fullscreened window must be able to come HOME: workspaces
+                // referenced as fullscreen origins are pinned even while empty.
+                let pinned: std::collections::HashSet<u64> =
+                    self.fullscreen_origins.values().copied().collect();
+                // Occupancy snapshot first (mutation below shifts indexes).
+                let occupied: Vec<bool> = (0..self.workspaces.len())
+                    .map(|i| self.workspace_occupied(i))
+                    .collect();
+                let mut keep: Vec<bool> = Vec::with_capacity(self.workspaces.len());
+                for (i, ws) in self.workspaces.iter().enumerate() {
+                    let is_active = ws.stable_id == active_id;
+                    let is_last = i == occupied.len() - 1;
+                    // An orphaned fullscreen home is ALWAYS collapsible — it
+                    // exists solely for its (now gone) window.
+                    let orphan_home = ws.fullscreen_home && !occupied[i] && !is_active;
+                    keep.push(
+                        !orphan_home
+                            && (occupied[i]
+                                || is_active
+                                || is_last
+                                || pinned.contains(&ws.stable_id)),
+                    );
+                }
+                let mut it = keep.iter();
+                self.workspaces.retain(|_| *it.next().expect("lockstep"));
+                if self.workspaces.is_empty() {
+                    self.workspaces.push(crate::layout::Workspace::new_mixed());
+                }
+                // Re-anchor the active INDEX before the trailing-empty check:
+                // workspace_occupied treats the (stale) active index as the
+                // live Space, which would miscount a now-shifted tail.
+                self.active_workspace = self
+                    .workspaces
+                    .iter()
+                    .position(|w| w.stable_id == active_id)
+                    .unwrap_or_else(|| self.active_workspace.min(self.workspaces.len() - 1));
+                // Exactly one trailing empty: append when the tail is occupied
+                // (or is a fullscreen home, which must not double as "the empty").
+                let last = self.workspaces.len() - 1;
+                if self.workspace_occupied(last) || self.workspaces[last].fullscreen_home {
+                    self.workspaces.push(crate::layout::Workspace::new_mixed());
+                }
+            }
+        }
+
+        // Re-anchor the active INDEX to the surviving workspace identity.
+        self.active_workspace = self
+            .workspaces
+            .iter()
+            .position(|w| w.stable_id == active_id)
+            .unwrap_or_else(|| self.active_workspace.min(self.workspaces.len() - 1));
+
+        let now = self.workspaces.len();
+        self.shared.set_active(self.active_workspace as u32);
+        if self.active_workspace != index_before {
+            // Compaction renumbered the active workspace: the bar tracks its
+            // index via ActiveChanged, not WorkspacesChanged.
+            if let Some(tx) = &self.bus_signal_tx {
+                let _ = tx.send(crate::bus::BusSignal::ActiveChanged(
+                    self.active_workspace as u32,
+                ));
+            }
+        }
+        if now != before {
+            self.shared.set_workspace_count(now as u32);
+            if let Some(tx) = &self.bus_signal_tx {
+                let _ = tx.send(crate::bus::BusSignal::WorkspacesChanged(now as u32));
+            }
+            self.queue_redraw(); // pills/pagers and the overview strip re-render
+        }
+        self.workspace_invariant_running = false;
+        // A structural change may have been published MID-mutation by the
+        // re-entrant paths (the guard makes them no-ops, but activate paths
+        // still publish snapshots). One fresh publish after settling; the
+        // nested invariant call it triggers finds nothing to do.
+        if now != before || self.active_workspace != index_before {
+            self.refresh_windows_snapshot();
+        }
+    }
+
+    /// Whether workspace `idx` holds any window (live windows only).
+    fn workspace_occupied(&self, idx: usize) -> bool {
+        if idx == self.active_workspace {
+            self.space.elements().next().is_some()
+        } else {
+            self.workspaces[idx].stashed.iter().any(|(w, _)| w.alive())
+        }
+    }
+
+    /// Attach `window` to workspace `target` at `loc` — into the live Space
+    /// when `target` is active, else into its stash (+ layout rebuild so the
+    /// layout tracks it on activation).
+    fn adopt_window_into(
+        &mut self,
+        target: usize,
+        window: smithay::desktop::Window,
+        loc: smithay::utils::Point<i32, smithay::utils::Logical>,
+    ) {
+        if target == self.active_workspace {
+            self.space.map_element(window.clone(), loc, false);
+            self.with_layout(|layout, space, area| layout.map_new(space, area, window.clone()));
+        } else {
+            self.workspaces[target].stashed.push((window, loc));
+            let name = self.workspaces[target].layout.name();
+            if let Some(kind) = crate::layout::LayoutKind::from_mode(name) {
+                self.set_workspace_layout(target, kind);
+            }
+        }
+    }
+
+    /// Switch the counting policy (Workspaces1.SetPolicy), persist it, and
+    /// re-establish the invariant immediately.
+    pub fn set_workspace_policy(&mut self, policy: crate::workspace::WorkspacePolicy) {
+        if self.workspace_policy == policy {
+            return;
+        }
+        self.workspace_policy = policy;
+        policy.save();
+        self.shared
+            .set_workspace_policy_json(serde_json::to_string(&policy).unwrap_or_default());
+        self.ensure_workspace_invariant();
+        // Folded/renumbered windows must publish immediately, not on the next
+        // unrelated commit.
+        self.refresh_windows_snapshot();
+        tracing::info!(?policy, count = self.workspaces.len(), "workspace policy set");
+    }
+
+    /// macOS-style fullscreen: move `window` into a NEW workspace of its own
+    /// (inserted right after the active one) and switch to it. Dynamic policy
+    /// only — under Fixed the caller fullscreens in place. Returns whether the
+    /// window moved.
+    pub fn fullscreen_to_new_workspace(&mut self, window: &Window) -> bool {
+        if !matches!(self.workspace_policy, crate::workspace::WorkspacePolicy::Dynamic) {
+            return false;
+        }
+        if !self.space.elements().any(|w| w == window) {
+            return false; // only the active workspace's windows fullscreen interactively
+        }
+        let Some(st) = layout::window_state(window) else {
+            return false;
+        };
+        // Even a LONE window moves to a dedicated home: staying in a Mixed/
+        // Tiled layout would let the next launched window re-tile the
+        // "fullscreen" one. (Its old workspace empties and collapses.)
+        self.cancel_pointer_grab();
+        let origin_id = self.workspaces[self.active_workspace].stable_id;
+        self.fullscreen_origins.insert(st.id, origin_id);
+
+        let insert_at = self.active_workspace + 1;
+        let mut home = crate::layout::Workspace::new_floating();
+        home.fullscreen_home = true;
+        let home_loc = self
+            .space
+            .output_geometry(
+                &self
+                    .space
+                    .outputs_for_element(window)
+                    .first()
+                    .cloned()
+                    .or_else(|| self.space.outputs().next().cloned())
+                    .expect("an output exists while windows are mapped"),
+            )
+            .map(|g| g.loc)
+            .unwrap_or_default();
+
+        // Detach from the active workspace…
+        self.with_layout(|layout, _space, _area| layout.forget(window));
+        self.space.unmap_elem(window);
+        self.with_layout(|layout, space, area| layout.arrange(space, area));
+        // …into the new home (at the output origin — it will fill the output).
+        home.stashed.push((window.clone(), home_loc));
+        self.workspaces.insert(insert_at, home);
+        self.shared.set_workspace_count(self.workspaces.len() as u32);
+        if let Some(tx) = &self.bus_signal_tx {
+            let _ = tx.send(crate::bus::BusSignal::WorkspacesChanged(
+                self.workspaces.len() as u32,
+            ));
+        }
+        self.activate_workspace(insert_at as u32);
+        true
+    }
+
+    /// The return leg: on unfullscreen (or the window's death), bring it back
+    /// to the workspace it came from and let the orphaned home collapse.
+    pub fn return_from_fullscreen_workspace(&mut self, window: &Window) {
+        let Some(st) = layout::window_state(window) else {
+            return;
+        };
+        let Some(origin_id) = self.fullscreen_origins.remove(&st.id) else {
+            return;
+        };
+        if !window.alive() {
+            self.ensure_workspace_invariant();
+            return;
+        }
+        let target = self
+            .workspaces
+            .iter()
+            .position(|w| w.stable_id == origin_id)
+            .unwrap_or(0); // origins are pinned; 0 is a never-panic fallback
+        self.move_window_to_workspace(window, target);
+        self.activate_workspace(target as u32);
+        self.ensure_workspace_invariant();
     }
 }

@@ -42,9 +42,8 @@ impl Driver {
 
 #[test]
 fn shell_bus_contract_roundtrip() {
-    let workspaces = vec![0u32, 1, 2, 3];
-    let count = workspaces.len() as u32;
-    let shared = SharedState::new(0, workspaces.clone());
+    let count = 4u32;
+    let shared = SharedState::new(0, count);
     let (cmd_tx, cmd_channel) = channel::<DbusCmd>();
 
     // Skip only when there is genuinely no session bus; any other startup failure

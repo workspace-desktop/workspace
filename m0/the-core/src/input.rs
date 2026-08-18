@@ -392,7 +392,7 @@ impl TheCore {
                                     // there (staying in the overview); anywhere else →
                                     // the drag just cancels.
                                     if let crate::overview::OverviewHit::Thumb(i) =
-                                        crate::overview::hit(size, loc)
+                                        crate::overview::hit(size, loc, self.workspaces.len())
                                     {
                                         self.move_window_to_workspace(&drag.window, i);
                                     }
@@ -450,7 +450,7 @@ impl TheCore {
                             .and_then(|o| self.space.output_geometry(o))
                             .map(|g| g.size);
                         if let Some(size) = size {
-                            let h = crate::overview::hit(size, loc);
+                            let h = crate::overview::hit(size, loc, self.workspaces.len());
                             // A press ON a window miniature arms a potential drag; the
                             // action (click-to-activate vs drop-to-move) resolves at
                             // release. Presses on empty overview ground keep their
@@ -693,7 +693,7 @@ impl TheCore {
                         let step: i32 = if self.overview_scroll_accum > 0.0 { 1 } else { -1 };
                         self.overview_scroll_accum = 0.0;
                         let next = (self.active_workspace as i32 + step)
-                            .clamp(0, crate::workspace::WORKSPACE_COUNT as i32 - 1);
+                            .clamp(0, self.workspaces.len() as i32 - 1);
                         if next as usize != self.active_workspace {
                             self.activate_workspace(next as u32);
                             self.queue_redraw();
