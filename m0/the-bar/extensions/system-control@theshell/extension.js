@@ -865,10 +865,13 @@ function buildToggleGrid(ctx, life) {
   <signal name="Changed"/>
 </interface></node>`);
         const { b } = pill('notifications-disabled-symbolic', 'Do Not Disturb');
+        b.set_sensitive(false); // until the daemon answers — a click before the
+        // handler exists would flip the visual with nothing behind it
         let applying = false;
         DndProxy(Gio.DBus.session, 'org.freedesktop.Notifications', '/org/freedesktop/Notifications',
             (p, err) => {
-                if (!life.alive() || err) { b.set_sensitive(false); return; }
+                if (!life.alive() || err) return;
+                b.set_sensitive(true);
                 const sync = () => p.GetDndRemote((r, e2) => {
                     if (!life.alive() || e2) return;
                     applying = true;
@@ -890,10 +893,21 @@ function buildToggleGrid(ctx, life) {
         spawn(ctx, life, ['bluetoothctl', 'show'], (ok2, out) => {
             if (!ok2 || !life.alive() || !out.includes('Controller')) return;
             const { b } = pill('bluetooth-active-symbolic', 'Bluetooth');
-            b.set_active(/Powered:\s*yes/.test(out));
+            let syncing = false;
+            const seed = (text) => {
+                syncing = true;
+                b.set_active(/Powered:\s*yes/.test(text));
+                syncing = false;
+            };
+            seed(out);
             ctx.connect(b, 'toggled', () => {
-                spawn(ctx, life, ['bluetoothctl', 'power', b.get_active() ? 'on' : 'off'], () => {});
+                if (!syncing) spawn(ctx, life, ['bluetoothctl', 'power', b.get_active() ? 'on' : 'off'], () => {});
             });
+            // External power flips (settings app, another device) go stale
+            // otherwise — re-probe every time the panel opens.
+            life.onOpen(() => spawn(ctx, life, ['bluetoothctl', 'show'], (ok3, out3) => {
+                if (ok3 && life.alive()) seed(out3);
+            }));
             place(b);
         });
     });
@@ -902,7 +916,14 @@ function buildToggleGrid(ctx, life) {
     hasExe(ctx, life, 'powerprofilesctl', (ok) => {
         if (!ok || !life.alive()) return;
         const { b, l } = pill('power-profile-balanced-symbolic', 'Power Mode');
-        const order = ['balanced', 'power-saver', 'performance'];
+        // Cycle only through profiles this MACHINE actually offers — a fixed
+        // list strands the toggle on hardware without e.g. `performance`.
+        let order = ['balanced'];
+        spawn(ctx, life, ['powerprofilesctl', 'list'], (okL, outL) => {
+            if (!okL || !life.alive()) return;
+            const found = [...outL.matchAll(/^[* ]*\s*([a-z-]+):/gm)].map((m) => m[1]);
+            if (found.length) order = found;
+        });
         const relabel = () => spawn(ctx, life, ['powerprofilesctl', 'get'], (ok2, out) => {
             if (!ok2 || !life.alive()) return;
             const cur = out.trim();
@@ -911,7 +932,7 @@ function buildToggleGrid(ctx, life) {
         });
         ctx.connect(b, 'clicked', () => {
             spawn(ctx, life, ['powerprofilesctl', 'get'], (ok2, out) => {
-                if (!ok2 || !life.alive()) return;
+                if (!ok2 || !life.alive() || !order.length) return;
                 const next = order[(order.indexOf(out.trim()) + 1) % order.length];
                 spawn(ctx, life, ['powerprofilesctl', 'set', next], relabel);
             });

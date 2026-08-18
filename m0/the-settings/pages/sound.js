@@ -123,7 +123,7 @@ function deviceRow(title, section, onStatus) {
     return r;
 }
 
-function build(_ctx) {
+function build(ctx) {
     const { widget, box } = page('Sound');
 
     const holder = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 12 });
@@ -218,25 +218,28 @@ function build(_ctx) {
         const current = () => shellCfg().alertSound
             ?? GLib.build_filenamev([ALERT_DIR, 'click.ogg']);
         const rows = [];
-        let checks = [];
+        const checks = [];
         for (const [label, value] of options) {
             const check = new Gtk.CheckButton();
             checks.push([check, value]);
+            rows.push(row(label, null, check));
+        }
+        // Radio-group + SEED the current choice BEFORE wiring handlers: a
+        // set_active during init emits toggled, and un-guarded that would
+        // rewrite config.json (and play a preview) just for opening the page.
+        for (let i = 1; i < checks.length; i++) checks[i][0].set_group(checks[0][0]);
+        const cur = current();
+        (checks.find(([, v]) => v === cur) ?? checks[0])[0].set_active(true);
+        for (const [check, value] of checks) {
             check.connect('toggled', () => {
                 if (!check.get_active()) return;
                 if (current() !== value) {
                     if (!writeConfigPatch({ shell: { ...shellCfg(), alertSound: value } }))
                         ctx.oops('Writing config.json failed — check permissions/disk.');
+                    if (value !== 'none') runCmd(['paplay', value]); // preview the new pick
                 }
-                if (value !== 'none') runCmd(['paplay', value]); // preview
-                for (const [c2] of checks) if (c2 !== check) c2.set_active(false);
             });
-            rows.push(row(label, null, check));
         }
-        // Radio-group them + seed the current choice.
-        for (let i = 1; i < checks.length; i++) checks[i][0].set_group(checks[0][0]);
-        const cur = current();
-        (checks.find(([, v]) => v === cur) ?? checks[0])[0].set_active(true);
         box.append(group('Alert sound', rows));
     }
 

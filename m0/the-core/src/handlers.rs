@@ -1112,11 +1112,16 @@ impl TheCore {
                 if current.is_none() || current == prev {
                     // A window that mapped WHILE the layer held focus is the
                     // NEWER intent (launcher → app started → launcher closed):
-                    // it wins over restoring the pre-layer window.
+                    // it wins over restoring the pre-layer window — but only if
+                    // it still EXISTS in the active Space; a dead/stashed one
+                    // falls through to the normal restore below instead of
+                    // leaving the keyboard focused on nothing.
                     if let Some(win) = self.pending_map_focus.take() {
-                        self.focus_before_layer = None;
-                        self.focus_new_window(&win);
-                        return;
+                        if win.alive() && self.space.elements().any(|w| w == &win) {
+                            self.focus_before_layer = None;
+                            self.focus_new_window(&win);
+                            return;
+                        }
                     }
                     let restore = self.focus_before_layer.take().filter(|s| {
                         s.alive()

@@ -456,7 +456,13 @@ impl TheCore {
                             // release. Presses on empty overview ground keep their
                             // immediate click semantics. In APP_GRID the grid client
                             // overlay owns all pointer input, so no drags arm here.
-                            if let Some((window, _ws)) = (!self.overview.app_grid)
+                            if let Some(i) = self.overview_app_at(size, loc) {
+                                // App tiles draw ABOVE the spread: they win the
+                                // hit even when a large window sits underneath.
+                                let app = self.overview.search_apps[i].clone();
+                                crate::appsearch::launch(&app, self.socket_name.as_os_str());
+                                self.set_overview(false, true);
+                            } else if let Some((window, _ws)) = (!self.overview.app_grid)
                                 .then(|| crate::overview::window_at(self, size, loc))
                                 .flatten()
                             {
@@ -467,12 +473,6 @@ impl TheCore {
                                     started: false,
                                     hit: h,
                                 });
-                            } else if let Some(i) = self.overview_app_at(size, loc) {
-                                // Click on an app-results tile: launch it (same
-                                // path as Enter; focus-on-map lands the focus).
-                                let app = self.overview.search_apps[i].clone();
-                                crate::appsearch::launch(&app, self.socket_name.as_os_str());
-                                self.set_overview(false, true);
                             } else {
                                 match h {
                                     crate::overview::OverviewHit::Thumb(i) => {

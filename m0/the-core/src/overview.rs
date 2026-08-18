@@ -1271,7 +1271,7 @@ where
                 let label = state
                     .overview
                     .app_label_cache
-                    .entry(app.name.clone())
+                    .entry(format!("{}|{}", app.name, dark))
                     .or_insert_with(|| {
                         let rgba = state.text_renderer.rasterize(
                             &app.name,

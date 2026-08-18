@@ -19,6 +19,9 @@
 export function enable(ctx) {
     const { Gtk, GLib } = ctx;
 
+    // KNOWN LIMIT: dataDir is per-UUID, so multiple clock placements share one
+    // prefs file (last write wins). Proper isolation rides on the per-placement
+    // instanceId the host doesn't mint yet (documented in CONFIG.md).
     const prefsPath = GLib.build_filenamev([ctx.dataDir, 'clock-prefs.json']);
     const loadPrefs = () => {
         try {

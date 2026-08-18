@@ -157,11 +157,16 @@ function build(ctx) {
     if (ifaceSettings) {
         syncScheme();
         lightBtn.connect('toggled', () => {
-            if (lightBtn.get_active()) ifaceSettings.set_string('color-scheme', 'default');
+            if (lightBtn.get_active() && ifaceSettings.get_string('color-scheme') !== 'default')
+                ifaceSettings.set_string('color-scheme', 'default');
         });
         darkBtn.connect('toggled', () => {
-            if (darkBtn.get_active()) ifaceSettings.set_string('color-scheme', 'prefer-dark');
+            if (darkBtn.get_active() && ifaceSettings.get_string('color-scheme') !== 'prefer-dark')
+                ifaceSettings.set_string('color-scheme', 'prefer-dark');
         });
+        // Follow EXTERNAL flips (quick settings, gsettings) while the page is
+        // open — the write guards above make the echo a no-op, not a loop.
+        ifaceSettings.connect('changed::color-scheme', syncScheme);
     } else {
         lightBtn.set_sensitive(false);
         darkBtn.set_sensitive(false);

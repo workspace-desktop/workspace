@@ -67,6 +67,8 @@ fn parse_entry(path: &Path, locales: &[String]) -> Option<AppEntry> {
     let mut localized: Vec<Option<String>> = vec![None; locales.len()];
     let (mut app_type, mut no_display, mut hidden, mut terminal) =
         (None::<String>, false, false, false);
+    let (mut only_show_in, mut not_show_in, mut try_exec) =
+        (None::<String>, None::<String>, None::<String>);
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
@@ -88,6 +90,9 @@ fn parse_entry(path: &Path, locales: &[String]) -> Option<AppEntry> {
             "NoDisplay" => no_display = v.trim() == "true",
             "Hidden" => hidden = v.trim() == "true",
             "Terminal" => terminal = v.trim() == "true",
+            "OnlyShowIn" => only_show_in = Some(v.trim().to_string()),
+            "NotShowIn" => not_show_in = Some(v.trim().to_string()),
+            "TryExec" => try_exec = Some(v.trim().to_string()),
             _ => {
                 // `Name[de_DE]` / `Name[de]`: the name the user actually SEES on
                 // a localized system — matched alongside the C name.
@@ -101,6 +106,34 @@ fn parse_entry(path: &Path, locales: &[String]) -> Option<AppEntry> {
     }
     if app_type.as_deref() != Some("Application") || no_display || hidden || terminal {
         return None;
+    }
+    // should_show() semantics: OnlyShowIn/NotShowIn match against
+    // XDG_CURRENT_DESKTOP (this session exports "Workspace"), and a TryExec
+    // that resolves to nothing means the entry is not launchable here.
+    let desktops: Vec<String> = std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .split(':')
+        .filter(|d| !d.is_empty())
+        .map(|d| d.to_string())
+        .collect();
+    let listed = |csv: &str| csv.split(';').any(|e| desktops.iter().any(|d| d == e.trim()));
+    if only_show_in.as_deref().is_some_and(|v| !listed(v)) {
+        return None;
+    }
+    if not_show_in.as_deref().is_some_and(|v| listed(v)) {
+        return None;
+    }
+    if let Some(te) = try_exec.as_deref().filter(|t| !t.is_empty()) {
+        let found = if te.contains('/') {
+            std::path::Path::new(te).exists()
+        } else {
+            std::env::var("PATH").unwrap_or_default().split(':').any(|p| {
+                !p.is_empty() && std::path::Path::new(p).join(te).exists()
+            })
+        };
+        if !found {
+            return None;
+        }
     }
     let name_c = name?;
     let display = localized
@@ -117,15 +150,26 @@ fn parse_entry(path: &Path, locales: &[String]) -> Option<AppEntry> {
     })
 }
 
-/// The top applications for `query` (already-trimmed, any case), best first.
-/// Rank: exact name > name prefix > name substring > desktop-id substring;
-/// ties break alphabetically so the result is stable run to run. First entry
-/// wins per desktop-id (user dirs shadow system dirs, XDG precedence order).
-pub fn top_matches(query: &str, limit: usize) -> Vec<AppEntry> {
-    let q = query.to_lowercase();
+/// All visible, launchable entries with their (lowercased) desktop-id stems,
+/// cached for a few seconds: type-to-search calls per KEYSTROKE, and
+/// re-walking + re-parsing every applications dir each time is pure waste —
+/// installed apps don't change mid-query. First entry wins per desktop-id
+/// (user dirs shadow system dirs, XDG precedence order).
+fn all_entries() -> std::sync::Arc<Vec<(String, AppEntry)>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<Option<(Instant, Arc<Vec<(String, AppEntry)>>)>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap();
+    if let Some((at, list)) = guard.as_ref() {
+        if at.elapsed() < Duration::from_secs(10) {
+            return list.clone();
+        }
+    }
     let locales = locale_keys();
     let mut seen = std::collections::HashSet::new();
-    let mut ranked: Vec<(u8, String, AppEntry)> = Vec::new();
+    let mut out: Vec<(String, AppEntry)> = Vec::new();
     for dir in app_dirs() {
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
@@ -140,11 +184,28 @@ pub fn top_matches(query: &str, limit: usize) -> Vec<AppEntry> {
                 .map(|s| s.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
             if !seen.insert(stem.clone()) {
-                continue; // shadowed by an earlier (higher-precedence) dir
-            }
-            let Some(entry) = parse_entry(&path, &locales) else {
                 continue;
-            };
+            }
+            if let Some(entry) = parse_entry(&path, &locales) {
+                out.push((stem, entry));
+            }
+        }
+    }
+    let list = Arc::new(out);
+    *guard = Some((Instant::now(), list.clone()));
+    list
+}
+
+/// The top applications for `query` (already-trimmed, any case), best first.
+/// Rank: exact name > name prefix > name substring > desktop-id substring;
+/// ties break alphabetically so the result is stable run to run.
+pub fn top_matches(query: &str, limit: usize) -> Vec<AppEntry> {
+    let q = query.to_lowercase();
+    let mut ranked: Vec<(u8, String, AppEntry)> = Vec::new();
+    {
+        let entries = all_entries();
+        for (stem, entry) in entries.iter() {
+            let entry = entry.clone();
             // Both spellings count: the localized display name (what the user
             // sees) and the C name (what docs/muscle memory often use).
             let rank_of = |name: &str| {
@@ -169,6 +230,7 @@ pub fn top_matches(query: &str, limit: usize) -> Vec<AppEntry> {
             ranked.push((rank, name, entry));
         }
     }
+    let _ = &q;
     // Highest rank first, then alphabetical within a rank.
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     ranked.truncate(limit);
