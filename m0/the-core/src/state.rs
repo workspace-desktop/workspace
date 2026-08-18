@@ -214,6 +214,11 @@ pub struct TheCore {
     /// that starves input. Stage changes jump, fades run very short. Override
     /// with THESHELL_REDUCED_ANIMATIONS=1/0.
     pub reduced_animations: bool,
+    /// True when the primary GPU is a virtual one (vmwgfx & friends). Beyond
+    /// reduced animations, this disables DRM plane offloads: virtual cursor/
+    /// overlay planes are notoriously broken (the classic "black squares
+    /// around the cursor" on vmwgfx) — compose everything on the primary.
+    pub virtual_gpu: bool,
     /// Hot-corner hysteresis: true while the pointer sits in the top-left
     /// trigger zone, so one shove toggles the overview exactly once and the
     /// pointer must leave the (larger) re-arm zone before it can fire again.
@@ -562,6 +567,7 @@ impl TheCore {
             perf: crate::perf::PerfStats::new(),
             reduced_animations: std::env::var("THESHELL_REDUCED_ANIMATIONS")
                 .is_ok_and(|v| v == "1"),
+            virtual_gpu: false,
             hot_corner_inside: false,
             overview_scroll_accum: 0.0,
             dead_layer_surfaces: std::collections::HashSet::new(),

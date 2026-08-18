@@ -217,8 +217,9 @@ pub fn init_udev(
                     | "cirrus" | "qxl"
             );
             if virtual_gpu {
-                tracing::info!(%driver, "udev: virtual GPU — reducing animations");
+                tracing::info!(%driver, "udev: virtual GPU — reducing animations, composing on the primary plane only");
                 data.state.reduced_animations = true;
+                data.state.virtual_gpu = true;
             }
         }
     }
@@ -1186,6 +1187,7 @@ fn paint_surface(
         elements.into_iter().map(MirrorFrameElements::Direct).collect()
     };
 
+    let state_virtual_gpu = state.virtual_gpu;
     let frame = {
         let Some(udev) = state.udev.as_mut() else {
             return;
@@ -1200,7 +1202,14 @@ fn paint_surface(
             renderer,
             &frame_elements,
             [0.1, 0.1, 0.1, 1.0],
-            FrameFlags::DEFAULT,
+            // Virtual GPUs: no plane offloads — vmwgfx's cursor/overlay planes
+            // are unreliable (black-square cursor artifacts); GL-compose
+            // everything into the primary framebuffer instead.
+            if state_virtual_gpu {
+                FrameFlags::empty()
+            } else {
+                FrameFlags::DEFAULT
+            },
         )
     };
     let frame = match frame {
