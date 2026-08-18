@@ -249,6 +249,12 @@ function buildBar(cfg0) {
             bar.append(slots.start);
             bar.append(slots.center);
             bar.append(slots.end);
+            // Approximate the CenterBox roles when the surface is WIDER than its
+            // content (a free bar with an explicit width/height): the center slot
+            // absorbs the slack and centers its own content, which pushes the end
+            // slot onto the trailing edge. A natural-size bar has no slack, so
+            // this is invisible there. (alignBoxSlots re-applies on re-orient.)
+            alignBoxSlots(slots, horizontal);
         }
 
         // The geometry extensions see (ctx.barEdge / ctx.barSize): tracks every reconcile,
@@ -397,6 +403,7 @@ function buildBar(cfg0) {
             const horiz = d.orientation === 'horizontal';
             const ORIENT2 = horiz ? Gtk.Orientation.HORIZONTAL : Gtk.Orientation.VERTICAL;
             for (const w of [bar, slots.start, slots.center, slots.end]) w.set_orientation(ORIENT2);
+            if (!isFill) alignBoxSlots(slots, horiz); // expand axis follows orientation
             if (cfg.edge !== _lastEdge || cfg.size !== _lastSize) {
                 _lastEdge = cfg.edge;
                 _lastSize = cfg.size;
@@ -550,6 +557,17 @@ function buildBar(cfg0) {
     // next 'activate' must be allowed to retry rather than stay permanently stuck.
     _started = true;
 });
+
+// Plain-Box (non-fill) bars: give the center slot the expand role so any slack —
+// a free bar with an explicit main-axis size — is absorbed there, its content
+// centered within it, and the end slot pushed to the trailing edge. The expand
+// axis must follow the bar's orientation, so this re-applies on every re-orient.
+function alignBoxSlots(slots, horiz) {
+    slots.center.hexpand = horiz;
+    slots.center.vexpand = !horiz;
+    slots.center.halign = horiz ? Gtk.Align.CENTER : Gtk.Align.FILL;
+    slots.center.valign = horiz ? Gtk.Align.FILL : Gtk.Align.CENTER;
+}
 
 // Size request for a free bar: width×height (0 = natural on that axis), but the CROSS-axis
 // floors to the thickness so empty async-loading slots don't balloon toward GTK's default

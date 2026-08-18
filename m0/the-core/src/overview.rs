@@ -192,6 +192,12 @@ pub struct OverviewMode {
     /// Cached rasterized query pill (the string + text width it was drawn for, plus
     /// its buffer), so the glyphs re-rasterize only when the query or width changes.
     pub search_pill: Option<(String, i32, MemoryRenderBuffer)>,
+    /// Last insets computed while the overview was SHOWING. `set_overview(false)`
+    /// unmaps the dash layers before the first exit frame, so a live computation
+    /// would snap the layout to no-dash geometry while the zoom-out still runs —
+    /// exit frames read this cache instead (interior mutability: the render path
+    /// computes insets through `&TheCore`).
+    pub insets: std::cell::Cell<(i32, i32)>,
 }
 
 impl Default for OverviewMode {
@@ -207,6 +213,7 @@ impl Default for OverviewMode {
             search: String::new(),
             search_sel: 0,
             search_pill: None,
+            insets: std::cell::Cell::new((0, 0)),
         }
     }
 }
@@ -218,25 +225,48 @@ impl TheCore {
     }
 
     /// Chrome insets for the overview scene on the FIRST output: (top, bottom).
-    /// Top = the exclusive band (the bar) above the work area; bottom = the
-    /// tallest mapped GNOME-dash layer (reveal:overview bars are exclusive -1,
-    /// so the work area doesn't know about them).
+    /// Top = the exclusive band (the bar) above the work area, plus any TOP-edge
+    /// GNOME-dash layer; bottom = the tallest BOTTOM-edge dash layer (reveal:
+    /// overview bars are exclusive -1, so the work area doesn't know about them).
+    /// While the overview is showing this computes live (dash layers map a beat
+    /// after entry) and caches; exit frames return the cache — `set_overview`
+    /// unmapped the dash before the first exit frame, and a live read would snap
+    /// the zoom-out to no-dash geometry.
     pub fn overview_insets(&self) -> (i32, i32) {
+        if !self.overview.showing {
+            return self.overview.insets.get();
+        }
         let Some(output) = self.space.outputs().next() else {
             return (0, 0);
         };
         let geo = self.space.output_geometry(output).unwrap_or_default();
         let work = self.non_exclusive_geometry();
-        let top = (work.loc.y - geo.loc.y).max(0);
+        let mut top = (work.loc.y - geo.loc.y).max(0);
+        let mut bottom = 0;
         let map = smithay::desktop::layer_map_for_output(output);
-        let bottom = map
+        for g in map
             .layers()
             .filter(|l| l.namespace().starts_with("theshell-dash:"))
             .filter_map(|l| map.layer_geometry(l))
-            .map(|g| (geo.size.h - g.loc.y).max(0))
-            .max()
-            .unwrap_or(0);
-        (top, bottom)
+        {
+            // A dash on a SIDE edge (vertical: taller than wide) insets the
+            // scene's width, which the layout doesn't model — skip it rather
+            // than corrupt the height math.
+            if g.size.h > g.size.w {
+                continue;
+            }
+            // Horizontal dash: classify by which half its center sits in, so a
+            // top-edge dash pads the strip band instead of producing a bogus
+            // near-full-height bottom inset.
+            if g.loc.y + g.size.h / 2 >= geo.size.h / 2 {
+                bottom = bottom.max((geo.size.h - g.loc.y).max(0));
+            } else {
+                top = top.max(g.loc.y + g.size.h);
+            }
+        }
+        let insets = (top, bottom);
+        self.overview.insets.set(insets);
+        insets
     }
 
     /// Raw transition progress in `[0, 1]`; `1.0` = settled.

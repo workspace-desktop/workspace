@@ -183,13 +183,22 @@ function resolveFolder(wp, theme) {
 }
 
 function resolveSource(wp) {
-    // Explicit choice wins. UNSET defaults to the folder source: with no
-    // global image configured, "image" mode can only ever render the fallback
-    // fill — a fresh session with pictures in ~/Pictures/wallpaper should
-    // just show them (an empty folder still falls back to the fill).
+    // Explicit choice wins. UNSET keeps a CONFIGURED image (the schema stores
+    // them in `default` / `outputs`, per theme — the settings UI writes those
+    // without setting `source`), but with no image configured anywhere it
+    // defaults to the folder source: "image" mode could only ever render the
+    // fallback fill, while a fresh session with pictures in ~/Pictures/wallpaper
+    // should just show them (an empty folder still falls back to the fill).
     if (wp.source === 'folder') return 'folder';
     if (wp.source === 'image') return 'image';
-    return typeof wp.image === 'string' && wp.image ? 'image' : 'folder';
+    return anyConfiguredImage(wp) ? 'image' : 'folder';
+}
+// Whether ANY global-scope image is configured (either theme — pickThemed falls
+// back across themes — or any per-output override).
+function anyConfiguredImage(wp) {
+    if (pickThemed(wp.default, 'light')) return true;
+    const outputs = wp.outputs && typeof wp.outputs === 'object' ? wp.outputs : {};
+    return Object.keys(outputs).some((key) => pickThemed(outputs[key], 'light'));
 }
 function resolveRotation(wp) {
     const r = wp.folder && wp.folder.rotation;

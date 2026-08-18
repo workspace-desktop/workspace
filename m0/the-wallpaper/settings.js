@@ -155,8 +155,16 @@ app.connect('activate', () => {
     box.append(makeDropdownRow('Theme', THEMES, typeof wp.theme === 'string' ? wp.theme : 'auto',
         (value) => update((w) => { w.theme = value; })));
 
-    // Source: a single image, or a folder (slideshow / random).
-    const curSource = wp.source === 'folder' ? 'folder' : 'image';
+    // Source: a single image, or a folder (slideshow / random). An UNSET source
+    // must mirror the daemon's resolveSource(): image when one is configured
+    // (default or any per-output override), folder otherwise — the dialog must
+    // not claim "Single image" while the daemon is showing the folder slideshow.
+    const outputs = wp.outputs && typeof wp.outputs === 'object' ? wp.outputs : {};
+    const hasImage = !!(currentImage(wp, 'light') || currentImage(wp, 'dark')
+        || Object.keys(outputs).length);
+    const curSource = wp.source === 'folder' ? 'folder'
+        : wp.source === 'image' ? 'image'
+        : hasImage ? 'image' : 'folder';
     box.append(makeDropdownRow('Source', SOURCES, curSource, (value) => {
         update((w) => { w.source = value; });
         toggleSections(value);
