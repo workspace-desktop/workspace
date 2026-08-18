@@ -920,6 +920,13 @@ pub(crate) fn render(state: &mut TheCore) {
     let Some(udev) = state.udev.as_ref() else {
         return;
     };
+    // VT switched away (session paused): every submit is rejected with "Device
+    // is currently paused" — don't spam a failed render per redraw request for
+    // as long as the greeter/other-VT holds the seat (observed: hours of 2 Hz
+    // warn lines). ActivateSession repaints when the VT comes back.
+    if !udev.session.is_active() {
+        return;
+    }
     let targets: Vec<(DrmNode, crtc::Handle)> = udev
         .backends
         .iter()
