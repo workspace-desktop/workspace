@@ -1110,15 +1110,16 @@ fn paint_surface(
         }
     }
 
-    // Virtual GPUs: force FULL-FRAME damage. VirtualBox's emulated VMSVGA
+    // vmwgfx ONLY: force FULL-FRAME damage. VirtualBox's emulated VMSVGA
     // wedges the whole display engine on partial-damage uploads (kernel spams
     // `vmwgfx ... Failed to open channel`, the screen dies with black squares
     // around the cursor first) — so a transparent full-screen solid rides at
     // the BOTTOM of every frame, its buffer updated per frame so its damage
-    // commit bumps and the tracker reports the whole output dirty. The full
-    // frame is the case the vblank-less pacing was already tuned for; real
-    // hardware never takes this branch.
-    if state.virtual_gpu {
+    // commit bumps and the tracker reports the whole output dirty. Scoped to
+    // vmwgfx, NOT all virtual GPUs: vboxvideo/virtio handle partial updates
+    // fine, and full-frame flooding them makes the host-side upload fall
+    // visibly behind (fps counter high, screen updating in chunks).
+    if state.vmwgfx {
         state
             .damage_all_buffer
             .update(output_geo.size, [0.0, 0.0, 0.0, 0.0]);

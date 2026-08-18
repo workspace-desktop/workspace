@@ -218,6 +218,12 @@ pub struct TheCore {
     /// overlay planes are notoriously broken (the classic "black squares
     /// around the cursor" on vmwgfx) — compose everything on the primary.
     pub virtual_gpu: bool,
+    /// True when a vmwgfx device is present — scopes the FULL-FRAME damage
+    /// workaround (see `damage_all_buffer`) to the one driver that needs it.
+    /// Other virtual drivers (vboxvideo, virtio) handle partial updates fine,
+    /// and full-frame flooding THEM makes the host-side upload fall visibly
+    /// behind (high fps counter, chunked screen updates).
+    pub vmwgfx: bool,
     /// Hot-corner hysteresis: true while the pointer sits in the top-left
     /// trigger zone, so one shove toggles the overview exactly once and the
     /// pointer must leave the (larger) re-arm zone before it can fire again.
@@ -552,10 +558,18 @@ impl TheCore {
                     }
                 }
             }
-            !drivers.is_empty() && drivers.iter().all(|d| virt(d))
+            let any_vmwgfx = drivers.iter().any(|d| d == "vmwgfx");
+            (
+                !drivers.is_empty() && drivers.iter().all(|d| virt(d)),
+                any_vmwgfx,
+            )
         };
+        let (virtual_gpu_detected, vmwgfx_detected) = virtual_gpu_detected;
         if virtual_gpu_detected {
-            tracing::info!("virtual GPU(s) detected — reduced animations, primary-plane compositing");
+            tracing::info!(
+                vmwgfx = vmwgfx_detected,
+                "virtual GPU(s) detected — reduced animations, primary-plane compositing"
+            );
         }
 
         // Workspace policy: GNOME-style dynamic by default (starts with one
@@ -630,6 +644,7 @@ impl TheCore {
                 Err(_) => virtual_gpu_detected,
             },
             virtual_gpu: virtual_gpu_detected,
+            vmwgfx: vmwgfx_detected,
             hot_corner_inside: false,
             overview_scroll_accum: 0.0,
             dead_layer_surfaces: std::collections::HashSet::new(),
