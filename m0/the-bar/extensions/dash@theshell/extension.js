@@ -33,14 +33,19 @@ export function enable(ctx) {
         display._theshellDashCssInstalled = true;
         const css = new Gtk.CssProvider();
         css.load_from_string(
-            '.dash-section-title { opacity: 0.7; font-size: 0.9em; margin-top: 6px; }' +
-            '.dash-cell { border-radius: 10px; padding: 8px 4px; background: transparent; border: none; }' +
-            '.dash-cell:hover { background: alpha(currentColor, 0.09); }' +
-            '.dash-cell label { font-size: 0.82em; }' +
-            '.dash-lens-bar { background: rgba(0,0,0,0.25); border-radius: 10px; padding: 2px; }' +
-            '.dash-lens { border-radius: 8px; padding: 6px 14px; background: transparent; border: none; }' +
-            '.dash-lens:hover { background: alpha(currentColor, 0.10); }' +
-            '.dash-lens.active { background: alpha(currentColor, 0.18); }');
+            // Unity 7's Dash: a big aubergine-translucent sheet, light text.
+            'popover.dash-panel > contents { background: rgba(34, 12, 30, 0.96); color: #e8e2ea; border-radius: 10px; border: 1px solid rgba(255,255,255,0.08); }' +
+            '.dash-search { background: rgba(255,255,255,0.10); color: #f2edf5; border: 1px solid rgba(255,255,255,0.16); border-radius: 7px; min-height: 34px; }' +
+            '.dash-search image, .dash-search text { color: #f2edf5; }' +
+            '.dash-section-title { color: #ffffff; font-size: 1.0em; margin-top: 10px; opacity: 0.95; }' +
+            '.dash-section-more { color: rgba(255,255,255,0.55); font-size: 0.85em; }' +
+            '.dash-cell { border-radius: 8px; padding: 10px 4px; background: transparent; border: none; color: #e8e2ea; }' +
+            '.dash-cell:hover { background: rgba(255,255,255,0.10); }' +
+            '.dash-cell label { font-size: 0.82em; color: #e8e2ea; }' +
+            '.dash-lens-bar { background: rgba(0,0,0,0.35); border-top: 1px solid rgba(255,255,255,0.10); border-radius: 0 0 9px 9px; padding: 4px 2px; }' +
+            '.dash-lens { border-radius: 6px; padding: 6px 18px; background: transparent; border: none; color: rgba(255,255,255,0.75); }' +
+            '.dash-lens:hover { background: rgba(255,255,255,0.10); }' +
+            '.dash-lens.active { background: rgba(255,255,255,0.16); color: #ffffff; }');
         Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
 
@@ -145,12 +150,41 @@ export function enable(ctx) {
     // ---- panel ---------------------------------------------------------------------
     const pop = new Gtk.Popover();
     pop.add_css_class('theshell-menu');
+    pop.add_css_class('dash-panel');
     pop.set_parent(btn);
 
-    const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 10 });
-    v.set_size_request(700, 540);
+    const outer = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
+    const v = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL,
+        spacing: 10,
+        vexpand: true,
+        margin_top: 14,
+        margin_bottom: 10,
+        margin_start: 16,
+        margin_end: 16,
+    });
+    // Unity's Dash takes a big slice of the screen — size to the monitor
+    // (re-measured on every open; falls back before first map).
+    const sizeToMonitor = () => {
+        let w = 780;
+        let h = 560;
+        try {
+            const surface = btn.get_root()?.get_surface?.();
+            const mon = surface
+                ? btn.get_display()?.get_monitor_at_surface?.(surface)
+                : null;
+            const geo = mon?.get_geometry?.();
+            if (geo?.width > 0) {
+                w = Math.max(520, Math.min(940, Math.round(geo.width * 0.62)));
+                h = Math.max(420, Math.min(700, Math.round(geo.height * 0.72)));
+            }
+        } catch (e) { /* not mapped yet */ }
+        outer.set_size_request(w, h);
+    };
+    sizeToMonitor();
 
-    const search = new Gtk.SearchEntry({ placeholder_text: 'Search…' });
+    const search = new Gtk.SearchEntry({ placeholder_text: 'Search your computer' });
+    search.add_css_class('dash-search');
     v.append(search);
 
     const content = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 8, vexpand: true });
@@ -161,7 +195,6 @@ export function enable(ctx) {
 
     // Bottom lens bar.
     const lensBar = new Gtk.Box({ spacing: 2, halign: Gtk.Align.CENTER });
-    lensBar.add_css_class('dash-lens-bar');
     let activeLens = 'home';
     const lensButtons = new Map();
     for (const lens of LENSES) {
@@ -183,7 +216,6 @@ export function enable(ctx) {
             else lb.remove_css_class('active');
         }
     };
-    v.append(lensBar);
 
     const launchApp = (a) => {
         pop.popdown();
@@ -250,10 +282,17 @@ export function enable(ctx) {
         for (const c of cells) fb.append(c);
         return fb;
     };
-    const sectionTitle = (t) => {
+    const sectionTitle = (t, more) => {
+        const h = new Gtk.Box({ spacing: 10 });
         const l = new Gtk.Label({ label: t, xalign: 0 });
         l.add_css_class('dash-section-title');
-        return l;
+        h.append(l);
+        if (more > 0) {
+            const m = new Gtk.Label({ label: `‣ See ${more} more result${more === 1 ? '' : 's'}`, xalign: 0, valign: Gtk.Align.END });
+            m.add_css_class('dash-section-more');
+            h.append(m);
+        }
+        return h;
     };
     const emptyNote = (t) => {
         const l = new Gtk.Label({ label: t, margin_top: 20 });
@@ -270,14 +309,16 @@ export function enable(ctx) {
         const fileMatches = (list) => list.filter((f) => match(f.name));
 
         if (activeLens === 'home') {
-            const recent = fileMatches(recentFiles()).slice(0, 6);
+            const allRecent = fileMatches(recentFiles());
+            const recent = allRecent.slice(0, 6);
             if (recent.length) {
-                content.append(sectionTitle('Recently used'));
+                content.append(sectionTitle('Recently used', allRecent.length - recent.length));
                 content.append(grid(recent.map(fileCell)));
             }
             const list = appMatches();
-            content.append(sectionTitle('Installed'));
-            content.append(grid(list.slice(0, 18).map(appCell)));
+            const shown = list.slice(0, 12);
+            content.append(sectionTitle('Installed', list.length - shown.length));
+            content.append(grid(shown.map(appCell)));
             if (!recent.length && !list.length) content.append(emptyNote('Nothing found'));
         } else if (activeLens === 'apps') {
             const list = appMatches();
@@ -310,12 +351,23 @@ export function enable(ctx) {
         if (hit) launchApp(hit);
     });
 
-    pop.set_child(v);
+    outer.append(v);
+    lensBar.set_halign(Gtk.Align.FILL);
+    lensBar.set_homogeneous(false);
+    const lensCenter = new Gtk.Box({ halign: Gtk.Align.CENTER, hexpand: true });
+    // Re-home the lens buttons into a centered row inside the full-width bar.
+    lensCenter.append(lensBar);
+    const lensStrip = new Gtk.Box({ hexpand: true });
+    lensStrip.add_css_class('dash-lens-bar');
+    lensStrip.append(lensCenter);
+    outer.append(lensStrip);
+    pop.set_child(outer);
     ctx.connect(btn, 'clicked', () => {
         if (pop.get_visible()) {
             pop.popdown();
             return;
         }
+        sizeToMonitor();
         rescanApps();
         search.set_text('');
         activeLens = 'home';
