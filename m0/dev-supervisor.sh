@@ -196,10 +196,15 @@ cleanup() {
     reap "$CORE_PID" TERM
     reap "$BAR_PID" TERM
     reap "$WALL_PID" TERM
+    # Autostart apps too: each is its own setsid group — tray agents and
+    # daemons would otherwise outlive the session (they don't die with the
+    # Wayland socket).
+    for ap in $AUTOSTART_PIDS; do reap "$ap" TERM; done
     sleep 2
     reap "$CORE_PID" KILL
     reap "$BAR_PID" KILL
     reap "$WALL_PID" KILL
+    for ap in $AUTOSTART_PIDS; do reap "$ap" KILL; done
     # Hand the console back to the greeter: with the compositor gone the session VT is
     # a dead graphics-mode screen, and GDM doesn't reliably switch away from it. The
     # greeter lives on tty1; a failure here (no chvt, no greeter) is harmless.
@@ -305,6 +310,46 @@ start_wallpaper() {
     echo "[supervisor] the-wallpaper started (pid $WALL_PID)"
 }
 
+# XDG autostart (~/.config/autostart/*.desktop) — what the Settings "Startup
+# Apps" page manages. Launched once after the desktop is up, unsupervised
+# (user apps, not shell components): Hidden=true skipped, OnlyShowIn honored
+# against XDG_CURRENT_DESKTOP, NotShowIn honored, Exec field codes (%u %f …)
+# stripped. Parsing is grep-simple on purpose — a malformed entry is skipped,
+# never fatal.
+AUTOSTART_PIDS=""
+launch_autostart() {
+    local dir="${XDG_CONFIG_HOME:-$HOME/.config}/autostart" f name exec_line only not
+    [ -d "$dir" ] || return 0
+    for f in "$dir"/*.desktop; do
+        [ -e "$f" ] || continue
+        grep -qi '^Hidden=true' "$f" && continue
+        grep -qi '^X-GNOME-Autostart-enabled=false' "$f" && continue
+        only=$(grep -m1 '^OnlyShowIn=' "$f" | cut -d= -f2-)
+        if [ -n "$only" ] && ! printf '%s' "$only" | grep -q "$XDG_CURRENT_DESKTOP"; then
+            continue
+        fi
+        not=$(grep -m1 '^NotShowIn=' "$f" | cut -d= -f2-)
+        if [ -n "$not" ] && printf '%s' "$not" | grep -q "$XDG_CURRENT_DESKTOP"; then
+            continue
+        fi
+        name=$(grep -m1 '^Name=' "$f" | cut -d= -f2-)
+        echo "[supervisor] autostart: ${name:-$f}"
+        if command -v gio >/dev/null 2>&1; then
+            # gio launch parses Exec per the desktop-entry spec (quoting, field
+            # codes, Terminal=) — never `sh -c` on a raw Exec string, which both
+            # mis-executes legitimately quoted values and evaluates shell
+            # metacharacters from the file.
+            setsid gio launch "$f" &
+        else
+            # Fallback without gio: exec the parsed argv, no shell evaluation.
+            exec_line=$(grep -m1 '^Exec=' "$f" | cut -d= -f2- | sed 's/ *%[a-zA-Z]//g')
+            [ -n "$exec_line" ] || continue
+            setsid sh -c 'exec "$@"' _ $exec_line &
+        fi
+        AUTOSTART_PIDS="$AUTOSTART_PIDS $!"
+    done
+}
+
 # capped exponential backoff for the Nth consecutive fast crash (echoes the seconds).
 backoff_for() {
     local fast="$1" b=1
@@ -321,6 +366,7 @@ WALL_DISABLED=0
 start_core
 start_bar
 start_wallpaper
+launch_autostart
 
 # Single supervision loop: poll both children so the trap always sees the live PIDs
 # (backgrounding the loops would hide the PIDs from the trap in a subshell copy).

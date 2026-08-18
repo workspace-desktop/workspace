@@ -38,6 +38,9 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }) {
     // Watch the FILE's directory (the file may not exist yet; editors replace via
     // rename). One debounced reload per edit burst.
     try {
+        // First run: ~/.config/theshell may not exist yet — monitoring a missing
+        // directory fails silently and hot-reload would never arm.
+        GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755);
         const dir = Gio.File.new_for_path(GLib.path_get_dirname(path));
         const monitor = dir.monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null);
         let debounce = 0;
