@@ -146,6 +146,9 @@ impl TheCore {
         // A live move/resize drag must not fight the raise/focus below (same guard a
         // workspace switch takes; set_overview also cancels, but only when it acts).
         self.cancel_pointer_grab();
+        // The user PICKED a window — a fresh map queued behind the overview
+        // must not steal focus back when the overview closes below.
+        self.pending_map_focus = None;
         if self.overview_showing() {
             self.set_overview(false, true);
         }
@@ -171,6 +174,34 @@ impl TheCore {
         }
         self.queue_redraw();
         self.refresh_pointer_focus();
+        self.refresh_windows_snapshot();
+    }
+
+    /// Raise + activate + keyboard-focus a freshly MAPPED window (GNOME's
+    /// new-window-takes-focus; see `FocusOnMap` in handlers.rs). Same treatment
+    /// as click-to-focus, same system-modal guard as `focus_window_by_id` — a
+    /// live prompt must never lose the keyboard to a window that happens to
+    /// open underneath it.
+    pub fn focus_new_window(&mut self, window: &Window) {
+        if self.modal.as_ref().is_some_and(|s| s.alive()) {
+            return;
+        }
+        if !window.alive() {
+            return;
+        }
+        self.space.raise_element(window, true);
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        for w in self.space.elements() {
+            w.set_activated(w == window);
+            if let Some(t) = w.toplevel() {
+                t.send_pending_configure();
+            }
+        }
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            let focus = window.toplevel().map(|t| t.wl_surface().clone());
+            keyboard.set_focus(self, focus, serial);
+        }
+        self.queue_redraw();
         self.refresh_windows_snapshot();
     }
 

@@ -618,7 +618,10 @@ function installHandleCss() {
             // Bar chrome discipline: widgets' buttons/dropdowns must sit flat on
             // the surface, never as stock white pill buttons — quiet by default,
             // a soft wash on hover. (Themes restyle via the same classes.)
-            '.bar-surface button { background: transparent; border: none; box-shadow: none; color: inherit; padding: 2px 6px; border-radius: 6px; min-height: 0; }' +
+            // PILL buttons (GNOME-style): every slim bar button is a capsule
+            // with real breathing room; dock icon tiles override below with a
+            // CONCENTRIC radius (outer dock radius − inset) instead.
+            '.bar-surface button { background: transparent; border: none; box-shadow: none; color: inherit; padding: 3px 9px; border-radius: 99px; min-height: 0; }' +
             '.bar-surface button:hover { background: alpha(currentColor, 0.12); }' +
             '.bar-surface button:active, .bar-surface button:checked { background: alpha(currentColor, 0.2); }' +
             '.bar-surface dropdown > button { background: alpha(currentColor, 0.08); }' +
@@ -642,12 +645,21 @@ function installHandleCss() {
             '.theshell-menu calendar label.day-number:selected { background: alpha(currentColor, 0.3); }' +
             // Notification bell: the unread badge + center rows.
             '.notif-badge { background: #e95420; color: #ffffff; border-radius: 99px; font-size: 0.7em; font-weight: 700; padding: 0 4px; margin-left: -4px; margin-top: -6px; min-width: 12px; }' +
+            // Notification center: soft-card rows with GNOME-ish air; the
+            // dismiss button stays quiet until hovered.
+            '.notif-center { padding: 2px; }' +
+            '.notif-row { background: alpha(currentColor, 0.07); border-radius: 12px; padding: 10px; }' +
+            '.notif-row button { border-radius: 99px; padding: 2px; min-width: 22px; min-height: 22px; opacity: 0.55; }' +
+            '.notif-row button:hover { opacity: 1; background: alpha(currentColor, 0.15); }' +
             '.notif-unread { font-weight: 700; }' +
             '.notif-when { font-size: 0.8em; }' +
             // Workspace pill (GNOME 45+ style): normally just the dots — the
             // capsule background fades in on hover only; the active dot is
             // elongated and lit. The pill doubles as the overview button.
-            '.ws-pill { background: transparent; border: none; border-radius: 99px; padding: 3px 7px; transition: background 150ms ease; }' +
+            // min-width keeps the pill a comfortable click target even with a
+            // SINGLE workspace (one 7px dot would otherwise leave a ~20px sliver
+            // for what doubles as the Overview button).
+            '.ws-pill { background: transparent; border: none; border-radius: 99px; padding: 4px 8px; min-width: 40px; min-height: 18px; transition: background 150ms ease; }' +
             '.ws-pill:hover { background: alpha(currentColor, 0.14); }' +
             '.ws-pill .ws-dot { min-width: 7px; min-height: 7px; padding: 0; margin: 0 1px; border-radius: 99px; background: alpha(currentColor, 0.45); transition: min-width 150ms ease, background 150ms ease; }' +
             '.ws-pill .ws-dot.active { min-width: 18px; background: currentColor; }' +

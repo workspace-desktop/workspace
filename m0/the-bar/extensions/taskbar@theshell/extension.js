@@ -45,9 +45,13 @@ export function enable(ctx) {
         display._theshellDockCssInstalled = true;
         const css = new Gtk.CssProvider();
         css.load_from_string(
-            '.taskbar-item { padding: 0; min-width: 16px; min-height: 16px; }' +
-                '.taskbar-active { border-bottom: 2px solid rgba(80,110,255,0.95); border-radius: 0; }' +
-                '.taskbar-active-v { border-left: 2px solid rgba(80,110,255,0.95); border-radius: 0; }'
+            // CONCENTRIC corners: the Garden dock capsule is radius 18 with an
+            // ~8px content inset, so tiles nested inside round at 18-8=10 —
+            // nested curves share a center instead of fighting (the generic
+            // bar-button pill radius is overridden here on purpose).
+            '.taskbar-item { padding: 4px; min-width: 16px; min-height: 16px; border-radius: 10px; }' +
+                '.taskbar-active { border-bottom: 2px solid rgba(80,110,255,0.95); }' +
+                '.taskbar-active-v { border-left: 2px solid rgba(80,110,255,0.95); }'
         );
         Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
     }

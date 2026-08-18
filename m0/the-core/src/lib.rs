@@ -16,6 +16,7 @@
 //! - [`winit`]    — the nested winit backend and render loop.
 //! - [`bus`]      — the `zbus` <-> `calloop` Shell Bus bridge.
 
+pub mod appsearch;
 pub mod authz;
 pub mod bus;
 pub mod control;

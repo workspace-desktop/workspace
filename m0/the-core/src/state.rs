@@ -290,6 +290,11 @@ pub struct TheCore {
     /// keyboard input routes to this surface and nothing else — a password/consent
     /// prompt can't be clicked through, focus-stolen, or keylogged by another client.
     pub modal: Option<WlSurface>,
+    /// A window that mapped while the OVERVIEW was showing and therefore hasn't
+    /// taken keyboard focus yet (a fresh map must not steal the picker's
+    /// keyboard). `set_overview(false)` drains it; an explicit window pick
+    /// (`focus_window_by_id`) clears it — the user's choice wins.
+    pub pending_map_focus: Option<Window>,
 
     /// A modal role requested for a namespace whose layer surface hasn't mapped yet.
     /// The control-channel `MODAL` message and the client's Wayland surface commit race
@@ -639,6 +644,7 @@ impl TheCore {
             bus_signal_tx,
             dbus_cmd_tx,
             modal: None,
+            pending_map_focus: None,
             pending_modal: None,
             pending_confirm: None,
             modal_ns: None,

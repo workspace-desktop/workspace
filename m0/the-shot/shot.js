@@ -283,9 +283,22 @@ app.connect('activate', () => {
     const css = new Gtk.CssProvider();
     css.load_from_string(`
         window.theshell-shot { background: rgba(10, 12, 16, 0.45); }
-        .shot-pill { background: rgba(24, 26, 32, 0.96); border-radius: 16px; padding: 14px; }
-        .shot-pill label { color: #e6e6ea; }
-        .shot-hint { color: rgba(230, 230, 234, 0.75); font-size: 12px; }
+        .shot-pill { background: rgba(28, 28, 34, 0.97); border-radius: 18px; padding: 14px 16px;
+                     border: 1px solid rgba(255, 255, 255, 0.09);
+                     box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45); }
+        .shot-pill label { color: #eceaf0; }
+        /* The tool's buttons were stock GTK (light grey on the dark pill —
+         * unreadable). Same dark pill-button language as the shell popovers:
+         * capsule shapes, real contrast, accent on the chosen mode/action,
+         * and disabled states that read as disabled rather than broken. */
+        .shot-pill button { background: alpha(currentColor, 0.1); color: #eceaf0; border: none;
+                            box-shadow: none; border-radius: 99px; padding: 6px 14px;
+                            min-height: 0; text-shadow: none; }
+        .shot-pill button:hover { background: alpha(currentColor, 0.18); }
+        .shot-pill button:checked, .shot-pill button.suggested-action { background: #3584e4; color: #ffffff; }
+        .shot-pill button.suggested-action:hover { background: #4a90e8; }
+        .shot-pill button:disabled { background: alpha(#eceaf0, 0.04); color: alpha(#eceaf0, 0.35); }
+        .shot-hint { color: rgba(230, 230, 234, 0.7); font-size: 12px; }
         .shot-region { border: 2px solid rgba(80, 110, 255, 0.95);
                        background: rgba(80, 110, 255, 0.15); }
     `);

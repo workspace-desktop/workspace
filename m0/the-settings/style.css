@@ -19,8 +19,24 @@ window.theshell-settings .titlebar {
   min-height: 42px;
 }
 
+/* Window controls: a soft CIRCLE at all times — not a bare square that only
+ * rounds on hover. GNOME's close button is a permanent filled circle. */
 window.theshell-settings headerbar windowcontrols button {
   color: #eceaf0;
+  background: alpha(currentColor, 0.1);
+  border-radius: 99px;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 4px;
+  margin: 0 2px;
+}
+
+window.theshell-settings headerbar windowcontrols button:hover {
+  background: alpha(currentColor, 0.2);
+}
+
+window.theshell-settings headerbar windowcontrols button:active {
+  background: alpha(currentColor, 0.3);
 }
 
 /* --- sidebar ---------------------------------------------------------------- */
@@ -48,7 +64,9 @@ window.theshell-settings headerbar windowcontrols button {
 
 .settings-nav-row image {
   margin-right: 10px;
-  opacity: 0.75;
+  /* Full-contrast icons: 0.75 washed them into the sidebar tint. */
+  opacity: 0.95;
+  color: #e4e2ea;
 }
 
 /* Keep nav labels readable even in the backdrop (unfocused) state — GTK dims

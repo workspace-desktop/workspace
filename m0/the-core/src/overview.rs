@@ -445,6 +445,14 @@ impl TheCore {
             Some(self.start_time.elapsed())
         };
         self.shared.set_overview(self.overview_stage());
+        // Leaving: a window that mapped BEHIND the overview (app-grid launch)
+        // now takes the focus it was owed — unless the leave came from an
+        // explicit window pick, which already cleared this.
+        if !show {
+            if let Some(win) = self.pending_map_focus.take() {
+                self.focus_new_window(&win);
+            }
+        }
         // Window hover focus is suppressed while the overview owns the scene
         // (pointer_surface_under); re-evaluate the pointer either way so a stationary
         // cursor's focus matches the new mode.
@@ -518,6 +526,17 @@ impl TheCore {
     pub fn overview_activate_selection(&mut self) {
         let matches = self.overview_match_windows();
         if matches.is_empty() {
+            // GNOME parity: no open window matches the query — Enter launches
+            // the best-matching APPLICATION instead ("terminal⏎" starts one).
+            // The new window takes keyboard focus when it maps (focus-on-map),
+            // right after the overview we're leaving here has gone.
+            let q = self.overview.search.trim().to_string();
+            if q.chars().count() >= 2 {
+                if let Some(app) = crate::appsearch::best_match(&q) {
+                    crate::appsearch::launch(&app, self.socket_name.as_os_str());
+                    self.set_overview(false, true);
+                }
+            }
             return;
         }
         let idx = self.overview.search_sel.min(matches.len() - 1);

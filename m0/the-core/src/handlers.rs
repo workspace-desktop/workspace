@@ -119,6 +119,7 @@ impl CompositorHandler for TheCore {
         // O(windows) snapshot rebuilds, nor storm FocusChanged while a popup grab
         // holds keyboard focus.
         let mut toplevel_committed = false;
+        let mut newly_mapped: Option<Window> = None;
 
         if !is_sync_subsurface(surface) {
             // Walk up to the root surface and let its window update its state.
@@ -133,6 +134,20 @@ impl CompositorHandler for TheCore {
             {
                 window.on_commit();
                 toplevel_committed = true;
+                // First buffer = the window just became visible: hand it the
+                // keyboard (GNOME's new-window focus; see FocusOnMap).
+                if window
+                    .user_data()
+                    .get::<FocusOnMap>()
+                    .is_some_and(|f| f.0.get())
+                    && smithay::backend::renderer::utils::with_renderer_surface_state(
+                        &root,
+                        |s| s.buffer().is_some(),
+                    )
+                    .unwrap_or(false)
+                {
+                    newly_mapped = Some(window.clone());
+                }
             } else if self.workspaces.iter().any(|ws| {
                 ws.stashed
                     .iter()
@@ -154,6 +169,20 @@ impl CompositorHandler for TheCore {
         // (diff-guarded — no bus traffic unless something actually changed).
         if toplevel_committed {
             self.refresh_windows_snapshot();
+        }
+
+        if let Some(win) = newly_mapped {
+            if let Some(f) = win.user_data().get::<FocusOnMap>() {
+                f.0.set(false); // one shot — later commits are ordinary
+            }
+            if self.overview_showing() {
+                // A window mapping BEHIND the overview/app-grid must not steal
+                // the keyboard from the picker; it gets focused when the
+                // overview closes (set_overview drains this).
+                self.pending_map_focus = Some(win);
+            } else {
+                self.focus_new_window(&win);
+            }
         }
 
         // A client committed new content => damage to paint. On-demand redraw:
@@ -232,6 +261,10 @@ delegate_dmabuf!(TheCore);
 // Xdg shell (application windows)
 //
 
+/// Per-window marker: focus this window when its FIRST buffer maps (GNOME's
+/// new-window-takes-focus). Consumed (set false) by the commit handler.
+pub struct FocusOnMap(pub std::cell::Cell<bool>);
+
 impl XdgShellHandler for TheCore {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.xdg_shell_state
@@ -239,6 +272,13 @@ impl XdgShellHandler for TheCore {
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         let window = Window::new_wayland_window(surface);
+        // GNOME semantics: a freshly opened window takes keyboard focus — but
+        // only once it actually MAPS (first buffer), not here pre-commit where
+        // a wl_keyboard.enter would land on an unmapped surface. The commit
+        // handler consumes this marker.
+        window
+            .user_data()
+            .insert_if_missing(|| FocusOnMap(std::cell::Cell::new(true)));
         // Place the new window inside the area not claimed by exclusive layer
         // surfaces (the bar), and advertise that area as its bounds, so it does
         // not overlap the bar (acceptance criterion 3). The Floating layout's
