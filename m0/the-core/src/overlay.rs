@@ -438,6 +438,9 @@ pub fn chrome_elements(
     let progress = state
         .drag_preview_since
         .map(|since| {
+            if state.reduced_animations {
+                return 1.0; // pill appears settled — no per-frame composite burst
+            }
             let elapsed = state.start_time.elapsed().saturating_sub(since);
             (elapsed.as_secs_f32() / ANIM_DURATION.as_secs_f32()).min(1.0)
         })

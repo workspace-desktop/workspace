@@ -181,12 +181,50 @@ fn rightmost_output_edge(outputs: &[(i32, i32)]) -> i32 {
 /// Returns once registered; [`crate::run`] drives the loop. Errors that mean the backend
 /// genuinely can't run (no seat, can't watch udev) propagate; a single bad GPU/output is
 /// logged and skipped, never fatal.
+/// The kernel driver name behind the first DRM card (`/sys/class/drm/card*/device/driver`),
+/// used only to recognize virtual GPUs for the reduced-animations policy.
+fn primary_drm_driver() -> Option<String> {
+    for entry in std::fs::read_dir("/sys/class/drm").ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("card") || name.contains('-') {
+            continue;
+        }
+        if let Ok(link) = std::fs::read_link(entry.path().join("device/driver")) {
+            if let Some(driver) = link.file_name() {
+                return Some(driver.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
 pub fn init_udev(
     event_loop: &mut EventLoop<'static, CalloopData>,
     data: &mut CalloopData,
 ) -> Result<(), Box<dyn std::error::Error>> {
     data.state.perf.backend = "drm";
     data.state.arm_hud_timer();
+    // GNOME-style reduced animations on virtual / software-rendered GPUs:
+    // every animation frame is a full llvmpipe composite on the calloop
+    // thread, which starves input (slow-motion cursor). Explicit env wins.
+    if std::env::var("THESHELL_REDUCED_ANIMATIONS").is_err() {
+        if let Some(driver) = primary_drm_driver() {
+            let virtual_gpu = matches!(
+                driver.as_str(),
+                "vmwgfx" | "virtio_gpu" | "virtio-gpu" | "vboxvideo" | "bochs-drm" | "bochs"
+                    | "cirrus" | "qxl"
+            );
+            if virtual_gpu {
+                tracing::info!(%driver, "udev: virtual GPU — reducing animations");
+                data.state.reduced_animations = true;
+            }
+        }
+    }
+    data.state
+        .shared
+        .set_reduced_animations(data.state.reduced_animations);
     let (session, session_notifier) = LibSeatSession::new()?;
     let seat_name = session.seat();
     tracing::info!(seat = %seat_name, "udev: acquired libseat session");

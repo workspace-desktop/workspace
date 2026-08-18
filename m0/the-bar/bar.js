@@ -157,6 +157,23 @@ function applyBarRadius(widget, radius) {
     widget.add_css_class(`bar-radius-${r}`);
 }
 
+// GNOME-style reduced animations (Core1.ReducedAnimations — true on virtual/
+// software GPUs where every animation frame is a full software composite).
+// One synchronous read at startup: the supervisor starts us after the Core's
+// bus is up, and a missing/old Core just keeps animations on.
+const REDUCED_ANIMS = (() => {
+    try {
+        const r = Gio.DBus.session.call_sync(
+            'org.theshell.Core', '/org/theshell/Core',
+            'org.freedesktop.DBus.Properties', 'Get',
+            new GLib.Variant('(ss)', ['org.theshell.Core1', 'ReducedAnimations']),
+            null, Gio.DBusCallFlags.NONE, 1000, null);
+        return r.deep_unpack()[0].deep_unpack() === true;
+    } catch (e) {
+        return false;
+    }
+})();
+
 // Bars that already played their login slide-in (per id, this process run) —
 // live reconcile rebuilds must not replay it.
 const _slidIn = new Set();
@@ -277,7 +294,7 @@ function buildBar(cfg0) {
         // reflow during the slide — the bar just glides into its reserved band.
         // (Layer-shell margins may be negative: that's what puts it offscreen.)
         let _slideTick = 0; // live while the login slide runs; a config edit cancels it
-        if (!_slidIn.has(barCfg.id)) {
+        if (!_slidIn.has(barCfg.id) && !REDUCED_ANIMS) {
             _slidIn.add(barCfg.id);
             const EDGE = {
                 top: LayerShell.Edge.TOP,

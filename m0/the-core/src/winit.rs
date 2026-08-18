@@ -30,6 +30,11 @@ pub fn init_winit(
     let state = &mut data.state;
     state.perf.backend = "winit";
     state.arm_hud_timer();
+    // Nested runs on the host GPU (no auto-detection here), but the env
+    // override must still reach clients via Core1.ReducedAnimations.
+    state
+        .shared
+        .set_reduced_animations(state.reduced_animations);
 
     // Nested window size: `THESHELL_WINIT_SIZE=WxH` (logical px) overrides the
     // 1280x800 default, so the shell can be exercised at real monitor resolutions

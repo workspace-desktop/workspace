@@ -347,6 +347,9 @@ impl TheCore {
 
     /// Enter (`true`) or leave (`false`) the WINDOW_PICKER stage.
     pub fn set_overview(&mut self, show: bool, animate: bool) {
+        // Reduced animations (virtual/software GPU): every zoom frame is a
+        // full software composite — jump between stages instead.
+        let animate = animate && !self.reduced_animations;
         if show == self.overview.showing {
             return;
         }

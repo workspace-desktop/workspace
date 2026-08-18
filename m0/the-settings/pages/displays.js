@@ -21,12 +21,12 @@ function buildPanel(ctx) {
         spacing: 12,
         margin_top: 28,
         margin_bottom: 36,
-        margin_start: 40,
-        margin_end: 40,
+        margin_start: 24,
+        margin_end: 24,
         halign: Gtk.Align.CENTER,
         hexpand: true,
     });
-    box.set_size_request(620, -1);
+    box.set_size_request(380, -1);
     const title = new Gtk.Label({ label: 'Displays', xalign: 0 });
     title.add_css_class('settings-page-title');
     box.append(title);

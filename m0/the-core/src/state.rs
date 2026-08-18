@@ -209,6 +209,11 @@ pub struct TheCore {
     pub hidden_dashes: Vec<(Output, WlrDesktopLayerSurface)>,
     /// Frame-timing diagnostics (Diagnostics1 + the perf HUD).
     pub perf: crate::perf::PerfStats,
+    /// GNOME-style reduced animations: set on virtual/software GPUs (vmwgfx,
+    /// virtio, …) where every animation frame is a full software composite
+    /// that starves input. Stage changes jump, fades run very short. Override
+    /// with THESHELL_REDUCED_ANIMATIONS=1/0.
+    pub reduced_animations: bool,
     /// Hot-corner hysteresis: true while the pointer sits in the top-left
     /// trigger zone, so one shove toggles the overview exactly once and the
     /// pointer must leave the (larger) re-arm zone before it can fire again.
@@ -555,6 +560,8 @@ impl TheCore {
             grid_children: Vec::new(),
             hidden_dashes: Vec::new(),
             perf: crate::perf::PerfStats::new(),
+            reduced_animations: std::env::var("THESHELL_REDUCED_ANIMATIONS")
+                .is_ok_and(|v| v == "1"),
             hot_corner_inside: false,
             overview_scroll_accum: 0.0,
             dead_layer_surfaces: std::collections::HashSet::new(),
@@ -2120,7 +2127,7 @@ impl TheCore {
         }
         self.shutdown_fade_started = Some(self.start_time.elapsed());
         let timer = smithay::reexports::calloop::timer::Timer::from_duration(
-            Self::SHUTDOWN_FADE * 2,
+            self.shutdown_fade() * 2,
         );
         if let Err(e) = self.loop_handle.insert_source(timer, |_, _, data| {
             data.state.finish_shutdown();
@@ -2138,6 +2145,24 @@ impl TheCore {
     const SPLASH_FADE: std::time::Duration = std::time::Duration::from_millis(420);
     const SPLASH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+    /// The exit-fade duration under the current animation policy: very short
+    /// (but still a visible confirmation) when animations are reduced.
+    fn shutdown_fade(&self) -> std::time::Duration {
+        if self.reduced_animations {
+            std::time::Duration::from_millis(100)
+        } else {
+            Self::SHUTDOWN_FADE
+        }
+    }
+
+    fn splash_fade(&self) -> std::time::Duration {
+        if self.reduced_animations {
+            std::time::Duration::from_millis(120)
+        } else {
+            Self::SPLASH_FADE
+        }
+    }
+
     fn finish_shutdown(&mut self) {
         if !self.shutdown_requested {
             self.shutdown_requested = true;
@@ -2150,7 +2175,7 @@ impl TheCore {
     pub fn shutdown_fade_alpha(&mut self) -> Option<f32> {
         let started = self.shutdown_fade_started?;
         let t = (self.start_time.elapsed().saturating_sub(started)).as_secs_f32()
-            / Self::SHUTDOWN_FADE.as_secs_f32();
+            / self.shutdown_fade().as_secs_f32();
         if t >= 1.0 {
             self.finish_shutdown();
             return Some(1.0);
@@ -2185,7 +2210,7 @@ impl TheCore {
             // Quick fade-in (300ms) then steady.
             None => Some(self.boot_splash_fade_in_alpha()),
             Some((at, from)) => {
-                let t = now.saturating_sub(at).as_secs_f32() / Self::SPLASH_FADE.as_secs_f32();
+                let t = now.saturating_sub(at).as_secs_f32() / self.splash_fade().as_secs_f32();
                 if t >= 1.0 {
                     None
                 } else {
@@ -2200,12 +2225,12 @@ impl TheCore {
         // Only while the fade is actually progressing — once complete the loop
         // is stopping and extra queued frames are waste.
         if let Some(started) = self.shutdown_fade_started {
-            return self.start_time.elapsed().saturating_sub(started) < Self::SHUTDOWN_FADE;
+            return self.start_time.elapsed().saturating_sub(started) < self.shutdown_fade();
         }
         match self.boot_splash_dismissed {
             // Fade-in phase.
             None => self.start_time.elapsed().as_secs_f32() < 0.35,
-            Some((at, _)) => self.start_time.elapsed().saturating_sub(at) < Self::SPLASH_FADE,
+            Some((at, _)) => self.start_time.elapsed().saturating_sub(at) < self.splash_fade(),
         }
     }
 

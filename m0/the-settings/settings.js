@@ -113,11 +113,23 @@ app.connect('activate', () => {
         win.present();
         return;
     }
+    // Default size clamped to the (logical) monitor: at 150% scale a small
+    // screen has less logical space than our old 1040×700 default assumed.
+    let defW = 1040;
+    let defH = 700;
+    try {
+        const mon = Gdk.Display.get_default()?.get_monitors()?.get_item(0);
+        const geo = mon?.get_geometry?.();
+        if (geo?.width > 0) {
+            defW = Math.min(defW, Math.max(560, geo.width - 80));
+            defH = Math.min(defH, Math.max(420, geo.height - 80));
+        }
+    } catch (e) { /* no monitor info: keep defaults */ }
     win = new Gtk.ApplicationWindow({
         application: app,
         title: 'Settings',
-        default_width: 1040,
-        default_height: 700,
+        default_width: defW,
+        default_height: defH,
     });
     win.add_css_class('theshell-settings');
     // Closing destroys the window (GTK default). Normally the app quits with
@@ -159,7 +171,7 @@ app.connect('activate', () => {
     // --- sidebar: search + grouped nav ---
     const sidebar = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
     sidebar.add_css_class('settings-sidebar');
-    sidebar.set_size_request(230, -1);
+    sidebar.set_size_request(200, -1);
 
     const search = new Gtk.SearchEntry({ placeholder_text: 'Search settings' });
     search.add_css_class('settings-search');
@@ -264,6 +276,7 @@ app.connect('activate', () => {
         }
     });
     nav.connect('row-selected', (_l, row) => {
+        if (isNarrow) sidebarRevealer.set_reveal_child(false);
         if (row) ensurePage(row._page);
     });
 
@@ -272,10 +285,56 @@ app.connect('activate', () => {
     navScroll.set_child(nav);
     sidebar.append(navScroll);
 
+    // Adaptive layout, GNOME-style: below ~660 logical px the sidebar
+    // collapses behind a hamburger (small screens at 150% scale have less
+    // logical width than the two-pane layout needs). Picking a page while
+    // collapsed re-hides the sidebar.
+    const sidebarRevealer = new Gtk.Revealer({
+        transition_type: Gtk.RevealerTransitionType.SLIDE_RIGHT,
+        reveal_child: true,
+        child: sidebar,
+    });
+    const hamburger = new Gtk.Button({ icon_name: 'open-menu-symbolic', halign: Gtk.Align.START });
+    hamburger.add_css_class('flat');
+    hamburger.set_tooltip_text('Pages');
+    const narrowBar = new Gtk.Box({ visible: false });
+    narrowBar.append(hamburger);
+    const contentCol = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, hexpand: true });
+    contentCol.append(narrowBar);
+    contentCol.append(stack);
+
+    let isNarrow = false;
+    hamburger.connect('clicked', () =>
+        sidebarRevealer.set_reveal_child(!sidebarRevealer.get_reveal_child()));
+    const updateAdaptive = (w) => {
+        const narrow = w > 0 && w < 660;
+        if (narrow === isNarrow) return;
+        isNarrow = narrow;
+        narrowBar.set_visible(narrow);
+        sidebarRevealer.set_reveal_child(!narrow);
+    };
+    // Breakpoint on the MONITOR's logical width, not the window's: GTK never
+    // lets the window shrink below its natural minimum, so the window width
+    // alone can never fall under the breakpoint (chicken and egg). Frame-tick
+    // watch (GdkSurface::layout proved unreliable under the nested
+    // compositor); runs only while frames are drawn.
+    win.add_tick_callback(() => {
+        let w = 0;
+        try {
+            const surface = win.get_surface();
+            const mon = surface
+                ? Gdk.Display.get_default()?.get_monitor_at_surface?.(surface)
+                : null;
+            w = mon?.get_geometry?.()?.width || 0;
+        } catch (e) { /* not mapped yet */ }
+        updateAdaptive(w || win.get_width());
+        return GLib.SOURCE_CONTINUE;
+    });
+
     const split = new Gtk.Box({ spacing: 0 });
-    split.append(sidebar);
+    split.append(sidebarRevealer);
     split.append(new Gtk.Separator({ orientation: Gtk.Orientation.VERTICAL }));
-    split.append(stack);
+    split.append(contentCol);
     win.set_child(split);
 
     // Page routing (`run-settings.sh sound`, gnome-control-center style) —
