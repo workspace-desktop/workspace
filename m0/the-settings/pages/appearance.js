@@ -8,7 +8,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 import {
-    page, group, row, comboRow, dim, readFile, readConfig, writeConfigPatch, ROOT,
+    page, group, row, comboRow, switchRow, dim, readFile, readConfig, writeConfigPatch, ROOT,
 } from '../lib/widgets.js';
 
 const THEME_TARGET =
@@ -217,6 +217,26 @@ function build(ctx) {
     box.append(g);
     syncPreview();
 
+    // --- Desktop icons ---
+    // wallpaper.desktop = { icons, stacks }. Stacks depend on icons: the switch
+    // greys out rather than hiding, and the STORED stacks value survives an
+    // icons off/on cycle (the daemon's resolver ignores stacks without icons),
+    // so toggling icons back restores the user's stacks choice.
+    const desk = () => {
+        const d = wp().desktop;
+        return d && typeof d === 'object' ? d : {};
+    };
+    const patchDesktop = (patch) => patchWp({ desktop: { ...desk(), ...patch } });
+    const stacksR = switchRow('Use Stacks', 'macOS-style: group loose files into stacks by kind',
+        desk().stacks === true, (on) => patchDesktop({ stacks: on }));
+    const iconsR = switchRow('Show desktop icons', 'The contents of ~/Desktop, on the wallpaper',
+        desk().icons === true, (on) => {
+            patchDesktop({ icons: on });
+            stacksR._switch.set_sensitive(on);
+        });
+    stacksR._switch.set_sensitive(desk().icons === true);
+    box.append(group('Desktop', [iconsR, stacksR]));
+
     box.append(dim('Per-monitor and per-workspace wallpapers are supported in config.json (see CONFIG.md); UI for them is planned.'));
     return widget;
 }
@@ -226,11 +246,12 @@ export default {
     title: 'Appearance',
     icon: 'applications-graphics-symbolic',
     group: 'Display & Shell',
-    keywords: ['theme', 'style', 'wallpaper', 'background', 'color', 'dark', 'css'],
+    keywords: ['theme', 'style', 'wallpaper', 'background', 'color', 'dark', 'css', 'desktop', 'icons', 'stacks'],
     sections: [
         { title: "Theme", keywords: ["style", "dark", "css"] },
         { title: "Wallpaper", keywords: ["background", "image"] },
         { title: "Wallpaper scaling", keywords: ["zoom", "fit", "stretch", "tile"] },
+        { title: "Desktop icons", keywords: ["desktop", "icons", "stacks", "files"] },
     ],
     build,
 };

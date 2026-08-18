@@ -220,6 +220,26 @@ Set `"source": "folder"` to draw from a directory of images instead of a fixed f
 - Folder mode applies to every monitor; the per-output `outputs.<connector>` overrides only
   apply in the single-image (`source: "image"`) mode.
 
+### Desktop icons (and Stacks)
+
+```jsonc
+"wallpaper": {
+  "desktop": {
+    "icons": true,   // show the contents of ~/Desktop on the wallpaper (default false)
+    "stacks": false  // macOS-style: group loose files into stacks by kind (needs icons)
+  }
+}
+```
+
+- Icons render on the PRIMARY monitor's wallpaper surface: double-click opens a file
+  (`.desktop` launchers show their app identity and launch the app), right-click offers
+  Open / Move to Trash, and the grid live-updates as the folder changes. `~/Desktop`
+  is created on first enable if the system doesn't have one.
+- `stacks` groups loose files by kind (Images, Documents, Videos, Music, Archives, …);
+  folders stay individual, a single-file "stack" renders as the plain file, and clicking
+  a stack opens its contents in a grid. `stacks` without `icons` is ignored — the
+  Settings app greys the toggle out accordingly (Appearance → Desktop).
+
 ## Workspaces (`workspaces.json`)
 
 `~/.config/theshell/workspaces.json` (override: `$THESHELL_WORKSPACES`) stores the
