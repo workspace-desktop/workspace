@@ -140,9 +140,10 @@ function build(ctx) {
         return w && typeof w === 'object' ? w : {};
     };
     const patchWp = (patch) => {
-        if (!writeConfigPatch({ wallpaper: { ...wp(), ...patch } }))
-            ctx.oops('Writing config.json failed — check permissions/disk.');
+        const ok = writeConfigPatch({ wallpaper: { ...wp(), ...patch } });
+        if (!ok) ctx.oops('Writing config.json failed — check permissions/disk.');
         syncPreview();
+        return ok;
     };
 
     const preview = new Gtk.Picture({ content_fit: Gtk.ContentFit.COVER });
@@ -231,8 +232,10 @@ function build(ctx) {
         desk().stacks === true, (on) => patchDesktop({ stacks: on }));
     const iconsR = switchRow('Show desktop icons', 'The contents of ~/Desktop, on the wallpaper',
         desk().icons === true, (on) => {
-            patchDesktop({ icons: on });
-            stacksR._switch.set_sensitive(on);
+            // Only follow through on a LANDED write — a failed one already
+            // showed the oops, and greying/un-greying stacks would lie about
+            // the persisted state.
+            if (patchDesktop({ icons: on })) stacksR._switch.set_sensitive(on);
         });
     stacksR._switch.set_sensitive(desk().icons === true);
     box.append(group('Desktop', [iconsR, stacksR]));

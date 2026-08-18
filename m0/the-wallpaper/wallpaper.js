@@ -23,7 +23,7 @@ import cairo from 'cairo';
 import system from 'system';
 
 import { attachDesktopMenu } from './desktop-menu.js';
-import { attachDesktopIcons } from './desktop-icons.js';
+import { attachDesktopIcons, closeDesktopPopovers } from './desktop-icons.js';
 
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
 const SETTINGS_PATH = GLib.build_filenamev([SELF_DIR, 'settings.js']);
@@ -438,15 +438,47 @@ function buildAll() {
         safeBuildOne(wp, theme, mode, null, 'default', activeWs, true);
         return;
     }
+    // Desktop icons live on the PRIMARY monitor only: every window shows the
+    // same folder, and duplicating the grid per output doubles every launch
+    // target for no benefit (per-output placement is future work). Primary =
+    // the Core's configured Outputs1 flag — GDK's enumeration order does NOT
+    // track it — falling back to the first monitor when unset/unreachable.
+    // (A primary change alone doesn't touch the wallpaper config, so it lands
+    // on the next wallpaper restart — acceptable for a rare operation.)
+    const primary = primaryConnector();
+    let primaryIdx = 0;
+    if (primary) {
+        for (let i = 0; i < count; i++) {
+            if (monitors.get_item(i).get_connector() === primary) {
+                primaryIdx = i;
+                break;
+            }
+        }
+    }
     for (let i = 0; i < count; i++) {
         const monitor = monitors.get_item(i);
         const connector = monitor.get_connector() || `monitor-${i}`;
-        // Desktop icons live on the FIRST monitor only: every window shows the
-        // same folder, and duplicating the grid per output doubles every launch
-        // target for no benefit (per-output placement is future work).
-        safeBuildOne(wp, theme, mode, monitor, connector, activeWs, i === 0);
+        safeBuildOne(wp, theme, mode, monitor, connector, activeWs, i === primaryIdx);
     }
     log(`the-wallpaper: ${count} monitor(s), theme=${theme}, mode=${mode}, workspace=${activeWs}`);
+}
+
+// The Core's configured primary output connector (Outputs1.GetState →
+// outputs[].primary), or null (no primary set / old core / nested test bus) —
+// the caller falls back to the first monitor. One synchronous read per build.
+function primaryConnector() {
+    try {
+        const r = Gio.DBus.session.call_sync(
+            'org.theshell.Core', '/org/theshell/Outputs',
+            'org.theshell.Outputs1', 'GetState', null, null,
+            Gio.DBusCallFlags.NONE, 1000, null);
+        const st = JSON.parse(r.deep_unpack()[0]);
+        const outs = Array.isArray(st.outputs) ? st.outputs : [];
+        const p = outs.find((o) => o && o.primary === true);
+        return p && typeof p.name === 'string' ? p.name : null;
+    } catch (e) {
+        return null;
+    }
 }
 
 // Build one output, isolating failures so a single bad monitor/config can't abort the rest.
@@ -593,7 +625,10 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary) {
         curContent = next; // null → the base color shows through
         // The image just landed on top of everything — Overlay has no raise
         // API, so re-adding the icons layer is how it stays above the content.
+        // An open icon popover must not ride through the unparent (criticals);
+        // a workspace switch closing a context menu is expected UX anyway.
         if (iconsWidget) {
+            closeDesktopPopovers();
             overlay.remove_overlay(iconsWidget);
             overlay.add_overlay(iconsWidget);
         }

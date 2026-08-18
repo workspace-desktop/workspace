@@ -14,6 +14,12 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Pango from 'gi://Pango';
 
+// The launcher's Core-safe spawn: Exec spawned directly with the layer-shell
+// LD_PRELOAD shim stripped, so opened apps land on the CORE's display instead
+// of being handed to the host session by DBus activation (and GTK2/3/Qt apps
+// don't crash under the GTK4 shim).
+import { spawnOnCore } from '../the-launcher/apps.js';
+
 // Category → the kinds macOS groups by. Order = display order of the stacks.
 const STACK_ORDER = ['Folders', 'Images', 'Documents', 'Videos', 'Music', 'Archives', 'Apps', 'Other'];
 const KIND_EXTS = {
@@ -50,8 +56,9 @@ export function desktopDir() {
 function listDesktop(dir) {
     const out = [];
     try {
+        const myUid = new Gio.Credentials().get_unix_user();
         const en = Gio.File.new_for_path(dir).enumerate_children(
-            'standard::name,standard::display-name,standard::type,standard::icon,standard::is-hidden',
+            'standard::name,standard::display-name,standard::type,standard::icon,standard::is-hidden,unix::uid,unix::mode',
             Gio.FileQueryInfoFlags.NONE, null);
         let info;
         while ((info = en.next_file(null)) !== null) {
@@ -70,8 +77,18 @@ function listDesktop(dir) {
                 appInfo: null,
             };
             if (name.endsWith('.desktop')) {
+                // TRUST GATE (mirrors GNOME's launcher semantics and the shell's
+                // extension gate): a .desktop file only gets launcher treatment —
+                // the app's name/icon, double-click EXECUTES Exec — when it is
+                // OUR file, executable, and not group/world-writable. A freshly
+                // downloaded launcher fails the executable bit and renders as the
+                // plain file it is, instead of executing attacker-chosen commands
+                // behind an attacker-chosen icon.
+                const uid = info.get_attribute_uint32('unix::uid');
+                const fmode = info.get_attribute_uint32('unix::mode');
+                const trusted = uid === myUid && (fmode & 0o100) !== 0 && (fmode & 0o022) === 0;
                 // new_from_filename returns null for unparseable files (no throw).
-                const app = Gio.DesktopAppInfo.new_from_filename(path);
+                const app = trusted ? Gio.DesktopAppInfo.new_from_filename(path) : null;
                 if (app) {
                     entry.appInfo = app;
                     entry.label = app.get_display_name() || entry.label;
@@ -92,13 +109,55 @@ function listDesktop(dir) {
 function launchEntry(entry) {
     try {
         if (entry.appInfo) {
-            entry.appInfo.launch([], null);
+            spawnOnCore(entry.appInfo);
             return;
         }
-        Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(entry.path).get_uri(), null);
+        // Resolve the default handler ourselves and spawn its Exec with the
+        // file — launch_default_for_uri would inherit our LD_PRELOAD and can
+        // DBus-activate the handler on the HOST session (see spawnOnCore).
+        const info = Gio.File.new_for_path(entry.path)
+            .query_info('standard::content-type', Gio.FileQueryInfoFlags.NONE, null);
+        const handler = Gio.AppInfo.get_default_for_type(info.get_content_type(), false);
+        if (handler) {
+            spawnOnCore(handler, [entry.path]);
+        } else {
+            // No registered handler — the GIO fallback beats refusing to open.
+            Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(entry.path).get_uri(), null);
+        }
     } catch (e) {
         logError(e, `the-wallpaper: could not open ${entry.path}`);
     }
+}
+
+// Every currently-OPEN icon popover (context menus, stack grids), so the
+// wallpaper can pop them all down before re-parenting the icons layer — a
+// workspace-swap re-raise unrealizes the subtree, and an open popover riding
+// through that produces GTK criticals.
+const _openPopovers = new Set();
+export function closeDesktopPopovers() {
+    for (const pop of [..._openPopovers]) {
+        try { pop.popdown(); } catch (e) { /* already gone */ }
+    }
+    _openPopovers.clear();
+}
+
+// One popover per owner widget, created lazily and kept parented until the
+// owner is destroyed (rapid clicks re-use it instead of stacking grab-fighting
+// copies; no deferred unparent that could outlive the tile).
+function ensurePopover(owner, build) {
+    if (!owner._pop) {
+        const pop = build();
+        pop.set_parent(owner);
+        pop.connect('closed', () => _openPopovers.delete(pop));
+        owner.connect('destroy', () => {
+            _openPopovers.delete(pop);
+            pop.unparent();
+            owner._pop = null;
+        });
+        owner._pop = pop;
+    }
+    _openPopovers.add(owner._pop);
+    return owner._pop;
 }
 
 // Icon-grid label + hover CSS. White text with a soft dark shadow reads on any
@@ -161,32 +220,29 @@ function makeTile(entry, { onTrash }) {
     const menu = new Gtk.GestureClick({ button: Gdk.BUTTON_SECONDARY });
     menu.connect('pressed', (g, _n, x, y) => {
         g.set_state(Gtk.EventSequenceState.CLAIMED);
-        const pop = new Gtk.Popover({ has_arrow: false });
-        pop.set_parent(box);
-        pop.set_pointing_to(new Gdk.Rectangle({ x, y, width: 1, height: 1 }));
-        const list = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
-        const item = (text, cb) => {
-            const b = new Gtk.Button({ label: text });
-            b.add_css_class('flat');
-            b.get_first_child()?.set_halign?.(Gtk.Align.START);
-            b.connect('clicked', () => { pop.popdown(); cb(); });
-            list.append(b);
-        };
-        item(entry.isDir ? 'Open Folder' : 'Open', () => launchEntry(entry));
-        item('Move to Trash', () => {
-            try {
-                Gio.File.new_for_path(entry.path).trash(null);
-            } catch (e) {
-                logError(e, `the-wallpaper: could not trash ${entry.path}`);
-            }
-            onTrash?.();
+        const pop = ensurePopover(box, () => {
+            const p = new Gtk.Popover({ has_arrow: false });
+            const list = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
+            const item = (text, cb) => {
+                const b = new Gtk.Button({ label: text });
+                b.add_css_class('flat');
+                b.get_first_child()?.set_halign?.(Gtk.Align.START);
+                b.connect('clicked', () => { p.popdown(); cb(); });
+                list.append(b);
+            };
+            item(entry.isDir ? 'Open Folder' : 'Open', () => launchEntry(entry));
+            item('Move to Trash', () => {
+                try {
+                    Gio.File.new_for_path(entry.path).trash(null);
+                } catch (e) {
+                    logError(e, `the-wallpaper: could not trash ${entry.path}`);
+                }
+                onTrash?.();
+            });
+            p.set_child(list);
+            return p;
         });
-        pop.set_child(list);
-        // Popover teardown: unparent once closed, or rebuilds leak a widget per menu.
-        pop.connect('closed', () => GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-            pop.unparent();
-            return GLib.SOURCE_REMOVE;
-        }));
+        pop.set_pointing_to(new Gdk.Rectangle({ x, y, width: 1, height: 1 }));
         pop.popup();
     });
     box.add_controller(menu);
@@ -234,28 +290,29 @@ function makeStackTile(kind, entries, tileOpts) {
     const click = new Gtk.GestureClick({ button: Gdk.BUTTON_PRIMARY });
     click.connect('pressed', (g) => {
         g.set_state(Gtk.EventSequenceState.CLAIMED);
-        const pop = new Gtk.Popover({ has_arrow: true });
-        pop.add_css_class('desktop-stack');
-        pop.set_parent(box);
-        const flow = new Gtk.FlowBox({
-            selection_mode: Gtk.SelectionMode.NONE,
-            max_children_per_line: 4,
-            column_spacing: 4,
-            row_spacing: 4,
+        // entries are a rebuild-time snapshot, so the cached popover's content
+        // stays valid for this tile's lifetime (a folder change rebuilds the
+        // whole grid, tiles included).
+        const pop = ensurePopover(box, () => {
+            const p = new Gtk.Popover({ has_arrow: true });
+            p.add_css_class('desktop-stack');
+            const flow = new Gtk.FlowBox({
+                selection_mode: Gtk.SelectionMode.NONE,
+                max_children_per_line: 4,
+                column_spacing: 4,
+                row_spacing: 4,
+            });
+            for (const e of entries) flow.append(makeTile(e, tileOpts));
+            const scroll = new Gtk.ScrolledWindow({
+                hscrollbar_policy: Gtk.PolicyType.NEVER,
+                max_content_height: 420,
+                propagate_natural_height: true,
+                propagate_natural_width: true,
+            });
+            scroll.set_child(flow);
+            p.set_child(scroll);
+            return p;
         });
-        for (const e of entries) flow.append(makeTile(e, tileOpts));
-        const scroll = new Gtk.ScrolledWindow({
-            hscrollbar_policy: Gtk.PolicyType.NEVER,
-            max_content_height: 420,
-            propagate_natural_height: true,
-            propagate_natural_width: true,
-        });
-        scroll.set_child(flow);
-        pop.set_child(scroll);
-        pop.connect('closed', () => GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-            pop.unparent();
-            return GLib.SOURCE_REMOVE;
-        }));
         pop.popup();
     });
     box.add_controller(click);
@@ -293,6 +350,9 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
 
     let rebuildQueued = 0;
     const rebuild = () => {
+        // Tiles about to be removed may own an OPEN popover (menu, stack grid)
+        // — pop them down first so the removal doesn't yank a live grab.
+        closeDesktopPopovers();
         let child = flow.get_first_child();
         while (child) {
             const next = child.get_next_sibling();
@@ -334,17 +394,25 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
     };
 
     let monitor = null;
+    let monitorHandler = 0;
     try {
         monitor = Gio.File.new_for_path(dir).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null);
-        monitor.connect('changed', () => queueRebuild());
+        monitorHandler = monitor.connect('changed', () => queueRebuild());
     } catch (e) {
         logError(e, 'the-wallpaper: could not watch the Desktop folder (icons will not live-update)');
     }
     flow.connect('destroy', () => {
         if (rebuildQueued) GLib.source_remove(rebuildQueued);
         rebuildQueued = 0;
-        if (monitor) monitor.cancel();
+        if (monitor) {
+            // Disconnect BEFORE cancel: the handler closure holds the flow, and
+            // a cancelled-but-connected monitor would keep both alive until the
+            // GObject finalizes.
+            if (monitorHandler) monitor.disconnect(monitorHandler);
+            monitor.cancel();
+        }
         monitor = null;
+        monitorHandler = 0;
     });
 
     rebuild();
