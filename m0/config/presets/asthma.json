@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "name": "Asthma",
+  "description": "The KDE Plasma layout: everything in one bottom panel \u2014 launcher, workspace pager, your pinned and running apps expanding across the middle, then tray and clock on the right.",
+  "config": {
+    "version": 1,
+    "bars": [
+      {
+        "id": "asthma-panel",
+        "name": "Panel",
+        "enabled": true,
+        "output": "primary",
+        "mode": "bar",
+        "edge": "bottom",
+        "size": 46,
+        "radius": 12,
+        "exclusive": "auto",
+        "autoMount": false,
+        "items": [
+          {
+            "uuid": "app-grid@theshell",
+            "slot": "start",
+            "order": 0
+          },
+          {
+            "uuid": "workspace-switcher@theshell",
+            "slot": "start",
+            "order": 1,
+            "settings": {
+              "style": "pager"
+            }
+          },
+          {
+            "uuid": "pinned-dock@theshell",
+            "slot": "start",
+            "order": 2
+          },
+          {
+            "uuid": "taskbar@theshell",
+            "slot": "start",
+            "order": 3
+          },
+          {
+            "uuid": "tray@theshell",
+            "slot": "end",
+            "order": 0
+          },
+          {
+            "uuid": "clock@theshell",
+            "slot": "end",
+            "order": 1
+          }
+        ]
+      }
+    ],
+    "wallpaper": {
+      "mode": "cover",
+      "theme": "auto"
+    }
+  },
+  "theme_css": ".bar-surface { background: rgba(42, 46, 50, 0.96); color: #eef0f2; }\n"
+}

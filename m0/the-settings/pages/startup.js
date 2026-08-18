@@ -14,9 +14,10 @@ const AUTOSTART_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'autosta
 
 function listEntries() {
     const entries = [];
+    let en = null;
     try {
         const dir = Gio.File.new_for_path(AUTOSTART_DIR);
-        const en = dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+        en = dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
         let info;
         while ((info = en.next_file(null))) {
             const name = info.get_name();
@@ -45,6 +46,8 @@ function listEntries() {
         }
     } catch (e) {
         // Missing dir = no startup apps; created on first add.
+    } finally {
+        try { en?.close(null); } catch (e) { /* already closed */ }
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     return entries;

@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "name": "headcanon",
+  "description": "The Ubuntu look: GNOME's top bar plus an always-visible dock on the left — pinned and running apps, with the app grid button pinned at the bottom like Ubuntu's Show Applications.",
+  "config": {
+    "version": 1,
+    "bars": [
+      {
+        "id": "headcanon-top",
+        "name": "Top Bar",
+        "enabled": true,
+        "output": "primary",
+        "mode": "bar",
+        "edge": "top",
+        "size": 32,
+        "exclusive": "auto",
+        "autoMount": false,
+        "items": [
+          { "uuid": "overview@theshell", "slot": "start", "order": 0 },
+          { "uuid": "workspace-switcher@theshell", "slot": "start", "order": 1 },
+          { "uuid": "clock@theshell", "slot": "center", "order": 0 },
+          { "uuid": "tray@theshell", "slot": "end", "order": 0 },
+          { "uuid": "system-control@theshell", "slot": "end", "order": 1 }
+        ]
+      },
+      {
+        "id": "headcanon-dock",
+        "name": "Dock",
+        "enabled": true,
+        "output": "primary",
+        "mode": "bar",
+        "edge": "left",
+        "size": 64,
+        "exclusive": "auto",
+        "stack": 1,
+        "autoMount": false,
+        "items": [
+          { "uuid": "pinned-dock@theshell", "slot": "start", "order": 0 },
+          { "uuid": "taskbar@theshell", "slot": "start", "order": 1 },
+          { "uuid": "app-grid@theshell", "slot": "end", "order": 0 }
+        ]
+      }
+    ],
+    "wallpaper": { "mode": "cover", "theme": "auto" }
+  },
+  "theme_css": ""
+}

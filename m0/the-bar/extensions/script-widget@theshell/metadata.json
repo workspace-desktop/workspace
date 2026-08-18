@@ -1,0 +1,10 @@
+{
+  "uuid": "script-widget@theshell",
+  "name": "Script Widget",
+  "description": "Argos/BitBar-style: drop executable scripts in the widget's folder and their output becomes bar items with dropdown menus. Refresh interval from the filename (name.30s.sh).",
+  "version": "1",
+  "position": "end",
+  "order": 20,
+  "api-version": 1,
+  "auto-mount": false
+}

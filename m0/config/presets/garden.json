@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "name": "Garden",
+  "description": "GNOME, plus the tray GNOME won't give you: one calm top bar \u2014 Activities and workspaces on the left, clock in the middle, system tray and quick settings on the right. No dock; the overview is the home of your windows.",
+  "config": {
+    "version": 1,
+    "bars": [
+      {
+        "id": "garden-top",
+        "name": "Top Bar",
+        "enabled": true,
+        "output": "primary",
+        "mode": "bar",
+        "edge": "top",
+        "size": 32,
+        "exclusive": "auto",
+        "autoMount": false,
+        "items": [
+          {
+            "uuid": "overview@theshell",
+            "slot": "start",
+            "order": 0
+          },
+          {
+            "uuid": "workspace-switcher@theshell",
+            "slot": "start",
+            "order": 1
+          },
+          {
+            "uuid": "clock@theshell",
+            "slot": "center",
+            "order": 0
+          },
+          {
+            "uuid": "tray@theshell",
+            "slot": "end",
+            "order": 0
+          },
+          {
+            "uuid": "system-control@theshell",
+            "slot": "end",
+            "order": 1
+          }
+        ]
+      }
+    ],
+    "wallpaper": {
+      "mode": "cover",
+      "theme": "auto"
+    }
+  },
+  "theme_css": ".bar-surface { background: #17171c; color: #eceaf0; }\n"
+}

@@ -416,6 +416,10 @@ export class ExtensionHost {
             monitor,
             mountedSlot: slot, // the slot the widget is ACTUALLY in (may differ from manifest)
             debounce: 0,
+            // The settings blob this instance was built with — reconcile reloads
+            // only when the CONFIG's blob differs (stamped here, or the first
+            // reconcile after load would see undefined and reload forever).
+            _settingsKey: JSON.stringify(this._placement.get(uuid)?.settings ?? {}),
         });
         this._byDir.set(dir, uuid);
         log(`[bar/host] ${existing ? 'reloaded' : 'loaded'} ${uuid}`);
@@ -444,6 +448,10 @@ export class ExtensionHost {
                     slot: it.slot ?? null,
                     order: Number.isInteger(it.order) ? it.order : null,
                     enabled: it.enabled !== false,
+                    // Per-placement settings blob (ctx.settings). Kept on the
+                    // placement so a config edit can hot-swap a widget's style.
+                    settings:
+                        typeof it.settings === 'object' && it.settings !== null ? it.settings : {},
                 });
             }
         }
@@ -475,6 +483,21 @@ export class ExtensionHost {
                 this._loading.add(uuid);
                 this._loadExtension(dir)
                     .catch((e) => logError(e, `[bar/host] re-enable ${uuid} failed`))
+                    .finally(() => this._loading.delete(uuid));
+            }
+            return;
+        }
+        // Settings changed under a live extension: ctx.settings is snapshotted at
+        // enable(), so a differing blob needs a reload (same staged path as a
+        // file edit — the old instance survives a failed rebuild).
+        const wantSettings = JSON.stringify(p?.settings ?? {});
+        if ((loaded._settingsKey ?? '{}') !== wantSettings) {
+            loaded._settingsKey = wantSettings;
+            const dir = this._knownDirs.get(uuid) ?? loaded.dir;
+            if (dir && !this._loading.has(uuid)) {
+                this._loading.add(uuid);
+                this._loadExtension(dir)
+                    .catch((e) => logError(e, `[bar/host] settings reload ${uuid} failed`))
                     .finally(() => this._loading.delete(uuid));
             }
             return;
@@ -755,6 +778,11 @@ export class ExtensionHost {
             // Raw proxies — a documented escape hatch, NOT an enforcement boundary.
             core: this._core,
             workspaces: this._ws,
+
+            // Per-placement settings blob from the bar config (items[].settings),
+            // {} when unset — how one extension renders differently per bar
+            // (e.g. the workspace switcher's "dots" vs "pager" style).
+            settings: this._placement.get(uuid)?.settings || {},
 
             // Curated the-core helpers (no D-Bus boilerplate; errors logged, never thrown).
             currentWorkspace: () => this._currentWs,

@@ -13,7 +13,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import { page, group, row, dim, readFile, readConfig, replaceConfig, addRow } from '../lib/widgets.js';
+import { page, group, row, dim, readFile, readConfig, replaceConfig, addRow, ROOT } from '../lib/widgets.js';
 
 const PROFILES_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'profiles']);
 const THEME_TARGET =
@@ -22,11 +22,41 @@ const THEME_TARGET =
 
 const slugify = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'profile';
 
+// Shipped presets: read-only profiles from the tree (config/presets/*.json).
+// Same file shape as a saved profile, so Apply is the same code path.
+function listPresets() {
+    const out = [];
+    const dirPath = GLib.build_filenamev([ROOT, 'config', 'presets']);
+    let en = null;
+    try {
+        const dir = Gio.File.new_for_path(dirPath);
+        en = dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+        let info;
+        while ((info = en.next_file(null))) {
+            const fname = info.get_name();
+            if (!fname.endsWith('.json')) continue;
+            const path = GLib.build_filenamev([dirPath, fname]);
+            try {
+                const p = JSON.parse(readFile(path));
+                if (p && typeof p === 'object' && p.config) {
+                    out.push({ path, name: p.name || fname, description: p.description || '', data: p });
+                }
+            } catch (e) { /* skip unparseable preset */ }
+        }
+    } catch (e) { /* no presets shipped */
+    } finally {
+        try { en?.close(null); } catch (e) { /* already closed */ }
+    }
+    out.sort((a, b) => a.name.localeCompare(b.name));
+    return out;
+}
+
 function listProfiles() {
     const out = [];
+    let en = null;
     try {
         const dir = Gio.File.new_for_path(PROFILES_DIR);
-        const en = dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+        en = dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
         let info;
         while ((info = en.next_file(null))) {
             const fname = info.get_name();
@@ -39,7 +69,10 @@ function listProfiles() {
                 }
             } catch (e) { /* skip unparseable */ }
         }
-    } catch (e) { /* no dir yet */ }
+    } catch (e) { /* no dir yet */
+    } finally {
+        try { en?.close(null); } catch (e) { /* already closed */ }
+    }
     out.sort((a, b) => a.name.localeCompare(b.name));
     return out;
 }
@@ -111,6 +144,33 @@ function build(ctx) {
     saveBox.append(nameEntry);
     saveBox.append(saveBtn);
     box.append(saveBox);
+
+    // --- Built-in presets: whole pre-made workspaces, shipped with the shell.
+    const presets = listPresets();
+    if (presets.length) {
+        const pg = group('Pre-made Workspaces', []);
+        for (const p of presets) {
+            const apply = new Gtk.Button({ label: 'Apply' });
+            apply.connect('clicked', () => {
+                const dialog = new Gtk.AlertDialog({
+                    message: `Switch to the “${p.name}” workspace?`,
+                    detail: 'Your current bars, wallpaper, and theme are replaced — save them as a profile first if you want them back.',
+                    buttons: ['Cancel', 'Apply'],
+                    cancel_button: 0,
+                    default_button: 1,
+                });
+                dialog.choose(ctx.getWindow(), null, (d, res) => {
+                    try {
+                        if (d.choose_finish(res) !== 1) return;
+                        const err = applyProfile(p);
+                        if (err) ctx.oops(err);
+                    } catch (e) { /* dismissed */ }
+                });
+            });
+            addRow(pg._card, row(p.name, p.description, apply));
+        }
+        box.append(pg);
+    }
 
     const listHolder = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 10 });
     box.append(listHolder);
@@ -195,6 +255,7 @@ export default {
     sections: [
         { title: 'Save current setup', keywords: ['snapshot', 'backup'] },
         { title: 'Apply a saved profile', keywords: ['restore', 'switch setup'] },
+        { title: 'Pre-made workspaces', keywords: ['preset', 'garden', 'asthma', 'united', 'headcanon', 'gnome', 'plasma', 'unity', 'ubuntu', 'layout'] },
     ],
     build,
 };

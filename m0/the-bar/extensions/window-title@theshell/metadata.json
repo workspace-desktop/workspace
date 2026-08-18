@@ -1,0 +1,10 @@
+{
+  "uuid": "window-title@theshell",
+  "name": "Window Title",
+  "description": "The focused window's app icon and title in the bar — the Unity/macOS panel look. Click to open the overview.",
+  "version": "1",
+  "position": "start",
+  "order": 5,
+  "api-version": 1,
+  "auto-mount": false
+}

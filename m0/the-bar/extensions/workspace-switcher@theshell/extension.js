@@ -1,23 +1,148 @@
-// Workspace switcher — proves bus READ (the host-cached active workspace), a tracked
-// GObject signal handler, and the active-workspace fan-out.
+// Workspace switcher — two faithful styles, chosen per placement via the
+// item's `settings.style`:
 //
-// ctx.currentWorkspace() reads the host's shared cached value; ctx.onActiveChanged is a
-// tracked subscription (dropped + re-added cleanly across reloads, never doubled).
+//   "dots"  (default) — the GNOME workspace pill: one dot per workspace in a
+//           rounded capsule, the ACTIVE dot elongated and lit, click a dot to
+//           switch, scroll anywhere on the pill to walk workspaces.
+//   "pager" — the Plasma pager: one miniature screen per workspace with the
+//           windows drawn as tiny rectangles (live from Windows1), the active
+//           desktop highlighted; click to switch, scroll to walk.
+//
+// Styling lives in the bar's stylesheet / user theme via .ws-pill, .ws-dot,
+// .ws-pager-cell (+ .active) so themes can restyle both looks.
+
+const WS_COUNT = 4; // M0: fixed four workspaces (dynamic workspaces are M6)
+
+const WINDOWS_IFACE = `
+<node>
+  <interface name="org.theshell.Windows1">
+    <property name="Windows" type="aa{sv}" access="read"/>
+    <signal name="Changed"/>
+  </interface>
+</node>`;
 
 export function enable(ctx) {
-    const { Gtk } = ctx;
-    const box = new Gtk.Box({ spacing: 8 });
-    const label = new Gtk.Label({ label: `ws ${ctx.currentWorkspace()}` });
-    const next = new Gtk.Button({ label: 'next ws' });
-    box.append(label);
-    box.append(next);
+    const { Gtk, Gdk, GLib, Gio } = ctx;
+    const style = ctx.settings?.style === 'pager' ? 'pager' : 'dots';
+
+    const container = new Gtk.Box({ spacing: 3, valign: Gtk.Align.CENTER });
+    container.add_css_class(style === 'pager' ? 'ws-pager' : 'ws-pill');
+
+    let active = ctx.currentWorkspace() || 0;
+
+    const clamp = (ws) => Math.max(0, Math.min(WS_COUNT - 1, ws));
+    const switchTo = (ws) => ctx.activateWorkspace(clamp(ws));
+
+    // Scroll anywhere on the widget walks workspaces (GNOME pill behavior).
+    const scroll = new Gtk.EventControllerScroll({
+        flags: Gtk.EventControllerScrollFlags.BOTH_AXES | Gtk.EventControllerScrollFlags.DISCRETE,
+    });
+    scroll.connect('scroll', (_c, dx, dy) => {
+        const step = (dy || dx) > 0 ? 1 : -1;
+        switchTo(active + step);
+        return true;
+    });
+    container.add_controller(scroll);
+
+    // --- dots style -----------------------------------------------------------
+    const dots = [];
+    const syncDots = () => {
+        dots.forEach((d, i) => {
+            if (i === active) d.add_css_class('active');
+            else d.remove_css_class('active');
+        });
+    };
+    if (style === 'dots') {
+        for (let i = 0; i < WS_COUNT; i++) {
+            const dot = new Gtk.Button();
+            dot.add_css_class('ws-dot');
+            dot.add_css_class('flat');
+            dot.set_tooltip_text(`Workspace ${i + 1}`);
+            ctx.connect(dot, 'clicked', () => switchTo(i));
+            dots.push(dot);
+            container.append(dot);
+        }
+        syncDots();
+    }
+
+    // --- pager style ----------------------------------------------------------
+    // Miniature screens; window rects from Windows1 (best-effort — an absent
+    // Core just leaves the cells empty, which still reads as a pager).
+    const cells = [];
+    let windows = []; // [{workspace, geometry:[x,y,w,h]}]
+    let proxy = null;
+    const CELL_W = 34;
+    const CELL_H = 22;
+    const syncPager = () => {
+        cells.forEach((cell, i) => {
+            if (i === active) cell.add_css_class('active');
+            else cell.remove_css_class('active');
+            cell.queue_draw();
+        });
+    };
+    if (style === 'pager') {
+        for (let i = 0; i < WS_COUNT; i++) {
+            const area = new Gtk.DrawingArea({ content_width: CELL_W, content_height: CELL_H });
+            area.add_css_class('ws-pager-cell');
+            area.set_tooltip_text(`Workspace ${i + 1}`);
+            area.set_draw_func((_a, cr, w, h) => {
+                // Tiny window outlines, scaled from a nominal 1920x1080 desk.
+                cr.setSourceRGBA(1, 1, 1, i === active ? 0.9 : 0.45);
+                for (const win of windows) {
+                    if (win.workspace !== i) continue;
+                    const [x, y, ww, wh] = win.geometry;
+                    const sx = (x / 1920) * w, sy = (y / 1080) * h;
+                    const sw = Math.max(2, (ww / 1920) * w), sh = Math.max(2, (wh / 1080) * h);
+                    cr.rectangle(
+                        Math.min(w - 2, Math.max(0, sx)),
+                        Math.min(h - 2, Math.max(0, sy)),
+                        Math.min(w, sw), Math.min(h, sh));
+                    cr.stroke();
+                }
+            });
+            const click = new Gtk.GestureClick();
+            click.connect('released', () => switchTo(i));
+            area.add_controller(click);
+            cells.push(area);
+            container.append(area);
+        }
+        const refreshWindows = () => {
+            if (!proxy) return;
+            proxy.call('org.freedesktop.DBus.Properties.Get',
+                new GLib.Variant('(ss)', ['org.theshell.Windows1', 'Windows']),
+                Gio.DBusCallFlags.NONE, -1, null, (p, res) => {
+                    try {
+                        const [v] = p.call_finish(res).deep_unpack();
+                        windows = v.deep_unpack().map((w) => ({
+                            workspace: w.workspace?.deep_unpack?.() ?? 0,
+                            geometry: (w.geometry?.deep_unpack?.() || [0, 0, 0, 0]).map(Number),
+                        }));
+                        syncPager();
+                    } catch (e) { /* Core absent: empty cells */ }
+                });
+        };
+        let disposed = false;
+        ctx.onCleanup(() => { disposed = true; });
+        try {
+            const WindowsProxy = Gio.DBusProxy.makeProxyWrapper(WINDOWS_IFACE);
+            WindowsProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Windows',
+                (p, error) => {
+                    if (disposed || error) return;
+                    proxy = p;
+                    ctx.subscribeSignal(proxy, 'Changed', refreshWindows);
+                    refreshWindows();
+                });
+        } catch (e) { /* pager stays empty */ }
+        syncPager();
+    }
 
     ctx.onActiveChanged((id) => {
-        label.label = `ws ${id}`;
+        active = clamp(id);
+        if (style === 'dots') syncDots();
+        else syncPager();
     });
-    ctx.connect(next, 'clicked', () => ctx.activateWorkspace(ctx.currentWorkspace() + 1));
 
-    return box;
+    return container;
 }
 
 export function disable() {}
