@@ -122,9 +122,17 @@ app.connect('activate', () => {
         }
         for (const cfg of want) {
             const inst = bars.get(cfg.id);
-            if (inst) inst.reconcile(cfg);
+            // The container type is fixed at build (CenterBox for `fill`, plain Box
+            // otherwise — see buildBar); a live edit crossing that boundary rebuilds.
+            if (inst && inst.fillLayout === (cfg.length === 'fill')) inst.reconcile(cfg);
             else {
-                log(`the-bar: building '${cfg.id}' (mode=${cfg.mode}, edge=${cfg.edge}, length=${cfg.length})`);
+                if (inst) {
+                    log(`the-bar: rebuilding bar '${cfg.id}' (length layout changed)`);
+                    inst.destroy();
+                    bars.delete(cfg.id);
+                } else {
+                    log(`the-bar: building '${cfg.id}' (mode=${cfg.mode}, edge=${cfg.edge}, length=${cfg.length})`);
+                }
                 bars.set(cfg.id, buildBar(cfg));
             }
         }
@@ -200,7 +208,17 @@ function buildBar(cfg0) {
         // top/bottom edges, vertical for left/right.
         const horizontal = derived.orientation === 'horizontal';
         const ORIENT = horizontal ? Gtk.Orientation.HORIZONTAL : Gtk.Orientation.VERTICAL;
-        const bar = new Gtk.CenterBox({ orientation: ORIENT });
+        // GTK4's CenterBox measures SYMMETRICALLY: natural length = 2×max(start,
+        // end) + center, even when center/end are EMPTY (GtkCenterLayout, so not
+        // overridable). A stretched `fill` bar never shows it — and needs the true
+        // center-under-the-clock behavior — but a natural-sized bar (fit / fixed /
+        // free) would DOUBLE its surface into a half-blank capsule. Those get a
+        // plain Box: honest natural size, slots packed start→center→end. syncBars
+        // rebuilds the bar when a live edit crosses the fill boundary.
+        const isFill = barCfg.length === 'fill';
+        const bar = isFill
+            ? new Gtk.CenterBox({ orientation: ORIENT })
+            : new Gtk.Box({ orientation: ORIENT });
         bar.add_css_class('bar-surface');
         bar.set_overflow(Gtk.Overflow.HIDDEN); // clip children to the rounded outline
         applyBarRadius(bar, barCfg.radius || 0);
@@ -223,23 +241,15 @@ function buildBar(cfg0) {
             center: new Gtk.Box({ spacing: 8, orientation: ORIENT }),
             end: new Gtk.Box({ spacing: 8, orientation: ORIENT }),
         };
-        bar.set_start_widget(slots.start);
-        bar.set_center_widget(slots.center);
-        bar.set_end_widget(slots.end);
-        // A CenterBox with a center widget measures SYMMETRICALLY: natural length =
-        // 2×max(start, end) + center, so a natural-sized (fit/free) bar whose center
-        // slot is empty doubles its surface — half of it blank capsule. Detach the
-        // center box while it has no children (the closure ref keeps it alive for
-        // re-attach); a stretched `fill` bar never shows the difference, but this
-        // keeps its measurement honest too. Editor insertion markers count as
-        // children, so an open editor re-attaches the slot and its "+" stays visible.
-        const syncCenterSlot = () => {
-            const want = !!slots.center.get_first_child();
-            const has = bar.get_center_widget() === slots.center;
-            if (want && !has) bar.set_center_widget(slots.center);
-            else if (!want && has) bar.set_center_widget(null);
-        };
-        syncCenterSlot();
+        if (isFill) {
+            bar.set_start_widget(slots.start);
+            bar.set_center_widget(slots.center);
+            bar.set_end_widget(slots.end);
+        } else {
+            bar.append(slots.start);
+            bar.append(slots.center);
+            bar.append(slots.end);
+        }
 
         // The geometry extensions see (ctx.barEdge / ctx.barSize): tracks every reconcile,
         // INCLUDING live previews — the editor re-arranges the bar before saving, and a
@@ -506,18 +516,13 @@ function buildBar(cfg0) {
                 return true;
             },
         });
-        // Every marker/content mutation funnels through here: seat the "+" markers,
-        // THEN re-evaluate the center slot (markers are children, see syncCenterSlot).
-        inbarSync = () => {
-            inbar.sync();
-            syncCenterSlot();
-        };
+        inbarSync = () => inbar.sync();
         editorRefresh = (cfg) => editor.refreshBase(cfg);
         // Edit mode toggles the insertion points (markers exist only while the popover
-        // shows); async extension mounts re-seat them.
-        editor.popover.connect('show', () => inbarSync());
-        editor.popover.connect('closed', () => inbarSync());
-        host.onContentChanged = () => inbarSync();
+        // shows); async extension mounts (and slot moves / spacer reseats) re-seat them.
+        editor.popover.connect('show', () => inbar.sync());
+        editor.popover.connect('closed', () => inbar.sync());
+        host.onContentChanged = () => inbar.sync();
 
         return {
             /// Apply a fresh resolved config for this same bar id (live, in place).
@@ -533,6 +538,8 @@ function buildBar(cfg0) {
                 host.dispose();
                 win.destroy();
             },
+            /// Which container this bar was built with (syncBars rebuilds on change).
+            fillLayout: isFill,
         };
     }
 
