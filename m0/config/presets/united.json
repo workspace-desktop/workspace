@@ -35,6 +35,11 @@
             "uuid": "clock@theshell",
             "slot": "end",
             "order": 2
+          },
+          {
+            "uuid": "notifications@theshell",
+            "slot": "end",
+            "order": 0
           }
         ]
       },

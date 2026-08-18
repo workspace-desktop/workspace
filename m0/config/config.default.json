@@ -12,9 +12,26 @@
       "exclusive": "auto",
       "stack": 0,
       "items": [
-        { "uuid": "workspace-switcher@theshell", "slot": "start", "order": 0 },
-        { "uuid": "clock@theshell", "slot": "center", "order": 0 },
-        { "uuid": "settings-gear@theshell", "slot": "end", "order": 0 }
+        {
+          "uuid": "workspace-switcher@theshell",
+          "slot": "start",
+          "order": 0
+        },
+        {
+          "uuid": "clock@theshell",
+          "slot": "center",
+          "order": 0
+        },
+        {
+          "uuid": "settings-gear@theshell",
+          "slot": "end",
+          "order": 0
+        },
+        {
+          "uuid": "notifications@theshell",
+          "slot": "end",
+          "order": 0
+        }
       ]
     },
     {

@@ -1,0 +1,9 @@
+{
+  "uuid": "notifications@theshell",
+  "name": "Notifications",
+  "description": "A bell with an unread badge; click for the notification center (history, clear, Do Not Disturb).",
+  "version": "1",
+  "position": "end",
+  "order": 2,
+  "api-version": 1
+}

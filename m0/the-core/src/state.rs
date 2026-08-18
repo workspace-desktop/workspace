@@ -207,6 +207,14 @@ pub struct TheCore {
     /// The client keeps them mapped its side; we stash them here so they can be re-mapped
     /// (shown) the moment the overview opens. See [`Self::reconcile_dash_layers`].
     pub hidden_dashes: Vec<(Output, WlrDesktopLayerSurface)>,
+    /// wl_surfaces whose zwlr_layer_surface role object the client has destroyed.
+    /// smithay 0.7.0 resets their cached layer state to size 0×0 / no anchors but
+    /// leaves its validating pre-commit hook installed, so the client's perfectly
+    /// legal teardown commit (attach nil + commit, as gtk4-layer-shell sends) would
+    /// be answered with a fatal InvalidSize protocol error. Our own earlier-running
+    /// hook (see `CompositorHandler::new_surface`) consults this set and legalizes
+    /// the reset state instead of letting the client die.
+    pub dead_layer_surfaces: std::collections::HashSet<crate::handlers::SurfaceId>,
     /// The keyboard-interactive layer surface we currently treat as the keyboard-focus
     /// owner (e.g. the launcher), if any. Tracked so focus is only (re)assigned when
     /// the *owning layer* changes, never re-grabbed out from under a focus the user
@@ -529,6 +537,7 @@ impl TheCore {
             shot_children: Vec::new(),
             grid_children: Vec::new(),
             hidden_dashes: Vec::new(),
+            dead_layer_surfaces: std::collections::HashSet::new(),
             focused_layer: None,
             focus_before_layer: None,
             loop_handle,
