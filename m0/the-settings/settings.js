@@ -44,11 +44,12 @@ import about from './pages/about.js';
 import startup from './pages/startup.js';
 import profiles from './pages/profiles.js';
 import extensions from './pages/extensions.js';
+import fonts from './pages/fonts.js';
 
 // Sidebar order (groups appear in first-page order).
 const PAGES = [
     network, bluetooth,
-    displays, appearance, bars, extensions, profiles, multitasking, notifications,
+    displays, appearance, fonts, bars, extensions, profiles, multitasking, notifications,
     sound, power, keyboard, mouse,
     apps, startup, datetime, users, privacy, about,
 ];
