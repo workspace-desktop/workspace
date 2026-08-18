@@ -113,6 +113,7 @@ function placements() {
     const map = new Map(); // uuid -> [bar names]
     if (cfg === 'corrupt' || !Array.isArray(cfg.bars)) return map;
     for (const bar of cfg.bars) {
+        if (!bar || typeof bar !== 'object') continue; // hand-edited [null] entry
         for (const it of bar.items || []) {
             if (!it?.uuid || it.enabled === false) continue;
             const list = map.get(it.uuid) || [];
@@ -132,15 +133,24 @@ function scaffold(name) {
         throw new Error(`${uuid} already exists in your extensions folder.`);
     }
     GLib.mkdir_with_parents(dest, 0o755);
-    for (const f of ['metadata.json', 'extension.js']) {
-        const src = readFile(GLib.build_filenamev([TEMPLATE_DIR, f]));
-        if (src === null) throw new Error(`Template missing (${TEMPLATE_DIR}/${f}).`);
-        // metadata.json needs a JSON-safe name (quotes/backslashes escaped);
-        // the JS file only uses the name in comments, raw is fine there.
-        const safeName = f === 'metadata.json' ? JSON.stringify(name).slice(1, -1) : name;
-        GLib.file_set_contents(
-            GLib.build_filenamev([dest, f]),
-            src.replace(/@UUID@/g, () => uuid).replace(/@NAME@/g, () => safeName));
+    try {
+        for (const f of ['metadata.json', 'extension.js']) {
+            const src = readFile(GLib.build_filenamev([TEMPLATE_DIR, f]));
+            if (src === null) throw new Error(`Template missing (${TEMPLATE_DIR}/${f}).`);
+            // metadata.json needs a JSON-safe name (quotes/backslashes escaped);
+            // the JS file only uses the name in comments, raw is fine there.
+            const safeName = f === 'metadata.json' ? JSON.stringify(name).slice(1, -1) : name;
+            if (!GLib.file_set_contents(
+                GLib.build_filenamev([dest, f]),
+                src.replace(/@UUID@/g, () => uuid).replace(/@NAME@/g, () => safeName))) {
+                throw new Error(`Could not write ${uuid}/${f}.`);
+            }
+        }
+    } catch (e) {
+        // A half-written scaffold would be discovered as a broken extension AND
+        // block every retry on the exists pre-check above — clean it up.
+        try { deleteRecursive(dest); } catch (e2) { /* best effort */ }
+        throw e;
     }
     return { uuid, dest };
 }
@@ -196,15 +206,49 @@ async function placeInUserDir(srcRoot, uuid) {
     const staging = GLib.build_filenamev([USER_DIR, `.staging-${GLib.uuid_string_random()}`]);
     try {
         copyRecursive(srcRoot, staging);
-        await runCmd(['chmod', '-R', 'go-w', staging]);
+        // The staged copy DROPS symlinks (copyRecursive refuses them), so a
+        // source whose metadata.json was a symlink stages without a manifest —
+        // re-validate the staging dir, not just the source, before swapping.
+        if (!readManifest(staging)) {
+            throw new Error('Staged copy has no valid metadata.json (symlinked or unreadable in the source?).');
+        }
+        // The bar's trust gate refuses group/world-writable files; a silently
+        // failed chmod would install an extension the bar then won't load.
+        const chmod = await runCmd(['chmod', '-R', 'go-w', staging]);
+        if (!chmod.ok) throw new Error('Could not normalize permissions on the staged copy.');
         const dest = GLib.build_filenamev([USER_DIR, uuid]);
         if (GLib.file_test(dest, GLib.FileTest.IS_SYMLINK)) {
             throw new Error('Refusing to replace a symlinked extension directory.');
         }
-        if (GLib.file_test(dest, GLib.FileTest.EXISTS)) deleteRecursive(dest);
-        if (!Gio.File.new_for_path(staging).move(
-            Gio.File.new_for_path(dest), Gio.FileCopyFlags.NONE, null, null)) {
-            throw new Error('Could not move the staged install into place.');
+        // Non-destructive swap: park the working copy aside, move the staged
+        // install into place, THEN drop the old copy — a failed move must not
+        // leave the user with nothing installed. On failure the old copy is
+        // restored.
+        const old = GLib.file_test(dest, GLib.FileTest.EXISTS)
+            ? GLib.build_filenamev([USER_DIR, `.old-${GLib.uuid_string_random()}`])
+            : null;
+        if (old) {
+            if (!Gio.File.new_for_path(dest).move(
+                Gio.File.new_for_path(old), Gio.FileCopyFlags.NONE, null, null)) {
+                throw new Error('Could not set aside the previous install.');
+            }
+        }
+        try {
+            if (!Gio.File.new_for_path(staging).move(
+                Gio.File.new_for_path(dest), Gio.FileCopyFlags.NONE, null, null)) {
+                throw new Error('Could not move the staged install into place.');
+            }
+        } catch (e) {
+            if (old) {
+                try {
+                    Gio.File.new_for_path(old).move(
+                        Gio.File.new_for_path(dest), Gio.FileCopyFlags.NONE, null, null);
+                } catch (e2) { /* the .old- copy stays for manual recovery */ }
+            }
+            throw e;
+        }
+        if (old) {
+            try { deleteRecursive(old); } catch (e) { /* stray .old- is harmless */ }
         }
     } catch (e) {
         try { deleteRecursive(staging); } catch (e2) { /* best effort */ }
@@ -306,11 +350,22 @@ function build(ctx) {
                         default_button: 0,
                     });
                     dialog.choose(ctx.getWindow(), null, (d, res) => {
+                        // Only the dialog result may be swallowed (dismissal
+                        // throws); a FAILED delete must be reported, not leave
+                        // the extension silently installed.
+                        let confirmed = false;
                         try {
-                            if (d.choose_finish(res) !== 1) return;
+                            confirmed = d.choose_finish(res) === 1;
+                        } catch (err) {
+                            return; // dismissed
+                        }
+                        if (!confirmed) return;
+                        try {
                             deleteRecursive(e.path);
                             rebuild();
-                        } catch (err) { /* dismissed */ }
+                        } catch (err) {
+                            ctx.oops(`Could not uninstall ${e.name}: ${err.message}`);
+                        }
                     });
                 });
                 controls.append(del);
@@ -397,8 +452,9 @@ function build(ctx) {
                 const cfg = readConfig();
                 let placedNote = 'it auto-mounts on your bar';
                 if (cfg !== 'corrupt' && Array.isArray(cfg.bars)) {
-                    const target = cfg.bars.find((b) => b.enabled !== false && b.autoMount === false);
-                    const anyAuto = cfg.bars.some((b) => b.enabled !== false && b.autoMount !== false);
+                    const real = cfg.bars.filter((b) => b && typeof b === 'object');
+                    const target = real.find((b) => b.enabled !== false && b.autoMount === false);
+                    const anyAuto = real.some((b) => b.enabled !== false && b.autoMount !== false);
                     if (target && !anyAuto) {
                         const bars = cfg.bars.map((b) => (b === target
                             ? { ...b, items: [...(b.items || []), { uuid, slot: 'end', order: 99 }] }
@@ -463,6 +519,9 @@ function build(ctx) {
                     : 'The registry is empty.');
                 const installed = new Set(scanRoot(USER_DIR, 'user').map((e) => e.uuid));
                 for (const entry of entries) {
+                    // A malformed (null/primitive) entry must not abort the loop
+                    // and hide every valid extension after it.
+                    if (!entry || typeof entry !== 'object' || typeof entry.uuid !== 'string') continue;
                     const compatible = entry['api-version'] === undefined || entry['api-version'] === 1;
                     const btn = new Gtk.Button({
                         label: installed.has(entry.uuid) ? 'Reinstall' : 'Install',

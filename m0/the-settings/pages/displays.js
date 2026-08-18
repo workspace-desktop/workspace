@@ -323,6 +323,14 @@ function buildPanel(ctx) {
                 return;
             }
             o.enabled = sw.get_active();
+            // Disabling a mirror SOURCE must not leave dangling mirrors: the
+            // Core rejects an apply where an enabled output mirrors a disabled
+            // one, and the whole request would bounce.
+            if (!o.enabled) {
+                for (const other of working) {
+                    if (other !== o && other.mirror_of === o.name) other.mirror_of = null;
+                }
+            }
             markDirty();
             rebuildList();
         });
@@ -479,16 +487,25 @@ function buildPanel(ctx) {
             }
         });
     };
+    // Hide the Keep/Revert row only when the call actually LANDED (ok, or the
+    // benign "nothing to confirm/revert" after the watchdog already acted): a
+    // transport error must keep the controls up — the Core watchdog is still
+    // armed and would revert with no way for the user to retry.
+    const settled = (result) => result === 'ok' || `${result}`.includes('nothing to');
     keepBtn.connect('clicked', () => {
         callSimple('Confirm', (result) => {
-            stopRevertTimer();
+            if (settled(result)) stopRevertTimer();
             if (result !== 'ok') status.set_label(result);
         });
     });
     revertBtn.connect('clicked', () => {
-        callSimple('Revert', () => {
-            stopRevertTimer();
-            reload();
+        callSimple('Revert', (result) => {
+            if (settled(result)) {
+                stopRevertTimer();
+                reload();
+            } else {
+                status.set_label(result);
+            }
         });
     });
     const startRevertCountdown = () => {

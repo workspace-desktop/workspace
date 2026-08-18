@@ -30,17 +30,22 @@ function volumeRow(title, target, onStatus) {
     controls.append(scale);
 
     let syncing = false;
+    let pending = 0;
     const refresh = async () => {
         const res = await runCmd(['wpctl', 'get-volume', target]);
         const v = res.ok ? parseVolume(res.stdout) : null;
         if (!v) { onStatus(false); return; }
-        syncing = true;
-        scale.set_value(Math.round(v.volume * 100));
-        mute.set_active(v.muted);
-        syncing = false;
+        // A user edit is in flight (debounce armed): do NOT write the polled —
+        // now stale — value back into the widget, or the armed timeout reads
+        // it and pushes the old volume to wpctl. The next poll re-syncs.
+        if (!pending) {
+            syncing = true;
+            scale.set_value(Math.round(v.volume * 100));
+            mute.set_active(v.muted);
+            syncing = false;
+        }
         onStatus(true);
     };
-    let pending = 0;
     scale.connect('value-changed', () => {
         if (syncing) return;
         // Debounce: one wpctl per slider settle, not per pixel.
