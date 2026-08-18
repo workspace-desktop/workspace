@@ -505,6 +505,13 @@ impl TheCore {
         self.overview.search_sel = 0;
         self.overview.search_pill = None;
         self.overview.search_apps.clear();
+        // The raster caches are bounded by USE, not time: labels churn with
+        // every query (drop them each search session), icons repeat heavily
+        // but must not grow forever on a long-lived compositor.
+        self.overview.app_label_cache.clear();
+        if self.overview.app_icon_cache.len() > 128 {
+            self.overview.app_icon_cache.clear();
+        }
     }
 
     /// Called after the query string changed: the selection snaps back to the first

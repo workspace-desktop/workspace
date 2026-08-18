@@ -353,18 +353,28 @@ function build(ctx) {
         row_spacing: 6,
         homogeneous: true,
     });
-    for (const p of listWallpapers()) {
-        try {
-            const pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(p, 144, 81, false);
-            const pic = new Gtk.Picture({ content_fit: Gtk.ContentFit.COVER, width_request: 144, height_request: 81 });
-            pic.set_paintable(Gdk.Texture.new_for_pixbuf(pb));
-            const btn = new Gtk.Button({ tooltip_text: p });
-            btn.add_css_class('flat');
-            btn.add_css_class('wp-thumb');
-            btn.set_child(pic);
-            btn.connect('clicked', () => applyWall(p));
-            wallFlow.append(btn);
-        } catch (e) { /* undecodable — skip */ }
+    // Decode thumbnails INCREMENTALLY (3 per idle tick): 60 full-image decodes
+    // in one pass freezes the page for seconds on software-rendered machines.
+    {
+        const pending = listWallpapers();
+        const step = () => {
+            for (let i = 0; i < 3 && pending.length; i++) {
+                const p = pending.shift();
+                try {
+                    const pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(p, 144, 81, false);
+                    const pic = new Gtk.Picture({ content_fit: Gtk.ContentFit.COVER, width_request: 144, height_request: 81 });
+                    pic.set_paintable(Gdk.Texture.new_for_pixbuf(pb));
+                    const btn = new Gtk.Button({ tooltip_text: p });
+                    btn.add_css_class('flat');
+                    btn.add_css_class('wp-thumb');
+                    btn.set_child(pic);
+                    btn.connect('clicked', () => applyWall(p));
+                    wallFlow.append(btn);
+                } catch (e) { /* undecodable — skip */ }
+            }
+            return pending.length ? GLib.SOURCE_CONTINUE : GLib.SOURCE_REMOVE;
+        };
+        GLib.idle_add(GLib.PRIORITY_LOW, step);
     }
     const wallScroll = new Gtk.ScrolledWindow({
         hscrollbar_policy: Gtk.PolicyType.NEVER,
