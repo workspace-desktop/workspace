@@ -92,6 +92,16 @@ const SEARCH_PILL_H: i32 = 44;
 const SEARCH_PILL_PAD: i32 = 16;
 const SEARCH_PILL_FONT: f32 = 20.0;
 
+// The app-results row under the search pill (GNOME's overview search): icon
+// tiles with labels, first/selected one highlighted.
+const APP_TILE_W: i32 = 104;
+const APP_ICON: i32 = 48;
+const APP_LABEL_H: i32 = 18;
+const APP_LABEL_FONT: f32 = 13.0;
+const APP_GAP: i32 = 12;
+const APP_ROW_OFF: i32 = 16;
+const APP_TILE_PAD: i32 = 8;
+
 render_elements! {
     /// Everything an overview frame is made of. Ordered front-to-back by the builder.
     pub OverviewElement<R> where R: ImportAll + ImportMem;
@@ -121,6 +131,7 @@ pub struct OverviewChrome {
     search_scrims: Vec<SolidColorBuffer>,
     search_ring: SolidColorBuffer,
     search_pill_bg: SolidColorBuffer,
+    app_sel_bg: SolidColorBuffer,
 }
 
 impl Default for OverviewChrome {
@@ -137,6 +148,7 @@ impl Default for OverviewChrome {
             search_scrims: Vec::new(),
             search_ring: SolidColorBuffer::new((0, 0), [0.0; 4]),
             search_pill_bg: SolidColorBuffer::new((0, 0), [0.0; 4]),
+            app_sel_bg: SolidColorBuffer::new((0, 0), [0.0; 4]),
         }
     }
 }
@@ -192,6 +204,15 @@ pub struct OverviewMode {
     /// Cached rasterized query pill (the string + text width it was drawn for, plus
     /// its buffer), so the glyphs re-rasterize only when the query or width changes.
     pub search_pill: Option<(String, i32, MemoryRenderBuffer)>,
+    /// Live APP results for the current query (top N, appsearch): drawn as an
+    /// icon row under the search pill; when no window matches, they own the
+    /// selection and Enter.
+    pub search_apps: Vec<crate::appsearch::AppEntry>,
+    /// Icon raster cache: icon name -> 48px buffer (None = lookup failed once;
+    /// don't retry a missing icon at frame rate).
+    pub app_icon_cache: std::collections::HashMap<String, Option<MemoryRenderBuffer>>,
+    /// Label raster cache: app display name -> label buffer.
+    pub app_label_cache: std::collections::HashMap<String, MemoryRenderBuffer>,
     /// Last insets computed while the overview was SHOWING. `set_overview(false)`
     /// unmaps the dash layers before the first exit frame, so a live computation
     /// would snap the layout to no-dash geometry while the zoom-out still runs —
@@ -213,6 +234,9 @@ impl Default for OverviewMode {
             search: String::new(),
             search_sel: 0,
             search_pill: None,
+            search_apps: Vec::new(),
+            app_icon_cache: std::collections::HashMap::new(),
+            app_label_cache: std::collections::HashMap::new(),
             insets: std::cell::Cell::new((0, 0)),
         }
     }
@@ -480,12 +504,21 @@ impl TheCore {
         self.overview.search.clear();
         self.overview.search_sel = 0;
         self.overview.search_pill = None;
+        self.overview.search_apps.clear();
     }
 
     /// Called after the query string changed: the selection snaps back to the first
     /// (top) result, GNOME-style, and the frame is redrawn.
     pub fn overview_search_changed(&mut self) {
         self.overview.search_sel = 0;
+        // Refresh the app results row (the .desktop scan is a few ms of dirent
+        // walking — fine per keystroke; icon rasters are cached separately).
+        let q = self.overview.search.trim().to_string();
+        self.overview.search_apps = if q.chars().count() >= 2 {
+            crate::appsearch::top_matches(&q, 5)
+        } else {
+            Vec::new()
+        };
         self.queue_redraw();
     }
 
@@ -512,7 +545,11 @@ impl TheCore {
 
     /// Move the search selection by `delta` (wrapping) among the current matches.
     pub fn overview_move_selection(&mut self, delta: i32) {
-        let n = self.overview_match_windows().len();
+        // Windows own the selection when any match; otherwise the APP row does.
+        let mut n = self.overview_match_windows().len();
+        if n == 0 {
+            n = self.overview.search_apps.len();
+        }
         if n == 0 {
             return;
         }
@@ -527,15 +564,14 @@ impl TheCore {
         let matches = self.overview_match_windows();
         if matches.is_empty() {
             // GNOME parity: no open window matches the query — Enter launches
-            // the best-matching APPLICATION instead ("terminal⏎" starts one).
+            // the SELECTED app from the results row ("terminal⏎" starts one).
             // The new window takes keyboard focus when it maps (focus-on-map),
             // right after the overview we're leaving here has gone.
-            let q = self.overview.search.trim().to_string();
-            if q.chars().count() >= 2 {
-                if let Some(app) = crate::appsearch::best_match(&q) {
-                    crate::appsearch::launch(&app, self.socket_name.as_os_str());
-                    self.set_overview(false, true);
-                }
+            if !self.overview.search_apps.is_empty() {
+                let idx = self.overview.search_sel.min(self.overview.search_apps.len() - 1);
+                let app = self.overview.search_apps[idx].clone();
+                crate::appsearch::launch(&app, self.socket_name.as_os_str());
+                self.set_overview(false, true);
             }
             return;
         }
@@ -993,6 +1029,43 @@ fn wrap_into<R>(
     }
 }
 
+/// Tile rectangles for the app-results row under the search pill (pure —
+/// shared by the renderer and the click hit-test, so what you see is exactly
+/// what you hit). Row is centered; y sits below the pill.
+pub fn app_row_rects(full: Size<i32, Logical>, tile_top: i32, n: usize) -> Vec<Rectangle<i32, Logical>> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let tile_h = APP_ICON + APP_LABEL_H + 2 * APP_TILE_PAD;
+    let total_w = n as i32 * APP_TILE_W + (n as i32 - 1) * APP_GAP;
+    let x0 = (full.w - total_w) / 2;
+    let pill_y = (tile_top + 12).max(MARGIN);
+    let y = pill_y + SEARCH_PILL_H + APP_ROW_OFF;
+    (0..n)
+        .map(|i| {
+            Rectangle::new(
+                (x0 + i as i32 * (APP_TILE_W + APP_GAP), y).into(),
+                (APP_TILE_W, tile_h).into(),
+            )
+        })
+        .collect()
+}
+
+impl TheCore {
+    /// The app-results tile under `pos`, if the row is showing (same pure
+    /// geometry as the renderer). Used by the pointer path for click-to-launch.
+    pub fn overview_app_at(&self, full: Size<i32, Logical>, pos: Point<f64, Logical>) -> Option<usize> {
+        if self.overview.search.is_empty() || self.overview.search_apps.is_empty() {
+            return None;
+        }
+        let insets = self.overview_insets();
+        let lay = layout(full, 1.0, self.workspaces.len(), insets);
+        let rects = app_row_rects(full, lay.tile.loc.y, self.overview.search_apps.len());
+        let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
+        rects.iter().position(|r| r.contains(p))
+    }
+}
+
 /// Grow `r` by `d` on every side.
 fn inflate(r: Rectangle<i32, Logical>, d: i32) -> Rectangle<i32, Logical> {
     Rectangle::new(
@@ -1139,6 +1212,110 @@ where
             alpha,
             Kind::Unspecified,
         )));
+
+        // 1c. App results row (GNOME's overview search): icon tiles with
+        //     labels; the SELECTED tile is highlighted whenever the app row
+        //     owns Enter (i.e. no open window matched the query).
+        let apps: Vec<crate::appsearch::AppEntry> = state.overview.search_apps.clone();
+        if !apps.is_empty() {
+            let rects = app_row_rects(full, lay.tile.loc.y, apps.len());
+            let apps_own_sel = state.overview_match_windows().is_empty();
+            let sel = state.overview.search_sel.min(apps.len() - 1);
+            let text_rgb = if dark { SEARCH_TEXT_DARK } else { SEARCH_TEXT_LIGHT };
+            for (i, (app, rect)) in apps.iter().zip(rects.iter()).enumerate() {
+                // Icon: rasterized once per icon name (misses cached as None so
+                // a themeless entry doesn't retry the lookup every frame).
+                let icon_key = app.icon.clone().unwrap_or_else(|| app.name_c.clone());
+                let buf = state
+                    .overview
+                    .app_icon_cache
+                    .entry(icon_key.clone())
+                    .or_insert_with(|| {
+                        crate::icons::render_app_icon(&icon_key, APP_ICON as u16).map(|px| {
+                            MemoryRenderBuffer::from_slice(
+                                &px,
+                                Fourcc::Abgr8888,
+                                (APP_ICON, APP_ICON),
+                                1,
+                                Transform::Normal,
+                                None,
+                            )
+                        })
+                    })
+                    .clone();
+                if let Some(buf) = &buf {
+                    if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                        renderer,
+                        Point::<i32, Logical>::from((
+                            rect.loc.x + (APP_TILE_W - APP_ICON) / 2,
+                            rect.loc.y + APP_TILE_PAD,
+                        ))
+                        .to_physical_precise_round(oscale),
+                        buf,
+                        Some(alpha),
+                        None,
+                        None,
+                        Kind::Unspecified,
+                    ) {
+                        out.push(OverviewElement::Text(e));
+                    }
+                }
+                // Label (cached by display name).
+                let label = state
+                    .overview
+                    .app_label_cache
+                    .entry(app.name.clone())
+                    .or_insert_with(|| {
+                        let rgba = state.text_renderer.rasterize(
+                            &app.name,
+                            APP_TILE_W,
+                            APP_LABEL_H,
+                            APP_LABEL_FONT,
+                            text_rgb,
+                            false,
+                        );
+                        MemoryRenderBuffer::from_slice(
+                            &rgba,
+                            Fourcc::Abgr8888,
+                            (APP_TILE_W, APP_LABEL_H),
+                            1,
+                            Transform::Normal,
+                            None,
+                        )
+                    })
+                    .clone();
+                if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    Point::<i32, Logical>::from((
+                        rect.loc.x,
+                        rect.loc.y + APP_TILE_PAD + APP_ICON + 2,
+                    ))
+                    .to_physical_precise_round(oscale),
+                    &label,
+                    Some(alpha),
+                    None,
+                    None,
+                    Kind::Unspecified,
+                ) {
+                    out.push(OverviewElement::Text(e));
+                }
+                // Selection highlight card behind the selected tile.
+                if apps_own_sel && i == sel {
+                    let hl = &mut state.overview.chrome.app_sel_bg;
+                    hl.update(
+                        (rect.size.w, rect.size.h),
+                        if dark { [1.0, 1.0, 1.0, 0.14] } else { [0.0, 0.0, 0.0, 0.10] },
+                    );
+                    out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
+                        hl,
+                        rect.loc.to_physical_precise_round(oscale),
+                        oscale,
+                        alpha,
+                        Kind::Unspecified,
+                    )));
+                }
+            }
+        }
     }
 
     // 2. Workspace thumbnails: live content, ringed (ring sits BEHIND the content).

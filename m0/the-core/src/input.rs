@@ -467,6 +467,12 @@ impl TheCore {
                                     started: false,
                                     hit: h,
                                 });
+                            } else if let Some(i) = self.overview_app_at(size, loc) {
+                                // Click on an app-results tile: launch it (same
+                                // path as Enter; focus-on-map lands the focus).
+                                let app = self.overview.search_apps[i].clone();
+                                crate::appsearch::launch(&app, self.socket_name.as_os_str());
+                                self.set_overview(false, true);
                             } else {
                                 match h {
                                     crate::overview::OverviewHit::Thumb(i) => {

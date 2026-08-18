@@ -117,15 +117,15 @@ fn parse_entry(path: &Path, locales: &[String]) -> Option<AppEntry> {
     })
 }
 
-/// The best application for `query` (already-trimmed, any case), or `None`.
+/// The top applications for `query` (already-trimmed, any case), best first.
 /// Rank: exact name > name prefix > name substring > desktop-id substring;
 /// ties break alphabetically so the result is stable run to run. First entry
 /// wins per desktop-id (user dirs shadow system dirs, XDG precedence order).
-pub fn best_match(query: &str) -> Option<AppEntry> {
+pub fn top_matches(query: &str, limit: usize) -> Vec<AppEntry> {
     let q = query.to_lowercase();
     let locales = locale_keys();
     let mut seen = std::collections::HashSet::new();
-    let mut best: Option<(u8, String, AppEntry)> = None;
+    let mut ranked: Vec<(u8, String, AppEntry)> = Vec::new();
     for dir in app_dirs() {
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
@@ -166,16 +166,18 @@ pub fn best_match(query: &str) -> Option<AppEntry> {
             if rank == 0 {
                 continue;
             }
-            let better = match &best {
-                None => true,
-                Some((r, n, _)) => rank > *r || (rank == *r && name < *n),
-            };
-            if better {
-                best = Some((rank, name, entry));
-            }
+            ranked.push((rank, name, entry));
         }
     }
-    best.map(|(_, _, e)| e)
+    // Highest rank first, then alphabetical within a rank.
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    ranked.truncate(limit);
+    ranked.into_iter().map(|(_, _, e)| e).collect()
+}
+
+/// The single best application for `query`, or `None`.
+pub fn best_match(query: &str) -> Option<AppEntry> {
+    top_matches(query, 1).into_iter().next()
 }
 
 /// POSIX single-quote an argument for `sh -c` interpolation.
