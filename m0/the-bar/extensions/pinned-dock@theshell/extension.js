@@ -86,8 +86,10 @@ export function enable(ctx) {
     const writePins = () => {
         try {
             GLib.file_set_contents(pinsPath, `${JSON.stringify(pins, null, 2)}\n`);
+            return true;
         } catch (e) {
             ctx.logError(e, 'pinned-dock: could not write pins.json');
+            return false;
         }
     };
 
@@ -205,10 +207,20 @@ export function enable(ctx) {
         }
         if (seeded.length) {
             pins = seeded;
-            writePins();
+            if (!writePins()) {
+                // Persist failed: keep this session's seed on screen — load()
+                // would read the MISSING file and wipe it to an empty dock.
+                // (The next start simply retries the seed.)
+                render();
+            } else {
+                load();
+            }
+        } else {
+            load();
         }
+    } else {
+        load();
     }
-    load();
 
     // External writers (the taskbar's "Pin <app>", hand edits) apply live. dataDir is
     // created on first access by ctx, so the monitor always has a directory to watch.

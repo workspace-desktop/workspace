@@ -125,14 +125,28 @@ app.connect('activate', () => {
             // The container type is fixed at build (CenterBox for `fill`, plain Box
             // otherwise — see buildBar); a live edit crossing that boundary rebuilds.
             if (inst && inst.fillLayout === (cfg.length === 'fill')) inst.reconcile(cfg);
-            else {
-                if (inst) {
+            else if (inst) {
+                // DEFER the rebuild: syncBars is called synchronously from the
+                // bar's own editor commit path, and destroying the instance here
+                // would tear down the very popover/handles the caller is still
+                // unwinding through. The idle runs after the commit returns; it
+                // re-enters syncBars so the rebuild uses the config CURRENT at
+                // that moment (another edit may have landed meanwhile).
+                if (!inst.rebuildQueued) {
+                    inst.rebuildQueued = true;
                     log(`the-bar: rebuilding bar '${cfg.id}' (length layout changed)`);
-                    inst.destroy();
-                    bars.delete(cfg.id);
-                } else {
-                    log(`the-bar: building '${cfg.id}' (mode=${cfg.mode}, edge=${cfg.edge}, length=${cfg.length})`);
+                    GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                        const cur = bars.get(cfg.id);
+                        if (cur) {
+                            cur.destroy();
+                            bars.delete(cfg.id);
+                        }
+                        syncBars();
+                        return GLib.SOURCE_REMOVE;
+                    });
                 }
+            } else {
+                log(`the-bar: building '${cfg.id}' (mode=${cfg.mode}, edge=${cfg.edge}, length=${cfg.length})`);
                 bars.set(cfg.id, buildBar(cfg));
             }
         }
