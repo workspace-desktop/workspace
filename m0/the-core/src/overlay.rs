@@ -562,6 +562,11 @@ pub fn chrome_elements(
         1.0,
     ));
 
+    // Perf HUD (front-most; shared with the overview composition).
+    if let Some(e) = hud_render_element(state, renderer) {
+        overlays.insert(0, OverlayElement::Memory(e));
+    }
+
     // --- session chrome: boot splash + exit fade (front-most of the chrome) ---
     // The splash: a "Workspace" wordmark centered on the first output while the
     // desktop assembles (dismissed when the first layer surface arrives).
@@ -632,6 +637,70 @@ pub fn chrome_elements(
     overlays
 }
 
+
+
+/// The perf-HUD render element (Diagnostics1.SetHud / `THESHELL_PERF_HUD=1`):
+/// one small text line, top-right of the first output, re-rasterized at most
+/// twice a second. Shared by the normal chrome path AND the overview
+/// composition — the HUD must stay on screen across stage changes (that is
+/// when you are usually measuring). A periodic redraw timer (armed while the
+/// HUD is on — see `TheCore::arm_hud_timer`) keeps it live when idle.
+pub fn hud_render_element<R>(
+    state: &mut crate::state::TheCore,
+    renderer: &mut R,
+) -> Option<MemoryRenderBufferRenderElement<R>>
+where
+    R: ImportMem,
+    R::TextureId: Clone + Send + 'static,
+{
+    if !state.perf.hud {
+        return None;
+    }
+    const HUD_W: i32 = 380;
+    const HUD_H: i32 = 22;
+    if let Some(line) = state.perf.hud_line_if_stale() {
+        let stale = state
+            .perf
+            .hud_cache
+            .as_ref()
+            .map(|(cached, _, _)| cached != &line)
+            .unwrap_or(true);
+        if stale {
+            let rgba = state
+                .text_renderer
+                .rasterize(&line, HUD_W, HUD_H, 14.0, [130, 240, 160], false);
+            state.perf.hud_cache = Some((
+                line,
+                MemoryRenderBuffer::from_slice(
+                    &rgba,
+                    Fourcc::Abgr8888,
+                    (HUD_W, HUD_H),
+                    1,
+                    Transform::Normal,
+                    None,
+                ),
+                (HUD_W, HUD_H),
+            ));
+        }
+    }
+    let geo = state
+        .space
+        .outputs()
+        .next()
+        .and_then(|o| state.space.output_geometry(o))?;
+    let (_, buffer, (w, _h)) = state.perf.hud_cache.as_ref()?;
+    let loc = Point::from((geo.loc.x + geo.size.w - w - 12, geo.loc.y + 40));
+    MemoryRenderBufferRenderElement::from_buffer(
+        renderer,
+        loc.to_physical_precise_round(Scale::from(1.0)),
+        buffer,
+        None,
+        None,
+        None,
+        Kind::Unspecified,
+    )
+    .ok()
+}
 
 #[cfg(test)]
 mod tests {

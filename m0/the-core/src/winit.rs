@@ -28,6 +28,8 @@ pub fn init_winit(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let display_handle = &mut data.display_handle;
     let state = &mut data.state;
+    state.perf.backend = "winit";
+    state.arm_hud_timer();
 
     // Nested window size: `THESHELL_WINIT_SIZE=WxH` (logical px) overrides the
     // 1280x800 default, so the shell can be exercised at real monitor resolutions
@@ -183,6 +185,7 @@ pub fn init_winit(
                     // (the calloop loop is single-threaded, so it can only be a
                     // *later* dispatch) re-arms the Timer cleanly for the next frame.
                     state.redraw_queued = false;
+                    let frame_started = std::time::Instant::now();
 
                     // The scene chrome (drop pill, tab strips + labels, constraint
                     // tints) is gathered by crate::overlay::chrome_elements INSIDE the
@@ -287,6 +290,7 @@ pub fn init_winit(
                     // `render_result == None` means bind/render failed: skip the swap,
                     // but STILL run the cleanup below.
                     let rendered = render_result.is_some();
+                    let had_damage = render_result.as_ref().is_some_and(|r| r.damage.is_some());
                     let mut submit_failed = false;
                     if let Some(damage) = render_result.and_then(|r| r.damage) {
                         if let Err(e) = backend.submit(Some(damage)) {
@@ -309,6 +313,15 @@ pub fn init_winit(
                     // only when it has new content, so once the bar settles there's no commit →
                     // no render → idle. (The 16ms throttle is inert today — the scanout closure
                     // always matches — and is only future-proofing for a real scanout closure.)
+                    // Diagnostics: painted-and-presented frames time the full
+                    // compose+submit; a clean no-damage pass counts as a skip.
+                    if rendered && !submit_failed {
+                        if had_damage {
+                            state.perf.record_frame(frame_started.elapsed());
+                        } else {
+                            state.perf.record_skip();
+                        }
+                    }
                     if rendered && !submit_failed {
                         let now = state.start_time.elapsed();
                         let throttle = Some(Duration::from_millis(16));

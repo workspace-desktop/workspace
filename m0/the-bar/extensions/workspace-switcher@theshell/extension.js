@@ -1,9 +1,11 @@
 // Workspace switcher — two faithful styles, chosen per placement via the
 // item's `settings.style`:
 //
-//   "dots"  (default) — the GNOME workspace pill: one dot per workspace in a
-//           rounded capsule, the ACTIVE dot elongated and lit, click a dot to
-//           switch, scroll anywhere on the pill to walk workspaces.
+//   "dots"  (default) — the GNOME workspace pill, 45+ behavior: normally just
+//           the dots (active one elongated and lit); the capsule background
+//           appears on HOVER only. The pill is ONE button and doubles as the
+//           Activities/overview toggle — clicking it opens the overview,
+//           scrolling anywhere on it walks workspaces.
 //   "pager" — the Plasma pager: one miniature screen per workspace with the
 //           windows drawn as tiny rectangles (live from Windows1), the active
 //           desktop highlighted; click to switch, scroll to walk.
@@ -21,12 +23,19 @@ const WINDOWS_IFACE = `
   </interface>
 </node>`;
 
+const OVERVIEW_IFACE = `
+<node><interface name="org.theshell.Overview1">
+  <method name="Toggle"/>
+  <property name="State" type="u" access="read"/>
+  <signal name="StateChanged"><arg type="u"/><arg type="d"/></signal>
+</interface></node>`;
+
 export function enable(ctx) {
     const { Gtk, Gdk, GLib, Gio } = ctx;
     const style = ctx.settings?.style === 'pager' ? 'pager' : 'dots';
 
     const container = new Gtk.Box({ spacing: 3, valign: Gtk.Align.CENTER });
-    container.add_css_class(style === 'pager' ? 'ws-pager' : 'ws-pill');
+    if (style === 'pager') container.add_css_class('ws-pager');
 
     let active = ctx.currentWorkspace() || 0;
 
@@ -53,15 +62,33 @@ export function enable(ctx) {
         });
     };
     if (style === 'dots') {
+        // GNOME 45+: the pill is ONE button — the Activities/overview toggle.
+        // Dots are passive indicators (workspace switching is scroll or the
+        // overview itself), and the capsule background only shows on hover.
+        const pill = new Gtk.Button({ halign: Gtk.Align.CENTER, valign: Gtk.Align.CENTER });
+        pill.add_css_class('flat');
+        pill.add_css_class('ws-pill');
+        pill.set_tooltip_text('Overview');
+        pill.update_property([Gtk.AccessibleProperty.LABEL], ['Overview']);
+        const wrap = new Gtk.Box({ spacing: 3, valign: Gtk.Align.CENTER });
         for (let i = 0; i < WS_COUNT; i++) {
-            const dot = new Gtk.Button();
+            const dot = new Gtk.Box();
             dot.add_css_class('ws-dot');
-            dot.add_css_class('flat');
-            dot.set_tooltip_text(`Workspace ${i + 1}`);
-            ctx.connect(dot, 'clicked', () => switchTo(i));
             dots.push(dot);
-            container.append(dot);
+            wrap.append(dot);
         }
+        pill.set_child(wrap);
+        try {
+            const OverviewProxy = Gio.DBusProxy.makeProxyWrapper(OVERVIEW_IFACE);
+            const overview = OverviewProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Overview');
+            ctx.connect(pill, 'clicked', () =>
+                overview.ToggleRemote((_r, err) => {
+                    if (err) ctx.logError(err, 'workspace-switcher: Overview1.Toggle failed');
+                }));
+        } catch (e) {
+            ctx.logError(e, 'workspace-switcher: no Overview1 (nested without Core?)');
+        }
+        container.append(pill);
         syncDots();
     }
 

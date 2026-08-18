@@ -839,30 +839,30 @@ export function enable(ctx) {
     btn.update_property([Gtk.AccessibleProperty.LABEL], ['System controls']);
 
     // --- the GNOME-style indicator aggregate -------------------------------------
-    // The button shows LIVE STATUS icons (network with Wi-Fi strength, Bluetooth
-    // when connected, speaker volume level). The strip is the button's child from
-    // the start with an inline gear placeholder that shows only while NO status
-    // icon does — so machines without nmcli/wpctl keep a meaningful button, and
-    // one whose last icon hides (Bluetooth disconnects) never goes blank.
+    // The button shows LIVE STATUS icons, GNOME-ordered: camera/screen-capture
+    // and microphone in-use (privacy), network with Wi-Fi strength, Bluetooth
+    // when connected, Do Not Disturb, speaker volume, and an ALWAYS-VISIBLE
+    // power icon — GNOME's cue that this button is where session/power actions
+    // live (it also guarantees the button never goes blank, so no gear
+    // fallback is needed).
     // Self-contained lightweight polling: 10s + on panel open. All probes run
     // under LC_ALL=C (nmcli localizes STATE, wpctl obeys LC_NUMERIC — "0,50" on
     // this very machine's German locale), and each indicator carries a
     // generation counter so a slow stale callback can't overwrite newer state.
     {
         const strip = new Gtk.Box({ spacing: 6 });
+        const camIcon = new Gtk.Image({ icon_name: 'camera-web-symbolic', pixel_size: 14, visible: false });
+        const micIcon = new Gtk.Image({ icon_name: 'audio-input-microphone-symbolic', pixel_size: 14, visible: false });
         const netIcon = new Gtk.Image({ icon_name: 'network-offline-symbolic', pixel_size: 14, visible: false });
         const btIcon = new Gtk.Image({ icon_name: 'bluetooth-active-symbolic', pixel_size: 14, visible: false });
+        const dndIcon = new Gtk.Image({ icon_name: 'notifications-disabled-symbolic', pixel_size: 14, visible: false });
         const volIcon = new Gtk.Image({ icon_name: 'audio-volume-high-symbolic', pixel_size: 14, visible: false });
-        const gearIcon = new Gtk.Image({ icon_name: 'emblem-system-symbolic', pixel_size: 14 });
-        strip.append(netIcon);
-        strip.append(btIcon);
-        strip.append(volIcon);
-        strip.append(gearIcon);
+        const powerIcon = new Gtk.Image({ icon_name: 'system-shutdown-symbolic', pixel_size: 14 });
+        for (const i of [camIcon, micIcon, netIcon, btIcon, dndIcon, volIcon, powerIcon]) strip.append(i);
         btn.set_child(strip);
-        const updateGear = () => {
-            gearIcon.set_visible(
-                !netIcon.get_visible() && !btIcon.get_visible() && !volIcon.get_visible());
-        };
+        camIcon.set_tooltip_text('Camera or screen capture in use');
+        micIcon.set_tooltip_text('Microphone in use');
+        dndIcon.set_tooltip_text('Do Not Disturb');
 
         const wifiStrengthIcon = (signal) => {
             if (signal > 80) return 'network-wireless-signal-excellent-symbolic';
@@ -881,7 +881,6 @@ export function enable(ctx) {
                     // NM gone (or restarting): stale "connected" would lie.
                     netIcon.set_visible(false);
                     netIcon.set_tooltip_text(null);
-                    updateGear();
                     return;
                 }
                 const lines = out.trim().split('\n').map((l) => l.split(':'));
@@ -916,7 +915,6 @@ export function enable(ctx) {
                     netIcon.set_from_icon_name('network-offline-symbolic');
                     netIcon.set_tooltip_text('Offline');
                 }
-                updateGear();
             });
         };
 
@@ -933,7 +931,6 @@ export function enable(ctx) {
                     : 0;
                 btIcon.set_visible(n > 0);
                 btIcon.set_tooltip_text(n > 0 ? `Bluetooth: ${n} device${n === 1 ? '' : 's'}` : null);
-                updateGear();
             });
         };
 
@@ -947,7 +944,6 @@ export function enable(ctx) {
                 if (!m) {
                     volIcon.set_visible(false);
                     volIcon.set_tooltip_text(null);
-                    updateGear();
                     return;
                 }
                 volIcon.set_visible(true);
@@ -957,7 +953,22 @@ export function enable(ctx) {
                     : pct < 67 ? 'audio-volume-medium-symbolic'
                     : 'audio-volume-high-symbolic');
                 volIcon.set_tooltip_text(m[2] ? 'Muted' : `Volume ${pct}%`);
-                updateGear();
+            });
+        };
+
+        // Privacy indicators, GNOME-style: pipewire capture STREAMS are the
+        // truth — Stream/Input/Audio = something is recording audio (mic),
+        // Stream/Input/Video = something is consuming video (camera or a
+        // screen capture). One pw-cli listing covers both.
+        let privGen = 0;
+        const refreshPrivacy = () => {
+            const g = ++privGen;
+            spawn(ctx, life, ['env', 'LC_ALL=C', 'pw-cli', 'ls', 'Node'], (ok, out) => {
+                if (g !== privGen) return;
+                const mic = ok && out.includes('Stream/Input/Audio');
+                const cam = ok && out.includes('Stream/Input/Video');
+                micIcon.set_visible(mic);
+                camIcon.set_visible(cam);
             });
         };
 
@@ -965,6 +976,7 @@ export function enable(ctx) {
             refreshNet();
             refreshBt();
             refreshVol();
+            refreshPrivacy();
         };
         refreshAll();
         ctx.timeoutAddSeconds(10, () => {
@@ -973,6 +985,28 @@ export function enable(ctx) {
             return ctx.GLib.SOURCE_CONTINUE;
         });
         life.onOpen(refreshAll); // panel open = freshest icons
+
+        // Do Not Disturb — event-driven from the notification daemon's shell
+        // interface (Changed fires on every DND flip); one initial fetch.
+        try {
+            // NOTE: enable() destructures only Gtk from ctx — Gio must come
+            // from ctx here or the whole block dies as a silent ReferenceError.
+            const DndProxy = ctx.Gio.DBusProxy.makeProxyWrapper(`
+<node><interface name="org.theshell.Notifications1">
+  <method name="GetDnd"><arg type="b" direction="out" name="enabled"/></method>
+  <signal name="Changed"/>
+</interface></node>`);
+            DndProxy(ctx.Gio.DBus.session, 'org.freedesktop.Notifications', '/org/freedesktop/Notifications',
+                (p, err) => {
+                    if (!life.alive() || err) return;
+                    const syncDnd = () => p.GetDndRemote((result, e2) => {
+                        if (!life.alive()) return;
+                        dndIcon.set_visible(!e2 && result?.[0] === true);
+                    });
+                    ctx.subscribeSignal(p, 'Changed', syncDnd);
+                    syncDnd();
+                });
+        } catch (e) { /* nested without the daemon: no DND icon */ }
     }
 
     const pop = new Gtk.Popover();

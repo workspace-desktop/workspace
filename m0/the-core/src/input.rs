@@ -252,6 +252,7 @@ impl TheCore {
                 };
 
                 let pos = self.clamp_to_outputs(pointer.current_location() + event.delta());
+                self.check_hot_corner(pos);
 
                 let serial = SERIAL_COUNTER.next_serial();
                 let under = self.pointer_surface_under(pos);
@@ -284,6 +285,7 @@ impl TheCore {
                 let pos = self.clamp_to_outputs(
                     event.position_transformed(bbox.size) + bbox.loc.to_f64(),
                 );
+                self.check_hot_corner(pos);
 
                 // An armed overview drag follows the cursor; past the slop threshold it
                 // becomes a real drag (the renderer draws the ghost + drop feedback).
@@ -674,6 +676,31 @@ impl TheCore {
                 let vertical_amount = event.amount(Axis::Vertical).unwrap_or_else(|| {
                     event.amount_v120(Axis::Vertical).unwrap_or(0.0) * 15.0 / 120.
                 });
+
+                // GNOME: while the overview picker owns the screen, the wheel
+                // walks workspaces instead of scrolling any client. One step per
+                // wheel notch (±15.0 accumulated — trackpads add up too); no
+                // wrap-around, matching GNOME. The APP_GRID stage cedes input to
+                // the grid client (it pages itself), so only the picker captures.
+                if self.overview_showing() && !self.overview.app_grid {
+                    let amount = if vertical_amount != 0.0 {
+                        vertical_amount
+                    } else {
+                        horizontal_amount
+                    };
+                    self.overview_scroll_accum += amount;
+                    if self.overview_scroll_accum.abs() >= 15.0 {
+                        let step: i32 = if self.overview_scroll_accum > 0.0 { 1 } else { -1 };
+                        self.overview_scroll_accum = 0.0;
+                        let next = (self.active_workspace as i32 + step)
+                            .clamp(0, crate::workspace::WORKSPACE_COUNT as i32 - 1);
+                        if next as usize != self.active_workspace {
+                            self.activate_workspace(next as u32);
+                            self.queue_redraw();
+                        }
+                    }
+                    return;
+                }
                 let horizontal_amount_discrete = event.amount_v120(Axis::Horizontal);
                 let vertical_amount_discrete = event.amount_v120(Axis::Vertical);
 

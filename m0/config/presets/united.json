@@ -56,7 +56,7 @@
         "autoMount": false,
         "items": [
           {
-            "uuid": "app-grid@theshell",
+            "uuid": "dash@theshell",
             "slot": "start",
             "order": 0
           },

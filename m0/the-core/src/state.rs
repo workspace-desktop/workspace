@@ -207,6 +207,15 @@ pub struct TheCore {
     /// The client keeps them mapped its side; we stash them here so they can be re-mapped
     /// (shown) the moment the overview opens. See [`Self::reconcile_dash_layers`].
     pub hidden_dashes: Vec<(Output, WlrDesktopLayerSurface)>,
+    /// Frame-timing diagnostics (Diagnostics1 + the perf HUD).
+    pub perf: crate::perf::PerfStats,
+    /// Hot-corner hysteresis: true while the pointer sits in the top-left
+    /// trigger zone, so one shove toggles the overview exactly once and the
+    /// pointer must leave the (larger) re-arm zone before it can fire again.
+    pub hot_corner_inside: bool,
+    /// Accumulated wheel travel while the overview is up — scrolling walks
+    /// workspaces (GNOME), one step per wheel notch (±15.0).
+    pub overview_scroll_accum: f64,
     /// wl_surfaces whose zwlr_layer_surface role object the client has destroyed.
     /// smithay 0.7.0 resets their cached layer state to size 0×0 / no anchors but
     /// leaves its validating pre-commit hook installed, so the client's perfectly
@@ -537,6 +546,9 @@ impl TheCore {
             shot_children: Vec::new(),
             grid_children: Vec::new(),
             hidden_dashes: Vec::new(),
+            perf: crate::perf::PerfStats::new(),
+            hot_corner_inside: false,
+            overview_scroll_accum: 0.0,
             dead_layer_surfaces: std::collections::HashSet::new(),
             focused_layer: None,
             focus_before_layer: None,
@@ -606,6 +618,17 @@ impl TheCore {
                             data.state.set_workspace_layout(workspace as usize, kind)
                         }
                         DbusCmd::OverviewToggle => data.state.toggle_overview(),
+                        DbusCmd::PerfStats { reply } => {
+                            let _ = reply.send_blocking(data.state.perf.stats_json());
+                        }
+                        DbusCmd::SetPerfHud(enabled) => {
+                            data.state.perf.hud = enabled;
+                            if !enabled {
+                                data.state.perf.hud_cache = None;
+                            }
+                            data.state.arm_hud_timer();
+                            data.state.queue_redraw();
+                        }
                         DbusCmd::OpenScreenshotUI => data.state.spawn_shot_ui(),
                         DbusCmd::SetModal { ns, grant } => data.state.set_modal(ns, grant),
                         DbusCmd::Confirm { title, body, reply, mode } => {
@@ -2173,6 +2196,33 @@ impl TheCore {
             // Fade-in phase.
             None => self.start_time.elapsed().as_secs_f32() < 0.35,
             Some((at, _)) => self.start_time.elapsed().saturating_sub(at) < Self::SPLASH_FADE,
+        }
+    }
+
+
+    /// While the perf HUD is on, a 500 ms repeating redraw keeps it LIVE — an
+    /// idle (demand-rendered) session would otherwise freeze the numbers at
+    /// their last value. Self-terminating: the timer drops itself the moment
+    /// the HUD is switched off. No-op if already armed.
+    pub fn arm_hud_timer(&mut self) {
+        if !self.perf.hud || self.perf.hud_timer_armed {
+            return;
+        }
+        let timer = smithay::reexports::calloop::timer::Timer::from_duration(
+            std::time::Duration::from_millis(500),
+        );
+        match self.loop_handle.insert_source(timer, |_, _, data| {
+            if !data.state.perf.hud {
+                data.state.perf.hud_timer_armed = false;
+                return smithay::reexports::calloop::timer::TimeoutAction::Drop;
+            }
+            data.state.queue_redraw();
+            smithay::reexports::calloop::timer::TimeoutAction::ToDuration(
+                std::time::Duration::from_millis(500),
+            )
+        }) {
+            Ok(_) => self.perf.hud_timer_armed = true,
+            Err(e) => tracing::warn!(error = ?e, "perf: HUD refresh timer failed to arm"),
         }
     }
 

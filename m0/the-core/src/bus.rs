@@ -41,6 +41,7 @@ pub const WORKSPACES_PATH: &str = "/org/theshell/Workspaces";
 pub const OVERVIEW_PATH: &str = "/org/theshell/Overview";
 pub const WINDOWS_PATH: &str = "/org/theshell/Windows";
 pub const OUTPUTS_PATH: &str = "/org/theshell/Outputs";
+pub const DIAGNOSTICS_PATH: &str = "/org/theshell/Diagnostics";
 
 /// Which trusted system-modal UI the Core should spawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +139,10 @@ pub enum DbusCmd {
     },
     /// `Outputs1.Confirm` — keep (and persist) a confirm-gated apply.
     ConfirmOutputs { reply: async_channel::Sender<String> },
+    /// `Diagnostics1.GetStats` — frame-timing snapshot as JSON.
+    PerfStats { reply: async_channel::Sender<String> },
+    /// `Diagnostics1.SetHud` — toggle the on-screen perf HUD.
+    SetPerfHud(bool),
     /// `Outputs1.Revert` — restore the last confirmed config now, instead of
     /// waiting out the compositor's watchdog.
     RevertOutputs { reply: async_channel::Sender<String> },
@@ -985,8 +990,53 @@ fn build(
                 cmd_tx: cmd_tx.clone(),
             },
         )?
-        .serve_at(OUTPUTS_PATH, Outputs1 { shared, cmd_tx })?
+        .serve_at(
+            OUTPUTS_PATH,
+            Outputs1 {
+                shared,
+                cmd_tx: cmd_tx.clone(),
+            },
+        )?
+        .serve_at(DIAGNOSTICS_PATH, Diagnostics1 { cmd_tx })?
         .build()
+}
+
+/// `org.theshell.Diagnostics1` — frame-timing diagnostics. Read-only stats are
+/// unprivileged (nothing sensitive: fps + render durations); the HUD toggle is
+/// privileged like every other stage-changing call.
+struct Diagnostics1 {
+    cmd_tx: Sender<DbusCmd>,
+}
+
+#[zbus::interface(name = "org.theshell.Diagnostics1")]
+impl Diagnostics1 {
+    /// `GetStats() → s` — `{"backend","fps","frame_ms_avg","frame_ms_max",
+    /// "frames_total","damage_skips","window_frames"}`, computed on the
+    /// compositor thread from the live rolling window.
+    async fn get_stats(&self) -> zbus::fdo::Result<String> {
+        let (tx, rx) = async_channel::bounded::<String>(1);
+        self.cmd_tx
+            .send(DbusCmd::PerfStats { reply: tx })
+            .map_err(to_fdo)?;
+        rx.recv()
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("core torn down".into()))
+    }
+
+    /// `SetHud(b enabled)` — draw (or drop) the on-screen fps/frame-time line.
+    /// PRIVILEGED: shell components only.
+    async fn set_hud(
+        &self,
+        enabled: bool,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
+        self.cmd_tx
+            .send(DbusCmd::SetPerfHud(enabled))
+            .map_err(to_fdo)?;
+        Ok(())
+    }
 }
 
 /// Read the desktop color-scheme via the settings portal (works on the session bus the

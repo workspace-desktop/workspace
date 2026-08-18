@@ -296,6 +296,55 @@ impl TheCore {
         }
     }
 
+    /// GNOME hot corner: shoving the pointer into the top-left corner of the
+    /// FIRST output toggles the overview (the workspace pill in the bar is the
+    /// same toggle; this is the mouse-slam path). Hysteresis: one toggle per
+    /// visit — the pointer must leave a larger re-arm zone before the corner
+    /// can fire again, so resting the cursor there doesn't strobe the stage.
+    pub fn check_hot_corner(&mut self, pos: smithay::utils::Point<f64, smithay::utils::Logical>) {
+        const TRIGGER: f64 = 2.0; // pointer pressed into the corner pixel-ish zone
+        const REARM: f64 = 48.0; // must retreat this far before the next trigger
+
+        let Some(geo) = self
+            .space
+            .outputs()
+            .next()
+            .cloned()
+            .and_then(|o| self.space.output_geometry(&o))
+        else {
+            return;
+        };
+        let dx = pos.x - geo.loc.x as f64;
+        let dy = pos.y - geo.loc.y as f64;
+
+        if self.hot_corner_inside {
+            // Negative = the pointer is on another output entirely; that
+            // re-arms too (and must never TRIGGER, below).
+            if dx > REARM || dy > REARM || dx < 0.0 || dy < 0.0 {
+                self.hot_corner_inside = false;
+            }
+            return;
+        }
+        if (0.0..=TRIGGER).contains(&dx) && (0.0..=TRIGGER).contains(&dy) {
+            self.hot_corner_inside = true;
+            // The system modal owns ALL input while up — no stage flips under it.
+            if self.modal.as_ref().is_some_and(|s| s.alive()) {
+                return;
+            }
+            // Grabbed pointer (window move/resize) = the user is dragging, not
+            // asking for the overview.
+            if self.seat.get_pointer().is_some_and(|p| p.is_grabbed()) {
+                return;
+            }
+            if self.overview_stage() != 0 {
+                self.set_overview_stage(0, true);
+            } else {
+                self.set_overview_stage(1, true);
+            }
+            self.queue_redraw();
+        }
+    }
+
     /// Enter (`true`) or leave (`false`) the WINDOW_PICKER stage.
     pub fn set_overview(&mut self, show: bool, animate: bool) {
         if show == self.overview.showing {
@@ -304,6 +353,9 @@ impl TheCore {
         // A live move/resize drag cannot meaningfully continue into (or out of) the
         // shrunken scene — end it cleanly first, same as a workspace switch does.
         self.cancel_pointer_grab();
+        // Residual wheel travel from the last visit must not fire an instant
+        // switch on the next one.
+        self.overview_scroll_accum = 0.0;
         // Mirror an in-flight animation instead of restarting its clock: reversing
         // mid-zoom must continue from the CURRENT frame, not snap to the far end and
         // animate back. (Mirrored in raw-progress space; the easing asymmetry across
@@ -1136,6 +1188,12 @@ where
         Kind::Unspecified,
     )));
 
+
+    // The perf HUD stays visible through the overview (that's when you're
+    // usually measuring) — front-most, same builder as the chrome path.
+    if let Some(e) = crate::overlay::hud_render_element(state, renderer) {
+        out.insert(0, OverviewElement::Text(e));
+    }
     out
 }
 
