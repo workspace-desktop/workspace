@@ -175,10 +175,12 @@ impl CompositorHandler for TheCore {
             if let Some(f) = win.user_data().get::<FocusOnMap>() {
                 f.0.set(false); // one shot — later commits are ordinary
             }
-            if self.overview_showing() {
-                // A window mapping BEHIND the overview/app-grid must not steal
-                // the keyboard from the picker; it gets focused when the
-                // overview closes (set_overview drains this).
+            if self.overview_showing() || self.focused_layer.as_ref().is_some_and(|l| l.alive()) {
+                // A window mapping BEHIND the overview/app-grid — or while a
+                // keyboard-interactive LAYER (the launcher) holds focus — must
+                // not steal the keyboard. It gets focused when the overview
+                // closes (set_overview drains this) or when the layer goes
+                // away (refresh_layer_keyboard_focus drains it).
                 self.pending_map_focus = Some(win);
             } else {
                 self.focus_new_window(&win);
@@ -1100,6 +1102,14 @@ impl TheCore {
                 // destroy); if the user moved focus to another surface, leave it.
                 let current = keyboard.current_focus();
                 if current.is_none() || current == prev {
+                    // A window that mapped WHILE the layer held focus is the
+                    // NEWER intent (launcher → app started → launcher closed):
+                    // it wins over restoring the pre-layer window.
+                    if let Some(win) = self.pending_map_focus.take() {
+                        self.focus_before_layer = None;
+                        self.focus_new_window(&win);
+                        return;
+                    }
                     let restore = self.focus_before_layer.take().filter(|s| {
                         s.alive()
                             && self
@@ -1111,6 +1121,7 @@ impl TheCore {
                     keyboard.set_focus(self, restore, SERIAL_COUNTER.next_serial());
                 } else {
                     self.focus_before_layer = None;
+                    self.pending_map_focus = None; // the user moved on — respect it
                 }
             }
         }

@@ -186,7 +186,10 @@ impl TheCore {
         if self.modal.as_ref().is_some_and(|s| s.alive()) {
             return;
         }
-        if !window.alive() {
+        // Alive AND in the ACTIVE Space: a workspace switch while the focus was
+        // pending stashed the window — focusing an invisible surface would
+        // deactivate the visible workspace and type into the void.
+        if !window.alive() || !self.space.elements().any(|w| w == window) {
             return;
         }
         self.space.raise_element(window, true);

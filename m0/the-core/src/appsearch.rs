@@ -9,15 +9,25 @@ use std::path::{Path, PathBuf};
 /// One launchable application entry.
 #[derive(Debug, Clone)]
 pub struct AppEntry {
+    /// Localized display name (the one the user sees elsewhere in the shell).
     pub name: String,
+    /// Unlocalized `Name` — matched too, so both spellings find the app.
+    pub name_c: String,
     pub exec: String,
+    pub icon: Option<String>,
+    pub path: PathBuf,
 }
 
-/// Directories holding `applications/*.desktop`, per the XDG basedir spec.
+/// Directories holding `applications/*.desktop`, per the XDG basedir spec:
+/// `$XDG_DATA_HOME` (default `~/.local/share`), then `$XDG_DATA_DIRS`.
 fn app_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(Path::new(&home).join(".local/share/applications"));
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/share")));
+    if let Some(dh) = data_home {
+        dirs.push(dh.join("applications"));
     }
     let data_dirs = std::env::var("XDG_DATA_DIRS")
         .unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
@@ -27,13 +37,34 @@ fn app_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Locale keys to try for `Name[...]`, most specific first — `de_DE.UTF-8`
+/// yields `["de_DE", "de"]` per the Desktop Entry localized-key fallback.
+fn locale_keys() -> Vec<String> {
+    let raw = std::env::var("LC_ALL")
+        .or_else(|_| std::env::var("LC_MESSAGES"))
+        .or_else(|_| std::env::var("LANG"))
+        .unwrap_or_default();
+    let base = raw.split('.').next().unwrap_or("").trim();
+    if base.is_empty() || base == "C" || base == "POSIX" {
+        return Vec::new();
+    }
+    let mut keys = vec![base.to_string()];
+    if let Some(lang) = base.split('_').next() {
+        if lang != base {
+            keys.push(lang.to_string());
+        }
+    }
+    keys
+}
+
 /// Parse the `[Desktop Entry]` section of one file. Returns `None` for anything
 /// that isn't a visible, launchable application (NoDisplay/Hidden, no Exec,
 /// `Terminal=true` — we have no terminal-wrapper story here, the launcher does).
-fn parse_entry(path: &Path) -> Option<AppEntry> {
+fn parse_entry(path: &Path, locales: &[String]) -> Option<AppEntry> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut in_main = false;
-    let (mut name, mut exec) = (None::<String>, None::<String>);
+    let (mut name, mut exec, mut icon) = (None::<String>, None::<String>, None::<String>);
+    let mut localized: Vec<Option<String>> = vec![None; locales.len()];
     let (mut app_type, mut no_display, mut hidden, mut terminal) =
         (None::<String>, false, false, false);
     for line in text.lines() {
@@ -48,22 +79,41 @@ fn parse_entry(path: &Path) -> Option<AppEntry> {
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
-        match k.trim() {
+        let k = k.trim();
+        match k {
             "Name" => name = Some(v.trim().to_string()),
             "Exec" => exec = Some(v.trim().to_string()),
+            "Icon" => icon = Some(v.trim().to_string()),
             "Type" => app_type = Some(v.trim().to_string()),
             "NoDisplay" => no_display = v.trim() == "true",
             "Hidden" => hidden = v.trim() == "true",
             "Terminal" => terminal = v.trim() == "true",
-            _ => {}
+            _ => {
+                // `Name[de_DE]` / `Name[de]`: the name the user actually SEES on
+                // a localized system — matched alongside the C name.
+                for (i, loc) in locales.iter().enumerate() {
+                    if k == format!("Name[{loc}]") {
+                        localized[i] = Some(v.trim().to_string());
+                    }
+                }
+            }
         }
     }
     if app_type.as_deref() != Some("Application") || no_display || hidden || terminal {
         return None;
     }
+    let name_c = name?;
+    let display = localized
+        .into_iter()
+        .flatten()
+        .next()
+        .unwrap_or_else(|| name_c.clone());
     Some(AppEntry {
-        name: name?,
+        name: display,
+        name_c,
         exec: exec?,
+        icon,
+        path: path.to_path_buf(),
     })
 }
 
@@ -73,6 +123,7 @@ fn parse_entry(path: &Path) -> Option<AppEntry> {
 /// wins per desktop-id (user dirs shadow system dirs, XDG precedence order).
 pub fn best_match(query: &str) -> Option<AppEntry> {
     let q = query.to_lowercase();
+    let locales = locale_keys();
     let mut seen = std::collections::HashSet::new();
     let mut best: Option<(u8, String, AppEntry)> = None;
     for dir in app_dirs() {
@@ -91,21 +142,27 @@ pub fn best_match(query: &str) -> Option<AppEntry> {
             if !seen.insert(stem.clone()) {
                 continue; // shadowed by an earlier (higher-precedence) dir
             }
-            let Some(entry) = parse_entry(&path) else {
+            let Some(entry) = parse_entry(&path, &locales) else {
                 continue;
             };
-            let name = entry.name.to_lowercase();
-            let rank = if name == q {
-                4
-            } else if name.starts_with(&q) {
-                3
-            } else if name.contains(&q) {
-                2
-            } else if stem.contains(&q) {
-                1
-            } else {
-                0
+            // Both spellings count: the localized display name (what the user
+            // sees) and the C name (what docs/muscle memory often use).
+            let rank_of = |name: &str| {
+                let name = name.to_lowercase();
+                if name == q {
+                    4
+                } else if name.starts_with(&q) {
+                    3
+                } else if name.contains(&q) {
+                    2
+                } else {
+                    0
+                }
             };
+            let name = entry.name.to_lowercase();
+            let rank: u8 = rank_of(&entry.name)
+                .max(rank_of(&entry.name_c))
+                .max(if stem.contains(&q) { 1 } else { 0 });
             if rank == 0 {
                 continue;
             }
@@ -121,30 +178,47 @@ pub fn best_match(query: &str) -> Option<AppEntry> {
     best.map(|(_, _, e)| e)
 }
 
-/// Launch an entry ON THE CORE's display: field codes stripped, `WAYLAND_DISPLAY`
-/// pointed at our socket (the Core's own env has the HOST's or none — a child
-/// inheriting it would open elsewhere), and the gtk4-layer-shell shim filtered
-/// out of `LD_PRELOAD` (the supervisor exports it session-wide for the shell's
-/// GTK chrome; a GTK3/Qt app crashes under it). Fire-and-forget via `sh -c` so
+/// POSIX single-quote an argument for `sh -c` interpolation.
+fn shq(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Launch an entry ON THE CORE's display: file/URL field codes empty (we launch
+/// bare) while `%i`/`%c`/`%k` expand per spec, `WAYLAND_DISPLAY` pointed at our
+/// socket (the Core's own env has the HOST's or none — a child inheriting it
+/// would open elsewhere), and the gtk4-layer-shell shim filtered out of
+/// `LD_PRELOAD` (the supervisor exports it session-wide for the shell's GTK
+/// chrome; a GTK3/Qt app crashes under it). Fire-and-forget via `sh -c` so
 /// quoted Exec arguments keep their freedesktop semantics.
 pub fn launch(entry: &AppEntry, socket: &std::ffi::OsStr) {
+    // Field codes per the Desktop Entry spec: file/URL codes empty (we launch
+    // bare), but %i/%c/%k EXPAND — entries like `Exec=app -qwindowtitle %c`
+    // genuinely depend on them (mirrors the launcher's spawnOnCore).
     let exec = entry
         .exec
         .replace("%%", "\u{0}")
-        .replace(['\u{2030}'], "") // never emitted by parse, defensive
         .replace("%U", "")
         .replace("%u", "")
         .replace("%F", "")
         .replace("%f", "")
-        .replace("%i", "")
-        .replace("%c", "")
-        .replace("%k", "")
+        .replace(
+            "%i",
+            &entry
+                .icon
+                .as_ref()
+                .map(|i| format!("--icon {}", shq(i)))
+                .unwrap_or_default(),
+        )
+        .replace("%c", &shq(&entry.name))
+        .replace("%k", &shq(&entry.path.to_string_lossy()))
         .replace('\u{0}', "%")
         .trim()
         .to_string();
     if exec.is_empty() {
         return;
     }
+    // glibc's ld.so accepts BOTH colon and space separators in LD_PRELOAD;
+    // split on both (same as the launcher's childEnv) and rejoin with ':'.
     let preload = std::env::var("LD_PRELOAD")
         .unwrap_or_default()
         .split([':', ' '])
@@ -193,9 +267,9 @@ mod tests {
             "c.desktop",
             "[Desktop Entry]\nType=Application\nName=Gamma\nExec=gamma\nTerminal=true\n",
         );
-        assert!(parse_entry(&dir.join("a.desktop")).is_some());
-        assert!(parse_entry(&dir.join("b.desktop")).is_none());
-        assert!(parse_entry(&dir.join("c.desktop")).is_none());
+        assert!(parse_entry(&dir.join("a.desktop"), &[]).is_some());
+        assert!(parse_entry(&dir.join("b.desktop"), &[]).is_none());
+        assert!(parse_entry(&dir.join("c.desktop"), &[]).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -203,7 +277,10 @@ mod tests {
     fn field_code_strip() {
         let e = AppEntry {
             name: "X".into(),
+            name_c: "X".into(),
             exec: "run %U --flag %f 100%%".into(),
+            icon: None,
+            path: PathBuf::from("/tmp/x.desktop"),
         };
         let stripped = e
             .exec
