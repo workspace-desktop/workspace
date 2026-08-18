@@ -838,6 +838,143 @@ export function enable(ctx) {
     const btn = new Gtk.MenuButton({ icon_name: 'emblem-system-symbolic', tooltip_text: 'System controls' });
     btn.update_property([Gtk.AccessibleProperty.LABEL], ['System controls']);
 
+    // --- the GNOME-style indicator aggregate -------------------------------------
+    // The button shows LIVE STATUS icons (network with Wi-Fi strength, Bluetooth
+    // when connected, speaker volume level). The strip is the button's child from
+    // the start with an inline gear placeholder that shows only while NO status
+    // icon does — so machines without nmcli/wpctl keep a meaningful button, and
+    // one whose last icon hides (Bluetooth disconnects) never goes blank.
+    // Self-contained lightweight polling: 10s + on panel open. All probes run
+    // under LC_ALL=C (nmcli localizes STATE, wpctl obeys LC_NUMERIC — "0,50" on
+    // this very machine's German locale), and each indicator carries a
+    // generation counter so a slow stale callback can't overwrite newer state.
+    {
+        const strip = new Gtk.Box({ spacing: 6 });
+        const netIcon = new Gtk.Image({ icon_name: 'network-offline-symbolic', pixel_size: 14, visible: false });
+        const btIcon = new Gtk.Image({ icon_name: 'bluetooth-active-symbolic', pixel_size: 14, visible: false });
+        const volIcon = new Gtk.Image({ icon_name: 'audio-volume-high-symbolic', pixel_size: 14, visible: false });
+        const gearIcon = new Gtk.Image({ icon_name: 'emblem-system-symbolic', pixel_size: 14 });
+        strip.append(netIcon);
+        strip.append(btIcon);
+        strip.append(volIcon);
+        strip.append(gearIcon);
+        btn.set_child(strip);
+        const updateGear = () => {
+            gearIcon.set_visible(
+                !netIcon.get_visible() && !btIcon.get_visible() && !volIcon.get_visible());
+        };
+
+        const wifiStrengthIcon = (signal) => {
+            if (signal > 80) return 'network-wireless-signal-excellent-symbolic';
+            if (signal > 55) return 'network-wireless-signal-good-symbolic';
+            if (signal > 30) return 'network-wireless-signal-ok-symbolic';
+            if (signal > 5) return 'network-wireless-signal-weak-symbolic';
+            return 'network-wireless-signal-none-symbolic';
+        };
+
+        let netGen = 0;
+        const refreshNet = () => {
+            const g = ++netGen;
+            spawn(ctx, life, ['env', 'LC_ALL=C', 'nmcli', '-t', '-f', 'TYPE,STATE', 'device'], (ok, out) => {
+                if (g !== netGen) return; // a newer probe owns the icon now
+                if (!ok) {
+                    // NM gone (or restarting): stale "connected" would lie.
+                    netIcon.set_visible(false);
+                    netIcon.set_tooltip_text(null);
+                    updateGear();
+                    return;
+                }
+                const lines = out.trim().split('\n').map((l) => l.split(':'));
+                const wifiUp = lines.some(([t, s]) => t === 'wifi' && s?.startsWith('connected'));
+                const wiredUp = lines.some(([t, s]) =>
+                    (t === 'ethernet' || t === '802-3-ethernet') && s?.startsWith('connected'));
+                netIcon.set_visible(true);
+                if (wifiUp) {
+                    // Active AP strength for the true GNOME look.
+                    spawn(ctx, life, ['env', 'LC_ALL=C', 'nmcli', '-t', '-f', 'IN-USE,SIGNAL', 'dev', 'wifi'], (ok2, out2) => {
+                        if (g !== netGen) return;
+                        let signal = null;
+                        if (ok2) {
+                            const act = out2.trim().split('\n').find((l) => l.startsWith('*'));
+                            const s = parseInt(act?.split(':')[1] ?? '', 10);
+                            if (Number.isFinite(s)) signal = Math.max(0, Math.min(100, s));
+                        }
+                        if (signal === null) {
+                            // Mid-transition / scan unavailable: an honest
+                            // generic beats a fabricated "excellent".
+                            netIcon.set_from_icon_name('network-wireless-symbolic');
+                            netIcon.set_tooltip_text('Wi-Fi');
+                        } else {
+                            netIcon.set_from_icon_name(wifiStrengthIcon(signal));
+                            netIcon.set_tooltip_text(`Wi-Fi ${signal}%`);
+                        }
+                    });
+                } else if (wiredUp) {
+                    netIcon.set_from_icon_name('network-wired-symbolic');
+                    netIcon.set_tooltip_text('Wired');
+                } else {
+                    netIcon.set_from_icon_name('network-offline-symbolic');
+                    netIcon.set_tooltip_text('Offline');
+                }
+                updateGear();
+            });
+        };
+
+        let btGen = 0;
+        const refreshBt = () => {
+            const g = ++btGen;
+            spawn(ctx, life, ['env', 'LC_ALL=C', 'bluetoothctl', 'devices', 'Connected'], (ok, out) => {
+                if (g !== btGen) return;
+                // GNOME-style conditional: shown only while something is
+                // connected. Count only real device lines (MAC-shaped).
+                const n = ok
+                    ? out.trim().split('\n')
+                        .filter((l) => /^Device ([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2} /.test(l)).length
+                    : 0;
+                btIcon.set_visible(n > 0);
+                btIcon.set_tooltip_text(n > 0 ? `Bluetooth: ${n} device${n === 1 ? '' : 's'}` : null);
+                updateGear();
+            });
+        };
+
+        let volGen = 0;
+        const refreshVol = () => {
+            const g = ++volGen;
+            spawn(ctx, life, ['env', 'LC_ALL=C', 'wpctl', 'get-volume', '@DEFAULT_AUDIO_SINK@'], (ok, out) => {
+                if (g !== volGen) return;
+                // Comma accepted as defense-in-depth should LC_ALL not stick.
+                const m = ok && out.match(/Volume:\s*([0-9]+[.,]?[0-9]*)(\s*\[MUTED\])?/);
+                if (!m) {
+                    volIcon.set_visible(false);
+                    volIcon.set_tooltip_text(null);
+                    updateGear();
+                    return;
+                }
+                volIcon.set_visible(true);
+                const pct = Math.round(parseFloat(m[1].replace(',', '.')) * 100);
+                volIcon.set_from_icon_name(m[2] ? 'audio-volume-muted-symbolic'
+                    : pct < 34 ? 'audio-volume-low-symbolic'
+                    : pct < 67 ? 'audio-volume-medium-symbolic'
+                    : 'audio-volume-high-symbolic');
+                volIcon.set_tooltip_text(m[2] ? 'Muted' : `Volume ${pct}%`);
+                updateGear();
+            });
+        };
+
+        const refreshAll = () => {
+            refreshNet();
+            refreshBt();
+            refreshVol();
+        };
+        refreshAll();
+        ctx.timeoutAddSeconds(10, () => {
+            if (!life.alive()) return ctx.GLib.SOURCE_REMOVE;
+            refreshAll();
+            return ctx.GLib.SOURCE_CONTINUE;
+        });
+        life.onOpen(refreshAll); // panel open = freshest icons
+    }
+
     const pop = new Gtk.Popover();
     pop.add_css_class('theshell-menu');
     pop.add_css_class('quick-settings');
