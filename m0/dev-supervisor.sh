@@ -503,6 +503,7 @@ while true; do
             if [ "$NOTIF_FAST" -ge "$MAX_FAST_CRASHES" ]; then
                 echo "[supervisor] the-notifications crash-looped ${NOTIF_FAST}×; disabling it (session continues)"
                 NOTIF_DISABLED=1
+                NOTIF_PID="" # already reaped — cleanup() must never TERM a reused pid
             else
                 b="$(backoff_for "$NOTIF_FAST")"
                 echo "[supervisor] restarting the-notifications in ${b}s"

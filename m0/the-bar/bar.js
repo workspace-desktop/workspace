@@ -122,8 +122,30 @@ app.connect('activate', () => {
         }
         for (const cfg of want) {
             const inst = bars.get(cfg.id);
-            if (inst) inst.reconcile(cfg);
-            else {
+            // The container type is fixed at build (CenterBox for `fill`, plain Box
+            // otherwise — see buildBar); a live edit crossing that boundary rebuilds.
+            if (inst && inst.fillLayout === (cfg.length === 'fill')) inst.reconcile(cfg);
+            else if (inst) {
+                // DEFER the rebuild: syncBars is called synchronously from the
+                // bar's own editor commit path, and destroying the instance here
+                // would tear down the very popover/handles the caller is still
+                // unwinding through. The idle runs after the commit returns; it
+                // re-enters syncBars so the rebuild uses the config CURRENT at
+                // that moment (another edit may have landed meanwhile).
+                if (!inst.rebuildQueued) {
+                    inst.rebuildQueued = true;
+                    log(`the-bar: rebuilding bar '${cfg.id}' (length layout changed)`);
+                    GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                        const cur = bars.get(cfg.id);
+                        if (cur) {
+                            cur.destroy();
+                            bars.delete(cfg.id);
+                        }
+                        syncBars();
+                        return GLib.SOURCE_REMOVE;
+                    });
+                }
+            } else {
                 log(`the-bar: building '${cfg.id}' (mode=${cfg.mode}, edge=${cfg.edge}, length=${cfg.length})`);
                 bars.set(cfg.id, buildBar(cfg));
             }
@@ -200,7 +222,17 @@ function buildBar(cfg0) {
         // top/bottom edges, vertical for left/right.
         const horizontal = derived.orientation === 'horizontal';
         const ORIENT = horizontal ? Gtk.Orientation.HORIZONTAL : Gtk.Orientation.VERTICAL;
-        const bar = new Gtk.CenterBox({ orientation: ORIENT });
+        // GTK4's CenterBox measures SYMMETRICALLY: natural length = 2×max(start,
+        // end) + center, even when center/end are EMPTY (GtkCenterLayout, so not
+        // overridable). A stretched `fill` bar never shows it — and needs the true
+        // center-under-the-clock behavior — but a natural-sized bar (fit / fixed /
+        // free) would DOUBLE its surface into a half-blank capsule. Those get a
+        // plain Box: honest natural size, slots packed start→center→end. syncBars
+        // rebuilds the bar when a live edit crosses the fill boundary.
+        const isFill = barCfg.length === 'fill';
+        const bar = isFill
+            ? new Gtk.CenterBox({ orientation: ORIENT })
+            : new Gtk.Box({ orientation: ORIENT });
         bar.add_css_class('bar-surface');
         bar.set_overflow(Gtk.Overflow.HIDDEN); // clip children to the rounded outline
         applyBarRadius(bar, barCfg.radius || 0);
@@ -223,9 +255,21 @@ function buildBar(cfg0) {
             center: new Gtk.Box({ spacing: 8, orientation: ORIENT }),
             end: new Gtk.Box({ spacing: 8, orientation: ORIENT }),
         };
-        bar.set_start_widget(slots.start);
-        bar.set_center_widget(slots.center);
-        bar.set_end_widget(slots.end);
+        if (isFill) {
+            bar.set_start_widget(slots.start);
+            bar.set_center_widget(slots.center);
+            bar.set_end_widget(slots.end);
+        } else {
+            bar.append(slots.start);
+            bar.append(slots.center);
+            bar.append(slots.end);
+            // Approximate the CenterBox roles when the surface is WIDER than its
+            // content (a free bar with an explicit width/height): the center slot
+            // absorbs the slack and centers its own content, which pushes the end
+            // slot onto the trailing edge. A natural-size bar has no slack, so
+            // this is invisible there. (alignBoxSlots re-applies on re-orient.)
+            alignBoxSlots(slots, horizontal);
+        }
 
         // The geometry extensions see (ctx.barEdge / ctx.barSize): tracks every reconcile,
         // INCLUDING live previews — the editor re-arranges the bar before saving, and a
@@ -373,6 +417,7 @@ function buildBar(cfg0) {
             const horiz = d.orientation === 'horizontal';
             const ORIENT2 = horiz ? Gtk.Orientation.HORIZONTAL : Gtk.Orientation.VERTICAL;
             for (const w of [bar, slots.start, slots.center, slots.end]) w.set_orientation(ORIENT2);
+            if (!isFill) alignBoxSlots(slots, horiz); // expand axis follows orientation
             if (cfg.edge !== _lastEdge || cfg.size !== _lastSize) {
                 _lastEdge = cfg.edge;
                 _lastSize = cfg.size;
@@ -495,7 +540,7 @@ function buildBar(cfg0) {
         inbarSync = () => inbar.sync();
         editorRefresh = (cfg) => editor.refreshBase(cfg);
         // Edit mode toggles the insertion points (markers exist only while the popover
-        // shows); async extension mounts re-seat them.
+        // shows); async extension mounts (and slot moves / spacer reseats) re-seat them.
         editor.popover.connect('show', () => inbar.sync());
         editor.popover.connect('closed', () => inbar.sync());
         host.onContentChanged = () => inbar.sync();
@@ -514,6 +559,8 @@ function buildBar(cfg0) {
                 host.dispose();
                 win.destroy();
             },
+            /// Which container this bar was built with (syncBars rebuilds on change).
+            fillLayout: isFill,
         };
     }
 
@@ -524,6 +571,17 @@ function buildBar(cfg0) {
     // next 'activate' must be allowed to retry rather than stay permanently stuck.
     _started = true;
 });
+
+// Plain-Box (non-fill) bars: give the center slot the expand role so any slack —
+// a free bar with an explicit main-axis size — is absorbed there, its content
+// centered within it, and the end slot pushed to the trailing edge. The expand
+// axis must follow the bar's orientation, so this re-applies on every re-orient.
+function alignBoxSlots(slots, horiz) {
+    slots.center.hexpand = horiz;
+    slots.center.vexpand = !horiz;
+    slots.center.halign = horiz ? Gtk.Align.CENTER : Gtk.Align.FILL;
+    slots.center.valign = horiz ? Gtk.Align.FILL : Gtk.Align.CENTER;
+}
 
 // Size request for a free bar: width×height (0 = natural on that axis), but the CROSS-axis
 // floors to the thickness so empty async-loading slots don't balloon toward GTK's default

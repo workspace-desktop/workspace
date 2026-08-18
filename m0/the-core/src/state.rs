@@ -8,7 +8,6 @@ use std::{ffi::OsString, rc::Rc, sync::Arc, time::Duration};
 
 use crate::bus::{self, BusSignal, DbusCmd, SharedState};
 use crate::layout::{DropZone, Layout, LayoutArea, WinId, WinIdAllocator, Workspace};
-use crate::workspace::WORKSPACE_COUNT;
 use crate::CalloopData;
 use smithay::{
     backend::renderer::element::solid::SolidColorBuffer,
@@ -1130,6 +1129,11 @@ impl TheCore {
                 let mut map = layer_map_for_output(&output);
                 let _ = map.map_layer(&layer);
             }
+            // Stashed dashes are invisible to update_preferred_scales (it walks
+            // MAPPED layers), so an output scale change while the overview was
+            // closed left them at the old fractional scale — push the current
+            // scales now that they're mapped again.
+            self.update_preferred_scales();
         } else {
             // Unmap every currently-mapped dash and stash it for the next open.
             for output in self.space.outputs().cloned().collect::<Vec<_>>() {

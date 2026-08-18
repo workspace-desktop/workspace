@@ -33,7 +33,19 @@
           {
             "uuid": "pinned-dock@theshell",
             "slot": "start",
-            "order": 2
+            "order": 2,
+            "settings": {
+              "defaults": [
+                "firefox",
+                "firefox_firefox",
+                "org.mozilla.firefox",
+                "org.gnome.Nautilus",
+                "org.gnome.TextEditor",
+                "org.gnome.Calculator",
+                "org.gnome.Console",
+                "org.gnome.Terminal"
+              ]
+            }
           },
           {
             "uuid": "taskbar@theshell",

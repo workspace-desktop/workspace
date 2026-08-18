@@ -69,6 +69,21 @@ export function enable(ctx) {
         // new child per tick (unbounded process storm). A 60s watchdog kills
         // a truly wedged run so the slot frees up.
         if (ui.running) return;
+        // Re-check the trust gate at EXEC time, not only at scan time: a script
+        // made group/world-writable between rescans must not keep executing for
+        // up to 10 more seconds on its timer.
+        try {
+            const info = Gio.File.new_for_path(path).query_info(
+                'unix::uid,unix::mode', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+            const uid = info.get_attribute_uint32('unix::uid');
+            const mode = info.get_attribute_uint32('unix::mode');
+            if (uid !== new Gio.Credentials().get_unix_user() || (mode & 0o022) !== 0) {
+                ctx.log(`script-widget: refusing untrusted ${path} (uid/permissions)`);
+                return;
+            }
+        } catch (e) {
+            return; // vanished — the next rescan drops it
+        }
         ui.running = true;
         try {
             const proc = Gio.Subprocess.new([path],

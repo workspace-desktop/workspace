@@ -86,8 +86,10 @@ export function enable(ctx) {
     const writePins = () => {
         try {
             GLib.file_set_contents(pinsPath, `${JSON.stringify(pins, null, 2)}\n`);
+            return true;
         } catch (e) {
             ctx.logError(e, 'pinned-dock: could not write pins.json');
+            return false;
         }
     };
 
@@ -178,7 +180,47 @@ export function enable(ctx) {
         pins = readPins();
         render();
     };
-    load();
+    // First run only (no pins.json yet, checked ONCE at startup — not from
+    // monitor-driven reloads, so deleting the file later clears the dock
+    // instead of re-seeding, and the seed's own write can't loop the
+    // monitor): seed from the placement's `settings.defaults` (desktop ids).
+    // Presets ship a sensible dock; the user's pin edits win forever after.
+    // Aliases of the same app (distro/snap/flatpak ids) dedupe by display
+    // name so one Firefox never becomes three pins.
+    if (!GLib.file_test(pinsPath, GLib.FileTest.EXISTS)
+        && Array.isArray(ctx.settings?.defaults)) {
+        const seeded = [];
+        const seenIds = new Set();
+        const seenNames = new Set();
+        for (const raw of ctx.settings.defaults) {
+            if (typeof raw !== 'string') continue;
+            const id = raw.endsWith('.desktop') ? raw.slice(0, -8) : raw;
+            if (!id || id.includes('/') || seenIds.has(id)) continue;
+            seenIds.add(id);
+            // DesktopAppInfo.new returns null for missing ids (no throw).
+            const info = Gio.DesktopAppInfo.new(`${id}.desktop`);
+            if (!info) continue;
+            const name = info.get_display_name() || id;
+            if (seenNames.has(name)) continue;
+            seenNames.add(name);
+            seeded.push({ kind: 'app', app: id });
+        }
+        if (seeded.length) {
+            pins = seeded;
+            if (!writePins()) {
+                // Persist failed: keep this session's seed on screen — load()
+                // would read the MISSING file and wipe it to an empty dock.
+                // (The next start simply retries the seed.)
+                render();
+            } else {
+                load();
+            }
+        } else {
+            load();
+        }
+    } else {
+        load();
+    }
 
     // External writers (the taskbar's "Pin <app>", hand edits) apply live. dataDir is
     // created on first access by ctx, so the monitor always has a directory to watch.

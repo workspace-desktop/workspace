@@ -160,6 +160,12 @@ pub struct SurfaceData {
     /// surface self-paces — a ~16 ms timer synthesizes the flip completion.
     /// The first REAL vblank flips the surface straight back to event pacing.
     pub vblankless: bool,
+    /// Flips whose completion the vblank-less watchdog SYNTHESIZED and whose
+    /// real event hasn't been seen. A late real vblank for such a flip must be
+    /// consumed (one per synthetic completion), not treated as completing the
+    /// NEWER flip already in flight — that would `frame_submitted()` a frame
+    /// early for the wrong generation.
+    pub synthetic_flips: u32,
     global: GlobalId,
 }
 
@@ -823,6 +829,7 @@ fn create_connector_surface(
             watchdog_streak: 0,
             vblank_streak: 0,
             vblankless: false,
+            synthetic_flips: 0,
             global,
         },
     ))
@@ -1287,7 +1294,23 @@ fn paint_surface(
                             // on this hardware, only its event never arrives. No
                             // reset_state (the CRTC isn't wedged) and no warn spam
                             // — this fires once per frame by design.
-                            let _ = surface.compositor.frame_submitted();
+                            match surface.compositor.frame_submitted() {
+                                Ok(_) => {
+                                    surface.synthetic_flips =
+                                        surface.synthetic_flips.saturating_add(1);
+                                }
+                                Err(e) => {
+                                    // The submit bookkeeping failed — recover like a
+                                    // lost vblank (reset + drain) instead of rendering
+                                    // into a compositor that will refuse queue_frame.
+                                    tracing::warn!(error = %e, "udev: synthetic frame_submitted failed — resetting flip state");
+                                    if let Err(e) = surface.compositor.reset_state() {
+                                        tracing::warn!(error = %e, "udev: reset_state failed");
+                                    }
+                                    let _ = surface.compositor.frame_submitted();
+                                    surface.synthetic_flips = 0;
+                                }
+                            }
                             surface.pending = false;
                             surface.vblank_streak = 0; // the real event didn't come
                         } else {
@@ -1310,6 +1333,7 @@ fn paint_surface(
                             // VT-resume path).
                             let _ = surface.compositor.frame_submitted();
                             surface.pending = false;
+                            surface.synthetic_flips = 0; // reset flips never get real events
                         }
                         true
                     } else {
@@ -1388,9 +1412,14 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
         };
         // Only submit if this flip wasn't already completed — in vblank-less
         // mode the watchdog synthesizes the completion, and a LATE real vblank
-        // for the same flip must not double-submit (DrmCompositor expects
-        // exactly one frame_submitted per queued frame).
-        if surface.pending {
+        // must not double-submit (DrmCompositor expects exactly one
+        // frame_submitted per queued frame). Each synthetic completion consumes
+        // exactly one later real event: while any are outstanding, this event
+        // belongs to an already-synthesized flip, NOT the newer one in flight —
+        // submitting here would complete that flip a frame early.
+        if surface.synthetic_flips > 0 {
+            surface.synthetic_flips -= 1;
+        } else if surface.pending {
             if let Err(e) = surface.compositor.frame_submitted() {
                 tracing::warn!(error = %e, "udev: frame_submitted failed");
             }
@@ -1438,6 +1467,7 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
                 // An in-flight flip won't complete while paused; clear so resume renders.
                 for surface in backend.surfaces.values_mut() {
                     surface.pending = false;
+                    surface.synthetic_flips = 0; // cancelled flips get no real events
                 }
             }
         }
@@ -1468,6 +1498,7 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
                         // this, but the drain is needed regardless.)
                         let _ = surface.compositor.frame_submitted();
                         surface.pending = false;
+                        surface.synthetic_flips = 0; // cancelled flips get no real events
                     }
                 }
             }
@@ -1636,6 +1667,16 @@ pub(crate) fn sync_surfaces_to_desired(state: &mut TheCore) {
                 state.space.map_output(&output, want_loc);
             }
         }
+    }
+    // An in-place mode/orientation change moves the output's usable area out
+    // from under its layer surfaces (bars anchored to edges that just moved).
+    // Re-arrange every layer map HERE so all call sites get it — the Apply
+    // path did this in realize_output_config, but the hotplug paths
+    // (device_added / device_changed / device_removed) rematch profiles for
+    // SURVIVING outputs too and previously left their chrome mispositioned
+    // until the next layer commit.
+    for output in state.space.outputs().cloned().collect::<Vec<_>>() {
+        smithay::desktop::layer_map_for_output(&output).arrange();
     }
 }
 

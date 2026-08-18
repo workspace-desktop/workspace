@@ -259,6 +259,10 @@ function pixbufFromImageData(v) {
         // geometry, and a huge w×h over a tiny byte array reads out of bounds
         // where a JS try/catch can't save us.
         if (bps !== 8 || (channels !== 3 && channels !== 4)) return null;
+        // channels and hasAlpha must AGREE: the size checks below are computed
+        // from channels, but GdkPixbuf strides by hasAlpha — a 3-channel buffer
+        // claiming alpha would be read 4 bytes/px past the validated length.
+        if (channels !== (hasAlpha === true ? 4 : 3)) return null;
         if (!Number.isInteger(w) || !Number.isInteger(h) || !Number.isInteger(rowstride)) return null;
         if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return null;
         if (rowstride < w * channels) return null;
