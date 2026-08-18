@@ -4,6 +4,8 @@
 // hot-reloaded files as before: theme.css and config.json's `wallpaper` key.
 
 import Gtk from 'gi://Gtk?version=4.0';
+import Gdk from 'gi://Gdk?version=4.0';
+import GdkPixbuf from 'gi://GdkPixbuf';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
@@ -131,6 +133,89 @@ function build(ctx) {
     styleGroup.append(gt);
     styleGroup.append(cards);
     styleGroup.append(customNote);
+
+    // --- Color scheme (Light / Dark) ---
+    // Writes the STANDARD org.gnome.desktop.interface color-scheme key: the
+    // wallpaper daemon's theme:'auto' follows it, and GTK/libadwaita apps read
+    // the same key (via the settings portal), so one toggle flips everything.
+    const schemeRow = new Gtk.Box({ spacing: 8, margin_top: 8 });
+    schemeRow.append(new Gtk.Label({ label: 'Color scheme', xalign: 0, hexpand: true }));
+    let ifaceSettings = null;
+    try {
+        const src = Gio.SettingsSchemaSource.get_default();
+        if (src && src.lookup('org.gnome.desktop.interface', true)) {
+            ifaceSettings = Gio.Settings.new('org.gnome.desktop.interface');
+        }
+    } catch (e) { /* schema absent (bare test env) — buttons grey out below */ }
+    const lightBtn = new Gtk.ToggleButton({ label: 'Light' });
+    const darkBtn = new Gtk.ToggleButton({ label: 'Dark' });
+    darkBtn.set_group(lightBtn);
+    const syncScheme = () => {
+        const dark = ifaceSettings?.get_string('color-scheme') === 'prefer-dark';
+        (dark ? darkBtn : lightBtn).set_active(true);
+    };
+    if (ifaceSettings) {
+        syncScheme();
+        lightBtn.connect('toggled', () => {
+            if (lightBtn.get_active()) ifaceSettings.set_string('color-scheme', 'default');
+        });
+        darkBtn.connect('toggled', () => {
+            if (darkBtn.get_active()) ifaceSettings.set_string('color-scheme', 'prefer-dark');
+        });
+    } else {
+        lightBtn.set_sensitive(false);
+        darkBtn.set_sensitive(false);
+    }
+    schemeRow.append(lightBtn);
+    schemeRow.append(darkBtn);
+    styleGroup.append(schemeRow);
+
+    // --- Accent color ---
+    // Stored as `shell.accent` in config.json; the bar consumes it live (active
+    // dot, running-app underline, notification badge). Portal-served accent for
+    // third-party apps is tracked as follow-up work.
+    const ACCENTS = [
+        ['#3584e4', 'Blue'], ['#2190a4', 'Teal'], ['#3a944a', 'Green'],
+        ['#c88800', 'Yellow'], ['#ed5b00', 'Orange'], ['#e62d42', 'Red'],
+        ['#d56199', 'Pink'], ['#9141ac', 'Purple'], ['#6f8396', 'Slate'],
+    ];
+    const shellCfg = () => {
+        const c = readConfig();
+        const s = c && typeof c === 'object' ? c.shell : null;
+        return s && typeof s === 'object' ? s : {};
+    };
+    const accentRow = new Gtk.Box({ spacing: 10, margin_top: 8 });
+    accentRow.append(new Gtk.Label({ label: 'Accent color', xalign: 0, hexpand: true }));
+    {
+        const swatchCss = new Gtk.CssProvider();
+        swatchCss.load_from_string(ACCENTS.map(([hex], i) =>
+            `.accent-sw-${i} { background: ${hex}; border-radius: 99px; min-width: 22px; min-height: 22px; padding: 0; border: 2px solid transparent; }
+             .accent-sw-${i}.selected { border-color: #ffffff; }`).join('\n'));
+        const disp = Gdk.Display.get_default();
+        if (disp) Gtk.StyleContext.add_provider_for_display(disp, swatchCss, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+        const swBtns = [];
+        const syncAccent = () => {
+            const cur = shellCfg().accent || '#3584e4';
+            swBtns.forEach(([b, hex]) => {
+                if (hex === cur) b.add_css_class('selected');
+                else b.remove_css_class('selected');
+            });
+        };
+        ACCENTS.forEach(([hex, name], i) => {
+            const b = new Gtk.Button({ tooltip_text: name, valign: Gtk.Align.CENTER });
+            b.add_css_class(`accent-sw-${i}`);
+            b.add_css_class('flat');
+            b.connect('clicked', () => {
+                if (!writeConfigPatch({ shell: { ...shellCfg(), accent: hex } }))
+                    ctx.oops('Writing config.json failed — check permissions/disk.');
+                syncAccent();
+            });
+            swBtns.push([b, hex]);
+            accentRow.append(b);
+        });
+        syncAccent();
+    }
+    styleGroup.append(accentRow);
     box.append(styleGroup);
 
     // --- Wallpaper ---
@@ -216,6 +301,80 @@ function build(ctx) {
     card.append(modeR);
     box.append(g);
     syncPreview();
+
+    // --- Wallpaper browser ---
+    // Thumbnails of what's ON this machine: the distro's backgrounds plus the
+    // user's wallpaper folders. Click to set — the "Set for" target supports a
+    // separate light-mode and dark-mode wallpaper (the daemon's default:{light,
+    // dark} schema has supported it all along; this is the missing UI).
+    const WP_DIRS = [
+        '/usr/share/backgrounds',
+        GLib.build_filenamev([GLib.get_home_dir(), 'Pictures', 'Wallpapers']),
+        GLib.build_filenamev([GLib.get_home_dir(), 'Pictures', 'wallpaper']),
+        GLib.build_filenamev([GLib.get_home_dir(), 'Pictures', 'wallpaper-dark']),
+    ];
+    const IMG_EXTS = ['.jpg', '.jpeg', '.png', '.webp'];
+    const listWallpapers = () => {
+        const out = [];
+        for (const dir of WP_DIRS) {
+            try {
+                const en = Gio.File.new_for_path(dir).enumerate_children(
+                    'standard::name,standard::type', Gio.FileQueryInfoFlags.NONE, null);
+                let info;
+                while ((info = en.next_file(null)) !== null) {
+                    if (info.get_file_type() !== Gio.FileType.REGULAR) continue;
+                    const n = info.get_name();
+                    if (IMG_EXTS.some((e) => n.toLowerCase().endsWith(e))) {
+                        out.push(GLib.build_filenamev([dir, n]));
+                    }
+                }
+                en.close(null);
+            } catch (e) { /* missing dir — fine */ }
+            if (out.length >= 60) break; // decode budget (llvmpipe machines)
+        }
+        return [...new Set(out)].slice(0, 60);
+    };
+    let applyTarget = 0; // 0 = both, 1 = light, 2 = dark
+    const targetR = comboRow('Set wallpaper for', 'Light and dark mode can have separate wallpapers',
+        ['Both modes', 'Light mode only', 'Dark mode only'], 0, (idx) => { applyTarget = idx; });
+    const applyWall = (path) => {
+        const cur = wp().default;
+        const prev = typeof cur === 'object' && cur !== null ? cur
+            : typeof cur === 'string' ? { light: cur, dark: cur } : {};
+        const next = applyTarget === 0 ? { light: path, dark: path }
+            : applyTarget === 1 ? { ...prev, light: path }
+            : { ...prev, dark: path };
+        patchWp({ source: 'image', default: next });
+    };
+    const wallFlow = new Gtk.FlowBox({
+        selection_mode: Gtk.SelectionMode.NONE,
+        max_children_per_line: 6,
+        column_spacing: 6,
+        row_spacing: 6,
+        homogeneous: true,
+    });
+    for (const p of listWallpapers()) {
+        try {
+            const pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(p, 144, 81, false);
+            const pic = new Gtk.Picture({ content_fit: Gtk.ContentFit.COVER, width_request: 144, height_request: 81 });
+            pic.set_paintable(Gdk.Texture.new_for_pixbuf(pb));
+            const btn = new Gtk.Button({ tooltip_text: p });
+            btn.add_css_class('flat');
+            btn.add_css_class('wp-thumb');
+            btn.set_child(pic);
+            btn.connect('clicked', () => applyWall(p));
+            wallFlow.append(btn);
+        } catch (e) { /* undecodable — skip */ }
+    }
+    const wallScroll = new Gtk.ScrolledWindow({
+        hscrollbar_policy: Gtk.PolicyType.NEVER,
+        max_content_height: 300,
+        propagate_natural_height: true,
+    });
+    wallScroll.set_child(wallFlow);
+    const wg = group('Wallpapers on this system', [targetR]);
+    wg._card.append(wallScroll);
+    box.append(wg);
 
     box.append(dim('Per-monitor and per-workspace wallpapers are supported in config.json (see CONFIG.md); UI for them is planned.'));
     return widget;

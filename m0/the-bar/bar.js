@@ -110,6 +110,7 @@ app.connect('activate', () => {
     // (editor Save, the wallpaper's "new bar" menu, hand edits) funnels through here.
     function syncBars() {
         const config = loadConfig(SELF_DIR);
+        applyAccent(config);
         const want = config.bars.filter((b) => b.enabled);
         log(`the-bar: config has ${config.bars.length} bar(s), ${want.length} enabled`);
 
@@ -151,6 +152,34 @@ app.connect('activate', () => {
             }
         }
     }
+
+// Accent color (`shell.accent`, set from Settings -> Appearance): one replaced
+// provider recoloring the shell's highlight marks. Validated as #rgb/#rrggbb —
+// a corrupt value must never inject arbitrary CSS.
+let _accentProvider = null;
+let _accentApplied = null;
+function applyAccent(config) {
+    const a = config && config.shell && typeof config.shell.accent === 'string'
+        ? config.shell.accent : null;
+    const hex = a && /^#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?$/.test(a) ? a : null;
+    if (hex === _accentApplied) return;
+    const display = Gdk.Display.get_default();
+    if (!display) return;
+    _accentApplied = hex;
+    if (_accentProvider) {
+        Gtk.StyleContext.remove_provider_for_display(display, _accentProvider);
+        _accentProvider = null;
+    }
+    if (!hex) return;
+    _accentProvider = new Gtk.CssProvider();
+    _accentProvider.load_from_string(
+        `.taskbar-active { border-bottom-color: ${hex}; }` +
+        `.taskbar-active-v { border-left-color: ${hex}; }` +
+        `.notif-badge { background: ${hex}; }` +
+        `.ws-pill .ws-dot.active { background: ${hex}; }`
+    );
+    Gtk.StyleContext.add_provider_for_display(display, _accentProvider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+}
 
 // Corner radius via dynamic classes: bars in this process may each use a different
 // radius, so one shared provider carries a `.bar-radius-<n>` rule per radius in use
@@ -621,7 +650,7 @@ function installHandleCss() {
             // PILL buttons (GNOME-style): every slim bar button is a capsule
             // with real breathing room; dock icon tiles override below with a
             // CONCENTRIC radius (outer dock radius − inset) instead.
-            '.bar-surface button { background: transparent; border: none; box-shadow: none; color: inherit; padding: 3px 9px; border-radius: 99px; min-height: 0; }' +
+            '.bar-surface button { background: transparent; border: none; box-shadow: none; color: inherit; padding: 4px 11px; border-radius: 99px; min-height: 0; }' +
             '.bar-surface button:hover { background: alpha(currentColor, 0.12); }' +
             '.bar-surface button:active, .bar-surface button:checked { background: alpha(currentColor, 0.2); }' +
             '.bar-surface dropdown > button { background: alpha(currentColor, 0.08); }' +
@@ -659,10 +688,13 @@ function installHandleCss() {
             // min-width keeps the pill a comfortable click target even with a
             // SINGLE workspace (one 7px dot would otherwise leave a ~20px sliver
             // for what doubles as the Overview button).
-            '.ws-pill { background: transparent; border: none; border-radius: 99px; padding: 4px 8px; min-width: 40px; min-height: 18px; transition: background 150ms ease; }' +
+            '.ws-pill { background: transparent; border: none; border-radius: 99px; padding: 5px 12px; min-width: 44px; min-height: 20px; transition: background 150ms ease; }' +
             '.ws-pill:hover { background: alpha(currentColor, 0.14); }' +
-            '.ws-pill .ws-dot { min-width: 7px; min-height: 7px; padding: 0; margin: 0 1px; border-radius: 99px; background: alpha(currentColor, 0.45); transition: min-width 150ms ease, background 150ms ease; }' +
-            '.ws-pill .ws-dot.active { min-width: 18px; background: currentColor; }' +
+            // Lit while the overview/app-grid is OPEN (mode indicator, GNOME-style).
+            '.ws-pill.overview-on { background: alpha(currentColor, 0.22); }' +
+            '.ws-pill.overview-on:hover { background: alpha(currentColor, 0.28); }' +
+            '.ws-pill .ws-dot { min-width: 8px; min-height: 8px; padding: 0; margin: 0 2px; border-radius: 99px; background: alpha(currentColor, 0.45); transition: min-width 150ms ease, background 150ms ease; }' +
+            '.ws-pill .ws-dot.active { min-width: 22px; background: currentColor; }' +
             // Workspace pager (Plasma style): miniature screens, active lit.
             '.ws-pager-cell { background: alpha(currentColor, 0.10); border: 1px solid alpha(currentColor, 0.25); border-radius: 3px; }' +
             '.ws-pager-cell.active { background: alpha(currentColor, 0.28); border-color: alpha(currentColor, 0.6); }'

@@ -23,12 +23,12 @@ window.theshell-settings .titlebar {
  * rounds on hover. GNOME's close button is a permanent filled circle. */
 window.theshell-settings headerbar windowcontrols button {
   color: #eceaf0;
-  background: alpha(currentColor, 0.1);
+  background: alpha(currentColor, 0.12);
   border-radius: 99px;
-  min-width: 24px;
-  min-height: 24px;
-  padding: 4px;
-  margin: 0 2px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 5px;
+  margin: 0 3px;
 }
 
 window.theshell-settings headerbar windowcontrols button:hover {
@@ -271,3 +271,9 @@ window.theshell-settings switch {
   font-size: 1.6em;
   font-weight: 800;
 }
+
+
+/* Wallpaper browser thumbnails (Appearance): rounded cards, lit on hover. */
+.wp-thumb { padding: 0; border-radius: 10px; }
+.wp-thumb picture { border-radius: 8px; }
+.wp-thumb:hover { background: alpha(currentColor, 0.15); }

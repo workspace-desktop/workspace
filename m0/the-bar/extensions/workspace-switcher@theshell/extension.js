@@ -104,6 +104,14 @@ export function enable(ctx) {
                 overview.ToggleRemote((_r, err) => {
                     if (err) ctx.logError(err, 'workspace-switcher: Overview1.Toggle failed');
                 }));
+            // GNOME's Activities pill stays LIT while the overview/app-grid is
+            // open — the capsule is a mode indicator, not only a hover affordance.
+            const syncLit = (stage) => {
+                if (stage > 0) pill.add_css_class('overview-on');
+                else pill.remove_css_class('overview-on');
+            };
+            syncLit(overview.State ?? 0);
+            overview.connectSignal('StateChanged', (_p, _s, [stage]) => syncLit(stage));
         } catch (e) {
             ctx.logError(e, 'workspace-switcher: no Overview1 (nested without Core?)');
         }

@@ -844,7 +844,7 @@ export function enable(ctx) {
     // this very machine's German locale), and each indicator carries a
     // generation counter so a slow stale callback can't overwrite newer state.
     {
-        const strip = new Gtk.Box({ spacing: 6 });
+        const strip = new Gtk.Box({ spacing: 11 }); // GNOME-cluster air between status icons
         const camIcon = new Gtk.Image({ icon_name: 'camera-web-symbolic', pixel_size: 14, visible: false });
         const micIcon = new Gtk.Image({ icon_name: 'audio-input-microphone-symbolic', pixel_size: 14, visible: false });
         const netIcon = new Gtk.Image({ icon_name: 'network-offline-symbolic', pixel_size: 14, visible: false });
