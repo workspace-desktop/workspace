@@ -56,7 +56,6 @@
         "reveal": "overview",
         "radius": 18,
         "margin": 8,
-        "exclusive": 0,
         "autoMount": false,
         "items": [
           {

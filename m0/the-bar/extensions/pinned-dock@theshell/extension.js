@@ -176,27 +176,38 @@ export function enable(ctx) {
 
     const load = () => {
         pins = readPins();
-        // First run only (no pins.json yet): seed from the placement's
-        // `settings.defaults` (desktop ids) — presets ship a sensible dock
-        // without ever fighting the user's own pin edits, which win forever
-        // after (the seed is persisted immediately). Missing apps are skipped.
-        if (pins.length === 0 && !GLib.file_test(pinsPath, GLib.FileTest.EXISTS)
-            && Array.isArray(ctx.settings?.defaults)) {
-            const seeded = [];
-            for (const id of ctx.settings.defaults) {
-                try {
-                    if (Gio.DesktopAppInfo.new(`${id}.desktop`)) {
-                        seeded.push({ kind: 'app', app: `${id}` });
-                    }
-                } catch (e) { /* not installed: skip */ }
-            }
-            if (seeded.length) {
-                pins = seeded;
-                writePins();
-            }
-        }
         render();
     };
+    // First run only (no pins.json yet, checked ONCE at startup — not from
+    // monitor-driven reloads, so deleting the file later clears the dock
+    // instead of re-seeding, and the seed's own write can't loop the
+    // monitor): seed from the placement's `settings.defaults` (desktop ids).
+    // Presets ship a sensible dock; the user's pin edits win forever after.
+    // Aliases of the same app (distro/snap/flatpak ids) dedupe by display
+    // name so one Firefox never becomes three pins.
+    if (!GLib.file_test(pinsPath, GLib.FileTest.EXISTS)
+        && Array.isArray(ctx.settings?.defaults)) {
+        const seeded = [];
+        const seenIds = new Set();
+        const seenNames = new Set();
+        for (const raw of ctx.settings.defaults) {
+            if (typeof raw !== 'string') continue;
+            const id = raw.endsWith('.desktop') ? raw.slice(0, -8) : raw;
+            if (!id || id.includes('/') || seenIds.has(id)) continue;
+            seenIds.add(id);
+            // DesktopAppInfo.new returns null for missing ids (no throw).
+            const info = Gio.DesktopAppInfo.new(`${id}.desktop`);
+            if (!info) continue;
+            const name = info.get_display_name() || id;
+            if (seenNames.has(name)) continue;
+            seenNames.add(name);
+            seeded.push({ kind: 'app', app: id });
+        }
+        if (seeded.length) {
+            pins = seeded;
+            writePins();
+        }
+    }
     load();
 
     // External writers (the taskbar's "Pin <app>", hand edits) apply live. dataDir is
