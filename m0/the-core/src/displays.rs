@@ -277,6 +277,16 @@ pub fn assign_profile(
     profile: &Profile,
     present: &HashMap<String, MonitorIdentity>,
 ) -> HashMap<String, MonitorConfig> {
+    // Lockout guard (`THESHELL_SAFE_DISPLAYS=1`, exported by the supervisor
+    // after a boot crash-loop): apply the saved profile but force every scale
+    // to 100% — a bad persisted scale must never brick the session.
+    let safe = std::env::var("THESHELL_SAFE_DISPLAYS").is_ok_and(|v| v == "1");
+    let sanitize = move |mut cfg: MonitorConfig| {
+        if safe {
+            cfg.scale = 1.0;
+        }
+        cfg
+    };
     let mut used = vec![false; profile.monitors.len()];
     let mut out: HashMap<String, MonitorConfig> = HashMap::new();
 
@@ -289,7 +299,7 @@ pub fn assign_profile(
                 && profile.monitors[i].connector == *connector
         }) {
             used[i] = true;
-            out.insert(connector.clone(), profile.monitors[i].clone());
+            out.insert(connector.clone(), sanitize(profile.monitors[i].clone()));
         }
     }
     // Pass 2: identity-only matches for whoever is left (the port-swap case).
@@ -302,7 +312,7 @@ pub fn assign_profile(
             (0..profile.monitors.len()).find(|&i| !used[i] && profile.monitors[i].identity == key)
         {
             used[i] = true;
-            out.insert(connector.clone(), profile.monitors[i].clone());
+            out.insert(connector.clone(), sanitize(profile.monitors[i].clone()));
         }
     }
     out
