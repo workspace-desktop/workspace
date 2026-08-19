@@ -253,8 +253,10 @@ function build(ctx) {
             const rotation = (typeof c.folder === 'object' && c.folder?.rotation) || 'slideshow';
             previewNote.set_label(`Folder: ${f}   ·   ${rotation}`);
         } else {
+            // Mirrors the daemon's resolveSource: with nothing configured it
+            // falls back to the FOLDER rotation, so "no wallpaper" would lie.
             preview.set_visible(false);
-            previewNote.set_label('No wallpaper set.');
+            previewNote.set_label('Rotating through your wallpaper folders (default).');
         }
     };
 
@@ -357,6 +359,10 @@ function build(ctx) {
         column_spacing: 6,
         row_spacing: 6,
         homogeneous: true,
+        margin_top: 6,
+        margin_bottom: 10,
+        margin_start: 10,
+        margin_end: 10,
     });
     // Decode thumbnails INCREMENTALLY (3 per idle tick): 60 full-image decodes
     // in one pass freezes the page for seconds on software-rendered machines.
@@ -367,7 +373,9 @@ function build(ctx) {
             for (let i = 0; i < 3 && pending.length; i++) {
                 const p = pending.shift();
                 try {
-                    const pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(p, 144, 81, false);
+                    // Aspect-preserving decode; the COVER picture crops it into the
+                    // 16:9 cell (preserve=false squished every non-16:9 image).
+                    const pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(p, 288, -1, true);
                     const pic = new Gtk.Picture({ content_fit: Gtk.ContentFit.COVER, width_request: 144, height_request: 81 });
                     pic.set_paintable(Gdk.Texture.new_for_pixbuf(pb));
                     const btn = new Gtk.Button({ tooltip_text: p });
