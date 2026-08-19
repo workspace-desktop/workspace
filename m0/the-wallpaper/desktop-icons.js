@@ -378,6 +378,10 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
     const queueRebuild = () => {
         if (rebuildQueued) GLib.source_remove(rebuildQueued);
         rebuildQueued = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => {
+            if (dragLive) {
+                return GLib.SOURCE_CONTINUE; // a rebuild would destroy the
+                // dragged tile under its own live gesture — wait it out
+            }
             rebuildQueued = 0;
             rebuild();
             return GLib.SOURCE_REMOVE;
@@ -393,8 +397,9 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
         for (const k of Object.keys(layout)) used.add(`${layout[k].c}:${layout[k].r}`);
         return used;
     };
+    let dragLive = false; // rebuilds defer while a tile is mid-drag
     const makeDraggable = (w, key) => {
-        const drag = new Gtk.GestureDrag();
+        const drag = new Gtk.GestureDrag({ button: Gdk.BUTTON_PRIMARY });
         let startX = 0;
         let startY = 0;
         let dragging = false;
@@ -409,6 +414,7 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
         drag.connect('drag-update', (g, dx, dy) => {
             if (!dragging && (Math.abs(dx) + Math.abs(dy)) > 6) {
                 dragging = true;
+                dragLive = true;
                 g.set_state(Gtk.EventSequenceState.CLAIMED);
                 closeDesktopPopovers();
             }
@@ -416,6 +422,7 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
         });
         drag.connect('drag-end', (g, dx, dy) => {
             if (!dragging) return;
+            dragLive = false;
             let [c, r] = nearestSlot(startX + dx, startY + dy);
             // Bounce off an occupied slot to the nearest free one below/right.
             const used = occupied();
@@ -423,7 +430,9 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
             const usedNow = occupied();
             const maxR = rowsAvail();
             let guard = 0;
-            while (usedNow.has(`${c}:${r}`) && guard < 512) {
+            // Columns extend without bound, so a free slot always exists; the
+            // guard is a pure infinite-loop backstop far past any real desktop.
+            while (usedNow.has(`${c}:${r}`) && guard < 4096) {
                 r += 1;
                 if (r >= maxR) { r = 0; c += 1; }
                 guard += 1;
@@ -540,8 +549,10 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
         monitorHandler = 0;
     });
 
-    // The usable row count is only known once ALLOCATED: the debounced build
-    // lands after the first layout pass instead of racing it.
+    // Build IMMEDIATELY (the 12-row fallback keeps columns sane), then re-lay
+    // once allocated so the real height decides the row count — icons appear
+    // with the wallpaper instead of 300ms after it.
+    rebuild();
     fixed.connect('map', () => queueRebuild());
     overlay.add_overlay(fixed);
     return fixed;
