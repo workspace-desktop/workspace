@@ -1594,6 +1594,54 @@ where
         }
     }
 
+    // 2b. The tile's rounded-corner masks, pushed BEFORE the spread windows and
+    //     wallpaper so they render IN FRONT of both (front-to-back order): a
+    //     maximized miniature reaching the tile edge gets rounded like the
+    //     wallpaper does. Backdrop-colored inverse corners on a solid backdrop.
+    if !state.overview.app_grid && t > 0.05 {
+        let key = (bg[0].to_bits(), bg[1].to_bits(), bg[2].to_bits());
+        let stale =
+            !matches!(&state.overview.chrome.tile_corners, Some((k, _)) if *k == key);
+        if stale {
+            let col = [bg[0], bg[1], bg[2]];
+            let mk = |fx: bool, fy: bool| {
+                MemoryRenderBuffer::from_slice(
+                    &corner_patch_rgba(TILE_RADIUS, col, fx, fy),
+                    Fourcc::Abgr8888,
+                    (TILE_RADIUS, TILE_RADIUS),
+                    1,
+                    Transform::Normal,
+                    None,
+                )
+            };
+            state.overview.chrome.tile_corners =
+                Some((key, [mk(false, false), mk(true, false), mk(false, true), mk(true, true)]));
+        }
+        if let Some((_, bufs)) = &state.overview.chrome.tile_corners {
+            let tl = lay.tile.loc;
+            let (tw, th) = (lay.tile.size.w, lay.tile.size.h);
+            let spots = [
+                (tl.x, tl.y),
+                (tl.x + tw - TILE_RADIUS, tl.y),
+                (tl.x, tl.y + th - TILE_RADIUS),
+                (tl.x + tw - TILE_RADIUS, tl.y + th - TILE_RADIUS),
+            ];
+            for (buf, (x, y)) in bufs.iter().zip(spots) {
+                if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    Point::<i32, Logical>::from((x, y)).to_physical_precise_round(oscale),
+                    buf,
+                    Some(alpha),
+                    None,
+                    None,
+                    Kind::Unspecified,
+                ) {
+                    out.push(OverviewElement::Text(e));
+                }
+            }
+        }
+    }
+
     // 3. The exposé: each active-workspace window morphing from its real scene rect
     //    into its spread cell (full opacity — they are the interface). Front-to-back
     //    element order, so iterate the back-to-front spread reversed. In APP_GRID the
@@ -1656,53 +1704,10 @@ where
 
     // 4. The wallpaper ZOOMS OUT WITH THE SCENE (GNOME): wrapped into the tile
     //    rect, which is the full output at t = 0 and the miniature when settled —
-    //    the zoom falls out of the shared layout. Backdrop-colored corner patches
-    //    over the tile's corners round the miniature. The APP_GRID stage cedes
-    //    the whole scene to the grid client and keeps only the backdrop.
+    //    the zoom falls out of the shared layout (corners rounded by 2b above).
+    //    The APP_GRID stage cedes the whole scene to the grid client and keeps
+    //    only the backdrop.
     if !state.overview.app_grid {
-        if t > 0.05 {
-            let key = (bg[0].to_bits(), bg[1].to_bits(), bg[2].to_bits());
-            let stale =
-                !matches!(&state.overview.chrome.tile_corners, Some((k, _)) if *k == key);
-            if stale {
-                let col = [bg[0], bg[1], bg[2]];
-                let mk = |fx: bool, fy: bool| {
-                    MemoryRenderBuffer::from_slice(
-                        &corner_patch_rgba(TILE_RADIUS, col, fx, fy),
-                        Fourcc::Abgr8888,
-                        (TILE_RADIUS, TILE_RADIUS),
-                        1,
-                        Transform::Normal,
-                        None,
-                    )
-                };
-                state.overview.chrome.tile_corners =
-                    Some((key, [mk(false, false), mk(true, false), mk(false, true), mk(true, true)]));
-            }
-            if let Some((_, bufs)) = &state.overview.chrome.tile_corners {
-                let tl = lay.tile.loc;
-                let (tw, th) = (lay.tile.size.w, lay.tile.size.h);
-                let spots = [
-                    (tl.x, tl.y),
-                    (tl.x + tw - TILE_RADIUS, tl.y),
-                    (tl.x, tl.y + th - TILE_RADIUS),
-                    (tl.x + tw - TILE_RADIUS, tl.y + th - TILE_RADIUS),
-                ];
-                for (buf, (x, y)) in bufs.iter().zip(spots) {
-                    if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
-                        renderer,
-                        Point::<i32, Logical>::from((x, y)).to_physical_precise_round(oscale),
-                        buf,
-                        Some(alpha),
-                        None,
-                        None,
-                        Kind::Unspecified,
-                    ) {
-                        out.push(OverviewElement::Text(e));
-                    }
-                }
-            }
-        }
         // Exiting FROM the grid the wallpaper was not on screen at all (the grid
         // client owned the scene), so it fades in from zero with the exit.
         let wp_alpha = if state.overview.exit_from_grid { 1.0 - t } else { 1.0 };
@@ -1906,4 +1911,50 @@ mod tests {
         assert!(unmap_point(Rectangle::default(), full, (0.0, 0.0).into()).is_none());
     }
 
+}
+
+#[cfg(test)]
+mod raster_tests {
+    use super::*;
+
+    #[test]
+    fn rounded_rect_center_opaque_corners_clear() {
+        let w = 40;
+        let h = 20;
+        let buf = rounded_rect_rgba(w, h, 10.0, [1.0, 1.0, 1.0, 1.0]);
+        let px = |x: i32, y: i32| buf[((y * w + x) * 4 + 3) as usize];
+        assert_eq!(px(w / 2, h / 2), 255, "center must be opaque");
+        assert_eq!(px(0, 0), 0, "sharp corner must be fully clear");
+        assert_eq!(px(w - 1, 0), 0);
+        assert_eq!(px(0, h - 1), 0);
+        assert_eq!(px(w - 1, h - 1), 0);
+        // Edge midpoints sit inside the pill body.
+        assert!(px(w / 2, 0) > 200, "top edge midpoint inside");
+        assert!(px(0, h / 2) > 200, "left edge midpoint inside");
+    }
+
+    #[test]
+    fn rounded_rect_premultiplies() {
+        let buf = rounded_rect_rgba(8, 8, 0.0, [1.0, 1.0, 1.0, 0.5]);
+        // Fully-covered pixel of half-alpha white: rgb bytes ≈ alpha bytes.
+        let p = ((4 * 8 + 4) * 4) as usize;
+        assert!((buf[p] as i32 - buf[p + 3] as i32).abs() <= 1, "not premultiplied");
+        assert!(buf[p + 3] >= 126 && buf[p + 3] <= 129);
+    }
+
+    #[test]
+    fn corner_patches_cover_outer_corner_only() {
+        // (flip_x, flip_y) → which PATCH corner is the tile-outward one (opaque).
+        for (fx, fy, outer, inner) in [
+            (false, false, (0, 0), (23, 23)), // TL tile corner
+            (true, false, (23, 0), (0, 23)),  // TR
+            (false, true, (0, 23), (23, 0)),  // BL
+            (true, true, (23, 23), (0, 0)),   // BR
+        ] {
+            let buf = corner_patch_rgba(TILE_RADIUS, [0.5, 0.5, 0.5], fx, fy);
+            let a = |x: i32, y: i32| buf[((y * TILE_RADIUS + x) * 4 + 3) as usize];
+            assert_eq!(a(outer.0, outer.1), 255, "outer corner opaque (fx={fx} fy={fy})");
+            assert_eq!(a(inner.0, inner.1), 0, "inner corner clear (fx={fx} fy={fy})");
+        }
+    }
 }

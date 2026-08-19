@@ -49,7 +49,9 @@ pub fn init_winit(
         .unwrap_or((1280.0, 800.0));
     let (backend, winit) = winit::init_from_attributes::<GlesRenderer>(
         smithay::reexports::winit::window::Window::default_attributes()
-            .with_inner_size(smithay::reexports::winit::dpi::LogicalSize::new(size.0, size.1))
+            .with_inner_size(smithay::reexports::winit::dpi::LogicalSize::new(
+                size.0, size.1,
+            ))
             .with_title("the-core")
             .with_visible(true),
     )?;

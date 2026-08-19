@@ -61,10 +61,7 @@ impl TheCore {
         // dynamic invariant before publishing the snapshot. Idempotent, cheap,
         // and re-entrancy-guarded (activate paths call back into here).
         self.ensure_workspace_invariant();
-        let focused = self
-            .seat
-            .get_keyboard()
-            .and_then(|k| k.current_focus());
+        let focused = self.seat.get_keyboard().and_then(|k| k.current_focus());
 
         let mut records: Vec<WinRecord> = Vec::new();
         for w in self.space.elements() {
@@ -91,7 +88,11 @@ impl TheCore {
         }
         records.sort_by_key(|r| r.id); // stable order for the diff + consumers
 
-        let focused_id = records.iter().find(|r| r.focused).map(|r| r.id).unwrap_or(0);
+        let focused_id = records
+            .iter()
+            .find(|r| r.focused)
+            .map(|r| r.id)
+            .unwrap_or(0);
         let (changed, focus_changed) = self.shared.update_windows(records, focused_id);
         if let Some(tx) = &self.bus_signal_tx {
             if changed && tx.send(BusSignal::WindowsChanged).is_err() {
@@ -101,11 +102,11 @@ impl TheCore {
                 tracing::warn!("bus-emit thread gone; dropped Windows1.FocusChanged");
             }
         }
-            // Windows move outputs through commits (map, tiling, drags): keep
+        // Windows move outputs through commits (map, tiling, drags): keep
         // each surface's preferred fractional scale current. Dedup'd sends —
         // smithay only emits on an actual change, so this is cheap.
         self.update_preferred_scales();
-}
+    }
 
     /// Find a window by bus id: in the Space (active workspace) or any stash.
     /// Returns the window and the workspace it lives on.

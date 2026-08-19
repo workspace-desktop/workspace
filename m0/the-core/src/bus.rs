@@ -118,7 +118,13 @@ pub enum DbusCmd {
     Screenshot(String),
     /// `Core1.ScreenshotArea(x, y, w, h, name)` — the same capture cropped to a
     /// LOGICAL region (the-shot's drag-rectangle).
-    ScreenshotArea { x: i32, y: i32, w: i32, h: i32, name: String },
+    ScreenshotArea {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        name: String,
+    },
     /// `Core1.ScreenshotWindow(id, name)` — cropped to a window's current geometry.
     ScreenshotWindow { id: u32, name: String },
     /// `Windows1.Activate(id, _timestamp)` — focus a window, switching to its
@@ -138,16 +144,22 @@ pub enum DbusCmd {
         reply: async_channel::Sender<String>,
     },
     /// `Outputs1.Confirm` — keep (and persist) a confirm-gated apply.
-    ConfirmOutputs { reply: async_channel::Sender<String> },
+    ConfirmOutputs {
+        reply: async_channel::Sender<String>,
+    },
     /// `Workspaces1.SetPolicy` — switch the workspace counting policy.
     SetWorkspacePolicy(crate::workspace::WorkspacePolicy),
     /// `Diagnostics1.GetStats` — frame-timing snapshot as JSON.
-    PerfStats { reply: async_channel::Sender<String> },
+    PerfStats {
+        reply: async_channel::Sender<String>,
+    },
     /// `Diagnostics1.SetHud` — toggle the on-screen perf HUD.
     SetPerfHud(bool),
     /// `Outputs1.Revert` — restore the last confirmed config now, instead of
     /// waiting out the compositor's watchdog.
-    RevertOutputs { reply: async_channel::Sender<String> },
+    RevertOutputs {
+        reply: async_channel::Sender<String>,
+    },
     /// A client asked the shell to exit (`Core1.Quit`). Stops the event loop; the process
     /// then exits with the shutdown code so the supervisor ends the session.
     Quit,
@@ -351,9 +363,9 @@ async fn authorize_component(
     header: &zbus::message::Header<'_>,
     conn: &zbus::Connection,
 ) -> zbus::fdo::Result<()> {
-    let sender = header.sender().ok_or_else(|| {
-        zbus::fdo::Error::AccessDenied("privileged call: missing sender".into())
-    })?;
+    let sender = header
+        .sender()
+        .ok_or_else(|| zbus::fdo::Error::AccessDenied("privileged call: missing sender".into()))?;
     let proxy = zbus::fdo::DBusProxy::new(conn).await.map_err(to_fdo)?;
     let pid = proxy
         .get_connection_unix_process_id(sender.to_owned().into())
@@ -381,7 +393,7 @@ struct Core1 {
 #[zbus::interface(name = "org.theshell.Core1")]
 impl Core1 {
     /// Returns `a{sv}` with at least `{ active_workspace: u, workspaces: au }`.
-        /// `ReducedAnimations` — true on virtual/software GPUs: shell components
+    /// `ReducedAnimations` — true on virtual/software GPUs: shell components
     /// should skip entry animations (the compositor already jumps its own).
     #[zbus(property(emits_changed_signal = "false"))]
     fn reduced_animations(&self) -> bool {
@@ -431,7 +443,9 @@ impl Core1 {
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> zbus::fdo::Result<()> {
         authorize_component(&header, conn).await?;
-        self.cmd_tx.send(DbusCmd::OpenScreenshotUI).map_err(to_fdo)?;
+        self.cmd_tx
+            .send(DbusCmd::OpenScreenshotUI)
+            .map_err(to_fdo)?;
         Ok(())
     }
 
@@ -538,7 +552,9 @@ impl Core1 {
             ));
         }
         if w <= 0 || h <= 0 {
-            return Err(zbus::fdo::Error::InvalidArgs("region must have positive size".into()));
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "region must have positive size".into(),
+            ));
         }
         let Some(path) = crate::screenshot::path_for(name) else {
             return Err(zbus::fdo::Error::Failed(
@@ -546,7 +562,13 @@ impl Core1 {
             ));
         };
         self.cmd_tx
-            .send(DbusCmd::ScreenshotArea { x, y, w, h, name: name.to_string() })
+            .send(DbusCmd::ScreenshotArea {
+                x,
+                y,
+                w,
+                h,
+                name: name.to_string(),
+            })
             .map_err(to_fdo)?;
         Ok(path.display().to_string())
     }
@@ -574,7 +596,10 @@ impl Core1 {
             ));
         };
         self.cmd_tx
-            .send(DbusCmd::ScreenshotWindow { id, name: name.to_string() })
+            .send(DbusCmd::ScreenshotWindow {
+                id,
+                name: name.to_string(),
+            })
             .map_err(to_fdo)?;
         Ok(path.display().to_string())
     }
@@ -757,7 +782,10 @@ impl Overview1 {
     ) -> zbus::fdo::Result<()> {
         authorize_component(&header, conn).await?;
         self.cmd_tx
-            .send(DbusCmd::OverviewSet { state: 2, animate: true })
+            .send(DbusCmd::OverviewSet {
+                state: 2,
+                animate: true,
+            })
             .map_err(to_fdo)?;
         Ok(())
     }
@@ -796,13 +824,22 @@ impl Windows1 {
             .filter_map(|w| {
                 let mut m: HashMap<String, OwnedValue> = HashMap::new();
                 m.insert("id".into(), OwnedValue::try_from(Value::from(w.id)).ok()?);
-                m.insert("title".into(), OwnedValue::try_from(Value::from(w.title)).ok()?);
-                m.insert("app_id".into(), OwnedValue::try_from(Value::from(w.app_id)).ok()?);
+                m.insert(
+                    "title".into(),
+                    OwnedValue::try_from(Value::from(w.title)).ok()?,
+                );
+                m.insert(
+                    "app_id".into(),
+                    OwnedValue::try_from(Value::from(w.app_id)).ok()?,
+                );
                 m.insert(
                     "workspace".into(),
                     OwnedValue::try_from(Value::from(w.workspace)).ok()?,
                 );
-                m.insert("output".into(), OwnedValue::try_from(Value::from("winit")).ok()?);
+                m.insert(
+                    "output".into(),
+                    OwnedValue::try_from(Value::from("winit")).ok()?,
+                );
                 m.insert(
                     "focused".into(),
                     OwnedValue::try_from(Value::from(w.focused)).ok()?,
@@ -1194,7 +1231,10 @@ pub fn emit_active_changed(conn: &Connection, id: u32) -> zbus::Result<()> {
 pub fn emit_workspaces_changed(conn: &Connection, count: u32) -> zbus::Result<()> {
     let object_server = conn.object_server();
     let iface = object_server.interface::<_, Workspaces1>(WORKSPACES_PATH)?;
-    zbus::block_on(Workspaces1::workspaces_changed(iface.signal_emitter(), count))
+    zbus::block_on(Workspaces1::workspaces_changed(
+        iface.signal_emitter(),
+        count,
+    ))
 }
 
 /// Emit `org.theshell.Overview1.StateChanged(state, progress)` from outside a handler.

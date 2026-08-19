@@ -195,8 +195,7 @@ pub fn pid_allowed(pid: u32) -> bool {
     let al = allowlist();
     let exe_meta = std::fs::metadata(format!("/proc/{pid}/exe")).ok();
     let exe_ids = exe_meta.as_ref().map(|m| (m.dev(), m.ino()));
-    let exe_path = exe_meta
-        .and_then(|_| std::fs::canonicalize(format!("/proc/{pid}/exe")).ok());
+    let exe_path = exe_meta.and_then(|_| std::fs::canonicalize(format!("/proc/{pid}/exe")).ok());
 
     // Caller-INDEPENDENT identity checks first: a canonicalize/stat on a
     // caller-controlled path can block on FUSE/autofs, so an unauthorized peer
@@ -223,7 +222,10 @@ pub fn pid_allowed(pid: u32) -> bool {
         }
     };
     let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_else(|_| PathBuf::from("/"));
-    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).collect();
+    let args: Vec<&[u8]> = cmdline
+        .split(|b| *b == 0)
+        .filter(|a| !a.is_empty())
+        .collect();
 
     // script_arg canonicalizes a caller-controlled path — only resolve it for a
     // process already verified as a real gjs interpreter.
@@ -248,7 +250,9 @@ mod tests {
         let extra_bin = dir.join("busctl");
         std::fs::write(&extra_bin, "#!/bin/true").unwrap();
         let al = Allowlist {
-            scripts: [std::fs::canonicalize(&script).unwrap()].into_iter().collect(),
+            scripts: [std::fs::canonicalize(&script).unwrap()]
+                .into_iter()
+                .collect(),
             interpreters: [(gjs_meta.dev(), gjs_meta.ino())].into_iter().collect(),
             extra: [std::fs::canonicalize(&extra_bin).unwrap()]
                 .into_iter()
@@ -266,11 +270,7 @@ mod tests {
 
         // gjs -m /abs/bar.js → allowed.
         let args: Vec<&[u8]> = vec![b"gjs".as_slice(), b"-m", script_bytes];
-        assert!(strict_allowed(
-            Some(gjs_ids),
-            script_arg(&args, &dir),
-            &al
-        ));
+        assert!(strict_allowed(Some(gjs_ids), script_arg(&args, &dir), &al));
 
         // Relative script resolves against the CHILD's cwd.
         let rel: Vec<&[u8]> = vec![b"gjs".as_slice(), b"-m", b"bar.js"];
@@ -293,7 +293,11 @@ mod tests {
             evil_bytes.as_os_str().as_bytes(),
             script_bytes,
         ];
-        assert!(!strict_allowed(Some(gjs_ids), script_arg(&trick, &dir), &al));
+        assert!(!strict_allowed(
+            Some(gjs_ids),
+            script_arg(&trick, &dir),
+            &al
+        ));
 
         // BYPASS ATTEMPT: gjs runs the FIRST positional arg (evil.js) and
         // treats the later `-m bar.js` as SCRIPT ARGUMENTS — the dummy path must
@@ -305,7 +309,11 @@ mod tests {
             script_bytes,
         ];
         assert!(script_arg(&positional, &dir).is_none());
-        assert!(!strict_allowed(Some(gjs_ids), script_arg(&positional, &dir), &al));
+        assert!(!strict_allowed(
+            Some(gjs_ids),
+            script_arg(&positional, &dir),
+            &al
+        ));
 
         // BYPASS ATTEMPT: `-c <code>` executes a string, not the allowlisted
         // module → denied.
@@ -314,11 +322,19 @@ mod tests {
 
         // A nonexistent script never matches.
         let missing: Vec<&[u8]> = vec![b"gjs".as_slice(), b"-m", b"/nope/nothing.js".as_slice()];
-        assert!(!strict_allowed(Some(gjs_ids), script_arg(&missing, &dir), &al));
+        assert!(!strict_allowed(
+            Some(gjs_ids),
+            script_arg(&missing, &dir),
+            &al
+        ));
 
         // Empty argv never matches.
         let empty: Vec<&[u8]> = Vec::new();
-        assert!(!strict_allowed(Some(gjs_ids), script_arg(&empty, &dir), &al));
+        assert!(!strict_allowed(
+            Some(gjs_ids),
+            script_arg(&empty, &dir),
+            &al
+        ));
 
         std::fs::remove_dir_all(&dir).ok();
     }

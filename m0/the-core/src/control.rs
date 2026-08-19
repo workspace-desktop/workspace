@@ -105,7 +105,9 @@ pub enum Channel {
 /// with "\n\n" (the-portal), and env values carry them fine.
 fn b64_decode(s: &str) -> Result<String, ()> {
     use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(s).map_err(|_| ())?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(s)
+        .map_err(|_| ())?;
     let text = String::from_utf8(bytes).map_err(|_| ())?;
     if text.chars().any(|c| c.is_control() && c != '\n') {
         return Err(());
@@ -155,15 +157,28 @@ fn handle(line: &str, cmd_tx: &Sender<DbusCmd>, channel: Channel) -> String {
         };
         tracing::info!(?mode, "control: modal requested on portal channel");
         let (reply, reply_rx) = async_channel::bounded(1);
-        if cmd_tx.send(DbusCmd::Confirm { title, body, reply, mode }).is_err() {
+        if cmd_tx
+            .send(DbusCmd::Confirm {
+                title,
+                body,
+                reply,
+                mode,
+            })
+            .is_err()
+        {
             return "ERR compositor gone".into();
         }
         // Bounded by the-prompt's safety timeout (THESHELL_PROMPT_TIMEOUT, default 120s) +
         // PromptGone (a crash → cancel), never indefinite.
-        let outcome = reply_rx.recv_blocking().unwrap_or_else(|_| "cancel".to_string());
+        let outcome = reply_rx
+            .recv_blocking()
+            .unwrap_or_else(|_| "cancel".to_string());
         // NEVER log an auth outcome — it may carry the secret. Log only that it resolved.
         if matches!(mode, PromptMode::Secret | PromptMode::VisibleInput) {
-            tracing::info!(provided = outcome != "cancel", "control: auth secret collected");
+            tracing::info!(
+                provided = outcome != "cancel",
+                "control: auth secret collected"
+            );
         } else {
             tracing::info!(choice = %outcome, "control: consent decided");
         }
@@ -216,9 +231,10 @@ fn handle(line: &str, cmd_tx: &Sender<DbusCmd>, channel: Channel) -> String {
         if !valid_name(ns) {
             return "ERR namespace must be a bare token".into();
         }
-        return match cmd_tx
-            .send(DbusCmd::ModalResult { choice: choice.to_string(), ns: ns.to_string() })
-        {
+        return match cmd_tx.send(DbusCmd::ModalResult {
+            choice: choice.to_string(),
+            ns: ns.to_string(),
+        }) {
             Ok(()) => "OK".into(),
             Err(_) => "ERR compositor gone".into(),
         };
@@ -244,7 +260,10 @@ fn handle(line: &str, cmd_tx: &Sender<DbusCmd>, channel: Channel) -> String {
             return "ERR namespace must be a bare token".into();
         }
         let grant = kind == "MODAL";
-        return match cmd_tx.send(DbusCmd::SetModal { ns: ns.to_string(), grant }) {
+        return match cmd_tx.send(DbusCmd::SetModal {
+            ns: ns.to_string(),
+            grant,
+        }) {
             Ok(()) => "OK".into(),
             Err(_) => "ERR compositor gone".into(),
         };
@@ -275,13 +294,22 @@ fn handle(line: &str, cmd_tx: &Sender<DbusCmd>, channel: Channel) -> String {
             if w <= 0 || h <= 0 {
                 return "ERR region must have positive size".into();
             }
-            DbusCmd::ScreenshotArea { x, y, w, h, name: name.to_string() }
+            DbusCmd::ScreenshotArea {
+                x,
+                y,
+                w,
+                h,
+                name: name.to_string(),
+            }
         }
         "WINDOW" if nums.len() == 1 => {
             let Ok(id) = nums[0].parse::<u32>() else {
                 return "ERR WINDOW expects a window id".into();
             };
-            DbusCmd::ScreenshotWindow { id, name: name.to_string() }
+            DbusCmd::ScreenshotWindow {
+                id,
+                name: name.to_string(),
+            }
         }
         _ => return format!("ERR unknown request '{kind}'"),
     };
@@ -314,7 +342,12 @@ fn begin_portal_auth(
     };
     let (reply, rx) = async_channel::bounded(1);
     cmd_tx
-        .send(DbusCmd::Confirm { title, body, reply, mode })
+        .send(DbusCmd::Confirm {
+            title,
+            body,
+            reply,
+            mode,
+        })
         .map_err(|_| "ERR compositor gone".to_string())?;
     Ok(rx)
 }
@@ -395,9 +428,8 @@ pub fn serve(
                             let spawned = std::thread::Builder::new()
                                 .name("the-core-auth-reply".into())
                                 .spawn(move || {
-                                    let outcome = rx
-                                        .recv_blocking()
-                                        .unwrap_or_else(|_| "cancel".to_string());
+                                    let outcome =
+                                        rx.recv_blocking().unwrap_or_else(|_| "cancel".to_string());
                                     // Never log `outcome`: it may contain the base64 secret.
                                     pending.store(false, std::sync::atomic::Ordering::SeqCst);
                                     let _ = writeln!(auth_writer, "OK {outcome}");
@@ -425,8 +457,7 @@ pub fn serve(
                     break;
                 }
             }
-            if channel == Channel::Portal
-                && auth_pending.load(std::sync::atomic::Ordering::SeqCst)
+            if channel == Channel::Portal && auth_pending.load(std::sync::atomic::Ordering::SeqCst)
             {
                 let _ = cmd_tx.send(DbusCmd::CancelPrompt);
             }
@@ -456,7 +487,9 @@ mod tests {
         let (tx, _rx) = channel::<DbusCmd>();
         // the-shot's channel must not be able to seize the modal input grab.
         assert!(handle("MODAL theshell-prompt-ab", &tx, Channel::Screenshot).starts_with("ERR"));
-        assert!(handle("MODAL_OFF theshell-prompt-ab", &tx, Channel::Screenshot).starts_with("ERR"));
+        assert!(
+            handle("MODAL_OFF theshell-prompt-ab", &tx, Channel::Screenshot).starts_with("ERR")
+        );
         // the-prompt's channel must not be able to capture the screen.
         assert!(handle("FULL shot", &tx, Channel::Modal).contains("not permitted"));
         assert!(handle("AREA 0 0 10 10 shot", &tx, Channel::Modal).contains("not permitted"));
@@ -483,7 +516,10 @@ mod tests {
         let enc = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
         assert_eq!(b64_decode(&enc("plain title")).unwrap(), "plain title");
         // polkit/PAM conversations join messages with blank lines — keep them.
-        assert_eq!(b64_decode(&enc("line one\n\nline two")).unwrap(), "line one\n\nline two");
+        assert_eq!(
+            b64_decode(&enc("line one\n\nline two")).unwrap(),
+            "line one\n\nline two"
+        );
         // Interior NUL would panic Command::env on prompt spawn.
         assert!(b64_decode(&enc("bad\0title")).is_err());
         // ESC/CSI would inject terminal escapes into logs.
@@ -501,7 +537,9 @@ mod tests {
 
         let (tx, rx) = channel::<DbusCmd>();
         let (core, mut client) = UnixStream::pair().unwrap();
-        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         serve(core, tx, Channel::Portal, None);
 
         let mut event_loop: EventLoop<Driver> = EventLoop::try_new().unwrap();
@@ -525,11 +563,17 @@ mod tests {
                 }
             })
             .unwrap();
-        let mut driver = Driver { pending: None, mode: None, cancelled: false };
+        let mut driver = Driver {
+            pending: None,
+            mode: None,
+            cancelled: false,
+        };
 
         writeln!(client, "AUTH VGl0bGU= UGFzc3dvcmQ=").unwrap();
         for _ in 0..20 {
-            event_loop.dispatch(Some(Duration::from_millis(10)), &mut driver).unwrap();
+            event_loop
+                .dispatch(Some(Duration::from_millis(10)), &mut driver)
+                .unwrap();
             if driver.pending.is_some() {
                 break;
             }
@@ -538,7 +582,9 @@ mod tests {
 
         writeln!(client, "CANCEL_AUTH").unwrap();
         for _ in 0..20 {
-            event_loop.dispatch(Some(Duration::from_millis(10)), &mut driver).unwrap();
+            event_loop
+                .dispatch(Some(Duration::from_millis(10)), &mut driver)
+                .unwrap();
             if driver.cancelled {
                 break;
             }

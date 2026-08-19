@@ -41,8 +41,7 @@ impl WorkspacePolicy {
         let base = std::env::var("XDG_CONFIG_HOME")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| {
-                std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-                    .join(".config")
+                std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config")
             });
         base.join("theshell").join("workspaces.json")
     }
@@ -81,7 +80,10 @@ impl TheCore {
         // would steal the keyboard from the password/consent prompt. Refuse while
         // one is up (covers the D-Bus path AND internal keybindings).
         if self.modal.as_ref().is_some_and(|s| s.alive()) {
-            tracing::info!(requested, "workspace switch refused: a system modal is active");
+            tracing::info!(
+                requested,
+                "workspace switch refused: a system modal is active"
+            );
             return;
         }
         let target = (requested as usize).min(self.workspaces.len().saturating_sub(1));
@@ -493,7 +495,10 @@ impl TheCore {
             let name = self.workspaces[target].layout.name();
             match crate::layout::LayoutKind::from_mode(name) {
                 Some(kind) => self.set_workspace_layout(target, kind),
-                None => tracing::warn!(name, "unknown layout kind; moved window joins on next SetLayout"),
+                None => tracing::warn!(
+                    name,
+                    "unknown layout kind; moved window joins on next SetLayout"
+                ),
             }
         }
 
@@ -789,7 +794,11 @@ impl TheCore {
         // Folded/renumbered windows must publish immediately, not on the next
         // unrelated commit.
         self.refresh_windows_snapshot();
-        tracing::info!(?policy, count = self.workspaces.len(), "workspace policy set");
+        tracing::info!(
+            ?policy,
+            count = self.workspaces.len(),
+            "workspace policy set"
+        );
     }
 
     /// macOS-style fullscreen: move `window` into a NEW workspace of its own
@@ -797,7 +806,10 @@ impl TheCore {
     /// only — under Fixed the caller fullscreens in place. Returns whether the
     /// window moved.
     pub fn fullscreen_to_new_workspace(&mut self, window: &Window) -> bool {
-        if !matches!(self.workspace_policy, crate::workspace::WorkspacePolicy::Dynamic) {
+        if !matches!(
+            self.workspace_policy,
+            crate::workspace::WorkspacePolicy::Dynamic
+        ) {
             return false;
         }
         if !self.space.elements().any(|w| w == window) {
@@ -837,7 +849,8 @@ impl TheCore {
         // …into the new home (at the output origin — it will fill the output).
         home.stashed.push((window.clone(), home_loc));
         self.workspaces.insert(insert_at, home);
-        self.shared.set_workspace_count(self.workspaces.len() as u32);
+        self.shared
+            .set_workspace_count(self.workspaces.len() as u32);
         if let Some(tx) = &self.bus_signal_tx {
             let _ = tx.send(crate::bus::BusSignal::WorkspacesChanged(
                 self.workspaces.len() as u32,

@@ -493,10 +493,7 @@ pub fn validate_apply(
 
     // At least one enabled, non-mirror output must remain: someone has to host
     // the desktop.
-    if !by_name
-        .values()
-        .any(|o| o.enabled && o.mirror_of.is_none())
-    {
+    if !by_name.values().any(|o| o.enabled && o.mirror_of.is_none()) {
         return Err("at least one output must be enabled and not a mirror".into());
     }
 
@@ -1001,7 +998,7 @@ impl crate::state::TheCore {
             );
             match self.loop_handle.insert_source(timer, |_, _, data| {
                 data.state.display_revert_timer = None; // this source ends itself
-                // Err = "nothing to revert" (already confirmed/reverted): fine.
+                                                        // Err = "nothing to revert" (already confirmed/reverted): fine.
                 let _ = data.state.revert_pending_outputs("confirm timeout");
                 smithay::reexports::calloop::timer::TimeoutAction::Drop
             }) {
@@ -1308,7 +1305,9 @@ mod tests {
                 r#"{{"outputs":[{{"name":"DP-1","scale":{bad}}}]}}"#
             ));
             assert!(
-                validate_apply(&req, &outputs).unwrap_err().contains("scale"),
+                validate_apply(&req, &outputs)
+                    .unwrap_err()
+                    .contains("scale"),
                 "scale {bad} must be rejected"
             );
         }
@@ -1353,7 +1352,11 @@ mod tests {
         )
         .unwrap();
         ds.apply_request(&validated);
-        assert_eq!(ds.desired.get("DP-1").unwrap().scale, 1.25, "two-decimal snap");
+        assert_eq!(
+            ds.desired.get("DP-1").unwrap().scale,
+            1.25,
+            "two-decimal snap"
+        );
     }
 
     #[test]
@@ -1459,12 +1462,9 @@ mod tests {
     #[test]
     fn rederive_flattens_stale_chains_and_breaks_cycles() {
         let mut ds = DisplayState::default();
-        ds.connected
-            .insert("DP-1".into(), id("A", "one", "1"));
-        ds.connected
-            .insert("DP-2".into(), id("B", "two", "2"));
-        ds.connected
-            .insert("DP-3".into(), id("C", "three", "3"));
+        ds.connected.insert("DP-1".into(), id("A", "one", "1"));
+        ds.connected.insert("DP-2".into(), id("B", "two", "2"));
+        ds.connected.insert("DP-3".into(), id("C", "three", "3"));
         // Hand-edited profile: DP-3 mirrors DP-2 mirrors DP-1.
         ds.desired.insert(
             "DP-2".into(),
@@ -1516,7 +1516,8 @@ mod tests {
 
     #[test]
     fn save_and_reload_round_trips_by_identity() {
-        let dir = std::env::temp_dir().join(format!("theshell-displays-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("theshell-displays-test-{}", std::process::id()));
         let path = dir.join("displays.json");
         let mut ds = DisplayState {
             path: Some(path.clone()),
@@ -1562,7 +1563,11 @@ mod tests {
             std::env::temp_dir().join(format!("theshell-displays-newer-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("displays.json");
-        std::fs::write(&path, r#"{"version": 99, "profiles": [], "future_field": 1}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"version": 99, "profiles": [], "future_field": 1}"#,
+        )
+        .unwrap();
         let (file, protect) = load(&path);
         assert!(protect, "a newer-version file must not be rewritten");
         assert!(file.profiles.is_empty());
@@ -1608,8 +1613,7 @@ mod tests {
             ..Default::default()
         };
         ds.connected.insert("DP-1".into(), id("A", "b", "c"));
-        ds.desired
-            .insert("DP-1".into(), MonitorConfig::default());
+        ds.desired.insert("DP-1".into(), MonitorConfig::default());
         ds.save_current_profile();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
         let _ = std::fs::remove_dir_all(&dir);

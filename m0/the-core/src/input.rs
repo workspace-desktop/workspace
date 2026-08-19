@@ -282,9 +282,8 @@ impl TheCore {
                     return;
                 }
 
-                let pos = self.clamp_to_outputs(
-                    event.position_transformed(bbox.size) + bbox.loc.to_f64(),
-                );
+                let pos = self
+                    .clamp_to_outputs(event.position_transformed(bbox.size) + bbox.loc.to_f64());
                 self.check_hot_corner(pos);
 
                 // An armed overview drag follows the cursor; past the slop threshold it
@@ -354,7 +353,12 @@ impl TheCore {
                 if self.modal.as_ref().is_some_and(|s| s.alive()) {
                     pointer.button(
                         self,
-                        &ButtonEvent { button, state: button_state, serial, time: event.time_msec() },
+                        &ButtonEvent {
+                            button,
+                            state: button_state,
+                            serial,
+                            time: event.time_msec(),
+                        },
                     );
                     pointer.frame(self);
                     // If that release ended a grab left over from before the modal opened,
@@ -392,7 +396,13 @@ impl TheCore {
                                     // there (staying in the overview); anywhere else →
                                     // the drag just cancels.
                                     if let crate::overview::OverviewHit::Thumb(i) =
-                                        crate::overview::hit(size, loc, self.workspaces.len(), self.active_workspace, self.overview_insets())
+                                        crate::overview::hit(
+                                            size,
+                                            loc,
+                                            self.workspaces.len(),
+                                            self.active_workspace,
+                                            self.overview_insets(),
+                                        )
                                     {
                                         self.move_window_to_workspace(&drag.window, i);
                                     }
@@ -450,7 +460,13 @@ impl TheCore {
                             .and_then(|o| self.space.output_geometry(o))
                             .map(|g| g.size);
                         if let Some(size) = size {
-                            let h = crate::overview::hit(size, loc, self.workspaces.len(), self.active_workspace, self.overview_insets());
+                            let h = crate::overview::hit(
+                                size,
+                                loc,
+                                self.workspaces.len(),
+                                self.active_workspace,
+                                self.overview_insets(),
+                            );
                             // A press ON a window miniature arms a potential drag; the
                             // action (click-to-activate vs drop-to-move) resolves at
                             // release. Presses on empty overview ground keep their
@@ -696,7 +712,11 @@ impl TheCore {
                     };
                     self.overview_scroll_accum += amount;
                     if self.overview_scroll_accum.abs() >= 15.0 {
-                        let step: i32 = if self.overview_scroll_accum > 0.0 { 1 } else { -1 };
+                        let step: i32 = if self.overview_scroll_accum > 0.0 {
+                            1
+                        } else {
+                            -1
+                        };
                         self.overview_scroll_accum = 0.0;
                         let next = (self.active_workspace as i32 + step)
                             .clamp(0, self.workspaces.len() as i32 - 1);

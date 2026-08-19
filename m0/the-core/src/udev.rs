@@ -41,14 +41,13 @@ use smithay::{
         egl::{EGLContext, EGLDisplay},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
-            element::surface::WaylandSurfaceRenderElement,
-            gles::GlesRenderer,
-            ImportAll, ImportDma, ImportMem,
+            element::surface::WaylandSurfaceRenderElement, gles::GlesRenderer, ImportAll,
+            ImportDma, ImportMem,
         },
         session::{libseat::LibSeatSession, Event as SessionEvent, Session},
         udev::{self, UdevBackend, UdevEvent},
     },
-    desktop::{space::SpaceRenderElements, layer_map_for_output},
+    desktop::{layer_map_for_output, space::SpaceRenderElements},
     output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::{EventLoop, RegistrationToken},
@@ -507,7 +506,10 @@ fn build_surfaces(
     }
 
     for (_, name, identity, _) in &conns {
-        state.displays.connected.insert(name.clone(), identity.clone());
+        state
+            .displays
+            .connected
+            .insert(name.clone(), identity.clone());
         known.insert(name.clone());
     }
     if state.displays.resolve_from_profiles() {
@@ -628,7 +630,11 @@ fn connector_name(info: &smithay::reexports::drm::control::connector::Info) -> S
 /// Any failure (no EDID property, unreadable blob, garbage content) falls back
 /// to a connector-name identity — settings then persist per-port for that
 /// monitor instead of per-panel, which is the best that can be done.
-fn read_identity(drm: &DrmDevice, conn_handle: connector::Handle, name: &str) -> crate::edid::MonitorIdentity {
+fn read_identity(
+    drm: &DrmDevice,
+    conn_handle: connector::Handle,
+    name: &str,
+) -> crate::edid::MonitorIdentity {
     let edid = (|| {
         let props = drm.get_properties(conn_handle).ok()?;
         for (prop, value) in props.iter() {
@@ -649,7 +655,10 @@ fn read_identity(drm: &DrmDevice, conn_handle: connector::Handle, name: &str) ->
     edid.as_deref()
         .and_then(crate::edid::parse)
         .unwrap_or_else(|| {
-            tracing::debug!(connector = name, "udev: no usable EDID; using connector identity");
+            tracing::debug!(
+                connector = name,
+                "udev: no usable EDID; using connector identity"
+            );
             crate::edid::MonitorIdentity::from_connector(name)
         })
 }
@@ -716,7 +725,10 @@ fn create_connector_surface(
     // clients compute density correctly instead of dividing by 0×0. The output
     // scale comes from the persisted profile (validated on Apply; CLAMPED here
     // too — a hand-edited displays.json must not inject a degenerate scale).
-    let phys = info.size().map(|(mw, mh)| (mw as i32, mh as i32)).unwrap_or((0, 0));
+    let phys = info
+        .size()
+        .map(|(mw, mh)| (mw as i32, mh as i32))
+        .unwrap_or((0, 0));
     // interface() alone is just the connector TYPE — two HDMI monitors would collide.
     // wl_output names must be unique per global (and the hotplug reconcile compares
     // them), so include the connector id: "HDMI-A-1" style, matching other compositors.
@@ -853,7 +865,10 @@ pub(crate) fn capture_with<T>(
     ) -> T,
 ) -> Option<T> {
     let (output, local_region) = {
-        let outputs: Vec<(Output, smithay::utils::Rectangle<i32, smithay::utils::Logical>)> = state
+        let outputs: Vec<(
+            Output,
+            smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+        )> = state
             .space
             .outputs()
             .filter_map(|o| state.space.output_geometry(o).map(|g| (o.clone(), g)))
@@ -1014,18 +1029,19 @@ fn paint_surface(
     // mirror: the source's), at ITS scale; the mirror wrapper below rescales
     // the finished scene into this CRTC's physical frame.
     let view_scale = view_output.current_scale().fractional_scale();
-    let mut elements: Vec<UdevOutputElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>> =
-        crate::cursor::cursor_elements(
-            renderer,
-            &state.cursor_status,
-            &mut state.cursor_fallback,
-            pointer_location,
-            output_geo,
-            view_scale,
-        )
-        .into_iter()
-        .map(Into::into)
-        .collect();
+    let mut elements: Vec<
+        UdevOutputElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>,
+    > = crate::cursor::cursor_elements(
+        renderer,
+        &state.cursor_status,
+        &mut state.cursor_fallback,
+        pointer_location,
+        output_geo,
+        view_scale,
+    )
+    .into_iter()
+    .map(Into::into)
+    .collect();
 
     if state.overview_render_active() {
         // Overview mode: the scene is recomposed (backdrop, the shrunken rounded tile,
@@ -1133,7 +1149,10 @@ fn paint_surface(
         let off_x = ((tw - sw * scale) / 2.0).round() as i32;
         let off_y = ((th - sh * scale) / 2.0).round() as i32;
         if (scale - 1.0).abs() < f64::EPSILON && off_x == 0 && off_y == 0 {
-            elements.into_iter().map(MirrorFrameElements::Direct).collect()
+            elements
+                .into_iter()
+                .map(MirrorFrameElements::Direct)
+                .collect()
         } else {
             elements
                 .into_iter()
@@ -1155,7 +1174,10 @@ fn paint_surface(
                 .collect()
         }
     } else {
-        elements.into_iter().map(MirrorFrameElements::Direct).collect()
+        elements
+            .into_iter()
+            .map(MirrorFrameElements::Direct)
+            .collect()
     };
 
     let state_virtual_gpu = state.virtual_gpu;
@@ -1257,7 +1279,11 @@ fn paint_surface(
             let Some(surface) = backend.surfaces.get_mut(&crtc) else {
                 return;
             };
-            (surface.frame_gen, surface.watchdog.take(), surface.vblankless)
+            (
+                surface.frame_gen,
+                surface.watchdog.take(),
+                surface.vblankless,
+            )
         };
         // Re-arming: the previous flip's timer is stale now — cancel it so continuous
         // rendering keeps exactly one watchdog source alive per surface.
@@ -1734,11 +1760,7 @@ pub(crate) fn realize_output_config(state: &mut TheCore) {
             continue;
         };
         reconcile_connectors(state, &mut renderer, node);
-        if let Some(b) = state
-            .udev
-            .as_mut()
-            .and_then(|u| u.backends.get_mut(&node))
-        {
+        if let Some(b) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) {
             b.renderer = Some(renderer);
         }
     }
@@ -1809,10 +1831,7 @@ pub(crate) fn verify_realized(state: &TheCore) -> Option<String> {
         }
     }
     // Someone must still host the desktop.
-    if !live
-        .iter()
-        .any(|n| !state.displays.mirrors.contains_key(n))
-    {
+    if !live.iter().any(|n| !state.displays.mirrors.contains_key(n)) {
         problems.push("no usable (non-mirror) output would remain".into());
     }
     if problems.is_empty() {
@@ -1887,7 +1906,10 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
         if state.displays.connected.get(name) != Some(identity) {
             set_changed = true;
         }
-        state.displays.connected.insert(name.clone(), identity.clone());
+        state
+            .displays
+            .connected
+            .insert(name.clone(), identity.clone());
     }
     backend.known_connectors = current_names;
     if set_changed && state.displays.resolve_from_profiles() {
@@ -1999,7 +2021,9 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
                 }
             }
             state.space.unmap_output(&surface.output);
-            state.display_handle.remove_global::<TheCore>(surface.global);
+            state
+                .display_handle
+                .remove_global::<TheCore>(surface.global);
             tracing::info!(connector = ?surface.connector, "udev: output gone; surface dropped");
         }
     }
@@ -2058,9 +2082,7 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
     // skipped windows on a now-outputless rectangle — rehome them like a disconnect.
     let failed: Vec<smithay::utils::Rectangle<i32, smithay::utils::Logical>> = stale_locations
         .iter()
-        .filter(|(conn, _)| {
-            !backend.surfaces.values().any(|s| &s.connector == *conn)
-        })
+        .filter(|(conn, _)| !backend.surfaces.values().any(|s| &s.connector == *conn))
         .map(|(_, geo)| *geo)
         .collect();
     if !failed.is_empty() {
@@ -2070,7 +2092,10 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
             .find_map(|o| state.space.output_geometry(o));
         if let Some(target_geo) = target_geo {
             for dead_geo in failed {
-                tracing::warn!(?dead_geo, "udev: mode rebuild failed; rehoming stranded windows");
+                tracing::warn!(
+                    ?dead_geo,
+                    "udev: mode rebuild failed; rehoming stranded windows"
+                );
                 rehome_stranded(&mut state.space, dead_geo, target_geo);
             }
         }
@@ -2092,11 +2117,7 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
         loop_handle.remove(backend.drm_token);
         // Names of every output going away with this GPU, so the window-rehome
         // target below is never one of them.
-        let dying: HashSet<String> = backend
-            .surfaces
-            .values()
-            .map(|s| s.output.name())
-            .collect();
+        let dying: HashSet<String> = backend.surfaces.values().map(|s| s.output.name()).collect();
         for (_, surface) in backend.surfaces {
             // Same as the hotplug path: don't leak the armed watchdog timer.
             if let Some(token) = surface.watchdog {
@@ -2115,7 +2136,9 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
                 rehome_stranded(&mut state.space, dead_geo, target_geo);
             }
             state_unmap(&mut state.space, &surface.output);
-            state.display_handle.remove_global::<TheCore>(surface.global);
+            state
+                .display_handle
+                .remove_global::<TheCore>(surface.global);
         }
         // Retire this GPU's connectors from the display-identity map (its
         // monitors are gone with it) and re-resolve for whatever remains.

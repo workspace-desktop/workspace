@@ -253,10 +253,20 @@ function build(ctx) {
             const rotation = (typeof c.folder === 'object' && c.folder?.rotation) || 'slideshow';
             previewNote.set_label(`Folder: ${f}   ·   ${rotation}`);
         } else {
-            // Mirrors the daemon's resolveSource: with nothing configured it
-            // falls back to the FOLDER rotation, so "no wallpaper" would lie.
+            // Mirrors the daemon's resolveSource: explicit image mode (or any
+            // configured image, incl. per-output) keeps the daemon in image
+            // mode even when the global file is missing; only a truly unset
+            // config falls back to the FOLDER rotation ("no wallpaper" lied).
             preview.set_visible(false);
-            previewNote.set_label('Rotating through your wallpaper folders (default).');
+            const outputs = c.outputs && typeof c.outputs === 'object' ? c.outputs : {};
+            const anyImage = !!img || Object.keys(outputs).length > 0;
+            if (c.source === 'image' || anyImage) {
+                previewNote.set_label(img ? `Image: ${img} (file missing)`
+                    : anyImage ? 'Per-monitor images configured.'
+                    : 'No wallpaper image chosen.');
+            } else {
+                previewNote.set_label('Rotating through your wallpaper folders (default).');
+            }
         }
     };
 

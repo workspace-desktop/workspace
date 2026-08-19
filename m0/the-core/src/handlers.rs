@@ -140,10 +140,9 @@ impl CompositorHandler for TheCore {
                     .user_data()
                     .get::<FocusOnMap>()
                     .is_some_and(|f| f.0.get())
-                    && smithay::backend::renderer::utils::with_renderer_surface_state(
-                        &root,
-                        |s| s.buffer().is_some(),
-                    )
+                    && smithay::backend::renderer::utils::with_renderer_surface_state(&root, |s| {
+                        s.buffer().is_some()
+                    })
                     .unwrap_or(false)
                 {
                     newly_mapped = Some(window.clone());
@@ -233,9 +232,7 @@ impl smithay::wayland::dmabuf::DmabufHandler for TheCore {
         let importable = match &mut self.udev {
             Some(udev) => {
                 let backend = match self.dmabuf_main_node {
-                    Some(node) if udev.backends.contains_key(&node) => {
-                        udev.backends.get_mut(&node)
-                    }
+                    Some(node) if udev.backends.contains_key(&node) => udev.backends.get_mut(&node),
                     _ => udev.backends.values_mut().next(),
                 };
                 match backend {
@@ -251,7 +248,11 @@ impl smithay::wayland::dmabuf::DmabufHandler for TheCore {
                 }
             }
             None => match &self.winit_backend {
-                Some(b) => b.borrow_mut().renderer().import_dmabuf(&dmabuf, None).is_ok(),
+                Some(b) => b
+                    .borrow_mut()
+                    .renderer()
+                    .import_dmabuf(&dmabuf, None)
+                    .is_ok(),
                 None => false,
             },
         };
@@ -319,7 +320,10 @@ impl XdgShellHandler for TheCore {
         let dead = self
             .space
             .elements()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
+            .find(|w| {
+                w.toplevel()
+                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
+            })
             .cloned()
             .or_else(|| {
                 // A fullscreen window can die while STASHED (session logic
@@ -329,7 +333,8 @@ impl XdgShellHandler for TheCore {
                         .iter()
                         .map(|(w, _)| w)
                         .find(|w| {
-                            w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface())
+                            w.toplevel()
+                                .is_some_and(|t| t.wl_surface() == surface.wl_surface())
                         })
                         .cloned()
                 })
@@ -355,7 +360,10 @@ impl XdgShellHandler for TheCore {
         let Some(window) = self
             .space
             .elements()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
+            .find(|w| {
+                w.toplevel()
+                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
+            })
             .cloned()
         else {
             // Stashed on an inactive workspace (or not mapped yet): fullscreen
@@ -418,7 +426,10 @@ impl XdgShellHandler for TheCore {
         let window = self
             .space
             .elements()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
+            .find(|w| {
+                w.toplevel()
+                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
+            })
             .cloned()
             .or_else(|| {
                 self.workspaces.iter().find_map(|ws| {
@@ -426,7 +437,8 @@ impl XdgShellHandler for TheCore {
                         .iter()
                         .map(|(w, _)| w)
                         .find(|w| {
-                            w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface())
+                            w.toplevel()
+                                .is_some_and(|t| t.wl_surface() == surface.wl_surface())
                         })
                         .cloned()
                 })
@@ -768,8 +780,7 @@ impl WlrLayerShellHandler for TheCore {
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
         // From here on this wl_surface's commits must dodge smithay's stale
         // layer validation (see `new_surface` for the full story).
-        self.dead_layer_surfaces
-            .insert(surface.wl_surface().id());
+        self.dead_layer_surfaces.insert(surface.wl_surface().id());
         if let Some((mut map, layer)) = self.space.outputs().find_map(|o| {
             let map = layer_map_for_output(o);
             let layer = map
@@ -1240,7 +1251,10 @@ delegate_seat!(TheCore);
 fn layer_arrange_rank(layer: &LayerSurface) -> u8 {
     use smithay::wayland::shell::wlr_layer::{Anchor, ExclusiveZone, LayerSurfaceCachedState};
     let data = with_states(layer.wl_surface(), |states| {
-        *states.cached_state.get::<LayerSurfaceCachedState>().current()
+        *states
+            .cached_state
+            .get::<LayerSurfaceCachedState>()
+            .current()
     });
     match data.exclusive_zone {
         // Which dimension a surface reserves is decided by arrange()'s match arms,

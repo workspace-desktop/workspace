@@ -66,7 +66,11 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for TheCore {
     ) {
         use zwlr_screencopy_manager_v1::Request;
         match request {
-            Request::CaptureOutput { frame, overlay_cursor: _, output } => {
+            Request::CaptureOutput {
+                frame,
+                overlay_cursor: _,
+                output,
+            } => {
                 state.init_screencopy_frame(frame, &output, None, data_init);
             }
             Request::CaptureOutputRegion {
@@ -121,8 +125,8 @@ impl TheCore {
     ) {
         // Resolve the output's space geometry up front, so the later copy can route
         // the capture to THIS output (not whatever the hook would default to).
-        let output_geo = Output::from_resource(output)
-            .and_then(|out| self.space.output_geometry(&out));
+        let output_geo =
+            Output::from_resource(output).and_then(|out| self.space.output_geometry(&out));
         let f = data_init.init(frame, FrameState { region, output_geo });
         let Some(size) = self.screencopy_frame_size(output, region) else {
             f.failed();

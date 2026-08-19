@@ -469,19 +469,18 @@ pub fn chrome_elements(
             let Some(surface) = w.toplevel().map(|t| t.wl_surface().clone()) else {
                 continue;
             };
-            let (title, app_id) =
-                smithay::wayland::compositor::with_states(&surface, |states| {
-                    let d = states
-                        .data_map
-                        .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>();
-                    match d {
-                        Some(d) => {
-                            let g = d.lock().unwrap();
-                            (g.title.clone(), g.app_id.clone())
-                        }
-                        None => (None, None),
+            let (title, app_id) = smithay::wayland::compositor::with_states(&surface, |states| {
+                let d = states
+                    .data_map
+                    .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>();
+                match d {
+                    Some(d) => {
+                        let g = d.lock().unwrap();
+                        (g.title.clone(), g.app_id.clone())
                     }
-                });
+                    None => (None, None),
+                }
+            });
             titles.insert(id, title.unwrap_or_default());
             app_ids.insert(id, app_id.unwrap_or_default());
         }
@@ -648,8 +647,6 @@ pub fn chrome_elements(
     overlays
 }
 
-
-
 /// The perf-HUD render element (Diagnostics1.SetHud / `THESHELL_PERF_HUD=1`):
 /// one small text line, top-right of the first output, re-rasterized at most
 /// twice a second. Shared by the normal chrome path AND the overview
@@ -678,9 +675,10 @@ where
             .map(|(cached, _, _)| cached != &line)
             .unwrap_or(true);
         if stale {
-            let rgba = state
-                .text_renderer
-                .rasterize(&line, HUD_W, HUD_H, 14.0, [130, 240, 160], false);
+            let rgba =
+                state
+                    .text_renderer
+                    .rasterize(&line, HUD_W, HUD_H, 14.0, [130, 240, 160], false);
             state.perf.hud_cache = Some((
                 line,
                 MemoryRenderBuffer::from_slice(
