@@ -212,8 +212,14 @@ function makeTile(entry, { onTrash }) {
 
     const click = new Gtk.GestureClick({ button: Gdk.BUTTON_PRIMARY });
     click.connect('pressed', (g, nPress) => {
-        g.set_state(Gtk.EventSequenceState.CLAIMED);
-        if (nPress === 2) launchEntry(entry);
+        // Claim ONLY on activation (double-click): a blanket claim on every
+        // press starved the tile's GestureDrag of the sequence — the reason
+        // icons "couldn't be dragged". Single presses stay unclaimed so the
+        // drag can take over past its slop.
+        if (nPress === 2) {
+            g.set_state(Gtk.EventSequenceState.CLAIMED);
+            launchEntry(entry);
+        }
     });
     box.add_controller(click);
 
@@ -288,8 +294,10 @@ function makeStackTile(kind, entries, tileOpts) {
     box.set_tooltip_text(`${kind} — ${entries.length} item${entries.length === 1 ? '' : 's'}`);
 
     const click = new Gtk.GestureClick({ button: Gdk.BUTTON_PRIMARY });
-    click.connect('pressed', (g) => {
-        g.set_state(Gtk.EventSequenceState.CLAIMED);
+    click.connect('released', (g) => {
+        // On RELEASE, not press (and without claiming): claiming on press
+        // starved the stack's GestureDrag. A drag that started claims the
+        // sequence itself, which cancels this gesture before release fires.
         // entries are a rebuild-time snapshot, so the cached popover's content
         // stays valid for this tile's lifetime (a folder change rebuilds the
         // whole grid, tiles included).
