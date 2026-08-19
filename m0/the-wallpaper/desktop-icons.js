@@ -326,41 +326,164 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
     installIconsCss();
     const dir = desktopDir();
 
-    // Column-first fill (classic desktop): a VERTICAL FlowBox wraps into a new
-    // column when it runs out of height — which means it must be GIVEN the
-    // full height (valign FILL + vexpand), not its natural size, or it never
-    // wraps and lays one endless line. Overflow beyond the screen is clipped
-    // by design (v1 has no pagination — a Desktop with hundreds of loose files
-    // wants Stacks anyway, which is exactly the toggle sitting next to this
-    // one). The top margin clears the bar: the wallpaper surface spans the
-    // FULL output (background layer, exclusive -1), so y=0 is under it.
-    const flow = new Gtk.FlowBox({
-        selection_mode: Gtk.SelectionMode.NONE,
-        halign: Gtk.Align.START,
-        valign: Gtk.Align.FILL,
-        vexpand: true,
-        max_children_per_line: 50,
-        column_spacing: 2,
-        row_spacing: 2,
-        margin_top: 48,
-        margin_start: 16,
-        margin_bottom: 16,
-    });
-    flow.set_orientation(Gtk.Orientation.VERTICAL);
+    // A SLOT GRID on a Gtk.Fixed (not an auto-flowing box): every tile —
+    // files, folders, stacks — is draggable, snaps to the nearest free slot on
+    // release, and its position persists in desktop-layout.json (state dir),
+    // keyed by file path (or `stack:<Kind>`). Unplaced items flow column-first
+    // into free slots, classic desktop style. The top margin clears the bar:
+    // the wallpaper surface spans the FULL output (background layer).
+    const SLOT_W = 100;
+    const SLOT_H = 100;
+    const ORIGIN_X = 16;
+    const ORIGIN_Y = 48;
+    const layoutPath = GLib.build_filenamev([
+        GLib.get_user_state_dir(), 'theshell', 'desktop-layout.json']);
+    const loadLayout = () => {
+        try {
+            const [ok, bytes] = GLib.file_get_contents(layoutPath);
+            if (ok) {
+                const l = JSON.parse(new TextDecoder().decode(bytes));
+                if (l && typeof l === 'object') return l;
+            }
+        } catch (e) { /* first run */ }
+        return {};
+    };
+    let layout = loadLayout(); // key -> { c, r }
+    const saveLayout = () => {
+        try {
+            GLib.mkdir_with_parents(GLib.path_get_dirname(layoutPath), 0o755);
+            GLib.file_set_contents(layoutPath, `${JSON.stringify(layout, null, 2)}\n`);
+        } catch (e) {
+            logError(e, 'the-wallpaper: could not write desktop-layout.json');
+        }
+    };
+
+    const fixed = new Gtk.Fixed({ hexpand: true, vexpand: true });
+
+    const slotXY = (c, r) => [ORIGIN_X + c * SLOT_W, ORIGIN_Y + r * SLOT_H];
+    const rowsAvail = () => {
+        // Pre-allocation the widget reports height 0 (or less than the origin),
+        // which must fall back to a sane column height — not one row, which
+        // would flow everything horizontally across the top.
+        const h = fixed.get_height();
+        if (h <= ORIGIN_Y + SLOT_H) return 12;
+        return Math.max(1, Math.floor((h - ORIGIN_Y) / SLOT_H));
+    };
+    const nearestSlot = (x, y) => [
+        Math.max(0, Math.round((x - ORIGIN_X) / SLOT_W)),
+        Math.max(0, Math.round((y - ORIGIN_Y) / SLOT_H)),
+    ];
 
     let rebuildQueued = 0;
+    const queueRebuild = () => {
+        if (rebuildQueued) GLib.source_remove(rebuildQueued);
+        rebuildQueued = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => {
+            rebuildQueued = 0;
+            rebuild();
+            return GLib.SOURCE_REMOVE;
+        });
+    };
+
+    // Make one tile draggable: a GestureDrag with a slop threshold (below it,
+    // clicks stay clicks), following the pointer while held, snapping to the
+    // nearest FREE slot on release and persisting. The gesture claims its
+    // sequence once dragging so the tile's click/menu gestures don't also fire.
+    const occupied = () => {
+        const used = new Set();
+        for (const k of Object.keys(layout)) used.add(`${layout[k].c}:${layout[k].r}`);
+        return used;
+    };
+    const makeDraggable = (w, key) => {
+        const drag = new Gtk.GestureDrag();
+        let startX = 0;
+        let startY = 0;
+        let dragging = false;
+        drag.connect('drag-begin', () => {
+            const p = fixed.get_child_position?.(w);
+            // Gtk.Fixed lacks a position getter in some GTK4 minors — track ours.
+            startX = w._slotX ?? 0;
+            startY = w._slotY ?? 0;
+            dragging = false;
+            void p;
+        });
+        drag.connect('drag-update', (g, dx, dy) => {
+            if (!dragging && (Math.abs(dx) + Math.abs(dy)) > 6) {
+                dragging = true;
+                g.set_state(Gtk.EventSequenceState.CLAIMED);
+                closeDesktopPopovers();
+            }
+            if (dragging) fixed.move(w, startX + dx, startY + dy);
+        });
+        drag.connect('drag-end', (g, dx, dy) => {
+            if (!dragging) return;
+            let [c, r] = nearestSlot(startX + dx, startY + dy);
+            // Bounce off an occupied slot to the nearest free one below/right.
+            const used = occupied();
+            delete layout[key]; // our old slot frees up for ourselves
+            const usedNow = occupied();
+            const maxR = rowsAvail();
+            let guard = 0;
+            while (usedNow.has(`${c}:${r}`) && guard < 512) {
+                r += 1;
+                if (r >= maxR) { r = 0; c += 1; }
+                guard += 1;
+            }
+            void used;
+            layout[key] = { c, r };
+            saveLayout();
+            const [x, y] = slotXY(c, r);
+            fixed.move(w, x, y);
+            w._slotX = x;
+            w._slotY = y;
+        });
+        w.add_controller(drag);
+    };
+
+    const place = (w, key, freeCursor) => {
+        let pos = layout[key];
+        if (!pos) {
+            // Flow into the first free slot, column-first.
+            const used = occupied();
+            const maxR = rowsAvail();
+            let { c, r } = freeCursor;
+            while (used.has(`${c}:${r}`)) {
+                r += 1;
+                if (r >= maxR) { r = 0; c += 1; }
+            }
+            pos = { c, r };
+            layout[key] = pos; // remembered, but only SAVED on an explicit drag
+            freeCursor.c = c;
+            freeCursor.r = r + 1 >= maxR ? 0 : r + 1;
+            if (r + 1 >= maxR) freeCursor.c = c + 1;
+        }
+        const [x, y] = slotXY(pos.c, pos.r);
+        fixed.put(w, x, y);
+        w._slotX = x;
+        w._slotY = y;
+        makeDraggable(w, key);
+    };
+
     const rebuild = () => {
         // Tiles about to be removed may own an OPEN popover (menu, stack grid)
         // — pop them down first so the removal doesn't yank a live grab.
         closeDesktopPopovers();
-        let child = flow.get_first_child();
+        let child = fixed.get_first_child();
         while (child) {
             const next = child.get_next_sibling();
-            flow.remove(child);
+            fixed.remove(child);
             child = next;
         }
+        // Positions of files that no longer exist are dropped lazily here so
+        // the layout file can't grow forever.
         const entries = listDesktop(dir);
-        const tileOpts = { onTrash: () => queueRebuild() }; // trash → refresh now, not at the monitor's leisure
+        const liveKeys = new Set();
+        const tileOpts = { onTrash: () => queueRebuild() };
+        const freeCursor = { c: 0, r: 0 };
+        const placeEntry = (e) => {
+            const key = e.path;
+            liveKeys.add(key);
+            place(makeTile(e, tileOpts), key, freeCursor);
+        };
         if (stacks) {
             // Folders stay individual (macOS semantics); loose files group by kind.
             const groups = new Map();
@@ -373,24 +496,26 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
                 const g = groups.get(kind);
                 if (!g || g.length === 0) continue;
                 if (kind === 'Folders') {
-                    for (const e of g) flow.append(makeTile(e, tileOpts));
+                    for (const e of g) placeEntry(e);
                 } else if (g.length === 1) {
-                    flow.append(makeTile(g[0], tileOpts)); // a "stack" of one is just the file
+                    placeEntry(g[0]); // a "stack" of one is just the file
                 } else {
-                    flow.append(makeStackTile(kind, g, tileOpts));
+                    const key = `stack:${kind}`;
+                    liveKeys.add(key);
+                    place(makeStackTile(kind, g, tileOpts), key, freeCursor);
                 }
             }
         } else {
-            for (const e of entries) flow.append(makeTile(e, tileOpts));
+            for (const e of entries) placeEntry(e);
         }
-    };
-    const queueRebuild = () => {
-        if (rebuildQueued) GLib.source_remove(rebuildQueued);
-        rebuildQueued = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => {
-            rebuildQueued = 0;
-            rebuild();
-            return GLib.SOURCE_REMOVE;
-        });
+        let pruned = false;
+        for (const k of Object.keys(layout)) {
+            if (!liveKeys.has(k)) {
+                delete layout[k];
+                pruned = true;
+            }
+        }
+        if (pruned) saveLayout();
     };
 
     let monitor = null;
@@ -401,11 +526,11 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
     } catch (e) {
         logError(e, 'the-wallpaper: could not watch the Desktop folder (icons will not live-update)');
     }
-    flow.connect('destroy', () => {
+    fixed.connect('destroy', () => {
         if (rebuildQueued) GLib.source_remove(rebuildQueued);
         rebuildQueued = 0;
         if (monitor) {
-            // Disconnect BEFORE cancel: the handler closure holds the flow, and
+            // Disconnect BEFORE cancel: the handler closure holds the widget, and
             // a cancelled-but-connected monitor would keep both alive until the
             // GObject finalizes.
             if (monitorHandler) monitor.disconnect(monitorHandler);
@@ -415,7 +540,9 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
         monitorHandler = 0;
     });
 
-    rebuild();
-    overlay.add_overlay(flow);
-    return flow;
+    // The usable row count is only known once ALLOCATED: the debounced build
+    // lands after the first layout pass instead of racing it.
+    fixed.connect('map', () => queueRebuild());
+    overlay.add_overlay(fixed);
+    return fixed;
 }
