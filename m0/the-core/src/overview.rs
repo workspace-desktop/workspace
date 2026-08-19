@@ -1405,8 +1405,15 @@ where
         // The ACTIVE workspace's thumb stays a framed panel: its surfaces already
         // render in the tile right below, and emitting the same surface's elements
         // (same ids) twice in one frame makes damage attribution ambiguous. The
-        // accent ring marks it; the tile IS its preview.
-        if i != state.active_workspace {
+        // accent ring marks it; the tile IS its preview. The same rule covers the
+        // NEIGHBOR PEEKS: while a workspace renders as an edge peek (t > 0.6,
+        // picker stage), its thumb goes framed-panel too — one render per
+        // surface per frame, always.
+        let peeked = t > 0.6
+            && !state.overview.app_grid
+            && !state.overview.exit_from_grid
+            && (i + 1 == state.active_workspace || i == state.active_workspace + 1);
+        if i != state.active_workspace && !peeked {
             let scene = stashed_scene(renderer, &state.workspaces[i].stashed, alpha, oscale);
             wrap_into(scene, full, dest, oscale, &mut out);
         }
