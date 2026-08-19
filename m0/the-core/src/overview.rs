@@ -1223,8 +1223,9 @@ where
         } else {
             state.overview.search.clone()
         };
+        let cache_key = format!("{query}\u{0}{dark}\u{0}{placeholder}");
         let stale =
-            !matches!(&state.overview.search_pill, Some((q, w, _)) if *q == query && *w == text_w);
+            !matches!(&state.overview.search_pill, Some((q, w, _)) if *q == cache_key && *w == text_w);
         if stale {
             let rgb = if placeholder {
                 // Dimmed placeholder: blend the text color toward the pill.
@@ -1246,7 +1247,7 @@ where
                 Transform::Normal,
                 None,
             );
-            state.overview.search_pill = Some((query, text_w, buf));
+            state.overview.search_pill = Some((cache_key.clone(), text_w, buf));
         }
         // Text first (front), then its background (behind).
         if let Some((_, _, buf)) = &state.overview.search_pill {

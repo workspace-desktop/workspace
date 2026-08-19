@@ -2260,41 +2260,69 @@ impl TheCore {
     /// fire-and-forget via paplay, silence on any failure — a bell must never
     /// cost the compositor anything.
     pub fn ring_bell(&mut self) {
+        use std::sync::{mpsc, Mutex, OnceLock};
+        use std::time::{Duration, Instant};
         let now = self.start_time.elapsed();
-        if now.saturating_sub(self.last_bell.get()) < std::time::Duration::from_millis(300) {
+        if now.saturating_sub(self.last_bell.get()) < Duration::from_millis(300) {
             return;
         }
         self.last_bell.set(now);
-        let file = (|| {
-            let path = std::env::var("THESHELL_CONFIG").unwrap_or_else(|_| {
-                format!(
-                    "{}/.config/theshell/config.json",
-                    std::env::var("HOME").unwrap_or_default()
-                )
-            });
-            let text = std::fs::read_to_string(path).ok()?;
-            let cfg: serde_json::Value = serde_json::from_str(&text).ok()?;
-            match cfg.get("shell")?.get("alertSound")?.as_str()? {
-                "none" => None,
-                p if std::path::Path::new(p).exists() => Some(p.to_string()),
-                _ => None,
+        // Config-chosen sound, TTL-cached so a bell never does file I/O on the
+        // compositor thread more than once per 2s. THREE states matter: an
+        // explicit "none" is SILENCE (not the default!), a configured file
+        // plays, and unset/missing falls back to GNOME's click.
+        static SOUND: OnceLock<Mutex<Option<(Instant, Option<String>)>>> = OnceLock::new();
+        let cache = SOUND.get_or_init(|| Mutex::new(None));
+        let file = {
+            let mut guard = cache.lock().unwrap();
+            match guard.as_ref() {
+                Some((at, v)) if at.elapsed() < Duration::from_secs(2) => v.clone(),
+                _ => {
+                    let resolved = (|| {
+                        let path = std::env::var("THESHELL_CONFIG").unwrap_or_else(|_| {
+                            format!(
+                                "{}/.config/theshell/config.json",
+                                std::env::var("HOME").unwrap_or_default()
+                            )
+                        });
+                        let text = std::fs::read_to_string(path).ok()?;
+                        let cfg: serde_json::Value = serde_json::from_str(&text).ok()?;
+                        match cfg.get("shell")?.get("alertSound")?.as_str()? {
+                            "none" => Some(None), // explicit silence
+                            p if std::path::Path::new(p).exists() => {
+                                Some(Some(p.to_string()))
+                            }
+                            _ => None, // configured but missing → default below
+                        }
+                    })()
+                    .unwrap_or_else(|| {
+                        let d = "/usr/share/sounds/gnome/default/alerts/click.ogg";
+                        Some(d.to_string()).filter(|p| std::path::Path::new(p).exists())
+                    });
+                    *guard = Some((Instant::now(), resolved.clone()));
+                    resolved
+                }
             }
-        })()
-        .or_else(|| {
-            let d = "/usr/share/sounds/gnome/default/alerts/click.ogg";
-            std::path::Path::new(d).exists().then(|| d.to_string())
-        });
-        if let Some(file) = file {
-            if let Ok(child) = std::process::Command::new("paplay")
-                .arg(file)
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                std::thread::spawn(move || {
-                    let mut child = child;
+        };
+        let Some(file) = file else { return };
+        // ONE long-lived reaper (not a thread per ring): children queue on a
+        // channel; a hung paplay delays reaping, never accumulates threads.
+        static REAPER: OnceLock<mpsc::Sender<std::process::Child>> = OnceLock::new();
+        let tx = REAPER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<std::process::Child>();
+            std::thread::spawn(move || {
+                while let Ok(mut child) = rx.recv() {
                     let _ = child.wait();
-                });
-            }
+                }
+            });
+            tx.clone()
+        });
+        if let Ok(child) = std::process::Command::new("paplay")
+            .arg(file)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            let _ = tx.send(child);
         }
     }
 

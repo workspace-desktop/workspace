@@ -918,11 +918,15 @@ function buildToggleGrid(ctx, life) {
         const { b, l } = pill('power-profile-balanced-symbolic', 'Power Mode');
         // Cycle only through profiles this MACHINE actually offers — a fixed
         // list strands the toggle on hardware without e.g. `performance`.
+        // Insensitive until discovery answers: a click before then would only
+        // ever cycle 'balanced' and read as broken.
+        b.set_sensitive(false);
         let order = ['balanced'];
         spawn(ctx, life, ['powerprofilesctl', 'list'], (okL, outL) => {
             if (!okL || !life.alive()) return;
             const found = [...outL.matchAll(/^[* ]*\s*([a-z-]+):/gm)].map((m) => m[1]);
             if (found.length) order = found;
+            b.set_sensitive(true);
         });
         const relabel = () => spawn(ctx, life, ['powerprofilesctl', 'get'], (ok2, out) => {
             if (!ok2 || !life.alive()) return;

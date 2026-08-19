@@ -117,7 +117,11 @@ fn parse_entry(path: &Path, locales: &[String]) -> Option<AppEntry> {
         .map(|d| d.to_string())
         .collect();
     let listed = |csv: &str| csv.split(';').any(|e| desktops.iter().any(|d| d == e.trim()));
-    if only_show_in.as_deref().is_some_and(|v| !listed(v)) {
+    if only_show_in
+        .as_deref()
+        .filter(|v| !v.trim().is_empty()) // empty value = show everywhere (spec)
+        .is_some_and(|v| !listed(v))
+    {
         return None;
     }
     if not_show_in.as_deref().is_some_and(|v| listed(v)) {

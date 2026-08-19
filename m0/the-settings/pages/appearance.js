@@ -362,6 +362,7 @@ function build(ctx) {
     // in one pass freezes the page for seconds on software-rendered machines.
     {
         const pending = listWallpapers();
+        let stepId = 0;
         const step = () => {
             for (let i = 0; i < 3 && pending.length; i++) {
                 const p = pending.shift();
@@ -377,9 +378,16 @@ function build(ctx) {
                     wallFlow.append(btn);
                 } catch (e) { /* undecodable — skip */ }
             }
+            if (!pending.length) stepId = 0;
             return pending.length ? GLib.SOURCE_CONTINUE : GLib.SOURCE_REMOVE;
         };
-        GLib.idle_add(GLib.PRIORITY_LOW, step);
+        stepId = GLib.idle_add(GLib.PRIORITY_LOW, step);
+        // Page closed mid-decode: the idle would append to finalized widgets.
+        wallFlow.connect('destroy', () => {
+            if (stepId) GLib.source_remove(stepId);
+            stepId = 0;
+            pending.length = 0;
+        });
     }
     const wallScroll = new Gtk.ScrolledWindow({
         hscrollbar_policy: Gtk.PolicyType.NEVER,
