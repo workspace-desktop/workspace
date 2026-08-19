@@ -80,7 +80,7 @@ const TILE_RADIUS: i32 = 24;
 const SEARCH_SCRIM_DARK: [f32; 4] = [0.10, 0.11, 0.13, 0.62];
 const SEARCH_SCRIM_LIGHT: [f32; 4] = [0.82, 0.84, 0.87, 0.62];
 /// The search pill (query readout) background per theme.
-const SEARCH_PILL_DARK: [f32; 4] = [0.09, 0.10, 0.12, 0.92];
+const SEARCH_PILL_DARK: [f32; 4] = [0.25, 0.26, 0.30, 0.95];
 const SEARCH_PILL_LIGHT: [f32; 4] = [0.97, 0.98, 0.99, 0.94];
 /// Pill query text colour per theme.
 const SEARCH_TEXT_DARK: [u8; 3] = [236, 238, 241];
