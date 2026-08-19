@@ -1334,4 +1334,11 @@ impl smithay::wayland::fractional_scale::FractionalScaleHandler for TheCore {
     }
 }
 smithay::delegate_fractional_scale!(TheCore);
+
+impl smithay::wayland::xdg_system_bell::XdgSystemBellHandler for TheCore {
+    fn ring(&mut self, _surface: Option<WlSurface>) {
+        self.ring_bell();
+    }
+}
+smithay::delegate_xdg_system_bell!(TheCore);
 smithay::delegate_viewporter!(TheCore);

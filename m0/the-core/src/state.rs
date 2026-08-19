@@ -368,6 +368,11 @@ pub struct TheCore {
     /// natively at fractional output scales (crisp text at 125%/150%) instead
     /// of integer-scaling and being resampled.
     pub fractional_scale_state: smithay::wayland::fractional_scale::FractionalScaleManagerState,
+    /// xdg-system-bell: terminals ring this on e.g. backspace-at-empty; we
+    /// answer with the user's chosen alert sound (see `Self::ring_bell`).
+    pub system_bell_state: smithay::wayland::xdg_system_bell::XdgSystemBellState,
+    /// Monotonic gate so a bell storm (hold backspace) can't stack players.
+    pub last_bell: std::cell::Cell<std::time::Duration>,
     pub viewporter_state: smithay::wayland::viewporter::ViewporterState,
     pub xdg_shell_state: XdgShellState,
     pub layer_shell_state: WlrLayerShellState,
@@ -473,6 +478,8 @@ impl TheCore {
         let compositor_state = CompositorState::new::<Self>(&dh);
         let fractional_scale_state =
             smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<Self>(&dh);
+        let system_bell_state =
+            smithay::wayland::xdg_system_bell::XdgSystemBellState::new::<Self>(&dh);
         let viewporter_state = smithay::wayland::viewporter::ViewporterState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
@@ -663,6 +670,8 @@ impl TheCore {
             socket_name,
             compositor_state,
             fractional_scale_state,
+            system_bell_state,
+            last_bell: std::cell::Cell::new(std::time::Duration::ZERO),
             viewporter_state,
             xdg_shell_state,
             layer_shell_state,
@@ -2242,6 +2251,50 @@ impl TheCore {
             std::time::Duration::from_millis(120)
         } else {
             Self::SPLASH_FADE
+        }
+    }
+
+    /// Ring the system bell: play the user's alert sound (`shell.alertSound`
+    /// in config.json — same contract as the notification daemon; 'none'
+    /// silences). Rate-limited so holding backspace can't stack players;
+    /// fire-and-forget via paplay, silence on any failure — a bell must never
+    /// cost the compositor anything.
+    pub fn ring_bell(&mut self) {
+        let now = self.start_time.elapsed();
+        if now.saturating_sub(self.last_bell.get()) < std::time::Duration::from_millis(300) {
+            return;
+        }
+        self.last_bell.set(now);
+        let file = (|| {
+            let path = std::env::var("THESHELL_CONFIG").unwrap_or_else(|_| {
+                format!(
+                    "{}/.config/theshell/config.json",
+                    std::env::var("HOME").unwrap_or_default()
+                )
+            });
+            let text = std::fs::read_to_string(path).ok()?;
+            let cfg: serde_json::Value = serde_json::from_str(&text).ok()?;
+            match cfg.get("shell")?.get("alertSound")?.as_str()? {
+                "none" => None,
+                p if std::path::Path::new(p).exists() => Some(p.to_string()),
+                _ => None,
+            }
+        })()
+        .or_else(|| {
+            let d = "/usr/share/sounds/gnome/default/alerts/click.ogg";
+            std::path::Path::new(d).exists().then(|| d.to_string())
+        });
+        if let Some(file) = file {
+            if let Ok(child) = std::process::Command::new("paplay")
+                .arg(file)
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                std::thread::spawn(move || {
+                    let mut child = child;
+                    let _ = child.wait();
+                });
+            }
         }
     }
 

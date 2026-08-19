@@ -1166,20 +1166,34 @@ where
         }
     }
 
-    // 1b. The type-to-search pill: the live query, centred near the top of the tile.
-    //     Drawn only while typing (the query is cleared on leave, so it never shows
-    //     during the exit zoom). Sits above the spread but below the bar.
-    if !state.overview.search.is_empty() {
+    // 1b. The search FIELD: always visible while the picker owns the screen
+    //     (GNOME's "Type to search" affordance — the launch-anything feature
+    //     was invisible until you typed). Shows the live query, or a dimmed
+    //     placeholder when empty. Fades with the overview so it never lingers
+    //     through the exit zoom.
+    if t > 0.35 {
         let pill_w = SEARCH_PILL_W.min((full.w - 2 * MARGIN).max(1));
         let px = (full.w - pill_w) / 2;
         let py = (lay.tile.loc.y + 12).max(MARGIN);
         let text_w = (pill_w - 2 * SEARCH_PILL_PAD).max(1);
         // (Re)rasterize the query only when it (or the pill width) actually changed.
-        let query = state.overview.search.clone();
+        let placeholder = state.overview.search.is_empty();
+        let query = if placeholder {
+            "Type to search".to_string()
+        } else {
+            state.overview.search.clone()
+        };
         let stale =
             !matches!(&state.overview.search_pill, Some((q, w, _)) if *q == query && *w == text_w);
         if stale {
-            let rgb = if dark { SEARCH_TEXT_DARK } else { SEARCH_TEXT_LIGHT };
+            let rgb = if placeholder {
+                // Dimmed placeholder: blend the text color toward the pill.
+                if dark { [140u8, 143, 150] } else { [120u8, 123, 130] }
+            } else if dark {
+                SEARCH_TEXT_DARK
+            } else {
+                SEARCH_TEXT_LIGHT
+            };
             let rgba =
                 state
                     .text_renderer
