@@ -98,7 +98,6 @@ const APP_ICON: i32 = 48;
 const APP_LABEL_H: i32 = 18;
 const APP_LABEL_FONT: f32 = 13.0;
 const APP_GAP: i32 = 12;
-const APP_ROW_OFF: i32 = 16;
 const APP_TILE_PAD: i32 = 8;
 
 render_elements! {
@@ -1093,14 +1092,14 @@ fn wrap_into<R>(
 /// Tile rectangles for the app-results row under the search pill (pure —
 /// shared by the renderer and the click hit-test, so what you see is exactly
 /// what you hit). Row is centered; y sits below the pill.
-pub fn app_row_rects(full: Size<i32, Logical>, pill_y: i32, n: usize) -> Vec<Rectangle<i32, Logical>> {
+pub fn app_row_rects(full: Size<i32, Logical>, row_top: i32, n: usize) -> Vec<Rectangle<i32, Logical>> {
     if n == 0 {
         return Vec::new();
     }
     let tile_h = APP_ICON + APP_LABEL_H + 2 * APP_TILE_PAD;
     let total_w = n as i32 * APP_TILE_W + (n as i32 - 1) * APP_GAP;
     let x0 = (full.w - total_w) / 2;
-    let y = pill_y + SEARCH_PILL_H + APP_ROW_OFF;
+    let y = row_top;
     (0..n)
         .map(|i| {
             Rectangle::new(
@@ -1118,8 +1117,14 @@ impl TheCore {
         if self.overview.search.is_empty() || self.overview.search_apps.is_empty() {
             return None;
         }
-        let (top_inset, _) = self.overview_insets();
-        let rects = app_row_rects(full, top_inset + MARGIN, self.overview.search_apps.len());
+        // Same visibility gate as the renderer: during the zoom-in (t <= 0.35)
+        // the row isn't drawn, so it must not be clickable either.
+        if self.overview_t() <= 0.35 {
+            return None;
+        }
+        let insets = self.overview_insets();
+        let lay = layout(full, 1.0, self.workspaces.len(), insets);
+        let rects = app_row_rects(full, lay.tile.loc.y + 12, self.overview.search_apps.len());
         let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
         rects.iter().position(|r| r.contains(p))
     }
@@ -1364,7 +1369,7 @@ where
         //     owns Enter (i.e. no open window matched the query).
         let apps: Vec<crate::appsearch::AppEntry> = state.overview.search_apps.clone();
         if !apps.is_empty() {
-            let rects = app_row_rects(full, py, apps.len());
+            let rects = app_row_rects(full, lay.tile.loc.y + 12, apps.len());
             let apps_own_sel = state.overview_match_windows().is_empty();
             let sel = state.overview.search_sel.min(apps.len() - 1);
             let text_rgb = if dark { SEARCH_TEXT_DARK } else { SEARCH_TEXT_LIGHT };
