@@ -132,6 +132,8 @@ pub struct OverviewChrome {
     search_ring: SolidColorBuffer,
     search_pill_bg: SolidColorBuffer,
     app_sel_bg: SolidColorBuffer,
+    /// Base fills behind the two neighbor peeks (left/right).
+    peek_fills: Vec<SolidColorBuffer>,
 }
 
 impl Default for OverviewChrome {
@@ -149,6 +151,7 @@ impl Default for OverviewChrome {
             search_ring: SolidColorBuffer::new((0, 0), [0.0; 4]),
             search_pill_bg: SolidColorBuffer::new((0, 0), [0.0; 4]),
             app_sel_bg: SolidColorBuffer::new((0, 0), [0.0; 4]),
+            peek_fills: Vec::new(),
         }
     }
 }
@@ -815,15 +818,52 @@ pub enum OverviewHit {
     Backdrop,
 }
 
+/// Gap between the main tile and its edge PEEKS.
+const PEEK_GAP: i32 = 14;
+
+/// The neighbor-workspace PEEK rects (GNOME's carousel edges): full-size
+/// workspace rects hanging mostly off-screen left/right of the tile, so only a
+/// sliver shows. Pure — shared by the renderer and the hit-test; clicking a
+/// sliver switches, dropping a window on one moves it there.
+pub fn peek_rects(
+    tile: Rectangle<i32, Logical>,
+    active: usize,
+    count: usize,
+) -> Vec<(usize, Rectangle<i32, Logical>)> {
+    let mut out = Vec::new();
+    if active > 0 {
+        out.push((
+            active - 1,
+            Rectangle::new(
+                (tile.loc.x - PEEK_GAP - tile.size.w, tile.loc.y).into(),
+                tile.size,
+            ),
+        ));
+    }
+    if active + 1 < count {
+        out.push((
+            active + 1,
+            Rectangle::new((tile.loc.x + tile.size.w + PEEK_GAP, tile.loc.y).into(), tile.size),
+        ));
+    }
+    out
+}
+
 pub fn hit(
     full: Size<i32, Logical>,
     pos: Point<f64, Logical>,
     workspaces: usize,
+    active: usize,
     insets: (i32, i32),
 ) -> OverviewHit {
     let lay = layout(full, 1.0, workspaces, insets);
     let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
     for (i, r) in lay.thumbs.iter().enumerate() {
+        if r.contains(p) {
+            return OverviewHit::Thumb(i);
+        }
+    }
+    for (i, r) in peek_rects(lay.tile, active, workspaces) {
         if r.contains(p) {
             return OverviewHit::Thumb(i);
         }
@@ -1144,7 +1184,7 @@ where
         .drag
         .as_ref()
         .filter(|d| d.started)
-        .and_then(|d| match hit(full, d.pos, state.workspaces.len(), state.overview_insets()) {
+        .and_then(|d| match hit(full, d.pos, state.workspaces.len(), state.active_workspace, state.overview_insets()) {
             OverviewHit::Thumb(i) => Some(i),
             _ => None,
         });
@@ -1402,6 +1442,29 @@ where
         )));
     }
 
+    // 2b. NEIGHBOR PEEKS (GNOME's carousel edges): the previous/next workspace
+    //     as full-size scenes hanging mostly off-screen beside the tile — only
+    //     a sliver shows, enough to say "there's more over here". Clickable
+    //     (hit() maps them to Thumb) and valid drop targets. Slightly dimmed so
+    //     the active tile stays the protagonist; skipped while the app grid
+    //     owns the scene and until the zoom has mostly settled.
+    if !state.overview.app_grid && !state.overview.exit_from_grid && t > 0.6 {
+        let peeks = peek_rects(lay.tile, state.active_workspace, state.workspaces.len());
+        for (idx, (i, dest)) in peeks.iter().enumerate() {
+            let scene = stashed_scene(renderer, &state.workspaces[*i].stashed, alpha * 0.75, oscale);
+            wrap_into(scene, full, *dest, oscale, &mut out);
+            let fbuf = ensure_scrim(&mut state.overview.chrome.peek_fills, idx);
+            fbuf.update(dest.size, if dark { FILL_DARK } else { FILL_LIGHT });
+            out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
+                fbuf,
+                dest.loc.to_physical_precise_round(oscale),
+                oscale,
+                alpha * 0.75,
+                Kind::Unspecified,
+            )));
+        }
+    }
+
     // 3. The exposé: each active-workspace window morphing from its real scene rect
     //    into its spread cell (full opacity — they are the interface). Front-to-back
     //    element order, so iterate the back-to-front spread reversed. In APP_GRID the
@@ -1619,14 +1682,14 @@ mod tests {
                 (th.loc.x + th.size.w / 2) as f64,
                 (th.loc.y + th.size.h / 2) as f64,
             );
-            assert_eq!(hit(full, c.into(), WORKSPACE_COUNT, (0, 0)), OverviewHit::Thumb(i));
+            assert_eq!(hit(full, c.into(), WORKSPACE_COUNT, 0, (0, 0)), OverviewHit::Thumb(i));
         }
         let tc = (
             (lay.tile.loc.x + lay.tile.size.w / 2) as f64,
             (lay.tile.loc.y + lay.tile.size.h / 2) as f64,
         );
-        assert_eq!(hit(full, tc.into(), WORKSPACE_COUNT, (0, 0)), OverviewHit::Tile);
-        assert_eq!(hit(full, (1.0, (1080 - 2) as f64).into(), WORKSPACE_COUNT, (0, 0)), OverviewHit::Backdrop);
+        assert_eq!(hit(full, tc.into(), WORKSPACE_COUNT, 0, (0, 0)), OverviewHit::Tile);
+        assert_eq!(hit(full, (1.0, (1080 - 2) as f64).into(), WORKSPACE_COUNT, 0, (0, 0)), OverviewHit::Backdrop);
     }
 
     #[test]
@@ -1637,7 +1700,7 @@ mod tests {
             let lay = layout(full, 1.0, WORKSPACE_COUNT, (0, 0));
             let _ = layout(full, 0.5, WORKSPACE_COUNT, (0, 0));
             assert_eq!(lay.thumbs.len(), WORKSPACE_COUNT);
-            let _ = hit(full, (0.0, 0.0).into(), WORKSPACE_COUNT, (0, 0));
+            let _ = hit(full, (0.0, 0.0).into(), WORKSPACE_COUNT, 0, (0, 0));
         }
     }
 
