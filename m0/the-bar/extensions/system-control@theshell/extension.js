@@ -306,43 +306,124 @@ function isClosedError(ctx, err) {
 // --- volume: PipeWire via pactl -------------------------------------------------
 
 function buildVolume(ctx, life) {
-    const { GLib } = ctx;
+    const { Gtk, GLib } = ctx;
     const SINK = '@DEFAULT_SINK@';
+    const SOURCE = '@DEFAULT_SOURCE@';
     const box = section(ctx);
     box.append(sectionHeading(ctx, 'Volume'));
-    const { row, scale, icon } = sliderRow(ctx, 'audio-volume-high-symbolic');
-    box.append(row);
 
-    let uiUpdating = false;
-    let muted = false;
-    const write = debouncer(ctx, life, 60);
-
-    const refresh = () => {
-        spawn(ctx, life, ['pactl', 'get-sink-volume', SINK], (ok, out) => {
-            if (ok) {
-                const m = out.match(/(\d+)%/); // integer % is locale-safe (dB uses a comma)
-                if (m) {
-                    uiUpdating = true;
-                    scale.set_value(Math.min(100, parseInt(m[1], 10)));
-                    uiUpdating = false;
-                }
+    // One `wpctl status` section → [{id, name, isDefault}] (same parse as the
+    // settings Sound page: any OTHER section header terminates ours).
+    const parseDevices = (stdout, sectionName) => {
+        const devices = [];
+        let inside = false;
+        for (const line of String(stdout).split('\n')) {
+            const header = line.match(/^ [├└]─ (\w+):/);
+            if (header) {
+                inside = header[1] === sectionName.replace(':', '');
+                continue;
             }
-            spawn(ctx, life, ['pactl', 'get-sink-mute', SINK], (ok2, out2) => {
-                if (ok2) {
-                    muted = /:\s*yes/i.test(out2);
-                    scale.set_opacity(muted ? 0.5 : 1.0);
-                    icon.set_from_icon_name(muted ? 'audio-volume-muted-symbolic' : 'audio-volume-high-symbolic');
-                }
-            });
-        });
+            if (!inside) continue;
+            const m = line.match(/^ [│ ]\s+(\*)?\s*(\d+)\.\s+(.+?)\s*\[vol:/);
+            if (m) devices.push({ id: m[2], name: m[3].trim(), isDefault: !!m[1] });
+        }
+        return devices;
     };
 
-    ctx.connect(scale, 'value-changed', () => {
-        if (uiUpdating) return;
-        const v = Math.round(scale.get_value());
-        write(() => spawn(ctx, life, ['pactl', 'set-sink-volume', SINK, `${v}%`], null));
-    });
+    // A volume ROW with a chevron flyout listing that direction's devices —
+    // GNOME's QS anatomy: slider for level, chevron to move the default.
+    const audioRow = (iconName, mutedIcon, dir) => {
+        const { row, scale, icon } = sliderRow(ctx, iconName);
+        const chev = new Gtk.ToggleButton({ icon_name: 'go-next-symbolic' });
+        chev.add_css_class('qs-chev');
+        row.append(chev);
+        const list = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
+        const rev = new Gtk.Revealer({
+            transition_type: Gtk.RevealerTransitionType.SLIDE_DOWN,
+            transition_duration: 160,
+        });
+        const pad = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
+        pad.add_css_class('qs-sub');
+        pad.append(list);
+        rev.set_child(pad);
+        ctx.connect(chev, 'toggled', () => {
+            rev.set_reveal_child(chev.get_active());
+            chev.set_icon_name(chev.get_active() ? 'pan-down-symbolic' : 'go-next-symbolic');
+            if (chev.get_active()) refreshDevices();
+        });
+
+        const wpSection = dir === 'sink' ? 'Sinks' : 'Sources';
+        const refreshDevices = () => spawn(ctx, life, ['wpctl', 'status'], (ok, out) => {
+            if (!ok || !life.alive()) return;
+            const devices = parseDevices(out, wpSection);
+            for (let c = list.get_first_child(); c; c = list.get_first_child()) list.remove(c);
+            for (const d of devices) {
+                const b = new Gtk.Button();
+                b.add_css_class('flat');
+                b.add_css_class('qs-sub-row');
+                const hb = new Gtk.Box({ spacing: 8 });
+                hb.append(new Gtk.Label({ label: d.name, xalign: 0, hexpand: true, ellipsize: 3, max_width_chars: 28 }));
+                if (d.isDefault) hb.append(new Gtk.Image({ icon_name: 'object-select-symbolic', pixel_size: 14 }));
+                b.set_child(hb);
+                ctx.connect(b, 'clicked', () => {
+                    spawn(ctx, life, ['wpctl', 'set-default', d.id], () => refreshDevices());
+                });
+                list.append(b);
+            }
+        });
+
+        const getV = dir === 'sink' ? 'get-sink-volume' : 'get-source-volume';
+        const setV = dir === 'sink' ? 'set-sink-volume' : 'set-source-volume';
+        const getM = dir === 'sink' ? 'get-sink-mute' : 'get-source-mute';
+        const target = dir === 'sink' ? SINK : SOURCE;
+        let uiUpdating = false;
+        const write = debouncer(ctx, life, 60);
+        const refresh = () => {
+            spawn(ctx, life, ['pactl', getV, target], (ok, out) => {
+                if (ok) {
+                    const m = out.match(/(\d+)%/); // integer % is locale-safe (dB uses a comma)
+                    if (m) {
+                        uiUpdating = true;
+                        scale.set_value(Math.min(100, parseInt(m[1], 10)));
+                        uiUpdating = false;
+                    }
+                    row.set_visible(true);
+                } else if (dir === 'source') {
+                    row.set_visible(false); // no microphone at all → no dead slider
+                }
+                spawn(ctx, life, ['pactl', getM, target], (ok2, out2) => {
+                    if (ok2) {
+                        const muted = /:\s*yes/i.test(out2);
+                        scale.set_opacity(muted ? 0.5 : 1.0);
+                        icon.set_from_icon_name(muted ? mutedIcon : iconName);
+                    }
+                });
+            });
+        };
+        ctx.connect(scale, 'value-changed', () => {
+            if (uiUpdating) return;
+            const v = Math.round(scale.get_value());
+            write(() => spawn(ctx, life, ['pactl', setV, target, `${v}%`], null));
+        });
+        return { row, rev, refresh, refreshDevices };
+    };
+
+    const out = audioRow('audio-volume-high-symbolic', 'audio-volume-muted-symbolic', 'sink');
+    const mic = audioRow('audio-input-microphone-symbolic', 'microphone-sensitivity-muted-symbolic', 'source');
+    box.append(out.row);
+    box.append(out.rev);
+    box.append(mic.row);
+    box.append(mic.rev);
+
+    const refresh = () => {
+        out.refresh();
+        mic.refresh();
+    };
     life.onOpen(refresh);
+    life.onOpen(() => {
+        out.refreshDevices();
+        mic.refreshDevices();
+    });
 
     // Availability: `pactl info` succeeds only when PulseAudio/pipewire-pulse is reachable.
     spawn(ctx, life, ['pactl', 'info'], (ok) => {
@@ -381,7 +462,7 @@ function buildVolume(ctx, life) {
                     return; // cancelled on reload
                 }
                 if (line === null) return; // pipe closed / server gone
-                if (/ on sink | on server /.test(line)) bounce(refresh);
+                if (/ on (sink|source) | on server /.test(line)) bounce(refresh);
                 loop();
             });
         loop();
