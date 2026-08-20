@@ -12,6 +12,12 @@ StartLimitBurst=6
 
 [Service]
 Type=exec
+# Liveness watchdog (Stage 2): the bar pings WATCHDOG=1 every 2s; if an extension
+# hangs the main loop the ping stops and systemd SIGABRTs + restarts it after 6s.
+# The crash breadcrumb then attributes the hang, and 3 strikes quarantine the
+# culprit — so the bar recovers within StartLimitBurst instead of failing for good.
+WatchdogSec=6
+NotifyAccess=main
 StateDirectory=workspace
 StandardOutput=append:%S/workspace/session.log
 StandardError=append:%S/workspace/session.log

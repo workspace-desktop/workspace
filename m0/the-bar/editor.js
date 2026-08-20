@@ -11,8 +11,10 @@
 
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
+import GLib from 'gi://GLib';
 
 import { extHide, extShow, extMoveToSlot, extReorder } from './items.js';
+import { onQuarantineChanged } from './extensions.js';
 
 const MIN_SIZE = 16;
 const MAX_SIZE = 96;
@@ -518,7 +520,76 @@ function appendExtensions(box, c, actions, set) {
         .sort((a, b) => SLOT_RANK[a.currentSlot] - SLOT_RANK[b.currentSlot] || (a.currentOrder ?? 0) - (b.currentOrder ?? 0));
     for (const e of shown) {
         const row1 = new Gtk.Box({ spacing: 6 });
-        row1.append(new Gtk.Label({ label: e.name, xalign: 0, hexpand: true, max_width_chars: 16, single_line_mode: true }));
+        const nameLabel = new Gtk.Label({ label: e.quarantined ? `⚠ ${e.name}` : e.name, xalign: 0, hexpand: true, max_width_chars: 16, single_line_mode: true });
+        if (e.quarantined) nameLabel.set_tooltip_text(`Auto-disabled after repeated faults: ${e.quarantineReason || 'crashed the bar'}`);
+        row1.append(nameLabel);
+        // A quarantined extension (auto-disabled after crashing/hanging the bar) gets
+        // a Re-enable action that lifts the quarantine and reloads it (Stage 1 recovery).
+        if (e.quarantined && typeof actions.clearQuarantine === 'function') {
+            const reenable = new Gtk.Button({ label: 'Re-enable' });
+            reenable.add_css_class('theshell-accent');
+            reenable.set_tooltip_text('Lift the quarantine and load this extension again');
+            reenable.connect('clicked', () => {
+                // The reload is async — reflect it in place and clear the warning
+                // once it completes, so the row doesn't keep showing ⚠/Re-enable
+                // for an extension that is already back (bot review).
+                reenable.set_sensitive(false);
+                reenable.set_label('Re-enabling…');
+                // clearQuarantine resolves true only when EVERY host reloaded
+                // cleanly — on any failure the control returns so the user can
+                // retry (a broken extension must not display as recovered).
+                const restore = (why) => {
+                    reenable.set_sensitive(true);
+                    reenable.set_label('Re-enable');
+                    reenable.set_tooltip_text(`Reload failed${why ? ` (${why})` : ''} — check the log, then retry`);
+                };
+                try {
+                    Promise.resolve(actions.clearQuarantine(e.uuid)).then((ok) => {
+                        if (ok === false) return restore('');
+                        nameLabel.set_label(e.name);
+                        nameLabel.set_tooltip_text(null);
+                        if (reenable.get_parent()) row1.remove(reenable);
+                        // A sibling bar still DISCOVERING the extension is outside
+                        // the promise; if its later load fails, the host
+                        // re-quarantines — at ANY later time, so subscribe rather
+                        // than poll. Unsubscribes when the row dies (the popover
+                        // rebuilds per open) or when the event fires.
+                        if (typeof actions.listExtensions === 'function') {
+                            let unsub = onQuarantineChanged((uuid) => {
+                                if (uuid !== e.uuid) return;
+                                try {
+                                    const now = actions.listExtensions()
+                                        .find((x) => x.uuid === e.uuid);
+                                    // Only a RE-QUARANTINE consumes the watcher: a
+                                    // benign clear event (another editor re-enabling
+                                    // the same uuid) must not eat this row's guard
+                                    // against a later failure (bot review).
+                                    if (!now?.quarantined) return;
+                                    nameLabel.set_label(`⚠ ${e.name}`);
+                                    nameLabel.set_tooltip_text(
+                                        `Auto-disabled after repeated faults: ${now.quarantineReason || 'load failed'}`);
+                                    if (!reenable.get_parent()) row1.append(reenable);
+                                    restore(now.quarantineReason || '');
+                                } catch (err2) { /* editor may be gone */ }
+                                unsub?.();
+                                unsub = null;
+                            });
+                            row1.connect('destroy', () => {
+                                unsub?.();
+                                unsub = null;
+                            });
+                        }
+                    }).catch((err) => {
+                        logError(err, 'clearQuarantine');
+                        restore(err?.message ?? '');
+                    });
+                } catch (err) {
+                    logError(err, 'clearQuarantine');
+                    restore(err?.message ?? '');
+                }
+            });
+            row1.append(reenable);
+        }
         const rm = new Gtk.Button({ label: '×' });
         rm.set_tooltip_text('Remove from bar');
         rm.connect('clicked', () => hide(e));

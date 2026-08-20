@@ -25,6 +25,7 @@ import LayerShell from 'gi://Gtk4LayerShell';
 import system from 'system';
 
 import { ExtensionHost } from './extensions.js';
+import { startWatchdog } from './faults.js';
 import { loadConfig, resolveConfigPath, ensureUserConfig, writeBarEdit, deleteBar, resolveBar } from './config.js';
 import { applyLayerShell, updateLayerShell, namespaceFor } from './surface.js';
 import { attachEditor } from './editor.js';
@@ -94,6 +95,12 @@ app.connect('activate', () => {
     // later edit can bring one back, all without a restart. (GTK quits an app whose
     // last window closes unless held.)
     app.hold();
+
+    // Liveness heartbeat (Stage 2): pings the systemd watchdog / touches the
+    // dev-supervisor heartbeat every 2s. If an extension callback hangs the main
+    // loop, the ping stops → the supervisor kills+restarts us → the crash
+    // breadcrumb attributes the hang to that extension on the next start.
+    startWatchdog();
 
     installHandleCss();
 
@@ -560,6 +567,9 @@ function buildBar(cfg0) {
             // Editor palette: every extension this bar knows about (mounted, or on-disk
             // but hidden), so "+ Add extension" can offer auto-mounted ones too.
             listExtensions: () => host.listExtensions(),
+            // Lift a crash/hang quarantine (Stage 1) so the editor can re-enable an
+            // extension the bar auto-disabled after repeated faults.
+            clearQuarantine: (uuid) => host.clearQuarantine(uuid),
         }, { handle });
 
         // In-bar editing chrome: "+" insertion points in the gaps while the editor is

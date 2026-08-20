@@ -24,10 +24,75 @@ import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GObject from 'gi://GObject';
+import { FaultLedger, crumbMark, crumbClear, crumbReadStale, SLOW_CALLBACK_MS } from './faults.js';
 
 const BAR_API_VERSION = 1;
 const POSITIONS = ['start', 'center', 'end'];
 const DEBOUNCE_MS = 150;
+
+// Process-wide fault ledger (Stage 1 extension isolation). Shared across every
+// ExtensionHost in this bar process — a crash takes the whole process down, so
+// attribution and quarantine are process-global, not per-instance. Built lazily,
+// and on first build consumes the crash breadcrumb the PREVIOUS bar process may
+// have left: if it died mid-entry, the extension that was running gets a hard
+// strike (→ quarantine at 3), so a crash-looping extension is disabled instead of
+// taking the bar down every login.
+let _ledger = null;
+function ledger() {
+    if (!_ledger) {
+        _ledger = new FaultLedger();
+        const stale = crumbReadStale();
+        if (stale) {
+            const q = _ledger.hardStrike(stale.uuid, `crashed the bar during ${stale.phase}`);
+            log(`[bar/ext] previous bar process crashed while running ${stale.uuid} (${stale.phase})`
+                + (q ? ' — now QUARANTINED after repeated crashes' : ''));
+        }
+    }
+    return _ledger;
+}
+
+// Every live host, so a runtime quarantine (a soft strike tripping the threshold)
+// can tear the offending extension down in EVERY bar it's mounted on — not just
+// wait for the next reload, by which time it's still blocking the main loop.
+const _hosts = new Set();
+// Per-uuid LOAD GENERATION: bumped on every quarantine transition (set OR
+// clear). An async _loadExtension captures the generation before its await and
+// bails if it changed — a load started before a quarantine can otherwise
+// resume after recovery, tear down the freshly re-enabled instance and mount
+// STALE code (bot review).
+const _loadGen = new Map();
+function bumpLoadGen(uuid) {
+    _loadGen.set(uuid, (_loadGen.get(uuid) ?? 0) + 1);
+}
+// Editor rows (and anything else showing quarantine state) subscribe here so a
+// re-quarantine at ANY later moment restores their warning immediately — a
+// fixed-delay recheck could always be outrun by a slower discovery failure
+// (bot review). Returns an unsubscribe function.
+const _quarantineWatchers = new Set();
+export function onQuarantineChanged(cb) {
+    _quarantineWatchers.add(cb);
+    return () => _quarantineWatchers.delete(cb);
+}
+function fireQuarantineChanged(uuid) {
+    for (const cb of [..._quarantineWatchers]) {
+        try {
+            cb(uuid);
+        } catch (e) {
+            logError(e, '[bar/ext] quarantine watcher threw');
+        }
+    }
+}
+function notifyQuarantined(uuid) {
+    bumpLoadGen(uuid);
+    fireQuarantineChanged(uuid);
+    for (const h of _hosts) {
+        try {
+            h._onQuarantined(uuid);
+        } catch (e) {
+            logError(e, `[bar/ext] quarantine teardown of ${uuid} failed`);
+        }
+    }
+}
 
 // The built-in extensions live next to THIS module (resolved from its own URL, never
 // the process CWD, so the bar finds them wherever it's launched from).
@@ -45,11 +110,31 @@ const USER_DIR = GLib.build_filenamev([
 // that one timer rather than letting the exception abort the loop.
 function guard(uuid, fn) {
     return (...args) => {
+        // Breadcrumb BEFORE the call: if this callback hangs (sync infinite loop)
+        // or native-aborts, the process dies with the breadcrumb still set, so the
+        // next bar start attributes the crash to this extension. Cleared on return.
+        const crumb = crumbMark(uuid, 'cb');
+        const t0 = GLib.get_monotonic_time();
         try {
             return fn(...args);
         } catch (e) {
             logError(e, `[bar/ext ${uuid}] callback threw`);
             return GLib.SOURCE_REMOVE;
+        } finally {
+            const dtMs = (GLib.get_monotonic_time() - t0) / 1000;
+            crumbClear(crumb);
+            // Soft fault: a callback that held the single main-loop thread past the
+            // threshold blocked every other extension and the bar's own paint. Strike
+            // it — enough soft strikes quarantine a chronically-janky extension.
+            if (dtMs > SLOW_CALLBACK_MS) {
+                const q = ledger().softStrike(uuid, `callback held the bar ${Math.round(dtMs)}ms`);
+                log(`[bar/ext ${uuid}] slow callback held the main loop ${Math.round(dtMs)}ms`
+                    + (q ? ' — now QUARANTINED (repeated jank)' : ''));
+                // Newly quarantined → tear it down now (deferred past this callback),
+                // so a chronically-janky extension actually stops blocking the bar
+                // instead of lingering until some unrelated reload.
+                if (q) notifyQuarantined(uuid);
+            }
         }
     };
 }
@@ -69,6 +154,7 @@ export class ExtensionHost {
         this._builtinDirs = new Map(); // uuid -> built-in dir (even when shadowed)
         this._pendingRootAdds = new Map(); // dir  -> debounce source id
         this._loadSeq = 0; // monotonic, guarantees a unique import URL per (re)load
+        _hosts.add(this); // for process-wide runtime-quarantine teardown
 
         this._currentWs = 0;
         this._wsListeners = new Set();
@@ -157,6 +243,7 @@ export class ExtensionHost {
     // restartable; in-flight async loads bail on the flag.
     dispose() {
         this._disposed = true;
+        _hosts.delete(this);
         for (const uuid of [...this._exts.keys()]) {
             this._teardown(uuid, /*keepMonitor=*/ false);
         }
@@ -308,6 +395,26 @@ export class ExtensionHost {
     // --- load / reload (atomic staged: import + validate NEW before tearing down OLD)
 
     async _loadExtension(dir) {
+        try {
+            await this._loadExtensionInner(dir);
+        } catch (e) {
+            // A failed load of an extension WITH fault history restores its
+            // quarantine: a sibling bar's late discovery failing after the user's
+            // re-enable otherwise leaves the editor showing "recovered" with no
+            // retry control anywhere (bot review). Fresh extensions (no history)
+            // keep the plain throw/log path.
+            try {
+                const uuid = this._readManifest(dir).uuid;
+                if (ledger().reason(uuid)) {
+                    ledger().requarantine(uuid, `load failed: ${e.message ?? e}`);
+                    notifyQuarantined(uuid);
+                }
+            } catch (e2) { /* manifest unreadable: nothing to attribute */ }
+            throw e;
+        }
+    }
+
+    async _loadExtensionInner(dir) {
         if (this._disposed) return; // host torn down while this load was in flight
         const manifest = this._readManifest(dir); // throws on bad/incompatible manifest
         const uuid = manifest.uuid;
@@ -348,6 +455,16 @@ export class ExtensionHost {
             return;
         }
 
+        // QUARANTINE gate (Stage 1): an extension that has crashed or hung the bar
+        // enough times is disabled until the user clears it — never imported, so it
+        // can't take the process down again. It stays in _knownDirs/_names above, so
+        // the editor palette still offers it (clearing the quarantine re-enables it).
+        if (ledger().isQuarantined(uuid)) {
+            if (this._exts.has(uuid)) this._teardown(uuid, /*keepMonitor=*/ false);
+            log(`[bar/ext] skipping quarantined extension ${uuid}: ${ledger().reason(uuid)}`);
+            return;
+        }
+
         // Remember a built-in's dir even if a USER copy shadows it, so deleting the
         // override can restore the built-in without a restart.
         if (dir.startsWith(BUILTIN_DIR)) this._builtinDirs.set(uuid, dir);
@@ -356,13 +473,27 @@ export class ExtensionHost {
         // retiring the old one. If the import throws (syntax error mid-edit) OR enable()
         // throws, we return having touched nothing — the last-good instance lives on.
         const v = this._cacheBust(jsPath);
-        const mod = await import(`file://${jsPath}?v=${v}`);
+        const loadGen = _loadGen.get(uuid) ?? 0;
+        const importCrumb = crumbMark(uuid, 'import');
+        let mod;
+        try {
+            mod = await import(`file://${jsPath}?v=${v}`);
+        } finally {
+            crumbClear(importCrumb);
+        }
+        if ((_loadGen.get(uuid) ?? 0) !== loadGen) {
+            log(`[bar/ext] discarding stale in-flight load of ${uuid} (quarantine state changed)`);
+            return;
+        }
         if (typeof mod.enable !== 'function')
             throw new Error(`${uuid}: extension.js must export enable()`);
 
         const ctx = this._makeContext(uuid, dir);
         let widget;
         let contextMenu = null;
+        // Breadcrumb across load()+enable() — the riskiest sync entry (a fresh or
+        // just-edited extension). A hard crash here is attributed on the next start.
+        const enableCrumb = crumbMark(uuid, 'enable');
         try {
             mod.load?.(ctx);
             const ret = mod.enable(ctx);
@@ -377,6 +508,8 @@ export class ExtensionHost {
         } catch (e) {
             ctx._dispose(); // reclaim anything a half-finished enable() acquired
             throw e; // old instance untouched → last-good stays mounted
+        } finally {
+            crumbClear(enableCrumb);
         }
 
         // A hide (enabled:false) may have landed WHILE we were importing/building (the pre-await
@@ -391,6 +524,16 @@ export class ExtensionHost {
         if ((nowP && nowP.enabled === false) || (!nowP && (!this._autoMount || !manifest.autoMount))) {
             ctx._dispose();
             if (this._exts.has(uuid)) this._teardown(uuid, /*keepMonitor=*/ false);
+            return;
+        }
+        // A QUARANTINE may equally have landed while we were importing (a soft
+        // strike from another callback, or a concurrent load's attribution). The
+        // pre-import gate only saw the ledger as of then — recheck before mounting,
+        // or an in-flight reload would remount an extension the ledger just banned.
+        if (ledger().isQuarantined(uuid)) {
+            ctx._dispose();
+            if (this._exts.has(uuid)) this._teardown(uuid, /*keepMonitor=*/ false);
+            log(`[bar/ext] discarding in-flight load of quarantined ${uuid}`);
             return;
         }
 
@@ -552,9 +695,81 @@ export class ExtensionHost {
                 manifestSlot: e ? e.manifest.position : null,
                 currentSlot: (e && e.mountedSlot) || (p && p.slot) || (e && e.manifest.position) || 'start',
                 currentOrder: (e && (e.widget._barOrder ?? null)) ?? (p && p.order) ?? (e && e.manifest.order) ?? 0,
+                // Stage 1: quarantined after repeated crashes/hangs — the palette can
+                // show it as auto-disabled and offer "re-enable" (clearQuarantine).
+                quarantined: ledger().isQuarantined(uuid),
+                quarantineReason: ledger().isQuarantined(uuid) ? ledger().reason(uuid) : '',
             });
         }
         return out;
+    }
+
+    // The uuids this bar process has quarantined (crashed/hung too often).
+    quarantinedUuids() {
+        return ledger().quarantinedUuids();
+    }
+
+    // Clear a quarantine and try to load the extension again (user re-enable).
+    // The ledger is process-wide, so the reload runs in EVERY live host — an
+    // extension mounted on several bars must come back on all of them, not just
+    // the bar whose editor the user clicked in (bot review). Returns a promise
+    // that settles when every reload has finished, so the editor can refresh its
+    // row only once the extension is actually back (bot review).
+    clearQuarantine(uuid) {
+        bumpLoadGen(uuid);
+        ledger().clearQuarantine(uuid);
+        fireQuarantineChanged(uuid);
+        const loads = [];
+        for (const h of _hosts) {
+            // A host with no known dir for this uuid hasn't REACHED it yet:
+            // _knownDirs is recorded before the quarantine gate, so any host whose
+            // discovery saw the extension (even while quarantined) has an entry.
+            // The ledger is clear now, so a still-discovering host mounts it the
+            // moment its in-flight discovery arrives — skipping here is correct,
+            // not a silent miss (bot review).
+            const dir = h._knownDirs.get(uuid);
+            if (dir && !h._disposed) loads.push(h._loadExtension(dir));
+        }
+        // Resolve to a SUCCESS boolean, not a blanket allSettled: a reload that
+        // rejects (bad manifest, failed trust check, enable() threw) must reach
+        // the editor as failure so the Re-enable control comes back — swallowing
+        // it displayed a broken extension as recovered (bot review). A host where
+        // the extension is hidden/opted-out fulfills without mounting; that is
+        // not a failure.
+        return Promise.allSettled(loads).then((results) => {
+            const failed = results.filter((r) => r.status === 'rejected');
+            for (const f of failed) logError(f.reason, `[bar/ext] re-enable ${uuid} failed`);
+            if (failed.length > 0) {
+                // RESTORE the quarantine on failure: the ledger was cleared above,
+                // so without this a rebuilt editor would read quarantined:false and
+                // lose the Re-enable control for an extension that never came back
+                // (bot review). Strikes stay reset — requarantine() only re-flags —
+                // so the next Re-enable retries cleanly.
+                ledger().requarantine(uuid, `re-enable failed: ${failed[0].reason?.message ?? 'reload error'}`);
+                // And tear down the hosts where the reload SUCCEEDED: the ledger
+                // says quarantined again, so a mounted instance lingering on some
+                // bars would contradict it (and keep a half-recovered extension
+                // half-running). Same idle-teardown path as a runtime quarantine.
+                notifyQuarantined(uuid);
+                return false;
+            }
+            return true;
+        });
+    }
+
+    // A soft strike just quarantined `uuid` at RUNTIME — tear its live instance down
+    // so it stops holding the main loop. Deferred to idle: we're called from inside
+    // the extension's own callback (via guard()), so unwinding first avoids freeing
+    // resources out from under the running code.
+    _onQuarantined(uuid) {
+        if (this._disposed || !this._exts.has(uuid)) return;
+        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            if (!this._disposed && this._exts.has(uuid) && ledger().isQuarantined(uuid)) {
+                log(`[bar/ext] tearing down runtime-quarantined ${uuid}`);
+                this._teardown(uuid, /*keepMonitor=*/ false);
+            }
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     // --- in-bar editing support (inbar.js) --------------------------------------------
@@ -815,7 +1030,15 @@ export class ExtensionHost {
                 const g = guard(uuid, cb);
                 id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, (...a) => {
                     const r = g(...a);
-                    if (r === GLib.SOURCE_REMOVE) timeouts.delete(id);
+                    // GJS marshals the return to gboolean: any TRUTHY value keeps the
+                    // source (SOURCE_CONTINUE===true, but also 1, "x", …), any FALSY
+                    // value (false/undefined/0/null/NaN) removes it. Prune iff falsy,
+                    // matching GLib exactly — else a since-freed id lingers and
+                    // _dispose() source_remove()s a RECYCLED id (another extension's
+                    // timer or a GTK frame source). The original `=== SOURCE_REMOVE`
+                    // missed undefined returns; `!== SOURCE_CONTINUE` would wrongly
+                    // prune a still-live source that returned a truthy non-true value.
+                    if (!r) timeouts.delete(id);
                     return r;
                 });
                 timeouts.add(id);
@@ -826,7 +1049,7 @@ export class ExtensionHost {
                 const g = guard(uuid, cb);
                 id = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, s, (...a) => {
                     const r = g(...a);
-                    if (r === GLib.SOURCE_REMOVE) timeouts.delete(id);
+                    if (!r) timeouts.delete(id); // prune iff falsy — see timeoutAdd
                     return r;
                 });
                 timeouts.add(id);
