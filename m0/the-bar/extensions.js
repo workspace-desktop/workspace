@@ -466,6 +466,16 @@ export class ExtensionHost {
             if (this._exts.has(uuid)) this._teardown(uuid, /*keepMonitor=*/ false);
             return;
         }
+        // A QUARANTINE may equally have landed while we were importing (a soft
+        // strike from another callback, or a concurrent load's attribution). The
+        // pre-import gate only saw the ledger as of then — recheck before mounting,
+        // or an in-flight reload would remount an extension the ledger just banned.
+        if (ledger().isQuarantined(uuid)) {
+            ctx._dispose();
+            if (this._exts.has(uuid)) this._teardown(uuid, /*keepMonitor=*/ false);
+            log(`[bar/ext] discarding in-flight load of quarantined ${uuid}`);
+            return;
+        }
 
         // New instance built clean — NOW retire the old + mount the new. Reuse the dir
         // monitor ONLY for a same-dir reload; an override from a different dir (USER
@@ -640,11 +650,16 @@ export class ExtensionHost {
     }
 
     // Clear a quarantine and try to load the extension again (user re-enable).
+    // The ledger is process-wide, so the reload runs in EVERY live host — an
+    // extension mounted on several bars must come back on all of them, not just
+    // the bar whose editor the user clicked in (bot review).
     clearQuarantine(uuid) {
         ledger().clearQuarantine(uuid);
-        const dir = this._knownDirs.get(uuid);
-        if (dir && !this._disposed)
-            this._loadExtension(dir).catch((e) => logError(e, `[bar/ext] re-enable ${uuid} failed`));
+        for (const h of _hosts) {
+            const dir = h._knownDirs.get(uuid);
+            if (dir && !h._disposed)
+                h._loadExtension(dir).catch((e) => logError(e, `[bar/ext] re-enable ${uuid} failed`));
+        }
     }
 
     // A soft strike just quarantined `uuid` at RUNTIME — tear its live instance down
