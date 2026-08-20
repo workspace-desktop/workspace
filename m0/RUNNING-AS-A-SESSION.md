@@ -2,11 +2,11 @@
 
 There are two ways to run the shell:
 
-1. **Nested** — as a window inside an existing desktop session (what the dev box and the
+1. **Nested**, as a window inside an existing desktop session (what the dev box and the
    VM can do today; the supported path).
-2. **As a real login session** — selectable in GDM/SDDM, drawing straight to the screen
+2. **As a real login session**, selectable in GDM/SDDM, drawing straight to the screen
    on a bare TTY via the-core's `--tty` (DRM/libseat) backend. **Experimental and not
-   yet boot-validated end-to-end**: the session plumbing is wired (backend pick,
+   yet boot-validated end-to-end.** The session plumbing is wired (backend pick,
    deterministic socket, env propagation) but a real GDM/SDDM login has NOT been tested,
    and the TTY render path still lacks a mouse cursor, linux-dmabuf, and the shell
    chrome (overview/tab strips), so it is NOT daily-usable yet. See
@@ -17,7 +17,7 @@ There are two ways to run the shell:
 ## 0. Getting the code onto the VM + one-shot setup
 
 The repo is private, so a plain `git clone` on the VM needs auth. Easiest is a **shared
-folder**: mount this host repo into the VM (QEMU/virt-manager **virtio-fs**, or a
+folder**. Mount this host repo into the VM (QEMU/virt-manager **virtio-fs**, or a
 VirtualBox/VMware shared folder) so edits appear live with no re-sync. Then, in the VM,
 run the setup script **once**:
 
@@ -27,10 +27,10 @@ cd /path/to/the/mounted/repo
 ```
 
 `vm-bootstrap.sh` builds into a **VM-local** target dir (`~/.cache/workspace-target`),
-NOT the repo's `target/` — important for a shared folder, so the VM's Ubuntu build
+NOT the repo's `target/`, which matters for a shared folder so the VM's Ubuntu build
 doesn't clobber the host's Arch build. It prints the binary path; `dev-supervisor.sh`
 honors the same `CARGO_TARGET_DIR`. After a code change on the host, just re-run
-`cargo build` (or `vm-bootstrap.sh`) in the VM — no re-sync.
+`cargo build` (or `vm-bootstrap.sh`) in the VM. No re-sync is needed.
 
 (No shared folder? `rsync -a --exclude target ./ user@vm:/workspace/` from the host
 re-syncs over SSH with no GitHub auth; or `gh auth login` on the VM then `gh repo clone`.)
@@ -40,7 +40,7 @@ libinput-dev libseat-dev libudev-dev` (the bootstrap installs them). The manual 
 
 ## 1. Run it nested (works today, including in the VM)
 
-the-core's only backend that draws today is `--winit`: it opens a window inside whatever
+the-core's only backend that draws today is `--winit`. It opens a window inside whatever
 compositor is already running (your Ubuntu VM's default GNOME/KDE session). So in the VM:
 
 ```sh
@@ -76,17 +76,17 @@ cd m0/the-core && cargo build && cd ..
 
 A window opens running the shell. Everything works there: tiling, the bar, `Super+Space`
 launcher, hot-reloaded extensions. This is the only supported way to run it right now,
-and it's enough to develop and demo on the VM. It is *not* "booting into it" — you're
+and it's enough to develop and demo on the VM. It is *not* "booting into it". You're
 running it on top of the VM's existing desktop.
 
 ---
 
 ## 2. How a Wayland session is registered (the GDM/SDDM mechanics)
 
-Both **GDM** and **SDDM** (and most others) discover Wayland sessions the same way: they
+Both **GDM** and **SDDM** (and most others) discover Wayland sessions the same way. They
 read `*.desktop` files from **`/usr/share/wayland-sessions/`**. Each describes one entry
 in the login screen's session picker. KDE's SDDM uses the exact same directory and
-format — there is nothing KDE-specific to do.
+format, so there is nothing KDE-specific to do.
 
 A session entry looks like [`session/theshell.desktop`](session/theshell.desktop):
 
@@ -108,24 +108,24 @@ that sets up the session environment and then execs the compositor. Install both
 # log out → the login screen's session menu (gear icon) now lists "Workspace Shell"
 ```
 
-(The wrapper is needed because `Exec=` can't carry environment: it exports
+(The wrapper is needed because `Exec=` can't carry environment. It exports
 `THESHELL_HOME` pointing at this checkout so the session script finds the supervisor
 and components. Re-run the installer after moving the repo.)
 
-That's the whole registration. The catch is what `theshell-session` execs — see §3.
+That's the whole registration. The catch is what `theshell-session` execs, covered in §3.
 
 ---
 
 ## 3. Booting into it: what is missing
 
-When GDM hands control to the session script, **there is no compositor running** — the
+When GDM hands control to the session script, **there is no compositor running**. The
 script *is* the compositor, and it must drive the GPU and inputs directly. The plumbing
 for this now exists:
 
 - `theshell-session.sh` auto-picks the backend: no host display → `THESHELL_BACKEND=tty`.
 - `dev-supervisor.sh` runs `the-core --tty`, tells it which socket to bind
-  (`THESHELL_BIND_SOCKET`, so clients and the Core always agree on the name), and — once
-  the Core is up — publishes `WAYLAND_DISPLAY` & friends to D-Bus-activated services and
+  (`THESHELL_BIND_SOCKET`, so clients and the Core always agree on the name), and, once
+  the Core is up, publishes `WAYLAND_DISPLAY` & friends to D-Bus-activated services and
   the systemd user manager (`dbus-update-activation-environment --systemd`).
 
 The udev/DRM backend itself (libseat, udev, GBM/DrmCompositor, libinput, VT-switch) is
@@ -146,7 +146,7 @@ Once those land, the `.desktop` above boots straight into the shell.
 
 ## TL;DR
 
-- **VM today:** boot to the normal desktop, run `./dev-supervisor.sh` — shell runs nested.
+- **VM today:** boot to the normal desktop and run `./dev-supervisor.sh`; the shell runs nested.
 - **Boot into it (GDM/SDDM):** register `session/theshell.desktop` (mechanics above) and
-  the session starts on `--tty` — but it's experimental until the TTY render gaps in §3
+  the session starts on `--tty`, but it's experimental until the TTY render gaps in §3
   close (cursor, dmabuf, chrome).

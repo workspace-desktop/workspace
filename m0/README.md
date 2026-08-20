@@ -1,23 +1,23 @@
 # M0 scaffold
 
-Proof-of-concept slice. **Read `../m0-build-brief.md` first** — it has the full
+Proof-of-concept slice. **Read `../m0-build-brief.md` first.** It has the full
 instructions, pinned versions, run/test commands, and the task checklist.
 `../m0-plan.md` has the rationale and acceptance criteria.
 
 ## What's here
 
-- **`the-core/`** — the Smithay (Rust) compositor. `Cargo.toml` is provided with
+- **`the-core/`**: the Smithay (Rust) compositor. `Cargo.toml` is provided with
   pinned deps; **you implement `src/main.rs`** (start from Smithay's `smallvil`
   example, add layer-shell from `anvil`). This is the main build task.
-- **`the-bar/bar.js`** — the GJS + GTK4 + gtk4-layer-shell bar. Complete; talks to
+- **`the-bar/bar.js`**: the GJS + GTK4 + gtk4-layer-shell bar. Complete; talks to
   the Core over D-Bus.
-- **`dev-supervisor.sh`** — launches the Core, keeps the bar alive (crash-isolation
+- **`dev-supervisor.sh`**: launches the Core, keeps the bar alive (crash-isolation
   demo).
 
 ## Quick start (on a real Linux desktop session)
 
-Easiest — the supervisor starts the Core and keeps the bar alive (sets the GTK
-env vars for you):
+Easiest is the supervisor, which starts the Core and keeps the bar alive (sets
+the GTK env vars for you):
 
 ```bash
 THESHELL_WAYLAND_DISPLAY=wayland-1 ./dev-supervisor.sh
@@ -41,9 +41,9 @@ WAYLAND_DISPLAY=wayland-1 GDK_BACKEND=wayland GSK_RENDERER=gl gjs -m test-client
 
 ### Client requirements (GTK4 nested under the Core)
 
-- `GSK_RENDERER=gl` (or `cairo`) — GTK4's default Vulkan renderer crashes nested
+- `GSK_RENDERER=gl` (or `cairo`): GTK4's default Vulkan renderer crashes nested
   with `VK_ERROR_SURFACE_LOST_KHR`.
-- `LD_PRELOAD=…/libgtk4-layer-shell.so.0` — gtk4-layer-shell must load before
+- `LD_PRELOAD=…/libgtk4-layer-shell.so.0`: gtk4-layer-shell must load before
   libwayland-client, or `LayerShell.is_supported()` is false (GJS can't control
   link order). The path varies by distro; the supervisor auto-detects it.
 
@@ -88,7 +88,7 @@ THESHELL_WAYLAND_DISPLAY=wayland-1 ./demo-crash-isolation.sh
 
 ## Known gaps (next pass)
 
-- **No output-resize reflow** — resizing the nested winit window updates the
+- **No output-resize reflow.** Resizing the nested winit window updates the
   output mode and re-arranges layer surfaces (the bar re-spans), but existing app
   windows are not repositioned to stay on-screen.
 - **No theming** (M0 non-goal §5); single output; fixed 4 workspaces.
