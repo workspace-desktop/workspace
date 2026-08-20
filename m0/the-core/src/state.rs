@@ -231,11 +231,13 @@ pub struct TheCore {
     /// Accumulated wheel travel while the overview is up — scrolling walks
     /// workspaces (GNOME), one step per wheel notch (±15.0).
     pub overview_scroll_accum: f64,
-    /// Per-VT COUNT of chord presses awaiting their release (index N-1 = VT N);
-    /// each key's release is swallowed even if Ctrl/Alt lifted first (else the
-    /// focused client receives an unmatched key-up). Counts, not bits: several
-    /// keyboards pressing the SAME chord each balance independently.
-    pub pending_vt_release: [u8; 12],
+    /// PHYSICAL keys ((device id, keycode) -> press time) whose VT-chord release
+    /// is still owed. Exact per-key ownership: another keyboard's identical F key
+    /// can never consume this key's pending state. Entries expire after
+    /// [`VT_PENDING_TTL`] (a release lost to another VT), and a PLAIN re-press of
+    /// the same physical key clears its entry (a clean new pair begins) — so no
+    /// session-lifecycle hook is needed at all.
+    pub pending_vt_release: std::collections::HashMap<(String, u32), std::time::Instant>,
     /// wl_surfaces whose zwlr_layer_surface role object the client has destroyed.
     /// smithay 0.7.0 resets their cached layer state to size 0×0 / no anchors but
     /// leaves its validating pre-commit hook installed, so the client's perfectly
@@ -664,7 +666,7 @@ impl TheCore {
             vmwgfx: vmwgfx_detected,
             hot_corner_inside: false,
             overview_scroll_accum: 0.0,
-            pending_vt_release: [0; 12],
+            pending_vt_release: std::collections::HashMap::new(),
             dead_layer_surfaces: std::collections::HashSet::new(),
             focused_layer: None,
             focus_before_layer: None,
@@ -2704,6 +2706,11 @@ impl Drop for TheCore {
 /// One frame at ~60 Hz. The redraw [`Timer`] coalesces all damage accrued within
 /// a frame into a single [`WinitEvent::Redraw`](crate::winit).
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+
+/// How long a VT-chord key's pending release stays armed: long enough to span
+/// any real chord, short enough that a release lost to another VT cannot
+/// shadow a much later tap of the same key.
+pub const VT_PENDING_TTL: Duration = Duration::from_secs(5);
 
 /// Per-client data. Smithay requires the compositor's per-client state to be
 /// reachable via [`ClientData`].

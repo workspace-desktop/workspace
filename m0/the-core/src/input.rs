@@ -29,6 +29,13 @@ impl TheCore {
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = Event::time_msec(&event);
                 let pressed = event.state() == KeyState::Pressed;
+                // Physical identity of THIS key event, for exact VT-chord
+                // release matching (device ids may be recycled, but not within
+                // the seconds a chord lives).
+                let phys_key = (
+                    smithay::backend::input::Device::id(&event.device()),
+                    event.key_code().raw(),
+                );
 
                 self.seat.get_keyboard().unwrap().input::<(), _>(
                     self,
@@ -66,28 +73,39 @@ impl TheCore {
                         // predicates below. Swallow ONLY the key that fired — an
                         // unrelated F key pressed in between keeps its balanced
                         // press/release delivery (bot review round 2).
-                        // While a VT key's chord release is pending, swallow EVERY
-                        // event from that key: a re-press before the original release
-                        // (same-VT no-op switch, or a second keyboard) must not reach
-                        // the client half-paired. The first release consumes the
-                        // pending count; a later bare key-up is a no-op for clients.
-                        if let Some(vt) = sym_vt {
-                            let slot = &mut state.pending_vt_release[(vt - 1) as usize];
-                            if *slot > 0 {
-                                if !pressed {
-                                    *slot -= 1;
-                                }
-                                // Chord PRESSES fall through to the branch below
-                                // (they must fire the switch and re-increment).
-                                let chord_press = pressed
-                                    && ((keysyms::KEY_XF86Switch_VT_1
-                                        ..=keysyms::KEY_XF86Switch_VT_12)
-                                        .contains(&raw_sym)
-                                        || (mods.ctrl && mods.alt));
-                                if !chord_press {
+                        // Exact physical-key ownership of pending VT releases:
+                        //  - a RELEASE of a key we owe swallows + clears it (even
+                        //    with the modifiers long gone);
+                        //  - a PLAIN re-press of that key clears the debt and
+                        //    forwards normally (a clean new press/release pair
+                        //    begins — its release must reach the client);
+                        //  - entries older than VT_PENDING_TTL are dead (their
+                        //    release happened on another VT) and are ignored.
+                        // Another keyboard's identical F key has a different
+                        // device id and is untouched. No lifecycle hooks needed.
+                        if let Some(at) = state.pending_vt_release.get(&phys_key).copied() {
+                            let fresh = at.elapsed() <= crate::state::VT_PENDING_TTL;
+                            if !pressed {
+                                state.pending_vt_release.remove(&phys_key);
+                                if fresh {
                                     return FilterResult::Intercept(());
                                 }
+                            } else {
+                                let chord_press = (keysyms::KEY_XF86Switch_VT_1
+                                    ..=keysyms::KEY_XF86Switch_VT_12)
+                                    .contains(&raw_sym)
+                                    || (mods.ctrl && mods.alt);
+                                if !chord_press {
+                                    // Plain re-press: the old debt is void.
+                                    state.pending_vt_release.remove(&phys_key);
+                                }
                             }
+                        }
+                        // Lazy expiry so lost releases can't accumulate entries.
+                        if state.pending_vt_release.len() > 32 {
+                            state
+                                .pending_vt_release
+                                .retain(|_, at| at.elapsed() <= crate::state::VT_PENDING_TTL);
                         }
                         let chord = (keysyms::KEY_XF86Switch_VT_1
                             ..=keysyms::KEY_XF86Switch_VT_12)
@@ -101,13 +119,11 @@ impl TheCore {
                                     if let Err(e) = udev.session.change_vt(vt) {
                                         tracing::warn!(error = %e, vt, "vt switch failed");
                                     }
-                                    let slot =
-                                        &mut state.pending_vt_release[(vt - 1) as usize];
-                                    *slot = slot.saturating_add(1);
+                                    state
+                                        .pending_vt_release
+                                        .insert(phys_key.clone(), std::time::Instant::now());
                                 } else {
-                                    let slot =
-                                        &mut state.pending_vt_release[(vt - 1) as usize];
-                                    *slot = slot.saturating_sub(1);
+                                    state.pending_vt_release.remove(&phys_key);
                                 }
                                 // Swallow press AND release: no client should see half a
                                 // chord for a key that moved the whole seat elsewhere.
