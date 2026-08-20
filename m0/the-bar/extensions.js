@@ -376,6 +376,26 @@ export class ExtensionHost {
     // --- load / reload (atomic staged: import + validate NEW before tearing down OLD)
 
     async _loadExtension(dir) {
+        try {
+            await this._loadExtensionInner(dir);
+        } catch (e) {
+            // A failed load of an extension WITH fault history restores its
+            // quarantine: a sibling bar's late discovery failing after the user's
+            // re-enable otherwise leaves the editor showing "recovered" with no
+            // retry control anywhere (bot review). Fresh extensions (no history)
+            // keep the plain throw/log path.
+            try {
+                const uuid = this._readManifest(dir).uuid;
+                if (ledger().reason(uuid)) {
+                    ledger().requarantine(uuid, `load failed: ${e.message ?? e}`);
+                    notifyQuarantined(uuid);
+                }
+            } catch (e2) { /* manifest unreadable: nothing to attribute */ }
+            throw e;
+        }
+    }
+
+    async _loadExtensionInner(dir) {
         if (this._disposed) return; // host torn down while this load was in flight
         const manifest = this._readManifest(dir); // throws on bad/incompatible manifest
         const uuid = manifest.uuid;
