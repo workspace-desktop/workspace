@@ -649,7 +649,10 @@ pub fn layout(
     // Final (t = 1) geometry first. The strip claims the top band; the tile scales to
     // the largest size that fits below it while KEEPING THE OUTPUT'S ASPECT (one
     // uniform scale on both axes, so the tile is a true miniature of the screen).
-    let strip_h = ((full.h as f32) * 0.13).clamp(56.0, 140.0) as i32;
+    // GNOME's workspace minimap is small — ~6% of the screen — so the scene
+    // tile below stays the visual protagonist (live finding: 13% read as a
+    // top-heavy, unbalanced overview).
+    let strip_h = ((full.h as f32) * 0.06).clamp(40.0, 88.0) as i32;
     // GNOME order top-down: search field band, workspace strip, the scene.
     let search_band = SEARCH_PILL_H + MARGIN;
     let top = top_inset + MARGIN + search_band + strip_h + MARGIN;
