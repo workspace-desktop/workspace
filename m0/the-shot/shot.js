@@ -390,6 +390,19 @@ app.connect('activate', () => {
         .shot-pill button:checked, .shot-pill button.suggested-action { background: #3584e4; color: #ffffff; }
         .shot-pill button.suggested-action:hover { background: #4a90e8; }
         .shot-pill button:disabled { background: alpha(#eceaf0, 0.04); color: alpha(#eceaf0, 0.35); }
+        /* GNOME-style shutter: a plain white circle in a soft ring. */
+        .shot-pill button.shot-shutter { min-width: 40px; min-height: 40px; padding: 0;
+                       background: #ffffff; border-radius: 99px;
+                       box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.30); margin: 2px 10px; }
+        .shot-pill button.shot-shutter:hover { background: #e8e8ea; }
+        .shot-pill button.shot-shutter:disabled { background: alpha(#ffffff, 0.25);
+                       box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.12); }
+        /* Small round icon buttons (close, cursor, record). */
+        .shot-pill button.shot-icon { min-width: 28px; min-height: 28px; padding: 5px;
+                       background: alpha(currentColor, 0.08); }
+        .shot-pill button.shot-icon:hover { background: alpha(currentColor, 0.16); }
+        .shot-pill button.shot-close { background: transparent; padding: 4px; margin: 0; }
+        .shot-pill button.shot-close:hover { background: alpha(currentColor, 0.14); }
         .shot-hint { color: rgba(230, 230, 234, 0.7); font-size: 12px; }
         .shot-region { border: 2px solid rgba(80, 110, 255, 0.95);
                        background: rgba(80, 110, 255, 0.15); }
@@ -433,8 +446,16 @@ app.connect('activate', () => {
     pill.add_css_class('shot-pill');
     overlay.add_overlay(pill);
 
+    const header = new Gtk.CenterBox();
     const modes = new Gtk.Box({ spacing: 6, halign: Gtk.Align.CENTER });
-    pill.append(modes);
+    header.set_center_widget(modes);
+    const closeBtn = new Gtk.Button({ icon_name: 'window-close-symbolic', valign: Gtk.Align.START });
+    closeBtn.add_css_class('shot-close');
+    closeBtn.set_tooltip_text('Close (Esc)');
+    closeBtn.update_property([Gtk.AccessibleProperty.LABEL], ['Close']);
+    closeBtn.connect('clicked', () => hide());
+    header.set_end_widget(closeBtn);
+    pill.append(header);
     const windowRow = new Gtk.Box({ spacing: 6, halign: Gtk.Align.CENTER });
     pill.append(windowRow);
     const hint = new Gtk.Label({ label: '' });
@@ -443,16 +464,26 @@ app.connect('activate', () => {
 
     const actions = new Gtk.Box({ spacing: 8, halign: Gtk.Align.CENTER });
     pill.append(actions);
-    const cursorToggle = new Gtk.ToggleButton({ label: 'Show cursor', sensitive: false });
+    const cursorToggle = new Gtk.ToggleButton({
+        icon_name: 'input-mouse-symbolic',
+        sensitive: false,
+    });
+    cursorToggle.add_css_class('shot-icon');
     cursorToggle.set_tooltip_text(
-        'The nested Core never draws the cursor (the host does) — cursor compositing lands with the TTY backend'
+        'Show the cursor — lands with the TTY backend cursor plane (the nested Core never draws it)'
     );
+    cursorToggle.update_property([Gtk.AccessibleProperty.LABEL], ['Show cursor']);
     actions.append(cursorToggle);
-    const snap = new Gtk.Button({ label: '📷  Capture' });
-    snap.add_css_class('suggested-action');
+    // The GNOME shutter: an unlabeled white circle — the affordance IS the shape.
+    const snap = new Gtk.Button();
+    snap.add_css_class('shot-shutter');
+    snap.set_tooltip_text('Capture (Enter)');
+    snap.update_property([Gtk.AccessibleProperty.LABEL], ['Capture']);
     actions.append(snap);
-    const videoBtn = new Gtk.Button({ label: '🎥  Record', sensitive: false });
+    const videoBtn = new Gtk.Button({ icon_name: 'media-record-symbolic', sensitive: false });
+    videoBtn.add_css_class('shot-icon');
     videoBtn.set_tooltip_text('Recording lands with wlr-screencopy (a real capture stream)');
+    videoBtn.update_property([Gtk.AccessibleProperty.LABEL], ['Record']);
     actions.append(videoBtn);
 
     let pickedWindow = null;
@@ -470,12 +501,16 @@ app.connect('activate', () => {
         // in sync so no uncapturable selection box lingers on screen.
         if (region === null) rubber.set_visible(false);
         for (let c = modes.get_first_child(); c; c = modes.get_first_child()) modes.remove(c);
-        for (const [label, m] of [
-            ['Screen', 'screen'],
-            ['Window', 'window'],
-            ['Region', 'region'],
+        for (const [label, icon, m] of [
+            ['Screen', 'video-display-symbolic', 'screen'],
+            ['Window', 'focus-windows-symbolic', 'window'],
+            ['Region', 'edit-select-all-symbolic', 'region'],
         ]) {
-            const b = new Gtk.Button({ label });
+            const b = new Gtk.Button();
+            const hb = new Gtk.Box({ spacing: 6 });
+            hb.append(new Gtk.Image({ icon_name: icon, pixel_size: 14 }));
+            hb.append(new Gtk.Label({ label }));
+            b.set_child(hb);
             if (mode === m) b.add_css_class('suggested-action');
             b.connect('clicked', () => {
                 mode = m;
