@@ -91,7 +91,9 @@ function writeCrumb(text) {
 // the log/notice can say what it was doing. Nesting-safe: only the OUTERMOST
 // entry's uuid is recorded (that's the one on the stack if we abort).
 export function crumbMark(uuid, phase) {
-    if (_depth === 0) writeCrumb(`${uuid}\t${phase}\t${Math.round(nowMs())}`);
+    // No timestamp in the payload: it would defeat the writeCrumb dedup and force
+    // two file replacements on every callback. uuid+phase is all attribution needs.
+    if (_depth === 0) writeCrumb(`${uuid}\t${phase}`);
     _depth++;
 }
 
@@ -126,9 +128,34 @@ export function crumbReadStale() {
 // Fault ledger — persistent per-uuid strike accounting.
 // ---------------------------------------------------------------------------
 
+// Rebuild the per-uuid map from parsed JSON into a NULL-PROTOTYPE object with only
+// well-typed records. Two things this defends against: (1) a `__proto__` (or other
+// inherited-name) uuid — JSON.parse makes it an OWN key, and a null-proto target
+// has no setter to hijack, so it lands as an ordinary entry instead of mutating
+// Object.prototype or aliasing the prototype; (2) a malformed ledger where `ext`
+// or a record is a non-object, which would otherwise make `_rec` throw.
+function sanitizeExt(raw) {
+    const ext = Object.create(null);
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        for (const k of Object.keys(raw)) {
+            const v = raw[k];
+            if (v && typeof v === 'object' && !Array.isArray(v)) {
+                ext[k] = {
+                    hard: Number(v.hard) || 0,
+                    soft: Number(v.soft) || 0,
+                    last: Number(v.last) || 0,
+                    quarantined: !!v.quarantined,
+                    lastReason: typeof v.lastReason === 'string' ? v.lastReason : '',
+                };
+            }
+        }
+    }
+    return ext;
+}
+
 export class FaultLedger {
     constructor() {
-        this._data = { version: LEDGER_VERSION, ext: {} };
+        this._data = { version: LEDGER_VERSION, ext: Object.create(null) };
         this._load();
     }
 
@@ -137,8 +164,8 @@ export class FaultLedger {
             const [ok, bytes] = GLib.file_get_contents(ledgerPath());
             if (ok) {
                 const parsed = JSON.parse(new TextDecoder().decode(bytes));
-                if (parsed && typeof parsed === 'object' && parsed.ext)
-                    this._data = { version: LEDGER_VERSION, ext: parsed.ext };
+                if (parsed && typeof parsed === 'object')
+                    this._data = { version: LEDGER_VERSION, ext: sanitizeExt(parsed.ext) };
             }
         } catch (e) {
             // Corrupt/absent ledger → start clean. Never fatal.
@@ -152,29 +179,33 @@ export class FaultLedger {
         } catch (e) { /* best-effort persistence */ }
     }
 
+    // Own-property lookup on the null-proto map (no `__proto__`/inherited surprises).
     _rec(uuid) {
         let r = this._data.ext[uuid];
-        if (!r) {
-            r = { hard: 0, soft: 0, windowStart: 0, quarantined: false, lastReason: '' };
+        if (!r || typeof r !== 'object') {
+            r = { hard: 0, soft: 0, last: 0, quarantined: false, lastReason: '' };
             this._data.ext[uuid] = r;
         }
         return r;
     }
 
-    // Expire the strike window if it has gone quiet, so blips far apart don't
-    // accumulate. Leaves a tripped quarantine untouched (sticky).
+    // Leaky-bucket decay: drain one strike of each kind per WINDOW_MS elapsed since
+    // the last strike, so isolated blips far apart are forgotten BUT a steady drip
+    // (e.g. one slow callback a minute) still accumulates to the threshold instead
+    // of being wiped by a hard window reset. A tripped quarantine stays sticky.
     _decay(r) {
-        if (r.windowStart && nowMs() - r.windowStart > WINDOW_MS) {
-            r.hard = 0;
-            r.soft = 0;
-            r.windowStart = 0;
+        if (!r.last) return;
+        const drained = Math.floor((nowMs() - r.last) / WINDOW_MS);
+        if (drained > 0) {
+            r.hard = Math.max(0, r.hard - drained);
+            r.soft = Math.max(0, r.soft - drained);
         }
     }
 
     _strike(uuid, kind, reason) {
         const r = this._rec(uuid);
         this._decay(r);
-        if (!r.windowStart) r.windowStart = nowMs();
+        r.last = nowMs();
         if (kind === 'hard') r.hard++;
         else r.soft++;
         if (reason) r.lastReason = reason;
@@ -221,7 +252,7 @@ export class FaultLedger {
         r.quarantined = false;
         r.hard = 0;
         r.soft = 0;
-        r.windowStart = 0;
+        r.last = 0;
         this._save();
     }
 }
@@ -238,8 +269,12 @@ export class FaultLedger {
 const WATCHDOG_MS = 2000;
 
 // Heartbeat file the dev-supervisor stat()s for staleness (the systemd path uses
-// the sd_notify socket instead, but touching this too is harmless).
+// the sd_notify socket instead, but touching this too is harmless). The supervisor
+// passes a per-run path via THESHELL_BAR_HEARTBEAT so a second, unrelated bar
+// process can't refresh the file it watches; default path otherwise.
 export function heartbeatPath() {
+    const override = GLib.getenv('THESHELL_BAR_HEARTBEAT');
+    if (override) return override;
     return GLib.build_filenamev([GLib.get_user_runtime_dir(), 'theshell', 'bar-heartbeat']);
 }
 
@@ -252,8 +287,10 @@ function sdNotify(state) {
     if (_notifyDead) return;
     const sockPath = GLib.getenv('NOTIFY_SOCKET');
     if (!sockPath) return;
-    try {
-        if (!_notifySock) {
+    // Build the socket + address ONCE. A failure here is structural (no systemd, or
+    // an unusable address) → give up permanently so we don't churn every 2s.
+    if (!_notifySock) {
+        try {
             _notifySock = new Gio.Socket({
                 family: Gio.SocketFamily.UNIX,
                 type: Gio.SocketType.DATAGRAM,
@@ -265,12 +302,17 @@ function sdNotify(state) {
                 ? Gio.UnixSocketAddress.new_with_type(
                     sockPath.slice(1), -1, Gio.UnixSocketAddressType.ABSTRACT)
                 : Gio.UnixSocketAddress.new(sockPath);
+        } catch (e) {
+            _notifyDead = true;
+            _notifySock = null;
+            return;
         }
-        _notifySock.send_to(_notifyAddr, new TextEncoder().encode(state), null);
-    } catch (e) {
-        // If the socket can't be built at all, stop trying (don't log every 2s).
-        _notifyDead = true;
     }
+    // A send failure is TRANSIENT (e.g. EAGAIN): swallow it and retry next tick.
+    // Muting the watchdog here would make systemd abort a perfectly healthy bar.
+    try {
+        _notifySock.send_to(_notifyAddr, new TextEncoder().encode(state), null);
+    } catch (e) { /* transient — try again in 2s */ }
 }
 
 function touchHeartbeat() {

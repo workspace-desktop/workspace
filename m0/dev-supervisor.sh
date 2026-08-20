@@ -44,8 +44,12 @@ BACKOFF_CAP=16
 # the hang. A bar we gave up on is retried after BAR_DISABLE_DECAY (self-heal once
 # the offending extension is quarantined or an edit fixes it).
 WATCHDOG_TIMEOUT=6
+BAR_STARTUP_GRACE=20   # give the bar this long to write its first heartbeat
 BAR_DISABLE_DECAY=300
-HB_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/theshell/bar-heartbeat"
+# Per-supervisor heartbeat path ($$ = this supervisor's pid), exported so ONLY the
+# bar we spawn writes the file we watch (a second, unrelated bar can't spoof it).
+HB_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/theshell/bar-heartbeat.$$"
+export THESHELL_BAR_HEARTBEAT="$HB_FILE"
 FAULTS_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/theshell/bar/faults.json"
 
 # Count quarantined extensions in the bar's fault ledger (grep, no jq dependency —
@@ -59,13 +63,20 @@ quarantine_count() {
     [ -n "$n" ] || n=0
     printf '%s\n' "$n"
 }
-# True if the bar process is alive but its heartbeat is stale (hung main loop).
+# True if the supervised bar is alive but its main loop is hung. A MISSING heartbeat
+# is "still starting" (not hung) until BAR_STARTUP_GRACE elapses; once the file
+# exists, staleness past WATCHDOG_TIMEOUT means hung.
 bar_hung() {
-    kill -0 "$BAR_PID" 2>/dev/null || return 1
-    local hb now
-    hb="$(cat "$HB_FILE" 2>/dev/null || echo 0)"
-    case "$hb" in ''|*[!0-9]*) hb=0 ;; esac
+    { [ -n "$BAR_PID" ] && kill -0 "$BAR_PID" 2>/dev/null; } || return 1
+    local hb now up
     now="$(date +%s)"
+    if [ ! -f "$HB_FILE" ]; then
+        up=$(( now - BAR_START ))
+        [ "$up" -ge "$BAR_STARTUP_GRACE" ]
+        return
+    fi
+    hb="$(cat "$HB_FILE" 2>/dev/null)"
+    case "$hb" in ''|*[!0-9]*) hb=0 ;; esac
     [ "$(( now - hb ))" -ge "$WATCHDOG_TIMEOUT" ]
 }
 
@@ -494,14 +505,15 @@ while true; do
         BAR_DISABLED=0
         BAR_DISABLED_AT=0
         BAR_FAST=0
-        reap "$BAR_PID" KILL 2>/dev/null || true  # clear any orphaned group children
+        # BAR_PID was cleared when we disabled it, so there's nothing stale to reap;
+        # guard anyway in case that ever changes (never signal an empty/zero pid).
+        [ -n "$BAR_PID" ] && reap "$BAR_PID" KILL 2>/dev/null || true
         start_bar
     fi
     # A HUNG bar (alive but heartbeat stale) is unresponsive — kill it so it restarts
-    # and the breadcrumb attributes the hang. Only after it's had time to start (and
-    # write a first heartbeat), so a slow startup isn't mistaken for a hang.
-    if [ "$BAR_DISABLED" = 0 ] && [ "$BAR_HANG" = 0 ] \
-        && [ "$(( $(date +%s) - BAR_START ))" -ge "$WATCHDOG_TIMEOUT" ] && bar_hung; then
+    # and the breadcrumb attributes the hang. bar_hung honours a startup grace, so a
+    # slow-booting bar that hasn't written its first heartbeat isn't mistaken for hung.
+    if [ "$BAR_DISABLED" = 0 ] && [ "$BAR_HANG" = 0 ] && bar_hung; then
         echo "[supervisor] the-bar heartbeat stale ≥${WATCHDOG_TIMEOUT}s (main loop hung); killing to restart"
         BAR_HANG=1
         reap "$BAR_PID" KILL   # the next iteration's kill -0 sees it dead → restart+attribute
@@ -541,6 +553,7 @@ while true; do
             echo "[supervisor] the-bar crash-looped ${BAR_FAST}× within ${MIN_UPTIME}s; disabling it (retry in ${BAR_DISABLE_DECAY}s)"
             BAR_DISABLED=1
             BAR_DISABLED_AT=$(date +%s)
+            BAR_PID=""  # reaped already; clear so a later reap can't hit a recycled PID
         else
             # A clean reload (rc=0) restarts immediately; only real crashes back off.
             if [ "$rc" -eq 0 ]; then b=0; else b="$(backoff_for "$BAR_FAST")"; fi

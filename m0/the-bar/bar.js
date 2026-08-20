@@ -567,6 +567,9 @@ function buildBar(cfg0) {
             // Editor palette: every extension this bar knows about (mounted, or on-disk
             // but hidden), so "+ Add extension" can offer auto-mounted ones too.
             listExtensions: () => host.listExtensions(),
+            // Lift a crash/hang quarantine (Stage 1) so the editor can re-enable an
+            // extension the bar auto-disabled after repeated faults.
+            clearQuarantine: (uuid) => host.clearQuarantine(uuid),
         }, { handle });
 
         // In-bar editing chrome: "+" insertion points in the gaps while the editor is

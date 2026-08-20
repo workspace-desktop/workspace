@@ -919,13 +919,15 @@ export class ExtensionHost {
                 const g = guard(uuid, cb);
                 id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, (...a) => {
                     const r = g(...a);
-                    // GLib removes the source unless the callback returns exactly
-                    // SOURCE_CONTINUE (true). Prune on ANYTHING else — false,
-                    // undefined, 0 — else a since-freed id lingers in the set and
+                    // GJS marshals the return to gboolean: any TRUTHY value keeps the
+                    // source (SOURCE_CONTINUE===true, but also 1, "x", …), any FALSY
+                    // value (false/undefined/0/null/NaN) removes it. Prune iff falsy,
+                    // matching GLib exactly — else a since-freed id lingers and
                     // _dispose() source_remove()s a RECYCLED id (another extension's
-                    // timer or a GTK frame source). Matching only SOURCE_REMOVE
-                    // missed undefined-returning callbacks (the original S4 bug).
-                    if (r !== GLib.SOURCE_CONTINUE) timeouts.delete(id);
+                    // timer or a GTK frame source). The original `=== SOURCE_REMOVE`
+                    // missed undefined returns; `!== SOURCE_CONTINUE` would wrongly
+                    // prune a still-live source that returned a truthy non-true value.
+                    if (!r) timeouts.delete(id);
                     return r;
                 });
                 timeouts.add(id);
@@ -936,7 +938,7 @@ export class ExtensionHost {
                 const g = guard(uuid, cb);
                 id = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, s, (...a) => {
                     const r = g(...a);
-                    if (r !== GLib.SOURCE_CONTINUE) timeouts.delete(id); // see timeoutAdd
+                    if (!r) timeouts.delete(id); // prune iff falsy — see timeoutAdd
                     return r;
                 });
                 timeouts.add(id);

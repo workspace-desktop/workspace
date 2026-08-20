@@ -518,7 +518,20 @@ function appendExtensions(box, c, actions, set) {
         .sort((a, b) => SLOT_RANK[a.currentSlot] - SLOT_RANK[b.currentSlot] || (a.currentOrder ?? 0) - (b.currentOrder ?? 0));
     for (const e of shown) {
         const row1 = new Gtk.Box({ spacing: 6 });
-        row1.append(new Gtk.Label({ label: e.name, xalign: 0, hexpand: true, max_width_chars: 16, single_line_mode: true }));
+        const nameLabel = new Gtk.Label({ label: e.quarantined ? `⚠ ${e.name}` : e.name, xalign: 0, hexpand: true, max_width_chars: 16, single_line_mode: true });
+        if (e.quarantined) nameLabel.set_tooltip_text(`Auto-disabled after repeated faults: ${e.quarantineReason || 'crashed the bar'}`);
+        row1.append(nameLabel);
+        // A quarantined extension (auto-disabled after crashing/hanging the bar) gets
+        // a Re-enable action that lifts the quarantine and reloads it (Stage 1 recovery).
+        if (e.quarantined && typeof actions.clearQuarantine === 'function') {
+            const reenable = new Gtk.Button({ label: 'Re-enable' });
+            reenable.add_css_class('theshell-accent');
+            reenable.set_tooltip_text('Lift the quarantine and load this extension again');
+            reenable.connect('clicked', () => {
+                try { actions.clearQuarantine(e.uuid); } catch (err) { logError(err, 'clearQuarantine'); }
+            });
+            row1.append(reenable);
+        }
         const rm = new Gtk.Button({ label: '×' });
         rm.set_tooltip_text('Remove from bar');
         rm.connect('clicked', () => hide(e));
