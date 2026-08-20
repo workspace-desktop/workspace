@@ -55,7 +55,17 @@ function ledger() {
 // can tear the offending extension down in EVERY bar it's mounted on — not just
 // wait for the next reload, by which time it's still blocking the main loop.
 const _hosts = new Set();
+// Per-uuid LOAD GENERATION: bumped on every quarantine transition (set OR
+// clear). An async _loadExtension captures the generation before its await and
+// bails if it changed — a load started before a quarantine can otherwise
+// resume after recovery, tear down the freshly re-enabled instance and mount
+// STALE code (bot review).
+const _loadGen = new Map();
+function bumpLoadGen(uuid) {
+    _loadGen.set(uuid, (_loadGen.get(uuid) ?? 0) + 1);
+}
 function notifyQuarantined(uuid) {
+    bumpLoadGen(uuid);
     for (const h of _hosts) {
         try {
             h._onQuarantined(uuid);
@@ -424,12 +434,17 @@ export class ExtensionHost {
         // retiring the old one. If the import throws (syntax error mid-edit) OR enable()
         // throws, we return having touched nothing — the last-good instance lives on.
         const v = this._cacheBust(jsPath);
+        const loadGen = _loadGen.get(uuid) ?? 0;
         const importCrumb = crumbMark(uuid, 'import');
         let mod;
         try {
             mod = await import(`file://${jsPath}?v=${v}`);
         } finally {
             crumbClear(importCrumb);
+        }
+        if ((_loadGen.get(uuid) ?? 0) !== loadGen) {
+            log(`[bar/ext] discarding stale in-flight load of ${uuid} (quarantine state changed)`);
+            return;
         }
         if (typeof mod.enable !== 'function')
             throw new Error(`${uuid}: extension.js must export enable()`);
@@ -662,6 +677,7 @@ export class ExtensionHost {
     // that settles when every reload has finished, so the editor can refresh its
     // row only once the extension is actually back (bot review).
     clearQuarantine(uuid) {
+        bumpLoadGen(uuid);
         ledger().clearQuarantine(uuid);
         const loads = [];
         for (const h of _hosts) {
