@@ -913,7 +913,30 @@ function buildToggleGrid(ctx, life) {
   <signal name="ActiveChanged"><arg type="u" name="id"/></signal>
   <signal name="LayoutsChanged"><arg type="s" name="layouts"/></signal>
 </interface></node>`);
-        const { w, b } = pill('view-grid-symbolic', 'Tiling');
+        // Chevron flyout listing the layout MODES for this workspace — same
+        // anatomy as the Network/Bluetooth pills (user request). Rows are built
+        // once; sync() re-marks the current mode.
+        const tilingDetail = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
+        const modeRows = new Map(); // mode -> { btn, check }
+        for (const [label, m] of [['Tiling', 'tiling'], ['Mixed', 'mixed'], ['Floating', 'floating']]) {
+            const rowBtn = new Gtk.Button();
+            rowBtn.add_css_class('flat');
+            rowBtn.add_css_class('qs-sub-row');
+            const hb = new Gtk.Box({ spacing: 8 });
+            hb.append(new Gtk.Label({ label, xalign: 0, hexpand: true }));
+            const check = new Gtk.Image({ icon_name: 'object-select-symbolic', pixel_size: 14, visible: false });
+            hb.append(check);
+            rowBtn.set_child(hb);
+            tilingDetail.append(rowBtn);
+            modeRows.set(m, { btn: rowBtn, check });
+        }
+        const msBtn = new Gtk.Button({ label: 'Multitasking settings…' });
+        msBtn.add_css_class('flat');
+        msBtn.add_css_class('qs-sub-row');
+        ctx.connect(msBtn, 'clicked', () => openSettingsPage(ctx, 'multitasking'));
+        tilingDetail.append(msBtn);
+
+        const { w, b, rev } = pill('view-grid-symbolic', 'Tiling', tilingDetail);
         b.set_sensitive(false);
         let applying = false;
         const tilingMode = () => {
@@ -948,9 +971,22 @@ function buildToggleGrid(ctx, life) {
                                 ? 'Tiling on this workspace is turned on. Click to turn off.'
                                 : 'Tiling on this workspace is turned off. Click to turn on.');
                             b._activeWs = active;
+                            const cur = layouts[active] || 'floating';
+                            for (const [m, r] of modeRows) r.check.set_visible(m === cur);
                         } catch (e2) { /* Core restarting */ }
                     });
             };
+            for (const [m, r] of modeRows) {
+                ctx.connect(r.btn, 'clicked', () => {
+                    const ws = b._activeWs ?? 0;
+                    p.call('SetLayout', new GLib.Variant('(us)', [ws, m]),
+                        Gio.DBusCallFlags.NONE, -1, null, (pp, res) => {
+                            try { pp.call_finish(res); } catch (e2) {
+                                ctx.logError(e2, `qs: SetLayout(${m}) failed`);
+                            }
+                        });
+                });
+            }
             ctx.subscribeSignal(p, 'ActiveChanged', sync);
             ctx.subscribeSignal(p, 'LayoutsChanged', sync);
             sync();
@@ -967,7 +1003,7 @@ function buildToggleGrid(ctx, life) {
                     });
             });
         });
-        place(w);
+        place(w, rev);
     } catch (e) { ctx.logError(e, 'qs: tiling toggle'); }
 
     // Network — GNOME's split pill: the toggle flips the active connection,
