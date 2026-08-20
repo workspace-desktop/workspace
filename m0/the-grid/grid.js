@@ -556,6 +556,7 @@ app.connect('activate', () => {
 
     let pageNames = [];
     const flipPage = (dir) => {
+        if (search.get_text()) return; // results own the stack while searching
         const cur = pageNames.indexOf(stack.get_visible_child_name());
         const next = Math.min(Math.max(cur + dir, 0), pageNames.length - 1);
         if (next !== cur) {
@@ -969,7 +970,8 @@ app.connect('activate', () => {
         if (nPress !== 1) return;
         let w = win.pick(x, y, Gtk.PickFlags.DEFAULT);
         for (; w && w !== win; w = w.get_parent()) {
-            if (w instanceof Gtk.Button || w instanceof Gtk.Popover) return;
+            if (w instanceof Gtk.Button || w instanceof Gtk.Popover
+                || w instanceof Gtk.SearchEntry || w instanceof Gtk.Entry) return;
         }
         hide();
     });
