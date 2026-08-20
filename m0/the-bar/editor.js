@@ -14,6 +14,7 @@ import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 
 import { extHide, extShow, extMoveToSlot, extReorder } from './items.js';
+import { onQuarantineChanged } from './extensions.js';
 
 const MIN_SIZE = 16;
 const MAX_SIZE = 96;
@@ -550,10 +551,12 @@ function appendExtensions(box, c, actions, set) {
                         if (reenable.get_parent()) row1.remove(reenable);
                         // A sibling bar still DISCOVERING the extension is outside
                         // the promise; if its later load fails, the host
-                        // re-quarantines. Re-check shortly and put the control
-                        // back so "recovered" can't stick past a late failure.
+                        // re-quarantines — at ANY later time, so subscribe rather
+                        // than poll. Unsubscribes when the row dies (the popover
+                        // rebuilds per open) or when the event fires.
                         if (typeof actions.listExtensions === 'function') {
-                            GLib.timeout_add(GLib.PRIORITY_DEFAULT, 3000, () => {
+                            let unsub = onQuarantineChanged((uuid) => {
+                                if (uuid !== e.uuid) return;
                                 try {
                                     const now = actions.listExtensions()
                                         .find((x) => x.uuid === e.uuid);
@@ -565,7 +568,12 @@ function appendExtensions(box, c, actions, set) {
                                         restore(now.quarantineReason || '');
                                     }
                                 } catch (err2) { /* editor may be gone */ }
-                                return GLib.SOURCE_REMOVE;
+                                unsub?.();
+                                unsub = null;
+                            });
+                            row1.connect('destroy', () => {
+                                unsub?.();
+                                unsub = null;
                             });
                         }
                     }).catch((err) => {

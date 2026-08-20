@@ -64,8 +64,27 @@ const _loadGen = new Map();
 function bumpLoadGen(uuid) {
     _loadGen.set(uuid, (_loadGen.get(uuid) ?? 0) + 1);
 }
+// Editor rows (and anything else showing quarantine state) subscribe here so a
+// re-quarantine at ANY later moment restores their warning immediately — a
+// fixed-delay recheck could always be outrun by a slower discovery failure
+// (bot review). Returns an unsubscribe function.
+const _quarantineWatchers = new Set();
+export function onQuarantineChanged(cb) {
+    _quarantineWatchers.add(cb);
+    return () => _quarantineWatchers.delete(cb);
+}
+function fireQuarantineChanged(uuid) {
+    for (const cb of [..._quarantineWatchers]) {
+        try {
+            cb(uuid);
+        } catch (e) {
+            logError(e, '[bar/ext] quarantine watcher threw');
+        }
+    }
+}
 function notifyQuarantined(uuid) {
     bumpLoadGen(uuid);
+    fireQuarantineChanged(uuid);
     for (const h of _hosts) {
         try {
             h._onQuarantined(uuid);
@@ -699,6 +718,7 @@ export class ExtensionHost {
     clearQuarantine(uuid) {
         bumpLoadGen(uuid);
         ledger().clearQuarantine(uuid);
+        fireQuarantineChanged(uuid);
         const loads = [];
         for (const h of _hosts) {
             // A host with no known dir for this uuid hasn't REACHED it yet:
