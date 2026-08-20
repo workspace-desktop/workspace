@@ -1319,6 +1319,56 @@ impl TheCore {
         }
     }
 
+    /// Core-side deadline backstop for a HUNG prompt. the-prompt has its own
+    /// timeout, but if it wedges (maps its un-spoofable modal surface, grabs
+    /// the keyboard/pointer, then never exits) there is otherwise NO escape:
+    /// the modal gate in `input.rs` suppresses every compositor chord and the
+    /// grab pins focus, so a hung prompt locks the whole session out. If the
+    /// confirm for `token` is STILL pending when this fires (well past the
+    /// prompt's own timeout), force-cancel it, kill the child, and release the
+    /// modal grab. Token-scoped so it can never disturb a newer prompt.
+    pub fn enforce_prompt_deadline(&mut self, token: String) {
+        // This prompt is "current" while EITHER its confirm is still pending
+        // (never answered) OR it still owns the modal namespace (answered via
+        // RESULT/SECRET but then wedged while holding the grab — the second
+        // High case). A newer prompt would carry a different token in both, so
+        // this can never disturb it.
+        let pending = matches!(&self.pending_confirm, Some((_, t)) if *t == token);
+        let still_grabbing = self.modal_ns.as_deref() == Some(token.as_str());
+        if !pending && !still_grabbing {
+            return; // resolved and released — healthy, nothing to do.
+        }
+        tracing::warn!(
+            "the-prompt exceeded the Core deadline while holding the modal;              force-cancelling and releasing the grab"
+        );
+        if let Some((reply, _)) = self.pending_confirm.take() {
+            let _ = reply.try_send("cancel".to_string());
+        }
+        // Kill but DO NOT wait() here — Child::wait() on the compositor dispatch
+        // thread can block if the child isn't immediately waitable, freezing
+        // input/render. Leave it in `prompt_child`; the reap timer below drains
+        // it non-blockingly (a SIGKILLed child is waitable almost at once).
+        if let Some(child) = self.prompt_child.as_mut() {
+            let _ = child.kill();
+        }
+        self.clear_modal_state();
+        self.modal = None;
+        self.modal_claimed = false;
+        self.queue_redraw();
+        // Reap the killed child off the dispatch path.
+        let reap = Timer::from_duration(Duration::from_millis(100));
+        if self
+            .loop_handle
+            .insert_source(reap, |_, _, data| {
+                data.state.reap_launchers();
+                TimeoutAction::Drop
+            })
+            .is_err()
+        {
+            tracing::warn!("could not arm prompt-reap timer; relying on the next reap pass");
+        }
+    }
+
     /// Route the-prompt's reported decision (`RESULT <choice> <ns>`) to the awaiting caller.
     ///
     /// Two independent checks tie the decision to the right, trusted prompt:
@@ -2057,8 +2107,26 @@ impl TheCore {
                             core_end,
                             tx,
                             crate::control::Channel::Modal,
-                            Some(token),
+                            Some(token.clone()),
                         );
+                        // Core-side hung-prompt backstop: 150s is safely past
+                        // the-prompt's own ~120s timeout, so a HEALTHY prompt
+                        // has already exited by the time this fires — it only
+                        // ever catches a genuinely wedged one.
+                        let deadline_token = token.clone();
+                        let deadline = Timer::from_duration(Duration::from_secs(150));
+                        if self
+                            .loop_handle
+                            .insert_source(deadline, move |_, _, data| {
+                                data.state.enforce_prompt_deadline(deadline_token.clone());
+                                TimeoutAction::Drop
+                            })
+                            .is_err()
+                        {
+                            tracing::error!(
+                                "failed to arm the hung-prompt deadline timer;                                  relying on the-prompt's own timeout only"
+                            );
+                        }
                     }
                 }
                 let timer = Timer::from_duration(Duration::from_millis(800));
