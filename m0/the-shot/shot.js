@@ -59,6 +59,17 @@ function initControl() {
         return false;
     }
 }
+// Tear down the control channel after a fault. The fd is inherited from the Core
+// (single fd, not reconnectable), so the streams are simply closed and nulled;
+// the next capture then reports "no control channel" and hides cleanly instead
+// of reading a stale, desynced reply off a reused stream.
+function poisonControl() {
+    try { controlConn?.close(null); } catch (e) { /* already gone */ }
+    controlConn = null;
+    controlOut = null;
+    controlIn = null;
+}
+
 // One request → one reply. Captures are strictly sequential (user acts, waits), so a
 // single outstanding request is fine. cb(path, null) on OK, cb(null, message) on error.
 function controlRequest(line, cb) {
@@ -79,6 +90,7 @@ function controlRequest(line, cb) {
     timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 10, () => {
         timeoutId = 0;
         cancel.cancel();
+        poisonControl(); // prevent a late reply from desyncing the next request
         finish(null, 'control request timed out');
         return GLib.SOURCE_REMOVE;
     });
