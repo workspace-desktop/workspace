@@ -6,4 +6,6 @@ Before=graphical-session.target
 Requires=workspace-compositor.service
 After=workspace-compositor.service
 Wants=xdg-desktop-autostart.target
-After=xdg-desktop-autostart.target
+# NO After= here: autostart apps order themselves AFTER graphical-session.target
+# (which we are Before=), so our After formed an ordering CYCLE with GNOME's
+# leftover app-*@autostart units that systemd had to break by dropping jobs.

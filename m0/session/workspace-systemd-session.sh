@@ -18,6 +18,12 @@ export WAYLAND_DISPLAY=wayland-0
 # and the D-Bus-activated launcher inherits it (consumers require exactly "1").
 export THESHELL_APP_SLICE=1
 
+# The compositor/component units append their output to %S/workspace/session.log.
+# On some systemd versions stdio setup runs BEFORE StateDirectory= creates the
+# directory, and the spawn dies with status=209/STDOUT on a fresh machine.
+# Guarantee it here, where nothing has raced yet.
+mkdir -p "${XDG_STATE_HOME:-$HOME/.local/state}/workspace" 2>/dev/null || true
+
 # Seed the keyboard layout from the system config (the-core reads XKB_DEFAULT_*),
 # guarding each of layout/variant independently.
 if { [ -z "${XKB_DEFAULT_LAYOUT:-}" ] || [ -z "${XKB_DEFAULT_VARIANT:-}" ]; } \
@@ -41,16 +47,25 @@ if command -v dbus-update-activation-environment >/dev/null 2>&1; then
     dbus-update-activation-environment --systemd $vars 2>/dev/null || true
 fi
 
+# Teardown must be armed BEFORE anything starts: the failed-start exit below is
+# exactly the path that used to strand the socket (it bound wayland-0, the
+# target's failed job never propagated a stop, and under linger it survived
+# logout — squatting GNOME's display socket until a reboot).
+# Exit after cleanup: on INT/TERM (the display manager ending the session) we
+# must NOT fall back into the supervision loop and relaunch the compositor.
+cleanup_units() {
+    systemctl --user stop workspace-session.target 2>/dev/null || true
+    # Explicitly, not only via PartOf: a FAILED target start never propagates
+    # stop to units that already started.
+    systemctl --user stop workspace-wayland.socket workspace-compositor.service 2>/dev/null || true
+}
+trap 'cleanup_units; exit 0' EXIT INT TERM
+
 # Bring the session scaffolding up (socket, autostart target).
 systemctl --user start workspace-session.target || {
     echo "workspace: failed to start the session target" >&2
     exit 1
 }
-# Always tear the session down on the way out, so the display manager gets a
-# clean logout no matter how this loop ends.
-# Exit after cleanup: on INT/TERM (the display manager ending the session) we
-# must NOT fall back into the supervision loop and relaunch the compositor.
-trap 'systemctl --user stop workspace-session.target 2>/dev/null || true; exit 0' EXIT INT TERM
 
 # Compositor supervision loop. `start --wait` returns each time the compositor
 # stops; we then decide:
