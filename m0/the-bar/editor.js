@@ -11,6 +11,7 @@
 
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
+import GLib from 'gi://GLib';
 
 import { extHide, extShow, extMoveToSlot, extReorder } from './items.js';
 
@@ -547,6 +548,26 @@ function appendExtensions(box, c, actions, set) {
                         nameLabel.set_label(e.name);
                         nameLabel.set_tooltip_text(null);
                         if (reenable.get_parent()) row1.remove(reenable);
+                        // A sibling bar still DISCOVERING the extension is outside
+                        // the promise; if its later load fails, the host
+                        // re-quarantines. Re-check shortly and put the control
+                        // back so "recovered" can't stick past a late failure.
+                        if (typeof actions.listExtensions === 'function') {
+                            GLib.timeout_add(GLib.PRIORITY_DEFAULT, 3000, () => {
+                                try {
+                                    const now = actions.listExtensions()
+                                        .find((x) => x.uuid === e.uuid);
+                                    if (now?.quarantined) {
+                                        nameLabel.set_label(`⚠ ${e.name}`);
+                                        nameLabel.set_tooltip_text(
+                                            `Auto-disabled after repeated faults: ${now.quarantineReason || 'load failed'}`);
+                                        if (!reenable.get_parent()) row1.append(reenable);
+                                        restore(now.quarantineReason || '');
+                                    }
+                                } catch (err2) { /* editor may be gone */ }
+                                return GLib.SOURCE_REMOVE;
+                            });
+                        }
                     }).catch((err) => {
                         logError(err, 'clearQuarantine');
                         restore(err?.message ?? '');
