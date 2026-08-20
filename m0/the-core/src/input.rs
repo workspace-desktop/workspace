@@ -48,32 +48,33 @@ impl TheCore {
                         // On the winit/nested backend there's no session, so the chord
                         // falls through harmlessly to the host compositor's own handling.
                         let raw_sym = keysym.modified_sym().raw();
-                        let is_fkey_sym = (keysyms::KEY_XF86Switch_VT_1
-                            ..=keysyms::KEY_XF86Switch_VT_12)
-                            .contains(&raw_sym)
-                            || (keysyms::KEY_F1..=keysyms::KEY_F12).contains(&raw_sym);
-                        // A dangling release from a fired chord: if Ctrl/Alt were let
-                        // go BEFORE the F key, the release no longer matches the chord
-                        // predicates below — swallow it via the pending flag so the
-                        // focused client never sees an unmatched key-up (bot review).
-                        if !pressed && state.pending_vt_release && is_fkey_sym {
-                            state.pending_vt_release = false;
-                            return FilterResult::Intercept(());
-                        }
-                        let vt_target = if (keysyms::KEY_XF86Switch_VT_1
+                        // The VT number this sym maps to under EITHER spelling (the
+                        // synthesized XF86 keysym, or the plain F key once the mods
+                        // are up) — used both to fire and to match the pending release.
+                        let sym_vt: Option<i32> = if (keysyms::KEY_XF86Switch_VT_1
                             ..=keysyms::KEY_XF86Switch_VT_12)
                             .contains(&raw_sym)
                         {
                             Some((raw_sym - keysyms::KEY_XF86Switch_VT_1 + 1) as i32)
-                        } else if mods.ctrl
-                            && mods.alt
-                            && (keysyms::KEY_F1..=keysyms::KEY_F12).contains(&raw_sym)
-                        {
+                        } else if (keysyms::KEY_F1..=keysyms::KEY_F12).contains(&raw_sym) {
                             Some((raw_sym - keysyms::KEY_F1 + 1) as i32)
                         } else {
                             None
                         };
-                        if let Some(vt) = vt_target {
+                        // A dangling release from a fired chord: if Ctrl/Alt were let
+                        // go BEFORE the F key, the release no longer matches the chord
+                        // predicates below. Swallow ONLY the key that fired — an
+                        // unrelated F key pressed in between keeps its balanced
+                        // press/release delivery (bot review round 2).
+                        if !pressed && sym_vt.is_some() && state.pending_vt_release == sym_vt {
+                            state.pending_vt_release = None;
+                            return FilterResult::Intercept(());
+                        }
+                        let chord = (keysyms::KEY_XF86Switch_VT_1
+                            ..=keysyms::KEY_XF86Switch_VT_12)
+                            .contains(&raw_sym)
+                            || (mods.ctrl && mods.alt);
+                        if let (Some(vt), true) = (sym_vt, chord) {
                             if let Some(udev) = state.udev.as_mut() {
                                 if pressed {
                                     tracing::info!(vt, "vt switch requested (ctrl+alt+f{vt})");
@@ -81,9 +82,9 @@ impl TheCore {
                                     if let Err(e) = udev.session.change_vt(vt) {
                                         tracing::warn!(error = %e, vt, "vt switch failed");
                                     }
-                                    state.pending_vt_release = true;
+                                    state.pending_vt_release = Some(vt);
                                 } else {
-                                    state.pending_vt_release = false;
+                                    state.pending_vt_release = None;
                                 }
                                 // Swallow press AND release: no client should see half a
                                 // chord for a key that moved the whole seat elsewhere.
