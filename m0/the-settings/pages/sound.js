@@ -168,7 +168,17 @@ function inputMeterRow() {
             } catch (e) {
                 return; // cancelled / stream gone
             }
-            if (!bytes || bytes.get_size() === 0) return; // EOF: source vanished
+            if (!bytes || bytes.get_size() === 0) {
+                // EOF: the source vanished (device unplugged / default moved in a
+                // way the stream didn't follow). Reset and retry while the row is
+                // still on screen, so the meter comes back with the device (bot).
+                stop();
+                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2000, () => {
+                    if (r.get_mapped()) start();
+                    return GLib.SOURCE_REMOVE;
+                });
+                return;
+            }
             const data = bytes.get_data();
             let peak = 0;
             // s16le: little-endian pairs; abs peak over the chunk.

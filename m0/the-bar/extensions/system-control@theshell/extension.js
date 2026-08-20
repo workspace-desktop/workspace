@@ -391,6 +391,8 @@ function buildVolume(ctx, life) {
                     row.set_visible(true);
                 } else if (dir === 'source') {
                     row.set_visible(false); // no microphone at all → no dead slider
+                    rev.set_reveal_child(false);
+                    rev.set_visible(false); // a lingering open flyout would orphan (bot)
                 }
                 spawn(ctx, life, ['pactl', getM, target], (ok2, out2) => {
                     if (ok2) {
@@ -978,7 +980,10 @@ function buildToggleGrid(ctx, life) {
             };
             for (const [m, r] of modeRows) {
                 ctx.connect(r.btn, 'clicked', () => {
-                    const ws = b._activeWs ?? 0;
+                    // Before the first sync there is no trustworthy workspace id —
+                    // a click would target ws 0 regardless of reality (bot review).
+                    if (b._activeWs === undefined) return;
+                    const ws = b._activeWs;
                     p.call('SetLayout', new GLib.Variant('(us)', [ws, m]),
                         Gio.DBusCallFlags.NONE, -1, null, (pp, res) => {
                             try { pp.call_finish(res); } catch (e2) {
@@ -1554,11 +1559,16 @@ export function enable(ctx) {
     life.closeThen = (fn) => {
         const { GLib } = ctx;
         let fired = false;
+        let closedId = 0;
         const done = () => {
             if (fired) return;
             fired = true;
+            if (closedId) {
+                pop.disconnect(closedId); // the fallback path must not leak a handler
+                closedId = 0;
+            }
             GLib.timeout_add(GLib.PRIORITY_DEFAULT, 90, () => {
-                fn();
+                if (life.alive()) fn(); // never fire into a disposed extension (bot)
                 return GLib.SOURCE_REMOVE;
             });
         };
@@ -1566,17 +1576,14 @@ export function enable(ctx) {
             done();
             return;
         }
-        const id = pop.connect('closed', () => {
-            pop.disconnect(id);
-            done();
-        });
+        closedId = pop.connect('closed', () => done());
         try {
             pop.popdown();
         } catch (e) {
             done();
         }
         GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
-            done();
+            if (life.alive()) done();
             return GLib.SOURCE_REMOVE;
         });
     };
