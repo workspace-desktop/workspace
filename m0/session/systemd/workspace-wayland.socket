@@ -1,0 +1,17 @@
+[Unit]
+Description=Workspace Wayland display socket
+Documentation=file:%h/.local/share/workspace/RUNNING-AS-A-SESSION.md
+
+[Socket]
+# systemd OWNS the wayland socket, so it outlives a compositor crash+restart:
+# the restarted compositor re-adopts this same fd and reconnect-capable clients
+# rejoin instead of being cut off. %t is $XDG_RUNTIME_DIR.
+ListenStream=%t/wayland-0
+SocketMode=0770
+# Never remove the socket file on stop — a compositor restart must find it.
+RemoveOnStop=no
+# Do not spawn a service instance per connection; the compositor accepts them.
+Accept=no
+
+[Install]
+WantedBy=sockets.target

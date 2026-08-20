@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Workspace (systemd)
+Comment=The Workspace desktop, managed by systemd (app survival across crashes)
+Exec=/usr/local/bin/workspace-systemd-session
+Type=Application
+DesktopNames=Workspace
+Keywords=workspace;tiling;wayland;

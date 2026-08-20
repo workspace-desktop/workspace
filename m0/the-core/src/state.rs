@@ -1735,13 +1735,7 @@ impl TheCore {
             return;
         }
 
-        let script = std::env::var_os("THESHELL_LAUNCHER").unwrap_or_else(|| {
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../the-launcher/run-launcher.sh"
-            )
-            .into()
-        });
+        let script = component_script("THESHELL_LAUNCHER", "the-launcher/run-launcher.sh");
         // Pre-flight the path so a missing / non-executable / bad `$THESHELL_LAUNCHER`
         // is logged with a clear message rather than only an opaque `spawn()` error.
         use std::os::unix::fs::PermissionsExt;
@@ -1794,9 +1788,7 @@ impl TheCore {
         if !self.grid_children.is_empty() {
             return; // already running (pre-warmed or open)
         }
-        let script = std::env::var_os("THESHELL_GRID").unwrap_or_else(|| {
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../the-grid/run-grid.sh").into()
-        });
+        let script = component_script("THESHELL_GRID", "the-grid/run-grid.sh");
         use std::os::unix::fs::PermissionsExt;
         match std::fs::metadata(&script) {
             Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {}
@@ -2070,9 +2062,7 @@ impl TheCore {
         }
         // A fresh lifecycle begins: the new prompt has not claimed the role yet.
         self.modal_claimed = false;
-        let script = std::env::var_os("THESHELL_PROMPT").unwrap_or_else(|| {
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../the-prompt/run-prompt.sh").into()
-        });
+        let script = component_script("THESHELL_PROMPT", "the-prompt/run-prompt.sh");
         use std::os::unix::fs::PermissionsExt;
         match std::fs::metadata(&script) {
             Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {}
@@ -2208,9 +2198,7 @@ impl TheCore {
             return;
         }
         self.last_shot_spawn = Some(std::time::Instant::now());
-        let script = std::env::var_os("THESHELL_SHOT").unwrap_or_else(|| {
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../the-shot/run-shot.sh").into()
-        });
+        let script = component_script("THESHELL_SHOT", "the-shot/run-shot.sh");
         use std::os::unix::fs::PermissionsExt;
         match std::fs::metadata(&script) {
             Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {}
@@ -2256,9 +2244,7 @@ impl TheCore {
     /// over that fd. No untrusted app can send those verbs. Headless — no Wayland surface —
     /// so it needs no `CORE_WAYLAND_DISPLAY`. Held in `portal_child` (killed on Drop).
     pub fn spawn_portal(&mut self) {
-        let script = std::env::var_os("THESHELL_PORTAL").unwrap_or_else(|| {
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../the-portal/run-portal.sh").into()
-        });
+        let script = component_script("THESHELL_PORTAL", "the-portal/run-portal.sh");
         use std::os::unix::fs::PermissionsExt;
         match std::fs::metadata(&script) {
             Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {}
@@ -2861,6 +2847,29 @@ pub fn layout_config() -> LayoutCfg {
     cfg
 }
 
+
+/// Resolve a shell component's launch script: an explicit per-component env
+/// override wins; else `$THESHELL_ROOT/<rel>` (the installed prefix — the fix
+/// for the pre-release audit's "five components vanish on install"); else the
+/// in-tree dev path baked at build time.
+fn component_script(env_var: &str, rel: &str) -> OsString {
+    if let Some(explicit) = std::env::var_os(env_var) {
+        if !explicit.is_empty() {
+            return explicit;
+        }
+    }
+    if let Some(root) = std::env::var_os("THESHELL_ROOT") {
+        if !root.is_empty() {
+            let mut p = std::path::PathBuf::from(root);
+            p.push(rel);
+            return p.into_os_string();
+        }
+    }
+    let mut p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    p.push("..");
+    p.push(rel);
+    p.into_os_string()
+}
 
 /// The wayland listening socket handed to us by a parent, if any — supporting
 /// two conventions:

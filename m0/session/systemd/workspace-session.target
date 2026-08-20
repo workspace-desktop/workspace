@@ -1,0 +1,9 @@
+[Unit]
+Description=Workspace graphical session
+Documentation=file:%h/.local/share/workspace/RUNNING-AS-A-SESSION.md
+BindsTo=graphical-session.target
+Before=graphical-session.target
+Wants=workspace-compositor.service
+After=workspace-compositor.service
+# Tear the whole session down together.
+Wants=workspace-bar.service workspace-wallpaper.service workspace-notifications.service

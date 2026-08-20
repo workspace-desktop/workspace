@@ -309,6 +309,27 @@ fn shq(s: &str) -> String {
 /// `LD_PRELOAD` (the supervisor exports it session-wide for the shell's GTK
 /// chrome; a GTK3/Qt app crashes under it). Fire-and-forget via `sh -c` so
 /// quoted Exec arguments keep their freedesktop semantics.
+/// Whether launched apps should be placed in a transient app.slice scope so
+/// they outlive a compositor restart. True only when the session marked us as
+/// systemd-managed AND `systemd-run` is on PATH (so the fallback stays clean on
+/// non-systemd or nested sessions).
+fn launch_into_app_slice() -> bool {
+    if std::env::var_os("THESHELL_APP_SLICE").is_none() {
+        return false;
+    }
+    // Cheap PATH probe, cached.
+    use std::sync::OnceLock;
+    static HAVE: OnceLock<bool> = OnceLock::new();
+    *HAVE.get_or_init(|| {
+        std::env::var_os("PATH")
+            .map(|paths| {
+                std::env::split_paths(&paths)
+                    .any(|p| p.join("systemd-run").is_file())
+            })
+            .unwrap_or(false)
+    })
+}
+
 pub fn launch(entry: &AppEntry, socket: &std::ffi::OsStr) {
     // Field codes per the Desktop Entry spec: file/URL codes empty (we launch
     // bare), but %i/%c/%k EXPAND — entries like `Exec=app -qwindowtitle %c`
@@ -344,8 +365,32 @@ pub fn launch(entry: &AppEntry, socket: &std::ffi::OsStr) {
         .filter(|p| !p.is_empty() && !p.contains("libgtk4-layer-shell"))
         .collect::<Vec<_>>()
         .join(":");
-    let mut cmd = std::process::Command::new("/bin/sh");
-    cmd.arg("-c").arg(&exec);
+    // APP SURVIVAL: under a systemd session the compositor runs in its own
+    // control-group, and systemd SIGKILLs that whole group when the service
+    // stops/restarts — which would take every app we launched down with a
+    // compositor crash. Launch into a transient scope under app.slice instead
+    // (via systemd-run) so apps live OUTSIDE the compositor's cgroup and a
+    // crash+restart leaves them running. Falls back to a plain `sh -c` when
+    // not under systemd (the dev-supervisor / nested path).
+    let mut cmd = if launch_into_app_slice() {
+        let mut c = std::process::Command::new("systemd-run");
+        c.args([
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            "--slice=app.slice",
+            "--",
+            "/bin/sh",
+            "-c",
+        ]);
+        c.arg(&exec);
+        c
+    } else {
+        let mut c = std::process::Command::new("/bin/sh");
+        c.arg("-c").arg(&exec);
+        c
+    };
     cmd.env("WAYLAND_DISPLAY", socket);
     if preload.is_empty() {
         cmd.env_remove("LD_PRELOAD");

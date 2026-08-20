@@ -1,0 +1,31 @@
+[Unit]
+Description=Workspace compositor (the-core)
+Documentation=file:%h/.local/share/workspace/RUNNING-AS-A-SESSION.md
+# The socket must exist first; systemd passes its fd via socket activation.
+Requires=workspace-wayland.socket
+After=workspace-wayland.socket
+PartOf=workspace-session.target
+
+[Service]
+Type=exec
+# Pass workspace-wayland.socket's fd to the-core (LISTEN_FDS); names differ so
+# this must be explicit. the-core adopts it; WAYLAND_DISPLAY names it for clients.
+Sockets=workspace-wayland.socket
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=THESHELL_BACKEND=tty
+# Tell the compositor to launch apps into app.slice so they survive a restart.
+Environment=THESHELL_APP_SLICE=1
+ExecStart=%h/.local/lib/workspace/the-core --tty
+# "Exit Workspace" exits 42 (the quit contract) — a clean stop, not a crash.
+SuccessExitStatus=42
+# Any OTHER exit is a crash: restart, and the compositor re-adopts the socket.
+Restart=on-failure
+RestartSec=200ms
+StartLimitIntervalSec=30
+StartLimitBurst=5
+# On a crash exit, drop a breadcrumb the shell reads to show the recovery notice.
+ExecStopPost=%h/.local/lib/workspace/crash-marker.sh
+OOMScoreAdjust=-600
+
+[Install]
+WantedBy=workspace-session.target
