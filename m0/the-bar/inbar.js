@@ -16,6 +16,8 @@
 // if one ever needs it.
 
 import Gtk from 'gi://Gtk?version=4.0';
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
 import Gdk from 'gi://Gdk?version=4.0';
 
 import {
@@ -107,6 +109,71 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
     // (click-outside closes) + unparent on close so repeated opens don't leak parented
     // popovers — the same pattern as the popup editor's palette. Parented to the OVERLAY,
     // never to a widget an edit might unmount from under it.
+    // Detected task manager: first hit from GUI monitors, then terminal ones
+    // (spawned inside the user's terminal? no — launched via their .desktop when
+    // GUI, else in the default terminal is out of scope: TUI ones run headless
+    // nowhere, so only offer them when a GUI one is absent and a terminal
+    // emulator can host: keep it simple — GUI first, else flatpak-style ids,
+    // else btop/htop/top inside foot/gnome-terminal if present).
+    const TASK_MANAGERS = [
+        { bin: 'missioncenter', label: 'Mission Center', desktop: 'io.missioncenter.MissionCenter' },
+        { bin: 'resources', label: 'Resources', desktop: 'net.nokyan.Resources' },
+        { bin: 'gnome-system-monitor', label: 'System Monitor', desktop: 'org.gnome.SystemMonitor' },
+        { bin: 'plasma-systemmonitor', label: 'System Monitor', desktop: 'org.kde.plasma-systemmonitor' },
+        { bin: 'btop', label: 'btop', terminal: true },
+        { bin: 'htop', label: 'htop', terminal: true },
+        { bin: 'top', label: 'top', terminal: true },
+    ];
+    let _tm; // cached detection: { label, launch }
+    function taskManager() {
+        if (_tm !== undefined) return _tm;
+        _tm = null;
+        const has = (bin) => GLib.find_program_in_path(bin) !== null;
+        for (const t of TASK_MANAGERS) {
+            if (!has(t.bin)) continue;
+            if (t.terminal) {
+                const term = ['foot', 'kgx', 'gnome-terminal', 'konsole', 'xterm'].find(has);
+                if (!term) continue;
+                _tm = { label: `Open ${t.label}`, argv: [term, '-e', t.bin] };
+            } else {
+                _tm = { label: `Open ${t.label}`, argv: [t.bin] };
+            }
+            break;
+        }
+        return _tm;
+    }
+    function appendSystemEntries(list, close) {
+        list.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL }));
+        const spawnDetached = (argv) => {
+            try {
+                const launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE);
+                launcher.spawnv(['setsid', ...argv]);
+            } catch (e) {
+                logError(e, 'bar: system menu spawn failed');
+            }
+        };
+        const settingsBtn = new Gtk.Button({ label: 'Workspace Settings…' });
+        settingsBtn.connect('clicked', () => {
+            close();
+            const root = GLib.getenv('THESHELL_ROOT');
+            const selfDir = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
+            const script = root
+                ? GLib.build_filenamev([root, 'the-settings', 'run-settings.sh'])
+                : GLib.build_filenamev([selfDir, '..', 'the-settings', 'run-settings.sh']);
+            spawnDetached([script]);
+        });
+        list.append(settingsBtn);
+        const tm = taskManager();
+        if (tm) {
+            const tmBtn = new Gtk.Button({ label: tm.label });
+            tmBtn.connect('clicked', () => {
+                close();
+                spawnDetached(tm.argv);
+            });
+            list.append(tmBtn);
+        }
+    }
+
     function transientPopover(x, y) {
         const pop = new Gtk.Popover();
         pop.add_css_class('theshell-menu');
@@ -248,6 +315,7 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
             close();
         });
         box.append(rm);
+        appendSystemEntries(box, close);
         return true;
     }
 

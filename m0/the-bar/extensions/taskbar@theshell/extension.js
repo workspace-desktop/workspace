@@ -75,12 +75,13 @@ export function enable(ctx) {
     // Dock-wide layout settings. `reverse` flips flow along the bar's axis: bottom-up
     // on a vertical bar, right-to-left on a horizontal one. NOTE: dataDir is per
     // extension, not per bar — two taskbars on different bars share the flag.
-    let settings = { reverse: false, indicators: normalizeIndicators(ctx.settings?.indicators) };
+    let settings = { reverse: false, group: false, indicators: normalizeIndicators(ctx.settings?.indicators) };
     try {
         const [ok, bytes] = GLib.file_get_contents(settingsPath);
         const parsed = ok ? JSON.parse(new TextDecoder().decode(bytes)) : null;
         settings = {
             reverse: parsed?.reverse === true,
+            group: parsed?.group === true,
             indicators: normalizeIndicators(parsed?.indicators ?? ctx.settings?.indicators),
         };
     } catch (e) {
@@ -122,10 +123,11 @@ export function enable(ctx) {
                     const parsed = ok ? JSON.parse(new TextDecoder().decode(bytes)) : null;
                     settings = {
                         reverse: parsed?.reverse === true,
+                        group: parsed?.group === true,
                         indicators: normalizeIndicators(parsed?.indicators ?? ctx.settings?.indicators),
                     };
                 } catch (e) {
-                    settings = { reverse: false, indicators: normalizeIndicators(ctx.settings?.indicators) };
+                    settings = { reverse: false, group: false, indicators: normalizeIndicators(ctx.settings?.indicators) };
                 }
                 render();
                 return GLib.SOURCE_REMOVE;
@@ -194,7 +196,20 @@ export function enable(ctx) {
         const shown = dockActive()
             ? wins.filter((w) => !pinnedIds.has(idKey(w.app_id)))
             : wins;
-        rendered = settings.reverse ? [...shown].reverse() : shown;
+        let entries;
+        if (settings.group) {
+            const byApp = new Map();
+            for (const w of shown) {
+                const k = idKey(w.app_id) || `win:${w.id}`;
+                if (!byApp.has(k)) byApp.set(k, { ...w, wins: [] });
+                byApp.get(k).wins.push(w);
+                if (w.focused) byApp.get(k).focused = true;
+            }
+            entries = [...byApp.values()];
+        } else {
+            entries = shown.map((w) => ({ ...w, wins: [w] }));
+        }
+        rendered = settings.reverse ? [...entries].reverse() : entries;
         for (const w of rendered) {
             const btn = new Gtk.Button();
             btn.add_css_class('flat');
@@ -214,18 +229,28 @@ export function enable(ctx) {
             overlay.add_overlay(makeIndicator({ Gtk, GLib }, () => ({
                 running: true,
                 focused: w.focused,
-                count: 1,
+                count: w.wins.length,
                 position: settings.indicators.position,
                 styleFocused: settings.indicators.focused,
                 styleRunning: settings.indicators.running,
             })));
             btn.set_child(overlay);
-            btn.set_tooltip_text(w.title || w.app_id || `window ${w.id}`);
-            btn.connect('clicked', () =>
-                proxy.ActivateRemote(w.id, 0, (_r, err) => {
-                    if (err) ctx.logError(err, 'taskbar: Activate failed');
-                })
+            btn.set_tooltip_text(
+                w.wins.length > 1
+                    ? w.wins.map((x) => x.title || x.app_id).join('\n')
+                    : w.title || w.app_id || `window ${w.id}`
             );
+            btn.connect('clicked', () => {
+                // Grouped: focus the group; repeat clicks cycle its windows.
+                let target = w.wins[0];
+                if (w.wins.length > 1 && w.focused) {
+                    const cur = w.wins.findIndex((x) => x.focused);
+                    target = w.wins[(cur + 1) % w.wins.length];
+                }
+                proxy.ActivateRemote(target.id, 0, (_r, err) => {
+                    if (err) ctx.logError(err, 'taskbar: Activate failed');
+                });
+            });
             box.append(btn);
         }
     };
@@ -348,12 +373,20 @@ export function enable(ctx) {
             render();
         },
     });
+    const groupEntry = () => ({
+        label: settings.group ? 'Group windows: on' : 'Group windows: off',
+        activate: () => {
+            settings.group = !settings.group;
+            writeSettings();
+            render();
+        },
+    });
 
     return {
         widget: box,
         contextMenu: (x, y) => {
             const w = windowAt(typeof x === 'number' ? x : -1, typeof y === 'number' ? y : -1);
-            if (!w) return [directionEntry(), ...indicatorEntries()];
+            if (!w) return [directionEntry(), groupEntry(), ...indicatorEntries()];
             const entries = [];
             if (w.app_id && ctx.extensionEnabled && ctx.extensionEnabled(PINS_UUID)) {
                 // Human name over raw reverse-DNS app_id where a .desktop provides one.
@@ -361,14 +394,34 @@ export function enable(ctx) {
                 const name = (info && info.get_display_name()) || w.app_id;
                 entries.push({ label: `Pin ${name}`, activate: () => pinApp(w.app_id) });
             }
+            if (w.app_id) {
+                const info = Gio.DesktopAppInfo.new(`${w.app_id}.desktop`);
+                if (info) {
+                    entries.push({
+                        label: 'New Window',
+                        activate: () => {
+                            try { info.launch([], null); } catch (e) {
+                                ctx.logError(e, 'taskbar: New Window failed');
+                            }
+                        },
+                    });
+                }
+            }
+            const group = w.wins && w.wins.length > 1 ? w.wins : [w];
             entries.push({
-                label: `Close “${(w.title || w.app_id || 'window').slice(0, 28)}”`,
-                activate: () =>
-                    proxy.CloseRemote(w.id, (_r, err) => {
-                        if (err) ctx.logError(err, 'taskbar: Close failed');
-                    }),
+                label: group.length > 1
+                    ? `Quit ${w.app_id || 'app'} (${group.length} windows)`
+                    : `Close “${(w.title || w.app_id || 'window').slice(0, 28)}”`,
+                activate: () => {
+                    for (const g of group) {
+                        proxy.CloseRemote(g.id, (_r, err) => {
+                            if (err) ctx.logError(err, 'taskbar: Close failed');
+                        });
+                    }
+                },
             });
             entries.push(directionEntry());
+            entries.push(groupEntry());
             entries.push(...indicatorEntries());
             return entries;
         },

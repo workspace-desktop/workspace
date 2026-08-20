@@ -191,9 +191,10 @@ export function enable(ctx) {
                         const get = (k) => w[k]?.deepUnpack?.() ?? w[k];
                         const app = idKey(get('app_id'));
                         if (!app) continue;
-                        const cur = map.get(app) || { count: 0, focused: false, ids: [] };
+                        const cur = map.get(app) || { count: 0, focused: false, ids: [], titles: [] };
                         cur.count += 1;
                         cur.ids.push(get('id'));
+                        cur.titles.push(get('title') || '');
                         if (get('focused') === true) cur.focused = true;
                         map.set(app, cur);
                     }
@@ -273,6 +274,53 @@ export function enable(ctx) {
                 }
                 launch(p);
             });
+            if (appKey) {
+                const hover = new Gtk.EventControllerMotion();
+                let hoverTimer = 0;
+                hover.connect('enter', () => {
+                    if (hoverTimer) GLib.source_remove(hoverTimer);
+                    hoverTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 350, () => {
+                        hoverTimer = 0;
+                        const st2 = runningByApp.get(appKey);
+                        if (!st2 || !st2.ids.length) return GLib.SOURCE_REMOVE;
+                        const pop = new Gtk.Popover({ autohide: false, has_arrow: true });
+                        pop.add_css_class('theshell-menu');
+                        const vbox = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
+                        for (const [wi, id] of st2.ids.entries()) {
+                            const title = (st2.titles && st2.titles[wi]) || `${nameOf(p)} — window ${wi + 1}`;
+                            const rowB = new Gtk.Button({ label: title.slice(0, 48) });
+                            rowB.add_css_class('flat');
+                            rowB.connect('clicked', () => {
+                                pop.popdown();
+                                Gio.DBus.session.call('org.theshell.Core', '/org/theshell/Windows',
+                                    'org.theshell.Windows1', 'Activate',
+                                    new GLib.Variant('(uu)', [id, 0]), null,
+                                    Gio.DBusCallFlags.NONE, -1, null, (c, r) => {
+                                        try { c.call_finish(r); } catch (e) { /* gone */ }
+                                    });
+                            });
+                            vbox.append(rowB);
+                        }
+                        pop.set_child(vbox);
+                        pop.set_parent(btn);
+                        pop.connect('closed', () => pop.unparent());
+                        pop.popup();
+                        btn._hoverPop = pop;
+                        return GLib.SOURCE_REMOVE;
+                    });
+                });
+                hover.connect('leave', () => {
+                    if (hoverTimer) {
+                        GLib.source_remove(hoverTimer);
+                        hoverTimer = 0;
+                    }
+                    if (btn._hoverPop) {
+                        btn._hoverPop.popdown();
+                        btn._hoverPop = null;
+                    }
+                });
+                btn.add_controller(hover);
+            }
             const mid = new Gtk.GestureClick({ button: 2 });
             mid.connect('released', () => launch(p)); // middle-click: NEW instance
             btn.add_controller(mid);
@@ -407,18 +455,52 @@ export function enable(ctx) {
         contextMenu: (x, y) => {
             const p = pinAt(typeof x === 'number' ? x : -1, typeof y === 'number' ? y : -1);
             if (p) {
-                return [
-                    { label: `Open ${nameOf(p)}`, activate: () => launch(p) },
-                    {
-                        label: `Unpin ${nameOf(p)}`,
-                        activate: () => {
-                            pins = pins.filter((q) => q !== p);
-                            writePins();
-                            render();
-                        },
-                    },
-                    directionEntry(),
+                const entries = [
+                    { label: 'New Window', activate: () => launch(p) },
                 ];
+                const st = p.kind === 'app' ? runningByApp.get(idKey(p.app)) : null;
+                if (st && st.ids.length) {
+                    entries.push({
+                        label: `Quit ${nameOf(p)}`,
+                        activate: () => {
+                            for (const id of st.ids) {
+                                Gio.DBus.session.call('org.theshell.Core', '/org/theshell/Windows',
+                                    'org.theshell.Windows1', 'Close',
+                                    new GLib.Variant('(u)', [id]), null,
+                                    Gio.DBusCallFlags.NONE, -1, null, (c, r) => {
+                                        try { c.call_finish(r); } catch (e) { /* gone already */ }
+                                    });
+                            }
+                        },
+                    });
+                }
+                if (p.kind === 'app') {
+                    entries.push({
+                        label: 'App Info…',
+                        activate: () => {
+                            try {
+                                const root = GLib.getenv('THESHELL_ROOT');
+                                const script = root
+                                    ? GLib.build_filenamev([root, 'the-settings', 'run-settings.sh'])
+                                    : null;
+                                if (script) {
+                                    const l = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE);
+                                    l.spawnv(['setsid', script, 'apps']);
+                                }
+                            } catch (e) { ctx.logError(e, 'pinned-dock: app info'); }
+                        },
+                    });
+                }
+                entries.push({
+                    label: `Unpin ${nameOf(p)}`,
+                    activate: () => {
+                        pins = pins.filter((q) => q !== p);
+                        writePins();
+                        render();
+                    },
+                });
+                entries.push(directionEntry());
+                return entries;
             }
             return [{ label: 'Pin a file…', activate: () => pickFile() }, directionEntry()];
         },
