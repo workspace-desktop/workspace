@@ -59,24 +59,55 @@ function initControl() {
         return false;
     }
 }
+// Tear down the control channel after a fault. The fd is inherited from the Core
+// (single fd, not reconnectable), so the streams are simply closed and nulled;
+// the next capture then reports "no control channel" and hides cleanly instead
+// of reading a stale, desynced reply off a reused stream.
+function poisonControl() {
+    try { controlConn?.close(null); } catch (e) { /* already gone */ }
+    controlConn = null;
+    controlOut = null;
+    controlIn = null;
+}
+
 // One request → one reply. Captures are strictly sequential (user acts, waits), so a
 // single outstanding request is fine. cb(path, null) on OK, cb(null, message) on error.
 function controlRequest(line, cb) {
     if (!controlOut) return cb(null, 'no control channel');
+    // Fire the callback EXACTLY ONCE, and cap the wait: without a deadline, a
+    // Core that never replies (wedged serve thread, dropped reply) leaves the
+    // capture caller's `hide()` unreached, so the invisible fullscreen ghost
+    // overlay keeps blocking ALL input with no recovery (resilience audit).
+    let done = false;
+    const cancel = new Gio.Cancellable();
+    let timeoutId = 0;
+    const finish = (path, err) => {
+        if (done) return;
+        done = true;
+        if (timeoutId) { GLib.source_remove(timeoutId); timeoutId = 0; }
+        cb(path, err);
+    };
+    timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 10, () => {
+        timeoutId = 0;
+        cancel.cancel();
+        poisonControl(); // prevent a late reply from desyncing the next request
+        finish(null, 'control request timed out');
+        return GLib.SOURCE_REMOVE;
+    });
     try {
         controlOut.write_all(new TextEncoder().encode(`${line}\n`), null);
-        controlIn.read_line_async(GLib.PRIORITY_DEFAULT, null, (stream, res) => {
+        controlIn.read_line_async(GLib.PRIORITY_DEFAULT, cancel, (stream, res) => {
             try {
                 const [reply] = stream.read_line_finish_utf8(res);
-                if (reply === null) return cb(null, 'control channel closed');
-                if (reply.startsWith('OK ')) return cb(reply.slice(3), null);
-                return cb(null, reply.startsWith('ERR ') ? reply.slice(4) : reply);
+                if (reply === null) return finish(null, 'control channel closed');
+                if (reply.startsWith('OK ')) return finish(reply.slice(3), null);
+                return finish(null, reply.startsWith('ERR ') ? reply.slice(4) : reply);
             } catch (e) {
-                cb(null, e.message);
+                finish(null, e.message);
             }
         });
     } catch (e) {
-        cb(null, e.message);
+        finish(null, e.message);
     }
 }
 
