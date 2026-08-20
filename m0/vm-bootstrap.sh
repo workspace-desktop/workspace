@@ -52,7 +52,7 @@ fi
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/workspace-target}"
 echo "[bootstrap] building the-core into $CARGO_TARGET_DIR (a few minutes the first time)…"
 # --locked: build against the committed Cargo.lock, don't silently update deps.
-( cd "$HERE/the-core" && cargo build --locked )
+( cd "$HERE/the-core" && cargo build --release --locked )
 
 BIN="$CARGO_TARGET_DIR/debug/the-core"
 echo

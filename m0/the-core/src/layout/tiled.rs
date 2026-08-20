@@ -46,7 +46,11 @@ static GAP_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(
 /// Set the tile gutter width (config `layout.gap`, px). Applied by
 /// [`TheCore::with_layout`](crate::state) before every layout pass.
 pub fn set_gap(px: i32) {
-    GAP_PX.store(px.clamp(0, 128), std::sync::atomic::Ordering::Relaxed);
+    // Rounded UP to even: the layout splits the gap half-and-half between
+    // neighbors, so an odd width would round down twice (5 -> 4, 1 -> 0)
+    // while gutter hit-testing still used the requested width.
+    let even = ((px.clamp(0, 128) + 1) / 2) * 2;
+    GAP_PX.store(even, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The current tile gutter width.

@@ -23,7 +23,15 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # Locate the built binary. Honor an explicit override, then CARGO_TARGET_DIR (set when
 # building a host-mounted shared folder into a VM-local target dir; see vm-bootstrap.sh),
 # else the in-tree default. `cargo build --release` below already respects CARGO_TARGET_DIR.
-CORE_BIN="${THESHELL_CORE_BIN:-${CARGO_TARGET_DIR:-$HERE/the-core/target}/release/the-core}"
+CORE_BIN="${THESHELL_CORE_BIN:-}"
+if [ -z "$CORE_BIN" ]; then
+    _tdir="${CARGO_TARGET_DIR:-$HERE/the-core/target}"
+    # Release preferred (debug builds turn smithay debug_asserts into
+    # session-killing panics on client input); debug kept as a fallback for
+    # bootstrap flows that only built debug.
+    if [ -x "$_tdir/release/the-core" ]; then CORE_BIN="$_tdir/release/the-core"
+    else CORE_BIN="$_tdir/debug/the-core"; fi
+fi
 
 # A component that dies within MIN_UPTIME seconds counts as a "fast crash"; after
 # MAX_FAST_CRASHES consecutive fast crashes we stop respawning it (no 1Hz spin loop).
@@ -45,6 +53,8 @@ fi
     # CARGO_TARGET_DIR doesn't survive into a later login session's environment.
     if [ -x "${HOME:-/root}/.cache/workspace-target/release/the-core" ]; then
         CORE_BIN="$HOME/.cache/workspace-target/release/the-core"
+    elif [ -x "${HOME:-/root}/.cache/workspace-target/debug/the-core" ]; then
+        CORE_BIN="$HOME/.cache/workspace-target/debug/the-core"
     fi
 }
 [ -x "$CORE_BIN" ] || { echo "[supervisor] missing/!executable: $CORE_BIN"; exit 1; }

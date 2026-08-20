@@ -157,7 +157,10 @@ export function loadConfig(selfDir) {
         return builtinFallback();
     }
     tracing(`[config] loaded ${bars.length} bar(s) from ${path}`);
-    return { version, bars };
+    // `shell` rides along for consumers like applyAccent — dropping it here
+    // silently disabled the accent everywhere (Sol review).
+    const shell = raw.shell && typeof raw.shell === 'object' ? raw.shell : undefined;
+    return { version, bars, shell };
 }
 
 function tracing(msg) {

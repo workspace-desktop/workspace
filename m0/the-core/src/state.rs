@@ -600,7 +600,7 @@ impl TheCore {
             serde_json::to_string(&workspace_policy).unwrap_or_default(),
         );
         let workspaces = (0..initial_count)
-            .map(|_| Workspace::new_mixed())
+            .map(|_| Workspace::new_of(layout_config().new_workspaces))
             .collect();
 
         // Start the Shell Bus and bridge it onto this calloop loop. Bus method

@@ -191,11 +191,14 @@ export function enable(ctx) {
                         const get = (k) => w[k]?.deepUnpack?.() ?? w[k];
                         const app = idKey(get('app_id'));
                         if (!app) continue;
-                        const cur = map.get(app) || { count: 0, focused: false, ids: [], titles: [] };
+                        const cur = map.get(app) || { count: 0, focused: false, ids: [], titles: [], focusedId: 0 };
                         cur.count += 1;
                         cur.ids.push(get('id'));
                         cur.titles.push(get('title') || '');
-                        if (get('focused') === true) cur.focused = true;
+                        if (get('focused') === true) {
+                            cur.focused = true;
+                            cur.focusedId = get('id');
+                        }
                         map.set(app, cur);
                     }
                     runningByApp = map;
@@ -249,11 +252,12 @@ export function enable(ctx) {
             btn.connect('clicked', () => {
                 const st = appKey ? runningByApp.get(appKey) : null;
                 if (st && st.ids.length) {
-                    // Focus the app; if it is already focused, cycle its windows.
+                    // Focus the app; if it is already focused, cycle its
+                    // windows — cursor derived from the FOCUSED id, which
+                    // survives runningByApp refreshes (Sol review).
                     const next = st.focused && st.ids.length > 1
-                        ? st.ids[(st.ids.indexOf(st.lastActivated ?? st.ids[0]) + 1) % st.ids.length]
+                        ? st.ids[(st.ids.indexOf(st.focusedId) + 1) % st.ids.length]
                         : st.ids[0];
-                    st.lastActivated = next;
                     Gio.DBus.session.call(
                         'org.theshell.Core',
                         '/org/theshell/Windows',

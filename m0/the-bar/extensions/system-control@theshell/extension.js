@@ -840,18 +840,24 @@ function buildToggleGrid(ctx, life) {
             // its pill sits in — append after the CURRENT row completes.
             revealer._afterRow = row;
             revealers.push(revealer);
+            // Async pills (Bluetooth/Power probes) land AFTER finalize() ran;
+            // their revealers must be inserted on the spot or their chevrons
+            // toggle unparented panels (Sol review).
+            if (finalized) insertRevealer(revealer);
         }
     };
+    const insertRevealer = (r) => {
+        const after = r._afterRow;
+        delete r._afterRow;
+        if (!after) return;
+        if (col.insert_child_after) col.insert_child_after(r, after);
+        else col.append(r);
+    };
+    let finalized = false;
     // Re-home the revealers under their rows once building is done.
     const finalize = () => {
-        for (const r of revealers) {
-            const after = r._afterRow;
-            delete r._afterRow;
-            // Insert right after the row widget inside `col`.
-            r.unparent?.();
-            col.insert_child_after?.(r, after);
-            if (!col.insert_child_after) col.append(r);
-        }
+        finalized = true;
+        for (const r of revealers) insertRevealer(r);
     };
     const closeOthers = (except) => {
         for (const r of revealers) {
@@ -995,13 +1001,17 @@ function buildToggleGrid(ctx, life) {
                 const [name, type, device] = line.split(':');
                 return { name, type: type || '', device: device || '' };
             }).filter((c) => c.type && !c.type.includes('loopback'));
-            active = rows[0] || null;
+            // Keep the LAST known connection when nothing is active, so the
+            // toggle can turn networking back ON (Sol review: nulling it made
+            // the pill one-way).
+            const nowActive = rows[0] || null;
+            if (nowActive) active = nowActive;
             syncing = true;
-            b.set_active(!!active);
+            b.set_active(!!nowActive);
             syncing = false;
             b.set_sensitive(true);
-            const wifi = active && active.type.includes('wireless');
-            l.set_label(active ? (wifi ? 'Wi-Fi' : 'Wired') : 'Network');
+            const wifi = nowActive && nowActive.type.includes('wireless');
+            l.set_label(nowActive ? (wifi ? 'Wi-Fi' : 'Wired') : 'Network');
             syncChecked?.();
             // Detail: every known connection, tap to switch; then Settings.
             spawn(ctx, life, ['env', 'LC_ALL=C', 'nmcli', '-t', '-f', 'NAME,TYPE', 'connection', 'show'], (ok2, out2) => {
@@ -1021,7 +1031,7 @@ function buildToggleGrid(ctx, life) {
                         pixel_size: 14,
                     }));
                     hb.append(new Gtk.Label({ label: name, xalign: 0, hexpand: true, ellipsize: 3 }));
-                    if (active && name === active.name) {
+                    if (nowActive && name === nowActive.name) {
                         hb.append(new Gtk.Image({ icon_name: 'object-select-symbolic', pixel_size: 14 }));
                     }
                     rowBtn.set_child(hb);
