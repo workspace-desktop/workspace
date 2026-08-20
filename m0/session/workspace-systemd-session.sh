@@ -58,8 +58,20 @@ cleanup_units() {
     # Explicitly, not only via PartOf: a FAILED target start never propagates
     # stop to units that already started.
     systemctl --user stop workspace-wayland.socket workspace-compositor.service 2>/dev/null || true
+    # RemoveOnStop=no keeps the FILESYSTEM node after the unit stops (by design,
+    # for compositor restarts). On the way OUT of the session, remove it — but
+    # only while no compositor holds it, so a teardown race can't unlink a live
+    # display (bot review).
+    if ! systemctl --user is-active --quiet workspace-compositor.service 2>/dev/null; then
+        rm -f "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/wayland-0" 2>/dev/null || true
+    fi
 }
-trap 'cleanup_units; exit 0' EXIT INT TERM
+# EXIT preserves the real status (a plain 'exit 0' in the trap converted the
+# failed-start exit 1 into success, so GDM believed a dead session started —
+# bot review). INT/TERM is the display manager's deliberate teardown: exit 0,
+# which then flows through the EXIT trap's cleanup with rc=0.
+trap 'rc=$?; cleanup_units; exit $rc' EXIT
+trap 'exit 0' INT TERM
 
 # Bring the session scaffolding up (socket, autostart target).
 systemctl --user start workspace-session.target || {
