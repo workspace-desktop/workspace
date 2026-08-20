@@ -2707,10 +2707,11 @@ impl Drop for TheCore {
 /// a frame into a single [`WinitEvent::Redraw`](crate::winit).
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
-/// How long a VT-chord key's pending release stays armed: long enough to span
-/// any real chord, short enough that a release lost to another VT cannot
-/// shadow a much later tap of the same key.
-pub const VT_PENDING_TTL: Duration = Duration::from_secs(5);
+/// Map-hygiene age for pending VT-chord entries. This NEVER gates release
+/// swallowing (a held key owns its entry for as long as it takes); it only
+/// bounds the map against entries whose key never speaks again, and only
+/// once the map exceeds any plausible live set (see input.rs).
+pub const VT_PENDING_TTL: Duration = Duration::from_secs(60);
 
 /// Per-client data. Smithay requires the compositor's per-client state to be
 /// reachable via [`ClientData`].

@@ -83,13 +83,15 @@ impl TheCore {
                         //    release happened on another VT) and are ignored.
                         // Another keyboard's identical F key has a different
                         // device id and is untouched. No lifecycle hooks needed.
-                        if let Some(at) = state.pending_vt_release.get(&phys_key).copied() {
-                            let fresh = at.elapsed() <= crate::state::VT_PENDING_TTL;
+                        if state.pending_vt_release.contains_key(&phys_key) {
                             if !pressed {
+                                // A pending release is swallowed however old: the
+                                // key was HELD this whole time (long chords, slow
+                                // VT round trips) and its down never reached any
+                                // client. Age never expires ownership of a key
+                                // that eventually speaks (bot review round 7).
                                 state.pending_vt_release.remove(&phys_key);
-                                if fresh {
-                                    return FilterResult::Intercept(());
-                                }
+                                return FilterResult::Intercept(());
                             } else {
                                 let chord_press = (keysyms::KEY_XF86Switch_VT_1
                                     ..=keysyms::KEY_XF86Switch_VT_12)
@@ -101,7 +103,10 @@ impl TheCore {
                                 }
                             }
                         }
-                        // Lazy expiry so lost releases can't accumulate entries.
+                        // The TTL is PURE map hygiene: entries whose key never
+                        // speaks again (release consumed by another VT, device
+                        // unplugged mid-chord) are pruned only when the map grows
+                        // past any plausible live set. It never gates swallowing.
                         if state.pending_vt_release.len() > 32 {
                             state
                                 .pending_vt_release
