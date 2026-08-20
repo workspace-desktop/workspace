@@ -10,7 +10,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 import {
-    page, group, row, comboRow, dim, readFile, readConfig, writeConfigPatch, ROOT,
+    page, group, row, comboRow, switchRow, dim, readFile, readConfig, writeConfigPatch, ROOT,
 } from '../lib/widgets.js';
 
 const THEME_TARGET =
@@ -230,9 +230,10 @@ function build(ctx) {
         return w && typeof w === 'object' ? w : {};
     };
     const patchWp = (patch) => {
-        if (!writeConfigPatch({ wallpaper: { ...wp(), ...patch } }))
-            ctx.oops('Writing config.json failed — check permissions/disk.');
+        const ok = writeConfigPatch({ wallpaper: { ...wp(), ...patch } });
+        if (!ok) ctx.oops('Writing config.json failed — check permissions/disk.');
         syncPreview();
+        return ok;
     };
 
     const preview = new Gtk.Picture({ content_fit: Gtk.ContentFit.COVER });
@@ -414,6 +415,39 @@ function build(ctx) {
     wg._card.append(wallFlow);
     box.append(wg);
 
+    // --- Desktop icons ---
+    // wallpaper.desktop = { icons, stacks }. Stacks depend on icons: the switch
+    // greys out rather than hiding, and the STORED stacks value survives an
+    // icons off/on cycle (the daemon's resolver ignores stacks without icons),
+    // so toggling icons back restores the user's stacks choice.
+    const desk = () => {
+        const d = wp().desktop;
+        return d && typeof d === 'object' ? d : {};
+    };
+    const patchDesktop = (patch) => patchWp({ desktop: { ...desk(), ...patch } });
+    // Revert a switch to its persisted value without re-triggering onToggle.
+    let reverting = false;
+    const revert = (sw, value) => {
+        reverting = true;
+        sw.set_active(value);
+        reverting = false;
+    };
+    const stacksR = switchRow('Use Stacks', 'macOS-style: group loose files into stacks by kind',
+        desk().stacks === true, (on, sw) => {
+            if (reverting) return;
+            if (!patchDesktop({ stacks: on })) revert(sw, desk().stacks === true);
+        });
+    const iconsR = switchRow('Show desktop icons', 'The contents of ~/Desktop, on the wallpaper',
+        desk().icons === true, (on, sw) => {
+            if (reverting) return;
+            // Only follow through on a LANDED write — a failed one is reverted
+            // so the switch never shows an unpersisted state.
+            if (patchDesktop({ icons: on })) stacksR._switch.set_sensitive(on);
+            else revert(sw, desk().icons === true);
+        });
+    stacksR._switch.set_sensitive(desk().icons === true);
+    box.append(group('Desktop', [iconsR, stacksR]));
+
     box.append(dim('Per-monitor and per-workspace wallpapers are supported in config.json (see CONFIG.md); UI for them is planned.'));
     return widget;
 }
@@ -423,11 +457,12 @@ export default {
     title: 'Appearance',
     icon: 'applications-graphics-symbolic',
     group: 'Display & Shell',
-    keywords: ['theme', 'style', 'wallpaper', 'background', 'color', 'dark', 'css'],
+    keywords: ['theme', 'style', 'wallpaper', 'background', 'color', 'dark', 'css', 'desktop', 'icons', 'stacks'],
     sections: [
         { title: "Theme", keywords: ["style", "dark", "css"] },
         { title: "Wallpaper", keywords: ["background", "image"] },
         { title: "Wallpaper scaling", keywords: ["zoom", "fit", "stretch", "tile"] },
+        { title: "Desktop icons", keywords: ["desktop", "icons", "stacks", "files"] },
     ],
     build,
 };

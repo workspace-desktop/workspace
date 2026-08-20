@@ -23,6 +23,7 @@ import cairo from 'cairo';
 import system from 'system';
 
 import { attachDesktopMenu } from './desktop-menu.js';
+import { attachDesktopIcons, closeDesktopPopovers } from './desktop-icons.js';
 
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
 const SETTINGS_PATH = GLib.build_filenamev([SELF_DIR, 'settings.js']);
@@ -199,6 +200,14 @@ function anyConfiguredImage(wp) {
     if (pickThemed(wp.default, 'light')) return true;
     const outputs = wp.outputs && typeof wp.outputs === 'object' ? wp.outputs : {};
     return Object.keys(outputs).some((key) => pickThemed(outputs[key], 'light'));
+}
+// Desktop icons config: `wallpaper.desktop = { icons, stacks }`. Stacks only
+// mean anything with icons on — the settings UI greys the toggle out, and the
+// resolver enforces the same dependency for hand-edited configs.
+function resolveDesktop(wp) {
+    const d = wp.desktop && typeof wp.desktop === 'object' ? wp.desktop : {};
+    const icons = d.icons === true;
+    return { icons, stacks: icons && d.stacks === true };
 }
 function resolveRotation(wp) {
     const r = wp.folder && wp.folder.rotation;
@@ -426,21 +435,56 @@ function buildAll() {
     const monitors = display ? display.get_monitors() : null;
     const count = monitors ? monitors.get_n_items() : 0;
     if (count === 0) {
-        safeBuildOne(wp, theme, mode, null, 'default', activeWs);
+        safeBuildOne(wp, theme, mode, null, 'default', activeWs, true);
         return;
+    }
+    // Desktop icons live on the PRIMARY monitor only: every window shows the
+    // same folder, and duplicating the grid per output doubles every launch
+    // target for no benefit (per-output placement is future work). Primary =
+    // the Core's configured Outputs1 flag — GDK's enumeration order does NOT
+    // track it — falling back to the first monitor when unset/unreachable.
+    // (A primary change alone doesn't touch the wallpaper config, so it lands
+    // on the next wallpaper restart — acceptable for a rare operation.)
+    const primary = primaryConnector();
+    let primaryIdx = 0;
+    if (primary) {
+        for (let i = 0; i < count; i++) {
+            if (monitors.get_item(i).get_connector() === primary) {
+                primaryIdx = i;
+                break;
+            }
+        }
     }
     for (let i = 0; i < count; i++) {
         const monitor = monitors.get_item(i);
         const connector = monitor.get_connector() || `monitor-${i}`;
-        safeBuildOne(wp, theme, mode, monitor, connector, activeWs);
+        safeBuildOne(wp, theme, mode, monitor, connector, activeWs, i === primaryIdx);
     }
     log(`the-wallpaper: ${count} monitor(s), theme=${theme}, mode=${mode}, workspace=${activeWs}`);
 }
 
-// Build one output, isolating failures so a single bad monitor/config can't abort the rest.
-function safeBuildOne(wp, theme, mode, monitor, connector, ws) {
+// The Core's configured primary output connector (Outputs1.GetState →
+// outputs[].primary), or null (no primary set / old core / nested test bus) —
+// the caller falls back to the first monitor. One synchronous read per build.
+function primaryConnector() {
     try {
-        buildOne(wp, theme, mode, monitor, connector, ws);
+        const r = Gio.DBus.session.call_sync(
+            'org.theshell.Core', '/org/theshell/Outputs',
+            'org.theshell.Outputs1', 'GetState', null, null,
+            Gio.DBusCallFlags.NONE, 1000, null);
+        const st = JSON.parse(r.deep_unpack()[0]);
+        const outs = Array.isArray(st.outputs) ? st.outputs : [];
+        const p = outs.find((o) => o && o.primary === true);
+        return p && typeof p.name === 'string' ? p.name : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+// Build one output, isolating failures so a single bad monitor/config can't abort the rest.
+function safeBuildOne(wp, theme, mode, monitor, connector, ws, primary) {
+    try {
+        buildOne(wp, theme, mode, monitor, connector, ws, primary);
     } catch (e) {
         logError(e, `the-wallpaper: failed to build surface for '${connector}'`);
     }
@@ -532,7 +576,7 @@ function animateEntry(zoomBin) {
     });
 }
 
-function buildOne(wp, theme, mode, monitor, connector, ws) {
+function buildOne(wp, theme, mode, monitor, connector, ws, primary) {
     const win = new Gtk.ApplicationWindow({ application: app });
     LayerShell.init_for_window(win);
     LayerShell.set_namespace(win, `theshell-wallpaper:${connector}`);
@@ -556,6 +600,7 @@ function buildOne(wp, theme, mode, monitor, connector, ws) {
     let curContent = null;
     let curKey = null;
     let firstBuild = true;
+    let iconsWidget = null; // set below; must stay ABOVE every content swap
     // Swap this monitor's wallpaper to workspace `wsIdx`, unless it resolves to the same
     // wallpaper (then keep the current widget so a running slideshow isn't restarted).
     const applyWorkspace = (wsIdx) => {
@@ -578,8 +623,29 @@ function buildOne(wp, theme, mode, monitor, connector, ws) {
             overlay.remove_overlay(curContent);
         }
         curContent = next; // null → the base color shows through
+        // The image just landed on top of everything — Overlay has no raise
+        // API, so re-adding the icons layer is how it stays above the content.
+        // An open icon popover must not ride through the unparent (criticals);
+        // a workspace switch closing a context menu is expected UX anyway.
+        if (iconsWidget) {
+            closeDesktopPopovers();
+            overlay.remove_overlay(iconsWidget);
+            overlay.add_overlay(iconsWidget);
+        }
     };
     applyWorkspace(ws);
+
+    // Desktop icons (+ optional Stacks), primary output only. Attached AFTER
+    // the first content so the grid starts above the image; applyWorkspace
+    // re-raises it on every later swap.
+    const desktop = resolveDesktop(wp);
+    if (primary && desktop.icons) {
+        try {
+            iconsWidget = attachDesktopIcons(overlay, { stacks: desktop.stacks });
+        } catch (e) {
+            logError(e, 'the-wallpaper: desktop icons failed to build (wallpaper continues)');
+        }
+    }
 
     // Right-click the desktop → a context menu (Edit Wallpaper… launches the settings GUI).
     // Pass the settings path only if it exists, so a missing settings.js greys the item out

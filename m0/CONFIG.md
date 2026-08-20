@@ -220,6 +220,30 @@ Set `"source": "folder"` to draw from a directory of images instead of a fixed f
 - Folder mode applies to every monitor; the per-output `outputs.<connector>` overrides only
   apply in the single-image (`source: "image"`) mode.
 
+### Desktop icons (and Stacks)
+
+```jsonc
+"wallpaper": {
+  "desktop": {
+    "icons": true,   // show the contents of ~/Desktop on the wallpaper (default false)
+    "stacks": false  // macOS-style: group loose files into stacks by kind (needs icons)
+  }
+}
+```
+
+- Icons render on the PRIMARY monitor's wallpaper surface (the `Outputs1` primary flag;
+  first monitor when unset): double-click opens a file, right-click offers Open / Move
+  to Trash, and the grid live-updates as the folder changes. `~/Desktop` is created on
+  first enable if the system doesn't have one.
+- `.desktop` launchers show their app identity and launch the app ONLY when trusted:
+  owned by you, executable, and not group/world-writable (`chmod u+x,go-w file.desktop`)
+  — the same semantics GNOME uses. An untrusted launcher renders as the plain file it
+  is, so a downloaded `.desktop` can't execute arbitrary commands behind a friendly icon.
+- `stacks` groups loose files by kind (Images, Documents, Videos, Music, Archives, …);
+  folders stay individual, a single-file "stack" renders as the plain file, and clicking
+  a stack opens its contents in a grid. `stacks` without `icons` is ignored — the
+  Settings app greys the toggle out accordingly (Appearance → Desktop).
+
 ## Workspaces (`workspaces.json`)
 
 `~/.config/theshell/workspaces.json` (override: `$THESHELL_WORKSPACES`) stores the
