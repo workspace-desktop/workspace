@@ -706,6 +706,10 @@ function installHandleCss() {
             '.quick-settings .qs-split .qs-split-main { border-radius: 99px 0 0 99px; }' +
             '.quick-settings .qs-chev { border-radius: 0 99px 99px 0; min-width: 18px; min-height: 32px; padding: 6px 9px; background: alpha(currentColor, 0.16); margin-left: 1px; }' +
             '.quick-settings .qs-chev:hover { background: alpha(currentColor, 0.24); }' +
+            // Flat chevrons on slider rows: popover-background colored, no capsule.
+            '.quick-settings .qs-flat-chev { background: transparent; border: none; box-shadow: none; border-radius: 8px; min-width: 18px; padding: 6px 8px; }' +
+            '.quick-settings .qs-flat-chev:hover { background: alpha(currentColor, 0.10); }' +
+            '.quick-settings .qs-flat-chev:checked { background: alpha(currentColor, 0.14); }' +
             // Flyout panel: radius follows the pill capsules it hangs under, so the
             // pair reads as one component instead of two mismatched shapes.
             '.quick-settings .qs-sub { background: alpha(currentColor, 0.06); border-radius: 18px; padding: 8px; margin-top: 2px; }' +

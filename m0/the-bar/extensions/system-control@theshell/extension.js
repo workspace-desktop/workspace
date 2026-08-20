@@ -335,7 +335,8 @@ function buildVolume(ctx, life) {
     const audioRow = (iconName, mutedIcon, dir) => {
         const { row, scale, icon } = sliderRow(ctx, iconName);
         const chev = new Gtk.ToggleButton({ icon_name: 'go-next-symbolic' });
-        chev.add_css_class('qs-chev');
+        chev.add_css_class('qs-flat-chev'); // plain arrow on the popover background —
+        // the split-pill half-capsule belongs to the toggle grid, not sliders.
         row.append(chev);
         const list = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
         const rev = new Gtk.Revealer({
