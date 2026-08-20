@@ -738,11 +738,15 @@ impl TheCore {
                             -1
                         };
                         self.overview_scroll_accum = 0.0;
-                        let next = (self.active_workspace as i32 + step)
-                            .clamp(0, self.workspaces.len() as i32 - 1);
-                        if next as usize != self.active_workspace {
-                            self.activate_workspace(next as u32);
-                            self.queue_redraw();
+                        // An EMPTY workspace list would invert the clamp range
+                        // and panic (min > max) — degrade to a no-op (Kimi).
+                        let last = self.workspaces.len() as i32 - 1;
+                        if last >= 0 {
+                            let next = (self.active_workspace as i32 + step).clamp(0, last);
+                            if next as usize != self.active_workspace {
+                                self.activate_workspace(next as u32);
+                                self.queue_redraw();
+                            }
                         }
                     }
                     return;
@@ -756,7 +760,9 @@ impl TheCore {
                     .get_keyboard()
                     .map(|k| k.modifier_state().logo)
                     .unwrap_or(false);
-                if logo_held {
+                // Desktop only: with the APP_GRID stage or a keyboard-interactive
+                // layer focused, the axis event belongs to that client (bot review).
+                if logo_held && !self.overview_showing() && self.focused_layer.is_none() {
                     let amount = if vertical_amount != 0.0 {
                         vertical_amount
                     } else {
@@ -766,15 +772,23 @@ impl TheCore {
                     if self.overview_scroll_accum.abs() >= 15.0 {
                         let step: i32 = if self.overview_scroll_accum > 0.0 { 1 } else { -1 };
                         self.overview_scroll_accum = 0.0;
-                        let next = (self.active_workspace as i32 + step)
-                            .clamp(0, self.workspaces.len() as i32 - 1);
-                        if next as usize != self.active_workspace {
-                            self.activate_workspace(next as u32);
-                            self.queue_redraw();
+                        // An EMPTY workspace list would invert the clamp range
+                        // and panic (min > max) — degrade to a no-op (Kimi).
+                        let last = self.workspaces.len() as i32 - 1;
+                        if last >= 0 {
+                            let next = (self.active_workspace as i32 + step).clamp(0, last);
+                            if next as usize != self.active_workspace {
+                                self.activate_workspace(next as u32);
+                                self.queue_redraw();
+                            }
                         }
                     }
                     return;
                 }
+                // A plain (non-chord) scroll ends any accumulate-toward-a-switch
+                // session: sub-threshold residue must not combine with a LATER
+                // chord/overview gesture into a surprise switch (bot review).
+                self.overview_scroll_accum = 0.0;
                 let horizontal_amount_discrete = event.amount_v120(Axis::Horizontal);
                 let vertical_amount_discrete = event.amount_v120(Axis::Vertical);
 

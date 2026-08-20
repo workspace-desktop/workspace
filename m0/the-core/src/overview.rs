@@ -281,6 +281,9 @@ pub struct OverviewMode {
     /// frames so the damage tracker sees quiescent thumbs as unchanged; bounded
     /// by a hard cap in [`overview_elements`].
     pub thumb_ids: std::collections::HashMap<(usize, Id), Id>,
+    /// Scratch: the (workspace, original-id) keys touched THIS frame — drives
+    /// stale-entry pruning without reallocating a set every frame.
+    pub thumb_ids_used: std::collections::HashSet<(usize, Id)>,
     /// Backdrop theme. Seeded dark, refined by the desktop color-scheme read on the
     /// bus thread ([`crate::bus::detect_dark_theme`] → `DbusCmd::ThemeDetected`).
     pub dark: bool,
@@ -330,6 +333,7 @@ impl Default for OverviewMode {
             dark: true,
             chrome: OverviewChrome::default(),
             thumb_ids: std::collections::HashMap::new(),
+            thumb_ids_used: std::collections::HashSet::new(),
             drag: None,
             app_grid: false,
             exit_from_grid: false,
@@ -525,6 +529,10 @@ impl TheCore {
 
     /// Enter (`true`) or leave (`false`) the WINDOW_PICKER stage.
     pub fn set_overview(&mut self, show: bool, animate: bool) {
+        // A context flip ends any accumulate-toward-a-switch wheel session:
+        // sub-threshold residue from the overview must not combine with a later
+        // desktop Super+scroll into a surprise switch (Kimi review).
+        self.overview_scroll_accum = 0.0;
         // Reduced animations (virtual/software GPU): every zoom frame is a
         // full software composite — jump between stages instead.
         let animate = animate && !self.reduced_animations;
@@ -1199,6 +1207,7 @@ fn wrap_into_reid<R>(
     oscale: f64,
     ws: usize,
     ids: &mut std::collections::HashMap<(usize, Id), Id>,
+    used: &mut std::collections::HashSet<(usize, Id)>,
     out: &mut Vec<OverviewElement<R>>,
 ) where
     R: Renderer + ImportAll + ImportMem,
@@ -1214,6 +1223,7 @@ fn wrap_into_reid<R>(
     let dest_phys = dest.to_physical_precise_round(oscale);
     for e in elems {
         let key = (ws, e.id().clone());
+        used.insert(key.clone());
         let id = ids.entry(key).or_insert_with(Id::new).clone();
         let scaled = RescaleRenderElement::from_element(e, (0, 0).into(), scale);
         let moved = RelocateRenderElement::from_element(scaled, dest_phys.loc, Relocate::Relative);
@@ -1358,8 +1368,13 @@ where
     let dir = slide.dir as f64;
     let from = slide.from;
     // New content: enters from dir side, settles at 0. Old: leaves opposite.
-    let dx_new = (dir * full.w as f64 * (1.0 - e as f64)) as i32;
-    let dx_old = (-dir * full.w as f64 * e as f64) as i32;
+    // Window/stash locations are GLOBAL Space coordinates; the destination rect
+    // is OUTPUT-LOCAL — fold the output's origin into the relocation so a
+    // secondary output doesn't displace/crop the whole slide (bot review).
+    let origin = out_geo.loc;
+    let dx_new = (dir * full.w as f64 * (1.0 - e as f64)) as i32 - origin.x;
+    let dx_old = (-dir * full.w as f64 * e as f64) as i32 - origin.x;
+    let dy = -origin.y;
     let from_valid = from < state.workspaces.len();
     if p >= 1.0 {
         state.ws_slide = None;
@@ -1398,7 +1413,7 @@ where
         wrap_into(
             elems,
             full,
-            Rectangle::new((dx_new, 0).into(), full),
+            Rectangle::new((dx_new, dy).into(), full),
             oscale,
             &mut out,
         );
@@ -1412,7 +1427,7 @@ where
         wrap_into(
             elems,
             full,
-            Rectangle::new((dx_old, 0).into(), full),
+            Rectangle::new((dx_old, dy).into(), full),
             oscale,
             &mut out,
         );
@@ -1785,6 +1800,7 @@ where
         // report: "should always render a preview").
         {
             let mut ids = std::mem::take(&mut state.overview.thumb_ids);
+            let mut used = std::mem::take(&mut state.overview.thumb_ids_used);
             if i == state.active_workspace {
                 let windows: Vec<(Window, Point<i32, Logical>)> = state
                     .space
@@ -1796,18 +1812,21 @@ where
                 for (w, loc) in windows {
                     window_elements(renderer, &w, loc, alpha, oscale, &mut elems);
                 }
-                wrap_into_reid(elems, full, dest, oscale, i, &mut ids, &mut out);
+                wrap_into_reid(elems, full, dest, oscale, i, &mut ids, &mut used, &mut out);
             } else {
                 let scene = stashed_scene(renderer, &state.workspaces[i].stashed, alpha, oscale);
-                wrap_into_reid(scene, full, dest, oscale, i, &mut ids, &mut out);
+                wrap_into_reid(scene, full, dest, oscale, i, &mut ids, &mut used, &mut out);
             }
-            // Hard cap: surfaces come and go, workspaces are few — if the map ever
-            // balloons (id churn from a hostile client), reset it. A reset only
-            // costs one frame of full thumb damage.
-            if ids.len() > 4096 {
-                ids.clear();
+            // Last workspace of the frame: prune ids whose surfaces stopped
+            // rendering (retain live ones — a wholesale cap-clear would re-id
+            // EVERY thumb each frame once exceeded, i.e. permanent full-strip
+            // damage; bot review). `used` resets each frame via the take above.
+            if i + 1 == state.workspaces.len() {
+                ids.retain(|k, _| used.contains(k));
+                used.clear();
             }
             state.overview.thumb_ids = ids;
+            state.overview.thumb_ids_used = used;
         }
 
         // Base fill between the content and the ring: an empty workspace reads as a

@@ -1057,7 +1057,7 @@ fn paint_surface(
     .map(Into::into)
     .collect();
 
-    if state.overview_render_active() || state.ws_slide_anim_active() {
+    if state.overview_render_active() || { if state.ws_slide.is_some() && !state.ws_slide_anim_active() { state.ws_slide = None; /* ws_slide settled */ } state.ws_slide_anim_active() } {
         // Overview mode: the scene is recomposed (backdrop, the shrunken rounded tile,
         // the workspace strip, the bar on top) — same builder as the winit path. The
         // 1:1 overlays (drop pill, tab chrome) belong to the normal scene and are

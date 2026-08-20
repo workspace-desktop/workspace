@@ -124,7 +124,7 @@ impl TheCore {
         }
         // Arm the visual slide (desktop only: the overview recomposition has its
         // own presentation, and mixing the two scenes would double-animate).
-        if !self.overview.showing {
+        if !self.overview.showing && !self.shared.reduced_animations() {
             self.ws_slide = Some(WsSlide {
                 from: self.active_workspace,
                 dir: if target > self.active_workspace { 1 } else { -1 },
