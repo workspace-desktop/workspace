@@ -74,13 +74,20 @@ fn locale_keys() -> Vec<String> {
     keys
 }
 
-/// Whether `p` is a regular file with an execute bit set for anyone — TryExec's
-/// "is it launchable" check (a directory or non-executable file is not).
+/// Whether `p` is a regular file WE can execute — TryExec's "is it launchable"
+/// check. Uses access(2) (X_OK), which evaluates owner/group/other bits against
+/// the CURRENT identity — a mode-&-0o111 test would accept a file executable
+/// only by some other owner/group and then fail at spawn time (bot review).
 fn is_executable_file(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-        .unwrap_or(false)
+    use std::os::unix::ffi::OsStrExt;
+    if !std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false) {
+        return false;
+    }
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
+        return false; // interior NUL — not a real path
+    };
+    // SAFETY: plain libc call on an owned, NUL-terminated path buffer.
+    unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 }
 }
 
 /// Parse the `[Desktop Entry]` section of one file. Returns `None` for anything
@@ -182,42 +189,75 @@ fn parse_entry(path: &Path, locales: &[String]) -> Option<AppEntry> {
 
 /// Recursively collect `.desktop` files under `dir`, deriving the desktop-id
 /// from the path relative to the applications ROOT (subdirs joined with `-`).
+///
+/// `visited` holds the (dev, inode) of the directories on the ACTIVE ancestor
+/// chain only — each identity is removed again when its walk returns. A symlink
+/// CYCLE necessarily re-enters an ancestor, so it terminates (bot review), while
+/// the same physical directory reached via different non-cyclic routes (e.g.
+/// symlinked under two applications roots) is still walked per root — desktop-ids
+/// are root-relative, so a global dedup would silently drop the later root's
+/// canonical ids (bot review round 2). No depth cap: it would silently drop
+/// valid entries nested past the cutoff — cycles terminate via the chain, and
+/// non-cyclic depth is bounded by PATH_MAX (deeper read_dir/metadata calls fail
+/// with ENAMETOOLONG), so the recursion cannot grow without limit.
 fn collect_desktop_entries(
     root: &Path,
     dir: &Path,
     locales: &[String],
     seen: &mut std::collections::HashSet<String>,
+    visited: &mut std::collections::HashSet<(u64, u64)>,
     out: &mut Vec<(String, AppEntry)>,
 ) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
+    use std::os::unix::fs::MetadataExt;
+    // Identify THIS directory by (device, inode) — the canonical identity even
+    // through symlinks — and refuse to re-enter one still on the current chain.
+    let Ok(meta) = std::fs::metadata(dir) else {
         return;
     };
-    for f in rd.flatten() {
-        let path = f.path();
-        if path.is_dir() {
-            collect_desktop_entries(root, &path, locales, seen, out);
-            continue;
+    let ident = (meta.dev(), meta.ino());
+    if !visited.insert(ident) {
+        return; // an ancestor — entering again would loop forever
+    }
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for f in rd.flatten() {
+            let path = f.path();
+            if path.is_dir() {
+                collect_desktop_entries(root, &path, locales, seen, visited, out);
+                continue;
+            }
+            collect_desktop_file(root, &path, locales, seen, out);
         }
-        if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
-            continue;
-        }
-        // desktop-id: path relative to root, sans .desktop, '/' → '-', lowercased.
-        let id = path
-            .strip_prefix(root)
-            .ok()
-            .and_then(|rel| rel.to_str())
-            .map(|rel| {
-                rel.trim_end_matches(".desktop")
-                    .replace('/', "-")
-                    .to_lowercase()
-            })
-            .unwrap_or_default();
-        if id.is_empty() || !seen.insert(id.clone()) {
-            continue;
-        }
-        if let Some(entry) = parse_entry(&path, locales) {
-            out.push((id, entry));
-        }
+    }
+    visited.remove(&ident); // off the chain — reachable again via another route
+}
+
+/// Record one candidate `.desktop` file (helper for the walk above).
+fn collect_desktop_file(
+    root: &Path,
+    path: &Path,
+    locales: &[String],
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<(String, AppEntry)>,
+) {
+    if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+        return;
+    }
+    // desktop-id: path relative to root, sans .desktop, '/' → '-', lowercased.
+    let id = path
+        .strip_prefix(root)
+        .ok()
+        .and_then(|rel| rel.to_str())
+        .map(|rel| {
+            rel.trim_end_matches(".desktop")
+                .replace('/', "-")
+                .to_lowercase()
+        })
+        .unwrap_or_default();
+    if id.is_empty() || !seen.insert(id.clone()) {
+        return;
+    }
+    if let Some(entry) = parse_entry(path, locales) {
+        out.push((id, entry));
     }
 }
 
@@ -241,10 +281,14 @@ fn all_entries() -> std::sync::Arc<Vec<(String, AppEntry)>> {
     let locales = locale_keys();
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<(String, AppEntry)> = Vec::new();
+    // The visited set tracks only the active ancestor chain (entries are removed
+    // on walk return), so it is empty between roots — a directory symlinked under
+    // two XDG roots is walked per root, keeping each root's canonical desktop-ids.
+    let mut visited = std::collections::HashSet::new();
     for dir in app_dirs() {
         // Recurse: a .desktop in applications/kde/foo.desktop has desktop-id
         // "kde-foo" (subpath joined with '-'), not just "foo" (spec + bot P1).
-        collect_desktop_entries(&dir, &dir, &locales, &mut seen, &mut out);
+        collect_desktop_entries(&dir, &dir, &locales, &mut seen, &mut visited, &mut out);
     }
     let list = Arc::new(out);
     *guard = Some((Instant::now(), list.clone()));

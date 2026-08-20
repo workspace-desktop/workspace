@@ -528,17 +528,16 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
         // The removed tiles are gone — drop their drag hit-test entries too, or
         // the array grows every rebuild and drag-begin can target stale widgets.
         dragTiles.length = 0;
-        // Positions of files that no longer exist are dropped lazily here so
-        // the layout file can't grow forever.
+        // TWO PASSES: plan (collect the keys this mode will show), THEN prune the
+        // layout, THEN place. Pruning must come before placement — place() flows
+        // new tiles around occupied() slots, and obsolete keys from the OTHER
+        // display mode (file paths vs stack:* after a stacks toggle) would read
+        // as ghost occupancy and displace live tiles (bot review on #152). The
+        // prune also drops positions of files that no longer exist, so the
+        // layout file can't grow forever.
         const entries = listDesktop(dir);
-        const liveKeys = new Set();
         const tileOpts = { onTrash: () => queueRebuild() };
-        const freeCursor = { c: 0, r: 0 };
-        const placeEntry = (e) => {
-            const key = e.path;
-            liveKeys.add(key);
-            place(makeTile(e, tileOpts), key, freeCursor);
-        };
+        const plan = []; // [{ key, make }] in visual order
         if (stacks) {
             // Folders stay individual (macOS semantics); loose files group by kind.
             const groups = new Map();
@@ -551,18 +550,18 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
                 const g = groups.get(kind);
                 if (!g || g.length === 0) continue;
                 if (kind === 'Folders') {
-                    for (const e of g) placeEntry(e);
+                    for (const e of g) plan.push({ key: e.path, make: () => makeTile(e, tileOpts) });
                 } else if (g.length === 1) {
-                    placeEntry(g[0]); // a "stack" of one is just the file
+                    const e = g[0]; // a "stack" of one is just the file
+                    plan.push({ key: e.path, make: () => makeTile(e, tileOpts) });
                 } else {
-                    const key = `stack:${kind}`;
-                    liveKeys.add(key);
-                    place(makeStackTile(kind, g, tileOpts), key, freeCursor);
+                    plan.push({ key: `stack:${kind}`, make: () => makeStackTile(kind, g, tileOpts) });
                 }
             }
         } else {
-            for (const e of entries) placeEntry(e);
+            for (const e of entries) plan.push({ key: e.path, make: () => makeTile(e, tileOpts) });
         }
+        const liveKeys = new Set(plan.map((p) => p.key));
         let pruned = false;
         for (const k of Object.keys(layout)) {
             if (!liveKeys.has(k)) {
@@ -571,6 +570,8 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
             }
         }
         if (pruned) saveLayout();
+        const freeCursor = { c: 0, r: 0 };
+        for (const p of plan) place(p.make(), p.key, freeCursor);
     };
 
     let monitor = null;
