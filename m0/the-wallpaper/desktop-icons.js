@@ -396,40 +396,56 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
         });
     };
 
-    // Make one tile draggable: a GestureDrag with a slop threshold (below it,
-    // clicks stay clicks), following the pointer while held, snapping to the
-    // nearest FREE slot on release and persisting. The gesture claims its
-    // sequence once dragging so the tile's click/menu gestures don't also fire.
+    // Dragging: ONE GestureDrag on the stationary Fixed container, with the
+    // pressed tile found by hit-test at drag-begin. The gesture must NOT live
+    // on the tile itself: drag-update offsets are measured in the attached
+    // widget's coordinate space, and moving the tile moves that space under
+    // the pointer — the math then converges on HALF the mouse displacement
+    // and the tile flickers between the two (live-VM finding). The Fixed
+    // never moves, so offsets measured here are stable.
     const occupied = () => {
         const used = new Set();
         for (const k of Object.keys(layout)) used.add(`${layout[k].c}:${layout[k].r}`);
         return used;
     };
     let dragLive = false; // rebuilds defer while a tile is mid-drag
-    const makeDraggable = (w, key) => {
+    const dragTiles = []; // { w, key } for the begin-time hit-test
+    {
         const drag = new Gtk.GestureDrag({ button: Gdk.BUTTON_PRIMARY });
+        let target = null; // { w, key }
         let startX = 0;
         let startY = 0;
         let dragging = false;
-        drag.connect('drag-begin', () => {
-            const p = fixed.get_child_position?.(w);
-            // Gtk.Fixed lacks a position getter in some GTK4 minors — track ours.
-            startX = w._slotX ?? 0;
-            startY = w._slotY ?? 0;
+        drag.connect('drag-begin', (g, sx, sy) => {
+            target = null;
             dragging = false;
-            void p;
+            // Hit-test the pressed SLOT cell: tiles sit at their slot origin,
+            // so a press within the slot rect of a placed tile targets it.
+            for (const t of dragTiles) {
+                const x = t.w._slotX ?? -1e9;
+                const y = t.w._slotY ?? -1e9;
+                if (sx >= x && sx < x + SLOT_W && sy >= y && sy < y + SLOT_H) {
+                    target = t;
+                    startX = x;
+                    startY = y;
+                    break;
+                }
+            }
         });
         drag.connect('drag-update', (g, dx, dy) => {
+            if (!target) return;
             if (!dragging && (Math.abs(dx) + Math.abs(dy)) > 6) {
                 dragging = true;
                 dragLive = true;
                 g.set_state(Gtk.EventSequenceState.CLAIMED);
                 closeDesktopPopovers();
             }
-            if (dragging) fixed.move(w, startX + dx, startY + dy);
+            if (dragging) fixed.move(target.w, startX + dx, startY + dy);
         });
         drag.connect('drag-end', (g, dx, dy) => {
-            if (!dragging) return;
+            if (!target || !dragging) return;
+            const { w, key } = target;
+            target = null;
             dragLive = false;
             let [c, r] = nearestSlot(startX + dx, startY + dy);
             // Bounce off an occupied slot to the nearest free one below/right.
@@ -453,8 +469,9 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
             w._slotX = x;
             w._slotY = y;
         });
-        w.add_controller(drag);
-    };
+        fixed.add_controller(drag);
+    }
+    const makeDraggable = (w, key) => dragTiles.push({ w, key });
 
     const place = (w, key, freeCursor) => {
         let pos = layout[key];
