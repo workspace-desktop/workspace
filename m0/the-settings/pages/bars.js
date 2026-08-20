@@ -39,7 +39,7 @@ function build(ctx) {
         }
         const next = all.map((b, i) => (i === idx ? { ...b, ...patch } : b));
         if (!writeConfigPatch({ bars: next })) {
-            ctx.oops('Writing config.json failed. Check permissions and disk space.');
+            ctx.oops('Saving failed. Either the file changed under you (reopen this page and retry) or the write itself failed; check permissions and disk space.');
             return false;
         }
         return true;
@@ -123,7 +123,7 @@ function build(ctx) {
         while (all.some((b) => b.id === `bar-${n}`)) n += 1;
         const fresh = { id: `bar-${n}`, name: `Bar ${n}`, enabled: true, mode: 'bar', edge: 'bottom', items: [] };
         if (writeConfigPatch({ bars: [...all, fresh] })) rebuild();
-        else ctx.oops('Writing config.json failed. Check permissions and disk space.');
+        else ctx.oops('Saving failed. Either the file changed under you (reopen this page and retry) or the write itself failed; check permissions and disk space.');
     });
     box.append(add);
     box.append(dim('Advanced fields like layer, length, alignment, margins and per-widget settings live in config.json. CONFIG.md documents every field.'));

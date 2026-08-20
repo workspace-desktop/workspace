@@ -412,7 +412,7 @@ function build(ctx) {
                 const manifest = path.endsWith('.zip')
                     ? await installZip(path)
                     : await installFolder(path);
-                status.set_label(`Installed ${manifest.name} (${manifest.uuid}). The bar loads it live.`);
+                status.set_label(`Installed ${manifest.name} (${manifest.uuid}). Auto-mount bars pick it up now; add it to opt-in bars from their editor.`);
                 rebuild();
             } catch (e) {
                 if (!`${e}`.includes('Dismissed')) ctx.oops(`Install failed: ${e.message}`);
@@ -486,7 +486,7 @@ function build(ctx) {
                 const path = d.select_folder_finish(res)?.get_path();
                 if (!path) return;
                 const manifest = await installFolder(path);
-                status.set_label(`Installed ${manifest.name} (${manifest.uuid}). The bar loads it live.`);
+                status.set_label(`Installed ${manifest.name} (${manifest.uuid}). Auto-mount bars pick it up now; add it to opt-in bars from their editor.`);
                 rebuild();
             } catch (e) {
                 if (!`${e}`.includes('Dismissed')) ctx.oops(`Install failed: ${e.message}`);
@@ -533,7 +533,7 @@ function build(ctx) {
                         try {
                             const m = await installFromRegistry(entry);
                             btn.set_label('Installed ✓');
-                            status.set_label(`Installed ${m.name}. It hot-loads on the bar now.`);
+                            status.set_label(`Installed ${m.name}. Auto-mount bars pick it up now; add it to opt-in bars from their editor.`);
                             rebuild();
                         } catch (e) {
                             btn.set_sensitive(true);
