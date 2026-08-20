@@ -79,12 +79,12 @@ function listProfiles() {
 
 function saveProfile(name) {
     const config = readConfig();
-    if (config === 'corrupt') return 'config.json is not valid JSON — fix it before saving a profile.';
+    if (config === 'corrupt') return 'config.json is not valid JSON. Fix it before saving a profile.';
     try {
         GLib.mkdir_with_parents(PROFILES_DIR, 0o755);
         const path = GLib.build_filenamev([PROFILES_DIR, `${slugify(name)}.json`]);
         if (GLib.file_test(path, GLib.FileTest.EXISTS)) {
-            return `A profile named “${name}” already exists — delete it first or pick another name.`;
+            return `A profile named "${name}" already exists. Delete it first or pick another name.`;
         }
         const snapshot = {
             version: 1,
@@ -128,17 +128,17 @@ function applyProfile(profile) {
         if (hasTheme && previousTheme !== null) {
             try { GLib.file_set_contents(THEME_TARGET, previousTheme); } catch (e) { /* best effort */ }
         }
-        return 'Writing config.json failed — check permissions/disk.';
+        return 'Writing config.json failed. Check permissions and disk space.';
     }
     return null;
 }
 
 function build(ctx) {
     const { widget, box } = page('Shell Profiles',
-        'A profile is your whole arrangement — every bar, its widgets and their settings, the wallpaper, and the theme. Applying one reshapes the desktop live.');
+        'A profile is your whole arrangement: every bar, its widgets and their settings, the wallpaper, and the theme. Applying one reshapes the desktop live.');
 
     const saveBox = new Gtk.Box({ spacing: 8 });
-    const nameEntry = new Gtk.Entry({ placeholder_text: 'Profile name (e.g. “Work”, “Streaming”)', hexpand: true });
+    const nameEntry = new Gtk.Entry({ placeholder_text: 'Profile name (e.g. "Work", "Streaming")', hexpand: true });
     const saveBtn = new Gtk.Button({ label: 'Save Current Setup' });
     saveBtn.add_css_class('suggested-action');
     saveBox.append(nameEntry);
@@ -153,8 +153,8 @@ function build(ctx) {
             const apply = new Gtk.Button({ label: 'Apply' });
             apply.connect('clicked', () => {
                 const dialog = new Gtk.AlertDialog({
-                    message: `Switch to the “${p.name}” workspace?`,
-                    detail: 'Your current bars, wallpaper, and theme are replaced — save them as a profile first if you want them back.',
+                    message: `Switch to the "${p.name}" workspace?`,
+                    detail: 'This replaces your current bars, wallpaper, and theme. Save them as a profile first if you want them back.',
                     buttons: ['Cancel', 'Apply'],
                     cancel_button: 0,
                     default_button: 1,
@@ -184,7 +184,7 @@ function build(ctx) {
         }
         const profiles = listProfiles();
         if (!profiles.length) {
-            listHolder.append(dim('No saved profiles yet — set the shell up how you like it, then save it under a name.'));
+            listHolder.append(dim('No saved profiles yet. Set the shell up how you like it, then save it under a name.'));
             return;
         }
         const g = group('Saved Profiles', []);
@@ -196,7 +196,7 @@ function build(ctx) {
             apply.add_css_class('suggested-action');
             apply.connect('clicked', () => {
                 const dialog = new Gtk.AlertDialog({
-                    message: `Apply “${p.name}”?`,
+                    message: `Apply "${p.name}"?`,
                     detail: 'Your current bars, wallpaper, and theme are replaced (save them as a profile first if you want them back).',
                     buttons: ['Cancel', 'Apply'],
                     cancel_button: 0,
@@ -242,7 +242,7 @@ function build(ctx) {
         }
     });
 
-    box.append(dim('Profiles are plain JSON in ~/.config/theshell/profiles/ — portable between machines. Display layouts stay separate (they’re per-monitor-set, managed on the Displays page).'));
+    box.append(dim('Profiles are plain JSON in ~/.config/theshell/profiles/ and move between machines. Display layouts stay separate, per monitor set, on the Displays page.'));
     return widget;
 }
 

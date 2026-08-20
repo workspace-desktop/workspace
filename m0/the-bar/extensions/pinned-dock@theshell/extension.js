@@ -300,7 +300,7 @@ export function enable(ctx) {
                         pop.add_css_class('theshell-menu');
                         const vbox = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
                         for (const [wi, id] of st2.ids.entries()) {
-                            const title = (st2.titles && st2.titles[wi]) || `${nameOf(p)} — window ${wi + 1}`;
+                            const title = (st2.titles && st2.titles[wi]) || `${nameOf(p)} · window ${wi + 1}`;
                             const rowB = new Gtk.Button({ label: title.slice(0, 48) });
                             rowB.add_css_class('flat');
                             rowB.connect('clicked', () => {

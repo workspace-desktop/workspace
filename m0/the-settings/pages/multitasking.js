@@ -126,7 +126,7 @@ function build(ctx) {
         // Workspaces1.Layouts readback (falls back to "—" if unavailable).
         const live = liveLayouts;
         for (let ws = 0; ws < wsCount; ws++) {
-            const label = ws === active ? `Workspace ${ws + 1} — active` : `Workspace ${ws + 1}`;
+            const label = ws === active ? `Workspace ${ws + 1} · active` : `Workspace ${ws + 1}`;
             const dd = Gtk.DropDown.new_from_strings(['—', ...LAYOUT_LABELS]);
             const liveIdx = LAYOUTS.indexOf(live[ws]);
             dd.set_selected(liveIdx >= 0 ? liveIdx + 1 : 0);
@@ -223,10 +223,10 @@ function build(ctx) {
                                                 } catch (e2) { liveLayouts = []; }
                                                 rebuild(activeNow);
                                             });
-                                        status.set_label('Workspaces are live — layouts apply instantly.');
+                                        status.set_label('Workspaces are live. Layouts apply instantly.');
                                     } catch (e) {
                                         rebuild(-1);
-                                        status.set_label('Workspace service unavailable — showing defaults.');
+                                        status.set_label('The workspace service is unavailable. Showing defaults.');
                                     }
                                 });
                         });

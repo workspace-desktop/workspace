@@ -63,7 +63,7 @@ export function enable(ctx) {
             return;
         }
         const p = players.get(active);
-        const text = [p.title, p.artist].filter(Boolean).join(' — ');
+        const text = [p.title, p.artist].filter(Boolean).join(' · ');
         label.set_label(text || active.slice(MPRIS_PREFIX.length));
         playPause.set_icon_name(p.status === 'Playing'
             ? 'media-playback-pause-symbolic'

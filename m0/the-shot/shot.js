@@ -503,7 +503,7 @@ app.connect('activate', () => {
     });
     cursorToggle.add_css_class('shot-icon');
     cursorToggle.set_tooltip_text(
-        'Show the cursor — lands with the TTY backend cursor plane (the nested Core never draws it)'
+        'Show the cursor. Arrives with the TTY cursor plane; the nested compositor never draws it'
     );
     cursorToggle.update_property([Gtk.AccessibleProperty.LABEL], ['Show cursor']);
     actions.append(cursorToggle);

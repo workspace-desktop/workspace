@@ -295,7 +295,7 @@ function makeStackTile(kind, entries, tileOpts) {
     const label = new Gtk.Label({ label: kind, justify: Gtk.Justification.CENTER });
     box.append(pile);
     box.append(label);
-    box.set_tooltip_text(`${kind} — ${entries.length} item${entries.length === 1 ? '' : 's'}`);
+    box.set_tooltip_text(`${kind} · ${entries.length} item${entries.length === 1 ? '' : 's'}`);
 
     const click = new Gtk.GestureClick({ button: Gdk.BUTTON_PRIMARY });
     click.connect('released', (g) => {

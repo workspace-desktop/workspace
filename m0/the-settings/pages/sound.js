@@ -305,7 +305,7 @@ function build(ctx) {
                 if (!check.get_active()) return;
                 if (current() !== value) {
                     if (!writeConfigPatch({ shell: { ...shellCfg(), alertSound: value } })) {
-                        ctx.oops('Writing config.json failed — check permissions/disk.');
+                        ctx.oops('Writing config.json failed. Check permissions and disk space.');
                         // Restore the persisted selection so the UI doesn't show
                         // a value that was never written (bot review).
                         const persisted = current();

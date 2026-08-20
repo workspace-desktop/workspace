@@ -51,22 +51,22 @@ function slugify(name) {
 function saveProfile(name) {
     const cfg = readFile(configPath());
     if (cfg === null) {
-        return 'config.json is unreadable — cannot save a profile from it.';
+        return 'config.json is unreadable, so a profile cannot be saved from it.';
     }
     let parsed;
     try {
         parsed = JSON.parse(cfg);
     } catch (e) {
-        return 'config.json is not valid JSON — cannot save a profile from it.';
+        return 'config.json is not valid JSON, so a profile cannot be saved from it.';
     }
     if (!parsed || typeof parsed !== 'object') {
-        return 'config.json holds no configuration object — cannot save a profile.';
+        return 'config.json holds no configuration object, so a profile cannot be saved.';
     }
     try {
         GLib.mkdir_with_parents(PROFILES_DIR, 0o755);
         const path = GLib.build_filenamev([PROFILES_DIR, `${slugify(name)}.json`]);
         if (GLib.file_test(path, GLib.FileTest.EXISTS)) {
-            return `A profile named “${name}” already exists.`;
+            return `A profile named "${name}" already exists.`;
         }
         // Honor an explicit THESHELL_THEME override (same resolution as the
         // settings Profiles page) so the profile captures the ACTIVE theme.

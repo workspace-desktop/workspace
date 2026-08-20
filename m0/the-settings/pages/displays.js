@@ -553,7 +553,7 @@ function buildPanel(ctx) {
                     selectedName = working[0]?.name || null;
                 content.set_visible(true);
                 status.set_label(readOnly ?
-                    'Nested session — read-only view.' :
+                    'Nested session. Read-only view.' :
                     'Drag displays to arrange them, then Apply.');
                 dirty = false;
                 applyBtn.set_sensitive(false);
@@ -581,7 +581,7 @@ function buildPanel(ctx) {
                     // countdown, or has UNSAVED EDITS (a reload would silently
                     // discard them; they'll see fresh state after Apply/Revert).
                     if (signal === 'Changed' && !dragging && !revertTimerId && !dirty) reload();
-                    else if (signal === 'Changed' && dirty) status.set_label('Displays changed — Apply or re-open to refresh.');
+                    else if (signal === 'Changed' && dirty) status.set_label('Displays changed. Apply, or re-open to refresh.');
                 });
                 reload();
             } catch (e) {

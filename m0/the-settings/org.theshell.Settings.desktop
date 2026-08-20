@@ -2,7 +2,7 @@
 Type=Application
 Name=Workspace Settings
 GenericName=Settings
-Comment=Configure the Workspace desktop — appearance, bars, displays, and more
+Comment=Appearance, bars, displays, and the rest of the Workspace desktop
 # Exec is rewritten by the installers to the absolute run-settings.sh path.
 Exec=run-settings.sh
 Icon=preferences-system

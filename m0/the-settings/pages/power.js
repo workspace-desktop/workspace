@@ -46,7 +46,7 @@ function build(_ctx) {
                         const pct = get('Percentage');
                         const state = STATES[get('State') ?? 0] || 'Unknown';
                         bar.set_value(pct ?? 0);
-                        batRow._value.set_label(`${Math.round(pct ?? 0)}% — ${state}`);
+                        batRow._value.set_label(`${Math.round(pct ?? 0)}% · ${state}`);
                     };
                     sync();
                     // Track charge/discharge live for the page's lifetime.

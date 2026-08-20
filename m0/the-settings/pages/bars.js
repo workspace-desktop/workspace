@@ -34,12 +34,12 @@ function build(ctx) {
     const patchBar = (idx, patch) => {
         const all = bars();
         if (!all || !all[idx]) {
-            ctx.oops('config.json is missing or corrupt — fix it first; not overwriting.');
+            ctx.oops('config.json is missing or corrupt. Fix it first; nothing was overwritten.');
             return false;
         }
         const next = all.map((b, i) => (i === idx ? { ...b, ...patch } : b));
         if (!writeConfigPatch({ bars: next })) {
-            ctx.oops('Writing config.json failed — check permissions/disk.');
+            ctx.oops('Writing config.json failed. Check permissions and disk space.');
             return false;
         }
         return true;
@@ -54,7 +54,7 @@ function build(ctx) {
         }
         const all = bars();
         if (all === null) {
-            listBox.append(dim('config.json is not valid JSON — fix or remove it to manage bars.'));
+            listBox.append(dim('config.json is not valid JSON. Fix or remove it to manage bars.'));
             return;
         }
         if (!all.length) listBox.append(dim('No bars configured.'));
@@ -76,7 +76,7 @@ function build(ctx) {
                 comboRow('Visibility', 'When the bar shows', REVEAL_LABELS,
                     Math.max(0, REVEALS.indexOf(bar.reveal || 'always')),
                     (i) => patchBar(idx, { reveal: REVEALS[i] })),
-                row('Widgets', `${itemCount} placed — right-click the bar itself to arrange them`, (() => {
+                row('Widgets', `${itemCount} placed. Right-click the bar itself to arrange them`, (() => {
                     const l = new Gtk.Label({ label: bar.output || 'primary' });
                     l.add_css_class('dim-label');
                     return l;
@@ -89,7 +89,7 @@ function build(ctx) {
             const delRow = row('', null, del);
             del.connect('clicked', () => {
                 const dialog = new Gtk.AlertDialog({
-                    message: `Remove “${title}”?`,
+                    message: `Remove "${title}"?`,
                     detail: 'Its configuration (including placed widgets) is deleted from config.json.',
                     buttons: ['Cancel', 'Remove'],
                     cancel_button: 0,
@@ -116,17 +116,17 @@ function build(ctx) {
     add.connect('clicked', () => {
         const all = bars();
         if (all === null) {
-            ctx.oops('config.json is not valid JSON — fix it first.');
+            ctx.oops('config.json is not valid JSON. Fix it first.');
             return;
         }
         let n = all.length + 1;
         while (all.some((b) => b.id === `bar-${n}`)) n += 1;
         const fresh = { id: `bar-${n}`, name: `Bar ${n}`, enabled: true, mode: 'bar', edge: 'bottom', items: [] };
         if (writeConfigPatch({ bars: [...all, fresh] })) rebuild();
-        else ctx.oops('Writing config.json failed — check permissions/disk.');
+        else ctx.oops('Writing config.json failed. Check permissions and disk space.');
     });
     box.append(add);
-    box.append(dim('Advanced fields (layer, length, alignment, margins, exclusive zones, per-widget settings) live in config.json — every field is documented in CONFIG.md.'));
+    box.append(dim('Advanced fields like layer, length, alignment, margins and per-widget settings live in config.json. CONFIG.md documents every field.'));
 
     return widget;
 }

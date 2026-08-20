@@ -1,7 +1,7 @@
 {
   "version": 1,
   "name": "United",
-  "description": "Unity 7 lives: a slim top panel with the focused window's title on the left and indicators on the right, plus the left launcher \u2014 apps button on top, pinned and running apps below, in dark aubergine.",
+  "description": "Unity 7 lives. A slim top panel carries the focused window's title on the left and indicators on the right. The left launcher stacks the apps button, then pinned and running apps, in dark aubergine.",
   "config": {
     "version": 1,
     "bars": [

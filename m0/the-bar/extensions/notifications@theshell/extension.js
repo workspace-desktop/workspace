@@ -108,7 +108,7 @@ export function enable(ctx) {
                 // without it one long body widens the whole popover until the
                 // compositor clips it (same bug as the daemon's toasts).
                 const top = new Gtk.Label({
-                    label: n.app ? `${n.summary} — ${n.app}` : n.summary,
+                    label: n.app ? `${n.summary} · ${n.app}` : n.summary,
                     xalign: 0, wrap: true, max_width_chars: 30,
                 });
                 top.set_wrap_mode?.(2);

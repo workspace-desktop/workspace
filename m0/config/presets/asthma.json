@@ -1,7 +1,7 @@
 {
   "version": 1,
   "name": "Asthma",
-  "description": "The KDE Plasma layout: everything in one bottom panel — launcher, workspace pager, your pinned and running apps expanding across the middle, then tray and clock on the right.",
+  "description": "The KDE Plasma layout. One bottom panel holds the launcher, the workspace pager, your pinned and running apps across the middle, then tray and clock on the right.",
   "config": {
     "version": 1,
     "bars": [

@@ -92,7 +92,7 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
             margin_start: 10,
             margin_end: 10,
         });
-        box.append(makeTitle(`Edit “${c.name || c.id}”`));
+        box.append(makeTitle(`Edit "${c.name || c.id}"`));
 
         box.append(makeHeading('Edge'));
         box.append(makeChoiceRow(['top', 'bottom', 'left', 'right'], c.edge, (edge) => set({ edge })));
@@ -118,7 +118,7 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
         posLabels.x = null;
         posLabels.y = null;
         if (c.mode === 'free') {
-            box.append(makeHeading('Position & size — or drag the bar to move'));
+            box.append(makeHeading('Position and size. Or drag the bar to move it'));
             posLabels.x = makeGeomRow(box, 'X', c.x || 0, (v) => set({ x: clampPos(v) }));
             posLabels.y = makeGeomRow(box, 'Y', c.y || 0, (v) => set({ y: clampPos(v) }));
             makeGeomRow(box, 'W', c.width || 0, (v) => set({ width: clampPos(v) }), true);

@@ -49,7 +49,7 @@ function build(_ctx) {
         plannedRow('Other users', 'Create and manage accounts', addUser),
         plannedRow('Automatic login', null, auto),
     ]));
-    box.append(dim('User management needs privileged operations, which wait on the shell’s polkit agent integration.'));
+    box.append(dim("User management needs privileged operations, which wait on the shell's polkit agent integration."));
     return widget;
 }
 
