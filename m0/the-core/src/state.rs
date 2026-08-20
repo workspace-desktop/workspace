@@ -2336,24 +2336,55 @@ impl TheCore {
             }
         };
         let Some(file) = file else { return };
-        // ONE long-lived reaper (not a thread per ring): children queue on a
-        // channel; a hung paplay delays reaping, never accumulates threads.
-        static REAPER: OnceLock<mpsc::Sender<std::process::Child>> = OnceLock::new();
+        // ONE long-lived reaper (not a thread per ring). BOUNDED so a hung
+        // paplay (no audio socket → connect blocks forever) can't let a
+        // sustained client bell accumulate processes without limit: the
+        // channel is capped, over-cap rings are dropped, and the reaper
+        // KILLS a child that has outlived a short deadline instead of
+        // blocking on wait() forever (pre-release resilience audit).
+        static REAPER: OnceLock<mpsc::SyncSender<std::process::Child>> = OnceLock::new();
         let tx = REAPER.get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<std::process::Child>();
+            let (tx, rx) = mpsc::sync_channel::<std::process::Child>(8);
             std::thread::spawn(move || {
-                while let Ok(mut child) = rx.recv() {
-                    let _ = child.wait();
+                use std::time::{Duration, Instant};
+                let mut live: Vec<(std::process::Child, Instant)> = Vec::new();
+                loop {
+                    // Block for a new child, but wake periodically to reap/kill.
+                    match rx.recv_timeout(Duration::from_millis(500)) {
+                        Ok(child) => live.push((child, Instant::now())),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                    live.retain_mut(|(child, started)| match child.try_wait() {
+                        Ok(Some(_)) => false,               // exited cleanly → drop
+                        Ok(None) => {
+                            if started.elapsed() > Duration::from_secs(5) {
+                                let _ = child.kill();       // hung paplay → kill
+                                let _ = child.wait();
+                                false
+                            } else {
+                                true                        // still playing
+                            }
+                        }
+                        Err(_) => false,
+                    });
                 }
             });
-            tx.clone()
+            tx
         });
         if let Ok(child) = std::process::Command::new("paplay")
             .arg(file)
             .stderr(std::process::Stdio::null())
             .spawn()
         {
-            let _ = tx.send(child);
+            // Drop the ring (and the just-spawned child) if the reaper is
+            // saturated — better a missed beep than an unbounded process pile.
+            if let Err(mpsc::TrySendError::Full(mut orphan))
+            | Err(mpsc::TrySendError::Disconnected(mut orphan)) = tx.try_send(child)
+            {
+                let _ = orphan.kill();
+                let _ = orphan.wait();
+            }
         }
     }
 
