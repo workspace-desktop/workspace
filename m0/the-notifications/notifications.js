@@ -504,8 +504,8 @@ function maybeShowCrashNotice() {
             id: 0, // internal, never collides with fd.o ids (which start >0)
             app: 'Workspace',
             summary: 'Workspace recovered from a crash',
-            body: 'The desktop restarted and kept your apps running where it could. '
-                + 'Unsaved work in reconnecting apps should be intact.',
+            body: 'The desktop restarted. Apps that can reconnect kept running; '
+                + 'others may have closed, so check for unsaved work.',
             iconName: 'dialog-warning-symbolic',
             pixbuf: null,
             urgency: URGENCY_CRITICAL, // bypass DND, stays until dismissed

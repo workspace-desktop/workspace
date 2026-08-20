@@ -48,7 +48,9 @@ systemctl --user start workspace-session.target || {
 }
 # Always tear the session down on the way out, so the display manager gets a
 # clean logout no matter how this loop ends.
-trap 'systemctl --user stop workspace-session.target 2>/dev/null || true' EXIT INT TERM
+# Exit after cleanup: on INT/TERM (the display manager ending the session) we
+# must NOT fall back into the supervision loop and relaunch the compositor.
+trap 'systemctl --user stop workspace-session.target 2>/dev/null || true; exit 0' EXIT INT TERM
 
 # Compositor supervision loop. `start --wait` returns each time the compositor
 # stops; we then decide:
