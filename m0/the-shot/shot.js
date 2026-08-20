@@ -111,6 +111,7 @@ let refreshUi = () => {};
 // re-renders the chosen window on demand).
 let freezePath = null;
 let freezePicture = null; // set once the widget tree exists
+let freezeGen = 0; // bumps every show/hide — a reply from an older opening is stale
 
 function discardFreeze() {
     if (freezePath) {
@@ -128,15 +129,41 @@ function armFreeze() {
         win.set_opacity(1); // no channel — show the live/dimmed UI as before
         return;
     }
+    // Generation guard: a close+reopen before this reply lands must not let the
+    // OLD opening's frame (or its file poll) install itself into the new one —
+    // the control stream is strictly one-request-at-a-time, so a stale callback
+    // could also consume the new opening's reply (Sol review).
+    const gen = ++freezeGen;
     const name = `freeze-${GLib.get_monotonic_time()}`;
+    // Reply watchdog: if the Core never answers (channel open but wedged), the
+    // overlay must not sit mapped-but-invisible forever — show the live UI
+    // (bot review). Gen-guarded so it can't fire into a later opening.
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
+        if (gen === freezeGen && visible && !freezePath) win.set_opacity(1);
+        return GLib.SOURCE_REMOVE;
+    });
+    const dropFile = (p) => {
+        try {
+            Gio.File.new_for_path(p).delete(null);
+        } catch (e) { /* not there yet / already gone */ }
+    };
     controlRequest(`FULL ${name}`, (path, err) => {
+        if (gen !== freezeGen) {
+            // A newer opening owns the stream; this opening's capture file must
+            // not linger in the private dir (bot review).
+            if (!err && path) dropFile(path);
+            return;
+        }
         if (err) {
             if (visible) win.set_opacity(1);
             return;
         }
         let tries = 0;
         GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
-            if (!visible) return GLib.SOURCE_REMOVE;
+            if (gen !== freezeGen || !visible) {
+                dropFile(path); // canceled opening: reap the orphan capture
+                return GLib.SOURCE_REMOVE;
+            }
             if (GLib.file_test(path, GLib.FileTest.EXISTS)) {
                 freezePath = path;
                 try {
@@ -180,7 +207,12 @@ function captureRegionFromFreeze(r) {
             `area-${GLib.get_monotonic_time()}.png`,
         ]);
         sub.savev(out, 'png', [], []);
-        freezePath = null; // the full frame stays on disk; only the crop is collected
+        // The crop is saved — the big full-frame source must not leak in the
+        // private dir (one per region shot adds up; Sol review).
+        try {
+            Gio.File.new_for_path(freezePath).delete(null);
+        } catch (e) { /* already gone */ }
+        freezePath = null;
         ghost();
         collect(out);
         return true;
@@ -211,6 +243,7 @@ function show() {
 function hide() {
     if (!win) return;
     visible = false;
+    freezeGen += 1; // invalidate any in-flight freeze reply/poll
     discardFreeze();
     win.set_visible(false);
     win.set_opacity(1);

@@ -198,7 +198,7 @@ const settingsImpl = {
     ReadAsync(params, invocation) {
         const [ns, key] = params;
         if (ns === APPEARANCE && key === 'color-scheme') {
-            invocation.return_value(new GLib.Variant('(v)', [new GLib.Variant('u', COLOR_SCHEME)]));
+            invocation.return_value(new GLib.Variant('(v)', [new GLib.Variant('u', colorScheme())]));
             return;
         }
         // Unknown key: the documented not-found error so the caller falls back to its default.

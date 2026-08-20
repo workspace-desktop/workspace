@@ -714,7 +714,7 @@ function installHandleCss() {
             // pair reads as one component instead of two mismatched shapes.
             '.quick-settings .qs-sub { background: alpha(currentColor, 0.06); border-radius: 18px; padding: 8px; margin-top: 2px; }' +
             '.quick-settings .qs-sub-row { border-radius: 12px; }' +
-            '.quick-settings .qs-sub-row { border-radius: 8px; padding: 6px 8px; }' +
+            '.quick-settings .qs-sub-row { padding: 6px 8px; }' +
             '.quick-settings .qs-subtitle { font-size: 0.8em; opacity: 0.7; }' +
             '.quick-settings .qs-sub-dim { opacity: 0.6; padding: 4px 8px; }' +
             '.quick-settings .qs-pill:hover { background: alpha(currentColor, 0.16); }' +

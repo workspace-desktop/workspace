@@ -32,7 +32,11 @@ function build(ctx) {
     let liveLayouts = [];
 
     // Workspace counting policy — GNOME-style dynamic, or a fixed number.
-    const policyDd = Gtk.DropDown.new_from_strings(['Dynamic (like GNOME)', 'Fixed number']);
+    const policyDd = Gtk.DropDown.new_from_strings(['Dynamic', 'Fixed number']);
+    // Constant width: the selected label's natural size differing between the
+    // two options reflowed the entire group's control column on switch (user
+    // report) — pin the dropdown wide enough for either.
+    policyDd.set_size_request(150, -1);
     const countSpin = Gtk.SpinButton.new_with_range(1, 16, 1);
     countSpin.set_value(4);
     countSpin.set_sensitive(false);
@@ -243,10 +247,10 @@ function build(ctx) {
         proxy = null;
     });
 
-    const edges = new Gtk.Switch({ active: true });
+    const edges = new Gtk.Switch({ active: false });
     box.append(group('Behaviour', [
         row('Hot corner', 'The top-left corner opens the overview (always on)', dim('Built in')),
-        plannedRow('Active screen edges', 'Drag a window to an edge to tile it', edges),
+        plannedRow('Active screen edges', 'Snap FLOATING windows by dragging to a screen edge. (Mixed-mode drag-retiling between windows is built in.)', edges),
     ]));
 
     box.append(dim('Fullscreen apps get a workspace of their own under the dynamic policy, macOS-style.'));

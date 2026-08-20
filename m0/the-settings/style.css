@@ -204,6 +204,19 @@ window.theshell-settings spinbutton button {
   border: none;
 }
 
+/* The entry INSIDE the spinbutton keeps the stock theme's near-black text on
+ * our dark surface — force the app foreground, and a legible dim when the
+ * control is disabled (the fixed-count spinner while Dynamic is active). */
+window.theshell-settings spinbutton,
+window.theshell-settings spinbutton text {
+  color: #eceaf0;
+  caret-color: #eceaf0;
+}
+window.theshell-settings spinbutton:disabled,
+window.theshell-settings spinbutton:disabled text {
+  color: alpha(#eceaf0, 0.4);
+}
+
 window.theshell-settings entry {
   background: alpha(currentColor, 0.08);
   color: inherit;

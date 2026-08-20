@@ -285,7 +285,10 @@ export function enable(ctx) {
             // (a theme miss must degrade to the app-provided bitmap, not blank).
             const resolvable = it.iconName && iconThemeHasIcon(it.iconName);
             it.pixmap = resolvable ? null : textureFromPixmaps(get('IconPixmap'));
-            if (!resolvable) it.iconName = it.pixmap ? '' : it.iconName;
+            // Unresolvable name + no pixmap → clear the name too, so the widget
+            // falls through to the generic-executable glyph instead of a blank
+            // (bot review).
+            if (!resolvable) it.iconName = '';
             it.itemIsMenu = get('ItemIsMenu') === true;
             const menu = get('Menu');
             it.menuPath = typeof menu === 'string' && menu !== '/' ? menu : null;

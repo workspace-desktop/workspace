@@ -625,6 +625,13 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
             } else {
                 b.connect('clicked', () => {
                     pop.popdown();
+                    // Revalidate at CLICK time (the state was read at open): an
+                    // extension that mounted meanwhile must not insert twice
+                    // (bot review — the background picker already rechecks).
+                    if (item.type === 'extension') {
+                        const now = host.listExtensions().find((e) => e.uuid === item.uuid);
+                        if (!now || now.enabled) return;
+                    }
                     // Position + sequence read together, at pick time, so they can't diverge.
                     const at = insertPosOf(btn, slot);
                     apply(insertAt(currentItems(), host.slotSequence(slot), slot, at, item));

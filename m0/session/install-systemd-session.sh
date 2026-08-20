@@ -41,7 +41,10 @@ cp -f "$HERE/RUNNING-AS-A-SESSION.md" "$DATA_DIR/" 2>/dev/null || true
 # must always have it). Exec resolved to the installed payload.
 APPS_DIR="$HOME/.local/share/applications"
 mkdir -p "$APPS_DIR"
-sed "s|^Exec=.*|Exec=$PREFIX/the-settings/run-settings.sh|" \
+# Desktop Entry Exec quoting: the path goes inside double quotes with \ and "
+# escaped, so a prefix containing spaces/reserved characters still launches.
+EXEC_Q=$(printf '%s' "$PREFIX/the-settings/run-settings.sh" | sed 's/\\/\\\\/g; s/"/\\"/g')
+sed "s|^Exec=.*|Exec=\"$EXEC_Q\"|" \
     "$HERE/the-settings/org.theshell.Settings.desktop" > "$APPS_DIR/org.theshell.Settings.desktop"
 update-desktop-database "$APPS_DIR" 2>/dev/null || true
 

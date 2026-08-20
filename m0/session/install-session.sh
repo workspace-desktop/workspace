@@ -37,7 +37,10 @@ sudo install -Dm644 "$M0/the-portal/workspace-portals.conf" \
 # Settings as a REAL app in the app grid/launcher (Exec points at the checkout).
 APPS_DIR="$HOME/.local/share/applications"
 mkdir -p "$APPS_DIR"
-sed "s|^Exec=.*|Exec=$M0/the-settings/run-settings.sh|" \
+# Desktop Entry Exec quoting: the path goes inside double quotes with \ and "
+# escaped, so a prefix containing spaces/reserved characters still launches.
+EXEC_Q=$(printf '%s' "$M0/the-settings/run-settings.sh" | sed 's/\\/\\\\/g; s/"/\\"/g')
+sed "s|^Exec=.*|Exec=\"$EXEC_Q\"|" \
     "$M0/the-settings/org.theshell.Settings.desktop" > "$APPS_DIR/org.theshell.Settings.desktop"
 update-desktop-database "$APPS_DIR" 2>/dev/null || true
 

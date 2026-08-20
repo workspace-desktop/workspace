@@ -50,11 +50,17 @@ function slugify(name) {
 // same file format, same directory, so both UIs see one profile list).
 function saveProfile(name) {
     const cfg = readFile(configPath());
+    if (cfg === null) {
+        return 'config.json is unreadable — cannot save a profile from it.';
+    }
     let parsed;
     try {
         parsed = JSON.parse(cfg);
     } catch (e) {
         return 'config.json is not valid JSON — cannot save a profile from it.';
+    }
+    if (!parsed || typeof parsed !== 'object') {
+        return 'config.json holds no configuration object — cannot save a profile.';
     }
     try {
         GLib.mkdir_with_parents(PROFILES_DIR, 0o755);
@@ -62,7 +68,10 @@ function saveProfile(name) {
         if (GLib.file_test(path, GLib.FileTest.EXISTS)) {
             return `A profile named “${name}” already exists.`;
         }
-        const themeTarget = GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'theme.css']);
+        // Honor an explicit THESHELL_THEME override (same resolution as the
+        // settings Profiles page) so the profile captures the ACTIVE theme.
+        const themeTarget = GLib.getenv('THESHELL_THEME')
+            || GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'theme.css']);
         const snapshot = {
             version: 1,
             name,
@@ -91,7 +100,14 @@ function closeHud() {
 function clearState() {
     try {
         Gio.File.new_for_path(FLAG).delete(null);
-    } catch (e) { /* absent is fine */ }
+    } catch (e) {
+        // A FAILED delete with the flag still present would strand the session
+        // in edit mode with no HUD controls — keep the HUD up and bail.
+        if (GLib.file_test(FLAG, GLib.FileTest.EXISTS)) {
+            logError(e, 'edit-mode: could not clear the edit flag; staying in edit mode');
+            return;
+        }
+    }
     try {
         Gio.File.new_for_path(SNAPSHOT).delete(null);
     } catch (e) { /* absent is fine */ }
@@ -198,9 +214,17 @@ function buildHud(app) {
 export function enterEditMode(app = null) {
     try {
         GLib.mkdir_with_parents(RUNTIME_DIR, 0o700);
-        // Snapshot FIRST: a flag without a snapshot could never cancel.
-        const cfg = readFile(configPath());
-        if (cfg !== null) GLib.file_set_contents(SNAPSHOT, cfg);
+        // Snapshot FIRST: a flag without a snapshot could never cancel. Only on
+        // a FRESH entry — re-entering while active must keep the ORIGINAL
+        // entry-time snapshot, or Cancel restores mid-edit state (bot review).
+        if (!editModeActive()) {
+            const cfg = readFile(configPath());
+            if (cfg === null) {
+                logError(new Error('config unreadable'), 'edit-mode: refusing to enter without a restorable snapshot');
+                return;
+            }
+            GLib.file_set_contents(SNAPSHOT, cfg);
+        }
         GLib.file_set_contents(FLAG, '1\n');
     } catch (e) {
         logError(e, 'edit-mode: could not enter');
