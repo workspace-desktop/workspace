@@ -47,12 +47,16 @@ export function reap(pid) {
 // environment (hence the Core's WAYLAND_DISPLAY). Gio.AppInfo.launch() is avoided:
 // for DBus-activatable apps it hands the launch to the host session/systemd, which
 // starts them with the HOST's WAYLAND_DISPLAY. Throws on a bad Exec or spawn failure.
-export function spawnOnCore(info) {
+// `paths` (optional) substitute the spec's file/URL field codes — %f/%F as quoted
+// paths, %u/%U as quoted URIs — so a handler app opens the given files (used by the
+// desktop icons; the launcher itself always launches bare).
+export function spawnOnCore(info, paths = []) {
     const cmd = info.get_commandline();
     // DBusActivatable entries may legitimately omit Exec — fall back to launch()
     // (may open on the host, but launching beats refusing).
     if (!cmd) {
-        if (!info.launch([], null)) throw new Error(`launch failed for ${info.get_id()}`);
+        const files = paths.map((p) => Gio.File.new_for_path(p));
+        if (!info.launch(files, null)) throw new Error(`launch failed for ${info.get_id()}`);
         return;
     }
     // Exec field codes per the Desktop Entry spec: file/URL ones are stripped (we
@@ -64,12 +68,16 @@ export function spawnOnCore(info) {
         : null;
     const desktopPath = typeof info.get_filename === 'function' ? info.get_filename() : null;
     const name = info.get_name();
+    const qPaths = paths.map((p) => GLib.shell_quote(p)).join(' ');
+    const qUris = paths.map((p) => GLib.shell_quote(Gio.File.new_for_path(p).get_uri())).join(' ');
     const stripped = cmd
         .replace(/%%/g, '\x00')
         .replace(/%i/g, iconName ? `--icon ${GLib.shell_quote(iconName)}` : '')
         .replace(/%c/g, name ? GLib.shell_quote(name) : '')
         .replace(/%k/g, desktopPath ? GLib.shell_quote(desktopPath) : '')
-        .replace(/%[fFuUdDnNvm]/g, '')
+        .replace(/%[fF]/g, qPaths)
+        .replace(/%[uU]/g, qUris)
+        .replace(/%[dDnNvm]/g, '')
         .replace(/\x00/g, '%')
         .trim();
     const [ok, argv] = GLib.shell_parse_argv(stripped);
