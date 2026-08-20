@@ -666,6 +666,10 @@ function installHandleCss() {
             // priority as usual.
             '.theshell-menu > contents { background: rgba(28,28,34,0.98); color: #eceaf0; border-radius: 14px; padding: 12px; border: 1px solid rgba(255,255,255,0.09); box-shadow: 0 8px 28px rgba(0,0,0,0.45); }' +
             '.theshell-menu label { color: inherit; }' +
+            // ListBox rows re-assert the GTK theme's foreground (dark text on
+            // our forced-dark popover — the unreadable asthma app-menu
+            // sidebar). Rows and lists must inherit the popover's color too.
+            '.theshell-menu row, .theshell-menu list { color: inherit; background: transparent; }' +
             '.theshell-menu button { background: transparent; border: none; box-shadow: none; color: inherit; border-radius: 8px; padding: 4px 8px; }' +
             '.theshell-menu button:hover { background: alpha(currentColor, 0.12); }' +
             // Calendar popover (the clock): quiet grid, lit today.
