@@ -66,11 +66,25 @@ impl TheCore {
                         // predicates below. Swallow ONLY the key that fired — an
                         // unrelated F key pressed in between keeps its balanced
                         // press/release delivery (bot review round 2).
-                        if !pressed {
-                            if let Some(vt) = sym_vt {
-                                let slot = &mut state.pending_vt_release[(vt - 1) as usize];
-                                if *slot > 0 {
+                        // While a VT key's chord release is pending, swallow EVERY
+                        // event from that key: a re-press before the original release
+                        // (same-VT no-op switch, or a second keyboard) must not reach
+                        // the client half-paired. The first release consumes the
+                        // pending count; a later bare key-up is a no-op for clients.
+                        if let Some(vt) = sym_vt {
+                            let slot = &mut state.pending_vt_release[(vt - 1) as usize];
+                            if *slot > 0 {
+                                if !pressed {
                                     *slot -= 1;
+                                }
+                                // Chord PRESSES fall through to the branch below
+                                // (they must fire the switch and re-increment).
+                                let chord_press = pressed
+                                    && ((keysyms::KEY_XF86Switch_VT_1
+                                        ..=keysyms::KEY_XF86Switch_VT_12)
+                                        .contains(&raw_sym)
+                                        || (mods.ctrl && mods.alt));
+                                if !chord_press {
                                     return FilterResult::Intercept(());
                                 }
                             }
