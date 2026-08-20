@@ -451,15 +451,23 @@ impl TheCore {
                         .chrome_surface_under(pointer.current_location())
                         .is_none()
                 {
-                    let loc = pointer.current_location();
+                    let gloc = pointer.current_location();
                     self.pending_overview_releases.insert(button);
                     if button == BTN_LEFT && self.overview_showing() {
-                        let size = self
+                        // The overview rects are in the pointer's OUTPUT-local
+                        // space; resolve that output and shift loc into it.
+                        let gp = smithay::utils::Point::<i32, smithay::utils::Logical>::from((gloc.x as i32, gloc.y as i32));
+                        let out_geo = self
                             .space
                             .outputs()
-                            .next()
-                            .and_then(|o| self.space.output_geometry(o))
-                            .map(|g| g.size);
+                            .find_map(|o| self.space.output_geometry(o).filter(|g| g.contains(gp)))
+                            .or_else(|| {
+                                self.space.outputs().next().and_then(|o| self.space.output_geometry(o))
+                            });
+                        let loc = out_geo
+                            .map(|g| smithay::utils::Point::<f64, smithay::utils::Logical>::from((gloc.x - g.loc.x as f64, gloc.y - g.loc.y as f64)))
+                            .unwrap_or(gloc);
+                        let size = out_geo.map(|g| g.size);
                         if let Some(size) = size {
                             let h = crate::overview::hit(
                                 size,
