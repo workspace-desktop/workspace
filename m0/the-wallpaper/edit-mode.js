@@ -2,7 +2,7 @@
 //
 // Entering writes a session-wide flag ($XDG_RUNTIME_DIR/theshell/edit-mode) that
 // the bar's right-click router checks per menu-open, snapshots config.json, and
-// shows a floating top-center HUD ("Editing the Workspace layout") with the only
+// shows a floating bottom-center HUD ("Editing the Workspace layout") with the only
 // three ways out:
 //   - Save & exit           keep everything done while editing
 //   - Save as new profile…  snapshot the whole arrangement under a name, keep it
@@ -119,8 +119,11 @@ function buildHud(app) {
     LayerShell.init_for_window(win);
     LayerShell.set_namespace(win, 'theshell-edit-hud');
     LayerShell.set_layer(win, LayerShell.Layer.OVERLAY);
-    LayerShell.set_anchor(win, LayerShell.Edge.TOP, true);
-    LayerShell.set_margin(win, LayerShell.Edge.TOP, 16);
+    // BOTTOM-center, floating well above any dock: top bars own the top edge and
+    // their popovers (the add-picker) open downward — a top-anchored HUD sat
+    // exactly in their way (user report: "wrong layering").
+    LayerShell.set_anchor(win, LayerShell.Edge.BOTTOM, true);
+    LayerShell.set_margin(win, LayerShell.Edge.BOTTOM, 96);
     // On-demand keyboard: the profile-name entry needs typing; everything else
     // must not steal the seat from the session.
     LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND);

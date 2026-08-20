@@ -130,6 +130,17 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         _tm = null;
         const has = (bin) => GLib.find_program_in_path(bin) !== null;
         for (const t of TASK_MANAGERS) {
+            // GUI monitors launch via their DESKTOP ENTRY when one exists: the
+            // bare binary skips the app's launch context (Flatpak wrapper, env,
+            // helper paths) — Mission Center's Magpie gatherer failed to spawn
+            // that way (user report). Exec from the entry inherits our display.
+            if (t.desktop) {
+                const info = Gio.DesktopAppInfo.new(`${t.desktop}.desktop`);
+                if (info) {
+                    _tm = { label: `Open ${t.label}`, info };
+                    break;
+                }
+            }
             if (!has(t.bin)) continue;
             if (t.terminal) {
                 const term = ['foot', 'kgx', 'gnome-terminal', 'konsole', 'xterm'].find(has);
@@ -191,7 +202,15 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
             const tmBtn = new Gtk.Button({ label: tm.label });
             tmBtn.connect('clicked', () => {
                 close();
-                spawnDetached(tm.argv);
+                if (tm.info) {
+                    try {
+                        tm.info.launch([], null);
+                    } catch (e) {
+                        logError(e, 'bar: task manager launch failed');
+                    }
+                } else {
+                    spawnDetached(tm.argv);
+                }
             });
             list.append(tmBtn);
         }
