@@ -690,6 +690,11 @@ export class ExtensionHost {
                 // (bot review). Strikes stay reset — requarantine() only re-flags —
                 // so the next Re-enable retries cleanly.
                 ledger().requarantine(uuid, `re-enable failed: ${failed[0].reason?.message ?? 'reload error'}`);
+                // And tear down the hosts where the reload SUCCEEDED: the ledger
+                // says quarantined again, so a mounted instance lingering on some
+                // bars would contradict it (and keep a half-recovered extension
+                // half-running). Same idle-teardown path as a runtime quarantine.
+                notifyQuarantined(uuid);
                 return false;
             }
             return true;
