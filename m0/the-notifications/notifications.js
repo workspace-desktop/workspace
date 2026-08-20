@@ -515,6 +515,7 @@ function maybeShowCrashNotice() {
         if (history.length > MAX_HISTORY) history.length = MAX_HISTORY;
         emitChanged();
         showToast(n);
+        log('the-notifications: showed crash-recovery notice');
         void info; // reserved for a future details view
     } catch (e) {
         logError(e, 'the-notifications: crash-notice check failed');

@@ -64,7 +64,17 @@ while true; do
     if [ "$result" = success ] || [ "$status" = 42 ]; then
         break   # clean exit → end the session
     fi
-    # Crash. Bound the restart storm: too many crashes in a row → give up so the
+    # Crash: drop the breadcrumb the notifications daemon shows on the next start
+    # ("Workspace recovered from a crash"). Written HERE, not from the unit's
+    # ExecStopPost, because systemctl-kill / SIGKILL bypasses ExecStopPost.
+    _sd="${XDG_STATE_HOME:-$HOME/.local/state}/workspace"
+    mkdir -p "$_sd" 2>/dev/null && {
+        printf 'result=%s
+status=%s
+when=%s
+'             "$result" "$status" "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"             > "$_sd/last-crash" 2>/dev/null || true
+    }
+    # Bound the restart storm: too many crashes in a row → give up so the
     # user lands back at the greeter instead of an invisible flapping session.
     crashes=$((crashes + 1))
     if [ "$crashes" -ge 5 ]; then

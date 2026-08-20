@@ -28,8 +28,6 @@ ExecStart=%h/.local/lib/workspace/the-core --tty
 # distinguish a crash (relaunch, keep the session + app.slice) from a clean exit
 # (end the session) — systemd's Restart= can't make that distinction here.
 SuccessExitStatus=42
-# On a crash exit, drop a breadcrumb the shell reads to show the recovery notice.
-ExecStopPost=%h/.local/lib/workspace/crash-marker.sh
 OOMScoreAdjust=-600
 
 [Install]
