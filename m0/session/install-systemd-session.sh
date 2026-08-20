@@ -53,7 +53,7 @@ for svc in compositor bar wallpaper notifications; do
 Environment=THESHELL_ROOT=$PREFIX
 CONF
 done
-systemctl --user daemon-reload
+systemctl --user daemon-reload 2>/dev/null || true  # non-fatal: units load at next login
 
 echo "==> Installing the session entry (needs sudo for /usr/local)"
 sudo install -m755 "$HERE/session/workspace-systemd-session.sh" /usr/local/bin/workspace-systemd-session
