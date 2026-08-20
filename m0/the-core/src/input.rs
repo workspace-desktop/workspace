@@ -66,9 +66,14 @@ impl TheCore {
                         // predicates below. Swallow ONLY the key that fired — an
                         // unrelated F key pressed in between keeps its balanced
                         // press/release delivery (bot review round 2).
-                        if !pressed && sym_vt.is_some() && state.pending_vt_release == sym_vt {
-                            state.pending_vt_release = None;
-                            return FilterResult::Intercept(());
+                        if !pressed {
+                            if let Some(vt) = sym_vt {
+                                let bit = 1u16 << (vt - 1);
+                                if state.pending_vt_release & bit != 0 {
+                                    state.pending_vt_release &= !bit;
+                                    return FilterResult::Intercept(());
+                                }
+                            }
                         }
                         let chord = (keysyms::KEY_XF86Switch_VT_1
                             ..=keysyms::KEY_XF86Switch_VT_12)
@@ -82,9 +87,9 @@ impl TheCore {
                                     if let Err(e) = udev.session.change_vt(vt) {
                                         tracing::warn!(error = %e, vt, "vt switch failed");
                                     }
-                                    state.pending_vt_release = Some(vt);
+                                    state.pending_vt_release |= 1u16 << (vt - 1);
                                 } else {
-                                    state.pending_vt_release = None;
+                                    state.pending_vt_release &= !(1u16 << (vt - 1));
                                 }
                                 // Swallow press AND release: no client should see half a
                                 // chord for a key that moved the whole seat elsewhere.
