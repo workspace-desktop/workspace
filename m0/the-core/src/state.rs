@@ -231,6 +231,9 @@ pub struct TheCore {
     /// Accumulated wheel travel while the overview is up — scrolling walks
     /// workspaces (GNOME), one step per wheel notch (±15.0).
     pub overview_scroll_accum: f64,
+    /// In-flight workspace-switch slide (purely visual; the logical switch is
+    /// instant). `None` when settled. See workspace.rs / overview.rs.
+    pub ws_slide: Option<crate::workspace::WsSlide>,
     /// wl_surfaces whose zwlr_layer_surface role object the client has destroyed.
     /// smithay 0.7.0 resets their cached layer state to size 0×0 / no anchors but
     /// leaves its validating pre-commit hook installed, so the client's perfectly
@@ -659,6 +662,7 @@ impl TheCore {
             vmwgfx: vmwgfx_detected,
             hot_corner_inside: false,
             overview_scroll_accum: 0.0,
+            ws_slide: None,
             dead_layer_surfaces: std::collections::HashSet::new(),
             focused_layer: None,
             focus_before_layer: None,

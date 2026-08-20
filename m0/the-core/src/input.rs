@@ -50,7 +50,14 @@ impl TheCore {
                         // the plain picker captures here. Modifier chords (Super+X,
                         // Ctrl/Alt+key) fall through to the bindings below — only
                         // unmodified text / edit keys are search input.
-                        if state.overview_showing() && !state.overview.app_grid {
+                        // A keyboard-interactive LAYER (launcher, screenshot tool)
+                        // holds keyboard focus: its keys are ITS keys — the overview
+                        // capture below must not intercept them (belt-and-braces on
+                        // top of closing the overview when the shot maps).
+                        if state.overview_showing()
+                            && !state.overview.app_grid
+                            && state.focused_layer.is_none()
+                        {
                             let sym = keysym.modified_sym().raw();
                             let chord = mods.logo || mods.ctrl || mods.alt;
                             // Esc while the picker owns the screen: a PRESS with a
@@ -714,7 +721,10 @@ impl TheCore {
                 // wheel notch (±15.0 accumulated — trackpads add up too); no
                 // wrap-around, matching GNOME. The APP_GRID stage cedes input to
                 // the grid client (it pages itself), so only the picker captures.
-                if self.overview_showing() && !self.overview.app_grid {
+                if self.overview_showing()
+                    && !self.overview.app_grid
+                    && self.focused_layer.is_none()
+                {
                     let amount = if vertical_amount != 0.0 {
                         vertical_amount
                     } else {
@@ -728,15 +738,57 @@ impl TheCore {
                             -1
                         };
                         self.overview_scroll_accum = 0.0;
-                        let next = (self.active_workspace as i32 + step)
-                            .clamp(0, self.workspaces.len() as i32 - 1);
-                        if next as usize != self.active_workspace {
-                            self.activate_workspace(next as u32);
-                            self.queue_redraw();
+                        // An EMPTY workspace list would invert the clamp range
+                        // and panic (min > max) — degrade to a no-op (Kimi).
+                        let last = self.workspaces.len() as i32 - 1;
+                        if last >= 0 {
+                            let next = (self.active_workspace as i32 + step).clamp(0, last);
+                            if next as usize != self.active_workspace {
+                                self.activate_workspace(next as u32);
+                                self.queue_redraw();
+                            }
                         }
                     }
                     return;
                 }
+                // SUPER + wheel on the desktop: same workspace walk as the
+                // overview (one step per notch, accumulated for trackpads, no
+                // wrap) — the chord GNOME users reach for without opening the
+                // overview first. Swallowed: a client must not also scroll.
+                let logo_held = self
+                    .seat
+                    .get_keyboard()
+                    .map(|k| k.modifier_state().logo)
+                    .unwrap_or(false);
+                // Desktop only: with the APP_GRID stage or a keyboard-interactive
+                // layer focused, the axis event belongs to that client (bot review).
+                if logo_held && !self.overview_showing() && self.focused_layer.is_none() {
+                    let amount = if vertical_amount != 0.0 {
+                        vertical_amount
+                    } else {
+                        horizontal_amount
+                    };
+                    self.overview_scroll_accum += amount;
+                    if self.overview_scroll_accum.abs() >= 15.0 {
+                        let step: i32 = if self.overview_scroll_accum > 0.0 { 1 } else { -1 };
+                        self.overview_scroll_accum = 0.0;
+                        // An EMPTY workspace list would invert the clamp range
+                        // and panic (min > max) — degrade to a no-op (Kimi).
+                        let last = self.workspaces.len() as i32 - 1;
+                        if last >= 0 {
+                            let next = (self.active_workspace as i32 + step).clamp(0, last);
+                            if next as usize != self.active_workspace {
+                                self.activate_workspace(next as u32);
+                                self.queue_redraw();
+                            }
+                        }
+                    }
+                    return;
+                }
+                // A plain (non-chord) scroll ends any accumulate-toward-a-switch
+                // session: sub-threshold residue must not combine with a LATER
+                // chord/overview gesture into a surprise switch (bot review).
+                self.overview_scroll_accum = 0.0;
                 let horizontal_amount_discrete = event.amount_v120(Axis::Horizontal);
                 let vertical_amount_discrete = event.amount_v120(Axis::Vertical);
 

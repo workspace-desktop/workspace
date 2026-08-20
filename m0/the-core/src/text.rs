@@ -32,7 +32,24 @@ impl Default for TextRenderer {
 impl TextRenderer {
     pub fn new() -> Self {
         Self {
-            font_system: FontSystem::new(),
+            font_system: {
+                let mut fs = FontSystem::new();
+                // fontdb's default sans on most distros is DejaVu Sans — visibly
+                // not the shell's look (user report). Prefer the families the
+                // desktop actually uses, first one present wins.
+                let present: std::collections::HashSet<String> = fs
+                    .db()
+                    .faces()
+                    .flat_map(|f| f.families.iter().map(|(name, _)| name.clone()))
+                    .collect();
+                for fam in ["Cantarell", "Inter", "Ubuntu", "Noto Sans"] {
+                    if present.contains(fam) {
+                        fs.db_mut().set_sans_serif_family(fam);
+                        break;
+                    }
+                }
+                fs
+            },
             swash_cache: SwashCache::new(),
         }
     }
