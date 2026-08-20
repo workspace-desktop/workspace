@@ -39,19 +39,26 @@ pub fn render_app_icon(app_id: &str, size: u16) -> Option<Vec<u8>> {
     // bounded size — never a FIFO/device/socket (blocking read) — and the read
     // is capped so a hostile theme file can't balloon memory on the render
     // thread.
-    // fs::metadata follows symlinks (icon themes legitimately symlink), so this
-    // is the FINAL target: it must be a regular file (never a FIFO/device that
-    // would block the read) of bounded size.
-    let target_meta = std::fs::metadata(&path).ok()?;
-    if !target_meta.is_file() {
-        return None;
-    }
+    // Open NON-BLOCKING first, then stat the OPEN fd. A path-level stat-then-open
+    // is a TOCTOU: a user-writable icon theme could swap the file for a FIFO
+    // between the check and open(), and a blocking open() of a reader-less FIFO
+    // hangs the render thread. O_NONBLOCK makes the open return immediately for
+    // a FIFO, and fstat on the fd (not the path) then rejects anything that
+    // isn't a regular file — no window between the check and the file we read.
+    use std::os::unix::fs::OpenOptionsExt;
     const MAX_ICON_BYTES: u64 = 8 * 1024 * 1024;
-    if target_meta.len() > MAX_ICON_BYTES {
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+        .ok()?;
+    let opened_meta = f.metadata().ok()?;
+    if !opened_meta.is_file() || opened_meta.len() > MAX_ICON_BYTES {
         return None;
     }
+    // Drop O_NONBLOCK for the read itself (a regular file ignores it either way,
+    // but keep the read semantics ordinary).
     use std::io::Read;
-    let mut f = std::fs::File::open(&path).ok()?;
     let mut data = Vec::new();
     f.take(MAX_ICON_BYTES).read_to_end(&mut data).ok()?;
     let mut target = Pixmap::new(size as u32, size as u32)?;

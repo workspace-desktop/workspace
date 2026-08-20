@@ -380,7 +380,11 @@ pub fn init_winit(
                     }
                 }
                 WinitEvent::CloseRequested => {
-                    state.loop_signal.stop();
+                    // Set the shutdown flag the manual dispatch loop polls, not
+                    // just the loop-signal ping (which the loop no longer treats
+                    // as an exit) — else closing the nested window spins instead
+                    // of exiting.
+                    state.finish_shutdown();
                 }
                 _ => (),
             }

@@ -2336,38 +2336,47 @@ impl TheCore {
             }
         };
         let Some(file) = file else { return };
-        // ONE long-lived reaper (not a thread per ring). BOUNDED so a hung
-        // paplay (no audio socket → connect blocks forever) can't let a
-        // sustained client bell accumulate processes without limit: the
-        // channel is capped, over-cap rings are dropped, and the reaper
-        // KILLS a child that has outlived a short deadline instead of
-        // blocking on wait() forever (pre-release resilience audit).
-        static REAPER: OnceLock<mpsc::SyncSender<std::process::Child>> = OnceLock::new();
+        // ONE long-lived reaper (not a thread per ring). The compositor thread
+        // only does a non-blocking send — NEVER a wait()/kill() (those can stall
+        // event dispatch). All process lifecycle lives in the reaper thread,
+        // which enforces the real bound: a hung paplay (no audio socket → its
+        // connect blocks forever) can't accumulate processes because the reaper
+        // kills any child past a 5s deadline AND caps the live set, killing the
+        // oldest beyond the cap. (Pre-release resilience audit.)
+        static REAPER: OnceLock<mpsc::Sender<std::process::Child>> = OnceLock::new();
         let tx = REAPER.get_or_init(|| {
-            let (tx, rx) = mpsc::sync_channel::<std::process::Child>(8);
+            let (tx, rx) = mpsc::channel::<std::process::Child>();
             std::thread::spawn(move || {
                 use std::time::{Duration, Instant};
+                const MAX_LIVE: usize = 16; // hard cap on concurrent paplay children
                 let mut live: Vec<(std::process::Child, Instant)> = Vec::new();
                 loop {
-                    // Block for a new child, but wake periodically to reap/kill.
                     match rx.recv_timeout(Duration::from_millis(500)) {
                         Ok(child) => live.push((child, Instant::now())),
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
+                    // Reap the finished; kill anything past the play deadline.
                     live.retain_mut(|(child, started)| match child.try_wait() {
-                        Ok(Some(_)) => false,               // exited cleanly → drop
+                        Ok(Some(_)) => false,
                         Ok(None) => {
                             if started.elapsed() > Duration::from_secs(5) {
-                                let _ = child.kill();       // hung paplay → kill
+                                let _ = child.kill();
                                 let _ = child.wait();
                                 false
                             } else {
-                                true                        // still playing
+                                true
                             }
                         }
                         Err(_) => false,
                     });
+                    // Over the cap (sustained bell + hung audio): kill oldest
+                    // first until back under it.
+                    while live.len() > MAX_LIVE {
+                        let (mut child, _) = live.remove(0);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
                 }
             });
             tx
@@ -2377,18 +2386,14 @@ impl TheCore {
             .stderr(std::process::Stdio::null())
             .spawn()
         {
-            // Drop the ring (and the just-spawned child) if the reaper is
-            // saturated — better a missed beep than an unbounded process pile.
-            if let Err(mpsc::TrySendError::Full(mut orphan))
-            | Err(mpsc::TrySendError::Disconnected(mut orphan)) = tx.try_send(child)
-            {
-                let _ = orphan.kill();
-                let _ = orphan.wait();
-            }
+            // Non-blocking hand-off; if the reaper thread is gone the child is
+            // dropped (std does not reap on drop, but the reaper's absence only
+            // happens at shutdown).
+            let _ = tx.send(child);
         }
     }
 
-    fn finish_shutdown(&mut self) {
+    pub(crate) fn finish_shutdown(&mut self) {
         if !self.shutdown_requested {
             self.shutdown_requested = true;
             self.loop_signal.stop();
