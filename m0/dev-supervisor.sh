@@ -52,16 +52,25 @@ HB_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/theshell/bar-heartbeat.$$"
 export THESHELL_BAR_HEARTBEAT="$HB_FILE"
 FAULTS_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/theshell/bar/faults.json"
 
-# Count quarantined extensions in the bar's fault ledger (grep, no jq dependency —
-# faults.js writes pretty JSON so the flag is one-per-line). grep -c always prints
-# the count to stdout (even "0"); the assignment discards grep's exit status, so we
-# must NOT `|| echo 0` inside the $() — that would append a SECOND "0" and make the
-# value non-numeric. Empty (file absent) → 0.
-quarantine_count() {
-    local n
-    n="$(grep -c '"quarantined": true' "$FAULTS_FILE" 2>/dev/null)"
-    [ -n "$n" ] || n=0
-    printf '%s\n' "$n"
+# The IDENTITIES of quarantined extensions in the bar's fault ledger, as one
+# sorted space-joined line (awk, no jq dependency — faults.js writes pretty JSON,
+# so each uuid key and its quarantined flag sit on their own lines in order).
+# Identities, not a count: a clear + a fresh quarantine between two bar exits
+# leaves the COUNT equal, which would hide the newly contained fault from the
+# crash-budget reset (bot review). Empty output = none / no ledger.
+quarantine_ids() {
+    awk -F'"' '
+        /^    "[^"]+": \{/ { cur=$2 }        # per-uuid record: 4-space "uuid": {
+        /"quarantined": true/ { if (cur != "") print cur }
+    ' "$FAULTS_FILE" 2>/dev/null | sort -u | tr '\n' ' '
+}
+# True if $2 (space-joined new ids) contains an id absent from $1 (old ids).
+has_new_quarantine() {
+    local old=" $1 " id
+    for id in $2; do
+        case "$old" in *" $id "*) ;; *) return 0 ;; esac
+    done
+    return 1
 }
 # True if the supervised bar is alive but its main loop is hung. A MISSING heartbeat
 # is "still starting" (not hung) until BAR_STARTUP_GRACE elapses; once the file
@@ -445,7 +454,7 @@ BAR_FAST=0
 BAR_DISABLED=0
 BAR_DISABLED_AT=0            # when we gave up on the bar (for the decay retry)
 BAR_HANG=0                  # set when we killed the bar for a stale heartbeat
-BAR_QUARANTINED=$(quarantine_count)  # ext-quarantine count as of the last (re)start
+BAR_QUARANTINED="$(quarantine_ids)"  # quarantined-ext IDENTITIES as of the last (re)start
 WALL_FAST=0
 WALL_DISABLED=0
 NOTIF_FAST=0
@@ -542,8 +551,8 @@ while true; do
         # If the bar quarantined a faulty extension since it last started, the fault
         # is now contained — give it a fresh crash budget so one bad extension doesn't
         # burn the bar's give-up allowance.
-        qc="$(quarantine_count)"
-        if [ "$qc" -gt "$BAR_QUARANTINED" ]; then
+        qc="$(quarantine_ids)"
+        if has_new_quarantine "$BAR_QUARANTINED" "$qc"; then
             echo "[supervisor] the-bar quarantined a faulty extension; resetting its crash budget"
             BAR_FAST=0
         fi

@@ -528,7 +528,26 @@ function appendExtensions(box, c, actions, set) {
             reenable.add_css_class('theshell-accent');
             reenable.set_tooltip_text('Lift the quarantine and load this extension again');
             reenable.connect('clicked', () => {
-                try { actions.clearQuarantine(e.uuid); } catch (err) { logError(err, 'clearQuarantine'); }
+                // The reload is async — reflect it in place and clear the warning
+                // once it completes, so the row doesn't keep showing ⚠/Re-enable
+                // for an extension that is already back (bot review).
+                reenable.set_sensitive(false);
+                reenable.set_label('Re-enabling…');
+                try {
+                    Promise.resolve(actions.clearQuarantine(e.uuid)).then(() => {
+                        nameLabel.set_label(e.name);
+                        nameLabel.set_tooltip_text(null);
+                        if (reenable.get_parent()) row1.remove(reenable);
+                    }).catch((err) => {
+                        logError(err, 'clearQuarantine');
+                        reenable.set_sensitive(true);
+                        reenable.set_label('Re-enable');
+                    });
+                } catch (err) {
+                    logError(err, 'clearQuarantine');
+                    reenable.set_sensitive(true);
+                    reenable.set_label('Re-enable');
+                }
             });
             row1.append(reenable);
         }

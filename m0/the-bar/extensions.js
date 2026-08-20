@@ -652,14 +652,18 @@ export class ExtensionHost {
     // Clear a quarantine and try to load the extension again (user re-enable).
     // The ledger is process-wide, so the reload runs in EVERY live host — an
     // extension mounted on several bars must come back on all of them, not just
-    // the bar whose editor the user clicked in (bot review).
+    // the bar whose editor the user clicked in (bot review). Returns a promise
+    // that settles when every reload has finished, so the editor can refresh its
+    // row only once the extension is actually back (bot review).
     clearQuarantine(uuid) {
         ledger().clearQuarantine(uuid);
+        const loads = [];
         for (const h of _hosts) {
             const dir = h._knownDirs.get(uuid);
             if (dir && !h._disposed)
-                h._loadExtension(dir).catch((e) => logError(e, `[bar/ext] re-enable ${uuid} failed`));
+                loads.push(h._loadExtension(dir).catch((e) => logError(e, `[bar/ext] re-enable ${uuid} failed`)));
         }
+        return Promise.allSettled(loads);
     }
 
     // A soft strike just quarantined `uuid` at RUNTIME — tear its live instance down
