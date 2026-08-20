@@ -2114,6 +2114,12 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
                 }
             }
             state.space.unmap_output(&surface.output);
+            // A hidden overview dash stashed for this output would otherwise be
+            // revived onto a dead Output on the next overview open (invisible,
+            // and it leaks the Output) — drop it with the output (resilience F3).
+            state
+                .hidden_dashes
+                .retain(|(o, _)| o != &surface.output);
             state
                 .display_handle
                 .remove_global::<TheCore>(surface.global);
@@ -2229,6 +2235,9 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
                 rehome_stranded(&mut state.space, dead_geo, target_geo);
             }
             state_unmap(&mut state.space, &surface.output);
+            state
+                .hidden_dashes
+                .retain(|(o, _)| o != &surface.output);
             state
                 .display_handle
                 .remove_global::<TheCore>(surface.global);

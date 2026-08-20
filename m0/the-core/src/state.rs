@@ -1166,8 +1166,17 @@ impl TheCore {
     /// safe to call on every overview toggle and on a dash's commit.
     pub fn reconcile_dash_layers(&mut self) {
         if self.overview.showing {
-            // Re-map every stashed dash (a dead surface just errors, harmless).
+            // Re-map every stashed dash. Skip any whose OUTPUT is no longer in
+            // the space: layer_map_for_output would lazily CREATE a map on the
+            // dead Output and map the dash into that orphan (invisible + leaks
+            // the Output). Output removal already prunes hidden_dashes, so this
+            // is belt-and-suspenders (resilience F3).
+            let live: std::collections::HashSet<String> =
+                self.space.outputs().map(|o| o.name()).collect();
             for (output, layer) in std::mem::take(&mut self.hidden_dashes) {
+                if !live.contains(&output.name()) {
+                    continue;
+                }
                 let mut map = layer_map_for_output(&output);
                 let _ = map.map_layer(&layer);
             }

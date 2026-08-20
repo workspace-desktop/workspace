@@ -716,11 +716,12 @@ export class ExtensionHost {
             logError(err, `[bar/ext ${uuid}] unload() threw`);
         }
         e.ctx._dispose(); // frees EVERY tracked timer/handler/subscription
-        try {
-            e.widget.run_dispose();
-        } catch (err) {
-            // best-effort GObject cycle break
-        }
+        // NOT run_dispose(): the slot.remove() above already dropped the last
+        // container ref, so GJS finalizes the widget once the extension's own
+        // closures release it. run_dispose() force-disposes the GObject under a
+        // still-live wrapper, and an in-flight D-Bus/subprocess callback then
+        // throws "already disposed" (the hazard wallpaper.js explicitly warns
+        // about). Let normal GC handle it.
         if (e.debounce) GLib.source_remove(e.debounce);
         if (!keepMonitor && e.monitor) e.monitor.cancel();
         this._exts.delete(uuid);
