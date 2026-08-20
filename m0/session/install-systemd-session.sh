@@ -24,6 +24,9 @@ CORE_BIN="$HERE/the-core/target/release/the-core"
 
 echo "==> Installing shell payload to $PREFIX"
 mkdir -p "$PREFIX" "$UNIT_DIR" "$DATA_DIR"
+# The units append logs under the state dir; create it at install time too so
+# even the very first login never races systemd's stdio setup (see the wrapper).
+mkdir -p "${XDG_STATE_HOME:-$HOME/.local/state}/workspace"
 install -m755 "$CORE_BIN" "$PREFIX/the-core"
 install -m755 "$HERE/session/lib/run-gjs.sh" "$PREFIX/run-gjs.sh"
 install -m755 "$HERE/session/lib/crash-marker.sh" "$PREFIX/crash-marker.sh"
