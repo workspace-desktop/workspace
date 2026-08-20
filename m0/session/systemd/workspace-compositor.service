@@ -5,9 +5,16 @@ Documentation=file:%h/.local/share/workspace/RUNNING-AS-A-SESSION.md
 Requires=workspace-wayland.socket
 After=workspace-wayland.socket
 PartOf=workspace-session.target
+# Keep the shell components running WHENEVER the compositor is active — after a
+# crash+restart, BindsTo stopped them; Upholds brings them back (systemd 249+).
+Upholds=workspace-bar.service workspace-wallpaper.service workspace-notifications.service
 
 [Service]
 Type=exec
+# The units append here so the crash notice's "Open logs" has a real file.
+StateDirectory=workspace
+StandardOutput=append:%S/workspace/session.log
+StandardError=append:%S/workspace/session.log
 # Pass workspace-wayland.socket's fd to the-core (LISTEN_FDS); names differ so
 # this must be explicit. the-core adopts it; WAYLAND_DISPLAY names it for clients.
 Sockets=workspace-wayland.socket

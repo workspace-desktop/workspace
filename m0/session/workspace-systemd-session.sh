@@ -10,6 +10,9 @@ export XDG_CURRENT_DESKTOP=Workspace
 export XDG_SESSION_DESKTOP=Workspace
 export GDK_BACKEND=wayland
 export QT_QPA_PLATFORM=wayland
+# The wayland socket name, exported BEFORE import-environment so D-Bus-activated
+# apps get the right display (systemd owns wayland-0 via the .socket unit).
+export WAYLAND_DISPLAY=wayland-0
 
 # Seed the keyboard layout from the system config (the-core reads XKB_DEFAULT_*),
 # guarding each of layout/variant independently.
@@ -33,6 +36,21 @@ if command -v dbus-update-activation-environment >/dev/null 2>&1; then
     dbus-update-activation-environment --systemd $vars 2>/dev/null || true
 fi
 
-# Start the session and block until it exits (logout / Exit Workspace). --wait
-# keeps this script — and thus the DM's session — alive for the target's life.
-exec systemctl --user start --wait workspace-session.target
+# Clear any leftover start-limit / failed state from a previous session.
+systemctl --user reset-failed workspace-compositor.service 2>/dev/null || true
+
+# Bring the session up.
+systemctl --user start workspace-session.target || {
+    echo "workspace: failed to start the session target" >&2
+    exit 1
+}
+
+# Block on the COMPOSITOR service, not the target: --wait returns when it stops
+# for good. A crash auto-restarts it (Restart=on-failure) so --wait keeps
+# waiting; a clean "Exit Workspace" (status 42 → SuccessExitStatus) makes it
+# stay inactive and --wait returns → we tear the session down and the display
+# manager regains control.
+systemctl --user start --wait workspace-compositor.service || true
+
+# Session over — stop everything so logout is clean.
+systemctl --user stop workspace-session.target 2>/dev/null || true

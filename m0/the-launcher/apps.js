@@ -96,7 +96,12 @@ export function appSliceArgv(argv) {
     if (GLib.getenv('THESHELL_APP_SLICE') !== '1') return argv;
     if (!GLib.find_program_in_path('systemd-run')) return argv;
     return ['systemd-run', '--user', '--scope', '--quiet', '--collect',
-        '--slice=app.slice', '--', ...argv];
+        '--slice=app.slice',
+        // Reaped on logout (BindsTo the session), untouched by a compositor
+        // restart (lives in app.slice, not the compositor cgroup).
+        '--property=After=workspace-session.target',
+        '--property=BindsTo=workspace-session.target',
+        '--', ...argv];
 }
 
 // mtime (unix seconds) of a path, or 0 when unreadable — sorts degrade, never throw.

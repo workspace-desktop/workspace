@@ -380,6 +380,11 @@ pub fn launch(entry: &AppEntry, socket: &std::ffi::OsStr) {
             "--quiet",
             "--collect",
             "--slice=app.slice",
+            // Stop with the SESSION (logout), but NOT with the compositor: the
+            // scope lives in app.slice, so a compositor restart leaves it alone,
+            // while binding to the session target reaps it on logout (bot review).
+            "--property=After=workspace-session.target",
+            "--property=BindsTo=workspace-session.target",
             "--",
             "/bin/sh",
             "-c",

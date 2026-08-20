@@ -58,6 +58,12 @@ systemctl --user daemon-reload
 echo "==> Installing the session entry (needs sudo for /usr/local)"
 sudo install -m755 "$HERE/session/workspace-systemd-session.sh" /usr/local/bin/workspace-systemd-session
 sudo install -m644 "$HERE/session/workspace-systemd.desktop" /usr/share/wayland-sessions/workspace-systemd.desktop
+# Portal backend + routing, so screenshots / settings portals resolve (without
+# these, external apps' portal requests time out).
+sudo install -Dm644 "$HERE/the-portal/theshell.portal" \
+    /usr/share/xdg-desktop-portal/portals/theshell.portal
+sudo install -Dm644 "$HERE/the-portal/workspace-portals.conf" \
+    /usr/share/xdg-desktop-portal/workspace-portals.conf
 
 echo "==> Done. Log out and pick 'Workspace (systemd)' at the greeter."
 echo "    Live test now (nested) with: systemctl --user start workspace-session.target"

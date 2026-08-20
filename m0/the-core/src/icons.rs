@@ -47,7 +47,7 @@ pub fn render_app_icon(app_id: &str, size: u16) -> Option<Vec<u8>> {
     // isn't a regular file — no window between the check and the file we read.
     use std::os::unix::fs::OpenOptionsExt;
     const MAX_ICON_BYTES: u64 = 8 * 1024 * 1024;
-    let mut f = std::fs::OpenOptions::new()
+    let f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(&path)

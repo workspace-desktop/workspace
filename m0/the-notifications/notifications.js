@@ -485,6 +485,7 @@ function maybeShowCrashNotice() {
             if (ok) info = new TextDecoder().decode(bytes);
         } catch (e) { /* unreadable — still show the generic notice */ }
         try { Gio.File.new_for_path(marker).delete(null); } catch (e) { /* ignore */ }
+        // The systemd units append here (StandardOutput=append:%S/workspace/session.log).
         const logPath = GLib.build_filenamev([
             GLib.get_user_state_dir(), 'workspace', 'session.log']);
         const n = {

@@ -8,6 +8,9 @@ PartOf=workspace-session.target
 
 [Service]
 Type=exec
+StateDirectory=workspace
+StandardOutput=append:%S/workspace/session.log
+StandardError=append:%S/workspace/session.log
 Environment=WAYLAND_DISPLAY=wayland-0
 Environment=GDK_BACKEND=wayland
 # gtk4-layer-shell must be preloaded before libwayland (the bar/wallpaper/notifs
