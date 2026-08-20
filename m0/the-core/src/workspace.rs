@@ -68,7 +68,39 @@ impl WorkspacePolicy {
     }
 }
 
+/// An in-flight workspace-switch slide: the OLD workspace's (stashed) windows
+/// glide out while the new ones glide in, GNOME-style. Purely visual — input,
+/// focus and the bus all see the switch instantly; this only affects how the
+/// next ~quarter second is painted.
+pub struct WsSlide {
+    /// The workspace we switched away from (its `stashed` windows are drawn).
+    pub from: usize,
+    /// +1 = moved to a higher index (new content enters from the right).
+    pub dir: i32,
+    pub since: std::time::Instant,
+}
+
+/// Slide duration. Matches the overview zoom's feel; long enough to read the
+/// motion, short enough to never gate input (which is not blocked anyway).
+pub const WS_SLIDE_MS: u64 = 220;
+
 impl TheCore {
+    /// Raw slide progress in `[0, 1]`; 1.0 = settled (or no slide at all).
+    pub fn ws_slide_progress(&self) -> f32 {
+        self.ws_slide
+            .as_ref()
+            .map(|s| {
+                (s.since.elapsed().as_millis() as f32 / WS_SLIDE_MS as f32).clamp(0.0, 1.0)
+            })
+            .unwrap_or(1.0)
+    }
+
+    /// True while slide frames still need painting (drives the bounded
+    /// keep-painting burst in both backends, like the overview zoom).
+    pub fn ws_slide_anim_active(&self) -> bool {
+        self.ws_slide.is_some() && self.ws_slide_progress() < 1.0
+    }
+
     /// Switch to workspace `requested` (wrapped into `0..WORKSPACE_COUNT`).
     ///
     /// Unmaps the active workspace's windows, restores the target's, mirrors the
@@ -89,6 +121,17 @@ impl TheCore {
         let target = (requested as usize).min(self.workspaces.len().saturating_sub(1));
         if target == self.active_workspace {
             return;
+        }
+        // Arm the visual slide (desktop only: the overview recomposition has its
+        // own presentation, and mixing the two scenes would double-animate).
+        if !self.overview.showing {
+            self.ws_slide = Some(WsSlide {
+                from: self.active_workspace,
+                dir: if target > self.active_workspace { 1 } else { -1 },
+                since: std::time::Instant::now(),
+            });
+        } else {
+            self.ws_slide = None;
         }
 
         // Cancel any in-flight pointer grab (interactive move/resize) so the

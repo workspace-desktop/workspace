@@ -737,6 +737,34 @@ impl TheCore {
                     }
                     return;
                 }
+                // SUPER + wheel on the desktop: same workspace walk as the
+                // overview (one step per notch, accumulated for trackpads, no
+                // wrap) — the chord GNOME users reach for without opening the
+                // overview first. Swallowed: a client must not also scroll.
+                let logo_held = self
+                    .seat
+                    .get_keyboard()
+                    .map(|k| k.modifier_state().logo)
+                    .unwrap_or(false);
+                if logo_held {
+                    let amount = if vertical_amount != 0.0 {
+                        vertical_amount
+                    } else {
+                        horizontal_amount
+                    };
+                    self.overview_scroll_accum += amount;
+                    if self.overview_scroll_accum.abs() >= 15.0 {
+                        let step: i32 = if self.overview_scroll_accum > 0.0 { 1 } else { -1 };
+                        self.overview_scroll_accum = 0.0;
+                        let next = (self.active_workspace as i32 + step)
+                            .clamp(0, self.workspaces.len() as i32 - 1);
+                        if next as usize != self.active_workspace {
+                            self.activate_workspace(next as u32);
+                            self.queue_redraw();
+                        }
+                    }
+                    return;
+                }
                 let horizontal_amount_discrete = event.amount_v120(Axis::Horizontal);
                 let vertical_amount_discrete = event.amount_v120(Axis::Vertical);
 

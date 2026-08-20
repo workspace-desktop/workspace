@@ -228,17 +228,25 @@ pub fn init_winit(
                         }
                         Ok((renderer, mut framebuffer)) => {
                         bound_once = true;
-                        let res = if state.overview_render_active() {
+                        let res = if state.overview_render_active() || state.ws_slide_anim_active() {
                             // Overview mode: the scene is recomposed (backdrop, the
                             // shrunken rounded tile, the workspace strip, the bar on
                             // top) — hand the damage tracker the overview's element
                             // list instead of space::render_output's 1:1 composition.
                             // The normal overlays (drop pill, tab chrome) belong to
                             // the 1:1 scene and are skipped with it.
-                            let t = state.overview_t();
-                            let mut elements = crate::overview::overview_elements::<GlesRenderer>(
-                                state, renderer, &output, t,
-                            );
+                            let mut elements = if state.overview_render_active() {
+                                let t = state.overview_t();
+                                crate::overview::overview_elements::<GlesRenderer>(
+                                    state, renderer, &output, t,
+                                )
+                            } else {
+                                // Workspace-switch slide: both workspaces glide over
+                                // a static wallpaper (clears state.ws_slide when done).
+                                crate::overview::slide_elements::<GlesRenderer>(
+                                    state, renderer, &output,
+                                )
+                            };
                             // The exit fade must cover the overview too (logout
                             // from the power menu while it's open).
                             if let Some(alpha) = state.shutdown_fade_alpha() {
@@ -374,6 +382,7 @@ pub fn init_winit(
                     });
                     if (overlay_anim_active && state.drag_preview.is_some())
                         || state.overview_anim_active()
+        || state.ws_slide_anim_active()
                         || state.session_anim_active()
                     {
                         state.queue_redraw();

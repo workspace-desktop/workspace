@@ -1200,6 +1200,108 @@ fn inflate(r: Rectangle<i32, Logical>, d: i32) -> Rectangle<i32, Logical> {
 /// bar chrome → thumbnails (content, then ring) → the window spread → the fading
 /// 1:1 wallpaper → the backdrop. Handed straight to the damage tracker (bypasses
 /// `space::render_output`, which composites 1:1).
+/// The workspace-switch SLIDE scene: both workspaces' windows glide horizontally
+/// over a static wallpaper, under static bars — GNOME's switch feel. Reuses the
+/// overview's composition toolkit (surface trees, stashed scenes, wrap_into's
+/// scale-1 relocation) and renders through the same damage-tracked path.
+///
+/// Clears `state.ws_slide` itself once settled, so the backends' render branch
+/// condition (`ws_slide_anim_active`) goes false and the normal 1:1 path resumes.
+pub fn slide_elements<R>(
+    state: &mut TheCore,
+    renderer: &mut R,
+    output: &Output,
+) -> Vec<OverviewElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + Send + 'static,
+{
+    let Some(out_geo) = state.space.output_geometry(output) else {
+        return Vec::new();
+    };
+    let oscale = output.current_scale().fractional_scale();
+    let full = out_geo.size;
+    let p = state.ws_slide_progress();
+    let Some(slide) = state.ws_slide.as_ref() else {
+        return Vec::new();
+    };
+    // p can cross 1.0 between the caller's branch check and here: render the
+    // SETTLED scene (offsets zero, old workspace fully out) rather than an empty
+    // frame, and clear the slide so the next frame takes the normal 1:1 path.
+    let e = crate::overlay::ease_out_cubic(p);
+    let dir = slide.dir as f64;
+    let from = slide.from;
+    // New content: enters from dir side, settles at 0. Old: leaves opposite.
+    let dx_new = (dir * full.w as f64 * (1.0 - e as f64)) as i32;
+    let dx_old = (-dir * full.w as f64 * e as f64) as i32;
+    let from_valid = from < state.workspaces.len();
+    if p >= 1.0 {
+        state.ws_slide = None;
+    }
+
+    let mut out: Vec<OverviewElement<R>> = Vec::new();
+
+    // 1. Bars/notifications (Top + Overlay layers) — static, above the glide.
+    {
+        let map = layer_map_for_output(output);
+        for kind in [WlrLayer::Overlay, WlrLayer::Top] {
+            for l in map.layers().rev().filter(|l| l.layer() == kind) {
+                let Some(g) = map.layer_geometry(l) else {
+                    continue;
+                };
+                let mut elems = Vec::new();
+                surface_tree_with_popups(renderer, l.wl_surface(), g.loc, 1.0, oscale, &mut elems);
+                out.extend(elems.into_iter().map(OverviewElement::Layer));
+            }
+        }
+    }
+
+    // 2. The NEW (live) workspace's windows, offset by dx_new. Space order is
+    //    back-to-front; the element list wants front-to-back.
+    {
+        let mut elems = Vec::new();
+        let windows: Vec<(Window, Point<i32, Logical>)> = state
+            .space
+            .elements()
+            .rev()
+            .map(|w| (w.clone(), state.space.element_location(w).unwrap_or_default()))
+            .collect();
+        for (w, loc) in windows {
+            window_elements(renderer, &w, loc, 1.0, oscale, &mut elems);
+        }
+        wrap_into(
+            elems,
+            full,
+            Rectangle::new((dx_new, 0).into(), full),
+            oscale,
+            &mut out,
+        );
+    }
+
+    // 3. The OLD workspace's stashed windows, gliding out by dx_old. The
+    //    workspace list can SHRINK mid-slide (dynamic workspaces) — skip rather
+    //    than index out of bounds.
+    if from_valid {
+        let elems = stashed_scene(renderer, &state.workspaces[from].stashed, 1.0, oscale);
+        wrap_into(
+            elems,
+            full,
+            Rectangle::new((dx_old, 0).into(), full),
+            oscale,
+            &mut out,
+        );
+    }
+
+    // 4. The wallpaper (Bottom + Background layers) — static under everything.
+    {
+        let mut elems = Vec::new();
+        wallpaper_elements(renderer, output, 1.0, oscale, &mut elems);
+        out.extend(elems.into_iter().map(OverviewElement::Layer));
+    }
+
+    out
+}
+
 pub fn overview_elements<R>(
     state: &mut TheCore,
     renderer: &mut R,
