@@ -23,6 +23,12 @@ window.theshell-settings .titlebar {
  * rounds on hover. GNOME's close button is a permanent filled circle. */
 window.theshell-settings headerbar windowcontrols button {
   color: #eceaf0;
+  /* Kill the widget theme's own button drawing (Adwaita/Yaru background-image,
+   * borders) so the circle survives ANY underlying theme — the square close
+   * button after a theme flip was the stock asset showing through. */
+  background-image: none;
+  border: none;
+  box-shadow: none;
   background: alpha(currentColor, 0.1);
   border-radius: 99px;
   min-width: 22px;

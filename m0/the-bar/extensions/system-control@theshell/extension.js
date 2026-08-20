@@ -512,136 +512,6 @@ function buildBrightness(ctx, life) {
     return box;
 }
 
-// --- network: NetworkManager (system bus) ---------------------------------------
-
-const NM = 'org.freedesktop.NetworkManager';
-const NM_PATH = '/org/freedesktop/NetworkManager';
-
-function buildNetwork(ctx, life) {
-    const { Gio, GLib } = ctx;
-    const box = section(ctx);
-    box.append(sectionHeading(ctx, 'Network'));
-
-    const statusRow = new ctx.Gtk.Box({ spacing: 8 });
-    const icon = new ctx.Gtk.Image({ icon_name: 'network-offline-symbolic' });
-    const label = new ctx.Gtk.Label({ label: 'Disconnected', xalign: 0, hexpand: true, single_line_mode: true });
-    const wifiToggle = new ctx.Gtk.Switch({ tooltip_text: 'Wi-Fi', valign: ctx.Gtk.Align.CENTER });
-    statusRow.append(icon);
-    statusRow.append(label);
-    statusRow.append(wifiToggle);
-    box.append(statusRow);
-
-    let nm = null;
-    let uiUpdating = false;
-
-    const render = () => {
-        if (!nm) return;
-        const state = nm.get_cached_property('State')?.get_uint32() ?? 0; // 50+ = connected
-        const type = nm.get_cached_property('PrimaryConnectionType')?.get_string()?.[0] || '';
-        const wifiOn = nm.get_cached_property('WirelessEnabled')?.get_boolean() ?? false;
-        const connected = state >= 50;
-        icon.set_from_icon_name(
-            !connected ? 'network-offline-symbolic' : type === '802-11-wireless' ? 'network-wireless-symbolic' : 'network-wired-symbolic'
-        );
-        uiUpdating = true;
-        wifiToggle.set_active(wifiOn);
-        uiUpdating = false;
-        const primaryPath = nm.get_cached_property('PrimaryConnection')?.get_string()?.[0];
-        if (connected && primaryPath && primaryPath !== '/') {
-            Gio.DBus.system.call(
-                NM,
-                primaryPath,
-                'org.freedesktop.DBus.Properties',
-                'Get',
-                new GLib.Variant('(ss)', ['org.freedesktop.NetworkManager.Connection.Active', 'Id']),
-                new GLib.VariantType('(v)'),
-                Gio.DBusCallFlags.NONE,
-                -1,
-                life.cancel,
-                (c, res) => {
-                    if (!life.alive()) return;
-                    try {
-                        const [v] = c.call_finish(res).deepUnpack();
-                        label.set_label(v.deepUnpack() || 'Connected');
-                    } catch (e) {
-                        label.set_label('Connected');
-                    }
-                }
-            );
-        } else {
-            label.set_label(connected ? 'Connected' : 'Disconnected');
-        }
-    };
-
-    ctx.connect(wifiToggle, 'notify::active', () => {
-        if (uiUpdating || !nm) return;
-        Gio.DBus.system.call(
-            NM,
-            NM_PATH,
-            'org.freedesktop.DBus.Properties',
-            'Set',
-            new GLib.Variant('(ssv)', [NM, 'WirelessEnabled', new GLib.Variant('b', wifiToggle.get_active())]),
-            null,
-            Gio.DBusCallFlags.NONE,
-            -1,
-            life.cancel,
-            (c, res) => {
-                if (!life.alive()) return;
-                try {
-                    c.call_finish(res);
-                } catch (e) {
-                    ctx.logError(e, 'NM WirelessEnabled');
-                }
-            }
-        );
-    });
-
-    const settingsBtn = new ctx.Gtk.Button({ label: 'Network settings…', has_frame: false });
-    settingsBtn.get_child().set_halign(ctx.Gtk.Align.START);
-    settingsBtn.set_sensitive(false);
-    hasExe(ctx, life, 'nm-connection-editor', (has) => {
-        if (!has || !life.alive()) return;
-        settingsBtn.set_sensitive(true);
-        ctx.connect(settingsBtn, 'clicked', () => {
-            try {
-                ctx.Gio.Subprocess.new(['setsid', 'nm-connection-editor'], ctx.Gio.SubprocessFlags.NONE);
-            } catch (e) {
-                ctx.logError(e, 'launch nm-connection-editor');
-            }
-        });
-    });
-    box.append(settingsBtn);
-
-    Gio.DBusProxy.new_for_bus(
-        Gio.BusType.SYSTEM,
-        Gio.DBusProxyFlags.NONE,
-        null,
-        NM,
-        NM_PATH,
-        NM,
-        life.cancel,
-        (o, res) => {
-            if (!life.alive()) return;
-            try {
-                nm = Gio.DBusProxy.new_for_bus_finish(res);
-            } catch (e) {
-                ctx.log('NetworkManager unavailable; hiding network');
-                return;
-            }
-            if (!nm.get_name_owner()) {
-                ctx.log('NetworkManager not running; hiding network');
-                nm = null;
-                return;
-            }
-            box.set_visible(true);
-            ctx.connect(nm, 'g-properties-changed', () => render());
-            render();
-        }
-    );
-
-    return box;
-}
-
 // --- media: MPRIS2 players ------------------------------------------------------
 
 const MPRIS_PREFIX = 'org.mpris.MediaPlayer2.';
@@ -827,13 +697,24 @@ function buildToggleGrid(ctx, life) {
     const col = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 8 });
     let row = null;
     let cells = 0;
+    let filler = null; // reserves the empty half of an odd row (uniform pill widths)
     const revealers = [];
     const place = (w, revealer = null) => {
         if (cells % 2 === 0) {
             row = new Gtk.Box({ spacing: 8, homogeneous: true });
             col.append(row);
+            row.append(w);
+            // Reserve the second half NOW: a row left with one pill (e.g. the
+            // async Bluetooth probe landing last) must not stretch full width.
+            filler = new Gtk.Box();
+            row.append(filler);
+        } else {
+            if (filler) {
+                row.remove(filler);
+                filler = null;
+            }
+            row.append(w);
         }
-        row.append(w);
         cells += 1;
         if (revealer) {
             // The panel spans the full width and lives directly under the row
@@ -1502,7 +1383,9 @@ export function enable(ctx) {
 
     // Each builder is optional + isolated: a throw is caught and that section is dropped, so
     // one broken subsystem can never blank the panel.
-    for (const build of [buildHeader, buildVolume, buildBrightness, buildToggleGrid, buildMedia, buildNetwork]) {
+    // buildNetwork intentionally absent: the Network split-pill's flyout carries
+    // the connection list + Settings link, so a bottom section would duplicate it.
+    for (const build of [buildHeader, buildVolume, buildBrightness, buildToggleGrid, buildMedia]) {
         let w = null;
         try {
             w = build(ctx, life);

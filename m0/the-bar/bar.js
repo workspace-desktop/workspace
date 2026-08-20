@@ -691,13 +691,19 @@ function installHandleCss() {
             // grid of capsule toggles (accent-filled while ON), a fat slider.
             '.quick-settings .qs-round { border-radius: 99px; min-width: 26px; min-height: 26px; padding: 5px; background: alpha(currentColor, 0.1); }' +
             '.quick-settings .qs-round:hover { background: alpha(currentColor, 0.18); }' +
-            '.quick-settings .qs-pill { border-radius: 99px; padding: 10px 14px; background: alpha(currentColor, 0.1); }' +
+            // Uniform pill height: subtitle pills (Power Mode) must not be taller
+            // than plain ones — a fixed content min-height fits the two-line case
+            // and single-line pills center within the same capsule.
+            '.quick-settings .qs-pill { border-radius: 99px; padding: 6px 14px; min-height: 32px; background: alpha(currentColor, 0.1); }' +
             // Split pills: [toggle | chevron] sharing one capsule silhouette,
             // with an inline detail panel under the row while expanded.
             '.quick-settings .qs-split .qs-split-main { border-radius: 99px 0 0 99px; }' +
-            '.quick-settings .qs-chev { border-radius: 0 99px 99px 0; min-width: 18px; padding: 10px 9px; background: alpha(currentColor, 0.16); margin-left: 1px; }' +
+            '.quick-settings .qs-chev { border-radius: 0 99px 99px 0; min-width: 18px; min-height: 32px; padding: 6px 9px; background: alpha(currentColor, 0.16); margin-left: 1px; }' +
             '.quick-settings .qs-chev:hover { background: alpha(currentColor, 0.24); }' +
-            '.quick-settings .qs-sub { background: alpha(currentColor, 0.06); border-radius: 12px; padding: 6px; margin-top: 2px; }' +
+            // Flyout panel: radius follows the pill capsules it hangs under, so the
+            // pair reads as one component instead of two mismatched shapes.
+            '.quick-settings .qs-sub { background: alpha(currentColor, 0.06); border-radius: 18px; padding: 8px; margin-top: 2px; }' +
+            '.quick-settings .qs-sub-row { border-radius: 12px; }' +
             '.quick-settings .qs-sub-row { border-radius: 8px; padding: 6px 8px; }' +
             '.quick-settings .qs-subtitle { font-size: 0.8em; opacity: 0.7; }' +
             '.quick-settings .qs-sub-dim { opacity: 0.6; padding: 4px 8px; }' +

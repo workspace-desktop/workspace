@@ -139,11 +139,51 @@ const SettingsIface = `
 </node>`;
 
 // org.freedesktop.appearance/color-scheme: 0 = no preference, 1 = prefer dark, 2 = prefer
-// light. The shell is dark by default. TODO: track the Core's live theme (ThemeDetected).
-const COLOR_SCHEME = 1;
+// light. LIVE from the same gsettings key the quick-settings Dark Style toggle
+// writes (org.gnome.desktop.interface color-scheme) — a hardcoded value meant
+// the toggle never reached portal-reading apps in a real session (user report).
+// Falls back to prefer-dark when the schema is absent (minimal installs).
 const APPEARANCE = 'org.freedesktop.appearance';
+let _ifaceSettings = null;
+function ifaceSettings() {
+    if (_ifaceSettings === null) {
+        try {
+            const src = Gio.SettingsSchemaSource.get_default();
+            _ifaceSettings = src && src.lookup('org.gnome.desktop.interface', true)
+                ? new Gio.Settings({ schema_id: 'org.gnome.desktop.interface' })
+                : false;
+        } catch (e) {
+            _ifaceSettings = false;
+        }
+    }
+    return _ifaceSettings || null;
+}
+function colorScheme() {
+    const st = ifaceSettings();
+    if (!st) return 1; // schema missing → the shell's dark default
+    switch (st.get_string('color-scheme')) {
+        case 'prefer-light': return 2;
+        case 'default': return 0;
+        default: return 1; // prefer-dark
+    }
+}
 function appearanceDict() {
-    return { [APPEARANCE]: { 'color-scheme': new GLib.Variant('u', COLOR_SCHEME) } };
+    return { [APPEARANCE]: { 'color-scheme': new GLib.Variant('u', colorScheme()) } };
+}
+// Wired to the exported object once it exists (see export site): broadcasts
+// SettingChanged so live apps re-theme the moment the toggle flips.
+function watchColorScheme(obj) {
+    const st = ifaceSettings();
+    if (!st) return;
+    st.connect('changed::color-scheme', () => {
+        try {
+            obj.emit_signal('SettingChanged', new GLib.Variant('(ssv)', [
+                APPEARANCE, 'color-scheme', new GLib.Variant('u', colorScheme()),
+            ]));
+        } catch (e) {
+            logError(e, 'portal: SettingChanged emit failed');
+        }
+    });
 }
 const settingsImpl = {
     ReadAllAsync(params, invocation) {
@@ -614,6 +654,7 @@ Gio.bus_own_name(
             screenshotObj = Gio.DBusExportedObject.wrapJSObject(ScreenshotIface, impl);
             screenshotObj.export(connection, OBJECT_PATH);
             settingsObj = Gio.DBusExportedObject.wrapJSObject(SettingsIface, settingsImpl);
+            watchColorScheme(settingsObj);
             settingsObj.export(connection, OBJECT_PATH);
             log(`the-portal: exported Screenshot + Settings on ${BUS_NAME} at ${OBJECT_PATH}`);
         } catch (e) {
