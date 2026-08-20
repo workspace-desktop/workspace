@@ -560,13 +560,16 @@ function appendExtensions(box, c, actions, set) {
                                 try {
                                     const now = actions.listExtensions()
                                         .find((x) => x.uuid === e.uuid);
-                                    if (now?.quarantined) {
-                                        nameLabel.set_label(`⚠ ${e.name}`);
-                                        nameLabel.set_tooltip_text(
-                                            `Auto-disabled after repeated faults: ${now.quarantineReason || 'load failed'}`);
-                                        if (!reenable.get_parent()) row1.append(reenable);
-                                        restore(now.quarantineReason || '');
-                                    }
+                                    // Only a RE-QUARANTINE consumes the watcher: a
+                                    // benign clear event (another editor re-enabling
+                                    // the same uuid) must not eat this row's guard
+                                    // against a later failure (bot review).
+                                    if (!now?.quarantined) return;
+                                    nameLabel.set_label(`⚠ ${e.name}`);
+                                    nameLabel.set_tooltip_text(
+                                        `Auto-disabled after repeated faults: ${now.quarantineReason || 'load failed'}`);
+                                    if (!reenable.get_parent()) row1.append(reenable);
+                                    restore(now.quarantineReason || '');
                                 } catch (err2) { /* editor may be gone */ }
                                 unsub?.();
                                 unsub = null;
