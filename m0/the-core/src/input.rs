@@ -48,6 +48,18 @@ impl TheCore {
                         // On the winit/nested backend there's no session, so the chord
                         // falls through harmlessly to the host compositor's own handling.
                         let raw_sym = keysym.modified_sym().raw();
+                        let is_fkey_sym = (keysyms::KEY_XF86Switch_VT_1
+                            ..=keysyms::KEY_XF86Switch_VT_12)
+                            .contains(&raw_sym)
+                            || (keysyms::KEY_F1..=keysyms::KEY_F12).contains(&raw_sym);
+                        // A dangling release from a fired chord: if Ctrl/Alt were let
+                        // go BEFORE the F key, the release no longer matches the chord
+                        // predicates below — swallow it via the pending flag so the
+                        // focused client never sees an unmatched key-up (bot review).
+                        if !pressed && state.pending_vt_release && is_fkey_sym {
+                            state.pending_vt_release = false;
+                            return FilterResult::Intercept(());
+                        }
                         let vt_target = if (keysyms::KEY_XF86Switch_VT_1
                             ..=keysyms::KEY_XF86Switch_VT_12)
                             .contains(&raw_sym)
@@ -69,6 +81,9 @@ impl TheCore {
                                     if let Err(e) = udev.session.change_vt(vt) {
                                         tracing::warn!(error = %e, vt, "vt switch failed");
                                     }
+                                    state.pending_vt_release = true;
+                                } else {
+                                    state.pending_vt_release = false;
                                 }
                                 // Swallow press AND release: no client should see half a
                                 // chord for a key that moved the whole seat elsewhere.
