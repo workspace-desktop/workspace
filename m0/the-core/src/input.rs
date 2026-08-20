@@ -29,6 +29,13 @@ impl TheCore {
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = Event::time_msec(&event);
                 let pressed = event.state() == KeyState::Pressed;
+                // Physical identity of THIS key event, for exact VT-chord
+                // release matching (device ids may be recycled, but not within
+                // the seconds a chord lives).
+                let phys_key = (
+                    smithay::backend::input::Device::id(&event.device()),
+                    event.key_code().raw(),
+                );
 
                 self.seat.get_keyboard().unwrap().input::<(), _>(
                     self,
@@ -37,6 +44,97 @@ impl TheCore {
                     serial,
                     time,
                     |state, mods, keysym| {
+                        // VT SWITCH (Ctrl+Alt+F1..F12) — checked before EVERYTHING,
+                        // including the modal guard and the overview capture: this is the
+                        // emergency escape hatch on a bare TTY, and a wedged shell (hung
+                        // modal, stuck grab) must never trap the user on our VT. Two
+                        // spellings, because the hatch must survive keymap configuration:
+                        // the XF86Switch_VT_n keysyms xkb synthesizes via srvr_ctrl
+                        // (fkey2vt), AND raw Ctrl+Alt+F1..F12 for keymaps without that
+                        // mapping (e.g. XKB_DEFAULT_OPTIONS=srvrkeys:none — Sol review).
+                        // On the winit/nested backend there's no session, so the chord
+                        // falls through harmlessly to the host compositor's own handling.
+                        let raw_sym = keysym.modified_sym().raw();
+                        // The VT number this sym maps to under EITHER spelling (the
+                        // synthesized XF86 keysym, or the plain F key once the mods
+                        // are up) — used both to fire and to match the pending release.
+                        let sym_vt: Option<i32> = if (keysyms::KEY_XF86Switch_VT_1
+                            ..=keysyms::KEY_XF86Switch_VT_12)
+                            .contains(&raw_sym)
+                        {
+                            Some((raw_sym - keysyms::KEY_XF86Switch_VT_1 + 1) as i32)
+                        } else if (keysyms::KEY_F1..=keysyms::KEY_F12).contains(&raw_sym) {
+                            Some((raw_sym - keysyms::KEY_F1 + 1) as i32)
+                        } else {
+                            None
+                        };
+                        // A dangling release from a fired chord: if Ctrl/Alt were let
+                        // go BEFORE the F key, the release no longer matches the chord
+                        // predicates below. Swallow ONLY the key that fired — an
+                        // unrelated F key pressed in between keeps its balanced
+                        // press/release delivery (bot review round 2).
+                        // Exact physical-key ownership of pending VT releases:
+                        //  - a RELEASE of a key we owe swallows + clears it (even
+                        //    with the modifiers long gone);
+                        //  - a PLAIN re-press of that key clears the debt and
+                        //    forwards normally (a clean new press/release pair
+                        //    begins — its release must reach the client);
+                        //  - entries older than VT_PENDING_TTL are dead (their
+                        //    release happened on another VT) and are ignored.
+                        // Another keyboard's identical F key has a different
+                        // device id and is untouched. No lifecycle hooks needed.
+                        if state.pending_vt_release.contains_key(&phys_key) {
+                            if !pressed {
+                                // A pending release is swallowed however old: the
+                                // key was HELD this whole time (long chords, slow
+                                // VT round trips) and its down never reached any
+                                // client. Age never expires ownership of a key
+                                // that eventually speaks (bot review round 7).
+                                state.pending_vt_release.remove(&phys_key);
+                                return FilterResult::Intercept(());
+                            } else {
+                                let chord_press = (keysyms::KEY_XF86Switch_VT_1
+                                    ..=keysyms::KEY_XF86Switch_VT_12)
+                                    .contains(&raw_sym)
+                                    || (mods.ctrl && mods.alt);
+                                if !chord_press {
+                                    // Plain re-press: the old debt is void.
+                                    state.pending_vt_release.remove(&phys_key);
+                                }
+                            }
+                        }
+                        // The TTL is PURE map hygiene: entries whose key never
+                        // speaks again (release consumed by another VT, device
+                        // unplugged mid-chord) are pruned only when the map grows
+                        // past any plausible live set. It never gates swallowing.
+                        if state.pending_vt_release.len() > 32 {
+                            state
+                                .pending_vt_release
+                                .retain(|_, at| at.elapsed() <= crate::state::VT_PENDING_TTL);
+                        }
+                        let chord = (keysyms::KEY_XF86Switch_VT_1
+                            ..=keysyms::KEY_XF86Switch_VT_12)
+                            .contains(&raw_sym)
+                            || (mods.ctrl && mods.alt);
+                        if let (Some(vt), true) = (sym_vt, chord) {
+                            if let Some(udev) = state.udev.as_mut() {
+                                if pressed {
+                                    tracing::info!(vt, "vt switch requested (ctrl+alt+f{vt})");
+                                    use smithay::backend::session::Session;
+                                    if let Err(e) = udev.session.change_vt(vt) {
+                                        tracing::warn!(error = %e, vt, "vt switch failed");
+                                    }
+                                    state
+                                        .pending_vt_release
+                                        .insert(phys_key.clone(), std::time::Instant::now());
+                                } else {
+                                    state.pending_vt_release.remove(&phys_key);
+                                }
+                                // Swallow press AND release: no client should see half a
+                                // chord for a key that moved the whole seat elsewhere.
+                                return FilterResult::Intercept(());
+                            }
+                        }
                         // While the system modal is up it owns the keyboard exclusively:
                         // no compositor chord (Super+Space/F/T/M/G, Print, the Super-tap
                         // overview) may fire — every key goes to the modal so it can't be

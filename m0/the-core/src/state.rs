@@ -231,6 +231,12 @@ pub struct TheCore {
     /// Accumulated wheel travel while the overview is up — scrolling walks
     /// workspaces (GNOME), one step per wheel notch (±15.0).
     pub overview_scroll_accum: f64,
+    /// PHYSICAL keys ((device id, keycode) -> press time) whose VT-chord release
+    /// is still owed. Exact per-key ownership: another keyboard's identical F key
+    /// can never consume this key's pending state. A PLAIN re-press of the same
+    /// physical key clears its entry (a clean new pair begins); [`VT_PENDING_TTL`]
+    /// is map hygiene only and never gates swallowing.
+    pub pending_vt_release: std::collections::HashMap<(String, u32), std::time::Instant>,
     /// In-flight workspace-switch slide (purely visual; the logical switch is
     /// instant). `None` when settled. See workspace.rs / overview.rs.
     pub ws_slide: Option<crate::workspace::WsSlide>,
@@ -662,6 +668,7 @@ impl TheCore {
             vmwgfx: vmwgfx_detected,
             hot_corner_inside: false,
             overview_scroll_accum: 0.0,
+            pending_vt_release: std::collections::HashMap::new(),
             ws_slide: None,
             dead_layer_surfaces: std::collections::HashSet::new(),
             focused_layer: None,
@@ -2711,6 +2718,12 @@ impl Drop for TheCore {
 /// One frame at ~60 Hz. The redraw [`Timer`] coalesces all damage accrued within
 /// a frame into a single [`WinitEvent::Redraw`](crate::winit).
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+
+/// Map-hygiene age for pending VT-chord entries. This NEVER gates release
+/// swallowing (a held key owns its entry for as long as it takes); it only
+/// bounds the map against entries whose key never speaks again, and only
+/// once the map exceeds any plausible live set (see input.rs).
+pub const VT_PENDING_TTL: Duration = Duration::from_secs(60);
 
 /// Per-client data. Smithay requires the compositor's per-client state to be
 /// reachable via [`ClientData`].
