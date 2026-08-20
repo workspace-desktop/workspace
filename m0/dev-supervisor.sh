@@ -49,8 +49,16 @@ HB_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/theshell/bar-heartbeat"
 FAULTS_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/theshell/bar/faults.json"
 
 # Count quarantined extensions in the bar's fault ledger (grep, no jq dependency —
-# faults.js writes pretty JSON so the flag is one-per-line).
-quarantine_count() { grep -c '"quarantined": true' "$FAULTS_FILE" 2>/dev/null || echo 0; }
+# faults.js writes pretty JSON so the flag is one-per-line). grep -c always prints
+# the count to stdout (even "0"); the assignment discards grep's exit status, so we
+# must NOT `|| echo 0` inside the $() — that would append a SECOND "0" and make the
+# value non-numeric. Empty (file absent) → 0.
+quarantine_count() {
+    local n
+    n="$(grep -c '"quarantined": true' "$FAULTS_FILE" 2>/dev/null)"
+    [ -n "$n" ] || n=0
+    printf '%s\n' "$n"
+}
 # True if the bar process is alive but its heartbeat is stale (hung main loop).
 bar_hung() {
     kill -0 "$BAR_PID" 2>/dev/null || return 1

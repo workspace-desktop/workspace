@@ -51,6 +51,20 @@ function ledger() {
     return _ledger;
 }
 
+// Every live host, so a runtime quarantine (a soft strike tripping the threshold)
+// can tear the offending extension down in EVERY bar it's mounted on — not just
+// wait for the next reload, by which time it's still blocking the main loop.
+const _hosts = new Set();
+function notifyQuarantined(uuid) {
+    for (const h of _hosts) {
+        try {
+            h._onQuarantined(uuid);
+        } catch (e) {
+            logError(e, `[bar/ext] quarantine teardown of ${uuid} failed`);
+        }
+    }
+}
+
 // The built-in extensions live next to THIS module (resolved from its own URL, never
 // the process CWD, so the bar finds them wherever it's launched from).
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
@@ -87,6 +101,10 @@ function guard(uuid, fn) {
                 const q = ledger().softStrike(uuid, `callback held the bar ${Math.round(dtMs)}ms`);
                 log(`[bar/ext ${uuid}] slow callback held the main loop ${Math.round(dtMs)}ms`
                     + (q ? ' — now QUARANTINED (repeated jank)' : ''));
+                // Newly quarantined → tear it down now (deferred past this callback),
+                // so a chronically-janky extension actually stops blocking the bar
+                // instead of lingering until some unrelated reload.
+                if (q) notifyQuarantined(uuid);
             }
         }
     };
@@ -107,6 +125,7 @@ export class ExtensionHost {
         this._builtinDirs = new Map(); // uuid -> built-in dir (even when shadowed)
         this._pendingRootAdds = new Map(); // dir  -> debounce source id
         this._loadSeq = 0; // monotonic, guarantees a unique import URL per (re)load
+        _hosts.add(this); // for process-wide runtime-quarantine teardown
 
         this._currentWs = 0;
         this._wsListeners = new Set();
@@ -195,6 +214,7 @@ export class ExtensionHost {
     // restartable; in-flight async loads bail on the flag.
     dispose() {
         this._disposed = true;
+        _hosts.delete(this);
         for (const uuid of [...this._exts.keys()]) {
             this._teardown(uuid, /*keepMonitor=*/ false);
         }
@@ -625,6 +645,21 @@ export class ExtensionHost {
         const dir = this._knownDirs.get(uuid);
         if (dir && !this._disposed)
             this._loadExtension(dir).catch((e) => logError(e, `[bar/ext] re-enable ${uuid} failed`));
+    }
+
+    // A soft strike just quarantined `uuid` at RUNTIME — tear its live instance down
+    // so it stops holding the main loop. Deferred to idle: we're called from inside
+    // the extension's own callback (via guard()), so unwinding first avoids freeing
+    // resources out from under the running code.
+    _onQuarantined(uuid) {
+        if (this._disposed || !this._exts.has(uuid)) return;
+        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            if (!this._disposed && this._exts.has(uuid) && ledger().isQuarantined(uuid)) {
+                log(`[bar/ext] tearing down runtime-quarantined ${uuid}`);
+                this._teardown(uuid, /*keepMonitor=*/ false);
+            }
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     // --- in-bar editing support (inbar.js) --------------------------------------------
