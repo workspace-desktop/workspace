@@ -24,10 +24,32 @@ import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GObject from 'gi://GObject';
+import { FaultLedger, crumbMark, crumbClear, crumbReadStale, SLOW_CALLBACK_MS } from './faults.js';
 
 const BAR_API_VERSION = 1;
 const POSITIONS = ['start', 'center', 'end'];
 const DEBOUNCE_MS = 150;
+
+// Process-wide fault ledger (Stage 1 extension isolation). Shared across every
+// ExtensionHost in this bar process — a crash takes the whole process down, so
+// attribution and quarantine are process-global, not per-instance. Built lazily,
+// and on first build consumes the crash breadcrumb the PREVIOUS bar process may
+// have left: if it died mid-entry, the extension that was running gets a hard
+// strike (→ quarantine at 3), so a crash-looping extension is disabled instead of
+// taking the bar down every login.
+let _ledger = null;
+function ledger() {
+    if (!_ledger) {
+        _ledger = new FaultLedger();
+        const stale = crumbReadStale();
+        if (stale) {
+            const q = _ledger.hardStrike(stale.uuid, `crashed the bar during ${stale.phase}`);
+            log(`[bar/ext] previous bar process crashed while running ${stale.uuid} (${stale.phase})`
+                + (q ? ' — now QUARANTINED after repeated crashes' : ''));
+        }
+    }
+    return _ledger;
+}
 
 // The built-in extensions live next to THIS module (resolved from its own URL, never
 // the process CWD, so the bar finds them wherever it's launched from).
@@ -45,11 +67,27 @@ const USER_DIR = GLib.build_filenamev([
 // that one timer rather than letting the exception abort the loop.
 function guard(uuid, fn) {
     return (...args) => {
+        // Breadcrumb BEFORE the call: if this callback hangs (sync infinite loop)
+        // or native-aborts, the process dies with the breadcrumb still set, so the
+        // next bar start attributes the crash to this extension. Cleared on return.
+        crumbMark(uuid, 'cb');
+        const t0 = GLib.get_monotonic_time();
         try {
             return fn(...args);
         } catch (e) {
             logError(e, `[bar/ext ${uuid}] callback threw`);
             return GLib.SOURCE_REMOVE;
+        } finally {
+            const dtMs = (GLib.get_monotonic_time() - t0) / 1000;
+            crumbClear();
+            // Soft fault: a callback that held the single main-loop thread past the
+            // threshold blocked every other extension and the bar's own paint. Strike
+            // it — enough soft strikes quarantine a chronically-janky extension.
+            if (dtMs > SLOW_CALLBACK_MS) {
+                const q = ledger().softStrike(uuid, `callback held the bar ${Math.round(dtMs)}ms`);
+                log(`[bar/ext ${uuid}] slow callback held the main loop ${Math.round(dtMs)}ms`
+                    + (q ? ' — now QUARANTINED (repeated jank)' : ''));
+            }
         }
     };
 }
@@ -348,6 +386,16 @@ export class ExtensionHost {
             return;
         }
 
+        // QUARANTINE gate (Stage 1): an extension that has crashed or hung the bar
+        // enough times is disabled until the user clears it — never imported, so it
+        // can't take the process down again. It stays in _knownDirs/_names above, so
+        // the editor palette still offers it (clearing the quarantine re-enables it).
+        if (ledger().isQuarantined(uuid)) {
+            if (this._exts.has(uuid)) this._teardown(uuid, /*keepMonitor=*/ false);
+            log(`[bar/ext] skipping quarantined extension ${uuid}: ${ledger().reason(uuid)}`);
+            return;
+        }
+
         // Remember a built-in's dir even if a USER copy shadows it, so deleting the
         // override can restore the built-in without a restart.
         if (dir.startsWith(BUILTIN_DIR)) this._builtinDirs.set(uuid, dir);
@@ -363,6 +411,9 @@ export class ExtensionHost {
         const ctx = this._makeContext(uuid, dir);
         let widget;
         let contextMenu = null;
+        // Breadcrumb across load()+enable() — the riskiest sync entry (a fresh or
+        // just-edited extension). A hard crash here is attributed on the next start.
+        crumbMark(uuid, 'enable');
         try {
             mod.load?.(ctx);
             const ret = mod.enable(ctx);
@@ -377,6 +428,8 @@ export class ExtensionHost {
         } catch (e) {
             ctx._dispose(); // reclaim anything a half-finished enable() acquired
             throw e; // old instance untouched → last-good stays mounted
+        } finally {
+            crumbClear();
         }
 
         // A hide (enabled:false) may have landed WHILE we were importing/building (the pre-await
@@ -552,9 +605,26 @@ export class ExtensionHost {
                 manifestSlot: e ? e.manifest.position : null,
                 currentSlot: (e && e.mountedSlot) || (p && p.slot) || (e && e.manifest.position) || 'start',
                 currentOrder: (e && (e.widget._barOrder ?? null)) ?? (p && p.order) ?? (e && e.manifest.order) ?? 0,
+                // Stage 1: quarantined after repeated crashes/hangs — the palette can
+                // show it as auto-disabled and offer "re-enable" (clearQuarantine).
+                quarantined: ledger().isQuarantined(uuid),
+                quarantineReason: ledger().isQuarantined(uuid) ? ledger().reason(uuid) : '',
             });
         }
         return out;
+    }
+
+    // The uuids this bar process has quarantined (crashed/hung too often).
+    quarantinedUuids() {
+        return ledger().quarantinedUuids();
+    }
+
+    // Clear a quarantine and try to load the extension again (user re-enable).
+    clearQuarantine(uuid) {
+        ledger().clearQuarantine(uuid);
+        const dir = this._knownDirs.get(uuid);
+        if (dir && !this._disposed)
+            this._loadExtension(dir).catch((e) => logError(e, `[bar/ext] re-enable ${uuid} failed`));
     }
 
     // --- in-bar editing support (inbar.js) --------------------------------------------
@@ -814,7 +884,13 @@ export class ExtensionHost {
                 const g = guard(uuid, cb);
                 id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, (...a) => {
                     const r = g(...a);
-                    if (r === GLib.SOURCE_REMOVE) timeouts.delete(id);
+                    // GLib removes the source unless the callback returns exactly
+                    // SOURCE_CONTINUE (true). Prune on ANYTHING else — false,
+                    // undefined, 0 — else a since-freed id lingers in the set and
+                    // _dispose() source_remove()s a RECYCLED id (another extension's
+                    // timer or a GTK frame source). Matching only SOURCE_REMOVE
+                    // missed undefined-returning callbacks (the original S4 bug).
+                    if (r !== GLib.SOURCE_CONTINUE) timeouts.delete(id);
                     return r;
                 });
                 timeouts.add(id);
@@ -825,7 +901,7 @@ export class ExtensionHost {
                 const g = guard(uuid, cb);
                 id = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, s, (...a) => {
                     const r = g(...a);
-                    if (r === GLib.SOURCE_REMOVE) timeouts.delete(id);
+                    if (r !== GLib.SOURCE_CONTINUE) timeouts.delete(id); // see timeoutAdd
                     return r;
                 });
                 timeouts.add(id);
