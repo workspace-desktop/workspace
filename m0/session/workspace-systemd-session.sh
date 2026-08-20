@@ -24,6 +24,16 @@ export THESHELL_APP_SLICE=1
 # Guarantee it here, where nothing has raced yet.
 mkdir -p "${XDG_STATE_HOME:-$HOME/.local/state}/workspace" 2>/dev/null || true
 
+# X11 bridge: when xwayland-satellite is installed, its unit (see
+# workspace-xwayland.service) serves DISPLAY :12 — publish it so X11-only
+# apps and native modules find the bridge. Exported BEFORE import-environment,
+# like WAYLAND_DISPLAY. Guarded: without the binary the unit can't start, and
+# exporting a dead DISPLAY makes X11 clients probe a socket that never
+# answers (worse than no DISPLAY at all).
+if command -v xwayland-satellite >/dev/null 2>&1; then
+    export DISPLAY=:12
+fi
+
 # Seed the keyboard layout from the system config (the-core reads XKB_DEFAULT_*),
 # guarding each of layout/variant independently.
 if { [ -z "${XKB_DEFAULT_LAYOUT:-}" ] || [ -z "${XKB_DEFAULT_VARIANT:-}" ]; } \
@@ -40,6 +50,8 @@ fi
 # every unit and D-Bus-activated service (portal, polkit agent) sees it.
 vars="XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP GDK_BACKEND QT_QPA_PLATFORM \
 XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT XDG_RUNTIME_DIR WAYLAND_DISPLAY THESHELL_APP_SLICE"
+# DISPLAY only when the X11 bridge is present (see above).
+[ -n "${DISPLAY:-}" ] && vars="$vars DISPLAY"
 # shellcheck disable=SC2086  # word-splitting $vars into args is intentional
 systemctl --user import-environment $vars 2>/dev/null || true
 if command -v dbus-update-activation-environment >/dev/null 2>&1; then

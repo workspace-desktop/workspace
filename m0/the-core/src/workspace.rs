@@ -471,35 +471,55 @@ impl TheCore {
         // layout areas; floating on arrival is the honest behavior until then.
         let area = self.non_exclusive_geometry();
         let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
+        // Skip mirror outputs in both lookups: a mirror maps AT its source's
+        // location, so point-in-geometry would nondeterministically resolve to
+        // the mirror and fake a cross-output drop on a same-screen release.
         let drop_output = self
             .space
             .outputs()
             .find(|o| {
-                self.space
-                    .output_geometry(o)
-                    .is_some_and(|g| g.contains(p))
+                !self.displays.mirrors.contains_key(&o.name())
+                    && self
+                        .space
+                        .output_geometry(o)
+                        .is_some_and(|g| g.contains(p))
             })
             .cloned();
         let area_output = self
             .space
             .outputs()
             .find(|o| {
-                self.space
-                    .output_geometry(o)
-                    .is_some_and(|g| g.contains(area.loc))
+                !self.displays.mirrors.contains_key(&o.name())
+                    && self
+                        .space
+                        .output_geometry(o)
+                        .is_some_and(|g| g.contains(area.loc))
             })
             .cloned();
         if let (Some(d), Some(a)) = (&drop_output, &area_output) {
             if d != a {
-                self.with_layout(|layout, space, _area| {
-                    let _ = space;
-                    // forget() drops it from the tiling tree; the Space mapping
-                    // (already at the drop position from the drag preview) stays.
-                    layout.forget(window);
+                // The grab's unset SNAPPED the window back to its pre-drag tile
+                // position before calling here — re-map it under the cursor on
+                // the target output first, clamped fully on-screen so it can't
+                // straddle back onto the source monitor.
+                let size = window.geometry().size;
+                if let Some(g) = self.space.output_geometry(d) {
+                    let x = (pos.x as i32 - size.w / 2)
+                        .clamp(g.loc.x, (g.loc.x + g.size.w - size.w).max(g.loc.x));
+                    let y = (pos.y as i32 - 16)
+                        .clamp(g.loc.y, (g.loc.y + g.size.h - size.h).max(g.loc.y));
+                    self.space.map_element(window.clone(), (x, y), false);
+                }
+                // toggle_float is the layout's own tile->float transition: it
+                // drops the window from the tree AND keeps tracking it as a
+                // floating window (Placement::Floating, snapshot, Super+F back).
+                // In a pure-tiled workspace it is a no-op and the arrange below
+                // re-tiles — nothing can float there, so that is the honest
+                // outcome.
+                self.with_layout(|layout, space, area| {
+                    layout.toggle_float(space, area, window);
+                    layout.arrange(space, area);
                 });
-                // Keep the window where the drag preview left it (already mapped
-                // at the drop position by the grab's motion path).
-                self.with_layout(|layout, space, area| layout.arrange(space, area));
                 self.queue_redraw();
                 self.needs_pointer_refresh = true;
                 return;

@@ -7,7 +7,7 @@ After=workspace-wayland.socket
 PartOf=workspace-session.target
 # Bring the shell components up alongside the compositor; PartOf (in each
 # component) restarts them WITH it when the session script relaunches it.
-Wants=workspace-bar.service workspace-wallpaper.service workspace-notifications.service
+Wants=workspace-bar.service workspace-wallpaper.service workspace-notifications.service workspace-xwayland.service
 
 [Service]
 Type=exec

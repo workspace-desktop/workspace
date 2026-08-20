@@ -1055,7 +1055,9 @@ pub fn window_at(
             if !w.alive() {
                 continue;
             }
-            let rect = Rectangle::new(*loc, w.geometry().size);
+            // Same output-local frame the thumbnail RENDERS in (stash locs are
+            // global) — or clicks land on the wrong window off-origin outputs.
+            let rect = Rectangle::new(*loc - origin, w.geometry().size);
             let spi: Point<i32, Logical> = (sp.x as i32, sp.y as i32).into();
             if rect.contains(spi) {
                 return Some((w.clone(), i));
@@ -1140,6 +1142,7 @@ fn window_elements<R>(
 fn stashed_scene<R>(
     renderer: &mut R,
     stashed: &[(Window, Point<i32, Logical>)],
+    origin: Point<i32, Logical>,
     alpha: f32,
     oscale: f64,
 ) -> Vec<WaylandSurfaceRenderElement<R>>
@@ -1150,7 +1153,9 @@ where
     let mut v = Vec::new();
     for (w, loc) in stashed.iter().rev() {
         if w.alive() {
-            window_elements(renderer, w, *loc, alpha, oscale, &mut v);
+            // Stash locations are global Space coordinates; every consumer
+            // (slide, thumbs, peeks) composes in an output-local frame.
+            window_elements(renderer, w, *loc - origin, alpha, oscale, &mut v);
         }
     }
     v
@@ -1379,13 +1384,15 @@ where
     let dir = slide.dir as f64;
     let from = slide.from;
     // New content: enters from dir side, settles at 0. Old: leaves opposite.
-    // Window/stash locations are GLOBAL Space coordinates; the destination rect
-    // is OUTPUT-LOCAL — fold the output's origin into the relocation so a
-    // secondary output doesn't displace/crop the whole slide (bot review).
+    // Window/stash locations are GLOBAL Space coordinates; the overview's
+    // composition frame is OUTPUT-LOCAL — subtract the output origin at the
+    // SOURCE (each element's location), never by shifting the dest rect: dest
+    // doubles as wrap_into's crop target, and a shifted dest mis-clips the
+    // scene on any output with a nonzero global position.
     let origin = out_geo.loc;
-    let dx_new = (dir * full.w as f64 * (1.0 - e as f64)) as i32 - origin.x;
-    let dx_old = (-dir * full.w as f64 * e as f64) as i32 - origin.x;
-    let dy = -origin.y;
+    let dx_new = (dir * full.w as f64 * (1.0 - e as f64)) as i32;
+    let dx_old = (-dir * full.w as f64 * e as f64) as i32;
+    let dy = 0;
     let from_valid = from < state.workspaces.len();
     if p >= 1.0 {
         state.ws_slide = None;
@@ -1416,7 +1423,10 @@ where
             .space
             .elements()
             .rev()
-            .map(|w| (w.clone(), state.space.element_location(w).unwrap_or_default()))
+            .map(|w| {
+                let loc = state.space.element_location(w).unwrap_or_default() - origin;
+                (w.clone(), loc)
+            })
             .collect();
         for (w, loc) in windows {
             window_elements(renderer, &w, loc, 1.0, oscale, &mut elems);
@@ -1434,7 +1444,7 @@ where
     //    workspace list can SHRINK mid-slide (dynamic workspaces) — skip rather
     //    than index out of bounds.
     if from_valid {
-        let elems = stashed_scene(renderer, &state.workspaces[from].stashed, 1.0, oscale);
+        let elems = stashed_scene(renderer, &state.workspaces[from].stashed, origin, 1.0, oscale);
         wrap_into(
             elems,
             full,
@@ -1817,7 +1827,11 @@ where
                     .space
                     .elements()
                     .rev()
-                    .map(|w| (w.clone(), state.space.element_location(w).unwrap_or_default()))
+                    .map(|w| {
+                        let loc =
+                            state.space.element_location(w).unwrap_or_default() - out_geo.loc;
+                        (w.clone(), loc)
+                    })
                     .collect();
                 let mut elems = Vec::new();
                 for (w, loc) in windows {
@@ -1825,7 +1839,7 @@ where
                 }
                 wrap_into_reid(elems, full, dest, oscale, i, &mut ids, &mut used, &mut out);
             } else {
-                let scene = stashed_scene(renderer, &state.workspaces[i].stashed, alpha, oscale);
+                let scene = stashed_scene(renderer, &state.workspaces[i].stashed, out_geo.loc, alpha, oscale);
                 wrap_into_reid(scene, full, dest, oscale, i, &mut ids, &mut used, &mut out);
             }
             // Last workspace of the frame: prune ids whose surfaces stopped
@@ -1880,7 +1894,7 @@ where
     if !state.overview.app_grid && !state.overview.exit_from_grid && t > 0.6 {
         let peeks = peek_rects(lay.tile, state.active_workspace, state.workspaces.len());
         for (idx, (i, dest)) in peeks.iter().enumerate() {
-            let scene = stashed_scene(renderer, &state.workspaces[*i].stashed, alpha * 0.75, oscale);
+            let scene = stashed_scene(renderer, &state.workspaces[*i].stashed, out_geo.loc, alpha * 0.75, oscale);
             wrap_into(scene, full, *dest, oscale, &mut out);
             let fbuf = ensure_scrim(&mut state.overview.chrome.peek_fills, idx);
             fbuf.update(dest.size, if dark { FILL_DARK } else { FILL_LIGHT });

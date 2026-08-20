@@ -194,7 +194,14 @@ function buildPanel(ctx) {
 
     const modeRow = new Gtk.Box({ spacing: 6 });
     modeRow.append(new Gtk.Label({ label: 'Multiple Displays', xalign: 0, hexpand: true }));
-    const identifyBtn = new Gtk.Button({ label: 'Identify', visible: !!LayerShell });
+    let canIdentify = false;
+    try {
+        canIdentify = !!LayerShell && LayerShell.is_supported();
+    } catch (e) {
+        canIdentify = false;
+    }
+    let identifiedOnce = false;
+    const identifyBtn = new Gtk.Button({ label: 'Identify', visible: canIdentify });
     identifyBtn.connect('clicked', () => showIdentify());
     modeRow.append(identifyBtn);
     const joinBtn = new Gtk.ToggleButton({ label: 'Join' });
@@ -626,6 +633,12 @@ function buildPanel(ctx) {
                 rebuildDetails();
                 syncModeButtons();
                 canvas.queue_draw();
+                // First state load: flash the badges so "which screen is
+                // which" is answered the moment the panel opens.
+                if (!identifiedOnce && canIdentify && working.length > 1) {
+                    identifiedOnce = true;
+                    showIdentify();
+                }
             } catch (e) {
                 status.set_label(`Could not read display state: ${e.message}`);
             }
