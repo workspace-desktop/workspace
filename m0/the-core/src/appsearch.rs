@@ -30,7 +30,9 @@ fn app_dirs() -> Vec<PathBuf> {
         dirs.push(dh.join("applications"));
     }
     let data_dirs = std::env::var("XDG_DATA_DIRS")
-        .unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
     for d in data_dirs.split(':').filter(|d| !d.is_empty()) {
         dirs.push(Path::new(d).join("applications"));
     }
@@ -44,17 +46,41 @@ fn locale_keys() -> Vec<String> {
         .or_else(|_| std::env::var("LC_MESSAGES"))
         .or_else(|_| std::env::var("LANG"))
         .unwrap_or_default();
-    let base = raw.split('.').next().unwrap_or("").trim();
+    // Split off the codeset (.UTF-8) but KEEP the @modifier (@latin), which is
+    // part of the localized-key name per the Desktop Entry spec.
+    let raw = raw.trim();
+    let (lang_region_mod, modifier) = match raw.split_once('@') {
+        Some((lr, m)) => (lr, Some(m)),
+        None => (raw, None),
+    };
+    // lang_region_mod still holds ".UTF-8" — drop the codeset only.
+    let base = lang_region_mod.split('.').next().unwrap_or("").trim();
     if base.is_empty() || base == "C" || base == "POSIX" {
         return Vec::new();
     }
-    let mut keys = vec![base.to_string()];
-    if let Some(lang) = base.split('_').next() {
+    let lang = base.split('_').next().unwrap_or(base);
+    let mut keys = Vec::new();
+    // Most specific first: lang_REGION@mod, lang@mod, lang_REGION, lang.
+    if let Some(m) = modifier {
+        keys.push(format!("{base}@{m}"));
         if lang != base {
-            keys.push(lang.to_string());
+            keys.push(format!("{lang}@{m}"));
         }
     }
+    keys.push(base.to_string());
+    if lang != base {
+        keys.push(lang.to_string());
+    }
     keys
+}
+
+/// Whether `p` is a regular file with an execute bit set for anyone — TryExec's
+/// "is it launchable" check (a directory or non-executable file is not).
+fn is_executable_file(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
 }
 
 /// Parse the `[Desktop Entry]` section of one file. Returns `None` for anything
@@ -129,10 +155,10 @@ fn parse_entry(path: &Path, locales: &[String]) -> Option<AppEntry> {
     }
     if let Some(te) = try_exec.as_deref().filter(|t| !t.is_empty()) {
         let found = if te.contains('/') {
-            std::path::Path::new(te).exists()
+            is_executable_file(std::path::Path::new(te))
         } else {
             std::env::var("PATH").unwrap_or_default().split(':').any(|p| {
-                !p.is_empty() && std::path::Path::new(p).join(te).exists()
+                !p.is_empty() && is_executable_file(&std::path::Path::new(p).join(te))
             })
         };
         if !found {
@@ -152,6 +178,47 @@ fn parse_entry(path: &Path, locales: &[String]) -> Option<AppEntry> {
         icon,
         path: path.to_path_buf(),
     })
+}
+
+/// Recursively collect `.desktop` files under `dir`, deriving the desktop-id
+/// from the path relative to the applications ROOT (subdirs joined with `-`).
+fn collect_desktop_entries(
+    root: &Path,
+    dir: &Path,
+    locales: &[String],
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<(String, AppEntry)>,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for f in rd.flatten() {
+        let path = f.path();
+        if path.is_dir() {
+            collect_desktop_entries(root, &path, locales, seen, out);
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+            continue;
+        }
+        // desktop-id: path relative to root, sans .desktop, '/' → '-', lowercased.
+        let id = path
+            .strip_prefix(root)
+            .ok()
+            .and_then(|rel| rel.to_str())
+            .map(|rel| {
+                rel.trim_end_matches(".desktop")
+                    .replace('/', "-")
+                    .to_lowercase()
+            })
+            .unwrap_or_default();
+        if id.is_empty() || !seen.insert(id.clone()) {
+            continue;
+        }
+        if let Some(entry) = parse_entry(&path, locales) {
+            out.push((id, entry));
+        }
+    }
 }
 
 /// All visible, launchable entries with their (lowercased) desktop-id stems,
@@ -175,25 +242,9 @@ fn all_entries() -> std::sync::Arc<Vec<(String, AppEntry)>> {
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<(String, AppEntry)> = Vec::new();
     for dir in app_dirs() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for f in rd.flatten() {
-            let path = f.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
-                continue;
-            }
-            let stem = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            if !seen.insert(stem.clone()) {
-                continue;
-            }
-            if let Some(entry) = parse_entry(&path, &locales) {
-                out.push((stem, entry));
-            }
-        }
+        // Recurse: a .desktop in applications/kde/foo.desktop has desktop-id
+        // "kde-foo" (subpath joined with '-'), not just "foo" (spec + bot P1).
+        collect_desktop_entries(&dir, &dir, &locales, &mut seen, &mut out);
     }
     let list = Arc::new(out);
     *guard = Some((Instant::now(), list.clone()));
