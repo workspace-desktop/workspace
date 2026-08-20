@@ -254,6 +254,17 @@ export class FaultLedger {
         return r ? r.lastReason : '';
     }
 
+    // Re-flag a quarantine WITHOUT adding strikes — used when a user-initiated
+    // re-enable fails to reload the extension: the ⚠/Re-enable affordance must
+    // survive an editor rebuild, and the next re-enable should retry cleanly
+    // (strikes stay at whatever clearQuarantine left them).
+    requarantine(uuid, reason) {
+        const r = this._rec(uuid);
+        r.quarantined = true;
+        if (reason) r.lastReason = reason;
+        this._save();
+    }
+
     // User (or an integration) clears a quarantine — reset its strikes too, giving
     // the extension a clean slate on the next load.
     clearQuarantine(uuid) {

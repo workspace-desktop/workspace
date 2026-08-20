@@ -665,6 +665,12 @@ export class ExtensionHost {
         ledger().clearQuarantine(uuid);
         const loads = [];
         for (const h of _hosts) {
+            // A host with no known dir for this uuid hasn't REACHED it yet:
+            // _knownDirs is recorded before the quarantine gate, so any host whose
+            // discovery saw the extension (even while quarantined) has an entry.
+            // The ledger is clear now, so a still-discovering host mounts it the
+            // moment its in-flight discovery arrives — skipping here is correct,
+            // not a silent miss (bot review).
             const dir = h._knownDirs.get(uuid);
             if (dir && !h._disposed) loads.push(h._loadExtension(dir));
         }
@@ -677,7 +683,16 @@ export class ExtensionHost {
         return Promise.allSettled(loads).then((results) => {
             const failed = results.filter((r) => r.status === 'rejected');
             for (const f of failed) logError(f.reason, `[bar/ext] re-enable ${uuid} failed`);
-            return failed.length === 0;
+            if (failed.length > 0) {
+                // RESTORE the quarantine on failure: the ledger was cleared above,
+                // so without this a rebuilt editor would read quarantined:false and
+                // lose the Re-enable control for an extension that never came back
+                // (bot review). Strikes stay reset — requarantine() only re-flags —
+                // so the next Re-enable retries cleanly.
+                ledger().requarantine(uuid, `re-enable failed: ${failed[0].reason?.message ?? 'reload error'}`);
+                return false;
+            }
+            return true;
         });
     }
 
