@@ -5,13 +5,9 @@ Documentation=file:%h/.local/share/workspace/RUNNING-AS-A-SESSION.md
 Requires=workspace-wayland.socket
 After=workspace-wayland.socket
 PartOf=workspace-session.target
-# Keep the shell components running WHENEVER the compositor is active — after a
-# crash+restart, BindsTo stopped them; Upholds brings them back (systemd 249+).
-Upholds=workspace-bar.service workspace-wallpaper.service workspace-notifications.service
-
-# Restart rate-limit lives in [Unit] (ignored in [Service]).
-StartLimitIntervalSec=30
-StartLimitBurst=5
+# Bring the shell components up alongside the compositor; PartOf (in each
+# component) restarts them WITH it when the session script relaunches it.
+Wants=workspace-bar.service workspace-wallpaper.service workspace-notifications.service
 
 [Service]
 Type=exec
@@ -27,11 +23,11 @@ Environment=THESHELL_BACKEND=tty
 # Tell the compositor to launch apps into app.slice so they survive a restart.
 Environment=THESHELL_APP_SLICE=1
 ExecStart=%h/.local/lib/workspace/the-core --tty
-# "Exit Workspace" exits 42 (the quit contract) — a clean stop, not a crash.
+# "Exit Workspace" exits 42 (the quit contract) — a clean stop. Any other exit
+# is a crash; the SESSION SCRIPT (not systemd Restart=) relaunches it, so it can
+# distinguish a crash (relaunch, keep the session + app.slice) from a clean exit
+# (end the session) — systemd's Restart= can't make that distinction here.
 SuccessExitStatus=42
-# Any OTHER exit is a crash: restart, and the compositor re-adopts the socket.
-Restart=on-failure
-RestartSec=200ms
 # On a crash exit, drop a breadcrumb the shell reads to show the recovery notice.
 ExecStopPost=%h/.local/lib/workspace/crash-marker.sh
 OOMScoreAdjust=-600

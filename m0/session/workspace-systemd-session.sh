@@ -36,21 +36,40 @@ if command -v dbus-update-activation-environment >/dev/null 2>&1; then
     dbus-update-activation-environment --systemd $vars 2>/dev/null || true
 fi
 
-# Clear any leftover start-limit / failed state from a previous session.
-systemctl --user reset-failed workspace-compositor.service 2>/dev/null || true
-
-# Bring the session up.
+# Bring the session scaffolding up (socket, autostart target).
 systemctl --user start workspace-session.target || {
     echo "workspace: failed to start the session target" >&2
     exit 1
 }
+# Always tear the session down on the way out, so the display manager gets a
+# clean logout no matter how this loop ends.
+trap 'systemctl --user stop workspace-session.target 2>/dev/null || true' EXIT INT TERM
 
-# Block on the COMPOSITOR service, not the target: --wait returns when it stops
-# for good. A crash auto-restarts it (Restart=on-failure) so --wait keeps
-# waiting; a clean "Exit Workspace" (status 42 → SuccessExitStatus) makes it
-# stay inactive and --wait returns → we tear the session down and the display
-# manager regains control.
-systemctl --user start --wait workspace-compositor.service || true
-
-# Session over — stop everything so logout is clean.
-systemctl --user stop workspace-session.target 2>/dev/null || true
+# Compositor supervision loop. `start --wait` returns each time the compositor
+# stops; we then decide:
+#   - clean "Exit Workspace" (result success / status 42) → break → log out;
+#   - any crash → relaunch it. The session target, the wayland socket, and every
+#     app.slice scope stay alive across the relaunch, so apps and unsaved work
+#     survive the compositor going down.
+crashes=0
+while true; do
+    systemctl --user reset-failed workspace-compositor.service 2>/dev/null || true
+    _started=$(date +%s)
+    systemctl --user start --wait workspace-compositor.service || true
+    # A compositor that ran a good while before dying isn't part of a crash
+    # storm — reset the counter so crashes hours apart don't accumulate.
+    [ "$(( $(date +%s) - _started ))" -ge 30 ] && crashes=0
+    result="$(systemctl --user show -p Result --value workspace-compositor.service 2>/dev/null)"
+    status="$(systemctl --user show -p ExecMainStatus --value workspace-compositor.service 2>/dev/null)"
+    if [ "$result" = success ] || [ "$status" = 42 ]; then
+        break   # clean exit → end the session
+    fi
+    # Crash. Bound the restart storm: too many crashes in a row → give up so the
+    # user lands back at the greeter instead of an invisible flapping session.
+    crashes=$((crashes + 1))
+    if [ "$crashes" -ge 5 ]; then
+        echo "workspace: compositor crashed $crashes times; ending the session" >&2
+        break
+    fi
+    sleep 0.3
+done
