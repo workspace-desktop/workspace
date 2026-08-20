@@ -1514,6 +1514,8 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
         }
         SessionEvent::ActivateSession => {
             tracing::info!("udev: session activated (VT switched back)");
+            let mut activate_failed: std::collections::HashSet<u64> =
+                std::collections::HashSet::new();
             {
                 let Some(udev) = state.udev.as_mut() else {
                     return;
@@ -1521,9 +1523,13 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
                 if udev.libinput.resume().is_err() {
                     tracing::warn!("udev: libinput resume failed");
                 }
-                for backend in udev.backends.values_mut() {
+                for (node, backend) in udev.backends.iter_mut() {
                     if let Err(e) = backend.drm.activate(false) {
                         tracing::warn!(error = %e, "udev: DRM activate failed");
+                        // This device has no DRM master — replaying its deferred
+                        // device-changed now would read garbage connector state
+                        // (bot review). Record it so its changes stay deferred.
+                        activate_failed.insert(node.dev_id());
                     }
                     for surface in backend.surfaces.values_mut() {
                         if let Err(e) = surface.compositor.reset_state() {
@@ -1544,11 +1550,21 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
                 }
             }
             // Replay connector changes that arrived while paused (deferred above:
-            // reconciling without DRM master reads garbage). Borrow scoped first.
+            // reconciling without DRM master reads garbage). Devices that failed
+            // to re-activate keep their changes DEFERRED for the next activation
+            // (bot review). Borrow scoped first.
             let deferred: Vec<u64> = state
                 .udev
                 .as_mut()
-                .map(|u| std::mem::take(&mut u.pending_device_changed))
+                .map(|u| {
+                    let (replay, keep): (Vec<u64>, Vec<u64>) = std::mem::take(
+                        &mut u.pending_device_changed,
+                    )
+                    .into_iter()
+                    .partition(|id| !activate_failed.contains(id));
+                    u.pending_device_changed = keep;
+                    replay
+                })
                 .unwrap_or_default();
             for device_id in deferred {
                 device_changed(state, device_id);
