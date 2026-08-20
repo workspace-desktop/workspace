@@ -68,3 +68,11 @@ ci-headless = []
 # assert what the Core advertises (e.g. zwlr_layer_shell_v1). Pinned to the same
 # 0.31 line Smithay's server side uses.
 wayland-client = "0.31"
+
+# Sessions ship this profile (dev-supervisor builds --release): a debug build
+# turns smithay's debug_asserts into session-killing panics on untrusted
+# client input (live finding: Firefox's popup positioner) and its perf is not
+# what testers should judge. debug=1 keeps symbolicated backtraces.
+[profile.release]
+debug = 1
+lto = "thin"

@@ -160,7 +160,41 @@ function closeToast(id, reason) {
     emitClosed(id, reason);
 }
 
+
+// --- event sound ------------------------------------------------------------
+// One short sound per toast (GNOME's message-new behavior), rate-limited so a
+// notification storm can't stack players. The alert file comes from
+// `shell.alertSound` in config.json ('none' silences; unset = GNOME's click) —
+// read fresh per toast so the Settings chooser applies without a restart.
+const ALERT_DEFAULT = '/usr/share/sounds/gnome/default/alerts/click.ogg';
+let _lastSound = 0;
+function alertSoundPath() {
+    try {
+        const p = GLib.getenv('THESHELL_CONFIG')
+            || GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
+        const [ok, bytes] = GLib.file_get_contents(p);
+        if (ok) {
+            const cfg = JSON.parse(new TextDecoder().decode(bytes));
+            const v = cfg?.shell?.alertSound;
+            if (v === 'none') return null;
+            if (typeof v === 'string' && GLib.file_test(v, GLib.FileTest.EXISTS)) return v;
+        }
+    } catch (e) { /* unreadable config: default below */ }
+    return GLib.file_test(ALERT_DEFAULT, GLib.FileTest.EXISTS) ? ALERT_DEFAULT : null;
+}
+function playAlert() {
+    const now = GLib.get_monotonic_time();
+    if (now - _lastSound < 1_000_000) return; // 1s rate limit
+    _lastSound = now;
+    const file = alertSoundPath();
+    if (!file) return;
+    try {
+        Gio.Subprocess.new(['paplay', file], Gio.SubprocessFlags.STDERR_SILENCE);
+    } catch (e) { /* no paplay / no audio: silent is fine */ }
+}
+
 function showToast(n) {
+    playAlert();
     ensureToastWindow();
     // Cap the stack: the oldest NON-critical toast yields; a critical alert is
     // only evicted when the whole stack is critical.

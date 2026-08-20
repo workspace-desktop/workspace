@@ -119,6 +119,7 @@ impl CompositorHandler for TheCore {
         // O(windows) snapshot rebuilds, nor storm FocusChanged while a popup grab
         // holds keyboard focus.
         let mut toplevel_committed = false;
+        let mut newly_mapped: Option<Window> = None;
 
         if !is_sync_subsurface(surface) {
             // Walk up to the root surface and let its window update its state.
@@ -133,6 +134,19 @@ impl CompositorHandler for TheCore {
             {
                 window.on_commit();
                 toplevel_committed = true;
+                // First buffer = the window just became visible: hand it the
+                // keyboard (GNOME's new-window focus; see FocusOnMap).
+                if window
+                    .user_data()
+                    .get::<FocusOnMap>()
+                    .is_some_and(|f| f.0.get())
+                    && smithay::backend::renderer::utils::with_renderer_surface_state(&root, |s| {
+                        s.buffer().is_some()
+                    })
+                    .unwrap_or(false)
+                {
+                    newly_mapped = Some(window.clone());
+                }
             } else if self.workspaces.iter().any(|ws| {
                 ws.stashed
                     .iter()
@@ -154,6 +168,30 @@ impl CompositorHandler for TheCore {
         // (diff-guarded — no bus traffic unless something actually changed).
         if toplevel_committed {
             self.refresh_windows_snapshot();
+        }
+
+        if let Some(win) = newly_mapped {
+            if let Some(f) = win.user_data().get::<FocusOnMap>() {
+                f.0.set(false); // one shot — later commits are ordinary
+            }
+            if self.overview_showing() || self.focused_layer.as_ref().is_some_and(|l| l.alive()) {
+                // A window mapping BEHIND the overview/app-grid — or while a
+                // keyboard-interactive LAYER (the launcher) holds focus — must
+                // not steal the keyboard. It gets focused when the overview
+                // closes (set_overview drains this) or when the layer goes
+                // away (refresh_layer_keyboard_focus drains it).
+                self.pending_map_focus = Some(win);
+            } else {
+                // Focus OUTSIDE the commit dispatch: set_focus fans out enter/
+                // leave + configures to arbitrary clients, and doing that from
+                // inside a client's commit handler is the same re-entrancy
+                // family as the historical pointer-grab freeze. An idle runs
+                // on the next loop turn with no dispatch on the stack.
+                let handle = self.loop_handle.clone();
+                handle.insert_idle(move |data| {
+                    data.state.focus_new_window(&win);
+                });
+            }
         }
 
         // A client committed new content => damage to paint. On-demand redraw:
@@ -194,9 +232,7 @@ impl smithay::wayland::dmabuf::DmabufHandler for TheCore {
         let importable = match &mut self.udev {
             Some(udev) => {
                 let backend = match self.dmabuf_main_node {
-                    Some(node) if udev.backends.contains_key(&node) => {
-                        udev.backends.get_mut(&node)
-                    }
+                    Some(node) if udev.backends.contains_key(&node) => udev.backends.get_mut(&node),
                     _ => udev.backends.values_mut().next(),
                 };
                 match backend {
@@ -212,7 +248,11 @@ impl smithay::wayland::dmabuf::DmabufHandler for TheCore {
                 }
             }
             None => match &self.winit_backend {
-                Some(b) => b.borrow_mut().renderer().import_dmabuf(&dmabuf, None).is_ok(),
+                Some(b) => b
+                    .borrow_mut()
+                    .renderer()
+                    .import_dmabuf(&dmabuf, None)
+                    .is_ok(),
                 None => false,
             },
         };
@@ -232,6 +272,10 @@ delegate_dmabuf!(TheCore);
 // Xdg shell (application windows)
 //
 
+/// Per-window marker: focus this window when its FIRST buffer maps (GNOME's
+/// new-window-takes-focus). Consumed (set false) by the commit handler.
+pub struct FocusOnMap(pub std::cell::Cell<bool>);
+
 impl XdgShellHandler for TheCore {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.xdg_shell_state
@@ -239,6 +283,13 @@ impl XdgShellHandler for TheCore {
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         let window = Window::new_wayland_window(surface);
+        // GNOME semantics: a freshly opened window takes keyboard focus — but
+        // only once it actually MAPS (first buffer), not here pre-commit where
+        // a wl_keyboard.enter would land on an unmapped surface. The commit
+        // handler consumes this marker.
+        window
+            .user_data()
+            .insert_if_missing(|| FocusOnMap(std::cell::Cell::new(true)));
         // Place the new window inside the area not claimed by exclusive layer
         // surfaces (the bar), and advertise that area as its bounds, so it does
         // not overlap the bar (acceptance criterion 3). The Floating layout's
@@ -269,7 +320,10 @@ impl XdgShellHandler for TheCore {
         let dead = self
             .space
             .elements()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
+            .find(|w| {
+                w.toplevel()
+                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
+            })
             .cloned()
             .or_else(|| {
                 // A fullscreen window can die while STASHED (session logic
@@ -279,7 +333,8 @@ impl XdgShellHandler for TheCore {
                         .iter()
                         .map(|(w, _)| w)
                         .find(|w| {
-                            w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface())
+                            w.toplevel()
+                                .is_some_and(|t| t.wl_surface() == surface.wl_surface())
                         })
                         .cloned()
                 })
@@ -305,7 +360,10 @@ impl XdgShellHandler for TheCore {
         let Some(window) = self
             .space
             .elements()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
+            .find(|w| {
+                w.toplevel()
+                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
+            })
             .cloned()
         else {
             // Stashed on an inactive workspace (or not mapped yet): fullscreen
@@ -368,7 +426,10 @@ impl XdgShellHandler for TheCore {
         let window = self
             .space
             .elements()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
+            .find(|w| {
+                w.toplevel()
+                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
+            })
             .cloned()
             .or_else(|| {
                 self.workspaces.iter().find_map(|ws| {
@@ -376,7 +437,8 @@ impl XdgShellHandler for TheCore {
                         .iter()
                         .map(|(w, _)| w)
                         .find(|w| {
-                            w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface())
+                            w.toplevel()
+                                .is_some_and(|t| t.wl_surface() == surface.wl_surface())
                         })
                         .cloned()
                 })
@@ -654,7 +716,22 @@ impl TheCore {
             .and_then(|o| {
                 let geo = self.space.output_geometry(o)?;
                 let zone = layer_map_for_output(o).non_exclusive_zone();
-                Some(Rectangle::new(geo.loc + zone.loc, zone.size))
+                // A hostile layer client can declare an exclusive zone/margin of
+                // billions, driving the non-exclusive zone to a huge NEGATIVE
+                // rect that collapses every app window to 1x1 (release) or panics
+                // (debug). The work area is the compositor's to decide — clamp
+                // the client-influenced zone to a sane floor and the output size.
+                const MIN_W: i32 = 320;
+                const MIN_H: i32 = 200;
+                let w = zone.size.w.clamp(MIN_W.min(geo.size.w), geo.size.w.max(1));
+                let h = zone.size.h.clamp(MIN_H.min(geo.size.h), geo.size.h.max(1));
+                // The zone loc can likewise be pushed off-screen; keep it within
+                // the output.
+                let lx = zone.loc.x.clamp(0, (geo.size.w - w).max(0));
+                let ly = zone.loc.y.clamp(0, (geo.size.h - h).max(0));
+                let loc = smithay::utils::Point::<i32, Logical>::from((lx, ly));
+                let size = smithay::utils::Size::<i32, Logical>::from((w, h));
+                Some(Rectangle::new(geo.loc + loc, size))
             })
             .unwrap_or_else(|| Rectangle::from_size((800, 600).into()))
     }
@@ -718,8 +795,7 @@ impl WlrLayerShellHandler for TheCore {
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
         // From here on this wl_surface's commits must dodge smithay's stale
         // layer validation (see `new_surface` for the full story).
-        self.dead_layer_surfaces
-            .insert(surface.wl_surface().id());
+        self.dead_layer_surfaces.insert(surface.wl_surface().id());
         if let Some((mut map, layer)) = self.space.outputs().find_map(|o| {
             let map = layer_map_for_output(o);
             let layer = map
@@ -1060,6 +1136,19 @@ impl TheCore {
                 // destroy); if the user moved focus to another surface, leave it.
                 let current = keyboard.current_focus();
                 if current.is_none() || current == prev {
+                    // A window that mapped WHILE the layer held focus is the
+                    // NEWER intent (launcher → app started → launcher closed):
+                    // it wins over restoring the pre-layer window — but only if
+                    // it still EXISTS in the active Space; a dead/stashed one
+                    // falls through to the normal restore below instead of
+                    // leaving the keyboard focused on nothing.
+                    if let Some(win) = self.pending_map_focus.take() {
+                        if win.alive() && self.space.elements().any(|w| w == &win) {
+                            self.focus_before_layer = None;
+                            self.focus_new_window(&win);
+                            return;
+                        }
+                    }
                     let restore = self.focus_before_layer.take().filter(|s| {
                         s.alive()
                             && self
@@ -1071,6 +1160,7 @@ impl TheCore {
                     keyboard.set_focus(self, restore, SERIAL_COUNTER.next_serial());
                 } else {
                     self.focus_before_layer = None;
+                    self.pending_map_focus = None; // the user moved on — respect it
                 }
             }
         }
@@ -1176,7 +1266,10 @@ delegate_seat!(TheCore);
 fn layer_arrange_rank(layer: &LayerSurface) -> u8 {
     use smithay::wayland::shell::wlr_layer::{Anchor, ExclusiveZone, LayerSurfaceCachedState};
     let data = with_states(layer.wl_surface(), |states| {
-        *states.cached_state.get::<LayerSurfaceCachedState>().current()
+        *states
+            .cached_state
+            .get::<LayerSurfaceCachedState>()
+            .current()
     });
     match data.exclusive_zone {
         // Which dimension a surface reserves is decided by arrange()'s match arms,
@@ -1270,4 +1363,11 @@ impl smithay::wayland::fractional_scale::FractionalScaleHandler for TheCore {
     }
 }
 smithay::delegate_fractional_scale!(TheCore);
+
+impl smithay::wayland::xdg_system_bell::XdgSystemBellHandler for TheCore {
+    fn ring(&mut self, _surface: Option<WlSurface>) {
+        self.ring_bell();
+    }
+}
+smithay::delegate_xdg_system_bell!(TheCore);
 smithay::delegate_viewporter!(TheCore);

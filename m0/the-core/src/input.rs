@@ -282,9 +282,8 @@ impl TheCore {
                     return;
                 }
 
-                let pos = self.clamp_to_outputs(
-                    event.position_transformed(bbox.size) + bbox.loc.to_f64(),
-                );
+                let pos = self
+                    .clamp_to_outputs(event.position_transformed(bbox.size) + bbox.loc.to_f64());
                 self.check_hot_corner(pos);
 
                 // An armed overview drag follows the cursor; past the slop threshold it
@@ -354,7 +353,12 @@ impl TheCore {
                 if self.modal.as_ref().is_some_and(|s| s.alive()) {
                     pointer.button(
                         self,
-                        &ButtonEvent { button, state: button_state, serial, time: event.time_msec() },
+                        &ButtonEvent {
+                            button,
+                            state: button_state,
+                            serial,
+                            time: event.time_msec(),
+                        },
                     );
                     pointer.frame(self);
                     // If that release ended a grab left over from before the modal opened,
@@ -392,7 +396,14 @@ impl TheCore {
                                     // there (staying in the overview); anywhere else →
                                     // the drag just cancels.
                                     if let crate::overview::OverviewHit::Thumb(i) =
-                                        crate::overview::hit(size, loc, self.workspaces.len(), self.overview_insets())
+                                        crate::overview::hit(
+                                            size,
+                                            loc,
+                                            self.workspaces.len(),
+                                            self.active_workspace,
+                                            self.overview_insets(),
+                                            !self.overview.app_grid && !self.overview.exit_from_grid,
+                                        )
                                     {
                                         self.move_window_to_workspace(&drag.window, i);
                                     }
@@ -440,23 +451,44 @@ impl TheCore {
                         .chrome_surface_under(pointer.current_location())
                         .is_none()
                 {
-                    let loc = pointer.current_location();
+                    let gloc = pointer.current_location();
                     self.pending_overview_releases.insert(button);
                     if button == BTN_LEFT && self.overview_showing() {
-                        let size = self
+                        // The overview rects are in the pointer's OUTPUT-local
+                        // space; resolve that output and shift loc into it.
+                        let gp = smithay::utils::Point::<i32, smithay::utils::Logical>::from((gloc.x as i32, gloc.y as i32));
+                        let out_geo = self
                             .space
                             .outputs()
-                            .next()
-                            .and_then(|o| self.space.output_geometry(o))
-                            .map(|g| g.size);
+                            .find_map(|o| self.space.output_geometry(o).filter(|g| g.contains(gp)))
+                            .or_else(|| {
+                                self.space.outputs().next().and_then(|o| self.space.output_geometry(o))
+                            });
+                        let loc = out_geo
+                            .map(|g| smithay::utils::Point::<f64, smithay::utils::Logical>::from((gloc.x - g.loc.x as f64, gloc.y - g.loc.y as f64)))
+                            .unwrap_or(gloc);
+                        let size = out_geo.map(|g| g.size);
                         if let Some(size) = size {
-                            let h = crate::overview::hit(size, loc, self.workspaces.len(), self.overview_insets());
+                            let h = crate::overview::hit(
+                                size,
+                                loc,
+                                self.workspaces.len(),
+                                self.active_workspace,
+                                self.overview_insets(),
+                                !self.overview.app_grid && !self.overview.exit_from_grid,
+                            );
                             // A press ON a window miniature arms a potential drag; the
                             // action (click-to-activate vs drop-to-move) resolves at
                             // release. Presses on empty overview ground keep their
                             // immediate click semantics. In APP_GRID the grid client
                             // overlay owns all pointer input, so no drags arm here.
-                            if let Some((window, _ws)) = (!self.overview.app_grid)
+                            if let Some(i) = self.overview_app_at(size, loc) {
+                                // App tiles draw ABOVE the spread: they win the
+                                // hit even when a large window sits underneath.
+                                let app = self.overview.search_apps[i].clone();
+                                crate::appsearch::launch(&app, self.socket_name.as_os_str());
+                                self.set_overview(false, true);
+                            } else if let Some((window, _ws)) = (!self.overview.app_grid)
                                 .then(|| crate::overview::window_at(self, size, loc))
                                 .flatten()
                             {
@@ -690,7 +722,11 @@ impl TheCore {
                     };
                     self.overview_scroll_accum += amount;
                     if self.overview_scroll_accum.abs() >= 15.0 {
-                        let step: i32 = if self.overview_scroll_accum > 0.0 { 1 } else { -1 };
+                        let step: i32 = if self.overview_scroll_accum > 0.0 {
+                            1
+                        } else {
+                            -1
+                        };
                         self.overview_scroll_accum = 0.0;
                         let next = (self.active_workspace as i32 + step)
                             .clamp(0, self.workspaces.len() as i32 - 1);

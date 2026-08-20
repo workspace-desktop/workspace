@@ -4,8 +4,9 @@
 
 import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
 
-import { page, group, row, dim, runCmd, placeholder } from '../lib/widgets.js';
+import { page, group, row, dim, runCmd, placeholder, readConfig, writeConfigPatch } from '../lib/widgets.js';
 
 const SINK = '@DEFAULT_AUDIO_SINK@';
 const SOURCE = '@DEFAULT_AUDIO_SOURCE@';
@@ -122,7 +123,7 @@ function deviceRow(title, section, onStatus) {
     return r;
 }
 
-function build(_ctx) {
+function build(ctx) {
     const { widget, box } = page('Sound');
 
     const holder = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 12 });
@@ -184,6 +185,70 @@ function build(_ctx) {
     widget.connect('destroy', () => GLib.source_remove(poll));
 
     box.append(dim('System sounds and per-application mixing arrive with the shell audio applet (M7).'));
+
+    // --- Alert sound (GNOME's None/Click/String/Swing/Hum set) ---
+    // Selection persists as `shell.alertSound` in config.json; the
+    // notification daemon reads it per toast, so it applies immediately.
+    // Clicking an option also PREVIEWS it.
+    {
+        const ALERT_DIR = '/usr/share/sounds/gnome/default/alerts';
+        const options = [['None', 'none']];
+        try {
+            const en = Gio.File.new_for_path(ALERT_DIR).enumerate_children(
+                'standard::name', 0, null);
+            let info;
+            const found = [];
+            while ((info = en.next_file(null)) !== null) {
+                const n = info.get_name();
+                if (n.endsWith('.ogg')) found.push(n);
+            }
+            en.close(null);
+            found.sort();
+            for (const n of found) {
+                const label = n.replace('.ogg', '');
+                options.push([label[0].toUpperCase() + label.slice(1),
+                    GLib.build_filenamev([ALERT_DIR, n])]);
+            }
+        } catch (e) { /* theme not installed: None only */ }
+        const shellCfg = () => {
+            const c = readConfig();
+            const sh = c && typeof c === 'object' ? c.shell : null;
+            return sh && typeof sh === 'object' ? sh : {};
+        };
+        const current = () => shellCfg().alertSound
+            ?? GLib.build_filenamev([ALERT_DIR, 'click.ogg']);
+        const rows = [];
+        const checks = [];
+        for (const [label, value] of options) {
+            const check = new Gtk.CheckButton();
+            checks.push([check, value]);
+            rows.push(row(label, null, check));
+        }
+        // Radio-group + SEED the current choice BEFORE wiring handlers: a
+        // set_active during init emits toggled, and un-guarded that would
+        // rewrite config.json (and play a preview) just for opening the page.
+        for (let i = 1; i < checks.length; i++) checks[i][0].set_group(checks[0][0]);
+        const cur = current();
+        (checks.find(([, v]) => v === cur) ?? checks[0])[0].set_active(true);
+        for (const [check, value] of checks) {
+            check.connect('toggled', () => {
+                if (!check.get_active()) return;
+                if (current() !== value) {
+                    if (!writeConfigPatch({ shell: { ...shellCfg(), alertSound: value } })) {
+                        ctx.oops('Writing config.json failed — check permissions/disk.');
+                        // Restore the persisted selection so the UI doesn't show
+                        // a value that was never written (bot review).
+                        const persisted = current();
+                        (checks.find(([, v]) => v === persisted) ?? checks[0])[0].set_active(true);
+                        return;
+                    }
+                    if (value !== 'none') runCmd(['paplay', value]); // preview the new pick
+                }
+            });
+        }
+        box.append(group('Alert sound', rows));
+    }
+
     return widget;
 }
 

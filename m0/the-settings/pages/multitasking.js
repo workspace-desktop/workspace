@@ -7,7 +7,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import { page, group, comboRow, row, dim, plannedRow } from '../lib/widgets.js';
+import { page, group, comboRow, row, dim, plannedRow, spinRow, readConfig, writeConfigPatch } from '../lib/widgets.js';
 
 const LAYOUTS = ['mixed', 'tiled', 'rows', 'monocle', 'spiral', 'dwindle', 'floating'];
 const LAYOUT_LABELS = [
@@ -29,6 +29,7 @@ function build(ctx) {
 
     let proxy = null;
     let wsCount = 4;
+    let liveLayouts = [];
 
     // Workspace counting policy — GNOME-style dynamic, or a fixed number.
     const policyDd = Gtk.DropDown.new_from_strings(['Dynamic (like GNOME)', 'Fixed number']);
@@ -57,6 +58,55 @@ function build(ctx) {
         row('Workspaces', 'Dynamic grows as you use them, with one always empty at the end', policyControls),
     ]));
 
+    // --- tiling defaults (config `layout`) ------------------------------------
+    const cfg0 = readConfig();
+    const layoutCfg = (cfg0 !== 'corrupt' && cfg0.layout && typeof cfg0.layout === 'object') ? cfg0.layout : {};
+    const patchLayout = (patch) => {
+        const cur = readConfig();
+        const base = (cur !== 'corrupt' && cur.layout && typeof cur.layout === 'object') ? cur.layout : {};
+        writeConfigPatch({ layout: { ...base, ...patch } });
+    };
+    const curMode = typeof layoutCfg.newWorkspaces === 'string' ? layoutCfg.newWorkspaces : 'mixed';
+    // While tiling is OFF (newWorkspaces=floating) the combo must show the
+    // REMEMBERED tiling mode, not clamp into Dwindle (Sol review).
+    const shownMode = curMode === 'floating'
+        ? (typeof layoutCfg.tilingMode === 'string' ? layoutCfg.tilingMode : 'mixed')
+        : curMode;
+    const modeIdx = Math.max(0, LAYOUTS.indexOf(shownMode));
+    let tilingSwitchSync = null;
+    const modeRow = comboRow('Tiling mode', 'How windows arrange when tiling is on',
+        LAYOUT_LABELS.slice(0, LAYOUTS.length - 1), // all tiling modes (floating excluded)
+        Math.min(modeIdx, LAYOUTS.length - 2),
+        (idx) => {
+            // Only meaningful while "new workspaces tile" is ON; remembered either way.
+            patchLayout({ newWorkspaces: tilingDefaultOn() ? LAYOUTS[idx] : 'floating', tilingMode: LAYOUTS[idx] });
+        });
+    // The stored preference for WHICH tiling mode, independent of the on/off switch.
+    const storedTilingMode = () => {
+        const c = readConfig();
+        const l = (c !== 'corrupt' && c.layout) || {};
+        return typeof l.tilingMode === 'string' && LAYOUTS.includes(l.tilingMode) ? l.tilingMode : 'mixed';
+    };
+    const tilingDefaultOn = () => {
+        const c = readConfig();
+        const l = (c !== 'corrupt' && c.layout) || {};
+        const m = typeof l.newWorkspaces === 'string' ? l.newWorkspaces : 'mixed';
+        return m !== 'floating';
+    };
+    const tileSwitch = Gtk.Switch.new();
+    tileSwitch.set_valign(Gtk.Align.CENTER);
+    tileSwitch.set_active(tilingDefaultOn());
+    tileSwitch.connect('notify::active', () => {
+        patchLayout({ newWorkspaces: tileSwitch.get_active() ? storedTilingMode() : 'floating' });
+    });
+    tilingSwitchSync = tileSwitch;
+    box.append(group('Tiling', [
+        row('New workspaces start tiled', 'Off: new workspaces are floating; per-workspace toggles below and in Quick Settings', tileSwitch),
+        modeRow,
+        spinRow('Window gaps', 'Pixels between tiled windows', Number.isInteger(layoutCfg.gap) ? layoutCfg.gap : 4,
+            (v) => patchLayout({ gap: v }), { min: 0, max: 64, step: 1 }),
+    ]));
+
     const wsCard = group('Workspaces', []);
     box.append(wsCard);
 
@@ -68,13 +118,14 @@ function build(ctx) {
             card.remove(child);
             child = next;
         }
-        // Layout PER WORKSPACE via SetLayout; the bus has no layout READ yet,
-        // so dropdowns start unset ("—") and only reflect what the user picks
-        // here. Row count follows the live workspace count.
+        // Layout PER WORKSPACE via SetLayout, seeded from the live
+        // Workspaces1.Layouts readback (falls back to "—" if unavailable).
+        const live = liveLayouts;
         for (let ws = 0; ws < wsCount; ws++) {
             const label = ws === active ? `Workspace ${ws + 1} — active` : `Workspace ${ws + 1}`;
             const dd = Gtk.DropDown.new_from_strings(['—', ...LAYOUT_LABELS]);
-            dd.set_selected(0);
+            const liveIdx = LAYOUTS.indexOf(live[ws]);
+            dd.set_selected(liveIdx >= 0 ? liveIdx + 1 : 0);
             dd.connect('notify::selected', () => {
                 const idx = dd.get_selected();
                 if (idx === 0 || !proxy) return;
@@ -153,7 +204,21 @@ function build(ctx) {
                                     if (destroyed) return;
                                     try {
                                         const [v] = p.call_finish(r2).deep_unpack();
-                                        rebuild(v.deep_unpack());
+                                        const activeNow = v.deep_unpack();
+                                        // Layouts is EmitsChangedSignal=false: the
+                                        // proxy cache goes stale — always re-Get.
+                                        Gio.DBus.session.call('org.theshell.Core', '/org/theshell/Workspaces',
+                                            'org.freedesktop.DBus.Properties', 'Get',
+                                            new GLib.Variant('(ss)', ['org.theshell.Workspaces1', 'Layouts']),
+                                            new GLib.VariantType('(v)'), Gio.DBusCallFlags.NONE, -1, null,
+                                            (conn2, res2) => {
+                                                if (destroyed) return;
+                                                try {
+                                                    const [lv] = conn2.call_finish(res2).deepUnpack();
+                                                    liveLayouts = JSON.parse(lv.deepUnpack());
+                                                } catch (e2) { liveLayouts = []; }
+                                                rebuild(activeNow);
+                                            });
                                         status.set_label('Workspaces are live — layouts apply instantly.');
                                     } catch (e) {
                                         rebuild(-1);
@@ -163,7 +228,7 @@ function build(ctx) {
                         });
                 };
                 signalId = proxy.connect('g-signal', (_p, _sender, signal) => {
-                    if (signal === 'ActiveChanged' || signal === 'WorkspacesChanged') readActive();
+                    if (signal === 'ActiveChanged' || signal === 'WorkspacesChanged' || signal === 'LayoutsChanged') readActive();
                 });
                 readActive();
             } catch (e) {

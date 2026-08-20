@@ -74,14 +74,17 @@ export function enable(ctx) {
             popover.add_css_class('theshell-menu');
             popover.set_parent(button);
         }
-        const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 8 });
-        v.set_size_request(320, -1);
+        const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 10 });
+        v.add_css_class('notif-center');
+        v.set_size_request(340, -1);
 
         const head = new Gtk.Box({ spacing: 8 });
         const title = new Gtk.Label({ label: 'Notifications', xalign: 0, hexpand: true });
         title.add_css_class('cal-header');
         head.append(title);
-        head.append(new Gtk.Label({ label: 'Do Not Disturb' }));
+        const dndLabel = new Gtk.Label({ label: 'Do Not Disturb' });
+        dndLabel.add_css_class('dim-label');
+        head.append(dndLabel);
         const dndSw = new Gtk.Switch({ active: state.dnd, valign: Gtk.Align.CENTER });
         dndSw.connect('notify::active', () => {
             proxy?.SetDndRemote(dndSw.get_active(), () => refresh());
@@ -99,6 +102,7 @@ export function enable(ctx) {
             const list = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 6 });
             for (const n of state.notifications.slice(0, 30)) {
                 const rowB = new Gtk.Box({ spacing: 8 });
+                rowB.add_css_class('notif-row');
                 const vv = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, hexpand: true });
                 // max_width_chars caps the wrapping labels' NATURAL width —
                 // without it one long body widens the whole popover until the

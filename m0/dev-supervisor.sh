@@ -22,8 +22,16 @@ set +m
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # Locate the built binary. Honor an explicit override, then CARGO_TARGET_DIR (set when
 # building a host-mounted shared folder into a VM-local target dir; see vm-bootstrap.sh),
-# else the in-tree default. `cargo build` below already respects CARGO_TARGET_DIR.
-CORE_BIN="${THESHELL_CORE_BIN:-${CARGO_TARGET_DIR:-$HERE/the-core/target}/debug/the-core}"
+# else the in-tree default. `cargo build --release` below already respects CARGO_TARGET_DIR.
+CORE_BIN="${THESHELL_CORE_BIN:-}"
+if [ -z "$CORE_BIN" ]; then
+    _tdir="${CARGO_TARGET_DIR:-$HERE/the-core/target}"
+    # Release preferred (debug builds turn smithay debug_asserts into
+    # session-killing panics on client input); debug kept as a fallback for
+    # bootstrap flows that only built debug.
+    if [ -x "$_tdir/release/the-core" ]; then CORE_BIN="$_tdir/release/the-core"
+    else CORE_BIN="$_tdir/debug/the-core"; fi
+fi
 
 # A component that dies within MIN_UPTIME seconds counts as a "fast crash"; after
 # MAX_FAST_CRASHES consecutive fast crashes we stop respawning it (no 1Hz spin loop).
@@ -35,7 +43,7 @@ BACKOFF_CAP=16
 # don't rebuild. A login session may have no toolchain in PATH: then we require a
 # pre-built binary instead of failing.
 if command -v cargo >/dev/null 2>&1; then
-    ( cd "$HERE/the-core" && cargo build ) || { echo "[supervisor] build failed"; exit 1; }
+    ( cd "$HERE/the-core" && cargo build --release ) || { echo "[supervisor] build failed"; exit 1; }
 else
     echo "[supervisor] cargo not in PATH; using the pre-built binary"
 fi
@@ -43,7 +51,9 @@ fi
     # Fall back to the VM-bootstrap target dir: vm-bootstrap.sh builds into
     # ~/.cache/workspace-target so a host-shared repo isn't clobbered, but its
     # CARGO_TARGET_DIR doesn't survive into a later login session's environment.
-    if [ -x "${HOME:-/root}/.cache/workspace-target/debug/the-core" ]; then
+    if [ -x "${HOME:-/root}/.cache/workspace-target/release/the-core" ]; then
+        CORE_BIN="$HOME/.cache/workspace-target/release/the-core"
+    elif [ -x "${HOME:-/root}/.cache/workspace-target/debug/the-core" ]; then
         CORE_BIN="$HOME/.cache/workspace-target/debug/the-core"
     fi
 }
@@ -131,6 +141,9 @@ export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland}"
 # The shell root, so components/extensions can locate sibling tools (e.g. the gear opening
 # the-wallpaper/settings.js) without hardcoding the repo layout.
 export THESHELL_ROOT="$HERE"
+# A compositor panic without a stack is an unreportable bug (pre-release audit
+# S6): every session runs with backtraces on.
+export RUST_BACKTRACE=1
 
 # GTK4 client requirements when running nested under the Core:
 #  - GSK_RENDERER=gl: GTK4's default Vulkan renderer crashes nested with
@@ -282,6 +295,22 @@ CORE_RESTART_AT=0
 # on the group-kill teardown. (Detaching from the controlling terminal is fine: the
 # windows live in the Core's Wayland session, not the terminal; Ctrl-C still reaches the
 # supervisor, which orchestrates the teardown.)
+# Login sound (GNOME's desktop-login), fire-and-forget: only on the real TTY
+# session, only if the file exists, and `"loginSound": false` in config.json
+# opts out. Failure is silent — audio must never gate the session.
+if [ "$BACKEND" = tty ]; then
+    _cfg="${THESHELL_CONFIG:-$HOME/.config/theshell/config.json}"
+    if ! grep -q '"loginSound"[[:space:]]*:[[:space:]]*false' "$_cfg" 2>/dev/null; then
+        for _snd in /usr/share/sounds/freedesktop/stereo/service-login.oga \
+                    /usr/share/sounds/gnome/default/alerts/click.ogg; do
+        if [ -f "$_snd" ]; then
+            ( sleep 3; paplay "$_snd" ) >/dev/null 2>&1 &
+            break
+        fi
+        done
+    fi
+fi
+
 start_core() {
     if [ "$BACKEND" = tty ]; then
         # DRM/KMS on a bare TTY under libseat. No host display to nest in — and we must

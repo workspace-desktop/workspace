@@ -296,6 +296,11 @@ pub struct TheCore {
     /// keyboard input routes to this surface and nothing else — a password/consent
     /// prompt can't be clicked through, focus-stolen, or keylogged by another client.
     pub modal: Option<WlSurface>,
+    /// A window that mapped while the OVERVIEW was showing and therefore hasn't
+    /// taken keyboard focus yet (a fresh map must not steal the picker's
+    /// keyboard). `set_overview(false)` drains it; an explicit window pick
+    /// (`focus_window_by_id`) clears it — the user's choice wins.
+    pub pending_map_focus: Option<Window>,
 
     /// A modal role requested for a namespace whose layer surface hasn't mapped yet.
     /// The control-channel `MODAL` message and the client's Wayland surface commit race
@@ -377,6 +382,11 @@ pub struct TheCore {
     /// natively at fractional output scales (crisp text at 125%/150%) instead
     /// of integer-scaling and being resampled.
     pub fractional_scale_state: smithay::wayland::fractional_scale::FractionalScaleManagerState,
+    /// xdg-system-bell: terminals ring this on e.g. backspace-at-empty; we
+    /// answer with the user's chosen alert sound (see `Self::ring_bell`).
+    pub system_bell_state: smithay::wayland::xdg_system_bell::XdgSystemBellState,
+    /// Monotonic gate so a bell storm (hold backspace) can't stack players.
+    pub last_bell: std::cell::Cell<std::time::Duration>,
     pub viewporter_state: smithay::wayland::viewporter::ViewporterState,
     pub xdg_shell_state: XdgShellState,
     pub layer_shell_state: WlrLayerShellState,
@@ -482,6 +492,8 @@ impl TheCore {
         let compositor_state = CompositorState::new::<Self>(&dh);
         let fractional_scale_state =
             smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<Self>(&dh);
+        let system_bell_state =
+            smithay::wayland::xdg_system_bell::XdgSystemBellState::new::<Self>(&dh);
         let viewporter_state = smithay::wayland::viewporter::ViewporterState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
@@ -588,7 +600,7 @@ impl TheCore {
             serde_json::to_string(&workspace_policy).unwrap_or_default(),
         );
         let workspaces = (0..initial_count)
-            .map(|_| Workspace::new_mixed())
+            .map(|_| Workspace::new_of(layout_config().new_workspaces))
             .collect();
 
         // Start the Shell Bus and bridge it onto this calloop loop. Bus method
@@ -662,6 +674,7 @@ impl TheCore {
             bus_signal_tx,
             dbus_cmd_tx,
             modal: None,
+            pending_map_focus: None,
             pending_modal: None,
             pending_confirm: None,
             modal_ns: None,
@@ -681,6 +694,8 @@ impl TheCore {
             socket_name,
             compositor_state,
             fractional_scale_state,
+            system_bell_state,
+            last_bell: std::cell::Cell::new(std::time::Duration::ZERO),
             viewporter_state,
             xdg_shell_state,
             layer_shell_state,
@@ -854,17 +869,20 @@ impl TheCore {
                 // recv() blocks (keeping `conn` alive) until the compositor drops the
                 // Sender at shutdown, then the loop ends and the connection is dropped.
                 while let Ok(sig) = sig_rx.recv() {
-                    let res = match sig {
-                        BusSignal::ActiveChanged(id) => bus::emit_active_changed(&conn, id),
+                    let res = match &sig {
+                        BusSignal::ActiveChanged(id) => bus::emit_active_changed(&conn, *id),
                         BusSignal::WorkspacesChanged(count) => {
-                            bus::emit_workspaces_changed(&conn, count)
+                            bus::emit_workspaces_changed(&conn, *count)
                         }
                         BusSignal::OverviewChanged { state, progress } => {
-                            bus::emit_overview_changed(&conn, state, progress)
+                            bus::emit_overview_changed(&conn, *state, *progress)
                         }
                         BusSignal::WindowsChanged => bus::emit_windows_changed(&conn),
-                        BusSignal::FocusChanged(id) => bus::emit_focus_changed(&conn, id),
+                        BusSignal::FocusChanged(id) => bus::emit_focus_changed(&conn, *id),
                         BusSignal::OutputsChanged => bus::emit_outputs_changed(&conn),
+                        BusSignal::LayoutsChanged(json) => {
+                            bus::emit_layouts_changed(&conn, json)
+                        }
                     };
                     if let Err(e) = res {
                         tracing::warn!(error = %e, ?sig, "failed to emit a bus signal");
@@ -1528,6 +1546,10 @@ impl TheCore {
         &mut self,
         f: impl FnOnce(&mut dyn Layout, &mut Space<Window>, LayoutArea) -> R,
     ) -> R {
+        // The configurable tile gutter rides along on every layout pass — the
+        // TTL-cached read keeps a Settings change (`layout.gap`) live within
+        // seconds without a config-watch thread.
+        crate::layout::tiled::set_gap(layout_config().gap);
         let area = self.area();
         let idx = self.active_workspace;
 
@@ -2263,6 +2285,78 @@ impl TheCore {
         }
     }
 
+    /// Ring the system bell: play the user's alert sound (`shell.alertSound`
+    /// in config.json — same contract as the notification daemon; 'none'
+    /// silences). Rate-limited so holding backspace can't stack players;
+    /// fire-and-forget via paplay, silence on any failure — a bell must never
+    /// cost the compositor anything.
+    pub fn ring_bell(&mut self) {
+        use std::sync::{mpsc, Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+        let now = self.start_time.elapsed();
+        if now.saturating_sub(self.last_bell.get()) < Duration::from_millis(300) {
+            return;
+        }
+        self.last_bell.set(now);
+        // Config-chosen sound, TTL-cached so a bell never does file I/O on the
+        // compositor thread more than once per 2s. THREE states matter: an
+        // explicit "none" is SILENCE (not the default!), a configured file
+        // plays, and unset/missing falls back to GNOME's click.
+        static SOUND: OnceLock<Mutex<Option<(Instant, Option<String>)>>> = OnceLock::new();
+        let cache = SOUND.get_or_init(|| Mutex::new(None));
+        let file = {
+            let mut guard = cache.lock().unwrap();
+            match guard.as_ref() {
+                Some((at, v)) if at.elapsed() < Duration::from_secs(2) => v.clone(),
+                _ => {
+                    let resolved = (|| {
+                        let path = std::env::var("THESHELL_CONFIG").unwrap_or_else(|_| {
+                            format!(
+                                "{}/.config/theshell/config.json",
+                                std::env::var("HOME").unwrap_or_default()
+                            )
+                        });
+                        let text = std::fs::read_to_string(path).ok()?;
+                        let cfg: serde_json::Value = serde_json::from_str(&text).ok()?;
+                        match cfg.get("shell")?.get("alertSound")?.as_str()? {
+                            "none" => Some(None), // explicit silence
+                            p if std::path::Path::new(p).exists() => {
+                                Some(Some(p.to_string()))
+                            }
+                            _ => None, // configured but missing → default below
+                        }
+                    })()
+                    .unwrap_or_else(|| {
+                        let d = "/usr/share/sounds/gnome/default/alerts/click.ogg";
+                        Some(d.to_string()).filter(|p| std::path::Path::new(p).exists())
+                    });
+                    *guard = Some((Instant::now(), resolved.clone()));
+                    resolved
+                }
+            }
+        };
+        let Some(file) = file else { return };
+        // ONE long-lived reaper (not a thread per ring): children queue on a
+        // channel; a hung paplay delays reaping, never accumulates threads.
+        static REAPER: OnceLock<mpsc::Sender<std::process::Child>> = OnceLock::new();
+        let tx = REAPER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<std::process::Child>();
+            std::thread::spawn(move || {
+                while let Ok(mut child) = rx.recv() {
+                    let _ = child.wait();
+                }
+            });
+            tx.clone()
+        });
+        if let Ok(child) = std::process::Command::new("paplay")
+            .arg(file)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            let _ = tx.send(child);
+        }
+    }
+
     fn finish_shutdown(&mut self) {
         if !self.shutdown_requested {
             self.shutdown_requested = true;
@@ -2570,4 +2664,54 @@ mod tests {
         }
         assert!(g.gave_up());
     }
+}
+
+
+/// `layout` config section (`config.json`): tile gap + the mode NEW workspaces
+/// start in. TTL-cached like the alert-sound lookup — the compositor must
+/// never sync-read a file per layout pass.
+#[derive(Clone, Copy)]
+pub struct LayoutCfg {
+    pub gap: i32,
+    pub new_workspaces: crate::layout::LayoutKind,
+}
+
+pub fn layout_config() -> LayoutCfg {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<Option<(Instant, LayoutCfg)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, v)) = guard.as_ref() {
+        if at.elapsed() < Duration::from_secs(2) {
+            return *v;
+        }
+    }
+    let cfg = (|| {
+        let path = std::env::var("THESHELL_CONFIG").unwrap_or_else(|_| {
+            format!(
+                "{}/.config/theshell/config.json",
+                std::env::var("HOME").unwrap_or_default()
+            )
+        });
+        let text = std::fs::read_to_string(path).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let l = v.get("layout")?;
+        let gap = l.get("gap").and_then(|g| g.as_i64()).map(|g| g.clamp(0, 128) as i32);
+        let mode = l
+            .get("newWorkspaces")
+            .and_then(|m| m.as_str())
+            .and_then(crate::layout::LayoutKind::from_mode);
+        Some(LayoutCfg {
+            gap: gap.unwrap_or(4),
+            new_workspaces: mode
+                .unwrap_or(crate::layout::LayoutKind::Mixed(crate::layout::tiled::TilingStrategy::Bsp)),
+        })
+    })()
+    .unwrap_or(LayoutCfg {
+        gap: 4,
+        new_workspaces: crate::layout::LayoutKind::Mixed(crate::layout::tiled::TilingStrategy::Bsp),
+    });
+    *guard = Some((Instant::now(), cfg));
+    cfg
 }

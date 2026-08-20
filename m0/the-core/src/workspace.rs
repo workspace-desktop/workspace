@@ -41,8 +41,7 @@ impl WorkspacePolicy {
         let base = std::env::var("XDG_CONFIG_HOME")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| {
-                std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-                    .join(".config")
+                std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config")
             });
         base.join("theshell").join("workspaces.json")
     }
@@ -81,7 +80,10 @@ impl TheCore {
         // would steal the keyboard from the password/consent prompt. Refuse while
         // one is up (covers the D-Bus path AND internal keybindings).
         if self.modal.as_ref().is_some_and(|s| s.alive()) {
-            tracing::info!(requested, "workspace switch refused: a system modal is active");
+            tracing::info!(
+                requested,
+                "workspace switch refused: a system modal is active"
+            );
             return;
         }
         let target = (requested as usize).min(self.workspaces.len().saturating_sub(1));
@@ -208,11 +210,27 @@ impl TheCore {
     /// tiled and floating is a first-class interaction.
     ///
     /// Out-of-range `idx` is ignored (no panic on a stray bus call).
+    /// Push the per-workspace mode list to the bus (property + signal) — call
+    /// after anything that changes a workspace's kind or the workspace set.
+    pub fn publish_layouts(&self) {
+        let modes: Vec<String> = self
+            .workspaces
+            .iter()
+            .map(|w| w.kind.mode_str().to_string())
+            .collect();
+        self.shared.set_layouts(modes.clone());
+        if let Some(tx) = &self.bus_signal_tx {
+            let json = serde_json::to_string(&modes).unwrap_or_else(|_| "[]".into());
+            let _ = tx.send(crate::bus::BusSignal::LayoutsChanged(json));
+        }
+    }
+
     pub fn set_workspace_layout(&mut self, idx: usize, kind: LayoutKind) {
         if idx >= self.workspaces.len() {
             tracing::warn!(idx, "SetLayout: workspace index out of range");
             return;
         }
+        self.workspaces[idx].kind = kind;
         let area = self.area();
 
         if idx == self.active_workspace {
@@ -247,6 +265,7 @@ impl TheCore {
         }
 
         tracing::info!(idx, mode = self.workspaces[idx].layout.name(), "layout set");
+        self.publish_layouts();
     }
 
     /// SET the active workspace's layout mode directly (Super+T = Tiled, Super+M =
@@ -493,7 +512,10 @@ impl TheCore {
             let name = self.workspaces[target].layout.name();
             match crate::layout::LayoutKind::from_mode(name) {
                 Some(kind) => self.set_workspace_layout(target, kind),
-                None => tracing::warn!(name, "unknown layout kind; moved window joins on next SetLayout"),
+                None => tracing::warn!(
+                    name,
+                    "unknown layout kind; moved window joins on next SetLayout"
+                ),
             }
         }
 
@@ -661,7 +683,7 @@ impl TheCore {
                     }
                 }
                 while self.workspaces.len() < count {
-                    self.workspaces.push(crate::layout::Workspace::new_mixed());
+                    self.workspaces.push(crate::layout::Workspace::new_of(crate::state::layout_config().new_workspaces));
                 }
             }
             crate::workspace::WorkspacePolicy::Dynamic => {
@@ -691,7 +713,7 @@ impl TheCore {
                 let mut it = keep.iter();
                 self.workspaces.retain(|_| *it.next().expect("lockstep"));
                 if self.workspaces.is_empty() {
-                    self.workspaces.push(crate::layout::Workspace::new_mixed());
+                    self.workspaces.push(crate::layout::Workspace::new_of(crate::state::layout_config().new_workspaces));
                 }
                 // Re-anchor the active INDEX before the trailing-empty check:
                 // workspace_occupied treats the (stale) active index as the
@@ -705,7 +727,7 @@ impl TheCore {
                 // (or is a fullscreen home, which must not double as "the empty").
                 let last = self.workspaces.len() - 1;
                 if self.workspace_occupied(last) || self.workspaces[last].fullscreen_home {
-                    self.workspaces.push(crate::layout::Workspace::new_mixed());
+                    self.workspaces.push(crate::layout::Workspace::new_of(crate::state::layout_config().new_workspaces));
                 }
             }
         }
@@ -733,6 +755,7 @@ impl TheCore {
             if let Some(tx) = &self.bus_signal_tx {
                 let _ = tx.send(crate::bus::BusSignal::WorkspacesChanged(now as u32));
             }
+            self.publish_layouts(); // count changed => the mode list changed shape
             self.queue_redraw(); // pills/pagers and the overview strip re-render
         }
         self.workspace_invariant_running = false;
@@ -789,7 +812,11 @@ impl TheCore {
         // Folded/renumbered windows must publish immediately, not on the next
         // unrelated commit.
         self.refresh_windows_snapshot();
-        tracing::info!(?policy, count = self.workspaces.len(), "workspace policy set");
+        tracing::info!(
+            ?policy,
+            count = self.workspaces.len(),
+            "workspace policy set"
+        );
     }
 
     /// macOS-style fullscreen: move `window` into a NEW workspace of its own
@@ -797,7 +824,10 @@ impl TheCore {
     /// only — under Fixed the caller fullscreens in place. Returns whether the
     /// window moved.
     pub fn fullscreen_to_new_workspace(&mut self, window: &Window) -> bool {
-        if !matches!(self.workspace_policy, crate::workspace::WorkspacePolicy::Dynamic) {
+        if !matches!(
+            self.workspace_policy,
+            crate::workspace::WorkspacePolicy::Dynamic
+        ) {
             return false;
         }
         if !self.space.elements().any(|w| w == window) {
@@ -837,7 +867,8 @@ impl TheCore {
         // …into the new home (at the output origin — it will fill the output).
         home.stashed.push((window.clone(), home_loc));
         self.workspaces.insert(insert_at, home);
-        self.shared.set_workspace_count(self.workspaces.len() as u32);
+        self.shared
+            .set_workspace_count(self.workspaces.len() as u32);
         if let Some(tx) = &self.bus_signal_tx {
             let _ = tx.send(crate::bus::BusSignal::WorkspacesChanged(
                 self.workspaces.len() as u32,

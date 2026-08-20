@@ -11,6 +11,22 @@
 // This file is shared source (imported cross-component like the-launcher's
 // apps.js), NOT a separate process.
 
+// The accent color every shell surface shares (`shell.accent` in config.json,
+// set from Settings → Appearance). GNOME's blue when unset — the accent should
+// ALWAYS drive switches/checks/sliders, not fall back to the GTK theme's.
+const DEFAULT_ACCENT = '#3584e4';
+
+function accentCss(hex) {
+    return (
+        `switch:checked { background-color: ${hex}; }` +
+        `check:checked, radio:checked { background-color: ${hex}; border-color: ${hex}; }` +
+        `.suggested-action { background-color: ${hex}; }` +
+        `scale highlight { background-color: ${hex}; }` +
+        `progressbar progress { background-color: ${hex}; }` +
+        `selection { background-color: alpha(${hex}, 0.35); }`
+    );
+}
+
 export function installUserTheme({ Gtk, Gdk, Gio, GLib }) {
     const display = Gdk.Display.get_default();
     if (!display) return null;
@@ -35,6 +51,35 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }) {
     };
     load();
 
+    // Accent: its own provider just BELOW the user theme (a theme.css can still
+    // override), fed from config.json in the same directory, hot-reloaded with
+    // the same monitor.
+    const configPath =
+        GLib.getenv('THESHELL_CONFIG') ||
+        GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
+    let accentProvider = display._theshellAccentProvider;
+    if (!accentProvider) {
+        accentProvider = new Gtk.CssProvider();
+        display._theshellAccentProvider = accentProvider;
+        Gtk.StyleContext.add_provider_for_display(
+            display, accentProvider, Gtk.STYLE_PROVIDER_PRIORITY_USER - 1);
+    }
+    const loadAccent = () => {
+        let hex = DEFAULT_ACCENT;
+        try {
+            const [ok, bytes] = GLib.file_get_contents(configPath);
+            if (ok) {
+                const cfg = JSON.parse(new TextDecoder().decode(bytes));
+                const a = cfg?.shell?.accent;
+                if (typeof a === 'string' && /^#[0-9a-fA-F]{6}$/.test(a.trim())) hex = a.trim();
+            }
+        } catch (e) { /* unreadable/invalid config -> default accent */ }
+        try {
+            accentProvider.load_from_string(accentCss(hex));
+        } catch (e) { /* never break the component on CSS trouble */ }
+    };
+    loadAccent();
+
     // Watch the FILE's directory (the file may not exist yet; editors replace via
     // rename). One debounced reload per edit burst.
     try {
@@ -48,12 +93,16 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }) {
             // Atomic-save editors write a temp file and RENAME it over the target: the
             // destination arrives as `otherFile`, so match either side.
             const base = GLib.path_get_basename(path);
-            const hit = (g) => g && g.get_basename() === base;
-            if (!hit(f) && !hit(otherFile)) return;
+            const cfgBase = GLib.path_get_basename(configPath);
+            const match = (name) => (g) => g && g.get_basename() === name;
+            const themeHit = match(base)(f) || match(base)(otherFile);
+            const accentHit = match(cfgBase)(f) || match(cfgBase)(otherFile);
+            if (!themeHit && !accentHit) return;
             if (debounce) GLib.source_remove(debounce);
             debounce = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
                 debounce = 0;
-                load();
+                if (themeHit) load();
+                if (accentHit) loadAccent();
                 return GLib.SOURCE_REMOVE;
             });
         });

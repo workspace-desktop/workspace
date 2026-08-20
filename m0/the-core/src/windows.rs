@@ -61,10 +61,7 @@ impl TheCore {
         // dynamic invariant before publishing the snapshot. Idempotent, cheap,
         // and re-entrancy-guarded (activate paths call back into here).
         self.ensure_workspace_invariant();
-        let focused = self
-            .seat
-            .get_keyboard()
-            .and_then(|k| k.current_focus());
+        let focused = self.seat.get_keyboard().and_then(|k| k.current_focus());
 
         let mut records: Vec<WinRecord> = Vec::new();
         for w in self.space.elements() {
@@ -91,7 +88,11 @@ impl TheCore {
         }
         records.sort_by_key(|r| r.id); // stable order for the diff + consumers
 
-        let focused_id = records.iter().find(|r| r.focused).map(|r| r.id).unwrap_or(0);
+        let focused_id = records
+            .iter()
+            .find(|r| r.focused)
+            .map(|r| r.id)
+            .unwrap_or(0);
         let (changed, focus_changed) = self.shared.update_windows(records, focused_id);
         if let Some(tx) = &self.bus_signal_tx {
             if changed && tx.send(BusSignal::WindowsChanged).is_err() {
@@ -101,11 +102,11 @@ impl TheCore {
                 tracing::warn!("bus-emit thread gone; dropped Windows1.FocusChanged");
             }
         }
-            // Windows move outputs through commits (map, tiling, drags): keep
+        // Windows move outputs through commits (map, tiling, drags): keep
         // each surface's preferred fractional scale current. Dedup'd sends —
         // smithay only emits on an actual change, so this is cheap.
         self.update_preferred_scales();
-}
+    }
 
     /// Find a window by bus id: in the Space (active workspace) or any stash.
     /// Returns the window and the workspace it lives on.
@@ -146,6 +147,9 @@ impl TheCore {
         // A live move/resize drag must not fight the raise/focus below (same guard a
         // workspace switch takes; set_overview also cancels, but only when it acts).
         self.cancel_pointer_grab();
+        // The user PICKED a window — a fresh map queued behind the overview
+        // must not steal focus back when the overview closes below.
+        self.pending_map_focus = None;
         if self.overview_showing() {
             self.set_overview(false, true);
         }
@@ -171,6 +175,50 @@ impl TheCore {
         }
         self.queue_redraw();
         self.refresh_pointer_focus();
+        self.refresh_windows_snapshot();
+    }
+
+    /// Raise + activate + keyboard-focus a freshly MAPPED window (GNOME's
+    /// new-window-takes-focus; see `FocusOnMap` in handlers.rs). Same treatment
+    /// as click-to-focus, same system-modal guard as `focus_window_by_id` — a
+    /// live prompt must never lose the keyboard to a window that happens to
+    /// open underneath it.
+    pub fn focus_new_window(&mut self, window: &Window) {
+        if self.modal.as_ref().is_some_and(|s| s.alive()) {
+            return;
+        }
+        // Alive AND in the ACTIVE Space: a workspace switch while the focus was
+        // pending stashed the window — focusing an invisible surface would
+        // deactivate the visible workspace and type into the void.
+        if !window.alive() || !self.space.elements().any(|w| w == window) {
+            return;
+        }
+        // The overview or a keyboard-interactive layer surface (launcher, grid,
+        // prompt) may have taken focus AFTER this focus was scheduled — stealing
+        // it now would deliver the user's launcher keystrokes to the app
+        // underneath (bot review: map-focus steal). Re-defer instead: the drain
+        // points (set_overview(false), refresh_layer_keyboard_focus) re-run this
+        // once the UI yields.
+        if self.overview_showing() || self.focused_layer.is_some() {
+            self.pending_map_focus = Some(window.clone());
+            return;
+        }
+        self.space.raise_element(window, true);
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        for w in self.space.elements() {
+            w.set_activated(w == window);
+            if let Some(t) = w.toplevel() {
+                t.send_pending_configure();
+            }
+        }
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            let focus = window.toplevel().map(|t| t.wl_surface().clone());
+            keyboard.set_focus(self, focus, serial);
+        }
+        // Stacking changed under a possibly-stationary pointer — the window now
+        // on top should receive hover/click without a wiggle (bot review).
+        self.refresh_pointer_focus();
+        self.queue_redraw();
         self.refresh_windows_snapshot();
     }
 

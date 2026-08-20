@@ -110,6 +110,7 @@ app.connect('activate', () => {
     // (editor Save, the wallpaper's "new bar" menu, hand edits) funnels through here.
     function syncBars() {
         const config = loadConfig(SELF_DIR);
+        applyAccent(config);
         const want = config.bars.filter((b) => b.enabled);
         log(`the-bar: config has ${config.bars.length} bar(s), ${want.length} enabled`);
 
@@ -151,6 +152,40 @@ app.connect('activate', () => {
             }
         }
     }
+
+// Accent color (`shell.accent`, set from Settings -> Appearance): one replaced
+// provider recoloring the shell's highlight marks. Validated as #rgb/#rrggbb —
+// a corrupt value must never inject arbitrary CSS.
+// Provider stored on the DISPLAY, not module state: a hot reload imports a
+// fresh module (null module state) so a module-level handle would leak the
+// previous provider onto the display forever (Kimi/resilience).
+let _accentApplied = null;
+function applyAccent(config) {
+    const DEFAULT_ACCENT = '#3584e4'; // keep in sync with the-theme/theme.js
+    const a = config && config.shell && typeof config.shell.accent === 'string'
+        ? config.shell.accent : DEFAULT_ACCENT;
+    const hex = a && /^#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?$/.test(a) ? a : null;
+    if (hex === _accentApplied) return;
+    const display = Gdk.Display.get_default();
+    if (!display) return;
+    _accentApplied = hex;
+    if (_accentProvider) {
+        Gtk.StyleContext.remove_provider_for_display(display, _accentProvider);
+        _accentProvider = null;
+    }
+    if (!hex) return;
+    _accentProvider = new Gtk.CssProvider();
+    _accentProvider.load_from_string(
+        `.taskbar-active { border-bottom-color: ${hex}; }` +
+        `.taskbar-active-v { border-left-color: ${hex}; }` +
+        `.notif-badge { background: ${hex}; }` +
+        `.ws-pill .ws-dot.active { background: ${hex}; }` +
+        `.quick-settings .qs-pill:checked { background: ${hex}; }` +
+        `.quick-settings .qs-chev.on { background: shade(${hex}, 0.82); }` +
+        `.quick-settings .qs-chev.on:hover { background: shade(${hex}, 0.72); }` +
+        `.quick-settings scale highlight { background: ${hex}; }`
+    );
+}
 
 // Corner radius via dynamic classes: bars in this process may each use a different
 // radius, so one shared provider carries a `.bar-radius-<n>` rule per radius in use
@@ -618,7 +653,10 @@ function installHandleCss() {
             // Bar chrome discipline: widgets' buttons/dropdowns must sit flat on
             // the surface, never as stock white pill buttons — quiet by default,
             // a soft wash on hover. (Themes restyle via the same classes.)
-            '.bar-surface button { background: transparent; border: none; box-shadow: none; color: inherit; padding: 2px 6px; border-radius: 6px; min-height: 0; }' +
+            // PILL buttons (GNOME-style): every slim bar button is a capsule
+            // with real breathing room; dock icon tiles override below with a
+            // CONCENTRIC radius (outer dock radius − inset) instead.
+            '.bar-surface button { background: transparent; border: none; box-shadow: none; color: inherit; padding: 4px 11px; border-radius: 99px; min-height: 0; }' +
             '.bar-surface button:hover { background: alpha(currentColor, 0.12); }' +
             '.bar-surface button:active, .bar-surface button:checked { background: alpha(currentColor, 0.2); }' +
             '.bar-surface dropdown > button { background: alpha(currentColor, 0.08); }' +
@@ -629,6 +667,10 @@ function installHandleCss() {
             // priority as usual.
             '.theshell-menu > contents { background: rgba(28,28,34,0.98); color: #eceaf0; border-radius: 14px; padding: 12px; border: 1px solid rgba(255,255,255,0.09); box-shadow: 0 8px 28px rgba(0,0,0,0.45); }' +
             '.theshell-menu label { color: inherit; }' +
+            // ListBox rows re-assert the GTK theme's foreground (dark text on
+            // our forced-dark popover — the unreadable asthma app-menu
+            // sidebar). Rows and lists must inherit the popover's color too.
+            '.theshell-menu row, .theshell-menu list { color: inherit; background: transparent; }' +
             '.theshell-menu button { background: transparent; border: none; box-shadow: none; color: inherit; border-radius: 8px; padding: 4px 8px; }' +
             '.theshell-menu button:hover { background: alpha(currentColor, 0.12); }' +
             // Calendar popover (the clock): quiet grid, lit today.
@@ -636,21 +678,54 @@ function installHandleCss() {
             '.theshell-menu calendar { background: transparent; color: inherit; border: none; }' +
             '.theshell-menu calendar header { background: transparent; color: inherit; }' +
             '.theshell-menu calendar .day-name { opacity: 0.55; font-size: 0.85em; }' +
+            '.theshell-menu calendar .week-number { opacity: 0.45; font-size: 0.8em; font-weight: 700; }' +
+            // Quick settings, GNOME-46 language: round icon buttons up top, a
+            // grid of capsule toggles (accent-filled while ON), a fat slider.
+            '.quick-settings .qs-round { border-radius: 99px; min-width: 26px; min-height: 26px; padding: 5px; background: alpha(currentColor, 0.1); }' +
+            '.quick-settings .qs-round:hover { background: alpha(currentColor, 0.18); }' +
+            '.quick-settings .qs-pill { border-radius: 99px; padding: 10px 14px; background: alpha(currentColor, 0.1); }' +
+            // Split pills: [toggle | chevron] sharing one capsule silhouette,
+            // with an inline detail panel under the row while expanded.
+            '.quick-settings .qs-split .qs-split-main { border-radius: 99px 0 0 99px; }' +
+            '.quick-settings .qs-chev { border-radius: 0 99px 99px 0; min-width: 18px; padding: 10px 9px; background: alpha(currentColor, 0.16); margin-left: 1px; }' +
+            '.quick-settings .qs-chev:hover { background: alpha(currentColor, 0.24); }' +
+            '.quick-settings .qs-sub { background: alpha(currentColor, 0.06); border-radius: 12px; padding: 6px; margin-top: 2px; }' +
+            '.quick-settings .qs-sub-row { border-radius: 8px; padding: 6px 8px; }' +
+            '.quick-settings .qs-subtitle { font-size: 0.8em; opacity: 0.7; }' +
+            '.quick-settings .qs-sub-dim { opacity: 0.6; padding: 4px 8px; }' +
+            '.quick-settings .qs-pill:hover { background: alpha(currentColor, 0.16); }' +
+            '.quick-settings .qs-pill:checked { background: #3584e4; color: #ffffff; }' +
+            '.quick-settings .qs-pill:checked:hover { background: #4a90e8; }' +
+            '.quick-settings scale trough { min-height: 14px; border-radius: 99px; background: alpha(currentColor, 0.15); }' +
+            '.quick-settings scale highlight { border-radius: 99px; background: #3584e4; }' +
+            '.quick-settings scale slider { min-width: 18px; min-height: 18px; border-radius: 99px; background: #ffffff; }' +
             '.theshell-menu calendar label.day-number { padding: 5px 7px; border-radius: 8px; }' +
             '.theshell-menu calendar label.day-number.other-month { opacity: 0.35; }' +
             '.theshell-menu calendar label.day-number.today { background: alpha(currentColor, 0.2); font-weight: 700; }' +
             '.theshell-menu calendar label.day-number:selected { background: alpha(currentColor, 0.3); }' +
             // Notification bell: the unread badge + center rows.
             '.notif-badge { background: #e95420; color: #ffffff; border-radius: 99px; font-size: 0.7em; font-weight: 700; padding: 0 4px; margin-left: -4px; margin-top: -6px; min-width: 12px; }' +
+            // Notification center: soft-card rows with GNOME-ish air; the
+            // dismiss button stays quiet until hovered.
+            '.notif-center { padding: 2px; }' +
+            '.notif-row { background: alpha(currentColor, 0.07); border-radius: 12px; padding: 10px; }' +
+            '.notif-row button { border-radius: 99px; padding: 2px; min-width: 22px; min-height: 22px; opacity: 0.55; }' +
+            '.notif-row button:hover { opacity: 1; background: alpha(currentColor, 0.15); }' +
             '.notif-unread { font-weight: 700; }' +
             '.notif-when { font-size: 0.8em; }' +
             // Workspace pill (GNOME 45+ style): normally just the dots — the
             // capsule background fades in on hover only; the active dot is
             // elongated and lit. The pill doubles as the overview button.
-            '.ws-pill { background: transparent; border: none; border-radius: 99px; padding: 3px 7px; transition: background 150ms ease; }' +
+            // min-width keeps the pill a comfortable click target even with a
+            // SINGLE workspace (one 7px dot would otherwise leave a ~20px sliver
+            // for what doubles as the Overview button).
+            '.ws-pill { background: transparent; border: none; border-radius: 99px; padding: 5px 12px; min-width: 44px; min-height: 20px; transition: background 150ms ease; }' +
             '.ws-pill:hover { background: alpha(currentColor, 0.14); }' +
-            '.ws-pill .ws-dot { min-width: 7px; min-height: 7px; padding: 0; margin: 0 1px; border-radius: 99px; background: alpha(currentColor, 0.45); transition: min-width 150ms ease, background 150ms ease; }' +
-            '.ws-pill .ws-dot.active { min-width: 18px; background: currentColor; }' +
+            // Lit while the overview/app-grid is OPEN (mode indicator, GNOME-style).
+            '.ws-pill.overview-on { background: alpha(currentColor, 0.22); }' +
+            '.ws-pill.overview-on:hover { background: alpha(currentColor, 0.28); }' +
+            '.ws-pill .ws-dot { min-width: 8px; min-height: 8px; padding: 0; margin: 0 2px; border-radius: 99px; background: alpha(currentColor, 0.45); transition: min-width 150ms ease, background 150ms ease; }' +
+            '.ws-pill .ws-dot.active { min-width: 22px; background: currentColor; }' +
             // Workspace pager (Plasma style): miniature screens, active lit.
             '.ws-pager-cell { background: alpha(currentColor, 0.10); border: 1px solid alpha(currentColor, 0.25); border-radius: 3px; }' +
             '.ws-pager-cell.active { background: alpha(currentColor, 0.28); border-color: alpha(currentColor, 0.6); }'

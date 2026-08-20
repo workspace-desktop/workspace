@@ -27,6 +27,13 @@ const WINDOWS_IFACE = `
   </interface>
 </node>`;
 
+import {
+    INDICATOR_POSITIONS,
+    INDICATOR_STYLES,
+    makeIndicator,
+    normalizeIndicators,
+} from '../../indicators.js';
+
 const CORE_IFACE = `
 <node>
   <interface name="org.theshell.Core1">
@@ -45,9 +52,16 @@ export function enable(ctx) {
         display._theshellDockCssInstalled = true;
         const css = new Gtk.CssProvider();
         css.load_from_string(
-            '.taskbar-item { padding: 0; min-width: 16px; min-height: 16px; }' +
-                '.taskbar-active { border-bottom: 2px solid rgba(80,110,255,0.95); border-radius: 0; }' +
-                '.taskbar-active-v { border-left: 2px solid rgba(80,110,255,0.95); border-radius: 0; }'
+            // CONCENTRIC corners: the Garden dock capsule is radius 18 with an
+            // ~8px content inset, so tiles nested inside round at 18-8=10 —
+            // nested curves share a center instead of fighting (the generic
+            // bar-button pill radius is overridden here on purpose).
+            '.taskbar-item { padding: 4px; min-width: 16px; min-height: 16px; border-radius: 10px; }' +
+                '.taskbar-active { border-bottom: 2px solid rgba(80,110,255,0.95); }' +
+                '.taskbar-active-v { border-left: 2px solid rgba(80,110,255,0.95); }' +
+                // Keyboard focus after a click left a bright theme background
+                // parked on the icon (read as a broken "selected" look).
+                '.taskbar-item:focus { background: transparent; outline: none; }'
         );
         Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
@@ -61,11 +75,15 @@ export function enable(ctx) {
     // Dock-wide layout settings. `reverse` flips flow along the bar's axis: bottom-up
     // on a vertical bar, right-to-left on a horizontal one. NOTE: dataDir is per
     // extension, not per bar — two taskbars on different bars share the flag.
-    let settings = { reverse: false };
+    let settings = { reverse: false, group: false, indicators: normalizeIndicators(ctx.settings?.indicators) };
     try {
         const [ok, bytes] = GLib.file_get_contents(settingsPath);
         const parsed = ok ? JSON.parse(new TextDecoder().decode(bytes)) : null;
-        settings = { reverse: parsed?.reverse === true };
+        settings = {
+            reverse: parsed?.reverse === true,
+            group: parsed?.group === true,
+            indicators: normalizeIndicators(parsed?.indicators ?? ctx.settings?.indicators),
+        };
     } catch (e) {
         // missing/corrupt -> defaults
     }
@@ -103,9 +121,13 @@ export function enable(ctx) {
                 try {
                     const [ok, bytes] = GLib.file_get_contents(settingsPath);
                     const parsed = ok ? JSON.parse(new TextDecoder().decode(bytes)) : null;
-                    settings = { reverse: parsed?.reverse === true };
+                    settings = {
+                        reverse: parsed?.reverse === true,
+                        group: parsed?.group === true,
+                        indicators: normalizeIndicators(parsed?.indicators ?? ctx.settings?.indicators),
+                    };
                 } catch (e) {
-                    settings = { reverse: false };
+                    settings = { reverse: false, group: false, indicators: normalizeIndicators(ctx.settings?.indicators) };
                 }
                 render();
                 return GLib.SOURCE_REMOVE;
@@ -131,11 +153,65 @@ export function enable(ctx) {
         return Gio.ThemedIcon.new_from_names(appId ? [appId, 'application-x-executable'] : ['application-x-executable']);
     };
 
+    // idKey mirrors the pinned-dock's fuzzy app-id match.
+    const idKey = (id) => (id || '').toLowerCase().replace(/\.desktop$/, '');
+    const pinsDir = GLib.build_filenamev([GLib.get_user_state_dir(), 'theshell', 'bar', PINS_UUID]);
+    const pinsPath = GLib.build_filenamev([pinsDir, 'pins.json']);
+    let pinnedIds = new Set();
+    const readPinned = () => {
+        try {
+            const [ok, bytes] = GLib.file_get_contents(pinsPath);
+            const pins = ok ? JSON.parse(new TextDecoder().decode(bytes)) : [];
+            pinnedIds = new Set(
+                (Array.isArray(pins) ? pins : [])
+                    .filter((p) => p && p.kind === 'app' && typeof p.app === 'string')
+                    .map((p) => idKey(p.app))
+            );
+        } catch (e) {
+            pinnedIds = new Set();
+        }
+    };
+    const dockActive = () => !!(ctx.extensionEnabled && ctx.extensionEnabled(PINS_UUID));
+    readPinned();
+    try {
+        GLib.mkdir_with_parents(pinsDir, 0o755);
+        const pinsMonitor = Gio.File.new_for_path(pinsDir).monitor_directory(
+            Gio.FileMonitorFlags.WATCH_MOVES, null);
+        ctx.connect(pinsMonitor, 'changed', (_m, file) => {
+            if (file && file.get_basename() === 'pins.json') {
+                readPinned();
+                render();
+            }
+        });
+        // Cancel on teardown or every hot reload leaks an inotify watch (Kimi).
+        if (ctx.onCleanup) ctx.onCleanup(() => pinsMonitor.cancel());
+    } catch (e) {
+        ctx.logError(e, 'taskbar: could not watch pins.json (pin filtering needs a reload)');
+    }
+
     const render = () => {
         const vert = vertical();
         box.set_orientation(vert ? Gtk.Orientation.VERTICAL : Gtk.Orientation.HORIZONTAL);
         for (let c = box.get_first_child(); c; c = box.get_first_child()) box.remove(c);
-        rendered = settings.reverse ? [...wins].reverse() : wins;
+        // Only windows of UNPINNED apps get taskbar entries while the pinned
+        // dock is present — its pins carry the indicator for the rest.
+        const shown = dockActive()
+            ? wins.filter((w) => !pinnedIds.has(idKey(w.app_id)))
+            : wins;
+        let entries;
+        if (settings.group) {
+            const byApp = new Map();
+            for (const w of shown) {
+                const k = idKey(w.app_id) || `win:${w.id}`;
+                if (!byApp.has(k)) byApp.set(k, { ...w, wins: [] });
+                byApp.get(k).wins.push(w);
+                if (w.focused) byApp.get(k).focused = true;
+            }
+            entries = [...byApp.values()];
+        } else {
+            entries = shown.map((w) => ({ ...w, wins: [w] }));
+        }
+        rendered = settings.reverse ? [...entries].reverse() : entries;
         for (const w of rendered) {
             const btn = new Gtk.Button();
             btn.add_css_class('flat');
@@ -144,20 +220,39 @@ export function enable(ctx) {
             // which turns icons into wide rows on a thick dock.
             btn.set_halign(Gtk.Align.CENTER);
             btn.set_valign(Gtk.Align.CENTER);
-            // The accent marker hugs the window edge: underline on a horizontal bar,
-            // side bar on a vertical one.
-            if (w.focused) btn.add_css_class(vert ? 'taskbar-active-v' : 'taskbar-active');
             const side = iconSide();
             const img = Gtk.Image.new_from_gicon(iconFor(w.app_id));
             img.set_pixel_size(Math.max(16, side - 6)); // 16 = icon-theme floor
             btn.set_size_request(side, side);
-            btn.set_child(img);
-            btn.set_tooltip_text(w.title || w.app_id || `window ${w.id}`);
-            btn.connect('clicked', () =>
-                proxy.ActivateRemote(w.id, 0, (_r, err) => {
-                    if (err) ctx.logError(err, 'taskbar: Activate failed');
-                })
+            // Dash-to-Dock style indicator: position + per-state style from
+            // settings, drawn over the button, never intercepting clicks.
+            const overlay = new Gtk.Overlay();
+            overlay.set_child(img);
+            overlay.add_overlay(makeIndicator({ Gtk, GLib }, () => ({
+                running: true,
+                focused: w.focused,
+                count: w.wins.length,
+                position: settings.indicators.position,
+                styleFocused: settings.indicators.focused,
+                styleRunning: settings.indicators.running,
+            })));
+            btn.set_child(overlay);
+            btn.set_tooltip_text(
+                w.wins.length > 1
+                    ? w.wins.map((x) => x.title || x.app_id).join('\n')
+                    : w.title || w.app_id || `window ${w.id}`
             );
+            btn.connect('clicked', () => {
+                // Grouped: focus the group; repeat clicks cycle its windows.
+                let target = w.wins[0];
+                if (w.wins.length > 1 && w.focused) {
+                    const cur = w.wins.findIndex((x) => x.focused);
+                    target = w.wins[(cur + 1) % w.wins.length];
+                }
+                proxy.ActivateRemote(target.id, 0, (_r, err) => {
+                    if (err) ctx.logError(err, 'taskbar: Activate failed');
+                });
+            });
             box.append(btn);
         }
     };
@@ -205,8 +300,6 @@ export function enable(ctx) {
 
     // --- pin support (shared pins.json in the pinned dock's dataDir) -----------------
 
-    const pinsDir = GLib.build_filenamev([GLib.get_user_state_dir(), 'theshell', 'bar', PINS_UUID]);
-    const pinsPath = GLib.build_filenamev([pinsDir, 'pins.json']);
     const pinApp = (appId) => {
         let pins = [];
         try {
@@ -246,10 +339,46 @@ export function enable(ctx) {
     // Icons re-stack when the bar moves to/from a side edge.
     ctx.onBarChanged(() => render());
 
+    const cycle = (list, cur) => list[(list.indexOf(cur) + 1) % list.length];
+    const indicatorEntries = () => [
+        {
+            label: `Indicators: ${settings.indicators.position}`,
+            activate: () => {
+                settings.indicators.position = cycle(INDICATOR_POSITIONS, settings.indicators.position);
+                writeSettings();
+                render();
+            },
+        },
+        {
+            label: `Focused style: ${settings.indicators.focused}`,
+            activate: () => {
+                settings.indicators.focused = cycle(INDICATOR_STYLES, settings.indicators.focused);
+                writeSettings();
+                render();
+            },
+        },
+        {
+            label: `Running style: ${settings.indicators.running}`,
+            activate: () => {
+                settings.indicators.running = cycle(INDICATOR_STYLES, settings.indicators.running);
+                writeSettings();
+                render();
+            },
+        },
+    ];
+
     const directionEntry = () => ({
         label: settings.reverse ? 'Direction: normal' : 'Direction: reverse',
         activate: () => {
             settings.reverse = !settings.reverse;
+            writeSettings();
+            render();
+        },
+    });
+    const groupEntry = () => ({
+        label: settings.group ? 'Group windows: on' : 'Group windows: off',
+        activate: () => {
+            settings.group = !settings.group;
             writeSettings();
             render();
         },
@@ -259,7 +388,7 @@ export function enable(ctx) {
         widget: box,
         contextMenu: (x, y) => {
             const w = windowAt(typeof x === 'number' ? x : -1, typeof y === 'number' ? y : -1);
-            if (!w) return [directionEntry()];
+            if (!w) return [directionEntry(), groupEntry(), ...indicatorEntries()];
             const entries = [];
             if (w.app_id && ctx.extensionEnabled && ctx.extensionEnabled(PINS_UUID)) {
                 // Human name over raw reverse-DNS app_id where a .desktop provides one.
@@ -267,14 +396,35 @@ export function enable(ctx) {
                 const name = (info && info.get_display_name()) || w.app_id;
                 entries.push({ label: `Pin ${name}`, activate: () => pinApp(w.app_id) });
             }
+            if (w.app_id) {
+                const info = Gio.DesktopAppInfo.new(`${w.app_id}.desktop`);
+                if (info) {
+                    entries.push({
+                        label: 'New Window',
+                        activate: () => {
+                            try { info.launch([], null); } catch (e) {
+                                ctx.logError(e, 'taskbar: New Window failed');
+                            }
+                        },
+                    });
+                }
+            }
+            const group = w.wins && w.wins.length > 1 ? w.wins : [w];
             entries.push({
-                label: `Close “${(w.title || w.app_id || 'window').slice(0, 28)}”`,
-                activate: () =>
-                    proxy.CloseRemote(w.id, (_r, err) => {
-                        if (err) ctx.logError(err, 'taskbar: Close failed');
-                    }),
+                label: group.length > 1
+                    ? `Quit ${w.app_id || 'app'} (${group.length} windows)`
+                    : `Close “${(w.title || w.app_id || 'window').slice(0, 28)}”`,
+                activate: () => {
+                    for (const g of group) {
+                        proxy.CloseRemote(g.id, (_r, err) => {
+                            if (err) ctx.logError(err, 'taskbar: Close failed');
+                        });
+                    }
+                },
             });
             entries.push(directionEntry());
+            entries.push(groupEntry());
+            entries.push(...indicatorEntries());
             return entries;
         },
     };

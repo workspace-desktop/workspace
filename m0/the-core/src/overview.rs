@@ -51,9 +51,6 @@ const MARGIN: i32 = 24;
 const THUMB_GAP: i32 = 16;
 /// Gap between spread windows (and to the spread area's edges).
 const SPREAD_GAP: i32 = 24;
-/// Wallpaper opacity once the expose is settled — visible but clearly muted, so the
-/// spread windows read as the interface (GNOME dims about this hard).
-const WALLPAPER_DIM: f32 = 0.35;
 /// Ring width around a workspace thumbnail.
 const RING_W: i32 = 2;
 
@@ -77,20 +74,31 @@ const RING_IDLE_LIGHT: [f32; 4] = [0.58, 0.60, 0.64, 1.0];
 // --- type-to-search ------------------------------------------------------------------
 /// Accent ring width around the keyboard-selected search match.
 const SEARCH_RING_W: i32 = 3;
+/// Corner radius of the zoomed-out workspace tile (GNOME rounds its miniature).
+const TILE_RADIUS: i32 = 24;
 /// Scrim drawn OVER a window the query doesn't match (dims it out of the way).
 const SEARCH_SCRIM_DARK: [f32; 4] = [0.10, 0.11, 0.13, 0.62];
 const SEARCH_SCRIM_LIGHT: [f32; 4] = [0.82, 0.84, 0.87, 0.62];
 /// The search pill (query readout) background per theme.
-const SEARCH_PILL_DARK: [f32; 4] = [0.09, 0.10, 0.12, 0.92];
+const SEARCH_PILL_DARK: [f32; 4] = [0.25, 0.26, 0.30, 0.95];
 const SEARCH_PILL_LIGHT: [f32; 4] = [0.97, 0.98, 0.99, 0.94];
 /// Pill query text colour per theme.
 const SEARCH_TEXT_DARK: [u8; 3] = [236, 238, 241];
 const SEARCH_TEXT_LIGHT: [u8; 3] = [28, 30, 34];
 /// Pill geometry: nominal width (clamped to the output), height, inner padding, font.
-const SEARCH_PILL_W: i32 = 460;
-const SEARCH_PILL_H: i32 = 44;
-const SEARCH_PILL_PAD: i32 = 16;
-const SEARCH_PILL_FONT: f32 = 20.0;
+const SEARCH_PILL_W: i32 = 360;
+const SEARCH_PILL_H: i32 = 36;
+const SEARCH_PILL_PAD: i32 = 14;
+const SEARCH_PILL_FONT: f32 = 15.0;
+
+// The app-results row under the search pill (GNOME's overview search): icon
+// tiles with labels, first/selected one highlighted.
+const APP_TILE_W: i32 = 104;
+const APP_ICON: i32 = 48;
+const APP_LABEL_H: i32 = 18;
+const APP_LABEL_FONT: f32 = 13.0;
+const APP_GAP: i32 = 12;
+const APP_TILE_PAD: i32 = 8;
 
 render_elements! {
     /// Everything an overview frame is made of. Ordered front-to-back by the builder.
@@ -120,7 +128,17 @@ pub struct OverviewChrome {
     /// background. Persistent so their render-element ids stay stable per frame.
     search_scrims: Vec<SolidColorBuffer>,
     search_ring: SolidColorBuffer,
-    search_pill_bg: SolidColorBuffer,
+    /// Rounded pill background raster, keyed by (w, h, dark).
+    pill_round: Option<((i32, i32, bool), MemoryRenderBuffer)>,
+    /// Rounded selection card raster, keyed by (w, h, dark).
+    sel_round: Option<((i32, i32, bool), MemoryRenderBuffer)>,
+    /// Full-screen dim while a query is live (GNOME darkens behind results).
+    search_dim: SolidColorBuffer,
+    /// Inverse-rounded corner patches (TL, TR, BL, BR) in the backdrop color,
+    /// overlaid on the tile's corners to round the zoomed-out scene.
+    tile_corners: Option<((u32, u32, u32), [MemoryRenderBuffer; 4])>,
+    /// Base fills behind the two neighbor peeks (left/right).
+    peek_fills: Vec<SolidColorBuffer>,
 }
 
 impl Default for OverviewChrome {
@@ -136,7 +154,11 @@ impl Default for OverviewChrome {
             fills: solids(),
             search_scrims: Vec::new(),
             search_ring: SolidColorBuffer::new((0, 0), [0.0; 4]),
-            search_pill_bg: SolidColorBuffer::new((0, 0), [0.0; 4]),
+            pill_round: None,
+            sel_round: None,
+            search_dim: SolidColorBuffer::new((0, 0), [0.0; 4]),
+            tile_corners: None,
+            peek_fills: Vec::new(),
         }
     }
 }
@@ -192,6 +214,15 @@ pub struct OverviewMode {
     /// Cached rasterized query pill (the string + text width it was drawn for, plus
     /// its buffer), so the glyphs re-rasterize only when the query or width changes.
     pub search_pill: Option<(String, i32, MemoryRenderBuffer)>,
+    /// Live APP results for the current query (top N, appsearch): drawn as an
+    /// icon row under the search pill; when no window matches, they own the
+    /// selection and Enter.
+    pub search_apps: Vec<crate::appsearch::AppEntry>,
+    /// Icon raster cache: icon name -> 48px buffer (None = lookup failed once;
+    /// don't retry a missing icon at frame rate).
+    pub app_icon_cache: std::collections::HashMap<String, Option<MemoryRenderBuffer>>,
+    /// Label raster cache: app display name -> label buffer.
+    pub app_label_cache: std::collections::HashMap<String, MemoryRenderBuffer>,
     /// Last insets computed while the overview was SHOWING. `set_overview(false)`
     /// unmaps the dash layers before the first exit frame, so a live computation
     /// would snap the layout to no-dash geometry while the zoom-out still runs —
@@ -213,6 +244,9 @@ impl Default for OverviewMode {
             search: String::new(),
             search_sel: 0,
             search_pill: None,
+            search_apps: Vec::new(),
+            app_icon_cache: std::collections::HashMap::new(),
+            app_label_cache: std::collections::HashMap::new(),
             insets: std::cell::Cell::new((0, 0)),
         }
     }
@@ -445,6 +479,14 @@ impl TheCore {
             Some(self.start_time.elapsed())
         };
         self.shared.set_overview(self.overview_stage());
+        // Leaving: a window that mapped BEHIND the overview (app-grid launch)
+        // now takes the focus it was owed — unless the leave came from an
+        // explicit window pick, which already cleared this.
+        if !show {
+            if let Some(win) = self.pending_map_focus.take() {
+                self.focus_new_window(&win);
+            }
+        }
         // Window hover focus is suppressed while the overview owns the scene
         // (pointer_surface_under); re-evaluate the pointer either way so a stationary
         // cursor's focus matches the new mode.
@@ -472,12 +514,28 @@ impl TheCore {
         self.overview.search.clear();
         self.overview.search_sel = 0;
         self.overview.search_pill = None;
+        self.overview.search_apps.clear();
+        // The raster caches are bounded by USE, not time: labels churn with
+        // every query (drop them each search session), icons repeat heavily
+        // but must not grow forever on a long-lived compositor.
+        self.overview.app_label_cache.clear();
+        if self.overview.app_icon_cache.len() > 128 {
+            self.overview.app_icon_cache.clear();
+        }
     }
 
     /// Called after the query string changed: the selection snaps back to the first
     /// (top) result, GNOME-style, and the frame is redrawn.
     pub fn overview_search_changed(&mut self) {
         self.overview.search_sel = 0;
+        // Refresh the app results row (the .desktop scan is a few ms of dirent
+        // walking — fine per keystroke; icon rasters are cached separately).
+        let q = self.overview.search.trim().to_string();
+        self.overview.search_apps = if q.chars().count() >= 2 {
+            crate::appsearch::top_matches(&q, 5)
+        } else {
+            Vec::new()
+        };
         self.queue_redraw();
     }
 
@@ -504,7 +562,11 @@ impl TheCore {
 
     /// Move the search selection by `delta` (wrapping) among the current matches.
     pub fn overview_move_selection(&mut self, delta: i32) {
-        let n = self.overview_match_windows().len();
+        // Windows own the selection when any match; otherwise the APP row does.
+        let mut n = self.overview_match_windows().len();
+        if n == 0 {
+            n = self.overview.search_apps.len();
+        }
         if n == 0 {
             return;
         }
@@ -518,6 +580,16 @@ impl TheCore {
     pub fn overview_activate_selection(&mut self) {
         let matches = self.overview_match_windows();
         if matches.is_empty() {
+            // GNOME parity: no open window matches the query — Enter launches
+            // the SELECTED app from the results row ("terminal⏎" starts one).
+            // The new window takes keyboard focus when it maps (focus-on-map),
+            // right after the overview we're leaving here has gone.
+            if !self.overview.search_apps.is_empty() {
+                let idx = self.overview.search_sel.min(self.overview.search_apps.len() - 1);
+                let app = self.overview.search_apps[idx].clone();
+                crate::appsearch::launch(&app, self.socket_name.as_os_str());
+                self.set_overview(false, true);
+            }
             return;
         }
         let idx = self.overview.search_sel.min(matches.len() - 1);
@@ -577,8 +649,13 @@ pub fn layout(
     // Final (t = 1) geometry first. The strip claims the top band; the tile scales to
     // the largest size that fits below it while KEEPING THE OUTPUT'S ASPECT (one
     // uniform scale on both axes, so the tile is a true miniature of the screen).
-    let strip_h = ((full.h as f32) * 0.13).clamp(56.0, 140.0) as i32;
-    let top = top_inset + MARGIN + strip_h + MARGIN;
+    // GNOME's workspace minimap is small — ~6% of the screen — so the scene
+    // tile below stays the visual protagonist (live finding: 13% read as a
+    // top-heavy, unbalanced overview).
+    let strip_h = ((full.h as f32) * 0.06).clamp(40.0, 88.0) as i32;
+    // GNOME order top-down: search field band, workspace strip, the scene.
+    let search_band = SEARCH_PILL_H + MARGIN;
+    let top = top_inset + MARGIN + search_band + strip_h + MARGIN;
     let avail_w = (full.w - 2 * MARGIN).max(1);
     let avail_h = (full.h - top - MARGIN - bottom_inset).max(1);
     let s = (avail_w as f32 / full.w as f32).min(avail_h as f32 / full.h as f32);
@@ -601,7 +678,11 @@ pub fn layout(
     let total = n * thw + (n - 1) * THUMB_GAP;
     let x0 = (full.w - total) / 2;
     // The strip slides down from just above the screen edge as t goes 0 → 1.
-    let ty = lerp_i(-(thh + RING_W), top_inset + MARGIN + (strip_h - thh) / 2, t);
+    let ty = lerp_i(
+        -(thh + RING_W),
+        top_inset + MARGIN + search_band + (strip_h - thh) / 2,
+        t,
+    );
     let thumbs = (0..n)
         .map(|i| Rectangle::new((x0 + i * (thw + THUMB_GAP), ty).into(), (thw, thh).into()))
         .collect();
@@ -753,17 +834,59 @@ pub enum OverviewHit {
     Backdrop,
 }
 
+/// Gap between the main tile and its edge PEEKS.
+const PEEK_GAP: i32 = 14;
+
+/// The neighbor-workspace PEEK rects (GNOME's carousel edges): full-size
+/// workspace rects hanging mostly off-screen left/right of the tile, so only a
+/// sliver shows. Pure — shared by the renderer and the hit-test; clicking a
+/// sliver switches, dropping a window on one moves it there.
+pub fn peek_rects(
+    tile: Rectangle<i32, Logical>,
+    active: usize,
+    count: usize,
+) -> Vec<(usize, Rectangle<i32, Logical>)> {
+    let mut out = Vec::new();
+    if active > 0 {
+        out.push((
+            active - 1,
+            Rectangle::new(
+                (tile.loc.x - PEEK_GAP - tile.size.w, tile.loc.y).into(),
+                tile.size,
+            ),
+        ));
+    }
+    if active + 1 < count {
+        out.push((
+            active + 1,
+            Rectangle::new((tile.loc.x + tile.size.w + PEEK_GAP, tile.loc.y).into(), tile.size),
+        ));
+    }
+    out
+}
+
 pub fn hit(
     full: Size<i32, Logical>,
     pos: Point<f64, Logical>,
     workspaces: usize,
+    active: usize,
     insets: (i32, i32),
+    include_peeks: bool,
 ) -> OverviewHit {
     let lay = layout(full, 1.0, workspaces, insets);
     let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
     for (i, r) in lay.thumbs.iter().enumerate() {
         if r.contains(p) {
             return OverviewHit::Thumb(i);
+        }
+    }
+    // Side peeks are click/drop targets ONLY while they are actually rendered
+    // (settled picker stage); otherwise a hit maps to an invisible workspace.
+    if include_peeks {
+        for (i, r) in peek_rects(lay.tile, active, workspaces) {
+            if r.contains(p) {
+                return OverviewHit::Thumb(i);
+            }
         }
     }
     if lay.tile.contains(p) {
@@ -974,6 +1097,97 @@ fn wrap_into<R>(
     }
 }
 
+/// Tile rectangles for the app-results row under the search pill (pure —
+/// shared by the renderer and the click hit-test, so what you see is exactly
+/// what you hit). Row is centered; y sits below the pill.
+pub fn app_row_rects(full: Size<i32, Logical>, row_top: i32, n: usize) -> Vec<Rectangle<i32, Logical>> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let tile_h = APP_ICON + APP_LABEL_H + 2 * APP_TILE_PAD;
+    let total_w = n as i32 * APP_TILE_W + (n as i32 - 1) * APP_GAP;
+    let x0 = (full.w - total_w) / 2;
+    let y = row_top;
+    (0..n)
+        .map(|i| {
+            Rectangle::new(
+                (x0 + i as i32 * (APP_TILE_W + APP_GAP), y).into(),
+                (APP_TILE_W, tile_h).into(),
+            )
+        })
+        .collect()
+}
+
+impl TheCore {
+    /// The app-results tile under `pos`, if the row is showing (same pure
+    /// geometry as the renderer). Used by the pointer path for click-to-launch.
+    pub fn overview_app_at(&self, full: Size<i32, Logical>, pos: Point<f64, Logical>) -> Option<usize> {
+        if self.overview.search.is_empty() || self.overview.search_apps.is_empty() {
+            return None;
+        }
+        // Same visibility gate as the renderer: during the zoom-in (t <= 0.35)
+        // the row isn't drawn, so it must not be clickable either.
+        if self.overview_t() <= 0.35 {
+            return None;
+        }
+        let insets = self.overview_insets();
+        let lay = layout(full, 1.0, self.workspaces.len(), insets);
+        let rects = app_row_rects(full, lay.tile.loc.y + 12, self.overview.search_apps.len());
+        let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
+        rects.iter().position(|r| r.contains(p))
+    }
+}
+
+/// Rasterize a rounded rectangle into premultiplied RGBA (the same contract as
+/// the text/icon buffers), with ~1px antialiased corners. Pure math — no
+/// dependencies — and only run when a cached size/color goes stale.
+fn rounded_rect_rgba(w: i32, h: i32, radius: f32, color: [f32; 4]) -> Vec<u8> {
+    let mut out = vec![0u8; (w.max(1) * h.max(1) * 4) as usize];
+    let r = radius.min(w as f32 / 2.0).min(h as f32 / 2.0).max(0.0);
+    for y in 0..h {
+        for x in 0..w {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let dx = (r - fx).max(fx - (w as f32 - r)).max(0.0);
+            let dy = (r - fy).max(fy - (h as f32 - r)).max(0.0);
+            let d = (dx * dx + dy * dy).sqrt();
+            let cov = if r > 0.0 { (r - d + 0.5).clamp(0.0, 1.0) } else { 1.0 };
+            let a = color[3] * cov;
+            let px = ((y * w + x) * 4) as usize;
+            out[px] = (color[0] * a * 255.0) as u8;
+            out[px + 1] = (color[1] * a * 255.0) as u8;
+            out[px + 2] = (color[2] * a * 255.0) as u8;
+            out[px + 3] = (a * 255.0) as u8;
+        }
+    }
+    out
+}
+
+/// One r×r inverse-corner patch: opaque `color` OUTSIDE the quarter-disc whose
+/// center sits at the patch corner given by (`flip_x`, `flip_y`) — false/false =
+/// top-left tile corner (disc center at the patch's bottom-right). Laid over a
+/// tile corner on a solid backdrop of the same color, it reads as a rounded
+/// corner. Premultiplied, ~1px AA.
+fn corner_patch_rgba(r: i32, color: [f32; 3], flip_x: bool, flip_y: bool) -> Vec<u8> {
+    let mut out = vec![0u8; (r.max(1) * r.max(1) * 4) as usize];
+    let rf = r as f32;
+    for y in 0..r {
+        for x in 0..r {
+            // Distance from the disc center (the tile-inward corner of the patch).
+            let fx = if flip_x { x as f32 + 0.5 } else { rf - (x as f32 + 0.5) };
+            let fy = if flip_y { y as f32 + 0.5 } else { rf - (y as f32 + 0.5) };
+            let d = (fx * fx + fy * fy).sqrt();
+            let a = (d - rf + 0.5).clamp(0.0, 1.0); // outside the disc → backdrop
+            let px = ((y * r + x) * 4) as usize;
+            out[px] = (color[0] * a * 255.0) as u8;
+            out[px + 1] = (color[1] * a * 255.0) as u8;
+            out[px + 2] = (color[2] * a * 255.0) as u8;
+            out[px + 3] = (a * 255.0) as u8;
+        }
+    }
+    out
+}
+
 /// Grow `r` by `d` on every side.
 fn inflate(r: Rectangle<i32, Logical>, d: i32) -> Rectangle<i32, Logical> {
     Rectangle::new(
@@ -1045,7 +1259,7 @@ where
         .drag
         .as_ref()
         .filter(|d| d.started)
-        .and_then(|d| match hit(full, d.pos, state.workspaces.len(), state.overview_insets()) {
+        .and_then(|d| match hit(full, d.pos, state.workspaces.len(), state.active_workspace, state.overview_insets(), !state.overview.app_grid && !state.overview.exit_from_grid) {
             OverviewHit::Thumb(i) => Some(i),
             _ => None,
         });
@@ -1067,20 +1281,39 @@ where
         }
     }
 
-    // 1b. The type-to-search pill: the live query, centred near the top of the tile.
-    //     Drawn only while typing (the query is cleared on leave, so it never shows
-    //     during the exit zoom). Sits above the spread but below the bar.
-    if !state.overview.search.is_empty() {
+    // 1b. The search FIELD: always visible while the picker owns the screen
+    //     (GNOME's "Type to search" affordance — the launch-anything feature
+    //     was invisible until you typed). Shows the live query, or a dimmed
+    //     placeholder when empty. Fades with the overview so it never lingers
+    //     through the exit zoom.
+    // In the APP_GRID stage the grid CLIENT owns a REAL search field in the
+    // same spot — the Core's pill would be a non-functional double under it.
+    if t > 0.35 && !state.overview.app_grid && !state.overview.exit_from_grid {
         let pill_w = SEARCH_PILL_W.min((full.w - 2 * MARGIN).max(1));
         let px = (full.w - pill_w) / 2;
-        let py = (lay.tile.loc.y + 12).max(MARGIN);
+        // The field owns the TOP band (GNOME order): above the workspace strip.
+        let (top_inset, _) = state.overview_insets();
+        let py = top_inset + MARGIN;
         let text_w = (pill_w - 2 * SEARCH_PILL_PAD).max(1);
         // (Re)rasterize the query only when it (or the pill width) actually changed.
-        let query = state.overview.search.clone();
+        let placeholder = state.overview.search.is_empty();
+        let query = if placeholder {
+            "Type to search".to_string()
+        } else {
+            state.overview.search.clone()
+        };
+        let cache_key = format!("{query}\u{0}{dark}\u{0}{placeholder}");
         let stale =
-            !matches!(&state.overview.search_pill, Some((q, w, _)) if *q == query && *w == text_w);
+            !matches!(&state.overview.search_pill, Some((q, w, _)) if *q == cache_key && *w == text_w);
         if stale {
-            let rgb = if dark { SEARCH_TEXT_DARK } else { SEARCH_TEXT_LIGHT };
+            let rgb = if placeholder {
+                // Dimmed placeholder: blend the text color toward the pill.
+                if dark { [140u8, 143, 150] } else { [120u8, 123, 130] }
+            } else if dark {
+                SEARCH_TEXT_DARK
+            } else {
+                SEARCH_TEXT_LIGHT
+            };
             let rgba =
                 state
                     .text_renderer
@@ -1093,7 +1326,7 @@ where
                 Transform::Normal,
                 None,
             );
-            state.overview.search_pill = Some((query, text_w, buf));
+            state.overview.search_pill = Some((cache_key.clone(), text_w, buf));
         }
         // Text first (front), then its background (behind).
         if let Some((_, _, buf)) = &state.overview.search_pill {
@@ -1110,16 +1343,177 @@ where
                 out.push(OverviewElement::Text(e));
             }
         }
+        // ROUNDED pill background (a solid rect can't do corners) — rasterized
+        // once per (size, theme) and cached.
         let pill_col = if dark { SEARCH_PILL_DARK } else { SEARCH_PILL_LIGHT };
-        let bg = &mut state.overview.chrome.search_pill_bg;
-        bg.update((pill_w, SEARCH_PILL_H), pill_col);
-        out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
-            bg,
-            Point::<i32, Logical>::from((px, py)).to_physical_precise_round(oscale),
-            oscale,
-            alpha,
-            Kind::Unspecified,
-        )));
+        let key = (pill_w, SEARCH_PILL_H, dark);
+        let stale_bg = !matches!(&state.overview.chrome.pill_round, Some((k, _)) if *k == key);
+        if stale_bg {
+            let rgba = rounded_rect_rgba(pill_w, SEARCH_PILL_H, SEARCH_PILL_H as f32 / 2.0, pill_col);
+            let buf = MemoryRenderBuffer::from_slice(
+                &rgba,
+                Fourcc::Abgr8888,
+                (pill_w, SEARCH_PILL_H),
+                1,
+                Transform::Normal,
+                None,
+            );
+            state.overview.chrome.pill_round = Some((key, buf));
+        }
+        if let Some((_, buf)) = &state.overview.chrome.pill_round {
+            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                Point::<i32, Logical>::from((px, py)).to_physical_precise_round(oscale),
+                buf,
+                Some(alpha),
+                None,
+                None,
+                Kind::Unspecified,
+            ) {
+                out.push(OverviewElement::Text(e));
+            }
+        }
+
+        // 1c. App results row (GNOME's overview search): icon tiles with
+        //     labels; the SELECTED tile is highlighted whenever the app row
+        //     owns Enter (i.e. no open window matched the query).
+        let apps: Vec<crate::appsearch::AppEntry> = state.overview.search_apps.clone();
+        if !apps.is_empty() {
+            let rects = app_row_rects(full, lay.tile.loc.y + 12, apps.len());
+            let apps_own_sel = state.overview_match_windows().is_empty();
+            let sel = state.overview.search_sel.min(apps.len() - 1);
+            let text_rgb = if dark { SEARCH_TEXT_DARK } else { SEARCH_TEXT_LIGHT };
+            for (i, (app, rect)) in apps.iter().zip(rects.iter()).enumerate() {
+                // Icon: rasterized once per icon name (misses cached as None so
+                // a themeless entry doesn't retry the lookup every frame).
+                let icon_key = app.icon.clone().unwrap_or_else(|| app.name_c.clone());
+                let buf = state
+                    .overview
+                    .app_icon_cache
+                    .entry(icon_key.clone())
+                    .or_insert_with(|| {
+                        crate::icons::render_app_icon(&icon_key, APP_ICON as u16).map(|px| {
+                            MemoryRenderBuffer::from_slice(
+                                &px,
+                                Fourcc::Abgr8888,
+                                (APP_ICON, APP_ICON),
+                                1,
+                                Transform::Normal,
+                                None,
+                            )
+                        })
+                    })
+                    .clone();
+                if let Some(buf) = &buf {
+                    if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                        renderer,
+                        Point::<i32, Logical>::from((
+                            rect.loc.x + (APP_TILE_W - APP_ICON) / 2,
+                            rect.loc.y + APP_TILE_PAD,
+                        ))
+                        .to_physical_precise_round(oscale),
+                        buf,
+                        Some(alpha),
+                        None,
+                        None,
+                        Kind::Unspecified,
+                    ) {
+                        out.push(OverviewElement::Text(e));
+                    }
+                }
+                // Label (cached by display name).
+                let label = state
+                    .overview
+                    .app_label_cache
+                    .entry(format!("{}|{}", app.name, dark))
+                    .or_insert_with(|| {
+                        let rgba = state.text_renderer.rasterize(
+                            &app.name,
+                            APP_TILE_W,
+                            APP_LABEL_H,
+                            APP_LABEL_FONT,
+                            text_rgb,
+                            false,
+                        );
+                        MemoryRenderBuffer::from_slice(
+                            &rgba,
+                            Fourcc::Abgr8888,
+                            (APP_TILE_W, APP_LABEL_H),
+                            1,
+                            Transform::Normal,
+                            None,
+                        )
+                    })
+                    .clone();
+                if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    Point::<i32, Logical>::from((
+                        rect.loc.x,
+                        rect.loc.y + APP_TILE_PAD + APP_ICON + 2,
+                    ))
+                    .to_physical_precise_round(oscale),
+                    &label,
+                    Some(alpha),
+                    None,
+                    None,
+                    Kind::Unspecified,
+                ) {
+                    out.push(OverviewElement::Text(e));
+                }
+                // Selection highlight card behind the selected tile — rounded,
+                // and with PREMULTIPLIED color (straight alpha rendered as an
+                // opaque white slab that swallowed the label).
+                if apps_own_sel && i == sel {
+                    let col = if dark {
+                        [1.0, 1.0, 1.0, 0.16]
+                    } else {
+                        [0.0, 0.0, 0.0, 0.10]
+                    };
+                    let key = (rect.size.w, rect.size.h, dark);
+                    let stale_hl =
+                        !matches!(&state.overview.chrome.sel_round, Some((k, _)) if *k == key);
+                    if stale_hl {
+                        let rgba = rounded_rect_rgba(rect.size.w, rect.size.h, 14.0, col);
+                        let buf = MemoryRenderBuffer::from_slice(
+                            &rgba,
+                            Fourcc::Abgr8888,
+                            (rect.size.w, rect.size.h),
+                            1,
+                            Transform::Normal,
+                            None,
+                        );
+                        state.overview.chrome.sel_round = Some((key, buf));
+                    }
+                    if let Some((_, buf)) = &state.overview.chrome.sel_round {
+                        if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                            renderer,
+                            rect.loc.to_physical_precise_round(oscale),
+                            buf,
+                            Some(alpha),
+                            None,
+                            None,
+                            Kind::Unspecified,
+                        ) {
+                            out.push(OverviewElement::Text(e));
+                        }
+                    }
+                }
+            }
+        }
+        // GNOME darkens the shell behind live search results. Pushed LAST in
+        // this block: the pill and result tiles (pushed above) stay in front,
+        // the strip/tile/windows (pushed below) fall behind the dim.
+        if !placeholder && !state.overview.app_grid && !state.overview.exit_from_grid {
+            let dim = &mut state.overview.chrome.search_dim;
+            dim.update((full.w, full.h), [0.0, 0.0, 0.0, 0.35]);
+            out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
+                dim,
+                Point::<i32, Logical>::from((0, 0)).to_physical_precise_round(oscale),
+                oscale,
+                alpha,
+                Kind::Unspecified,
+            )));
+        }
     }
 
     // 2. Workspace thumbnails: live content, ringed (ring sits BEHIND the content).
@@ -1148,8 +1542,15 @@ where
         // The ACTIVE workspace's thumb stays a framed panel: its surfaces already
         // render in the tile right below, and emitting the same surface's elements
         // (same ids) twice in one frame makes damage attribution ambiguous. The
-        // accent ring marks it; the tile IS its preview.
-        if i != state.active_workspace {
+        // accent ring marks it; the tile IS its preview. The same rule covers the
+        // NEIGHBOR PEEKS: while a workspace renders as an edge peek (t > 0.6,
+        // picker stage), its thumb goes framed-panel too — one render per
+        // surface per frame, always.
+        let peeked = t > 0.6
+            && !state.overview.app_grid
+            && !state.overview.exit_from_grid
+            && (i + 1 == state.active_workspace || i == state.active_workspace + 1);
+        if i != state.active_workspace && !peeked {
             let scene = stashed_scene(renderer, &state.workspaces[i].stashed, alpha, oscale);
             wrap_into(scene, full, dest, oscale, &mut out);
         }
@@ -1183,6 +1584,77 @@ where
             alpha,
             Kind::Unspecified,
         )));
+    }
+
+    // 2b. NEIGHBOR PEEKS (GNOME's carousel edges): the previous/next workspace
+    //     as full-size scenes hanging mostly off-screen beside the tile — only
+    //     a sliver shows, enough to say "there's more over here". Clickable
+    //     (hit() maps them to Thumb) and valid drop targets. Slightly dimmed so
+    //     the active tile stays the protagonist; skipped while the app grid
+    //     owns the scene and until the zoom has mostly settled.
+    if !state.overview.app_grid && !state.overview.exit_from_grid && t > 0.6 {
+        let peeks = peek_rects(lay.tile, state.active_workspace, state.workspaces.len());
+        for (idx, (i, dest)) in peeks.iter().enumerate() {
+            let scene = stashed_scene(renderer, &state.workspaces[*i].stashed, alpha * 0.75, oscale);
+            wrap_into(scene, full, *dest, oscale, &mut out);
+            let fbuf = ensure_scrim(&mut state.overview.chrome.peek_fills, idx);
+            fbuf.update(dest.size, if dark { FILL_DARK } else { FILL_LIGHT });
+            out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
+                fbuf,
+                dest.loc.to_physical_precise_round(oscale),
+                oscale,
+                alpha * 0.75,
+                Kind::Unspecified,
+            )));
+        }
+    }
+
+    // 2b. The tile's rounded-corner masks, pushed BEFORE the spread windows and
+    //     wallpaper so they render IN FRONT of both (front-to-back order): a
+    //     maximized miniature reaching the tile edge gets rounded like the
+    //     wallpaper does. Backdrop-colored inverse corners on a solid backdrop.
+    if !state.overview.app_grid && t > 0.05 {
+        let key = (bg[0].to_bits(), bg[1].to_bits(), bg[2].to_bits());
+        let stale =
+            !matches!(&state.overview.chrome.tile_corners, Some((k, _)) if *k == key);
+        if stale {
+            let col = [bg[0], bg[1], bg[2]];
+            let mk = |fx: bool, fy: bool| {
+                MemoryRenderBuffer::from_slice(
+                    &corner_patch_rgba(TILE_RADIUS, col, fx, fy),
+                    Fourcc::Abgr8888,
+                    (TILE_RADIUS, TILE_RADIUS),
+                    1,
+                    Transform::Normal,
+                    None,
+                )
+            };
+            state.overview.chrome.tile_corners =
+                Some((key, [mk(false, false), mk(true, false), mk(false, true), mk(true, true)]));
+        }
+        if let Some((_, bufs)) = &state.overview.chrome.tile_corners {
+            let tl = lay.tile.loc;
+            let (tw, th) = (lay.tile.size.w, lay.tile.size.h);
+            let spots = [
+                (tl.x, tl.y),
+                (tl.x + tw - TILE_RADIUS, tl.y),
+                (tl.x, tl.y + th - TILE_RADIUS),
+                (tl.x + tw - TILE_RADIUS, tl.y + th - TILE_RADIUS),
+            ];
+            for (buf, (x, y)) in bufs.iter().zip(spots) {
+                if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    Point::<i32, Logical>::from((x, y)).to_physical_precise_round(oscale),
+                    buf,
+                    Some(alpha),
+                    None,
+                    None,
+                    Kind::Unspecified,
+                ) {
+                    out.push(OverviewElement::Text(e));
+                }
+            }
+        }
     }
 
     // 3. The exposé: each active-workspace window morphing from its real scene rect
@@ -1245,23 +1717,18 @@ where
         }
     }
 
-    // 4. The 1:1 wallpaper, DIMMED behind the spread (GNOME keeps the desktop
-    //    visible under the expose, just muted): full strength at t = 0 easing to a
-    //    dim floor when settled, so entry dims it and exit hands back the plain
-    //    scene without a pop. The APP_GRID stage cedes the whole scene to the grid
-    //    client and keeps only the backdrop.
+    // 4. The wallpaper ZOOMS OUT WITH THE SCENE (GNOME): wrapped into the tile
+    //    rect, which is the full output at t = 0 and the miniature when settled —
+    //    the zoom falls out of the shared layout (corners rounded by 2b above).
+    //    The APP_GRID stage cedes the whole scene to the grid client and keeps
+    //    only the backdrop.
     if !state.overview.app_grid {
         // Exiting FROM the grid the wallpaper was not on screen at all (the grid
-        // client owned the scene), so it fades in from zero with the exit — jumping
-        // straight to the dim floor would pop.
-        let dim = if state.overview.exit_from_grid {
-            1.0 - t
-        } else {
-            1.0 - t * (1.0 - WALLPAPER_DIM)
-        };
+        // client owned the scene), so it fades in from zero with the exit.
+        let wp_alpha = if state.overview.exit_from_grid { 1.0 - t } else { 1.0 };
         let mut wp = Vec::new();
-        wallpaper_elements(renderer, output, dim, oscale, &mut wp);
-        out.extend(wp.into_iter().map(OverviewElement::Layer));
+        wallpaper_elements(renderer, output, wp_alpha, oscale, &mut wp);
+        wrap_into(wp, full, lay.tile, oscale, &mut out);
     }
 
     // 5. The backdrop, bottom-most.
@@ -1402,14 +1869,14 @@ mod tests {
                 (th.loc.x + th.size.w / 2) as f64,
                 (th.loc.y + th.size.h / 2) as f64,
             );
-            assert_eq!(hit(full, c.into(), WORKSPACE_COUNT, (0, 0)), OverviewHit::Thumb(i));
+            assert_eq!(hit(full, c.into(), WORKSPACE_COUNT, 0, (0, 0), true), OverviewHit::Thumb(i));
         }
         let tc = (
             (lay.tile.loc.x + lay.tile.size.w / 2) as f64,
             (lay.tile.loc.y + lay.tile.size.h / 2) as f64,
         );
-        assert_eq!(hit(full, tc.into(), WORKSPACE_COUNT, (0, 0)), OverviewHit::Tile);
-        assert_eq!(hit(full, (1.0, (1080 - 2) as f64).into(), WORKSPACE_COUNT, (0, 0)), OverviewHit::Backdrop);
+        assert_eq!(hit(full, tc.into(), WORKSPACE_COUNT, 0, (0, 0), true), OverviewHit::Tile);
+        assert_eq!(hit(full, (1.0, (1080 - 2) as f64).into(), WORKSPACE_COUNT, 0, (0, 0), true), OverviewHit::Backdrop);
     }
 
     #[test]
@@ -1420,7 +1887,7 @@ mod tests {
             let lay = layout(full, 1.0, WORKSPACE_COUNT, (0, 0));
             let _ = layout(full, 0.5, WORKSPACE_COUNT, (0, 0));
             assert_eq!(lay.thumbs.len(), WORKSPACE_COUNT);
-            let _ = hit(full, (0.0, 0.0).into(), WORKSPACE_COUNT, (0, 0));
+            let _ = hit(full, (0.0, 0.0).into(), WORKSPACE_COUNT, 0, (0, 0), true);
         }
     }
 
@@ -1459,4 +1926,50 @@ mod tests {
         assert!(unmap_point(Rectangle::default(), full, (0.0, 0.0).into()).is_none());
     }
 
+}
+
+#[cfg(test)]
+mod raster_tests {
+    use super::*;
+
+    #[test]
+    fn rounded_rect_center_opaque_corners_clear() {
+        let w = 40;
+        let h = 20;
+        let buf = rounded_rect_rgba(w, h, 10.0, [1.0, 1.0, 1.0, 1.0]);
+        let px = |x: i32, y: i32| buf[((y * w + x) * 4 + 3) as usize];
+        assert_eq!(px(w / 2, h / 2), 255, "center must be opaque");
+        assert_eq!(px(0, 0), 0, "sharp corner must be fully clear");
+        assert_eq!(px(w - 1, 0), 0);
+        assert_eq!(px(0, h - 1), 0);
+        assert_eq!(px(w - 1, h - 1), 0);
+        // Edge midpoints sit inside the pill body.
+        assert!(px(w / 2, 0) > 200, "top edge midpoint inside");
+        assert!(px(0, h / 2) > 200, "left edge midpoint inside");
+    }
+
+    #[test]
+    fn rounded_rect_premultiplies() {
+        let buf = rounded_rect_rgba(8, 8, 0.0, [1.0, 1.0, 1.0, 0.5]);
+        // Fully-covered pixel of half-alpha white: rgb bytes ≈ alpha bytes.
+        let p = ((4 * 8 + 4) * 4) as usize;
+        assert!((buf[p] as i32 - buf[p + 3] as i32).abs() <= 1, "not premultiplied");
+        assert!(buf[p + 3] >= 126 && buf[p + 3] <= 129);
+    }
+
+    #[test]
+    fn corner_patches_cover_outer_corner_only() {
+        // (flip_x, flip_y) → which PATCH corner is the tile-outward one (opaque).
+        for (fx, fy, outer, inner) in [
+            (false, false, (0, 0), (23, 23)), // TL tile corner
+            (true, false, (23, 0), (0, 23)),  // TR
+            (false, true, (0, 23), (23, 0)),  // BL
+            (true, true, (23, 23), (0, 0)),   // BR
+        ] {
+            let buf = corner_patch_rgba(TILE_RADIUS, [0.5, 0.5, 0.5], fx, fy);
+            let a = |x: i32, y: i32| buf[((y * TILE_RADIUS + x) * 4 + 3) as usize];
+            assert_eq!(a(outer.0, outer.1), 255, "outer corner opaque (fx={fx} fy={fy})");
+            assert_eq!(a(inner.0, inner.1), 0, "inner corner clear (fx={fx} fy={fy})");
+        }
+    }
 }

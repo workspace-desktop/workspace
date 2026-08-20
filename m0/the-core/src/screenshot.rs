@@ -68,12 +68,12 @@ pub fn capture_offscreen(
 
     let mut texture: smithay::backend::renderer::gles::GlesTexture =
         match Offscreen::create_buffer(renderer, Fourcc::Abgr8888, size) {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::warn!(error = ?e, "screenshot: offscreen buffer failed");
-            return None;
-        }
-    };
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(error = ?e, "screenshot: offscreen buffer failed");
+                return None;
+            }
+        };
     let mut fb = match renderer.bind(&mut texture) {
         Ok(f) => f,
         Err(e) => {
@@ -93,7 +93,8 @@ pub fn capture_offscreen(
         OutputDamageTracker::new((mode.size.w, mode.size.h), oscale, Transform::Flipped180);
     let rendered = if state.overview_render_active() {
         let t = state.overview_t();
-        let elements = crate::overview::overview_elements::<GlesRenderer>(state, renderer, output, t);
+        let elements =
+            crate::overview::overview_elements::<GlesRenderer>(state, renderer, output, t);
         tracker
             .render_output(renderer, &mut fb, 0, &elements, [0.1, 0.1, 0.1, 1.0])
             .map(|_| ())
@@ -103,7 +104,11 @@ pub fn capture_offscreen(
         // frame-transient and normally excluded from captures. The debug env
         // includes it — for verifying/documenting the chrome itself.
         let overlays = if std::env::var_os("THESHELL_CAPTURE_CHROME").is_some() {
-            crate::overlay::chrome_elements(state, renderer, output.current_scale().fractional_scale())
+            crate::overlay::chrome_elements(
+                state,
+                renderer,
+                output.current_scale().fractional_scale(),
+            )
         } else {
             Vec::new()
         };
@@ -197,7 +202,11 @@ pub fn capture_to_png(
 fn write_png(bytes: &[u8], size: Size<i32, BufferCoord>, path: &Path) {
     let (w, h) = (size.w as usize, size.h as usize);
     if bytes.len() < w * h * 4 {
-        tracing::warn!(got = bytes.len(), want = w * h * 4, "screenshot: short pixel buffer");
+        tracing::warn!(
+            got = bytes.len(),
+            want = w * h * 4,
+            "screenshot: short pixel buffer"
+        );
         return;
     }
     let mut rgba = Vec::with_capacity(w * h * 4);
@@ -234,7 +243,8 @@ fn write_png(bytes: &[u8], size: Size<i32, BufferCoord>, path: &Path) {
                         // Force the exact mode: DirBuilder's mode is umask-masked and a
                         // no-op on a dir a prior build already created 0755. This sets
                         // 0700 unconditionally so the invariant holds either way.
-                        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                        let _ =
+                            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
                     }
                     let Some(int_size) = resvg::tiny_skia::IntSize::from_wh(w as u32, h as u32)
                     else {
@@ -269,6 +279,9 @@ fn write_png(bytes: &[u8], size: Size<i32, BufferCoord>, path: &Path) {
         tx
     });
     if tx.try_send((rgba, w, h, path.to_path_buf())).is_err() {
-        tracing::warn!(?path, "screenshot: writer queue full/closed; request dropped");
+        tracing::warn!(
+            ?path,
+            "screenshot: writer queue full/closed; request dropped"
+        );
     }
 }

@@ -16,6 +16,7 @@
 //! - [`winit`]    — the nested winit backend and render loop.
 //! - [`bus`]      — the `zbus` <-> `calloop` Shell Bus bridge.
 
+pub mod appsearch;
 pub mod authz;
 pub mod bus;
 pub mod control;
@@ -92,7 +93,11 @@ pub fn run() -> Result<bool, Box<dyn std::error::Error>> {
 
     let display: Display<TheCore> = Display::new()?;
     let display_handle = display.handle();
-    let state = TheCore::new(&mut event_loop, display);
+    let mut state = TheCore::new(&mut event_loop, display);
+    // Seed Workspaces1.Layouts BEFORE clients connect: without this the
+    // property reads "[]" until the first mode/count mutation, so Quick
+    // Settings shows tiling off on a mixed workspace (Sol review).
+    state.publish_layouts();
 
     let mut data = CalloopData {
         state,
