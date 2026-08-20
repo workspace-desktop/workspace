@@ -143,7 +143,7 @@ app.connect('activate', () => {
     // rounds it regardless of the underlying widget theme.
     try {
         const gs = Gtk.Settings.get_default();
-        if (gs) gs.gtk_decoration_layout = ':minimize,close';
+        if (gs) gs.gtk_decoration_layout = ':close';
     } catch (e) { /* keep whatever the environment provides */ }
     // Closing destroys the window (GTK default). Normally the app quits with
     // its last window, but if anything holds the application alive, a later

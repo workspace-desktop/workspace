@@ -41,6 +41,16 @@ window.theshell-settings headerbar windowcontrols button image {
   -gtk-icon-size: 14px;
 }
 
+/* Belt-and-braces against foreign widget themes (nested fallback state): keep
+ * the controls a fixed small circle even when the theme wants big pills. */
+window.theshell-settings headerbar windowcontrols button {
+  min-width: 22px;
+  min-height: 22px;
+}
+window.theshell-settings headerbar windowcontrols {
+  margin: 0;
+}
+
 window.theshell-settings headerbar windowcontrols button:hover {
   background: alpha(currentColor, 0.2);
 }
