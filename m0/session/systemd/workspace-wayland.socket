@@ -12,6 +12,8 @@ SocketMode=0770
 RemoveOnStop=no
 # Do not spawn a service instance per connection; the compositor accepts them.
 Accept=no
+# The service this socket activates (names differ from the socket's).
+Service=workspace-compositor.service
 
 [Install]
 WantedBy=sockets.target

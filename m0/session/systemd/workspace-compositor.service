@@ -9,6 +9,10 @@ PartOf=workspace-session.target
 # crash+restart, BindsTo stopped them; Upholds brings them back (systemd 249+).
 Upholds=workspace-bar.service workspace-wallpaper.service workspace-notifications.service
 
+# Restart rate-limit lives in [Unit] (ignored in [Service]).
+StartLimitIntervalSec=30
+StartLimitBurst=5
+
 [Service]
 Type=exec
 # The units append here so the crash notice's "Open logs" has a real file.
@@ -28,8 +32,6 @@ SuccessExitStatus=42
 # Any OTHER exit is a crash: restart, and the compositor re-adopts the socket.
 Restart=on-failure
 RestartSec=200ms
-StartLimitIntervalSec=30
-StartLimitBurst=5
 # On a crash exit, drop a breadcrumb the shell reads to show the recovery notice.
 ExecStopPost=%h/.local/lib/workspace/crash-marker.sh
 OOMScoreAdjust=-600

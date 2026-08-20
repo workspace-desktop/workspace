@@ -6,6 +6,10 @@ After=workspace-compositor.service
 BindsTo=workspace-compositor.service
 PartOf=workspace-session.target
 
+# Restart rate-limit lives in [Unit] (ignored in [Service]).
+StartLimitIntervalSec=30
+StartLimitBurst=6
+
 [Service]
 Type=exec
 StateDirectory=workspace
@@ -18,8 +22,6 @@ Environment=GDK_BACKEND=wayland
 ExecStart=%h/.local/lib/workspace/run-gjs.sh %h/.local/lib/workspace/the-wallpaper/wallpaper.js
 Restart=on-failure
 RestartSec=500ms
-StartLimitIntervalSec=30
-StartLimitBurst=6
 
 [Install]
 WantedBy=workspace-session.target
