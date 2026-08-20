@@ -407,14 +407,11 @@ function build(ctx) {
             pending.length = 0;
         });
     }
-    const wallScroll = new Gtk.ScrolledWindow({
-        hscrollbar_policy: Gtk.PolicyType.NEVER,
-        max_content_height: 300,
-        propagate_natural_height: true,
-    });
-    wallScroll.set_child(wallFlow);
+    // No inner ScrolledWindow: nested scrolling squeezed the browser into a
+    // ~2-row sliver (live finding). The FlowBox takes its natural height and
+    // the page's own scroll does the scrolling, GNOME-style.
     const wg = group('Wallpapers on this system', [targetR]);
-    wg._card.append(wallScroll);
+    wg._card.append(wallFlow);
     box.append(wg);
 
     box.append(dim('Per-monitor and per-workspace wallpapers are supported in config.json (see CONFIG.md); UI for them is planned.'));

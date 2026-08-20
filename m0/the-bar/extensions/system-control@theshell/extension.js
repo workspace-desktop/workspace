@@ -821,22 +821,162 @@ function buildMedia(ctx, life) {
 // present). Wired/Wi-Fi state lives in the network section below it.
 function buildToggleGrid(ctx, life) {
     const { Gtk, Gio, GLib } = ctx;
-    const grid = new Gtk.Grid({ column_spacing: 8, row_spacing: 8, column_homogeneous: true });
-    let idx = 0;
-    const place = (w) => {
-        grid.attach(w, idx % 2, Math.floor(idx / 2), 1, 1);
-        idx += 1;
+    // GNOME-style toggle area: rows of two SPLIT PILLS. A pill's main half is
+    // the toggle; a chevron half expands an inline detail panel (Revealer)
+    // right under its row. Only one panel opens at a time.
+    const col = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 8 });
+    let row = null;
+    let cells = 0;
+    const revealers = [];
+    const place = (w, revealer = null) => {
+        if (cells % 2 === 0) {
+            row = new Gtk.Box({ spacing: 8, homogeneous: true });
+            col.append(row);
+        }
+        row.append(w);
+        cells += 1;
+        if (revealer) {
+            // The panel spans the full width and lives directly under the row
+            // its pill sits in — append after the CURRENT row completes.
+            revealer._afterRow = row;
+            revealers.push(revealer);
+        }
     };
-    const pill = (iconName, text) => {
+    // Re-home the revealers under their rows once building is done.
+    const finalize = () => {
+        for (const r of revealers) {
+            const after = r._afterRow;
+            delete r._afterRow;
+            // Insert right after the row widget inside `col`.
+            r.unparent?.();
+            col.insert_child_after?.(r, after);
+            if (!col.insert_child_after) col.append(r);
+        }
+    };
+    const closeOthers = (except) => {
+        for (const r of revealers) {
+            if (r !== except) r.set_reveal_child(false);
+        }
+    };
+    const mkRevealer = (child) => {
+        const rev = new Gtk.Revealer({
+            transition_type: Gtk.RevealerTransitionType.SLIDE_DOWN,
+            transition_duration: 160,
+        });
+        const pad = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
+        pad.add_css_class('qs-sub');
+        pad.append(child);
+        rev.set_child(pad);
+        return rev;
+    };
+    // A GNOME split pill: [ toggle (icon + label [+subtitle]) | chevron ].
+    // With no `detail`, the whole thing is one plain pill toggle.
+    const pill = (iconName, text, detail = null) => {
         const b = new Gtk.ToggleButton();
         b.add_css_class('qs-pill');
         const h = new Gtk.Box({ spacing: 8 });
         h.append(new Gtk.Image({ icon_name: iconName, pixel_size: 16 }));
+        const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, valign: Gtk.Align.CENTER });
         const l = new Gtk.Label({ label: text, xalign: 0, hexpand: true, ellipsize: 3 });
-        h.append(l);
+        v.append(l);
+        const sub = new Gtk.Label({ xalign: 0, ellipsize: 3, visible: false });
+        sub.add_css_class('qs-subtitle');
+        v.append(sub);
+        h.append(v);
         b.set_child(h);
-        return { b, l };
+        if (!detail) return { w: b, b, l, sub, rev: null };
+        b.add_css_class('qs-split-main');
+        const chev = new Gtk.ToggleButton({ icon_name: 'go-next-symbolic' });
+        chev.add_css_class('qs-chev');
+        const rev = mkRevealer(detail);
+        ctx.connect(chev, 'toggled', () => {
+            if (chev.get_active()) closeOthers(rev);
+            rev.set_reveal_child(chev.get_active());
+            chev.set_icon_name(chev.get_active() ? 'pan-down-symbolic' : 'go-next-symbolic');
+        });
+        // Closing from closeOthers must un-latch the chevron too.
+        ctx.connect(rev, 'notify::reveal-child', () => {
+            if (!rev.get_reveal_child() && chev.get_active()) chev.set_active(false);
+        });
+        const wrap = new Gtk.Box();
+        wrap.add_css_class('qs-split');
+        b.set_hexpand(true);
+        wrap.append(b);
+        wrap.append(chev);
+        // The chevron mirrors the toggle's checked state for the accent fill.
+        const syncChecked = () => {
+            if (b.get_active()) chev.add_css_class('on');
+            else chev.remove_css_class('on');
+        };
+        ctx.connect(b, 'toggled', syncChecked);
+        syncChecked();
+        return { w: wrap, b, l, sub, rev, syncChecked };
     };
+
+    // Network — GNOME's split pill: the toggle flips the active connection,
+    // the chevron opens the connection list + a Settings link inline.
+    {
+        const detail = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
+        const { w, b, l, rev, syncChecked } = pill('network-wired-symbolic', 'Network', detail);
+        b.set_sensitive(false);
+        let active = null; // { name, type, device }
+        let syncing = false;
+        const relabel = () => spawn(ctx, life, ['env', 'LC_ALL=C', 'nmcli', '-t', '-f', 'NAME,TYPE,DEVICE', 'connection', 'show', '--active'], (ok, out) => {
+            if (!ok || !life.alive()) return;
+            const rows = out.trim().split('\n').filter(Boolean).map((line) => {
+                const [name, type, device] = line.split(':');
+                return { name, type: type || '', device: device || '' };
+            }).filter((c) => c.type && !c.type.includes('loopback'));
+            active = rows[0] || null;
+            syncing = true;
+            b.set_active(!!active);
+            syncing = false;
+            b.set_sensitive(true);
+            const wifi = active && active.type.includes('wireless');
+            l.set_label(active ? (wifi ? 'Wi-Fi' : 'Wired') : 'Network');
+            syncChecked?.();
+            // Detail: every known connection, tap to switch; then Settings.
+            spawn(ctx, life, ['env', 'LC_ALL=C', 'nmcli', '-t', '-f', 'NAME,TYPE', 'connection', 'show'], (ok2, out2) => {
+                if (!ok2 || !life.alive()) return;
+                for (let c = detail.get_first_child(); c; c = detail.get_first_child()) detail.remove(c);
+                const seen = new Set();
+                for (const line of out2.trim().split('\n').filter(Boolean)) {
+                    const [name, type] = line.split(':');
+                    if (!type || type.includes('loopback') || seen.has(name)) continue;
+                    seen.add(name);
+                    const rowBtn = new Gtk.Button();
+                    rowBtn.add_css_class('flat');
+                    rowBtn.add_css_class('qs-sub-row');
+                    const hb = new Gtk.Box({ spacing: 8 });
+                    hb.append(new Gtk.Image({
+                        icon_name: type.includes('wireless') ? 'network-wireless-symbolic' : 'network-wired-symbolic',
+                        pixel_size: 14,
+                    }));
+                    hb.append(new Gtk.Label({ label: name, xalign: 0, hexpand: true, ellipsize: 3 }));
+                    if (active && name === active.name) {
+                        hb.append(new Gtk.Image({ icon_name: 'object-select-symbolic', pixel_size: 14 }));
+                    }
+                    rowBtn.set_child(hb);
+                    ctx.connect(rowBtn, 'clicked', () => {
+                        spawn(ctx, life, ['nmcli', 'connection', 'up', name], relabel);
+                    });
+                    detail.append(rowBtn);
+                }
+                const settings = new Gtk.Button({ label: 'Network Settings…' });
+                settings.add_css_class('flat');
+                settings.add_css_class('qs-sub-row');
+                ctx.connect(settings, 'clicked', () => openSettingsPage(ctx, 'network'));
+                detail.append(settings);
+            });
+        });
+        ctx.connect(b, 'toggled', () => {
+            if (syncing || !active) return;
+            spawn(ctx, life, ['nmcli', 'connection', b.get_active() ? 'up' : 'down', active.name], relabel);
+        });
+        relabel();
+        life.onOpen(relabel);
+        place(w, rev);
+    }
 
     // Dark Style — org.gnome.desktop.interface color-scheme (same key the
     // Appearance page writes; wallpaper theme:auto and GTK apps follow it).
@@ -844,7 +984,7 @@ function buildToggleGrid(ctx, life) {
         const src = Gio.SettingsSchemaSource.get_default();
         if (src && src.lookup('org.gnome.desktop.interface', true)) {
             const st = Gio.Settings.new('org.gnome.desktop.interface');
-            const { b } = pill('weather-clear-night-symbolic', 'Dark Style');
+            const { w, b } = pill('weather-clear-night-symbolic', 'Dark Style');
             const sync = () => b.set_active(st.get_string('color-scheme') === 'prefer-dark');
             sync();
             ctx.connect(b, 'toggled', () => {
@@ -852,9 +992,27 @@ function buildToggleGrid(ctx, life) {
                 if (st.get_string('color-scheme') !== want) st.set_string('color-scheme', want);
             });
             ctx.connect(st, 'changed::color-scheme', sync);
-            place(b);
+            place(w);
         }
     } catch (e) { ctx.logError(e, 'qs: dark style toggle'); }
+
+    // Night Light — gsettings, schema-guarded (absent on non-GNOME stacks).
+    try {
+        const src = Gio.SettingsSchemaSource.get_default();
+        if (src && src.lookup('org.gnome.settings-daemon.plugins.color', true)) {
+            const st = Gio.Settings.new('org.gnome.settings-daemon.plugins.color');
+            const { w, b } = pill('night-light-symbolic', 'Night Light');
+            const sync = () => b.set_active(st.get_boolean('night-light-enabled'));
+            sync();
+            ctx.connect(b, 'toggled', () => {
+                if (st.get_boolean('night-light-enabled') !== b.get_active()) {
+                    st.set_boolean('night-light-enabled', b.get_active());
+                }
+            });
+            ctx.connect(st, 'changed::night-light-enabled', sync);
+            place(w);
+        }
+    } catch (e) { ctx.logError(e, 'qs: night light toggle'); }
 
     // Do Not Disturb — the notification daemon's shell interface.
     try {
@@ -864,7 +1022,7 @@ function buildToggleGrid(ctx, life) {
   <method name="SetDnd"><arg type="b" direction="in" name="enabled"/></method>
   <signal name="Changed"/>
 </interface></node>`);
-        const { b } = pill('notifications-disabled-symbolic', 'Do Not Disturb');
+        const { w, b } = pill('notifications-disabled-symbolic', 'Do Not Disturb');
         b.set_sensitive(false); // until the daemon answers — a click before the
         // handler exists would flip the visual with nothing behind it
         let applying = false;
@@ -884,55 +1042,108 @@ function buildToggleGrid(ctx, life) {
                     if (!applying) p.SetDndRemote(b.get_active(), () => {});
                 });
             });
-        place(b);
+        place(w);
     } catch (e) { ctx.logError(e, 'qs: dnd toggle'); }
 
-    // Bluetooth power — only when bluetoothctl exists AND a controller answers.
+    // Bluetooth — split pill: toggle = power, chevron = paired devices inline.
     hasExe(ctx, life, 'bluetoothctl', (ok) => {
         if (!ok || !life.alive()) return;
         spawn(ctx, life, ['bluetoothctl', 'show'], (ok2, out) => {
             if (!ok2 || !life.alive() || !out.includes('Controller')) return;
-            const { b } = pill('bluetooth-active-symbolic', 'Bluetooth');
+            const detail = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
+            const { w, b, rev, syncChecked } = pill('bluetooth-active-symbolic', 'Bluetooth', detail);
             let syncing = false;
             const seed = (text) => {
                 syncing = true;
                 b.set_active(/Powered:\s*yes/.test(text));
                 syncing = false;
+                syncChecked?.();
             };
             seed(out);
+            const refreshDevices = () => spawn(ctx, life, ['bluetoothctl', 'devices', 'Paired'], (okD, outD) => {
+                if (!life.alive()) return;
+                for (let c = detail.get_first_child(); c; c = detail.get_first_child()) detail.remove(c);
+                const rows = okD ? outD.trim().split('\n').filter((ln) => ln.startsWith('Device ')) : [];
+                for (const ln of rows) {
+                    const m = ln.match(/^Device (\S+) (.+)$/);
+                    if (!m) continue;
+                    const [, mac, name] = m;
+                    const rowBtn = new Gtk.Button();
+                    rowBtn.add_css_class('flat');
+                    rowBtn.add_css_class('qs-sub-row');
+                    const hb = new Gtk.Box({ spacing: 8 });
+                    hb.append(new Gtk.Image({ icon_name: 'bluetooth-symbolic', pixel_size: 14 }));
+                    hb.append(new Gtk.Label({ label: name, xalign: 0, hexpand: true, ellipsize: 3 }));
+                    rowBtn.set_child(hb);
+                    ctx.connect(rowBtn, 'clicked', () => {
+                        spawn(ctx, life, ['bluetoothctl', 'connect', mac], () => {});
+                    });
+                    detail.append(rowBtn);
+                }
+                if (!rows.length) {
+                    const none = new Gtk.Label({ label: 'No paired devices', xalign: 0 });
+                    none.add_css_class('qs-sub-dim');
+                    detail.append(none);
+                }
+                const settings = new Gtk.Button({ label: 'Bluetooth Settings…' });
+                settings.add_css_class('flat');
+                settings.add_css_class('qs-sub-row');
+                ctx.connect(settings, 'clicked', () => openSettingsPage(ctx, 'bluetooth'));
+                detail.append(settings);
+            });
+            refreshDevices();
             ctx.connect(b, 'toggled', () => {
                 if (!syncing) spawn(ctx, life, ['bluetoothctl', 'power', b.get_active() ? 'on' : 'off'], () => {});
             });
             // External power flips (settings app, another device) go stale
             // otherwise — re-probe every time the panel opens.
-            life.onOpen(() => spawn(ctx, life, ['bluetoothctl', 'show'], (ok3, out3) => {
-                if (ok3 && life.alive()) seed(out3);
-            }));
-            place(b);
+            life.onOpen(() => {
+                spawn(ctx, life, ['bluetoothctl', 'show'], (ok3, out3) => {
+                    if (ok3 && life.alive()) seed(out3);
+                });
+                refreshDevices();
+            });
+            place(w, rev);
         });
     });
 
-    // Power Mode — cycles balanced/power-saver/performance via powerprofilesctl.
+    // Power Mode — split pill: label + CURRENT PROFILE subtitle; the toggle
+    // cycles, the chevron lists the machine's profiles for a direct pick.
     hasExe(ctx, life, 'powerprofilesctl', (ok) => {
         if (!ok || !life.alive()) return;
-        const { b, l } = pill('power-profile-balanced-symbolic', 'Power Mode');
-        // Cycle only through profiles this MACHINE actually offers — a fixed
-        // list strands the toggle on hardware without e.g. `performance`.
-        // Insensitive until discovery answers: a click before then would only
-        // ever cycle 'balanced' and read as broken.
+        const detail = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
+        const { w, b, sub, rev, syncChecked } = pill('power-profile-balanced-symbolic', 'Power Mode', detail);
         b.set_sensitive(false);
         let order = ['balanced'];
+        const rebuildDetail = (current) => {
+            for (let c = detail.get_first_child(); c; c = detail.get_first_child()) detail.remove(c);
+            for (const prof of order) {
+                const rowBtn = new Gtk.Button();
+                rowBtn.add_css_class('flat');
+                rowBtn.add_css_class('qs-sub-row');
+                const hb = new Gtk.Box({ spacing: 8 });
+                hb.append(new Gtk.Label({ label: prof, xalign: 0, hexpand: true }));
+                if (prof === current) hb.append(new Gtk.Image({ icon_name: 'object-select-symbolic', pixel_size: 14 }));
+                rowBtn.set_child(hb);
+                ctx.connect(rowBtn, 'clicked', () => spawn(ctx, life, ['powerprofilesctl', 'set', prof], relabel));
+                detail.append(rowBtn);
+            }
+        };
+        const relabel = () => spawn(ctx, life, ['powerprofilesctl', 'get'], (ok2, out) => {
+            if (!ok2 || !life.alive()) return;
+            const cur = out.trim();
+            sub.set_label(cur.replace('power-saver', 'saver'));
+            sub.set_visible(true);
+            b.set_active(cur !== 'balanced');
+            syncChecked?.();
+            rebuildDetail(cur);
+        });
         spawn(ctx, life, ['powerprofilesctl', 'list'], (okL, outL) => {
             if (!okL || !life.alive()) return;
             const found = [...outL.matchAll(/^[* ]*\s*([a-z-]+):/gm)].map((m) => m[1]);
             if (found.length) order = found;
             b.set_sensitive(true);
-        });
-        const relabel = () => spawn(ctx, life, ['powerprofilesctl', 'get'], (ok2, out) => {
-            if (!ok2 || !life.alive()) return;
-            const cur = out.trim();
-            l.set_label(`Power: ${cur.replace('power-saver', 'saver')}`);
-            b.set_active(cur !== 'balanced');
+            relabel();
         });
         ctx.connect(b, 'clicked', () => {
             spawn(ctx, life, ['powerprofilesctl', 'get'], (ok2, out) => {
@@ -943,10 +1154,32 @@ function buildToggleGrid(ctx, life) {
         });
         relabel();
         life.onOpen(relabel);
-        place(b);
+        place(w, rev);
     });
 
-    return grid;
+    finalize();
+    return col;
+}
+
+// Open the settings app (optionally on a page) — the exact spawn the header's
+// gear button uses: Core display handed via CORE_WAYLAND_DISPLAY, detached
+// via setsid so the popover closing doesn't reap it.
+function openSettingsPage(ctx, page) {
+    const { Gio, GLib } = ctx;
+    try {
+        const root = GLib.getenv('THESHELL_ROOT');
+        const selfDir = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
+        const script = root
+            ? GLib.build_filenamev([root, 'the-settings', 'run-settings.sh'])
+            : GLib.build_filenamev([selfDir, '..', '..', '..', 'the-settings', 'run-settings.sh']);
+        const launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE);
+        const env = GLib.get_environ().filter((v) => !v.startsWith('CORE_WAYLAND_DISPLAY='));
+        env.push(`CORE_WAYLAND_DISPLAY=${GLib.getenv('WAYLAND_DISPLAY') || 'wayland-1'}`);
+        launcher.set_environ(env);
+        launcher.spawnv(page ? ['setsid', script, page] : ['setsid', script]);
+    } catch (e) {
+        ctx.logError(e, 'qs: open settings page');
+    }
 }
 
 export function enable(ctx) {

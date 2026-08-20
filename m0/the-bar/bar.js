@@ -159,8 +159,9 @@ app.connect('activate', () => {
 let _accentProvider = null;
 let _accentApplied = null;
 function applyAccent(config) {
+    const DEFAULT_ACCENT = '#3584e4'; // keep in sync with the-theme/theme.js
     const a = config && config.shell && typeof config.shell.accent === 'string'
-        ? config.shell.accent : null;
+        ? config.shell.accent : DEFAULT_ACCENT;
     const hex = a && /^#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?$/.test(a) ? a : null;
     if (hex === _accentApplied) return;
     const display = Gdk.Display.get_default();
@@ -178,6 +179,8 @@ function applyAccent(config) {
         `.notif-badge { background: ${hex}; }` +
         `.ws-pill .ws-dot.active { background: ${hex}; }` +
         `.quick-settings .qs-pill:checked { background: ${hex}; }` +
+        `.quick-settings .qs-chev.on { background: shade(${hex}, 0.82); }` +
+        `.quick-settings .qs-chev.on:hover { background: shade(${hex}, 0.72); }` +
         `.quick-settings scale highlight { background: ${hex}; }`
     );
     Gtk.StyleContext.add_provider_for_display(display, _accentProvider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
@@ -673,9 +676,18 @@ function installHandleCss() {
             '.theshell-menu calendar .week-number { opacity: 0.45; font-size: 0.8em; font-weight: 700; }' +
             // Quick settings, GNOME-46 language: round icon buttons up top, a
             // grid of capsule toggles (accent-filled while ON), a fat slider.
-            '.quick-settings .qs-round { border-radius: 99px; min-width: 34px; min-height: 34px; padding: 7px; background: alpha(currentColor, 0.1); }' +
+            '.quick-settings .qs-round { border-radius: 99px; min-width: 26px; min-height: 26px; padding: 5px; background: alpha(currentColor, 0.1); }' +
             '.quick-settings .qs-round:hover { background: alpha(currentColor, 0.18); }' +
             '.quick-settings .qs-pill { border-radius: 99px; padding: 10px 14px; background: alpha(currentColor, 0.1); }' +
+            // Split pills: [toggle | chevron] sharing one capsule silhouette,
+            // with an inline detail panel under the row while expanded.
+            '.quick-settings .qs-split .qs-split-main { border-radius: 99px 0 0 99px; }' +
+            '.quick-settings .qs-chev { border-radius: 0 99px 99px 0; min-width: 18px; padding: 10px 9px; background: alpha(currentColor, 0.16); margin-left: 1px; }' +
+            '.quick-settings .qs-chev:hover { background: alpha(currentColor, 0.24); }' +
+            '.quick-settings .qs-sub { background: alpha(currentColor, 0.06); border-radius: 12px; padding: 6px; margin-top: 2px; }' +
+            '.quick-settings .qs-sub-row { border-radius: 8px; padding: 6px 8px; }' +
+            '.quick-settings .qs-subtitle { font-size: 0.8em; opacity: 0.7; }' +
+            '.quick-settings .qs-sub-dim { opacity: 0.6; padding: 4px 8px; }' +
             '.quick-settings .qs-pill:hover { background: alpha(currentColor, 0.16); }' +
             '.quick-settings .qs-pill:checked { background: #3584e4; color: #ffffff; }' +
             '.quick-settings .qs-pill:checked:hover { background: #4a90e8; }' +
