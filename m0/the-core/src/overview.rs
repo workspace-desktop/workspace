@@ -1278,7 +1278,9 @@ where
     //     was invisible until you typed). Shows the live query, or a dimmed
     //     placeholder when empty. Fades with the overview so it never lingers
     //     through the exit zoom.
-    if t > 0.35 {
+    // In the APP_GRID stage the grid CLIENT owns a REAL search field in the
+    // same spot — the Core's pill would be a non-functional double under it.
+    if t > 0.35 && !state.overview.app_grid && !state.overview.exit_from_grid {
         let pill_w = SEARCH_PILL_W.min((full.w - 2 * MARGIN).max(1));
         let px = (full.w - pill_w) / 2;
         // The field owns the TOP band (GNOME order): above the workspace strip.
