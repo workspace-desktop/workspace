@@ -540,18 +540,27 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
             margin_start: 6,
             margin_end: 6,
         });
-        const add = (label, item) => {
-            const b = new Gtk.Button({ label });
-            b.connect('clicked', () => {
-                pop.popdown();
-                // Position + sequence read together, at pick time, so they can't diverge.
-                const at = insertPosOf(btn, slot);
-                apply(insertAt(currentItems(), host.slotSequence(slot), slot, at, item));
-            });
+        const add = (label, item, onBar = false) => {
+            const b = new Gtk.Button({ label: onBar ? `${label}  ✓` : label });
+            if (onBar) {
+                // Listed but inert: hiding already-mounted extensions made the menu
+                // look arbitrarily different per bar (an auto-mount bar has most of
+                // the catalog mounted; a preset bar almost none — user report).
+                // Showing everything with a check makes the asymmetry legible.
+                b.set_sensitive(false);
+                b.set_tooltip_text('Already on this bar');
+            } else {
+                b.connect('clicked', () => {
+                    pop.popdown();
+                    // Position + sequence read together, at pick time, so they can't diverge.
+                    const at = insertPosOf(btn, slot);
+                    apply(insertAt(currentItems(), host.slotSequence(slot), slot, at, item));
+                });
+            }
             list.append(b);
         };
-        for (const e of host.listExtensions().filter((x) => !x.enabled)) {
-            add(e.name, { type: 'extension', uuid: e.uuid });
+        for (const e of host.listExtensions()) {
+            add(e.name, { type: 'extension', uuid: e.uuid }, !!e.enabled);
         }
         add('Spacer', { type: 'spacer', grow: true, size: 32 });
         pop.set_child(list);
