@@ -36,6 +36,15 @@ done
 # The systemd path launches components with THESHELL_ROOT at the install prefix.
 cp -f "$HERE/RUNNING-AS-A-SESSION.md" "$DATA_DIR/" 2>/dev/null || true
 
+# Settings as a REAL app: a desktop entry so it shows in the app grid/launcher
+# (users can lose both the quick-settings gear and the bar menu; the app list
+# must always have it). Exec resolved to the installed payload.
+APPS_DIR="$HOME/.local/share/applications"
+mkdir -p "$APPS_DIR"
+sed "s|^Exec=.*|Exec=$PREFIX/the-settings/run-settings.sh|" \
+    "$HERE/the-settings/org.theshell.Settings.desktop" > "$APPS_DIR/org.theshell.Settings.desktop"
+update-desktop-database "$APPS_DIR" 2>/dev/null || true
+
 echo "==> Installing systemd user units to $UNIT_DIR"
 for u in workspace-wayland.socket workspace-compositor.service \
          workspace-bar.service workspace-wallpaper.service \

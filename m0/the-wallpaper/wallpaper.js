@@ -23,6 +23,7 @@ import cairo from 'cairo';
 import system from 'system';
 
 import { attachDesktopMenu } from './desktop-menu.js';
+import { enterEditMode, resumeEditModeIfActive } from './edit-mode.js';
 import { attachDesktopIcons, closeDesktopPopovers } from './desktop-icons.js';
 
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
@@ -358,7 +359,12 @@ function makeContent(wp, theme, mode, connector, ws) {
 function installFallbackCss() {
     const css = new Gtk.CssProvider();
     css.load_from_data(
-        '.wp-dark { background-color: #1b1d22; } .wp-light { background-color: #d7dade; }',
+        '.wp-dark { background-color: #1b1d22; } .wp-light { background-color: #d7dade; }' +
+        // The edit-mode HUD: a floating dark card matching the shell's menus.
+        '.theshell-edit-hud { background: rgba(28, 28, 32, 0.96); color: #eceaf0;' +
+        ' border-radius: 16px; border: 1px solid rgba(255, 255, 255, 0.08); }' +
+        '.theshell-edit-hud .heading { font-weight: 700; }' +
+        '.theshell-edit-hud button { border-radius: 10px; }',
         -1
     );
     const display = Gdk.Display.get_default();
@@ -651,8 +657,11 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary) {
     // Pass the settings path only if it exists, so a missing settings.js greys the item out
     // instead of offering a click that silently fails.
     const settings = GLib.file_test(SETTINGS_PATH, GLib.FileTest.EXISTS) ? SETTINGS_PATH : null;
-    attachDesktopMenu(overlay, settings, appendBar);
+    attachDesktopMenu(overlay, settings, appendBar, () => enterEditMode(win.get_application?.() ?? null));
     win.present();
+    // A wallpaper restart mid-edit (flag on tmpfs) must bring the HUD back, or
+    // the session is stranded in edit mode with no way out.
+    resumeEditModeIfActive(win.get_application?.() ?? null);
     _windows.push({ win, applyWorkspace });
 }
 

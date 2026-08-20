@@ -133,6 +133,8 @@ app.connect('activate', () => {
         default_height: defH,
     });
     win.add_css_class('theshell-settings');
+    // Themed cog everywhere the window surfaces (alt-tab, docks, previews).
+    try { win.set_icon_name('preferences-system'); } catch (e) { /* theme-less env */ }
     // DETERMINISTIC window controls: the default titlebar takes its button set
     // from gtk-decoration-layout, which comes from whatever environment the app
     // happens to run in (host portal when nested, nothing on a bare TTY) — the

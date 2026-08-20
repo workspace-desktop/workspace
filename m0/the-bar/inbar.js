@@ -142,6 +142,20 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         }
         return _tm;
     }
+    // EDIT MODE: layout-editing chrome (add/move/remove/edit-bar) only shows while
+    // the session-wide edit flag exists ($XDG_RUNTIME_DIR/theshell/edit-mode, owned
+    // by the wallpaper's Enter Edit Mode flow). Checked per menu-open — menus are
+    // rebuilt on every right-click, so no watcher is needed.
+    const inEditMode = () => GLib.file_test(
+        GLib.build_filenamev([GLib.get_user_runtime_dir(), 'theshell', 'edit-mode']),
+        GLib.FileTest.EXISTS);
+
+    function terminalArgv() {
+        const has = (bin) => GLib.find_program_in_path(bin) !== null;
+        const term = ['ptyxis', 'kgx', 'gnome-terminal', 'foot', 'konsole', 'alacritty', 'xterm'].find(has);
+        return term ? [term] : null;
+    }
+
     function appendSystemEntries(list, close) {
         list.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL }));
         const spawnDetached = (argv) => {
@@ -152,6 +166,15 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
                 logError(e, 'bar: system menu spawn failed');
             }
         };
+        const term = terminalArgv();
+        if (term) {
+            const termBtn = new Gtk.Button({ label: 'New Terminal' });
+            termBtn.connect('clicked', () => {
+                close();
+                spawnDetached(term);
+            });
+            list.append(termBtn);
+        }
         const settingsBtn = new Gtk.Button({ label: 'Workspace Settings…' });
         settingsBtn.connect('clicked', () => {
             close();
@@ -211,7 +234,7 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         // right-click — so every item menu carries the entry. Skipped while the editor
         // is ALREADY open (it would be a silent no-op; the menu is rebuilt per open, so
         // this reflects the state at right-click time).
-        if (!editor.isOpen()) {
+        if (!editor.isOpen() && inEditMode()) {
             outer.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL }));
             const edit = new Gtk.Button({ label: 'Edit bar…' });
             edit.connect('clicked', () => {
@@ -274,6 +297,14 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
             box.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL }));
         }
 
+        // Placement chrome (slot / nudge / add / remove) is EDIT-MODE ONLY: the
+        // everyday item menu is the extension's own actions + system entries
+        // (user feedback — the full editing surface on every right-click felt
+        // bloated).
+        if (!inEditMode()) {
+            appendSystemEntries(box, close);
+            return true;
+        }
         box.append(
             makeChoiceRow([['Start', 'start'], ['Center', 'center'], ['End', 'end']], e.currentSlot, (slot) => {
                 const cat = host.listExtensions();
@@ -336,6 +367,12 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
     // content re-renders IN PLACE on a grow/fixed switch, so the size steppers appear the
     // moment Fixed is chosen — no close-and-reopen dance.
     function buildSpacerMenu(box, close, hit, x, y) {
+        // Spacers are layout furniture — outside edit mode a right-click on one
+        // behaves like the bar background (system entries only).
+        if (!inEditMode()) {
+            appendSystemEntries(box, close);
+            return true;
+        }
         const nthSpacer = (items) => items.filter((it) => it && it.type === 'spacer')[hit.spacerIndex];
         if (!nthSpacer(currentItems())) return false;
 
@@ -428,8 +465,25 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
             margin_start: 6,
             margin_end: 6,
         });
+        // EDIT MODE OFF → a lean desktop-style menu (terminal / task manager /
+        // settings), not layout furniture: the add-picker and Edit bar… only
+        // exist while the layout is explicitly being edited (user feedback —
+        // the always-on picker made every right-click feel like a config UI).
+        if (!inEditMode()) {
+            appendSystemEntries(list, () => pop.popdown());
+            pop.set_child(list);
+            pop.popup();
+            return;
+        }
         list.append(makeTitle('Add here'));
-        const add = (label, item) => {
+        const add = (label, item, onBar = false) => {
+            if (onBar) {
+                const mounted = new Gtk.Button({ label: `${label}  ✓` });
+                mounted.set_sensitive(false);
+                mounted.set_tooltip_text('Already on this bar');
+                list.append(mounted);
+                return;
+            }
             const b = new Gtk.Button({ label });
             b.connect('clicked', () => {
                 // Re-resolve at click time — the menu can outlive external edits. An
@@ -449,8 +503,8 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
             });
             list.append(b);
         };
-        for (const e of host.listExtensions().filter((c) => !c.enabled)) {
-            add(e.name, { type: 'extension', uuid: e.uuid });
+        for (const e of host.listExtensions()) {
+            add(e.name, { type: 'extension', uuid: e.uuid }, !!e.enabled);
         }
         add('Spacer', { type: 'spacer', grow: true, size: 32 });
         list.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL }));

@@ -34,6 +34,13 @@ sudo install -Dm644 "$M0/the-portal/theshell.portal" \
 sudo install -Dm644 "$M0/the-portal/workspace-portals.conf" \
     /usr/share/xdg-desktop-portal/workspace-portals.conf
 
+# Settings as a REAL app in the app grid/launcher (Exec points at the checkout).
+APPS_DIR="$HOME/.local/share/applications"
+mkdir -p "$APPS_DIR"
+sed "s|^Exec=.*|Exec=$M0/the-settings/run-settings.sh|" \
+    "$M0/the-settings/org.theshell.Settings.desktop" > "$APPS_DIR/org.theshell.Settings.desktop"
+update-desktop-database "$APPS_DIR" 2>/dev/null || true
+
 echo "Installed: /usr/local/bin/theshell-session (THESHELL_HOME=$M0)"
 echo "Installed: /usr/share/wayland-sessions/theshell.desktop"
 echo "Installed: portal backend + workspace-portals.conf"
