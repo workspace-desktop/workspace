@@ -774,6 +774,13 @@ impl WlrLayerShellHandler for TheCore {
             return;
         };
         tracing::info!(%namespace, ?_layer, "mapping layer surface");
+        // The screenshot tool owns the screen when it maps: leave the overview so
+        // its keybindings (Esc-leaves, type-to-search) can't sit behind the tool
+        // eating input — the first Esc closed the hidden overview instead of the
+        // tool (user report).
+        if namespace == "theshell-shot" && self.overview.showing {
+            self.set_overview(false, true);
+        }
         // A remap on the same wl_surface (a fresh role after an earlier destroy)
         // is live again — stop legalizing its commits.
         self.dead_layer_surfaces.remove(&surface.wl_surface().id());

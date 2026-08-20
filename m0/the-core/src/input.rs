@@ -50,7 +50,14 @@ impl TheCore {
                         // the plain picker captures here. Modifier chords (Super+X,
                         // Ctrl/Alt+key) fall through to the bindings below — only
                         // unmodified text / edit keys are search input.
-                        if state.overview_showing() && !state.overview.app_grid {
+                        // A keyboard-interactive LAYER (launcher, screenshot tool)
+                        // holds keyboard focus: its keys are ITS keys — the overview
+                        // capture below must not intercept them (belt-and-braces on
+                        // top of closing the overview when the shot maps).
+                        if state.overview_showing()
+                            && !state.overview.app_grid
+                            && state.focused_layer.is_none()
+                        {
                             let sym = keysym.modified_sym().raw();
                             let chord = mods.logo || mods.ctrl || mods.alt;
                             // Esc while the picker owns the screen: a PRESS with a
@@ -714,7 +721,10 @@ impl TheCore {
                 // wheel notch (±15.0 accumulated — trackpads add up too); no
                 // wrap-around, matching GNOME. The APP_GRID stage cedes input to
                 // the grid client (it pages itself), so only the picker captures.
-                if self.overview_showing() && !self.overview.app_grid {
+                if self.overview_showing()
+                    && !self.overview.app_grid
+                    && self.focused_layer.is_none()
+                {
                     let amount = if vertical_amount != 0.0 {
                         vertical_amount
                     } else {
