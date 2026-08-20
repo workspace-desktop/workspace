@@ -22,8 +22,8 @@ set +m
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # Locate the built binary. Honor an explicit override, then CARGO_TARGET_DIR (set when
 # building a host-mounted shared folder into a VM-local target dir; see vm-bootstrap.sh),
-# else the in-tree default. `cargo build` below already respects CARGO_TARGET_DIR.
-CORE_BIN="${THESHELL_CORE_BIN:-${CARGO_TARGET_DIR:-$HERE/the-core/target}/debug/the-core}"
+# else the in-tree default. `cargo build --release` below already respects CARGO_TARGET_DIR.
+CORE_BIN="${THESHELL_CORE_BIN:-${CARGO_TARGET_DIR:-$HERE/the-core/target}/release/the-core}"
 
 # A component that dies within MIN_UPTIME seconds counts as a "fast crash"; after
 # MAX_FAST_CRASHES consecutive fast crashes we stop respawning it (no 1Hz spin loop).
@@ -35,7 +35,7 @@ BACKOFF_CAP=16
 # don't rebuild. A login session may have no toolchain in PATH: then we require a
 # pre-built binary instead of failing.
 if command -v cargo >/dev/null 2>&1; then
-    ( cd "$HERE/the-core" && cargo build ) || { echo "[supervisor] build failed"; exit 1; }
+    ( cd "$HERE/the-core" && cargo build --release ) || { echo "[supervisor] build failed"; exit 1; }
 else
     echo "[supervisor] cargo not in PATH; using the pre-built binary"
 fi
@@ -43,8 +43,8 @@ fi
     # Fall back to the VM-bootstrap target dir: vm-bootstrap.sh builds into
     # ~/.cache/workspace-target so a host-shared repo isn't clobbered, but its
     # CARGO_TARGET_DIR doesn't survive into a later login session's environment.
-    if [ -x "${HOME:-/root}/.cache/workspace-target/debug/the-core" ]; then
-        CORE_BIN="$HOME/.cache/workspace-target/debug/the-core"
+    if [ -x "${HOME:-/root}/.cache/workspace-target/release/the-core" ]; then
+        CORE_BIN="$HOME/.cache/workspace-target/release/the-core"
     fi
 }
 [ -x "$CORE_BIN" ] || { echo "[supervisor] missing/!executable: $CORE_BIN"; exit 1; }
