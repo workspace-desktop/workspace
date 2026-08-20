@@ -191,11 +191,17 @@ export function scanAppImages(apps) {
                         null
                     );
                     GLib.spawn_check_exit_status(status);
+                    // APP SURVIVAL: same app.slice wrap as the .desktop path — without
+                    // it an AppImage stays a descendant of this launcher inside the
+                    // compositor's cgroup and dies with a compositor crash/restart
+                    // (Greptile on PR #160). Under systemd-run the returned pid is
+                    // systemd-run itself (it waits for the scope); reap() still
+                    // applies — it exits with the app and must not linger as a zombie.
                     const [, pid] = GLib.spawn_async(
                         null,
-                        [path],
+                        appSliceArgv([path]),
                         childEnv(),
-                        GLib.SpawnFlags.DO_NOT_REAP_CHILD,
+                        GLib.SpawnFlags.DO_NOT_REAP_CHILD | GLib.SpawnFlags.SEARCH_PATH,
                         null
                     );
                     reap(pid); // no zombies in a resident process

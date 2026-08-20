@@ -74,13 +74,20 @@ fn locale_keys() -> Vec<String> {
     keys
 }
 
-/// Whether `p` is a regular file with an execute bit set for anyone — TryExec's
-/// "is it launchable" check (a directory or non-executable file is not).
+/// Whether `p` is a regular file WE can execute — TryExec's "is it launchable"
+/// check. Uses access(2) (X_OK), which evaluates owner/group/other bits against
+/// the CURRENT identity — a mode-&-0o111 test would accept a file executable
+/// only by some other owner/group and then fail at spawn time (bot review).
 fn is_executable_file(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-        .unwrap_or(false)
+    use std::os::unix::ffi::OsStrExt;
+    if !std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false) {
+        return false;
+    }
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
+        return false; // interior NUL — not a real path
+    };
+    // SAFETY: plain libc call on an owned, NUL-terminated path buffer.
+    unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 }
 }
 
 /// Parse the `[Desktop Entry]` section of one file. Returns `None` for anything
@@ -182,20 +189,39 @@ fn parse_entry(path: &Path, locales: &[String]) -> Option<AppEntry> {
 
 /// Recursively collect `.desktop` files under `dir`, deriving the desktop-id
 /// from the path relative to the applications ROOT (subdirs joined with `-`).
+///
+/// `visited` holds the (dev, inode) of every directory already entered, so a
+/// symlinked directory CYCLE inside an applications dir terminates instead of
+/// descending forever / blowing the stack (bot review). `depth` is a belt-and-
+/// braces bound for pathological non-cycle nesting.
 fn collect_desktop_entries(
     root: &Path,
     dir: &Path,
     locales: &[String],
     seen: &mut std::collections::HashSet<String>,
+    visited: &mut std::collections::HashSet<(u64, u64)>,
+    depth: u32,
     out: &mut Vec<(String, AppEntry)>,
 ) {
+    use std::os::unix::fs::MetadataExt;
+    if depth > 16 {
+        return; // applications dirs are shallow; deeper is hostile or broken
+    }
+    // Identify THIS directory by (device, inode) — the canonical identity even
+    // through symlinks — and refuse to enter it twice.
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return;
+    };
+    if !visited.insert((meta.dev(), meta.ino())) {
+        return; // already walked (symlink cycle or duplicate mount)
+    }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
     for f in rd.flatten() {
         let path = f.path();
         if path.is_dir() {
-            collect_desktop_entries(root, &path, locales, seen, out);
+            collect_desktop_entries(root, &path, locales, seen, visited, depth + 1, out);
             continue;
         }
         if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
@@ -241,10 +267,14 @@ fn all_entries() -> std::sync::Arc<Vec<(String, AppEntry)>> {
     let locales = locale_keys();
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<(String, AppEntry)> = Vec::new();
+    // ONE visited set across all roots: overlapping roots (a symlinked dir
+    // appearing under two XDG data dirs) walk once, and cycles can't ping-pong
+    // between roots either.
+    let mut visited = std::collections::HashSet::new();
     for dir in app_dirs() {
         // Recurse: a .desktop in applications/kde/foo.desktop has desktop-id
         // "kde-foo" (subpath joined with '-'), not just "foo" (spec + bot P1).
-        collect_desktop_entries(&dir, &dir, &locales, &mut seen, &mut out);
+        collect_desktop_entries(&dir, &dir, &locales, &mut seen, &mut visited, 0, &mut out);
     }
     let list = Arc::new(out);
     *guard = Some((Instant::now(), list.clone()));
