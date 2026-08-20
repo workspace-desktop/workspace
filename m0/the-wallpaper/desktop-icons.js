@@ -507,6 +507,9 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
             fixed.remove(child);
             child = next;
         }
+        // The removed tiles are gone — drop their drag hit-test entries too, or
+        // the array grows every rebuild and drag-begin can target stale widgets.
+        dragTiles.length = 0;
         // Positions of files that no longer exist are dropped lazily here so
         // the layout file can't grow forever.
         const entries = listDesktop(dir);
