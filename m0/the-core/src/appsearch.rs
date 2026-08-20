@@ -196,21 +196,19 @@ fn parse_entry(path: &Path, locales: &[String]) -> Option<AppEntry> {
 /// the same physical directory reached via different non-cyclic routes (e.g.
 /// symlinked under two applications roots) is still walked per root — desktop-ids
 /// are root-relative, so a global dedup would silently drop the later root's
-/// canonical ids (bot review round 2). `depth` is a belt-and-braces bound for
-/// pathological non-cycle nesting.
+/// canonical ids (bot review round 2). No depth cap: it would silently drop
+/// valid entries nested past the cutoff — cycles terminate via the chain, and
+/// non-cyclic depth is bounded by PATH_MAX (deeper read_dir/metadata calls fail
+/// with ENAMETOOLONG), so the recursion cannot grow without limit.
 fn collect_desktop_entries(
     root: &Path,
     dir: &Path,
     locales: &[String],
     seen: &mut std::collections::HashSet<String>,
     visited: &mut std::collections::HashSet<(u64, u64)>,
-    depth: u32,
     out: &mut Vec<(String, AppEntry)>,
 ) {
     use std::os::unix::fs::MetadataExt;
-    if depth > 16 {
-        return; // applications dirs are shallow; deeper is hostile or broken
-    }
     // Identify THIS directory by (device, inode) — the canonical identity even
     // through symlinks — and refuse to re-enter one still on the current chain.
     let Ok(meta) = std::fs::metadata(dir) else {
@@ -224,7 +222,7 @@ fn collect_desktop_entries(
         for f in rd.flatten() {
             let path = f.path();
             if path.is_dir() {
-                collect_desktop_entries(root, &path, locales, seen, visited, depth + 1, out);
+                collect_desktop_entries(root, &path, locales, seen, visited, out);
                 continue;
             }
             collect_desktop_file(root, &path, locales, seen, out);
@@ -290,7 +288,7 @@ fn all_entries() -> std::sync::Arc<Vec<(String, AppEntry)>> {
     for dir in app_dirs() {
         // Recurse: a .desktop in applications/kde/foo.desktop has desktop-id
         // "kde-foo" (subpath joined with '-'), not just "foo" (spec + bot P1).
-        collect_desktop_entries(&dir, &dir, &locales, &mut seen, &mut visited, 0, &mut out);
+        collect_desktop_entries(&dir, &dir, &locales, &mut seen, &mut visited, &mut out);
     }
     let list = Arc::new(out);
     *guard = Some((Instant::now(), list.clone()));
