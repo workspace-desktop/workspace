@@ -781,10 +781,22 @@ impl WlrLayerShellHandler for TheCore {
         // assembling: fade the boot splash out under it.
         self.dismiss_boot_splash();
         let mut map = layer_map_for_output(&output);
-        if let Err(err) = map.map_layer(&LayerSurface::new(surface, namespace)) {
-            tracing::warn!(?err, "failed to map layer surface");
-        }
+        let mapped = match map.map_layer(&LayerSurface::new(surface, namespace.clone())) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(?err, "failed to map layer surface");
+                false
+            }
+        };
         drop(map);
+        // The screenshot tool owns the screen ONCE IT ACTUALLY MAPPED: leave the
+        // overview so its keybindings (Esc-leaves, type-to-search) can't sit
+        // behind the tool eating input — the first Esc closed the hidden
+        // overview instead of the tool (user report). Ordered AFTER the map so a
+        // failed map doesn't close the overview for nothing (bot review).
+        if mapped && namespace == "theshell-shot" && self.overview.showing {
+            self.set_overview(false, true);
+        }
         // Now that the layer is IN the map, it can receive its output's
         // preferred fractional scale.
         self.update_preferred_scales();

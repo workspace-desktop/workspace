@@ -1,7 +1,7 @@
 # Writing a bar extension
 
-The bar (`the-bar`) is a thin host. Every item on it — clock, workspace switcher,
-settings gear — is a **disk-loaded, hot-reloadable extension**. Drop one in a directory
+The bar (`the-bar`) is a thin host. Every item on it is a **disk-loaded,
+hot-reloadable extension**: clock, workspace switcher, settings gear. Drop one in a directory
 and it appears live; edit it and it reloads with no bar restart.
 
 ## Where extensions live
@@ -27,7 +27,7 @@ my-thing@you/
 ### `metadata.json`
 
 Read and validated **before any of your code runs** (the security / forward-compat
-gate). Unknown or incompatible manifests are skipped with a log — never a crash.
+gate). Unknown or incompatible manifests are skipped with a log, never a crash.
 
 ```json
 {
@@ -45,8 +45,8 @@ gate). Unknown or incompatible manifests are skipped with a log — never a cras
 
 An ES module. Required: `enable(ctx)`. Optional: `disable()`, `load(ctx)`, `unload()`.
 
-The manifest may set `"auto-mount": false`: the extension then mounts only where a
-bar's `items[]` explicitly places it (the dock pair does this — running-apps icons
+The manifest may set `"auto-mount": false`. The extension then mounts only where a
+bar's `items[]` explicitly places it (the dock pair does this; running-apps icons
 belong on a purpose-built dock, not every bar).
 
 ```js
@@ -63,15 +63,15 @@ into the slot from your manifest.
 
 The `{ widget, ... }` return shape carries optional capabilities. Today:
 
-- **`contextMenu(x, y)`** — called when the user right-clicks your bar item; return
+- **`contextMenu(x, y)`**: called when the user right-clicks your bar item; return
   `[{ label, activate }]` entries, shown at the TOP of the item's context menu (above
   the generic move/remove rows and the "Edit bar…" entry). `x`/`y` are the click in
   YOUR widget's coordinates (`-1` when unknown), so a multi-item widget (a taskbar)
-  can offer entries for the exact icon under the cursor. Re-invoked on every open —
-  and again at activation time — so the entries can reflect live state. Throws are
+  can offer entries for the exact icon under the cursor. Re-invoked on every open,
+  and again at activation time, so the entries can reflect live state. Throws are
   contained (a broken provider just yields no extra entries). Both `contextMenu` and
   each entry's `activate` are invoked with their OWN object as `this`, so plain
-  methods work — no arrow functions required.
+  methods work, no arrow functions required.
 
 ```js
 export function enable(ctx) {
@@ -90,32 +90,32 @@ export function enable(ctx) {
 
 Handed fresh to `enable()` on every (re)load:
 
-- **Toolkit:** `ctx.Gtk`, `ctx.Gdk`, `ctx.GLib`, `ctx.Gio`, `ctx.GObject` — no `gi://`
+- **Toolkit:** `ctx.Gtk`, `ctx.Gdk`, `ctx.GLib`, `ctx.Gio`, `ctx.GObject`. No `gi://`
   imports needed in your file.
 - **the-core helpers:** `ctx.currentWorkspace()`, `ctx.activateWorkspace(id)`,
   `ctx.setLayout(mode, wsId?)`, `ctx.onActiveChanged(cb)`. Errors are logged, never
   thrown into you.
 - **Raw proxies (escape hatch):** `ctx.core`, `ctx.workspaces`.
-- **Per-placement settings:** `ctx.settings` — the `items[].settings` blob from the
+- **Per-placement settings:** `ctx.settings`, the `items[].settings` blob from the
   bar config for THIS placement (`{}` when unset), so one extension can render
   differently per bar (the workspace switcher's `{"style": "pager"}`).
-- **Tracked resources** — use these so reload/unload frees everything for you:
+- **Tracked resources.** Use these so reload/unload frees everything for you:
   `ctx.timeoutAdd(ms, cb)`, `ctx.timeoutAddSeconds(s, cb)`, `ctx.connect(obj, sig, cb)`,
   `ctx.subscribeSignal(proxy, name, cb)`, `ctx.onCleanup(fn)`.
 - **Logging:** `ctx.log(...)`, `ctx.logError(e, msg)` (prefixed with your uuid).
-- **Bar geometry:** `ctx.barEdge` — the bar's CURRENT edge (`'top'|'bottom'|'left'|'right'`)
-  and `ctx.barSize` — its configured thickness in px (0 = natural); both live getters that
-  track editor previews too. `ctx.onBarChanged(cb)` — called with `{ edge, size }` whenever
+- **Bar geometry:** `ctx.barEdge`, the bar's CURRENT edge (`'top'|'bottom'|'left'|'right'`),
+  and `ctx.barSize`, its configured thickness in px (0 = natural); both are live getters that
+  track editor previews too. `ctx.onBarChanged(cb)` is called with `{ edge, size }` whenever
   either changes (auto-unsubscribed on teardown); geometry-aware widgets (docks) re-lay
   and re-scale themselves from it.
-- **Theming:** add the `theshell-menu` CSS class to any popover your extension opens —
-  user themes style all shell menus through it (see ../THEMING.md).
-- **Soft integrations:** `ctx.extensionEnabled(uuid)` — whether another extension is mounted
+- **Theming:** add the `theshell-menu` CSS class to any popover your extension opens.
+  User themes style all shell menus through it (see ../THEMING.md).
+- **Soft integrations:** `ctx.extensionEnabled(uuid)`, whether another extension is mounted
   on this bar (the taskbar hides "Pin <app>" when the pinned dock is off).
 - `ctx.uuid`, `ctx.dataDir` (a per-extension state dir).
 
 **Rule:** acquire timers / signal handlers / subscriptions through `ctx`, not directly.
-Anything you make outside `ctx` (e.g. a file watcher) is yours to release — do it in
+Anything you make outside `ctx` (e.g. a file watcher) is yours to release. Do it in
 `disable()` or register it with `ctx.onCleanup(fn)`.
 
 ## Hot reload
@@ -124,11 +124,11 @@ The host watches both roots. Adding a dir loads it; editing `extension.js` /
 `metadata.json` reloads it (the new module is imported and validated **before** the old
 one is torn down, so a syntax error mid-edit keeps the last-good version running);
 removing the dir unloads it. File events are debounced, and a reload tears down all of
-your tracked resources — so e.g. the clock never ends up with two timers.
+your tracked resources, so e.g. the clock never ends up with two timers.
 
 ## Distributing your extension
 
-The extension **directory is the package** — there is nothing to build.
+The extension **directory is the package**. There is nothing to build.
 
 1. **Develop:** Settings → Extensions → *New Extension…* scaffolds a working
    starter into `~/.local/share/theshell/bar/extensions/<uuid>/` and opens it.
@@ -138,19 +138,19 @@ The extension **directory is the package** — there is nothing to build.
    `cd ~/.local/share/theshell/bar/extensions && zip -r my-thing@you.zip my-thing@you`
 3. **Install (your users):** Settings → Extensions → *Install…* (picks a .zip
    or a folder), or simply unzip into the user extensions dir. The bar loads
-   it the moment the directory appears — no restart, no relogin.
-4. **Update:** ship a new zip — installing over the same uuid replaces the old
+   it the moment the directory appears. No restart, no relogin.
+4. **Update:** ship a new zip. Installing over the same uuid replaces the old
    copy and hot-reloads. Bump `version` in metadata.json so users can tell
    copies apart.
 5. **Override a built-in:** ship the same `uuid` as a built-in extension; the
    user copy wins (delete it to get the built-in back, live).
 
 Compatibility: `api-version` must match the bar's (currently `1`). The bar
-skips — with a log, never a crash — any manifest it doesn't understand, so an
+skips any manifest it doesn't understand, with a log and never a crash, so an
 extension for a future API degrades to "not loaded" on older shells.
 
 Trust: installing an extension is installing code that runs in the bar's
-process, with your session's privileges. Install from sources you trust — the
+process, with your session's privileges. Install from sources you trust, the
 same rule as GNOME extensions and Plasma widgets.
 
 ## Honest limits
@@ -158,5 +158,5 @@ same rule as GNOME extensions and Plasma widgets.
 Extensions run **in-process**; GJS has no sandbox. The host guards every `ctx` callback
 against *throws*, and only loads from the trusted roots (owned by you, not
 world-writable). But a synchronous infinite loop or a native abort in your code **will
-freeze or kill the bar** — `try/catch` can't interrupt a sync spin. Use async/idle
+freeze or kill the bar**. `try/catch` can't interrupt a sync spin. Use async/idle
 patterns. True isolation needs out-of-process applets (a future direction).

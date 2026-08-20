@@ -19,6 +19,7 @@
 // resident instance.
 
 import Gtk from 'gi://Gtk?version=4.0';
+import GdkPixbuf from 'gi://GdkPixbuf';
 import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
@@ -59,24 +60,55 @@ function initControl() {
         return false;
     }
 }
+// Tear down the control channel after a fault. The fd is inherited from the Core
+// (single fd, not reconnectable), so the streams are simply closed and nulled;
+// the next capture then reports "no control channel" and hides cleanly instead
+// of reading a stale, desynced reply off a reused stream.
+function poisonControl() {
+    try { controlConn?.close(null); } catch (e) { /* already gone */ }
+    controlConn = null;
+    controlOut = null;
+    controlIn = null;
+}
+
 // One request → one reply. Captures are strictly sequential (user acts, waits), so a
 // single outstanding request is fine. cb(path, null) on OK, cb(null, message) on error.
 function controlRequest(line, cb) {
     if (!controlOut) return cb(null, 'no control channel');
+    // Fire the callback EXACTLY ONCE, and cap the wait: without a deadline, a
+    // Core that never replies (wedged serve thread, dropped reply) leaves the
+    // capture caller's `hide()` unreached, so the invisible fullscreen ghost
+    // overlay keeps blocking ALL input with no recovery (resilience audit).
+    let done = false;
+    const cancel = new Gio.Cancellable();
+    let timeoutId = 0;
+    const finish = (path, err) => {
+        if (done) return;
+        done = true;
+        if (timeoutId) { GLib.source_remove(timeoutId); timeoutId = 0; }
+        cb(path, err);
+    };
+    timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 10, () => {
+        timeoutId = 0;
+        cancel.cancel();
+        poisonControl(); // prevent a late reply from desyncing the next request
+        finish(null, 'control request timed out');
+        return GLib.SOURCE_REMOVE;
+    });
     try {
         controlOut.write_all(new TextEncoder().encode(`${line}\n`), null);
-        controlIn.read_line_async(GLib.PRIORITY_DEFAULT, null, (stream, res) => {
+        controlIn.read_line_async(GLib.PRIORITY_DEFAULT, cancel, (stream, res) => {
             try {
                 const [reply] = stream.read_line_finish_utf8(res);
-                if (reply === null) return cb(null, 'control channel closed');
-                if (reply.startsWith('OK ')) return cb(reply.slice(3), null);
-                return cb(null, reply.startsWith('ERR ') ? reply.slice(4) : reply);
+                if (reply === null) return finish(null, 'control channel closed');
+                if (reply.startsWith('OK ')) return finish(reply.slice(3), null);
+                return finish(null, reply.startsWith('ERR ') ? reply.slice(4) : reply);
             } catch (e) {
-                cb(null, e.message);
+                finish(null, e.message);
             }
         });
     } catch (e) {
-        cb(null, e.message);
+        finish(null, e.message);
     }
 }
 
@@ -102,6 +134,125 @@ let activeWs = 0; // only active-workspace windows are on screen to capture
 let workspaces = null;
 let refreshUi = () => {};
 
+// FREEZE-AT-OPEN: the moment the tool opens, a full capture is taken while the
+// overlay is still transparent, then displayed as the overlay's background — the
+// screen the user reacted to is the screen they shoot, even if reality moves on
+// (user report: "freeze immediately so you don't miss something"). Screen and
+// region captures serve from the frozen frame; window capture stays live (it
+// re-renders the chosen window on demand).
+let freezePath = null;
+let freezePicture = null; // set once the widget tree exists
+let freezeGen = 0; // bumps every show/hide — a reply from an older opening is stale
+
+function discardFreeze() {
+    if (freezePath) {
+        try {
+            Gio.File.new_for_path(freezePath).delete(null);
+        } catch (e) { /* already collected/moved */ }
+        freezePath = null;
+    }
+    if (freezePicture) freezePicture.set_visible(false);
+}
+
+function armFreeze() {
+    discardFreeze();
+    if (!controlOut) {
+        win.set_opacity(1); // no channel — show the live/dimmed UI as before
+        return;
+    }
+    // Generation guard: a close+reopen before this reply lands must not let the
+    // OLD opening's frame (or its file poll) install itself into the new one —
+    // the control stream is strictly one-request-at-a-time, so a stale callback
+    // could also consume the new opening's reply (Sol review).
+    const gen = ++freezeGen;
+    const name = `freeze-${GLib.get_monotonic_time()}`;
+    // Reply watchdog: if the Core never answers (channel open but wedged), the
+    // overlay must not sit mapped-but-invisible forever — show the live UI
+    // (bot review). Gen-guarded so it can't fire into a later opening.
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
+        if (gen === freezeGen && visible && !freezePath) win.set_opacity(1);
+        return GLib.SOURCE_REMOVE;
+    });
+    const dropFile = (p) => {
+        try {
+            Gio.File.new_for_path(p).delete(null);
+        } catch (e) { /* not there yet / already gone */ }
+    };
+    controlRequest(`FULL ${name}`, (path, err) => {
+        if (gen !== freezeGen) {
+            // A newer opening owns the stream; this opening's capture file must
+            // not linger in the private dir (bot review).
+            if (!err && path) dropFile(path);
+            return;
+        }
+        if (err) {
+            if (visible) win.set_opacity(1);
+            return;
+        }
+        let tries = 0;
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+            if (gen !== freezeGen || !visible) {
+                dropFile(path); // canceled opening: reap the orphan capture
+                return GLib.SOURCE_REMOVE;
+            }
+            if (GLib.file_test(path, GLib.FileTest.EXISTS)) {
+                freezePath = path;
+                try {
+                    freezePicture?.set_filename(path);
+                    freezePicture?.set_visible(true);
+                } catch (e) {
+                    logError(e, 'the-shot: could not display the frozen frame');
+                }
+                win.set_opacity(1);
+                return GLib.SOURCE_REMOVE;
+            }
+            if (++tries > 20) {
+                win.set_opacity(1); // freeze never landed — degrade to the live UI
+                return GLib.SOURCE_REMOVE;
+            }
+            return GLib.SOURCE_CONTINUE;
+        });
+    });
+}
+
+// A region capture cropped CLIENT-SIDE from the frozen frame (physical-pixel
+// exact: scale window-logical coords by the capture's actual dimensions).
+function captureRegionFromFreeze(r) {
+    try {
+        const pb = GdkPixbuf.Pixbuf.new_from_file(freezePath);
+        const lw = Math.max(1, win.get_width());
+        const lh = Math.max(1, win.get_height());
+        const sx = pb.get_width() / lw;
+        const sy = pb.get_height() / lh;
+        let x = Math.round(r.x * sx);
+        let y = Math.round(r.y * sy);
+        let w = Math.max(1, Math.round(r.w * sx));
+        let h = Math.max(1, Math.round(r.h * sy));
+        x = Math.min(Math.max(0, x), pb.get_width() - 1);
+        y = Math.min(Math.max(0, y), pb.get_height() - 1);
+        w = Math.min(w, pb.get_width() - x);
+        h = Math.min(h, pb.get_height() - y);
+        const sub = pb.new_subpixbuf(x, y, w, h);
+        const out = GLib.build_filenamev([
+            GLib.path_get_dirname(freezePath),
+            `area-${GLib.get_monotonic_time()}.png`,
+        ]);
+        sub.savev(out, 'png', [], []);
+        // The crop is saved — the big full-frame source must not leak in the
+        // private dir (one per region shot adds up; Sol review).
+        try {
+            Gio.File.new_for_path(freezePath).delete(null);
+        } catch (e) { /* already gone */ }
+        freezePath = null;
+        ghost();
+        collect(out);
+        return true;
+    } catch (e) {
+        logError(e, 'the-shot: frozen-region crop failed; falling back to live capture');
+        return false;
+    }
+}
+
 function show() {
     if (!win) return;
     region = null;
@@ -112,14 +263,19 @@ function show() {
     }
     refreshWindows(() => refreshUi());
     visible = true;
-    win.set_opacity(1);
+    // Present TRANSPARENT first: the freeze capture renders while our surface is
+    // a no-op buffer, so the tool never photobombs its own frozen frame.
+    win.set_opacity(0);
     win.set_sensitive(true);
     win.set_visible(true);
     win.present();
+    armFreeze();
 }
 function hide() {
     if (!win) return;
     visible = false;
+    freezeGen += 1; // invalidate any in-flight freeze reply/poll
+    discardFreeze();
     win.set_visible(false);
     win.set_opacity(1);
     win.set_sensitive(true);
@@ -298,6 +454,19 @@ app.connect('activate', () => {
         .shot-pill button:checked, .shot-pill button.suggested-action { background: #3584e4; color: #ffffff; }
         .shot-pill button.suggested-action:hover { background: #4a90e8; }
         .shot-pill button:disabled { background: alpha(#eceaf0, 0.04); color: alpha(#eceaf0, 0.35); }
+        /* GNOME-style shutter: a plain white circle in a soft ring. */
+        .shot-pill button.shot-shutter { min-width: 40px; min-height: 40px; padding: 0;
+                       background: #ffffff; border-radius: 99px;
+                       box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.30); margin: 2px 10px; }
+        .shot-pill button.shot-shutter:hover { background: #e8e8ea; }
+        .shot-pill button.shot-shutter:disabled { background: alpha(#ffffff, 0.25);
+                       box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.12); }
+        /* Small round icon buttons (close, cursor, record). */
+        .shot-pill button.shot-icon { min-width: 28px; min-height: 28px; padding: 5px;
+                       background: alpha(currentColor, 0.08); }
+        .shot-pill button.shot-icon:hover { background: alpha(currentColor, 0.16); }
+        .shot-pill button.shot-close { background: transparent; padding: 4px; margin: 0; }
+        .shot-pill button.shot-close:hover { background: alpha(currentColor, 0.14); }
         .shot-hint { color: rgba(230, 230, 234, 0.7); font-size: 12px; }
         .shot-region { border: 2px solid rgba(80, 110, 255, 0.95);
                        background: rgba(80, 110, 255, 0.15); }
@@ -312,8 +481,16 @@ app.connect('activate', () => {
     // A Fixed root so the region rectangle can be positioned freely; the pill floats
     // bottom-centre via an overlay.
     const overlay = new Gtk.Overlay();
+    // Base layer: the frozen frame (hidden until armFreeze lands it). COVER keeps
+    // it pixel-aligned with the screen it replaces; input passes through.
+    freezePicture = new Gtk.Picture({
+        visible: false,
+        can_target: false,
+        content_fit: Gtk.ContentFit.COVER,
+    });
     const canvas = new Gtk.Fixed();
-    overlay.set_child(canvas);
+    overlay.set_child(freezePicture);
+    overlay.add_overlay(canvas);
     win.set_child(overlay);
 
     // The visible drag rectangle (region mode).
@@ -333,8 +510,16 @@ app.connect('activate', () => {
     pill.add_css_class('shot-pill');
     overlay.add_overlay(pill);
 
+    const header = new Gtk.CenterBox();
     const modes = new Gtk.Box({ spacing: 6, halign: Gtk.Align.CENTER });
-    pill.append(modes);
+    header.set_center_widget(modes);
+    const closeBtn = new Gtk.Button({ icon_name: 'window-close-symbolic', valign: Gtk.Align.START });
+    closeBtn.add_css_class('shot-close');
+    closeBtn.set_tooltip_text('Close (Esc)');
+    closeBtn.update_property([Gtk.AccessibleProperty.LABEL], ['Close']);
+    closeBtn.connect('clicked', () => hide());
+    header.set_end_widget(closeBtn);
+    pill.append(header);
     const windowRow = new Gtk.Box({ spacing: 6, halign: Gtk.Align.CENTER });
     pill.append(windowRow);
     const hint = new Gtk.Label({ label: '' });
@@ -343,16 +528,26 @@ app.connect('activate', () => {
 
     const actions = new Gtk.Box({ spacing: 8, halign: Gtk.Align.CENTER });
     pill.append(actions);
-    const cursorToggle = new Gtk.ToggleButton({ label: 'Show cursor', sensitive: false });
+    const cursorToggle = new Gtk.ToggleButton({
+        icon_name: 'input-mouse-symbolic',
+        sensitive: false,
+    });
+    cursorToggle.add_css_class('shot-icon');
     cursorToggle.set_tooltip_text(
-        'The nested Core never draws the cursor (the host does) — cursor compositing lands with the TTY backend'
+        'Show the cursor. Arrives with the TTY cursor plane; the nested compositor never draws it'
     );
+    cursorToggle.update_property([Gtk.AccessibleProperty.LABEL], ['Show cursor']);
     actions.append(cursorToggle);
-    const snap = new Gtk.Button({ label: '📷  Capture' });
-    snap.add_css_class('suggested-action');
+    // The GNOME shutter: an unlabeled white circle — the affordance IS the shape.
+    const snap = new Gtk.Button();
+    snap.add_css_class('shot-shutter');
+    snap.set_tooltip_text('Capture (Enter)');
+    snap.update_property([Gtk.AccessibleProperty.LABEL], ['Capture']);
     actions.append(snap);
-    const videoBtn = new Gtk.Button({ label: '🎥  Record', sensitive: false });
+    const videoBtn = new Gtk.Button({ icon_name: 'media-record-symbolic', sensitive: false });
+    videoBtn.add_css_class('shot-icon');
     videoBtn.set_tooltip_text('Recording lands with wlr-screencopy (a real capture stream)');
+    videoBtn.update_property([Gtk.AccessibleProperty.LABEL], ['Record']);
     actions.append(videoBtn);
 
     let pickedWindow = null;
@@ -370,12 +565,16 @@ app.connect('activate', () => {
         // in sync so no uncapturable selection box lingers on screen.
         if (region === null) rubber.set_visible(false);
         for (let c = modes.get_first_child(); c; c = modes.get_first_child()) modes.remove(c);
-        for (const [label, m] of [
-            ['Screen', 'screen'],
-            ['Window', 'window'],
-            ['Region', 'region'],
+        for (const [label, icon, m] of [
+            ['Screen', 'video-display-symbolic', 'screen'],
+            ['Window', 'focus-windows-symbolic', 'window'],
+            ['Region', 'edit-select-all-symbolic', 'region'],
         ]) {
-            const b = new Gtk.Button({ label });
+            const b = new Gtk.Button();
+            const hb = new Gtk.Box({ spacing: 6 });
+            hb.append(new Gtk.Image({ icon_name: icon, pixel_size: 14 }));
+            hb.append(new Gtk.Label({ label }));
+            b.set_child(hb);
             if (mode === m) b.add_css_class('suggested-action');
             b.connect('clicked', () => {
                 mode = m;
@@ -420,9 +619,21 @@ app.connect('activate', () => {
     refreshUi();
 
     snap.connect('clicked', () => {
-        if (mode === 'screen') capture('screen');
-        else if (mode === 'window' && pickedWindow !== null) capture('window', pickedWindow);
-        else if (mode === 'region' && region) capture('region', region);
+        if (mode === 'screen') {
+            // The frozen frame IS the screen capture — collect it directly.
+            if (freezePath) {
+                const p = freezePath;
+                freezePath = null; // collect() moves it; don't double-delete on hide
+                ghost();
+                collect(p);
+            } else {
+                capture('screen');
+            }
+        } else if (mode === 'window' && pickedWindow !== null) {
+            capture('window', pickedWindow);
+        } else if (mode === 'region' && region) {
+            if (!(freezePath && captureRegionFromFreeze(region))) capture('region', region);
+        }
     });
 
     // --- region drag on the dimmed screen ------------------------------------------

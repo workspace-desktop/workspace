@@ -233,11 +233,13 @@ pub struct TheCore {
     pub overview_scroll_accum: f64,
     /// PHYSICAL keys ((device id, keycode) -> press time) whose VT-chord release
     /// is still owed. Exact per-key ownership: another keyboard's identical F key
-    /// can never consume this key's pending state. Entries expire after
-    /// [`VT_PENDING_TTL`] (a release lost to another VT), and a PLAIN re-press of
-    /// the same physical key clears its entry (a clean new pair begins) — so no
-    /// session-lifecycle hook is needed at all.
+    /// can never consume this key's pending state. A PLAIN re-press of the same
+    /// physical key clears its entry (a clean new pair begins); [`VT_PENDING_TTL`]
+    /// is map hygiene only and never gates swallowing.
     pub pending_vt_release: std::collections::HashMap<(String, u32), std::time::Instant>,
+    /// In-flight workspace-switch slide (purely visual; the logical switch is
+    /// instant). `None` when settled. See workspace.rs / overview.rs.
+    pub ws_slide: Option<crate::workspace::WsSlide>,
     /// wl_surfaces whose zwlr_layer_surface role object the client has destroyed.
     /// smithay 0.7.0 resets their cached layer state to size 0×0 / no anchors but
     /// leaves its validating pre-commit hook installed, so the client's perfectly
@@ -667,6 +669,7 @@ impl TheCore {
             hot_corner_inside: false,
             overview_scroll_accum: 0.0,
             pending_vt_release: std::collections::HashMap::new(),
+            ws_slide: None,
             dead_layer_surfaces: std::collections::HashSet::new(),
             focused_layer: None,
             focus_before_layer: None,
@@ -1215,8 +1218,17 @@ impl TheCore {
     /// safe to call on every overview toggle and on a dash's commit.
     pub fn reconcile_dash_layers(&mut self) {
         if self.overview.showing {
-            // Re-map every stashed dash (a dead surface just errors, harmless).
+            // Re-map every stashed dash. Skip any whose OUTPUT is no longer in
+            // the space: layer_map_for_output would lazily CREATE a map on the
+            // dead Output and map the dash into that orphan (invisible + leaks
+            // the Output). Output removal already prunes hidden_dashes, so this
+            // is belt-and-suspenders (resilience F3).
+            let live: std::collections::HashSet<String> =
+                self.space.outputs().map(|o| o.name()).collect();
             for (output, layer) in std::mem::take(&mut self.hidden_dashes) {
+                if !live.contains(&output.name()) {
+                    continue;
+                }
                 let mut map = layer_map_for_output(&output);
                 let _ = map.map_layer(&layer);
             }

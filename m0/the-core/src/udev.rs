@@ -1057,7 +1057,7 @@ fn paint_surface(
     .map(Into::into)
     .collect();
 
-    if state.overview_render_active() {
+    if state.overview_render_active() || { if state.ws_slide.is_some() && !state.ws_slide_anim_active() { state.ws_slide = None; /* ws_slide settled */ } state.ws_slide_anim_active() } {
         // Overview mode: the scene is recomposed (backdrop, the shrunken rounded tile,
         // the workspace strip, the bar on top) — same builder as the winit path. The
         // 1:1 overlays (drop pill, tab chrome) belong to the normal scene and are
@@ -1086,11 +1086,22 @@ fn paint_surface(
                 .into(),
             );
         }
-        elements.extend(
-            crate::overview::overview_elements::<GlesRenderer>(state, renderer, view_output, t)
-                .into_iter()
-                .map(Into::into),
-        );
+        if state.overview_render_active() {
+            elements.extend(
+                crate::overview::overview_elements::<GlesRenderer>(state, renderer, view_output, t)
+                    .into_iter()
+                    .map(Into::into),
+            );
+        } else {
+            // Workspace-switch slide: both workspaces glide over a static
+            // wallpaper (clears state.ws_slide once settled).
+            let _ = t;
+            elements.extend(
+                crate::overview::slide_elements::<GlesRenderer>(state, renderer, view_output)
+                    .into_iter()
+                    .map(Into::into),
+            );
+        }
     } else {
         // The 1:1 scene + the shell chrome on top (drop pill, tab strips + labels,
         // constraint tints) — the shared builder from the winit path. Chrome comes in
@@ -1472,6 +1483,7 @@ fn paint_surface(
     });
     if (overlay_anim_active && state.drag_preview.is_some())
         || state.overview_anim_active()
+        || state.ws_slide_anim_active()
         || state.session_anim_active()
     {
         state.queue_redraw();
@@ -2114,6 +2126,12 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
                 }
             }
             state.space.unmap_output(&surface.output);
+            // A hidden overview dash stashed for this output would otherwise be
+            // revived onto a dead Output on the next overview open (invisible,
+            // and it leaks the Output) — drop it with the output (resilience F3).
+            state
+                .hidden_dashes
+                .retain(|(o, _)| o != &surface.output);
             state
                 .display_handle
                 .remove_global::<TheCore>(surface.global);
@@ -2229,6 +2247,9 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
                 rehome_stranded(&mut state.space, dead_geo, target_geo);
             }
             state_unmap(&mut state.space, &surface.output);
+            state
+                .hidden_dashes
+                .retain(|(o, _)| o != &surface.output);
             state
                 .display_handle
                 .remove_global::<TheCore>(surface.global);

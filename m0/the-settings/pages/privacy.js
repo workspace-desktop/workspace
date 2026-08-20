@@ -9,9 +9,9 @@ function build(_ctx) {
     const { widget, box } = page('Privacy & Security');
 
     box.append(group('How this shell protects you (active now)', [
-        infoRow('Screen capture', 'Consent-gated: apps cannot read the screen — captures go through a private channel only shell UI holds'),
+        infoRow('Screen capture', 'Apps cannot read the screen. Captures go through a private channel that only shell UI holds, and you confirm each one'),
         infoRow('System dialogs', 'Un-spoofable: password prompts are compositor-verified modals no app can imitate'),
-        infoRow('Shell control', 'Privileged bus calls verified by process identity — sandboxed apps cannot move windows or change displays'),
+        infoRow('Shell control', 'The shell verifies privileged bus calls by process identity. Sandboxed apps cannot move windows or change displays'),
     ]));
 
     const lockDelay = Gtk.DropDown.new_from_strings(['1 minute', '5 minutes', '15 minutes', 'Never']);

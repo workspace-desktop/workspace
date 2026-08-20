@@ -30,12 +30,15 @@ use smithay::backend::renderer::element::{
     solid::{SolidColorBuffer, SolidColorRenderElement},
     surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement},
     utils::{CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement},
-    Kind,
+    Element, Id, Kind, RenderElement,
 };
+use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions};
 use smithay::backend::renderer::{ImportAll, ImportMem, Renderer};
 use smithay::desktop::{layer_map_for_output, Window};
 use smithay::output::Output;
-use smithay::utils::{IsAlive, Logical, Point, Rectangle, Size, Transform};
+use smithay::utils::{
+    Buffer as BufferCoords, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, Transform,
+};
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 
 use crate::overlay::ease_out_cubic;
@@ -113,6 +116,89 @@ render_elements! {
     Layer = WaylandSurfaceRenderElement<R>,
     /// Rasterized text (the type-to-search query pill).
     Text = MemoryRenderBufferRenderElement<R>,
+    /// A thumbnail COPY of a surface that also renders elsewhere this frame (the
+    /// tile or an edge peek): re-identified so the damage tracker sees two
+    /// distinct elements instead of one element flip-flopping between rects.
+    Thumb = ReId<CropRenderElement<RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>>>,
+}
+
+/// Wraps a render element under a DIFFERENT stable [`Id`]. The whole point of the
+/// overview's "one render per surface per frame" rule was that duplicate ids make
+/// damage attribution ambiguous — this removes the ambiguity instead of the
+/// duplicate, so workspace thumbnails can always show their content even while the
+/// same surface renders in the tile or as a neighbor peek (user report: neighbor
+/// thumbs rendered as empty panels). Commit counters forward, so real surface
+/// damage still propagates to the copy.
+#[derive(Debug)]
+pub struct ReId<E> {
+    id: Id,
+    inner: E,
+}
+
+impl<E> ReId<E> {
+    pub fn new(id: Id, inner: E) -> Self {
+        Self { id, inner }
+    }
+}
+
+impl<E: Element> Element for ReId<E> {
+    fn id(&self) -> &Id {
+        &self.id
+    }
+    fn current_commit(&self) -> CommitCounter {
+        self.inner.current_commit()
+    }
+    fn location(&self, scale: Scale<f64>) -> Point<i32, Physical> {
+        self.inner.location(scale)
+    }
+    fn src(&self) -> Rectangle<f64, BufferCoords> {
+        self.inner.src()
+    }
+    fn transform(&self) -> Transform {
+        self.inner.transform()
+    }
+    fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.inner.geometry(scale)
+    }
+    fn damage_since(
+        &self,
+        scale: Scale<f64>,
+        commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, Physical> {
+        self.inner.damage_since(scale, commit)
+    }
+    fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        self.inner.opaque_regions(scale)
+    }
+    fn alpha(&self) -> f32 {
+        self.inner.alpha()
+    }
+    fn kind(&self) -> Kind {
+        self.inner.kind()
+    }
+}
+
+impl<R, E> RenderElement<R> for ReId<E>
+where
+    R: Renderer,
+    E: RenderElement<R>,
+{
+    fn draw(
+        &self,
+        frame: &mut R::Frame<'_, '_>,
+        src: Rectangle<f64, BufferCoords>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+    ) -> Result<(), R::Error> {
+        self.inner.draw(frame, src, dst, damage, opaque_regions)
+    }
+    fn underlying_storage(
+        &self,
+        renderer: &mut R,
+    ) -> Option<smithay::backend::renderer::element::UnderlyingStorage<'_>> {
+        self.inner.underlying_storage(renderer)
+    }
 }
 
 // --- state ---------------------------------------------------------------------------
@@ -190,6 +276,14 @@ pub struct OverviewMode {
     /// `start_time`-relative instant of the last transition (drives the zoom
     /// animation); `None` = settled (no animation in flight).
     pub since: Option<Duration>,
+    /// Stable re-identification ids for thumbnail COPIES: (workspace index,
+    /// original element id) → the id its thumb copy renders under. Kept across
+    /// frames so the damage tracker sees quiescent thumbs as unchanged; bounded
+    /// by a hard cap in [`overview_elements`].
+    pub thumb_ids: std::collections::HashMap<(usize, Id), Id>,
+    /// Scratch: the (workspace, original-id) keys touched THIS frame — drives
+    /// stale-entry pruning without reallocating a set every frame.
+    pub thumb_ids_used: std::collections::HashSet<(usize, Id)>,
     /// Backdrop theme. Seeded dark, refined by the desktop color-scheme read on the
     /// bus thread ([`crate::bus::detect_dark_theme`] → `DbusCmd::ThemeDetected`).
     pub dark: bool,
@@ -238,6 +332,8 @@ impl Default for OverviewMode {
             since: None,
             dark: true,
             chrome: OverviewChrome::default(),
+            thumb_ids: std::collections::HashMap::new(),
+            thumb_ids_used: std::collections::HashSet::new(),
             drag: None,
             app_grid: false,
             exit_from_grid: false,
@@ -433,6 +529,10 @@ impl TheCore {
 
     /// Enter (`true`) or leave (`false`) the WINDOW_PICKER stage.
     pub fn set_overview(&mut self, show: bool, animate: bool) {
+        // A context flip ends any accumulate-toward-a-switch wheel session:
+        // sub-threshold residue from the overview must not combine with a later
+        // desktop Super+scroll into a surprise switch (Kimi review).
+        self.overview_scroll_accum = 0.0;
         // Reduced animations (virtual/software GPU): every zoom frame is a
         // full software composite — jump between stages instead.
         let animate = animate && !self.reduced_animations;
@@ -1097,6 +1197,42 @@ fn wrap_into<R>(
     }
 }
 
+/// [`wrap_into`], but the result renders as a re-identified THUMB copy (see
+/// [`ReId`]): the same surface may legally render in the tile / an edge peek and
+/// in its workspace thumbnail within one frame.
+fn wrap_into_reid<R>(
+    elems: Vec<WaylandSurfaceRenderElement<R>>,
+    full: Size<i32, Logical>,
+    dest: Rectangle<i32, Logical>,
+    oscale: f64,
+    ws: usize,
+    ids: &mut std::collections::HashMap<(usize, Id), Id>,
+    used: &mut std::collections::HashSet<(usize, Id)>,
+    out: &mut Vec<OverviewElement<R>>,
+) where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + 'static,
+{
+    if full.w <= 0 || full.h <= 0 {
+        return;
+    }
+    let scale = smithay::utils::Scale {
+        x: dest.size.w as f64 / full.w as f64,
+        y: dest.size.h as f64 / full.h as f64,
+    };
+    let dest_phys = dest.to_physical_precise_round(oscale);
+    for e in elems {
+        let key = (ws, e.id().clone());
+        used.insert(key.clone());
+        let id = ids.entry(key).or_insert_with(Id::new).clone();
+        let scaled = RescaleRenderElement::from_element(e, (0, 0).into(), scale);
+        let moved = RelocateRenderElement::from_element(scaled, dest_phys.loc, Relocate::Relative);
+        if let Some(cropped) = CropRenderElement::from_element(moved, oscale, dest_phys) {
+            out.push(OverviewElement::Thumb(ReId::new(id, cropped)));
+        }
+    }
+}
+
 /// Tile rectangles for the app-results row under the search pill (pure —
 /// shared by the renderer and the click hit-test, so what you see is exactly
 /// what you hit). Row is centered; y sits below the pill.
@@ -1200,6 +1336,113 @@ fn inflate(r: Rectangle<i32, Logical>, d: i32) -> Rectangle<i32, Logical> {
 /// bar chrome → thumbnails (content, then ring) → the window spread → the fading
 /// 1:1 wallpaper → the backdrop. Handed straight to the damage tracker (bypasses
 /// `space::render_output`, which composites 1:1).
+/// The workspace-switch SLIDE scene: both workspaces' windows glide horizontally
+/// over a static wallpaper, under static bars — GNOME's switch feel. Reuses the
+/// overview's composition toolkit (surface trees, stashed scenes, wrap_into's
+/// scale-1 relocation) and renders through the same damage-tracked path.
+///
+/// Clears `state.ws_slide` itself once settled, so the backends' render branch
+/// condition (`ws_slide_anim_active`) goes false and the normal 1:1 path resumes.
+pub fn slide_elements<R>(
+    state: &mut TheCore,
+    renderer: &mut R,
+    output: &Output,
+) -> Vec<OverviewElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + Send + 'static,
+{
+    let Some(out_geo) = state.space.output_geometry(output) else {
+        return Vec::new();
+    };
+    let oscale = output.current_scale().fractional_scale();
+    let full = out_geo.size;
+    let p = state.ws_slide_progress();
+    let Some(slide) = state.ws_slide.as_ref() else {
+        return Vec::new();
+    };
+    // p can cross 1.0 between the caller's branch check and here: render the
+    // SETTLED scene (offsets zero, old workspace fully out) rather than an empty
+    // frame, and clear the slide so the next frame takes the normal 1:1 path.
+    let e = crate::overlay::ease_out_cubic(p);
+    let dir = slide.dir as f64;
+    let from = slide.from;
+    // New content: enters from dir side, settles at 0. Old: leaves opposite.
+    // Window/stash locations are GLOBAL Space coordinates; the destination rect
+    // is OUTPUT-LOCAL — fold the output's origin into the relocation so a
+    // secondary output doesn't displace/crop the whole slide (bot review).
+    let origin = out_geo.loc;
+    let dx_new = (dir * full.w as f64 * (1.0 - e as f64)) as i32 - origin.x;
+    let dx_old = (-dir * full.w as f64 * e as f64) as i32 - origin.x;
+    let dy = -origin.y;
+    let from_valid = from < state.workspaces.len();
+    if p >= 1.0 {
+        state.ws_slide = None;
+    }
+
+    let mut out: Vec<OverviewElement<R>> = Vec::new();
+
+    // 1. Bars/notifications (Top + Overlay layers) — static, above the glide.
+    {
+        let map = layer_map_for_output(output);
+        for kind in [WlrLayer::Overlay, WlrLayer::Top] {
+            for l in map.layers().rev().filter(|l| l.layer() == kind) {
+                let Some(g) = map.layer_geometry(l) else {
+                    continue;
+                };
+                let mut elems = Vec::new();
+                surface_tree_with_popups(renderer, l.wl_surface(), g.loc, 1.0, oscale, &mut elems);
+                out.extend(elems.into_iter().map(OverviewElement::Layer));
+            }
+        }
+    }
+
+    // 2. The NEW (live) workspace's windows, offset by dx_new. Space order is
+    //    back-to-front; the element list wants front-to-back.
+    {
+        let mut elems = Vec::new();
+        let windows: Vec<(Window, Point<i32, Logical>)> = state
+            .space
+            .elements()
+            .rev()
+            .map(|w| (w.clone(), state.space.element_location(w).unwrap_or_default()))
+            .collect();
+        for (w, loc) in windows {
+            window_elements(renderer, &w, loc, 1.0, oscale, &mut elems);
+        }
+        wrap_into(
+            elems,
+            full,
+            Rectangle::new((dx_new, dy).into(), full),
+            oscale,
+            &mut out,
+        );
+    }
+
+    // 3. The OLD workspace's stashed windows, gliding out by dx_old. The
+    //    workspace list can SHRINK mid-slide (dynamic workspaces) — skip rather
+    //    than index out of bounds.
+    if from_valid {
+        let elems = stashed_scene(renderer, &state.workspaces[from].stashed, 1.0, oscale);
+        wrap_into(
+            elems,
+            full,
+            Rectangle::new((dx_old, dy).into(), full),
+            oscale,
+            &mut out,
+        );
+    }
+
+    // 4. The wallpaper (Bottom + Background layers) — static under everything.
+    {
+        let mut elems = Vec::new();
+        wallpaper_elements(renderer, output, 1.0, oscale, &mut elems);
+        out.extend(elems.into_iter().map(OverviewElement::Layer));
+    }
+
+    out
+}
+
 pub fn overview_elements<R>(
     state: &mut TheCore,
     renderer: &mut R,
@@ -1392,7 +1635,17 @@ where
                     .app_icon_cache
                     .entry(icon_key.clone())
                     .or_insert_with(|| {
-                        crate::icons::render_app_icon(&icon_key, APP_ICON as u16).map(|px| {
+                        crate::icons::render_app_icon(&icon_key, APP_ICON as u16)
+                            .or_else(|| {
+                                // Theme miss (icon name absent in this session's
+                                // themes): the generic-executable glyph, so a tile
+                                // never renders as an EMPTY outline (user report).
+                                crate::icons::render_app_icon(
+                                    "application-x-executable",
+                                    APP_ICON as u16,
+                                )
+                            })
+                            .map(|px| {
                             MemoryRenderBuffer::from_slice(
                                 &px,
                                 Fourcc::Abgr8888,
@@ -1433,7 +1686,7 @@ where
                             APP_LABEL_H,
                             APP_LABEL_FONT,
                             text_rgb,
-                            false,
+                            true, // centred under the icon (left-aligned read as misplaced)
                         );
                         MemoryRenderBuffer::from_slice(
                             &rgba,
@@ -1539,20 +1792,41 @@ where
         if dest.size.w <= 1 || dest.size.h <= 1 {
             continue;
         }
-        // The ACTIVE workspace's thumb stays a framed panel: its surfaces already
-        // render in the tile right below, and emitting the same surface's elements
-        // (same ids) twice in one frame makes damage attribution ambiguous. The
-        // accent ring marks it; the tile IS its preview. The same rule covers the
-        // NEIGHBOR PEEKS: while a workspace renders as an edge peek (t > 0.6,
-        // picker stage), its thumb goes framed-panel too — one render per
-        // surface per frame, always.
-        let peeked = t > 0.6
-            && !state.overview.app_grid
-            && !state.overview.exit_from_grid
-            && (i + 1 == state.active_workspace || i == state.active_workspace + 1);
-        if i != state.active_workspace && !peeked {
-            let scene = stashed_scene(renderer, &state.workspaces[i].stashed, alpha, oscale);
-            wrap_into(scene, full, dest, oscale, &mut out);
+        // EVERY workspace thumb shows its content — including the active one and
+        // the neighbor peeks. Their surfaces also render in the tile / at the
+        // screen edges this frame, so the thumb copies go through wrap_into_reid:
+        // re-identified elements keep the damage tracker unambiguous (the old
+        // skip-the-duplicates rule left neighbor thumbs as EMPTY panels — user
+        // report: "should always render a preview").
+        {
+            let mut ids = std::mem::take(&mut state.overview.thumb_ids);
+            let mut used = std::mem::take(&mut state.overview.thumb_ids_used);
+            if i == state.active_workspace {
+                let windows: Vec<(Window, Point<i32, Logical>)> = state
+                    .space
+                    .elements()
+                    .rev()
+                    .map(|w| (w.clone(), state.space.element_location(w).unwrap_or_default()))
+                    .collect();
+                let mut elems = Vec::new();
+                for (w, loc) in windows {
+                    window_elements(renderer, &w, loc, alpha, oscale, &mut elems);
+                }
+                wrap_into_reid(elems, full, dest, oscale, i, &mut ids, &mut used, &mut out);
+            } else {
+                let scene = stashed_scene(renderer, &state.workspaces[i].stashed, alpha, oscale);
+                wrap_into_reid(scene, full, dest, oscale, i, &mut ids, &mut used, &mut out);
+            }
+            // Last workspace of the frame: prune ids whose surfaces stopped
+            // rendering (retain live ones — a wholesale cap-clear would re-id
+            // EVERY thumb each frame once exceeded, i.e. permanent full-strip
+            // damage; bot review). `used` resets each frame via the take above.
+            if i + 1 == state.workspaces.len() {
+                ids.retain(|k, _| used.contains(k));
+                used.clear();
+            }
+            state.overview.thumb_ids = ids;
+            state.overview.thumb_ids_used = used;
         }
 
         // Base fill between the content and the ring: an empty workspace reads as a

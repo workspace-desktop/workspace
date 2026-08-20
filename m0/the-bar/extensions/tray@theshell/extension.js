@@ -78,6 +78,29 @@ export function enable(ctx) {
     // setter that throws on a non-string.
     const str = (v) => (typeof v === 'string' ? v : '');
 
+    // SNI IconThemePath support. The path is untrusted app input: require an
+    // absolute path to an existing DIRECTORY, cap the count (a hostile app must
+    // not grow the icon theme's search list without bound), and dedup.
+    const _iconPaths = new Set();
+    const MAX_ICON_PATHS = 32;
+    const iconTheme = () => Gtk.IconTheme.get_for_display(Gdk.Display.get_default());
+    const addIconSearchPath = (p) => {
+        if (!p || !p.startsWith('/') || _iconPaths.has(p)) return;
+        if (_iconPaths.size >= MAX_ICON_PATHS) return;
+        try {
+            if (!GLib.file_test(p, GLib.FileTest.IS_DIR)) return;
+            iconTheme().add_search_path(p);
+            _iconPaths.add(p);
+        } catch (e) { /* an unusable path just means the pixmap fallback */ }
+    };
+    const iconThemeHasIcon = (name) => {
+        try {
+            return iconTheme().has_icon(name);
+        } catch (e) {
+            return false;
+        }
+    };
+
     // Coalesced, exception-contained render: SNI apps emit a burst of signals per
     // change, and each triggers a refresh — debounce so the row rebuilds once, and
     // never let a render throw escape (it runs from raw bus/name-watch callbacks that
@@ -252,7 +275,20 @@ export function enable(ctx) {
             // as a non-string can't reach a GTK setter that would throw.
             it.title = str(get('Title')) || str(get('Id')) || it.service;
             it.iconName = str(get('IconName'));
-            it.pixmap = it.iconName ? null : textureFromPixmaps(get('IconPixmap'));
+            // IconThemePath: apps like Discord and JetBrains Toolbox drop their
+            // icon into a PRIVATE directory and name it here — without adding
+            // that dir to the icon theme's search path the name never resolves
+            // and the item renders blank (user report). Bounded + deduped.
+            const themePath = str(get('IconThemePath'));
+            if (themePath) addIconSearchPath(themePath);
+            // Pixmap fallback when there's no name OR the name doesn't resolve
+            // (a theme miss must degrade to the app-provided bitmap, not blank).
+            const resolvable = it.iconName && iconThemeHasIcon(it.iconName);
+            it.pixmap = resolvable ? null : textureFromPixmaps(get('IconPixmap'));
+            // Unresolvable name + no pixmap → clear the name too, so the widget
+            // falls through to the generic-executable glyph instead of a blank
+            // (bot review).
+            if (!resolvable) it.iconName = '';
             it.itemIsMenu = get('ItemIsMenu') === true;
             const menu = get('Menu');
             it.menuPath = typeof menu === 'string' && menu !== '/' ? menu : null;

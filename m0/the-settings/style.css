@@ -23,6 +23,12 @@ window.theshell-settings .titlebar {
  * rounds on hover. GNOME's close button is a permanent filled circle. */
 window.theshell-settings headerbar windowcontrols button {
   color: #eceaf0;
+  /* Kill the widget theme's own button drawing (Adwaita/Yaru background-image,
+   * borders) so the circle survives ANY underlying theme — the square close
+   * button after a theme flip was the stock asset showing through. */
+  background-image: none;
+  border: none;
+  box-shadow: none;
   background: alpha(currentColor, 0.1);
   border-radius: 99px;
   min-width: 22px;
@@ -33,6 +39,16 @@ window.theshell-settings headerbar windowcontrols button {
 
 window.theshell-settings headerbar windowcontrols button image {
   -gtk-icon-size: 14px;
+}
+
+/* Belt-and-braces against foreign widget themes (nested fallback state): keep
+ * the controls a fixed small circle even when the theme wants big pills. */
+window.theshell-settings headerbar windowcontrols button {
+  min-width: 22px;
+  min-height: 22px;
+}
+window.theshell-settings headerbar windowcontrols {
+  margin: 0;
 }
 
 window.theshell-settings headerbar windowcontrols button:hover {
@@ -188,6 +204,19 @@ window.theshell-settings spinbutton button {
   border: none;
 }
 
+/* The entry INSIDE the spinbutton keeps the stock theme's near-black text on
+ * our dark surface — force the app foreground, and a legible dim when the
+ * control is disabled (the fixed-count spinner while Dynamic is active). */
+window.theshell-settings spinbutton,
+window.theshell-settings spinbutton text {
+  color: #eceaf0;
+  caret-color: #eceaf0;
+}
+window.theshell-settings spinbutton:disabled,
+window.theshell-settings spinbutton:disabled text {
+  color: alpha(#eceaf0, 0.4);
+}
+
 window.theshell-settings entry {
   background: alpha(currentColor, 0.08);
   color: inherit;
@@ -278,6 +307,6 @@ window.theshell-settings switch {
 
 
 /* Wallpaper browser thumbnails (Appearance): rounded cards, lit on hover. */
-.wp-thumb { padding: 0; border-radius: 10px; overflow: hidden; }
+.wp-thumb { padding: 0; border-radius: 10px; }
 .wp-thumb picture { border-radius: 10px; }
 .wp-thumb:hover { background: alpha(currentColor, 0.15); }

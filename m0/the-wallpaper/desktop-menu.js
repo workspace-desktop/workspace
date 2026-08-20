@@ -16,7 +16,7 @@ const EDGE_ZONE = 64;
 // path to settings.js (launched detached for "Edit Wallpaper…"); null disables that item.
 // `onNewBar(edge)` (optional) appends a new bar to the shell config — the menu offers it
 // when the click lands within EDGE_ZONE of a screen edge ("New bar here").
-export function attachDesktopMenu(widget, settingsPath, onNewBar = null) {
+export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditMode = null) {
     const popover = new Gtk.Popover({ has_arrow: false });
     popover.set_parent(widget);
 
@@ -48,8 +48,25 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null) {
     box.append(item('Cut', { enabled: false }));
     box.append(item('Paste', { enabled: false }));
     box.append(sep());
-    box.append(item('New Terminal', { enabled: false }));
+    const term = ['ptyxis', 'kgx', 'gnome-terminal', 'foot', 'konsole', 'alacritty', 'xterm']
+        .find((bin) => GLib.find_program_in_path(bin) !== null);
+    box.append(item('New Terminal', {
+        enabled: !!term,
+        onClick: () => {
+            try {
+                Gio.Subprocess.new(['setsid', term], Gio.SubprocessFlags.NONE);
+            } catch (e) {
+                logError(e, 'the-wallpaper: terminal spawn failed');
+            }
+        },
+    }));
     box.append(sep());
+    if (onEditMode) {
+        box.append(item('Enter Edit Mode', {
+            onClick: () => onEditMode(),
+        }));
+        box.append(sep());
+    }
     box.append(
         item('Change Wallpaper…', {
             onClick: () => {

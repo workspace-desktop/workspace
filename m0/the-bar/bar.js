@@ -25,6 +25,7 @@ import LayerShell from 'gi://Gtk4LayerShell';
 import system from 'system';
 
 import { ExtensionHost } from './extensions.js';
+import { startWatchdog } from './faults.js';
 import { loadConfig, resolveConfigPath, ensureUserConfig, writeBarEdit, deleteBar, resolveBar } from './config.js';
 import { applyLayerShell, updateLayerShell, namespaceFor } from './surface.js';
 import { attachEditor } from './editor.js';
@@ -94,6 +95,12 @@ app.connect('activate', () => {
     // later edit can bring one back, all without a restart. (GTK quits an app whose
     // last window closes unless held.)
     app.hold();
+
+    // Liveness heartbeat (Stage 2): pings the systemd watchdog / touches the
+    // dev-supervisor heartbeat every 2s. If an extension callback hangs the main
+    // loop, the ping stops → the supervisor kills+restarts us → the crash
+    // breadcrumb attributes the hang to that extension on the next start.
+    startWatchdog();
 
     installHandleCss();
 
@@ -560,6 +567,9 @@ function buildBar(cfg0) {
             // Editor palette: every extension this bar knows about (mounted, or on-disk
             // but hidden), so "+ Add extension" can offer auto-mounted ones too.
             listExtensions: () => host.listExtensions(),
+            // Lift a crash/hang quarantine (Stage 1) so the editor can re-enable an
+            // extension the bar auto-disabled after repeated faults.
+            clearQuarantine: (uuid) => host.clearQuarantine(uuid),
         }, { handle });
 
         // In-bar editing chrome: "+" insertion points in the gaps while the editor is
@@ -690,15 +700,31 @@ function installHandleCss() {
             // Quick settings, GNOME-46 language: round icon buttons up top, a
             // grid of capsule toggles (accent-filled while ON), a fat slider.
             '.quick-settings .qs-round { border-radius: 99px; min-width: 26px; min-height: 26px; padding: 5px; background: alpha(currentColor, 0.1); }' +
+            // The power submenu, GNOME anatomy: badge + bold title, flat rows.
+            '.theshell-menu .qs-power-head { margin: 2px 4px 6px 4px; }' +
+            '.theshell-menu .qs-power-badge { background: alpha(currentColor, 0.12); border-radius: 99px; min-width: 34px; min-height: 34px; padding: 9px; }' +
+            '.theshell-menu .qs-power-title { font-weight: 700; font-size: 1.1em; }' +
+            '.theshell-menu .qs-power-row { background: transparent; border-radius: 8px; padding: 8px 12px; }' +
+            '.theshell-menu .qs-power-row:hover { background: alpha(currentColor, 0.08); }' +
             '.quick-settings .qs-round:hover { background: alpha(currentColor, 0.18); }' +
-            '.quick-settings .qs-pill { border-radius: 99px; padding: 10px 14px; background: alpha(currentColor, 0.1); }' +
+            // Uniform pill height: subtitle pills (Power Mode) must not be taller
+            // than plain ones — a fixed content min-height fits the two-line case
+            // and single-line pills center within the same capsule.
+            '.quick-settings .qs-pill { border-radius: 99px; padding: 6px 14px; min-height: 32px; background: alpha(currentColor, 0.1); }' +
             // Split pills: [toggle | chevron] sharing one capsule silhouette,
             // with an inline detail panel under the row while expanded.
             '.quick-settings .qs-split .qs-split-main { border-radius: 99px 0 0 99px; }' +
-            '.quick-settings .qs-chev { border-radius: 0 99px 99px 0; min-width: 18px; padding: 10px 9px; background: alpha(currentColor, 0.16); margin-left: 1px; }' +
+            '.quick-settings .qs-chev { border-radius: 0 99px 99px 0; min-width: 18px; min-height: 32px; padding: 6px 9px; background: alpha(currentColor, 0.16); margin-left: 1px; }' +
             '.quick-settings .qs-chev:hover { background: alpha(currentColor, 0.24); }' +
-            '.quick-settings .qs-sub { background: alpha(currentColor, 0.06); border-radius: 12px; padding: 6px; margin-top: 2px; }' +
-            '.quick-settings .qs-sub-row { border-radius: 8px; padding: 6px 8px; }' +
+            // Flat chevrons on slider rows: popover-background colored, no capsule.
+            '.quick-settings .qs-flat-chev { background: transparent; border: none; box-shadow: none; border-radius: 8px; min-width: 18px; padding: 6px 8px; }' +
+            '.quick-settings .qs-flat-chev:hover { background: alpha(currentColor, 0.10); }' +
+            '.quick-settings .qs-flat-chev:checked { background: alpha(currentColor, 0.14); }' +
+            // Flyout panel: radius follows the pill capsules it hangs under, so the
+            // pair reads as one component instead of two mismatched shapes.
+            '.quick-settings .qs-sub { background: alpha(currentColor, 0.06); border-radius: 18px; padding: 8px; margin-top: 2px; }' +
+            '.quick-settings .qs-sub-row { border-radius: 12px; }' +
+            '.quick-settings .qs-sub-row { padding: 6px 8px; }' +
             '.quick-settings .qs-subtitle { font-size: 0.8em; opacity: 0.7; }' +
             '.quick-settings .qs-sub-dim { opacity: 0.6; padding: 4px 8px; }' +
             '.quick-settings .qs-pill:hover { background: alpha(currentColor, 0.16); }' +

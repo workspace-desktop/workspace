@@ -123,6 +123,85 @@ function deviceRow(title, section, onStatus) {
     return r;
 }
 
+
+// Live input level: record the default source via parec (raw s16le mono 8kHz),
+// compute the running peak per ~100ms chunk, and feed a LevelBar with a little
+// decay so it reads like a real VU meter. The stream exists only while the
+// row is MAPPED (page visible) — leaving the page kills the process.
+function inputMeterRow() {
+    const bar = new Gtk.LevelBar({ min_value: 0, max_value: 1, hexpand: true, valign: Gtk.Align.CENTER });
+    bar.add_css_class('sound-input-meter');
+    const r = row('Input level', 'Live microphone signal', bar);
+    let proc = null;
+    let cancel = null;
+    let level = 0;
+
+    const stop = () => {
+        try { cancel?.cancel(); } catch (e) { /* already */ }
+        cancel = null;
+        try { proc?.force_exit(); } catch (e) { /* already gone */ }
+        proc = null;
+        level = 0;
+        bar.set_value(0);
+    };
+    const start = () => {
+        if (proc) return;
+        if (!GLib.find_program_in_path('parec')) {
+            r.set_visible(false); // no capture tool — hide rather than show a dead meter
+            return;
+        }
+        try {
+            proc = Gio.Subprocess.new(
+                ['parec', '--raw', '--format=s16le', '--rate=8000', '--channels=1'],
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE
+            );
+        } catch (e) {
+            r.set_visible(false);
+            return;
+        }
+        cancel = new Gio.Cancellable();
+        const stream = proc.get_stdout_pipe();
+        const pump = () => stream.read_bytes_async(1600, GLib.PRIORITY_DEFAULT, cancel, (st, res) => {
+            let bytes;
+            try {
+                bytes = st.read_bytes_finish(res);
+            } catch (e) {
+                return; // cancelled / stream gone
+            }
+            if (!bytes || bytes.get_size() === 0) {
+                // EOF: the source vanished (device unplugged / default moved in a
+                // way the stream didn't follow). Reset and retry while the row is
+                // still on screen, so the meter comes back with the device (bot).
+                stop();
+                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2000, () => {
+                    if (r.get_mapped()) start();
+                    return GLib.SOURCE_REMOVE;
+                });
+                return;
+            }
+            const data = bytes.get_data();
+            let peak = 0;
+            // s16le: little-endian pairs; abs peak over the chunk.
+            for (let i = 0; i + 1 < data.length; i += 2) {
+                let v = data[i] | (data[i + 1] << 8);
+                if (v >= 0x8000) v -= 0x10000;
+                const a = Math.abs(v);
+                if (a > peak) peak = a;
+            }
+            const now = peak / 32768;
+            // Fast attack, slow decay — the classic meter feel.
+            level = now > level ? now : Math.max(0, level * 0.82);
+            bar.set_value(Math.min(1, level));
+            pump();
+        });
+        pump();
+    };
+    // Follow visibility: map/unmap of the row itself tracks the page stack.
+    r.connect('map', start);
+    r.connect('unmap', stop);
+    return r;
+}
+
 function build(ctx) {
     const { widget, box } = page('Sound');
 
@@ -137,8 +216,9 @@ function build(ctx) {
     const outDev = deviceRow('Output device', 'Sinks', onStatus);
     const inp = volumeRow('Input volume', SOURCE, onStatus);
     const inpDev = deviceRow('Input device', 'Sources', onStatus);
+    const meter = inputMeterRow();
     const g1 = group('Output', [out, outDev]);
-    const g2 = group('Input', [inp, inpDev]);
+    const g2 = group('Input', [inp, inpDev, meter]);
 
     function onStatus(ok) {
         if (available === ok) return;
@@ -235,7 +315,7 @@ function build(ctx) {
                 if (!check.get_active()) return;
                 if (current() !== value) {
                     if (!writeConfigPatch({ shell: { ...shellCfg(), alertSound: value } })) {
-                        ctx.oops('Writing config.json failed — check permissions/disk.');
+                        ctx.oops('Writing config.json failed. Check permissions and disk space.');
                         // Restore the persisted selection so the UI doesn't show
                         // a value that was never written (bot review).
                         const persisted = current();
