@@ -169,13 +169,21 @@ function applyAccent(config) {
     const display = Gdk.Display.get_default();
     if (!display) return;
     _accentApplied = hex;
-    if (_accentProvider) {
-        Gtk.StyleContext.remove_provider_for_display(display, _accentProvider);
-        _accentProvider = null;
+    // Provider stored ON THE DISPLAY (not module state): a hot reload imports a
+    // fresh module with null module state, so a module-level handle would leak
+    // the previous provider onto the display forever (Kimi/resilience).
+    let provider = display._theshellBarAccentProvider;
+    if (!provider) {
+        provider = new Gtk.CssProvider();
+        display._theshellBarAccentProvider = provider;
+        Gtk.StyleContext.add_provider_for_display(
+            display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
     }
-    if (!hex) return;
-    _accentProvider = new Gtk.CssProvider();
-    _accentProvider.load_from_string(
+    if (!hex) {
+        provider.load_from_string(''); // clear when no accent configured
+        return;
+    }
+    provider.load_from_string(
         `.taskbar-active { border-bottom-color: ${hex}; }` +
         `.taskbar-active-v { border-left-color: ${hex}; }` +
         `.notif-badge { background: ${hex}; }` +
