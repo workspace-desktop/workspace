@@ -652,11 +652,20 @@ impl TheCore {
             let Some(g) = self.space.element_geometry(window) else {
                 return;
             };
+            // The output with the LARGEST overlap with the window — not merely
+            // the first in the straddle list. Constraining against a barely-
+            // touched neighbor shoved popups onto the wrong monitor (user
+            // report: a dropdown opened on another screen than its menu).
             let Some(output) = self
                 .space
-                .outputs_for_element(window)
-                .into_iter()
-                .next()
+                .outputs()
+                .filter_map(|o| {
+                    let og = self.space.output_geometry(o)?;
+                    let ov = og.intersection(g)?;
+                    Some((o.clone(), ov.size.w as i64 * ov.size.h as i64))
+                })
+                .max_by_key(|(_, area)| *area)
+                .map(|(o, _)| o)
                 .or_else(|| self.space.outputs().next().cloned())
             else {
                 return;
@@ -765,10 +774,14 @@ impl WlrLayerShellHandler for TheCore {
         _layer: Layer,
         namespace: String,
     ) {
+        // No client-chosen output → the PRIMARY one (the user's "main" screen),
+        // not whichever output happened to be inserted first. This is what puts
+        // the default bars/launcher on the selected main monitor (triple-head
+        // first-hour report).
         let output = wl_output
             .as_ref()
             .and_then(Output::from_resource)
-            .or_else(|| self.space.outputs().next().cloned());
+            .or_else(|| self.primary_output());
         let Some(output) = output else {
             tracing::warn!("layer surface created but the Core has no output");
             return;

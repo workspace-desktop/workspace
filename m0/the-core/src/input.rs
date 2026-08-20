@@ -594,7 +594,10 @@ impl TheCore {
                                 crate::appsearch::launch(&app, self.socket_name.as_os_str());
                                 self.set_overview(false, true);
                             } else if let Some((window, _ws)) = (!self.overview.app_grid)
-                                .then(|| crate::overview::window_at(self, size, loc))
+                                .then(|| {
+                                    let origin = out_geo.map(|g| g.loc).unwrap_or_default();
+                                    crate::overview::window_at(self, size, origin, loc)
+                                })
                                 .flatten()
                             {
                                 self.overview.drag = Some(crate::overview::OverviewDrag {

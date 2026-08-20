@@ -857,6 +857,7 @@ pub fn spread_rects(
 pub fn spread_windows(
     state: &TheCore,
     full: Size<i32, Logical>,
+    origin: Point<i32, Logical>,
     t: f32,
 ) -> Vec<(Window, Rectangle<i32, Logical>)> {
     let avail = layout(full, 1.0, state.workspaces.len(), state.overview_insets()).tile;
@@ -865,7 +866,12 @@ pub fn spread_windows(
         .elements()
         .filter(|w| w.alive())
         .filter_map(|w| {
-            let loc = state.space.element_location(w)?;
+            // OUTPUT-LOCAL scene rect: element locations are global, the morph
+            // target (spread cell) is output-local — without folding the view
+            // origin in, every zoom's first frames rendered windows displaced by
+            // the output's global position (triple-head report: "windows move
+            // down-right first, then into position").
+            let loc = state.space.element_location(w)? - origin;
             Some((w.clone(), Rectangle::new(loc, w.geometry().size)))
         })
         .collect();
@@ -1025,7 +1031,12 @@ pub fn unmap_point(
 /// a spread cell (active workspace) or a point inside a thumbnail (any workspace;
 /// stashed windows hit-test topmost-first against their stashed rects). Drives the
 /// drag's grab and its drop feedback.
-pub fn window_at(state: &TheCore, full: Size<i32, Logical>, pos: Point<f64, Logical>) -> Option<(Window, usize)> {
+pub fn window_at(
+    state: &TheCore,
+    full: Size<i32, Logical>,
+    origin: Point<i32, Logical>,
+    pos: Point<f64, Logical>,
+) -> Option<(Window, usize)> {
     if full.w <= 0 || full.h <= 0 {
         return None;
     }
@@ -1055,7 +1066,7 @@ pub fn window_at(state: &TheCore, full: Size<i32, Logical>, pos: Point<f64, Logi
 
     // Spread cells never overlap; scan front-to-back anyway for determinism.
     let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
-    spread_windows(state, full, 1.0)
+    spread_windows(state, full, origin, 1.0)
         .into_iter()
         .rev()
         .find(|(_, r)| r.contains(p))
@@ -1938,7 +1949,7 @@ where
     if !state.overview.app_grid {
         let query = state.overview.search.to_lowercase();
         let searching = !query.is_empty();
-        let spread = spread_windows(state, full, t);
+        let spread = spread_windows(state, full, out_geo.loc, t);
         // Matches in reading order (spread == row-major window order). The selected
         // one is ringed in accent; the rest are dimmed by a scrim.
         let matches: Vec<usize> = spread

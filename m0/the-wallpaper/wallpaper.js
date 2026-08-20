@@ -405,13 +405,16 @@ app.connect('activate', () => {
     // Only reload when the WALLPAPER section actually changes. The bar shares this config
     // file, so a bar edit fires the watcher too — but reloading the wallpaper for that would
     // black-flash the desktop for no reason, so diff the wallpaper section and ignore the rest.
+    const _mons = Gdk.Display.get_default()?.get_monitors?.();
+    if (_mons) {
+        _mons.connect('items-changed', () => scheduleRebuild('monitor set changed'));
+    }
     let wpSig = JSON.stringify(loadWallpaper());
     watchConfig(() => {
         const sig = JSON.stringify(loadWallpaper());
         if (sig === wpSig) return;
         wpSig = sig;
-        log('the-wallpaper: wallpaper config changed; restarting to apply');
-        app.quit();
+        scheduleRebuild('wallpaper config changed');
     });
     // Follow the active workspace so per-workspace wallpapers switch live. Seed from the
     // property (may be unset until the first signal — 0 is a fine default); on a change,
@@ -432,6 +435,37 @@ app.connect('activate', () => {
         logError(e, 'the-wallpaper: failed to build surfaces (will recover on next config change)');
     }
 });
+
+// Tear down every surface and build fresh from the current config + monitor set.
+// This REPLACES the old restart-to-apply exit: under systemd the unit is
+// Restart=on-failure, so a clean "restart me" exit just left the desktop with
+// no wallpaper forever (first native triple-head session found it) — and even
+// Restart=always would trip the start-limit when the user click-browses
+// wallpapers. Reloading in place has no such cliff, and no black flash.
+function rebuildAll() {
+    closeDesktopPopovers(); // an open popover must not ride through the unparent
+    for (const w of _windows.splice(0)) {
+        try {
+            w.teardown();
+        } catch (e) {
+            logError(e, 'the-wallpaper: teardown failed (continuing rebuild)');
+        }
+    }
+    buildAll();
+}
+
+// Coalesce bursts (a mode switch fires several monitor notifications at once;
+// config saves can double-fire) into one rebuild.
+let _rebuildPending = 0;
+function scheduleRebuild(reason) {
+    if (_rebuildPending) return;
+    _rebuildPending = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
+        _rebuildPending = 0;
+        log(`the-wallpaper: rebuilding (${reason})`);
+        rebuildAll();
+        return GLib.SOURCE_REMOVE;
+    });
+}
 
 function buildAll() {
     const wp = loadWallpaper();
@@ -662,7 +696,14 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary) {
     // A wallpaper restart mid-edit (flag on tmpfs) must bring the HUD back, or
     // the session is stranded in edit mode with no way out.
     resumeEditModeIfActive(win.get_application?.() ?? null);
-    _windows.push({ win, applyWorkspace });
+    // In-place reload path: stop this surface's timers BEFORE destroying it,
+    // or a removed slideshow keeps ticking on a dead stack.
+    const teardown = () => {
+        if (curContent && curContent._slideTimer) GLib.source_remove(curContent._slideTimer);
+        curContent = null;
+        win.destroy();
+    };
+    _windows.push({ win, applyWorkspace, teardown });
 }
 
 // Append a new (empty, opt-in) bar on `edge` to the USER config — the-bar's watcher

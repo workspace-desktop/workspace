@@ -478,6 +478,19 @@ impl RespawnGuard {
 }
 
 impl TheCore {
+
+    /// The primary output per the displays config, falling back to the first
+    /// mapped output (None only while no output exists at all). Everything that
+    /// needs "the main screen" (default layer-surface placement, default bar
+    /// homes) resolves through here so one definition of primary exists.
+    pub fn primary_output(&self) -> Option<smithay::output::Output> {
+        self.displays
+            .primary
+            .as_deref()
+            .and_then(|p| self.space.outputs().find(|o| o.name() == p))
+            .or_else(|| self.space.outputs().next())
+            .cloned()
+    }
     pub fn new(event_loop: &mut EventLoop<'static, CalloopData>, display: Display<Self>) -> Self {
         let start_time = std::time::Instant::now();
         let dh = display.handle();

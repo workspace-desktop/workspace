@@ -463,6 +463,48 @@ impl TheCore {
     /// being torn down) grab's `motion` and re-float the window. The caller refreshes
     /// focus after the grab is fully gone.
     pub fn end_drag_tile(&mut self, window: &Window, pos: Point<f64, Logical>) {
+        // Dropped on a DIFFERENT output than the tiling area's? The layout only
+        // spans one output today, so re-tiling would snap the window straight
+        // back — the user's cross-screen drag silently failed (triple-head
+        // report). Instead: un-tile it and leave it floating where it was
+        // dropped. Cross-screen tiled-to-tiled moves come with per-output
+        // layout areas; floating on arrival is the honest behavior until then.
+        let area = self.non_exclusive_geometry();
+        let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
+        let drop_output = self
+            .space
+            .outputs()
+            .find(|o| {
+                self.space
+                    .output_geometry(o)
+                    .is_some_and(|g| g.contains(p))
+            })
+            .cloned();
+        let area_output = self
+            .space
+            .outputs()
+            .find(|o| {
+                self.space
+                    .output_geometry(o)
+                    .is_some_and(|g| g.contains(area.loc))
+            })
+            .cloned();
+        if let (Some(d), Some(a)) = (&drop_output, &area_output) {
+            if d != a {
+                self.with_layout(|layout, space, _area| {
+                    let _ = space;
+                    // forget() drops it from the tiling tree; the Space mapping
+                    // (already at the drop position from the drag preview) stays.
+                    layout.forget(window);
+                });
+                // Keep the window where the drag preview left it (already mapped
+                // at the drop position by the grab's motion path).
+                self.with_layout(|layout, space, area| layout.arrange(space, area));
+                self.queue_redraw();
+                self.needs_pointer_refresh = true;
+                return;
+            }
+        }
         self.with_layout(|layout, space, area| {
             layout.drag_end(space, area, window, pos);
             layout.arrange(space, area);

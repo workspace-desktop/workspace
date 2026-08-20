@@ -6,8 +6,18 @@
 // closed settings app can never strand a broken layout.
 
 import Gtk from 'gi://Gtk?version=4.0';
+import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+
+// Identify badges are OVERLAY layer surfaces — optional: without the preload
+// (nested under a host desktop) the import fails and the button hides itself.
+let LayerShell = null;
+try {
+    ({ default: LayerShell } = await import('gi://Gtk4LayerShell'));
+} catch (e) {
+    LayerShell = null;
+}
 
 import { heading, dim } from '../lib/widgets.js';
 
@@ -137,8 +147,56 @@ function buildPanel(ctx) {
     const content = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 12 });
     box.append(content);
 
+    // --- identify badges: a numbered square on every live monitor ------------
+    let identifyWins = [];
+    let identifyTimer = 0;
+    const hideIdentify = () => {
+        if (identifyTimer) { GLib.source_remove(identifyTimer); identifyTimer = 0; }
+        for (const w of identifyWins.splice(0)) {
+            try { w.destroy(); } catch (e) { /* already gone with its monitor */ }
+        }
+    };
+    const showIdentify = () => {
+        hideIdentify();
+        if (!LayerShell || !LayerShell.is_supported() || !working) return;
+        const mons = Gdk.Display.get_default()?.get_monitors?.();
+        if (!mons) return;
+        for (let i = 0; i < mons.get_n_items(); i++) {
+            const mon = mons.get_item(i);
+            const conn = mon.get_connector?.();
+            const idx = working.findIndex((o) => o.name === conn);
+            if (idx < 0) continue;
+            const w = new Gtk.Window();
+            LayerShell.init_for_window(w);
+            LayerShell.set_namespace(w, 'theshell-identify');
+            LayerShell.set_layer(w, LayerShell.Layer.OVERLAY);
+            LayerShell.set_monitor(w, mon);
+            const badge = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
+            badge.add_css_class('identify-badge');
+            const num = new Gtk.Label({ label: `${idx + 1}` });
+            num.add_css_class('identify-number');
+            badge.append(num);
+            const name = new Gtk.Label({ label: displayLabel(working[idx]) });
+            name.add_css_class('identify-name');
+            badge.append(name);
+            w.set_child(badge);
+            w.present();
+            identifyWins.push(w);
+        }
+        if (identifyWins.length) {
+            identifyTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2500, () => {
+                identifyTimer = 0;
+                hideIdentify();
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+    };
+
     const modeRow = new Gtk.Box({ spacing: 6 });
     modeRow.append(new Gtk.Label({ label: 'Multiple Displays', xalign: 0, hexpand: true }));
+    const identifyBtn = new Gtk.Button({ label: 'Identify', visible: !!LayerShell });
+    identifyBtn.connect('clicked', () => showIdentify());
+    modeRow.append(identifyBtn);
     const joinBtn = new Gtk.ToggleButton({ label: 'Join' });
     const mirrorBtn = new Gtk.ToggleButton({ label: 'Mirror', group: joinBtn });
     const modeBtns = new Gtk.Box({ spacing: 0 });
@@ -213,6 +271,13 @@ function buildPanel(ctx) {
             cr.setSourceRGBA(...(sel ? [0.35, 0.55, 0.95, 1] : dim_ ? [0.28, 0.28, 0.3, 1] : [0.42, 0.42, 0.45, 1]));
             cr.rectangle(x, y, w, h);
             cr.fill();
+            // Outline every tile: same-color fills MERGE visually when monitors
+            // sit adjacent (or a stale profile overlaps them) — three displays
+            // looked like one tile without this (triple-head first-hour report).
+            cr.setSourceRGBA(0.09, 0.09, 0.11, 1);
+            cr.setLineWidth(2);
+            cr.rectangle(x + 1, y + 1, Math.max(w - 2, 1), Math.max(h - 2, 1));
+            cr.stroke();
             cr.setSourceRGBA(0.95, 0.95, 0.95, 1);
             cr.moveTo(x + w / 2 - 5, y + h / 2 + 5);
             cr.setFontSize(15);

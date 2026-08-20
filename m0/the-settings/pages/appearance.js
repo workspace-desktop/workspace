@@ -325,31 +325,39 @@ function build(ctx) {
     // user's wallpaper folders. Click to set — the "Set for" target supports a
     // separate light-mode and dark-mode wallpaper (the daemon's default:{light,
     // dark} schema has supported it all along; this is the missing UI).
+    // Folder-name variants people actually use (Wallpaper vs Wallpapers vs
+    // lowercase) all count — an empty grid because of an 's' is a bug report.
     const WP_DIRS = [
         '/usr/share/backgrounds',
-        GLib.build_filenamev([GLib.get_home_dir(), 'Pictures', 'Wallpapers']),
-        GLib.build_filenamev([GLib.get_home_dir(), 'Pictures', 'wallpaper']),
-        GLib.build_filenamev([GLib.get_home_dir(), 'Pictures', 'wallpaper-dark']),
+        ...['Wallpapers', 'Wallpaper', 'wallpapers', 'wallpaper', 'wallpaper-dark']
+            .map((d) => GLib.build_filenamev([GLib.get_home_dir(), 'Pictures', d])),
     ];
     const IMG_EXTS = ['.jpg', '.jpeg', '.png', '.webp'];
     const listWallpapers = () => {
         const out = [];
-        for (const dir of WP_DIRS) {
+        // Depth 1 recursion: distros keep images in SUBDIRS of
+        // /usr/share/backgrounds (gnome/, archlinux/, …) — a flat scan finds
+        // nothing on a stock install.
+        const scanDir = (dir, depth) => {
+            if (out.length >= 60) return; // decode budget (llvmpipe machines)
             try {
                 const en = Gio.File.new_for_path(dir).enumerate_children(
                     'standard::name,standard::type', Gio.FileQueryInfoFlags.NONE, null);
                 let info;
-                while ((info = en.next_file(null)) !== null) {
-                    if (info.get_file_type() !== Gio.FileType.REGULAR) continue;
+                while ((info = en.next_file(null)) !== null && out.length < 60) {
                     const n = info.get_name();
-                    if (IMG_EXTS.some((e) => n.toLowerCase().endsWith(e))) {
+                    const t = info.get_file_type();
+                    if (t === Gio.FileType.DIRECTORY && depth > 0) {
+                        scanDir(GLib.build_filenamev([dir, n]), depth - 1);
+                    } else if (t === Gio.FileType.REGULAR
+                        && IMG_EXTS.some((e) => n.toLowerCase().endsWith(e))) {
                         out.push(GLib.build_filenamev([dir, n]));
                     }
                 }
                 en.close(null);
             } catch (e) { /* missing dir — fine */ }
-            if (out.length >= 60) break; // decode budget (llvmpipe machines)
-        }
+        };
+        for (const dir of WP_DIRS) scanDir(dir, 1);
         return [...new Set(out)].slice(0, 60);
     };
     let applyTarget = 0; // 0 = both, 1 = light, 2 = dark
