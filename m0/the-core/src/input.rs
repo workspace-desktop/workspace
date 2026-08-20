@@ -37,6 +37,31 @@ impl TheCore {
                     serial,
                     time,
                     |state, mods, keysym| {
+                        // VT SWITCH (Ctrl+Alt+F1..F12) — checked before EVERYTHING,
+                        // including the modal guard and the overview capture: this is the
+                        // emergency escape hatch on a bare TTY, and a wedged shell (hung
+                        // modal, stuck grab) must never trap the user on our VT. xkb maps
+                        // the chord to XF86Switch_VT_n; on the winit/nested backend
+                        // there's no session, so the chord falls through harmlessly to
+                        // the host compositor's own handling.
+                        let raw_sym = keysym.modified_sym().raw();
+                        if (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12)
+                            .contains(&raw_sym)
+                        {
+                            if let Some(udev) = state.udev.as_mut() {
+                                if pressed {
+                                    let vt = (raw_sym - keysyms::KEY_XF86Switch_VT_1 + 1) as i32;
+                                    tracing::info!(vt, "vt switch requested (ctrl+alt+f{vt})");
+                                    use smithay::backend::session::Session;
+                                    if let Err(e) = udev.session.change_vt(vt) {
+                                        tracing::warn!(error = %e, vt, "vt switch failed");
+                                    }
+                                }
+                                // Swallow press AND release: no client should see half a
+                                // chord for a key that moved the whole seat elsewhere.
+                                return FilterResult::Intercept(());
+                            }
+                        }
                         // While the system modal is up it owns the keyboard exclusively:
                         // no compositor chord (Super+Space/F/T/M/G, Print, the Super-tap
                         // overview) may fire — every key goes to the modal so it can't be
