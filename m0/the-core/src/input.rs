@@ -40,17 +40,30 @@ impl TheCore {
                         // VT SWITCH (Ctrl+Alt+F1..F12) — checked before EVERYTHING,
                         // including the modal guard and the overview capture: this is the
                         // emergency escape hatch on a bare TTY, and a wedged shell (hung
-                        // modal, stuck grab) must never trap the user on our VT. xkb maps
-                        // the chord to XF86Switch_VT_n; on the winit/nested backend
-                        // there's no session, so the chord falls through harmlessly to
-                        // the host compositor's own handling.
+                        // modal, stuck grab) must never trap the user on our VT. Two
+                        // spellings, because the hatch must survive keymap configuration:
+                        // the XF86Switch_VT_n keysyms xkb synthesizes via srvr_ctrl
+                        // (fkey2vt), AND raw Ctrl+Alt+F1..F12 for keymaps without that
+                        // mapping (e.g. XKB_DEFAULT_OPTIONS=srvrkeys:none — Sol review).
+                        // On the winit/nested backend there's no session, so the chord
+                        // falls through harmlessly to the host compositor's own handling.
                         let raw_sym = keysym.modified_sym().raw();
-                        if (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12)
+                        let vt_target = if (keysyms::KEY_XF86Switch_VT_1
+                            ..=keysyms::KEY_XF86Switch_VT_12)
                             .contains(&raw_sym)
                         {
+                            Some((raw_sym - keysyms::KEY_XF86Switch_VT_1 + 1) as i32)
+                        } else if mods.ctrl
+                            && mods.alt
+                            && (keysyms::KEY_F1..=keysyms::KEY_F12).contains(&raw_sym)
+                        {
+                            Some((raw_sym - keysyms::KEY_F1 + 1) as i32)
+                        } else {
+                            None
+                        };
+                        if let Some(vt) = vt_target {
                             if let Some(udev) = state.udev.as_mut() {
                                 if pressed {
-                                    let vt = (raw_sym - keysyms::KEY_XF86Switch_VT_1 + 1) as i32;
                                     tracing::info!(vt, "vt switch requested (ctrl+alt+f{vt})");
                                     use smithay::backend::session::Session;
                                     if let Err(e) = udev.session.change_vt(vt) {
