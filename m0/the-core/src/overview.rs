@@ -1620,7 +1620,17 @@ where
                     .app_icon_cache
                     .entry(icon_key.clone())
                     .or_insert_with(|| {
-                        crate::icons::render_app_icon(&icon_key, APP_ICON as u16).map(|px| {
+                        crate::icons::render_app_icon(&icon_key, APP_ICON as u16)
+                            .or_else(|| {
+                                // Theme miss (icon name absent in this session's
+                                // themes): the generic-executable glyph, so a tile
+                                // never renders as an EMPTY outline (user report).
+                                crate::icons::render_app_icon(
+                                    "application-x-executable",
+                                    APP_ICON as u16,
+                                )
+                            })
+                            .map(|px| {
                             MemoryRenderBuffer::from_slice(
                                 &px,
                                 Fourcc::Abgr8888,
@@ -1661,7 +1671,7 @@ where
                             APP_LABEL_H,
                             APP_LABEL_FONT,
                             text_rgb,
-                            false,
+                            true, // centred under the icon (left-aligned read as misplaced)
                         );
                         MemoryRenderBuffer::from_slice(
                             &rgba,
