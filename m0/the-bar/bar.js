@@ -25,6 +25,7 @@ import LayerShell from 'gi://Gtk4LayerShell';
 import system from 'system';
 
 import { ExtensionHost } from './extensions.js';
+import { startWatchdog } from './faults.js';
 import { loadConfig, resolveConfigPath, ensureUserConfig, writeBarEdit, deleteBar, resolveBar } from './config.js';
 import { applyLayerShell, updateLayerShell, namespaceFor } from './surface.js';
 import { attachEditor } from './editor.js';
@@ -94,6 +95,12 @@ app.connect('activate', () => {
     // later edit can bring one back, all without a restart. (GTK quits an app whose
     // last window closes unless held.)
     app.hold();
+
+    // Liveness heartbeat (Stage 2): pings the systemd watchdog / touches the
+    // dev-supervisor heartbeat every 2s. If an extension callback hangs the main
+    // loop, the ping stops → the supervisor kills+restarts us → the crash
+    // breadcrumb attributes the hang to that extension on the next start.
+    startWatchdog();
 
     installHandleCss();
 

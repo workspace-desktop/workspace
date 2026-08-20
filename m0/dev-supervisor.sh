@@ -38,6 +38,28 @@ fi
 MIN_UPTIME=5
 MAX_FAST_CRASHES=5
 BACKOFF_CAP=16
+# Stage 2 liveness: the bar touches HB_FILE every 2s (faults.js watchdog). If it's
+# alive but the heartbeat goes stale past WATCHDOG_TIMEOUT, the main loop is hung
+# (a sync extension callback) — kill it so it restarts and the breadcrumb attributes
+# the hang. A bar we gave up on is retried after BAR_DISABLE_DECAY (self-heal once
+# the offending extension is quarantined or an edit fixes it).
+WATCHDOG_TIMEOUT=6
+BAR_DISABLE_DECAY=300
+HB_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/theshell/bar-heartbeat"
+FAULTS_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/theshell/bar/faults.json"
+
+# Count quarantined extensions in the bar's fault ledger (grep, no jq dependency —
+# faults.js writes pretty JSON so the flag is one-per-line).
+quarantine_count() { grep -c '"quarantined": true' "$FAULTS_FILE" 2>/dev/null || echo 0; }
+# True if the bar process is alive but its heartbeat is stale (hung main loop).
+bar_hung() {
+    kill -0 "$BAR_PID" 2>/dev/null || return 1
+    local hb now
+    hb="$(cat "$HB_FILE" 2>/dev/null || echo 0)"
+    case "$hb" in ''|*[!0-9]*) hb=0 ;; esac
+    now="$(date +%s)"
+    [ "$(( now - hb ))" -ge "$WATCHDOG_TIMEOUT" ]
+}
 
 # Build once up front (dev convenience). Restarts respawn the existing binary — they
 # don't rebuild. A login session may have no toolchain in PATH: then we require a
@@ -402,6 +424,9 @@ backoff_for() {
 CORE_FAST=0
 BAR_FAST=0
 BAR_DISABLED=0
+BAR_DISABLED_AT=0            # when we gave up on the bar (for the decay retry)
+BAR_HANG=0                  # set when we killed the bar for a stale heartbeat
+BAR_QUARANTINED=$(quarantine_count)  # ext-quarantine count as of the last (re)start
 WALL_FAST=0
 WALL_DISABLED=0
 NOTIF_FAST=0
@@ -453,6 +478,26 @@ while true; do
     fi
 
     # --- the-bar (its give-up disables the bar only; the session lives on) ---
+    # A DISABLED bar is retried after a cool-down: whatever killed it (a crashing
+    # extension) is likely quarantined now, or the user fixed a bad edit.
+    if [ "$BAR_DISABLED" = 1 ] && [ "$BAR_DISABLED_AT" -gt 0 ] \
+        && [ $(( $(date +%s) - BAR_DISABLED_AT )) -ge "$BAR_DISABLE_DECAY" ]; then
+        echo "[supervisor] re-enabling the-bar after ${BAR_DISABLE_DECAY}s cool-down"
+        BAR_DISABLED=0
+        BAR_DISABLED_AT=0
+        BAR_FAST=0
+        reap "$BAR_PID" KILL 2>/dev/null || true  # clear any orphaned group children
+        start_bar
+    fi
+    # A HUNG bar (alive but heartbeat stale) is unresponsive — kill it so it restarts
+    # and the breadcrumb attributes the hang. Only after it's had time to start (and
+    # write a first heartbeat), so a slow startup isn't mistaken for a hang.
+    if [ "$BAR_DISABLED" = 0 ] && [ "$BAR_HANG" = 0 ] \
+        && [ "$(( $(date +%s) - BAR_START ))" -ge "$WATCHDOG_TIMEOUT" ] && bar_hung; then
+        echo "[supervisor] the-bar heartbeat stale ≥${WATCHDOG_TIMEOUT}s (main loop hung); killing to restart"
+        BAR_HANG=1
+        reap "$BAR_PID" KILL   # the next iteration's kill -0 sees it dead → restart+attribute
+    fi
     if [ "$BAR_DISABLED" = 0 ] && ! kill -0 "$BAR_PID" 2>/dev/null; then
         wait "$BAR_PID" 2>/dev/null
         rc=$?
@@ -464,16 +509,30 @@ while true; do
         # a CLEAN exit (rc=0) a crash — the bar quits rc=0 to reload its config, so rapid
         # config edits must not trip the crash-loop guard and disable the bar.
         now=$(date +%s)
-        if [ "$rc" -eq 0 ]; then
+        if [ "$BAR_HANG" = 1 ]; then
+            BAR_FAST=$((BAR_FAST + 1))  # a hang counts as a crash regardless of uptime
+        elif [ "$rc" -eq 0 ]; then
             BAR_FAST=0
         elif [ "$up" -lt "$MIN_UPTIME" ] && [ $(( now - CORE_RESTART_AT )) -ge "$MIN_UPTIME" ]; then
             BAR_FAST=$((BAR_FAST + 1))
         else
             BAR_FAST=0
         fi
+        BAR_HANG=0
+        # If the bar quarantined a faulty extension since it last started, the fault
+        # is now contained — give it a fresh crash budget so one bad extension doesn't
+        # burn the bar's give-up allowance.
+        qc="$(quarantine_count)"
+        if [ "$qc" -gt "$BAR_QUARANTINED" ]; then
+            echo "[supervisor] the-bar quarantined a faulty extension; resetting its crash budget"
+            BAR_FAST=0
+        fi
+        BAR_QUARANTINED="$qc"
+        reap "$BAR_PID" TERM  # reap any orphaned in-group children before respawning (S12)
         if [ "$BAR_FAST" -ge "$MAX_FAST_CRASHES" ]; then
-            echo "[supervisor] the-bar crash-looped ${BAR_FAST}× within ${MIN_UPTIME}s; disabling it (session continues)"
+            echo "[supervisor] the-bar crash-looped ${BAR_FAST}× within ${MIN_UPTIME}s; disabling it (retry in ${BAR_DISABLE_DECAY}s)"
             BAR_DISABLED=1
+            BAR_DISABLED_AT=$(date +%s)
         else
             # A clean reload (rc=0) restarts immediately; only real crashes back off.
             if [ "$rc" -eq 0 ]; then b=0; else b="$(backoff_for "$BAR_FAST")"; fi

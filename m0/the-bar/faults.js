@@ -225,3 +225,71 @@ export class FaultLedger {
         this._save();
     }
 }
+
+// ---------------------------------------------------------------------------
+// Stage 2: liveness heartbeat. A sync extension callback that hangs the single
+// main-loop thread makes the bar UNRESPONSIVE while still alive — `kill -0` can't
+// see it. A timer on the main loop pings every WATCHDOG_MS; if the loop hangs the
+// ping stops, and the supervisor (systemd WatchdogSec, or the dev-supervisor via
+// the heartbeat file's staleness) kills + restarts the bar. The breadcrumb, still
+// set from inside the hung callback, then attributes the hang on the next start.
+// ---------------------------------------------------------------------------
+
+const WATCHDOG_MS = 2000;
+
+// Heartbeat file the dev-supervisor stat()s for staleness (the systemd path uses
+// the sd_notify socket instead, but touching this too is harmless).
+export function heartbeatPath() {
+    return GLib.build_filenamev([GLib.get_user_runtime_dir(), 'theshell', 'bar-heartbeat']);
+}
+
+let _notifySock = null;
+let _notifyAddr = null;
+let _notifyDead = false;
+
+// Minimal sd_notify(3): send a datagram to $NOTIFY_SOCKET. No-op off systemd.
+function sdNotify(state) {
+    if (_notifyDead) return;
+    const sockPath = GLib.getenv('NOTIFY_SOCKET');
+    if (!sockPath) return;
+    try {
+        if (!_notifySock) {
+            _notifySock = new Gio.Socket({
+                family: Gio.SocketFamily.UNIX,
+                type: Gio.SocketType.DATAGRAM,
+                protocol: Gio.SocketProtocol.DEFAULT,
+            });
+            _notifySock.init(null);
+            // '@' prefixes an abstract-namespace socket; otherwise a filesystem path.
+            _notifyAddr = sockPath.startsWith('@')
+                ? Gio.UnixSocketAddress.new_with_type(
+                    sockPath.slice(1), -1, Gio.UnixSocketAddressType.ABSTRACT)
+                : Gio.UnixSocketAddress.new(sockPath);
+        }
+        _notifySock.send_to(_notifyAddr, new TextEncoder().encode(state), null);
+    } catch (e) {
+        // If the socket can't be built at all, stop trying (don't log every 2s).
+        _notifyDead = true;
+    }
+}
+
+function touchHeartbeat() {
+    try {
+        GLib.mkdir_with_parents(GLib.path_get_dirname(heartbeatPath()), 0o700);
+        // Content = unix seconds, so a watcher can read staleness without stat().
+        GLib.file_set_contents(heartbeatPath(), String(Math.round(nowMs() / 1000)));
+    } catch (e) {}
+}
+
+// Start the heartbeat. Call once, from the bar's process-once startup.
+export function startWatchdog() {
+    sdNotify('WATCHDOG=1'); // systemd wants a prompt first ping
+    touchHeartbeat();
+    // PRIORITY_HIGH so ordinary paint/idle load doesn't delay the ping and trip a
+    // false timeout — only a genuine main-loop hang stops it.
+    GLib.timeout_add(GLib.PRIORITY_HIGH, WATCHDOG_MS, () => {
+        sdNotify('WATCHDOG=1');
+        touchHeartbeat();
+        return GLib.SOURCE_CONTINUE;
+    });
+}
