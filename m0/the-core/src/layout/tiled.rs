@@ -41,7 +41,18 @@ use super::{
 /// is subtracted as a half-gap on every interior edge of every leaf, so adjacent
 /// tiles end up `GAP` px apart and the outermost tiles sit `GAP / 2` from the
 /// work-area edge. Bumping this is the only change needed to retune spacing.
-const GAP: i32 = 4;
+static GAP_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(4);
+
+/// Set the tile gutter width (config `layout.gap`, px). Applied by
+/// [`TheCore::with_layout`](crate::state) before every layout pass.
+pub fn set_gap(px: i32) {
+    GAP_PX.store(px.clamp(0, 128), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The current tile gutter width.
+fn gap() -> i32 {
+    GAP_PX.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Default split axis for a freshly created two-window split. Horizontal =
 /// side-by-side (the new window opens to the right of the focused one).
@@ -611,8 +622,8 @@ fn layout_tree(
     let mut out = Vec::with_capacity(tree.len());
     if let Some(root) = tree.root {
         // Outer margin: inset the whole work area by half a gap so the outermost
-        // tiles sit GAP/2 from the edge (mirroring the GAP between interior tiles).
-        layout_node(tree, root, inset(area, GAP / 2), &mut out, 0);
+        // tiles sit gap()/2 from the edge (mirroring the gap() between interior tiles).
+        layout_node(tree, root, inset(area, gap() / 2), &mut out, 0);
     }
     out
 }
@@ -695,7 +706,7 @@ fn layout_node(
                     )
                 };
                 // Inset interior boundaries by half a gap each so neighbours end
-                // up GAP px apart (the shared edge contributes GAP/2 from each).
+                // up gap() px apart (the shared edge contributes gap()/2 from each).
                 layout_node(
                     tree,
                     child,
@@ -730,7 +741,7 @@ fn gap_cell(
     count: usize,
     horizontal: bool,
 ) -> Rectangle<i32, Logical> {
-    let half = GAP / 2;
+    let half = gap() / 2;
     let (mut loc, mut size) = (cell.loc, cell.size);
     if horizontal {
         if idx > 0 {
@@ -755,7 +766,7 @@ fn gap_cell(
 }
 
 // ---- Dynamic (non-BSP) strategies: pure `(area, ordered ids) -> rects` ----
-// These return ungapped rects that exactly tile `area`; `compute` applies the GAP
+// These return ungapped rects that exactly tile `area`; `compute` applies the gap()
 // as a uniform half-inset per tile. Each is directly unit-testable.
 
 /// "All in a row": `n` equal cells along the work area's WIDER axis (columns on a
@@ -1009,7 +1020,7 @@ impl Tiled {
                 // Gap each tile, but never drop one: on a degenerate (overcrowded)
                 // output a 0-px tile is clamped to 1px so the window still gets new
                 // geometry rather than going stale at an old position.
-                let r = inset(r, GAP / 2);
+                let r = inset(r, gap() / 2);
                 let size = Size::from((r.size.w.max(1), r.size.h.max(1)));
                 (id, Rectangle::new(r.loc, size))
             })
@@ -1466,7 +1477,7 @@ fn collect_leaves(
 fn gutters_for(tree: &Tree, area: Rectangle<i32, Logical>) -> Vec<Gutter> {
     let mut out = Vec::new();
     if let Some(root) = tree.root {
-        gutters_node(tree, root, inset(area, GAP / 2), &mut out, 0);
+        gutters_node(tree, root, inset(area, gap() / 2), &mut out, 0);
     }
     out
 }
@@ -1528,13 +1539,13 @@ fn gutters_node(
         if i + 1 < children.len() && span > 0 {
             let g = if horizontal {
                 Rectangle::new(
-                    Point::from((edge - GAP / 2, area.loc.y)),
-                    Size::from((GAP, area.size.h)),
+                    Point::from((edge - gap() / 2, area.loc.y)),
+                    Size::from((gap(), area.size.h)),
                 )
             } else {
                 Rectangle::new(
-                    Point::from((area.loc.x, edge - GAP / 2)),
-                    Size::from((area.size.w, GAP)),
+                    Point::from((area.loc.x, edge - gap() / 2)),
+                    Size::from((area.size.w, gap())),
                 )
             };
             out.push(Gutter {
@@ -1626,9 +1637,9 @@ mod tests {
         assert_eq!(rects.len(), 1);
         let (win, r) = rects[0];
         assert_eq!(win, 1);
-        // Single leaf == root inset by GAP/2 on every side.
-        assert_eq!(r.loc, Point::from((GAP / 2, GAP / 2)));
-        assert_eq!(r.size, Size::from((1000 - GAP, 800 - GAP)));
+        // Single leaf == root inset by gap()/2 on every side.
+        assert_eq!(r.loc, Point::from((gap() / 2, gap() / 2)));
+        assert_eq!(r.size, Size::from((1000 - gap(), 800 - gap())));
     }
 
     // (b) Two windows split 50/50 along the default (horizontal) orientation.
@@ -1641,7 +1652,7 @@ mod tests {
 
         // Work area after the outer margin: x in [2, 998], width 996; the shared
         // boundary is at the midpoint (2 + 996/2 = 500), each side then loses
-        // GAP/2 (=2) at the shared edge.
+        // gap()/2 (=2) at the shared edge.
         let (_, left) = rects[0];
         let (_, right) = rects[1];
         // Left: from x=2 to the gutter (500 - 2).
@@ -1652,8 +1663,8 @@ mod tests {
         assert_eq!(right.size, Size::from((998 - (500 + 2), 800 - 4)));
         // Equal halves.
         assert_eq!(left.size.w, right.size.w);
-        // GAP px between them.
-        assert_eq!(right.loc.x - (left.loc.x + left.size.w), GAP);
+        // gap() px between them.
+        assert_eq!(right.loc.x - (left.loc.x + left.size.w), gap());
         assert!(!overlaps_any(&rects));
     }
 
@@ -1669,12 +1680,12 @@ mod tests {
         // margin, last ends at the inset right edge) and share full height.
         let mut by_x = rects.clone();
         by_x.sort_by_key(|(_, r)| r.loc.x);
-        assert_eq!(by_x[0].1.loc.x, GAP / 2);
+        assert_eq!(by_x[0].1.loc.x, gap() / 2);
         let last = by_x.last().unwrap().1;
-        assert_eq!(last.loc.x + last.size.w, 1200 - GAP / 2);
+        assert_eq!(last.loc.x + last.size.w, 1200 - gap() / 2);
         for (_, r) in &rects {
-            assert_eq!(r.loc.y, GAP / 2);
-            assert_eq!(r.size.h, 800 - GAP);
+            assert_eq!(r.loc.y, gap() / 2);
+            assert_eq!(r.size.h, 800 - gap());
         }
     }
 
@@ -1692,9 +1703,9 @@ mod tests {
         // Survivors still cover the full width.
         let mut by_x = rects.clone();
         by_x.sort_by_key(|(_, r)| r.loc.x);
-        assert_eq!(by_x[0].1.loc.x, GAP / 2);
+        assert_eq!(by_x[0].1.loc.x, gap() / 2);
         let last = by_x.last().unwrap().1;
-        assert_eq!(last.loc.x + last.size.w, 1200 - GAP / 2);
+        assert_eq!(last.loc.x + last.size.w, 1200 - gap() / 2);
     }
 
     // (e) A single-child split collapses on removal (tree shape, not just geo).
@@ -1715,7 +1726,7 @@ mod tests {
         // And it now fills the area minus gaps, like a fresh single window.
         let rects = t.compute(area(1000, 800));
         assert_eq!(rects.len(), 1);
-        assert_eq!(rects[0].1.size, Size::from((1000 - GAP, 800 - GAP)));
+        assert_eq!(rects[0].1.size, Size::from((1000 - gap(), 800 - gap())));
     }
 
     // (f) Output-resize re-flows proportionally (same tree, different area).
@@ -1735,8 +1746,8 @@ mod tests {
         assert_eq!(l[0].1.size.w, l[1].1.size.w);
         assert!(l[0].1.size.w > s[0].1.size.w);
         // Full-width coverage at the new size.
-        assert_eq!(l[0].1.loc.x, GAP / 2);
-        assert_eq!(l[1].1.loc.x + l[1].1.size.w, 2000 - GAP / 2);
+        assert_eq!(l[0].1.loc.x, gap() / 2);
+        assert_eq!(l[1].1.loc.x + l[1].1.size.w, 2000 - gap() / 2);
         assert!(!overlaps_any(&large));
     }
 
@@ -1818,7 +1829,7 @@ mod tests {
         let g = g.unwrap();
         assert_eq!(g.boundary, 0);
         assert_eq!(g.axis, Orientation::Horizontal);
-        assert_eq!(g.span, 1000 - GAP); // span is the split area minus the outer half-gaps
+        assert_eq!(g.span, 1000 - gap()); // span is the split area minus the outer half-gaps
                                         // Deep inside the left tile is not a gutter.
         assert!(t.gutter_under(Point::from((120.0, 400.0)), 6).is_none());
     }
@@ -1961,7 +1972,7 @@ mod tests {
 
     #[test]
     fn compute_dispatches_on_strategy_and_gaps_tiles() {
-        // Via the real compute() path (collect_leaves → strategy fn → GAP inset).
+        // Via the real compute() path (collect_leaves → strategy fn → gap() inset).
         let mut t = tiled_with(3);
         t.strategy = TilingStrategy::Rows;
         let r = t.compute(area(1000, 600));

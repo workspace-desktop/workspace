@@ -6,6 +6,7 @@
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 
 // How close to a screen edge (px) a right-click must land for the menu to offer
 // creating a bar on that edge.
@@ -50,15 +51,23 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null) {
     box.append(item('New Terminal', { enabled: false }));
     box.append(sep());
     box.append(
-        item('Edit Wallpaper…', {
-            enabled: !!settingsPath,
+        item('Change Wallpaper…', {
             onClick: () => {
                 try {
-                    // setsid → its own group, so it isn't tied to the wallpaper's lifecycle
-                    // (the wallpaper respawns on config reload).
-                    Gio.Subprocess.new(['setsid', 'gjs', '-m', settingsPath], Gio.SubprocessFlags.NONE);
+                    // The REAL settings app, Appearance page — not the legacy
+                    // mini-editor (live finding). setsid → its own group, so it
+                    // isn't tied to the wallpaper's lifecycle (the wallpaper
+                    // respawns on config reload).
+                    const root = GLib.getenv('THESHELL_ROOT');
+                    const script = root
+                        ? GLib.build_filenamev([root, 'the-settings', 'run-settings.sh'])
+                        : GLib.build_filenamev([
+                            GLib.path_get_dirname(settingsPath || ''),
+                            '..', 'the-settings', 'run-settings.sh',
+                        ]);
+                    Gio.Subprocess.new(['setsid', script, 'appearance'], Gio.SubprocessFlags.NONE);
                 } catch (e) {
-                    logError(e, 'the-wallpaper: could not launch the settings GUI');
+                    logError(e, 'the-wallpaper: could not launch Settings');
                 }
             },
         })
