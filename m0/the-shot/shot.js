@@ -19,6 +19,7 @@
 // resident instance.
 
 import Gtk from 'gi://Gtk?version=4.0';
+import GdkPixbuf from 'gi://GdkPixbuf';
 import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
@@ -102,6 +103,93 @@ let activeWs = 0; // only active-workspace windows are on screen to capture
 let workspaces = null;
 let refreshUi = () => {};
 
+// FREEZE-AT-OPEN: the moment the tool opens, a full capture is taken while the
+// overlay is still transparent, then displayed as the overlay's background — the
+// screen the user reacted to is the screen they shoot, even if reality moves on
+// (user report: "freeze immediately so you don't miss something"). Screen and
+// region captures serve from the frozen frame; window capture stays live (it
+// re-renders the chosen window on demand).
+let freezePath = null;
+let freezePicture = null; // set once the widget tree exists
+
+function discardFreeze() {
+    if (freezePath) {
+        try {
+            Gio.File.new_for_path(freezePath).delete(null);
+        } catch (e) { /* already collected/moved */ }
+        freezePath = null;
+    }
+    if (freezePicture) freezePicture.set_visible(false);
+}
+
+function armFreeze() {
+    discardFreeze();
+    if (!controlOut) {
+        win.set_opacity(1); // no channel — show the live/dimmed UI as before
+        return;
+    }
+    const name = `freeze-${GLib.get_monotonic_time()}`;
+    controlRequest(`FULL ${name}`, (path, err) => {
+        if (err) {
+            if (visible) win.set_opacity(1);
+            return;
+        }
+        let tries = 0;
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+            if (!visible) return GLib.SOURCE_REMOVE;
+            if (GLib.file_test(path, GLib.FileTest.EXISTS)) {
+                freezePath = path;
+                try {
+                    freezePicture?.set_filename(path);
+                    freezePicture?.set_visible(true);
+                } catch (e) {
+                    logError(e, 'the-shot: could not display the frozen frame');
+                }
+                win.set_opacity(1);
+                return GLib.SOURCE_REMOVE;
+            }
+            if (++tries > 20) {
+                win.set_opacity(1); // freeze never landed — degrade to the live UI
+                return GLib.SOURCE_REMOVE;
+            }
+            return GLib.SOURCE_CONTINUE;
+        });
+    });
+}
+
+// A region capture cropped CLIENT-SIDE from the frozen frame (physical-pixel
+// exact: scale window-logical coords by the capture's actual dimensions).
+function captureRegionFromFreeze(r) {
+    try {
+        const pb = GdkPixbuf.Pixbuf.new_from_file(freezePath);
+        const lw = Math.max(1, win.get_width());
+        const lh = Math.max(1, win.get_height());
+        const sx = pb.get_width() / lw;
+        const sy = pb.get_height() / lh;
+        let x = Math.round(r.x * sx);
+        let y = Math.round(r.y * sy);
+        let w = Math.max(1, Math.round(r.w * sx));
+        let h = Math.max(1, Math.round(r.h * sy));
+        x = Math.min(Math.max(0, x), pb.get_width() - 1);
+        y = Math.min(Math.max(0, y), pb.get_height() - 1);
+        w = Math.min(w, pb.get_width() - x);
+        h = Math.min(h, pb.get_height() - y);
+        const sub = pb.new_subpixbuf(x, y, w, h);
+        const out = GLib.build_filenamev([
+            GLib.path_get_dirname(freezePath),
+            `area-${GLib.get_monotonic_time()}.png`,
+        ]);
+        sub.savev(out, 'png', [], []);
+        freezePath = null; // the full frame stays on disk; only the crop is collected
+        ghost();
+        collect(out);
+        return true;
+    } catch (e) {
+        logError(e, 'the-shot: frozen-region crop failed; falling back to live capture');
+        return false;
+    }
+}
+
 function show() {
     if (!win) return;
     region = null;
@@ -112,14 +200,18 @@ function show() {
     }
     refreshWindows(() => refreshUi());
     visible = true;
-    win.set_opacity(1);
+    // Present TRANSPARENT first: the freeze capture renders while our surface is
+    // a no-op buffer, so the tool never photobombs its own frozen frame.
+    win.set_opacity(0);
     win.set_sensitive(true);
     win.set_visible(true);
     win.present();
+    armFreeze();
 }
 function hide() {
     if (!win) return;
     visible = false;
+    discardFreeze();
     win.set_visible(false);
     win.set_opacity(1);
     win.set_sensitive(true);
@@ -312,8 +404,16 @@ app.connect('activate', () => {
     // A Fixed root so the region rectangle can be positioned freely; the pill floats
     // bottom-centre via an overlay.
     const overlay = new Gtk.Overlay();
+    // Base layer: the frozen frame (hidden until armFreeze lands it). COVER keeps
+    // it pixel-aligned with the screen it replaces; input passes through.
+    freezePicture = new Gtk.Picture({
+        visible: false,
+        can_target: false,
+        content_fit: Gtk.ContentFit.COVER,
+    });
     const canvas = new Gtk.Fixed();
-    overlay.set_child(canvas);
+    overlay.set_child(freezePicture);
+    overlay.add_overlay(canvas);
     win.set_child(overlay);
 
     // The visible drag rectangle (region mode).
@@ -420,9 +520,21 @@ app.connect('activate', () => {
     refreshUi();
 
     snap.connect('clicked', () => {
-        if (mode === 'screen') capture('screen');
-        else if (mode === 'window' && pickedWindow !== null) capture('window', pickedWindow);
-        else if (mode === 'region' && region) capture('region', region);
+        if (mode === 'screen') {
+            // The frozen frame IS the screen capture — collect it directly.
+            if (freezePath) {
+                const p = freezePath;
+                freezePath = null; // collect() moves it; don't double-delete on hide
+                ghost();
+                collect(p);
+            } else {
+                capture('screen');
+            }
+        } else if (mode === 'window' && pickedWindow !== null) {
+            capture('window', pickedWindow);
+        } else if (mode === 'region' && region) {
+            if (!(freezePath && captureRegionFromFreeze(region))) capture('region', region);
+        }
     });
 
     // --- region drag on the dimmed screen ------------------------------------------

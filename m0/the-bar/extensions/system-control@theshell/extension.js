@@ -122,6 +122,7 @@ function buildHeader(ctx, life) {
     settingsBtn.update_property([Gtk.AccessibleProperty.LABEL], ['Settings']);
     settingsBtn.connect('clicked', () => {
         const { Gio, GLib } = ctx;
+        life.close(); // out of the way of the window it opens
         try {
             const root = GLib.getenv('THESHELL_ROOT');
             const selfDir = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
@@ -144,6 +145,7 @@ function buildHeader(ctx, life) {
     shot.set_tooltip_text('Screenshot');
     shot.update_property([Gtk.AccessibleProperty.LABEL], ['Screenshot']);
     shot.connect('clicked', () => {
+        life.close(); // the shot UI owns the screen next; the first Esc must reach IT
         // Ask the Core to open the-shot — the Core must spawn it so it inherits the
         // private control fd captures flow over. Spawning run-shot.sh ourselves would
         // give the-shot no control channel (and no way to capture).
@@ -1172,6 +1174,11 @@ export function enable(ctx) {
         alive: () => !disposed,
         onCleanup: (fn) => ctx.onCleanup(fn),
         onOpen: (fn) => openHooks.push(fn),
+        // Close the quick-settings popover — used by actions that open another
+        // surface (Settings, the screenshot UI): leaving the popover up put it in
+        // the way, and its grab ate the first Esc meant for the new surface
+        // (user report). Assigned once the popover exists below.
+        close: () => {},
     };
 
     const btn = new Gtk.MenuButton({ icon_name: 'emblem-system-symbolic', tooltip_text: 'System controls' });
@@ -1396,6 +1403,11 @@ export function enable(ctx) {
     }
 
     pop.set_child(panel);
+    life.close = () => {
+        try {
+            pop.popdown();
+        } catch (e) { /* already down */ }
+    };
     btn.set_popover(pop);
     return btn;
 }
