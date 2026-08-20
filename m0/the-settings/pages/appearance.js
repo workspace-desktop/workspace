@@ -97,7 +97,7 @@ function themeCard(t, isCurrent, onPick) {
 
 function build(ctx) {
     const { widget, box } = page('Appearance',
-        'Themes are one CSS file — picking one restyles every shell surface live (see THEMING.md).');
+        'A theme is one CSS file. Picking one restyles every shell surface live; see THEMING.md.');
 
     // --- Style ---
     const cards = new Gtk.FlowBox({
@@ -108,7 +108,7 @@ function build(ctx) {
         row_spacing: 8,
         homogeneous: true,
     });
-    const customNote = dim('A custom theme.css is active — picking a theme above replaces it.');
+    const customNote = dim('A custom theme.css is active. Picking a theme above replaces it.');
     const rebuildCards = () => {
         let child = cards.get_first_child();
         while (child) {
@@ -122,7 +122,7 @@ function build(ctx) {
             if (t.file && themeSource(t) === null) continue; // not shipped here
             cards.append(themeCard(t, t.id === cur, (picked) => {
                 if (applyTheme(picked)) rebuildCards();
-                else ctx.oops(`Writing ${THEME_TARGET} failed — check permissions/disk.`);
+                else ctx.oops(`Writing ${THEME_TARGET} failed. Check permissions and disk space.`);
             }));
         }
     };
@@ -212,7 +212,7 @@ function build(ctx) {
             b.add_css_class('flat');
             b.connect('clicked', () => {
                 if (!writeConfigPatch({ shell: { ...shellCfg(), accent: hex } }))
-                    ctx.oops('Writing config.json failed — check permissions/disk.');
+                    ctx.oops('Writing config.json failed. Check permissions and disk space.');
                 syncAccent();
             });
             swBtns.push([b, hex]);
@@ -231,7 +231,7 @@ function build(ctx) {
     };
     const patchWp = (patch) => {
         const ok = writeConfigPatch({ wallpaper: { ...wp(), ...patch } });
-        if (!ok) ctx.oops('Writing config.json failed — check permissions/disk.');
+        if (!ok) ctx.oops('Writing config.json failed. Check permissions and disk space.');
         syncPreview();
         return ok;
     };

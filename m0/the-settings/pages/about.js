@@ -32,7 +32,7 @@ function build(_ctx) {
     const name = new Gtk.Label({ label: 'Workspace', xalign: 0 });
     name.add_css_class('about-hero-title');
     hero.append(name);
-    hero.append(dim('A from-scratch, GNOME-faithful, component-isolated desktop shell — its own Wayland compositor, with every surface an isolated process.'));
+    hero.append(dim('A from-scratch, GNOME-faithful desktop shell. It runs its own Wayland compositor, and every surface is an isolated process.'));
     box.append(hero);
 
     const shellVersion = infoRow('Shell version', 'development checkout');
@@ -70,11 +70,11 @@ function build(_ctx) {
     box.append(group('System', rows));
 
     box.append(group('Documentation', [
-        infoRow('Configuration', 'CONFIG.md — bars, wallpaper, displays.json'),
-        infoRow('Theming', 'THEMING.md — one CSS file restyles everything'),
-        infoRow('Bar extensions', 'the-bar/EXTENSIONS.md — every bar item is a hot-reloadable extension'),
+        infoRow('Configuration', 'CONFIG.md covers bars, wallpaper, displays.json'),
+        infoRow('Theming', 'THEMING.md. One CSS file restyles everything'),
+        infoRow('Bar extensions', 'the-bar/EXTENSIONS.md. Every bar item is a hot-reloadable extension'),
     ]));
-    box.append(dim('Right-click any bar to edit it in place. Settings pages marked “Planned” are designed and awaiting their shell plumbing.'));
+    box.append(dim('Right-click any bar to edit it in place. Settings pages marked "Planned" are designed and awaiting their shell plumbing.'));
     return widget;
 }
 

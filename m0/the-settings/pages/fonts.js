@@ -42,7 +42,7 @@ function fontRow(st, title, subtitle, key) {
 
 function build(ctx) {
     const { widget, box } = page('Fonts',
-        'Different eyes need different type — these apply to every app that follows the desktop font settings.');
+        'These apply to every app that follows the desktop font settings.');
 
     const st = ifaceSettings();
     if (!st) {

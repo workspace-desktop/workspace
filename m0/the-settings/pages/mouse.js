@@ -8,7 +8,7 @@ import { page, group, dim, plannedRow } from '../lib/widgets.js';
 
 function build(_ctx) {
     const { widget, box } = page('Mouse & Touchpad',
-        'Pointer devices are handled by libinput in the compositor; per-device tuning lands with the Core’s input-config channel.');
+        "libinput in the compositor handles pointer devices; per-device tuning lands with the input-config channel.");
 
     const speed = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, -1, 1, 0.1);
     speed.set_size_request(200, -1);

@@ -32,7 +32,11 @@ function build(ctx) {
     let liveLayouts = [];
 
     // Workspace counting policy — GNOME-style dynamic, or a fixed number.
-    const policyDd = Gtk.DropDown.new_from_strings(['Dynamic (like GNOME)', 'Fixed number']);
+    const policyDd = Gtk.DropDown.new_from_strings(['Dynamic', 'Fixed number']);
+    // Constant width: the selected label's natural size differing between the
+    // two options reflowed the entire group's control column on switch (user
+    // report) — pin the dropdown wide enough for either.
+    policyDd.set_size_request(150, -1);
     const countSpin = Gtk.SpinButton.new_with_range(1, 16, 1);
     countSpin.set_value(4);
     countSpin.set_sensitive(false);
@@ -122,7 +126,7 @@ function build(ctx) {
         // Workspaces1.Layouts readback (falls back to "—" if unavailable).
         const live = liveLayouts;
         for (let ws = 0; ws < wsCount; ws++) {
-            const label = ws === active ? `Workspace ${ws + 1} — active` : `Workspace ${ws + 1}`;
+            const label = ws === active ? `Workspace ${ws + 1} · active` : `Workspace ${ws + 1}`;
             const dd = Gtk.DropDown.new_from_strings(['—', ...LAYOUT_LABELS]);
             const liveIdx = LAYOUTS.indexOf(live[ws]);
             dd.set_selected(liveIdx >= 0 ? liveIdx + 1 : 0);
@@ -219,10 +223,10 @@ function build(ctx) {
                                                 } catch (e2) { liveLayouts = []; }
                                                 rebuild(activeNow);
                                             });
-                                        status.set_label('Workspaces are live — layouts apply instantly.');
+                                        status.set_label('Workspaces are live. Layouts apply instantly.');
                                     } catch (e) {
                                         rebuild(-1);
-                                        status.set_label('Workspace service unavailable — showing defaults.');
+                                        status.set_label('The workspace service is unavailable. Showing defaults.');
                                     }
                                 });
                         });
@@ -243,10 +247,10 @@ function build(ctx) {
         proxy = null;
     });
 
-    const edges = new Gtk.Switch({ active: true });
+    const edges = new Gtk.Switch({ active: false });
     box.append(group('Behaviour', [
         row('Hot corner', 'The top-left corner opens the overview (always on)', dim('Built in')),
-        plannedRow('Active screen edges', 'Drag a window to an edge to tile it', edges),
+        plannedRow('Active screen edges', 'Snap FLOATING windows by dragging to a screen edge. (Mixed-mode drag-retiling between windows is built in.)', edges),
     ]));
 
     box.append(dim('Fullscreen apps get a workspace of their own under the dynamic policy, macOS-style.'));

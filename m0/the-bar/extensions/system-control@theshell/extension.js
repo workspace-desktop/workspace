@@ -122,6 +122,7 @@ function buildHeader(ctx, life) {
     settingsBtn.update_property([Gtk.AccessibleProperty.LABEL], ['Settings']);
     settingsBtn.connect('clicked', () => {
         const { Gio, GLib } = ctx;
+        life.close(); // out of the way of the window it opens
         try {
             const root = GLib.getenv('THESHELL_ROOT');
             const selfDir = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
@@ -144,6 +145,11 @@ function buildHeader(ctx, life) {
     shot.set_tooltip_text('Screenshot');
     shot.update_property([Gtk.AccessibleProperty.LABEL], ['Screenshot']);
     shot.connect('clicked', () => {
+        // Close FIRST and wait for the unmap: the tool freezes the frame at open,
+        // and a still-fading popover would be in the frozen shot (user report).
+        life.closeThen(() => fireShot(ctx));
+    });
+    const fireShot = (ctx) => {
         // Ask the Core to open the-shot — the Core must spawn it so it inherits the
         // private control fd captures flow over. Spawning run-shot.sh ourselves would
         // give the-shot no control channel (and no way to capture).
@@ -165,7 +171,7 @@ function buildHeader(ctx, life) {
                 }
             }
         );
-    });
+    };
     row.append(shot);
 
 
@@ -188,7 +194,18 @@ function buildHeader(ctx, life) {
         margin_start: 10,
         margin_end: 10,
     });
-    mbox.append(new Gtk.Label({ label: 'Power', xalign: 0 }));
+    {
+        // GNOME's submenu header: a circular icon badge + a bold title.
+        const head = new Gtk.Box({ spacing: 12 });
+        head.add_css_class('qs-power-head');
+        const badge = new Gtk.Image({ icon_name: 'system-shutdown-symbolic', pixel_size: 16 });
+        badge.add_css_class('qs-power-badge');
+        head.append(badge);
+        const title = new Gtk.Label({ label: 'Power Off', xalign: 0 });
+        title.add_css_class('qs-power-title');
+        head.append(title);
+        mbox.append(head);
+    }
 
     const run = (action) => {
         if (action === 'exit') {
@@ -230,7 +247,9 @@ function buildHeader(ctx, life) {
 
     const addAction = (label, action, destructive, body) => {
         const btn = new Gtk.Button({ label });
-        if (destructive) btn.add_css_class('destructive-action');
+        btn.add_css_class('flat');
+        btn.add_css_class('qs-power-row');
+        btn.get_child().set_halign(Gtk.Align.START);
         ctx.connect(btn, 'clicked', () => {
             menu.popdown();
             if (!destructive) {
@@ -256,9 +275,10 @@ function buildHeader(ctx, life) {
         mbox.append(btn);
     };
     addAction('Suspend', 'Suspend', false, '');
-    addAction('Exit Workspace', 'exit', true, 'Log out of the Workspace session and return to the login screen.');
-    addAction('Reboot', 'Reboot', true, 'Restart the computer.');
-    addAction('Power Off', 'PowerOff', true, 'Shut the computer down.');
+    addAction('Restart…', 'Reboot', true, 'Restart the computer.');
+    addAction('Power Off…', 'PowerOff', true, 'Shut the computer down.');
+    mbox.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL }));
+    addAction('Log Out…', 'exit', true, 'Log out of the Workspace session and return to the login screen.');
 
     menu.set_child(mbox);
     ctx.connect(power, 'clicked', () => menu.popup());
@@ -286,43 +306,127 @@ function isClosedError(ctx, err) {
 // --- volume: PipeWire via pactl -------------------------------------------------
 
 function buildVolume(ctx, life) {
-    const { GLib } = ctx;
+    const { Gtk, GLib } = ctx;
     const SINK = '@DEFAULT_SINK@';
+    const SOURCE = '@DEFAULT_SOURCE@';
     const box = section(ctx);
     box.append(sectionHeading(ctx, 'Volume'));
-    const { row, scale, icon } = sliderRow(ctx, 'audio-volume-high-symbolic');
-    box.append(row);
 
-    let uiUpdating = false;
-    let muted = false;
-    const write = debouncer(ctx, life, 60);
-
-    const refresh = () => {
-        spawn(ctx, life, ['pactl', 'get-sink-volume', SINK], (ok, out) => {
-            if (ok) {
-                const m = out.match(/(\d+)%/); // integer % is locale-safe (dB uses a comma)
-                if (m) {
-                    uiUpdating = true;
-                    scale.set_value(Math.min(100, parseInt(m[1], 10)));
-                    uiUpdating = false;
-                }
+    // One `wpctl status` section → [{id, name, isDefault}] (same parse as the
+    // settings Sound page: any OTHER section header terminates ours).
+    const parseDevices = (stdout, sectionName) => {
+        const devices = [];
+        let inside = false;
+        for (const line of String(stdout).split('\n')) {
+            const header = line.match(/^ [├└]─ (\w+):/);
+            if (header) {
+                inside = header[1] === sectionName.replace(':', '');
+                continue;
             }
-            spawn(ctx, life, ['pactl', 'get-sink-mute', SINK], (ok2, out2) => {
-                if (ok2) {
-                    muted = /:\s*yes/i.test(out2);
-                    scale.set_opacity(muted ? 0.5 : 1.0);
-                    icon.set_from_icon_name(muted ? 'audio-volume-muted-symbolic' : 'audio-volume-high-symbolic');
-                }
-            });
-        });
+            if (!inside) continue;
+            const m = line.match(/^ [│ ]\s+(\*)?\s*(\d+)\.\s+(.+?)\s*\[vol:/);
+            if (m) devices.push({ id: m[2], name: m[3].trim(), isDefault: !!m[1] });
+        }
+        return devices;
     };
 
-    ctx.connect(scale, 'value-changed', () => {
-        if (uiUpdating) return;
-        const v = Math.round(scale.get_value());
-        write(() => spawn(ctx, life, ['pactl', 'set-sink-volume', SINK, `${v}%`], null));
-    });
+    // A volume ROW with a chevron flyout listing that direction's devices —
+    // GNOME's QS anatomy: slider for level, chevron to move the default.
+    const audioRow = (iconName, mutedIcon, dir) => {
+        const { row, scale, icon } = sliderRow(ctx, iconName);
+        const chev = new Gtk.ToggleButton({ icon_name: 'go-next-symbolic' });
+        chev.add_css_class('qs-flat-chev'); // plain arrow on the popover background —
+        // the split-pill half-capsule belongs to the toggle grid, not sliders.
+        row.append(chev);
+        const list = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
+        const rev = new Gtk.Revealer({
+            transition_type: Gtk.RevealerTransitionType.SLIDE_DOWN,
+            transition_duration: 160,
+        });
+        const pad = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
+        pad.add_css_class('qs-sub');
+        pad.append(list);
+        rev.set_child(pad);
+        ctx.connect(chev, 'toggled', () => {
+            rev.set_reveal_child(chev.get_active());
+            chev.set_icon_name(chev.get_active() ? 'pan-down-symbolic' : 'go-next-symbolic');
+            if (chev.get_active()) refreshDevices();
+        });
+
+        const wpSection = dir === 'sink' ? 'Sinks' : 'Sources';
+        const refreshDevices = () => spawn(ctx, life, ['wpctl', 'status'], (ok, out) => {
+            if (!ok || !life.alive()) return;
+            const devices = parseDevices(out, wpSection);
+            for (let c = list.get_first_child(); c; c = list.get_first_child()) list.remove(c);
+            for (const d of devices) {
+                const b = new Gtk.Button();
+                b.add_css_class('flat');
+                b.add_css_class('qs-sub-row');
+                const hb = new Gtk.Box({ spacing: 8 });
+                hb.append(new Gtk.Label({ label: d.name, xalign: 0, hexpand: true, ellipsize: 3, max_width_chars: 28 }));
+                if (d.isDefault) hb.append(new Gtk.Image({ icon_name: 'object-select-symbolic', pixel_size: 14 }));
+                b.set_child(hb);
+                ctx.connect(b, 'clicked', () => {
+                    spawn(ctx, life, ['wpctl', 'set-default', d.id], () => refreshDevices());
+                });
+                list.append(b);
+            }
+        });
+
+        const getV = dir === 'sink' ? 'get-sink-volume' : 'get-source-volume';
+        const setV = dir === 'sink' ? 'set-sink-volume' : 'set-source-volume';
+        const getM = dir === 'sink' ? 'get-sink-mute' : 'get-source-mute';
+        const target = dir === 'sink' ? SINK : SOURCE;
+        let uiUpdating = false;
+        const write = debouncer(ctx, life, 60);
+        const refresh = () => {
+            spawn(ctx, life, ['pactl', getV, target], (ok, out) => {
+                if (ok) {
+                    const m = out.match(/(\d+)%/); // integer % is locale-safe (dB uses a comma)
+                    if (m) {
+                        uiUpdating = true;
+                        scale.set_value(Math.min(100, parseInt(m[1], 10)));
+                        uiUpdating = false;
+                    }
+                    row.set_visible(true);
+                } else if (dir === 'source') {
+                    row.set_visible(false); // no microphone at all → no dead slider
+                    rev.set_reveal_child(false);
+                    rev.set_visible(false); // a lingering open flyout would orphan (bot)
+                }
+                spawn(ctx, life, ['pactl', getM, target], (ok2, out2) => {
+                    if (ok2) {
+                        const muted = /:\s*yes/i.test(out2);
+                        scale.set_opacity(muted ? 0.5 : 1.0);
+                        icon.set_from_icon_name(muted ? mutedIcon : iconName);
+                    }
+                });
+            });
+        };
+        ctx.connect(scale, 'value-changed', () => {
+            if (uiUpdating) return;
+            const v = Math.round(scale.get_value());
+            write(() => spawn(ctx, life, ['pactl', setV, target, `${v}%`], null));
+        });
+        return { row, rev, refresh, refreshDevices };
+    };
+
+    const out = audioRow('audio-volume-high-symbolic', 'audio-volume-muted-symbolic', 'sink');
+    const mic = audioRow('audio-input-microphone-symbolic', 'microphone-sensitivity-muted-symbolic', 'source');
+    box.append(out.row);
+    box.append(out.rev);
+    box.append(mic.row);
+    box.append(mic.rev);
+
+    const refresh = () => {
+        out.refresh();
+        mic.refresh();
+    };
     life.onOpen(refresh);
+    life.onOpen(() => {
+        out.refreshDevices();
+        mic.refreshDevices();
+    });
 
     // Availability: `pactl info` succeeds only when PulseAudio/pipewire-pulse is reachable.
     spawn(ctx, life, ['pactl', 'info'], (ok) => {
@@ -361,7 +465,7 @@ function buildVolume(ctx, life) {
                     return; // cancelled on reload
                 }
                 if (line === null) return; // pipe closed / server gone
-                if (/ on sink | on server /.test(line)) bounce(refresh);
+                if (/ on (sink|source) | on server /.test(line)) bounce(refresh);
                 loop();
             });
         loop();
@@ -508,136 +612,6 @@ function buildBrightness(ctx, life) {
             }
         });
     });
-
-    return box;
-}
-
-// --- network: NetworkManager (system bus) ---------------------------------------
-
-const NM = 'org.freedesktop.NetworkManager';
-const NM_PATH = '/org/freedesktop/NetworkManager';
-
-function buildNetwork(ctx, life) {
-    const { Gio, GLib } = ctx;
-    const box = section(ctx);
-    box.append(sectionHeading(ctx, 'Network'));
-
-    const statusRow = new ctx.Gtk.Box({ spacing: 8 });
-    const icon = new ctx.Gtk.Image({ icon_name: 'network-offline-symbolic' });
-    const label = new ctx.Gtk.Label({ label: 'Disconnected', xalign: 0, hexpand: true, single_line_mode: true });
-    const wifiToggle = new ctx.Gtk.Switch({ tooltip_text: 'Wi-Fi', valign: ctx.Gtk.Align.CENTER });
-    statusRow.append(icon);
-    statusRow.append(label);
-    statusRow.append(wifiToggle);
-    box.append(statusRow);
-
-    let nm = null;
-    let uiUpdating = false;
-
-    const render = () => {
-        if (!nm) return;
-        const state = nm.get_cached_property('State')?.get_uint32() ?? 0; // 50+ = connected
-        const type = nm.get_cached_property('PrimaryConnectionType')?.get_string()?.[0] || '';
-        const wifiOn = nm.get_cached_property('WirelessEnabled')?.get_boolean() ?? false;
-        const connected = state >= 50;
-        icon.set_from_icon_name(
-            !connected ? 'network-offline-symbolic' : type === '802-11-wireless' ? 'network-wireless-symbolic' : 'network-wired-symbolic'
-        );
-        uiUpdating = true;
-        wifiToggle.set_active(wifiOn);
-        uiUpdating = false;
-        const primaryPath = nm.get_cached_property('PrimaryConnection')?.get_string()?.[0];
-        if (connected && primaryPath && primaryPath !== '/') {
-            Gio.DBus.system.call(
-                NM,
-                primaryPath,
-                'org.freedesktop.DBus.Properties',
-                'Get',
-                new GLib.Variant('(ss)', ['org.freedesktop.NetworkManager.Connection.Active', 'Id']),
-                new GLib.VariantType('(v)'),
-                Gio.DBusCallFlags.NONE,
-                -1,
-                life.cancel,
-                (c, res) => {
-                    if (!life.alive()) return;
-                    try {
-                        const [v] = c.call_finish(res).deepUnpack();
-                        label.set_label(v.deepUnpack() || 'Connected');
-                    } catch (e) {
-                        label.set_label('Connected');
-                    }
-                }
-            );
-        } else {
-            label.set_label(connected ? 'Connected' : 'Disconnected');
-        }
-    };
-
-    ctx.connect(wifiToggle, 'notify::active', () => {
-        if (uiUpdating || !nm) return;
-        Gio.DBus.system.call(
-            NM,
-            NM_PATH,
-            'org.freedesktop.DBus.Properties',
-            'Set',
-            new GLib.Variant('(ssv)', [NM, 'WirelessEnabled', new GLib.Variant('b', wifiToggle.get_active())]),
-            null,
-            Gio.DBusCallFlags.NONE,
-            -1,
-            life.cancel,
-            (c, res) => {
-                if (!life.alive()) return;
-                try {
-                    c.call_finish(res);
-                } catch (e) {
-                    ctx.logError(e, 'NM WirelessEnabled');
-                }
-            }
-        );
-    });
-
-    const settingsBtn = new ctx.Gtk.Button({ label: 'Network settings…', has_frame: false });
-    settingsBtn.get_child().set_halign(ctx.Gtk.Align.START);
-    settingsBtn.set_sensitive(false);
-    hasExe(ctx, life, 'nm-connection-editor', (has) => {
-        if (!has || !life.alive()) return;
-        settingsBtn.set_sensitive(true);
-        ctx.connect(settingsBtn, 'clicked', () => {
-            try {
-                ctx.Gio.Subprocess.new(['setsid', 'nm-connection-editor'], ctx.Gio.SubprocessFlags.NONE);
-            } catch (e) {
-                ctx.logError(e, 'launch nm-connection-editor');
-            }
-        });
-    });
-    box.append(settingsBtn);
-
-    Gio.DBusProxy.new_for_bus(
-        Gio.BusType.SYSTEM,
-        Gio.DBusProxyFlags.NONE,
-        null,
-        NM,
-        NM_PATH,
-        NM,
-        life.cancel,
-        (o, res) => {
-            if (!life.alive()) return;
-            try {
-                nm = Gio.DBusProxy.new_for_bus_finish(res);
-            } catch (e) {
-                ctx.log('NetworkManager unavailable; hiding network');
-                return;
-            }
-            if (!nm.get_name_owner()) {
-                ctx.log('NetworkManager not running; hiding network');
-                nm = null;
-                return;
-            }
-            box.set_visible(true);
-            ctx.connect(nm, 'g-properties-changed', () => render());
-            render();
-        }
-    );
 
     return box;
 }
@@ -827,13 +801,24 @@ function buildToggleGrid(ctx, life) {
     const col = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 8 });
     let row = null;
     let cells = 0;
+    let filler = null; // reserves the empty half of an odd row (uniform pill widths)
     const revealers = [];
     const place = (w, revealer = null) => {
         if (cells % 2 === 0) {
             row = new Gtk.Box({ spacing: 8, homogeneous: true });
             col.append(row);
+            row.append(w);
+            // Reserve the second half NOW: a row left with one pill (e.g. the
+            // async Bluetooth probe landing last) must not stretch full width.
+            filler = new Gtk.Box();
+            row.append(filler);
+        } else {
+            if (filler) {
+                row.remove(filler);
+                filler = null;
+            }
+            row.append(w);
         }
-        row.append(w);
         cells += 1;
         if (revealer) {
             // The panel spans the full width and lives directly under the row
@@ -930,7 +915,30 @@ function buildToggleGrid(ctx, life) {
   <signal name="ActiveChanged"><arg type="u" name="id"/></signal>
   <signal name="LayoutsChanged"><arg type="s" name="layouts"/></signal>
 </interface></node>`);
-        const { w, b } = pill('view-grid-symbolic', 'Tiling');
+        // Chevron flyout listing the layout MODES for this workspace — same
+        // anatomy as the Network/Bluetooth pills (user request). Rows are built
+        // once; sync() re-marks the current mode.
+        const tilingDetail = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
+        const modeRows = new Map(); // mode -> { btn, check }
+        for (const [label, m] of [['Tiling', 'tiling'], ['Mixed', 'mixed'], ['Floating', 'floating']]) {
+            const rowBtn = new Gtk.Button();
+            rowBtn.add_css_class('flat');
+            rowBtn.add_css_class('qs-sub-row');
+            const hb = new Gtk.Box({ spacing: 8 });
+            hb.append(new Gtk.Label({ label, xalign: 0, hexpand: true }));
+            const check = new Gtk.Image({ icon_name: 'object-select-symbolic', pixel_size: 14, visible: false });
+            hb.append(check);
+            rowBtn.set_child(hb);
+            tilingDetail.append(rowBtn);
+            modeRows.set(m, { btn: rowBtn, check });
+        }
+        const msBtn = new Gtk.Button({ label: 'Multitasking settings…' });
+        msBtn.add_css_class('flat');
+        msBtn.add_css_class('qs-sub-row');
+        ctx.connect(msBtn, 'clicked', () => openSettingsPage(ctx, 'multitasking'));
+        tilingDetail.append(msBtn);
+
+        const { w, b, rev } = pill('view-grid-symbolic', 'Tiling', tilingDetail);
         b.set_sensitive(false);
         let applying = false;
         const tilingMode = () => {
@@ -965,9 +973,25 @@ function buildToggleGrid(ctx, life) {
                                 ? 'Tiling on this workspace is turned on. Click to turn off.'
                                 : 'Tiling on this workspace is turned off. Click to turn on.');
                             b._activeWs = active;
+                            const cur = layouts[active] || 'floating';
+                            for (const [m, r] of modeRows) r.check.set_visible(m === cur);
                         } catch (e2) { /* Core restarting */ }
                     });
             };
+            for (const [m, r] of modeRows) {
+                ctx.connect(r.btn, 'clicked', () => {
+                    // Before the first sync there is no trustworthy workspace id —
+                    // a click would target ws 0 regardless of reality (bot review).
+                    if (b._activeWs === undefined) return;
+                    const ws = b._activeWs;
+                    p.call('SetLayout', new GLib.Variant('(us)', [ws, m]),
+                        Gio.DBusCallFlags.NONE, -1, null, (pp, res) => {
+                            try { pp.call_finish(res); } catch (e2) {
+                                ctx.logError(e2, `qs: SetLayout(${m}) failed`);
+                            }
+                        });
+                });
+            }
             ctx.subscribeSignal(p, 'ActiveChanged', sync);
             ctx.subscribeSignal(p, 'LayoutsChanged', sync);
             sync();
@@ -984,7 +1008,7 @@ function buildToggleGrid(ctx, life) {
                     });
             });
         });
-        place(w);
+        place(w, rev);
     } catch (e) { ctx.logError(e, 'qs: tiling toggle'); }
 
     // Network — GNOME's split pill: the toggle flips the active connection,
@@ -1291,6 +1315,13 @@ export function enable(ctx) {
         alive: () => !disposed,
         onCleanup: (fn) => ctx.onCleanup(fn),
         onOpen: (fn) => openHooks.push(fn),
+        // Close the quick-settings popover — used by actions that open another
+        // surface (Settings, the screenshot UI): leaving the popover up put it in
+        // the way, and its grab ate the first Esc meant for the new surface
+        // (user report). Assigned once the popover exists below.
+        close: () => {},
+        // Close, then run fn once the popover has actually unmapped (freeze-safe).
+        closeThen: (fn) => fn(),
     };
 
     const btn = new Gtk.MenuButton({ icon_name: 'emblem-system-symbolic', tooltip_text: 'System controls' });
@@ -1502,7 +1533,9 @@ export function enable(ctx) {
 
     // Each builder is optional + isolated: a throw is caught and that section is dropped, so
     // one broken subsystem can never blank the panel.
-    for (const build of [buildHeader, buildVolume, buildBrightness, buildToggleGrid, buildMedia, buildNetwork]) {
+    // buildNetwork intentionally absent: the Network split-pill's flyout carries
+    // the connection list + Settings link, so a bottom section would duplicate it.
+    for (const build of [buildHeader, buildVolume, buildBrightness, buildToggleGrid, buildMedia]) {
         let w = null;
         try {
             w = build(ctx, life);
@@ -1513,6 +1546,47 @@ export function enable(ctx) {
     }
 
     pop.set_child(panel);
+    life.close = () => {
+        try {
+            pop.popdown();
+        } catch (e) { /* already down */ }
+    };
+    // Close, then act only once the popover is genuinely gone: the screenshot
+    // tool freezes the frame the moment it opens, and firing while the popover
+    // was still fading captured the popover itself (user report). 'closed' +
+    // ~90ms covers the unmap commit reaching the compositor; a 400ms fallback
+    // guarantees the action fires even if 'closed' got swallowed.
+    life.closeThen = (fn) => {
+        const { GLib } = ctx;
+        let fired = false;
+        let closedId = 0;
+        const done = () => {
+            if (fired) return;
+            fired = true;
+            if (closedId) {
+                pop.disconnect(closedId); // the fallback path must not leak a handler
+                closedId = 0;
+            }
+            GLib.timeout_add(GLib.PRIORITY_DEFAULT, 90, () => {
+                if (life.alive()) fn(); // never fire into a disposed extension (bot)
+                return GLib.SOURCE_REMOVE;
+            });
+        };
+        if (!pop.get_visible()) {
+            done();
+            return;
+        }
+        closedId = pop.connect('closed', () => done());
+        try {
+            pop.popdown();
+        } catch (e) {
+            done();
+        }
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
+            if (life.alive()) done();
+            return GLib.SOURCE_REMOVE;
+        });
+    };
     btn.set_popover(pop);
     return btn;
 }

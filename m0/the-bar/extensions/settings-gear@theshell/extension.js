@@ -3,10 +3,10 @@
 // click-outside / Escape via the compositor's popup grab.
 
 const MODES = [
-    ['Tiling — BSP', 'tiled'],
-    ['Tiling — Rows', 'rows'],
-    ['Mixed — BSP', 'mixed'],
-    ['Mixed — Rows', 'mixed-rows'],
+    ['Tiling: BSP', 'tiled'],
+    ['Tiling: Rows', 'rows'],
+    ['Mixed: BSP', 'mixed'],
+    ['Mixed: Rows', 'mixed-rows'],
     ['Floating', 'floating'],
 ];
 

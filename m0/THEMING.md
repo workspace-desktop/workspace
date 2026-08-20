@@ -1,14 +1,14 @@
 # Theming Workspace
 
 Every shell surface is GTK4, so themes are **one plain CSS file** with everything
-GTK CSS supports — colors, gradients, borders, shadows, transitions.
+GTK CSS supports: colors, gradients, borders, shadows, transitions.
 
 ## Quick start
 
 Create `~/.config/theshell/theme.css` (or point `$THESHELL_THEME` at a file) and
-save. Edits apply **live** to every running component — no restarts. Delete the
+save. Edits apply **live** to every running component, no restarts. Delete the
 file to go back to stock. A starter theme ships at `config/theme.example.css`, and three curated themes live in
-`config/themes/` (nord, sunset, mono) — copy any of them into place.
+`config/themes/` (nord, sunset, mono). Copy any of them into place.
 
 ```css
 /* a gradient top bar */
@@ -27,7 +27,7 @@ Root surfaces (target a whole component):
 | class | surface |
 |---|---|
 | `.theshell-bar-window` | each bar's window (transparent by default; the surface below paints) |
-| `.bar-surface` | a bar's visible body — background, radius (`radius` config adds `.bar-radius-<n>`) |
+| `.bar-surface` | a bar's visible body: background, radius (`radius` config adds `.bar-radius-<n>`) |
 | `.theshell-grid` | the app grid window |
 | `.theshell-launcher` | the launcher window |
 | `.theshell-shot` | the screenshot overlay window |
@@ -55,6 +55,6 @@ priority, so plain rules win without `!important` fights.
 
 ## Sharing a theme
 
-A theme is the one file — copy it, publish it, drop a friend's into place. Keep
+A theme is the one file. Copy it, publish it, drop a friend's into place. Keep
 selectors to the classes above and it will survive shell updates; anything else
 (GTK-internal node names) may shift between GTK versions.

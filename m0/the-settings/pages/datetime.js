@@ -33,7 +33,7 @@ function build(_ctx) {
             const ntp = /NTP=yes/.test(res.stdout);
             const sync = /NTPSynchronized=yes/.test(res.stdout);
             tzRow._value.set_label(tz.trim());
-            ntpRow._value.set_label(ntp ? (sync ? 'On — synchronized' : 'On — not synchronized') : 'Off');
+            ntpRow._value.set_label(ntp ? (sync ? 'On, synchronized' : 'On, not synchronized') : 'Off');
         } else {
             tzRow._value.set_label(GLib.DateTime.new_now_local().get_timezone_abbreviation());
             ntpRow._value.set_label('unknown');

@@ -1,21 +1,21 @@
 # Shell config (`config.json`)
 
 One strict-JSON file describes every **Bar**. It's parsed by the GJS bar (`JSON.parse`),
-and later by the Rust core (`serde_json`) and the bash supervisor (`jq`) — zero extra
+and later by the Rust core (`serde_json`) and the bash supervisor (`jq`). Zero extra
 deps. The primary editor will be the in-place right-click UI; hand-editing is fully
 supported too. Loader: [`the-bar/config.js`](the-bar/config.js).
 
 ## Where it lives (first that exists wins)
 
-1. `$THESHELL_CONFIG` — explicit override
+1. `$THESHELL_CONFIG`: explicit override
 2. `$XDG_CONFIG_HOME/theshell/config.json` → default `~/.config/theshell/config.json` (the user config; what the edit UI writes)
-3. `/etc/xdg/theshell/config.json` — optional system-wide
-4. in-tree [`config/config.default.json`](config/config.default.json) — seeds #2 on first run
-5. built-in fallback baked into the bar — if nothing loads, today's single top bar. **The session always boots.**
+3. `/etc/xdg/theshell/config.json`: optional system-wide
+4. in-tree [`config/config.default.json`](config/config.default.json): seeds #2 on first run
+5. built-in fallback baked into the bar: if nothing loads, today's single top bar. **The session always boots.**
 
 ## Reliability rules
 
-- Unknown top-level keys and unknown Bar fields are **ignored**, never fatal — new
+- Unknown top-level keys and unknown Bar fields are **ignored**, never fatal, so new
   settings can be added without a version bump.
 - A `version` newer than the bar understands → log + built-in fallback (never mis-parse).
 - A **single malformed bar is dropped with a log**; sibling bars still load.
@@ -34,11 +34,11 @@ supported too. Loader: [`the-bar/config.js`](the-bar/config.js).
 
 There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **modes**
 (presets) of it. Two widgets side by side = the `start`/`center`/`end` slots of one bar.
-"Two bars on the top edge" = **two stacked rows** (two Bar entries) — they never overlap.
+"Two bars on the top edge" = **two stacked rows** (two Bar entries); they never overlap.
 
 | field | type | default | meaning |
 |---|---|---|---|
-| `id` | string **(required)** | — | stable unique id (edit-UI, per-bar state, layer namespace) |
+| `id` | string **(required)** | (none) | stable unique id (edit-UI, per-bar state, layer namespace) |
 | `name` | string | `id` | label for the edit-UI |
 | `enabled` | bool | `true` | toggle without deleting |
 | `output` | `primary` / `all` / connector | `primary` | target monitor (M0 = one output) |
@@ -50,9 +50,9 @@ There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **mode
 | `size` | int px (`0` = auto) | by mode | thickness across the bar |
 | `radius` | int px | `0` | corner radius of the bar surface (also settable in the right-click editor) |
 | `margin` | int or `{top,right,bottom,left}` | `0` | gap from the edge (floating) |
-| `x` / `y` | int px (`≥ 0`) | `0` | **`free` only** — offset from the top-left corner (drag the bar to set) |
-| `width` / `height` | int px (`0` = natural) | `0` | **`free` only** — fixed size |
-| `exclusive` | `auto` / `respect` / `ignore` / int | by mode | space reservation — the edge-meeting knob (below) |
+| `x` / `y` | int px (`≥ 0`) | `0` | **`free` only**; offset from the top-left corner (drag the bar to set) |
+| `width` / `height` | int px (`0` = natural) | `0` | **`free` only**; fixed size |
+| `exclusive` | `auto` / `respect` / `ignore` / int | by mode | space reservation, the edge-meeting knob (below) |
 | `reveal` | `always` / `autohide` / `dodge` / `overview` | `always` | visibility behaviour (below) |
 | `stack` | int (`0` = outermost) | `0` | row order among bars sharing an edge |
 | `keyboard` | `none` / `on-demand` / `exclusive` | `none` | keyboard-interactivity |
@@ -60,31 +60,31 @@ There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **mode
 
 ### `mode` presets
 
-- **`bar`** — full-edge strip that reserves space: `length:fill`, `exclusive:auto`, `size:32`.
-- **`dock`** — content-sized, stays clear of other bars but reserves nothing: `length:fit`, `exclusive:respect`, `margin:8`. A macOS dock = `mode:dock`, `edge:bottom`.
-- **`floating`** — a **floating bar**: a full-length strip detached from the edge by a margin (empty all around), reserves nothing: `length:fill`, `exclusive:ignore`, `size:32`, `margin:12`.
-- **`free`** — free floating: a content-or-fixed-size widget placed at an arbitrary `x`/`y` (offset from the top-left corner), overlapping everything: `length:fit`, `exclusive:ignore`, `x:12`, `y:12`. **Drag the whole bar** (in the right-click editor) to move it, or set `x`/`y`/`width`/`height` precisely; `width`/`height` `0` = natural. Implemented via a single top-left layer-shell anchor + the x/y as margins.
+- **`bar`** is a full-edge strip that reserves space: `length:fill`, `exclusive:auto`, `size:32`.
+- **`dock`** is content-sized, stays clear of other bars but reserves nothing: `length:fit`, `exclusive:respect`, `margin:8`. A macOS dock = `mode:dock`, `edge:bottom`.
+- **`floating`** is a **floating bar**, a full-length strip detached from the edge by a margin (empty all around) that reserves nothing: `length:fill`, `exclusive:ignore`, `size:32`, `margin:12`.
+- **`free`** is free floating, a content-or-fixed-size widget placed at an arbitrary `x`/`y` (offset from the top-left corner), overlapping everything: `length:fit`, `exclusive:ignore`, `x:12`, `y:12`. **Drag the whole bar** (in the right-click editor) to move it, or set `x`/`y`/`width`/`height` precisely; `width`/`height` `0` = natural. Implemented via a single top-left layer-shell anchor + the x/y as margins.
 
 > **Changed:** `floating` used to be a content-sized overlay (`length:fit`, `size:0`, no margin). That behaviour is now **`free`**. A bar that explicitly overrides `length`/`size` keeps its values (presets only fill unset fields).
 
-> **Changed (`free` placement):** `free` no longer uses `margin` — it's placed by `x`/`y` (offset from the top-left corner), defaulting to `12`/`12`. A pre-existing `free` bar that relied on the old `margin:12` inset now sits at the top-left corner instead of centered; set `x`/`y` (or drag it) to reposition.
+> **Changed (`free` placement):** `free` no longer uses `margin`. It's placed by `x`/`y` (offset from the top-left corner), defaulting to `12`/`12`. A pre-existing `free` bar that relied on the old `margin:12` inset now sits at the top-left corner instead of centered; set `x`/`y` (or drag it) to reposition.
 
 Resolution per field: explicit value → mode preset → global default.
 
 ### `exclusive` (edge-meeting)
 
-- `auto` / int `>0` — **reserve** a full-edge strip of that thickness; windows are pushed clear. **Only valid with `length:fill`** — wlr exclusive zones are inherently full-edge, so the loader coerces a reserve request on a non-fill bar to `respect`.
-- `respect` (`0`) — reserve nothing, but **position inside the remaining free zone** (stays clear of other bars).
-- `ignore` (`-1`) — reserve nothing **and** ignore other bars (may overlap).
+- `auto` / int `>0`: **reserve** a full-edge strip of that thickness; windows are pushed clear. **Only valid with `length:fill`**; wlr exclusive zones are inherently full-edge, so the loader coerces a reserve request on a non-fill bar to `respect`.
+- `respect` (`0`): reserve nothing, but **position inside the remaining free zone** (stays clear of other bars).
+- `ignore` (`-1`): reserve nothing **and** ignore other bars (may overlap).
 
 ### `reveal` (visibility)
 
 `always` and `overview` work today; `autohide` / `dodge` are still **reserved** (validated, no-op for now):
 
-- `always` — normal, always visible.
-- `autohide` — hidden off the edge; slides out on mouse hover.
-- `dodge` — smart-hide: hidden when a window overlaps it, or an app is fullscreen.
-- `overview` — GNOME-dash style: hidden until the overview opens, shown while it is. Keep it on `"layer": "top"` (or `"overlay"`) — the overview draws its backdrop **over** the Background/Bottom layers, so a `background` bar would be dimmed and buried behind it (and unclickable). A `top`/`overlay` bar renders above the backdrop and stays interactive. The bar stays a normal always-mapped surface (tagged `theshell-dash:<id>`, floating so it reserves no space); **the Core** maps it into the scene only while the overview is showing and unmaps it otherwise (the-bar can't hide a layer surface itself without crashing). Configure it by right-clicking it from within the overview, where it appears.
+- `always`: normal, always visible.
+- `autohide`: hidden off the edge; slides out on mouse hover.
+- `dodge`: smart-hide, hidden when a window overlaps it, or an app is fullscreen.
+- `overview`: GNOME-dash style, hidden until the overview opens, shown while it is. Keep it on `"layer": "top"` (or `"overlay"`). The overview draws its backdrop **over** the Background/Bottom layers, so a `background` bar would be dimmed and buried behind it (and unclickable). A `top`/`overlay` bar renders above the backdrop and stays interactive. The bar stays a normal always-mapped surface (tagged `theshell-dash:<id>`, floating so it reserves no space); **the Core** maps it into the scene only while the overview is showing and unmaps it otherwise (the-bar can't hide a layer surface itself without crashing). Configure it by right-clicking it from within the overview, where it appears.
 
 A macOS-style dock = `mode:dock` + `edge:bottom`. The GNOME dash = `mode:dock` + `layer:top` + `reveal:overview` + `edge:bottom`.
 
@@ -95,41 +95,41 @@ A macOS-style dock = `mode:dock` + `edge:bottom`. The GNOME dash = `mode:dock` +
   "enabled": true, "instanceId": "top-bar::clock", "settings": { "format": "24h" } }
 ```
 
-- `slot` — `start` / `center` / `end` (orientation-relative). Omitted → the extension's
+- `slot`: `start` / `center` / `end` (orientation-relative). Omitted → the extension's
   manifest default `position`.
-- `order` — lower mounts first within a slot. Omitted → the extension's manifest `order`.
-- `enabled` — `false` **removes** the extension from the bar (a tombstone: the entry stays in
+- `order`: lower mounts first within a slot. Omitted → the extension's manifest `order`.
+- `enabled`: `false` **removes** the extension from the bar (a tombstone: the entry stays in
   the file so re-adding restores its placement; the extension's code stops running).
-- `instanceId` — stable per-placement id (defaults to `<bar id>::<uuid>`). Lets the **same
+- `instanceId`: stable per-placement id (defaults to `<bar id>::<uuid>`). Lets the **same
   widget appear on multiple bars** (e.g. a clock on every screen).
-- `settings` — per-instance blob handed to the extension via `ctx.settings`.
+- `settings`: per-instance blob handed to the extension via `ctx.settings`.
 
 Every item has a `type`, defaulting to `"extension"` (the shape above).
 
 **`autoMount`** (per bar, default `true`): whether discovered extensions mount on this
-bar WITHOUT an items[] entry. `false` = an opt-in bar (a purpose-built dock): only
+bar WITHOUT an items[] entry. `false` = an opt-in bar (a purpose-built dock); only
 explicit, enabled items[] entries mount, and everything else waits in the editor's
 "+ Add extension" palette. (An extension can also opt ITSELF out of auto-mounting
-everywhere with `"auto-mount": false` in its manifest — see EXTENSIONS.md.)
+everywhere with `"auto-mount": false` in its manifest, see EXTENSIONS.md.)
 
 **Multiple bars:** every enabled `bars[]` entry is its own layer-shell surface, built,
 reconfigured and torn down LIVE as the config changes. Right-clicking the desktop near
 a screen edge offers **"New bar on the <edge>"**, which appends an empty opt-in dock
-there — populate it from its editor.
+there. Populate it from its editor.
 
 **Extension items are ADDITIVE per-uuid overrides.** Every discovered extension auto-mounts at
-its manifest slot/order UNLESS an item overrides it — so an absent `items`, a partial `items`,
+its manifest slot/order UNLESS an item overrides it, so an absent `items`, a partial `items`,
 or a spacer-only `items` never hides or moves an unlisted extension (an absent config reproduces
 today's bar exactly). An item just tweaks one extension: `slot`/`order` **move/reorder** it,
 `enabled:false` **removes** it. Right-click the bar background → the **Extensions** section to
 add / remove / move / reorder live (no restart), plus **+ Add extension** to bring a removed one
-back. You can also edit **directly on the bar**: right-click any item for its context menu
+back. You can also edit **directly on the bar**. Right-click any item for its context menu
 (move / nudge / remove), and while the editor is open every gap shows a **+** insertion point
 that adds a removed extension or a spacer exactly there.
 
 ### Spacers
 
-A **spacer** is an empty layout item (`"type": "spacer"`) — it mounts no extension, it just
+A **spacer** is an empty layout item (`"type": "spacer"`). It mounts no extension, it just
 takes up room in a slot so you can spread widgets out:
 
 ```jsonc
@@ -137,19 +137,19 @@ takes up room in a slot so you can spread widgets out:
 { "type": "spacer", "slot": "end", "order": 0, "grow": false, "size": 40 }
 ```
 
-- `grow` (default `true`) — eats all slack along the bar axis (a `hexpand`/`vexpand` box), so
+- `grow` (default `true`): eats all slack along the bar axis (a `hexpand`/`vexpand` box), so
   it springs its slot-mates apart / pushes them to the far end. `grow` only has slack to eat
   in `length: fill` bars; in a content-sized `fit`/dock/free bar it collapses to nothing.
-- `size` — fixed pixels along the axis when `grow` is `false` (clamped 1–4096).
-- `slot` / `order` — same as extensions; a spacer interleaves with extensions by `order`.
-- `id` — optional stable handle (auto-assigned `spacer-N` if omitted).
+- `size`: fixed pixels along the axis when `grow` is `false` (clamped 1–4096).
+- `slot` / `order`: same as extensions; a spacer interleaves with extensions by `order`.
+- `id`: optional stable handle (auto-assigned `spacer-N` if omitted).
 
 Spacers apply **live** (add/remove/edit them in the right-click editor without a restart);
 they layer on top of the auto-mounted extensions, so they never disturb extension placement.
 
 ## Wallpaper
 
-The `wallpaper` section draws the desktop background — a `layer:background` surface per
+The `wallpaper` section draws the desktop background, a `layer:background` surface per
 monitor, behind all windows. Rendered by `the-wallpaper`.
 
 ```jsonc
@@ -190,7 +190,7 @@ and swaps the image live.
   `workspaces.<ws>.default` → global `outputs.<connector>` → global `default`.
 - A per-workspace entry is always a **single image** (it overrides even folder/slideshow
   mode); workspaces with no override keep the global source (folder slideshow or image).
-- Omit `workspaces` entirely for the classic one-wallpaper-everywhere behavior — fully
+- Omit `workspaces` entirely for the classic one-wallpaper-everywhere behavior, fully
   back-compatible. The app-grid workspace thumbnails preview each workspace's resolved image.
 
 ### Folder source (slideshow / random)
@@ -232,23 +232,23 @@ Set `"source": "folder"` to draw from a directory of images instead of a fixed f
 ```
 
 - Icons render on the PRIMARY monitor's wallpaper surface (the `Outputs1` primary flag;
-  first monitor when unset): double-click opens a file, right-click offers Open / Move
+  first monitor when unset). Double-click opens a file, right-click offers Open / Move
   to Trash, and the grid live-updates as the folder changes. `~/Desktop` is created on
   first enable if the system doesn't have one.
 - `.desktop` launchers show their app identity and launch the app ONLY when trusted:
-  owned by you, executable, and not group/world-writable (`chmod u+x,go-w file.desktop`)
-  — the same semantics GNOME uses. An untrusted launcher renders as the plain file it
+  owned by you, executable, and not group/world-writable (`chmod u+x,go-w file.desktop`),
+  the same semantics GNOME uses. An untrusted launcher renders as the plain file it
   is, so a downloaded `.desktop` can't execute arbitrary commands behind a friendly icon.
 - `stacks` groups loose files by kind (Images, Documents, Videos, Music, Archives, …);
   folders stay individual, a single-file "stack" renders as the plain file, and clicking
-  a stack opens its contents in a grid. `stacks` without `icons` is ignored — the
+  a stack opens its contents in a grid. `stacks` without `icons` is ignored. The
   Settings app greys the toggle out accordingly (Appearance → Desktop).
 
 ## Workspaces (`workspaces.json`)
 
 `~/.config/theshell/workspaces.json` (override: `$THESHELL_WORKSPACES`) stores the
 counting policy: `{"policy":"dynamic"}` (GNOME-style: grows as used, one always
-empty at the end, empties collapse when left — the default) or
+empty at the end, empties collapse when left; the default) or
 `{"policy":"fixed","count":4}`. Under the dynamic policy, fullscreening a window
 moves it to a workspace of its own, macOS-style, and returns it on unfullscreen.
 
@@ -259,16 +259,16 @@ from the settings UI, any 0.5–3.0 value by hand). Fractional scales render
 natively for clients speaking `wp-fractional-scale-v1` (GTK4 does); everything
 else integer-scales and the compositor resamples.
 
-Displays are the one setting **not** in `config.json`: the Core owns them end-to-end.
+Displays are the one setting **not** in `config.json`. The Core owns them end-to-end.
 `~/.config/theshell/displays.json` (override: `$THESHELL_DISPLAYS`) stores one *profile
-per monitor set* — the set is fingerprinted by each monitor's **EDID identity**
+per monitor set*. The set is fingerprinted by each monitor's **EDID identity**
 (`make|model|serial`), so a saved arrangement is restored whenever the same monitors are
 connected **whatever ports they're on** (rewiring the PC doesn't scramble the layout).
 Per monitor it records mode (`width`/`height`/`refresh_mhz`), `position`, `orientation`,
 `enabled`, `mirror_of` (identity of the cloned monitor, for mirror-all or a
 projector-clones-main-monitor mix), and `primary`.
 
-Nobody edits this file by hand in the normal flow: the **Displays** panel in
+Nobody edits this file by hand in the normal flow. The **Displays** panel in
 `the-settings` talks to the Core's `org.theshell.Outputs1` bus API (`GetState` /
 `Apply` / `Changed`, see `../shell-bus-api.md` §7.4); a successful `Apply` persists the
 profile. The Core never overwrites an unparseable file (same never-clobber rule as the

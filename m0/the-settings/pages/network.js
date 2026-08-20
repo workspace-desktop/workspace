@@ -29,7 +29,7 @@ function promptPassword(parent, ssid, onDone) {
         margin_start: 18,
         margin_end: 18,
     });
-    v.append(new Gtk.Label({ label: `“${ssid}” is protected. Enter its password:`, xalign: 0, wrap: true }));
+    v.append(new Gtk.Label({ label: `"${ssid}" is protected. Enter its password:`, xalign: 0, wrap: true }));
     const entry = new Gtk.PasswordEntry({ show_peek_icon: true });
     v.append(entry);
     const btns = new Gtk.Box({ spacing: 8, halign: Gtk.Align.END });
@@ -87,7 +87,7 @@ function build(ctx) {
         const rescanBtn = new Gtk.Button({ label: 'Rescan', halign: Gtk.Align.START });
         rescanBtn.connect('clicked', () => scanWifi(true));
         if (!res.ok) {
-            wifiHolder.append(dim('Wi-Fi scan failed — try Rescan.'));
+            wifiHolder.append(dim('The Wi-Fi scan failed. Try Rescan.'));
             wifiHolder.append(rescanBtn);
             return;
         }
@@ -162,7 +162,7 @@ function build(ctx) {
             const [dev, type, state, conn] = splitTerse(line);
             if (!dev || type === 'loopback') continue;
             if (type === 'wifi') haveWifi = true;
-            rows.push(infoRow(`${dev} (${type})`, conn ? `${conn} — ${state}` : state));
+            rows.push(infoRow(`${dev} (${type})`, conn ? `${conn} · ${state}` : state));
         }
         if (rows.length) statusHolder.append(group('Devices', rows));
         else statusHolder.append(dim('No network devices found.'));

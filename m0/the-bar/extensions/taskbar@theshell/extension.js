@@ -408,6 +408,25 @@ export function enable(ctx) {
                         },
                     });
                 }
+                // App Info: the software center's detail page (works for Flatpaks
+                // and repo apps alike). Only offered when a store exists to open it.
+                const store = ['gnome-software', 'bazaar'].find(
+                    (bin) => GLib.find_program_in_path(bin) !== null);
+                if (store) {
+                    entries.push({
+                        label: 'App Info',
+                        activate: () => {
+                            try {
+                                const argv = store === 'gnome-software'
+                                    ? ['setsid', 'gnome-software', `--details=${w.app_id}`]
+                                    : ['setsid', 'bazaar', 'window', '--auto-service', `--appstream=${w.app_id}`];
+                                Gio.Subprocess.new(argv, Gio.SubprocessFlags.NONE);
+                            } catch (e) {
+                                ctx.logError(e, 'taskbar: App Info failed');
+                            }
+                        },
+                    });
+                }
             }
             const group = w.wins && w.wins.length > 1 ? w.wins : [w];
             entries.push({

@@ -37,7 +37,7 @@ function build(_ctx) {
     clearBtn.connect('clicked', () => proxy?.ClearHistoryRemote(() => {}));
     const liveGroup = group(null, [
         row('Do Not Disturb', 'Banners are silenced; critical alerts break through; everything still lands in the history', dndSw),
-        row('Notification history', 'Kept for this session (the bar’s bell shows it)', clearBtn),
+        row('Notification history', "Kept for this session; the bell on the bar shows it", clearBtn),
     ]);
 
     const sync = () => {
@@ -53,7 +53,7 @@ function build(_ctx) {
         note.set_label('');
         holder.append(placeholder('preferences-system-notifications-symbolic',
             'Notification service not running',
-            'The shell’s notification daemon serves toasts and history in a full session. Nested under another desktop, the host owns notifications.'));
+            "In a full session the shell serves toasts and history itself. Nested under another desktop, the host owns notifications."));
     };
 
     try {
@@ -75,7 +75,7 @@ function build(_ctx) {
                     }
                     proxy = p;
                     p.connectSignal('Changed', () => sync());
-                    note.set_label('Served by the-notifications (freedesktop spec; toasts top-right, history in the bar’s bell).');
+                    note.set_label("Served by the-notifications: freedesktop spec, toasts top-right, history in the bell.");
                     holder.append(liveGroup);
                     syncing = true;
                     dndSw.set_active(result?.[0] === true);
