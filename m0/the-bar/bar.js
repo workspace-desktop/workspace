@@ -690,6 +690,12 @@ function installHandleCss() {
             // Quick settings, GNOME-46 language: round icon buttons up top, a
             // grid of capsule toggles (accent-filled while ON), a fat slider.
             '.quick-settings .qs-round { border-radius: 99px; min-width: 26px; min-height: 26px; padding: 5px; background: alpha(currentColor, 0.1); }' +
+            // The power submenu, GNOME anatomy: badge + bold title, flat rows.
+            '.theshell-menu .qs-power-head { margin: 2px 4px 6px 4px; }' +
+            '.theshell-menu .qs-power-badge { background: alpha(currentColor, 0.12); border-radius: 99px; min-width: 34px; min-height: 34px; padding: 9px; }' +
+            '.theshell-menu .qs-power-title { font-weight: 700; font-size: 1.1em; }' +
+            '.theshell-menu .qs-power-row { background: transparent; border-radius: 8px; padding: 8px 12px; }' +
+            '.theshell-menu .qs-power-row:hover { background: alpha(currentColor, 0.08); }' +
             '.quick-settings .qs-round:hover { background: alpha(currentColor, 0.18); }' +
             // Uniform pill height: subtitle pills (Power Mode) must not be taller
             // than plain ones — a fixed content min-height fits the two-line case

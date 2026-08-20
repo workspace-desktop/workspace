@@ -194,7 +194,18 @@ function buildHeader(ctx, life) {
         margin_start: 10,
         margin_end: 10,
     });
-    mbox.append(new Gtk.Label({ label: 'Power', xalign: 0 }));
+    {
+        // GNOME's submenu header: a circular icon badge + a bold title.
+        const head = new Gtk.Box({ spacing: 12 });
+        head.add_css_class('qs-power-head');
+        const badge = new Gtk.Image({ icon_name: 'system-shutdown-symbolic', pixel_size: 16 });
+        badge.add_css_class('qs-power-badge');
+        head.append(badge);
+        const title = new Gtk.Label({ label: 'Power Off', xalign: 0 });
+        title.add_css_class('qs-power-title');
+        head.append(title);
+        mbox.append(head);
+    }
 
     const run = (action) => {
         if (action === 'exit') {
@@ -236,7 +247,9 @@ function buildHeader(ctx, life) {
 
     const addAction = (label, action, destructive, body) => {
         const btn = new Gtk.Button({ label });
-        if (destructive) btn.add_css_class('destructive-action');
+        btn.add_css_class('flat');
+        btn.add_css_class('qs-power-row');
+        btn.get_child().set_halign(Gtk.Align.START);
         ctx.connect(btn, 'clicked', () => {
             menu.popdown();
             if (!destructive) {
@@ -262,9 +275,10 @@ function buildHeader(ctx, life) {
         mbox.append(btn);
     };
     addAction('Suspend', 'Suspend', false, '');
-    addAction('Exit Workspace', 'exit', true, 'Log out of the Workspace session and return to the login screen.');
-    addAction('Reboot', 'Reboot', true, 'Restart the computer.');
-    addAction('Power Off', 'PowerOff', true, 'Shut the computer down.');
+    addAction('Restart…', 'Reboot', true, 'Restart the computer.');
+    addAction('Power Off…', 'PowerOff', true, 'Shut the computer down.');
+    mbox.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL }));
+    addAction('Log Out…', 'exit', true, 'Log out of the Workspace session and return to the login screen.');
 
     menu.set_child(mbox);
     ctx.connect(power, 'clicked', () => menu.popup());
