@@ -218,6 +218,12 @@ pub struct TheCore {
     /// overlay planes are notoriously broken (the classic "black squares
     /// around the cursor" on vmwgfx) — compose everything on the primary.
     pub virtual_gpu: bool,
+    /// True when a vmwgfx device is present — scopes the FULL-FRAME damage
+    /// workaround (see `damage_all_buffer`) to the one driver that needs it.
+    /// Other virtual drivers (vboxvideo, virtio) handle partial updates fine,
+    /// and full-frame flooding THEM makes the host-side upload fall visibly
+    /// behind (high fps counter, chunked screen updates).
+    pub vmwgfx: bool,
     /// Hot-corner hysteresis: true while the pointer sits in the top-left
     /// trigger zone, so one shove toggles the overview exactly once and the
     /// pointer must leave the (larger) re-arm zone before it can fire again.
@@ -336,6 +342,14 @@ pub struct TheCore {
     pub shutdown_fade_started: Option<std::time::Duration>,
     /// The full-desktop black rect the fade renders (resized to the outputs bbox).
     pub shutdown_fade_buffer: SolidColorBuffer,
+    /// Virtual-GPU damage forcer: a fully TRANSPARENT full-screen solid whose
+    /// buffer is `update()`d every rendered frame — each update bumps its damage
+    /// commit, so the damage tracker reports the whole output dirty and the
+    /// commit's damage clips are full-frame. VirtualBox's emulated VMSVGA wedges
+    /// the display engine on partial-damage uploads (kernel: `vmwgfx ... Failed
+    /// to open channel`, the black-squares-then-black crash); full frames only
+    /// never exercise that path. Unused (never updated) on real hardware.
+    pub damage_all_buffer: SolidColorBuffer,
     /// Boot splash: a "Workspace" wordmark centered on the first output while
     /// the session assembles; dismissed (fade-out) when the first layer surface
     /// arrives (bar/wallpaper) or after a timeout. `None` = not yet dismissed;
@@ -556,10 +570,18 @@ impl TheCore {
                     }
                 }
             }
-            !drivers.is_empty() && drivers.iter().all(|d| virt(d))
+            let any_vmwgfx = drivers.iter().any(|d| d == "vmwgfx");
+            (
+                !drivers.is_empty() && drivers.iter().all(|d| virt(d)),
+                any_vmwgfx,
+            )
         };
+        let (virtual_gpu_detected, vmwgfx_detected) = virtual_gpu_detected;
         if virtual_gpu_detected {
-            tracing::info!("virtual GPU(s) detected — reduced animations, primary-plane compositing");
+            tracing::info!(
+                vmwgfx = vmwgfx_detected,
+                "virtual GPU(s) detected — reduced animations, primary-plane compositing"
+            );
         }
 
         // Workspace policy: GNOME-style dynamic by default (starts with one
@@ -634,6 +656,7 @@ impl TheCore {
                 Err(_) => virtual_gpu_detected,
             },
             virtual_gpu: virtual_gpu_detected,
+            vmwgfx: vmwgfx_detected,
             hot_corner_inside: false,
             overview_scroll_accum: 0.0,
             dead_layer_surfaces: std::collections::HashSet::new(),
@@ -663,6 +686,7 @@ impl TheCore {
             display_revert_timer: None,
             shutdown_fade_started: None,
             shutdown_fade_buffer: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 1.0]),
+            damage_all_buffer: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 0.0]),
             boot_splash_dismissed: None,
             boot_splash_buffer: None,
             grid_guard: RespawnGuard::default(),

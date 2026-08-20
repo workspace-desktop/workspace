@@ -107,6 +107,12 @@ pub struct UdevData {
     /// A handle to the libinput context (the backend owns another clone), kept so input
     /// can be suspended/resumed across VT switches.
     pub libinput: Libinput,
+    /// A udev `Changed` arrived while the session was PAUSED (another VT holds
+    /// the seat — e.g. a GDM greeter modesetting over us). Reconciling then
+    /// reads connector state WITHOUT DRM master and can tear down perfectly
+    /// good outputs (observed live: greeter takeover → "no output" session).
+    /// Deferred and replayed on `ActivateSession`.
+    pub pending_device_changed: Vec<u64>,
 }
 
 /// Per-GPU render stack: the DRM device, its GBM allocator device, a GLES renderer on
@@ -239,6 +245,7 @@ pub fn init_udev(
         primary_gpu: None,
         backends: HashMap::new(),
         libinput: libinput_handle,
+        pending_device_changed: Vec::new(),
     });
     for (device_id, path) in initial {
         device_added(&mut data.state, device_id, path, &primary_gpu_path);
@@ -935,6 +942,13 @@ pub(crate) fn render(state: &mut TheCore) {
     let Some(udev) = state.udev.as_ref() else {
         return;
     };
+    // VT switched away (session paused): every submit is rejected with "Device
+    // is currently paused" — don't spam a failed render per redraw request for
+    // as long as the greeter/other-VT holds the seat (observed: hours of 2 Hz
+    // warn lines). ActivateSession repaints when the VT comes back.
+    if !udev.session.is_active() {
+        return;
+    }
     let targets: Vec<(DrmNode, crtc::Handle)> = udev
         .backends
         .iter()
@@ -1117,6 +1131,33 @@ fn paint_surface(
                 return;
             }
         }
+    }
+
+    // vmwgfx ONLY: force FULL-FRAME damage. VirtualBox's emulated VMSVGA
+    // wedges the whole display engine on partial-damage uploads (kernel spams
+    // `vmwgfx ... Failed to open channel`, the screen dies with black squares
+    // around the cursor first) — so a transparent full-screen solid rides at
+    // the BOTTOM of every frame, its buffer updated per frame so its damage
+    // commit bumps and the tracker reports the whole output dirty. Scoped to
+    // vmwgfx, NOT all virtual GPUs: vboxvideo/virtio handle partial updates
+    // fine, and full-frame flooding them makes the host-side upload fall
+    // visibly behind (fps counter high, screen updating in chunks).
+    if state.vmwgfx {
+        state
+            .damage_all_buffer
+            .update(output_geo.size, [0.0, 0.0, 0.0, 0.0]);
+        elements.push(
+            crate::overview::OverviewElement::Chrome(
+                smithay::backend::renderer::element::solid::SolidColorRenderElement::from_buffer(
+                    &state.damage_all_buffer,
+                    (0, 0),
+                    view_scale,
+                    1.0,
+                    smithay::backend::renderer::element::Kind::Unspecified,
+                ),
+            )
+            .into(),
+        );
     }
 
     // Mirror presentation: the composed source scene is in SOURCE-local
@@ -1528,6 +1569,16 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
                     }
                 }
             }
+            // Replay connector changes that arrived while paused (deferred above:
+            // reconciling without DRM master reads garbage). Borrow scoped first.
+            let deferred: Vec<u64> = state
+                .udev
+                .as_mut()
+                .map(|u| std::mem::take(&mut u.pending_device_changed))
+                .unwrap_or_default();
+            for device_id in deferred {
+                device_changed(state, device_id);
+            }
             // Borrow released — repaint (a full modeset, since reset_state set reset_pending).
             render(state);
         }
@@ -1539,6 +1590,18 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
 /// connectors, then repaint. The renderer is checked out for the creation calls and
 /// always restored (see [`render_surface`]).
 fn device_changed(state: &mut TheCore, device_id: u64) {
+    // PAUSED session (VT switched away): whoever holds the seat is modesetting;
+    // connector reads without DRM master are unreliable and a reconcile can
+    // tear down healthy outputs. Defer and replay on ActivateSession.
+    if let Some(udev) = state.udev.as_mut() {
+        if !udev.session.is_active() {
+            if !udev.pending_device_changed.contains(&device_id) {
+                udev.pending_device_changed.push(device_id);
+            }
+            tracing::info!(device_id, "udev: deferring device-changed while the session is paused");
+            return;
+        }
+    }
     let node = match DrmNode::from_dev_id(device_id) {
         Ok(n) => n,
         Err(_) => return,

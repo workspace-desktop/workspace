@@ -486,6 +486,11 @@ app.connect('activate', () => {
                     background: rgba(255, 255, 255, 0.25); }
         .page-dot.current { background: rgba(255, 255, 255, 0.85); }
         .grid-label { color: #e4e4e8; font-size: 12px; }
+        entry.grid-search { background: rgba(255, 255, 255, 0.10); border: none;
+                            border-radius: 999px; min-height: 34px; color: #e6e8ee;
+                            padding: 2px 14px; box-shadow: none; }
+        entry.grid-search image { color: #aab0bb; }
+        entry.grid-search placeholder { color: #9aa0ab; }
         /* The grid floats over a dark overlay — its chrome must read dark too, not
            stock light theme buttons. Translucent pills, accent for the active sort. */
         .sort-bar button { min-height: 24px; padding: 2px 16px; border-radius: 999px;
@@ -519,6 +524,18 @@ app.connect('activate', () => {
     });
     win.set_child(root);
 
+    // --- search ------------------------------------------------------------------
+    // GNOME keeps the search field on the app grid too — same spot as the
+    // overview's pill, but THIS one is real: it captures typing anywhere on
+    // the grid, filters live, Enter launches the top hit.
+    const search = new Gtk.SearchEntry({
+        placeholder_text: 'Type to search',
+        halign: Gtk.Align.CENTER,
+        width_request: 360,
+    });
+    search.add_css_class('grid-search');
+    root.append(search);
+
     // --- workspace strip ---------------------------------------------------------
     const strip = new Gtk.Box({ spacing: 14, halign: Gtk.Align.CENTER });
     root.append(strip);
@@ -546,6 +563,59 @@ app.connect('activate', () => {
             syncDots();
         }
     };
+    // Search results live in a dedicated stack page: while a query is active
+    // the strip/sort/dots hide and the page shows the matches, GNOME-style.
+    const searchGrid = new Gtk.Grid({
+        row_spacing: 22,
+        column_spacing: 22,
+        halign: Gtk.Align.CENTER,
+        valign: Gtk.Align.CENTER,
+        vexpand: true,
+        hexpand: true,
+    });
+    stack.add_named(searchGrid, 'search');
+    let searchMatches = [];
+    const applySearch = () => {
+        const q = search.get_text().trim().toLowerCase();
+        const searching = q.length > 0;
+        strip.set_visible(!searching);
+        sortBar.set_visible(!searching);
+        dots.set_visible(!searching);
+        for (let c = searchGrid.get_first_child(); c; c = searchGrid.get_first_child()) {
+            searchGrid.remove(c);
+        }
+        if (!searching) {
+            if (pageNames.length) stack.set_visible_child_name(pageNames[0]);
+            syncDots();
+            return;
+        }
+        searchMatches = apps
+            .filter((a) => (a.name || '').toLowerCase().includes(q))
+            .slice(0, PER_PAGE);
+        searchMatches.forEach((a, i) => {
+            const cell = makeCell(a.id, false);
+            if (cell) searchGrid.attach(cell, i % COLS, Math.floor(i / COLS), 1, 1);
+        });
+        stack.set_visible_child_name('search');
+    };
+    search.connect('search-changed', applySearch);
+    search.connect('activate', () => {
+        const a = searchMatches[0];
+        if (!a) return;
+        try {
+            a.launch();
+            hide();
+        } catch (e) {
+            logError(e, `the-grid: failed to launch ${a.name}`);
+        }
+    });
+    // Typing anywhere on the grid lands in the field — no click-to-focus.
+    search.set_key_capture_widget(win);
+    // A fresh open starts unfiltered.
+    win.connect('notify::visible', () => {
+        if (!win.get_visible()) search.set_text('');
+    });
+
     const scroll = new Gtk.EventControllerScroll({
         flags: Gtk.EventControllerScrollFlags.VERTICAL,
     });
@@ -910,6 +980,10 @@ app.connect('activate', () => {
     keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE);
     keys.connect('key-pressed', (_c, keyval) => {
         if (keyval === Gdk.KEY_Escape) {
+            if (search.get_text()) {
+                search.set_text('');
+                return true;
+            }
             hide();
             return true;
         }
