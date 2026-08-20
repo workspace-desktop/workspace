@@ -84,7 +84,7 @@ function guard(uuid, fn) {
         // Breadcrumb BEFORE the call: if this callback hangs (sync infinite loop)
         // or native-aborts, the process dies with the breadcrumb still set, so the
         // next bar start attributes the crash to this extension. Cleared on return.
-        crumbMark(uuid, 'cb');
+        const crumb = crumbMark(uuid, 'cb');
         const t0 = GLib.get_monotonic_time();
         try {
             return fn(...args);
@@ -93,7 +93,7 @@ function guard(uuid, fn) {
             return GLib.SOURCE_REMOVE;
         } finally {
             const dtMs = (GLib.get_monotonic_time() - t0) / 1000;
-            crumbClear();
+            crumbClear(crumb);
             // Soft fault: a callback that held the single main-loop thread past the
             // threshold blocked every other extension and the bar's own paint. Strike
             // it — enough soft strikes quarantine a chronically-janky extension.
@@ -424,7 +424,13 @@ export class ExtensionHost {
         // retiring the old one. If the import throws (syntax error mid-edit) OR enable()
         // throws, we return having touched nothing — the last-good instance lives on.
         const v = this._cacheBust(jsPath);
-        const mod = await import(`file://${jsPath}?v=${v}`);
+        const importCrumb = crumbMark(uuid, 'import');
+        let mod;
+        try {
+            mod = await import(`file://${jsPath}?v=${v}`);
+        } finally {
+            crumbClear(importCrumb);
+        }
         if (typeof mod.enable !== 'function')
             throw new Error(`${uuid}: extension.js must export enable()`);
 
@@ -433,7 +439,7 @@ export class ExtensionHost {
         let contextMenu = null;
         // Breadcrumb across load()+enable() — the riskiest sync entry (a fresh or
         // just-edited extension). A hard crash here is attributed on the next start.
-        crumbMark(uuid, 'enable');
+        const enableCrumb = crumbMark(uuid, 'enable');
         try {
             mod.load?.(ctx);
             const ret = mod.enable(ctx);
@@ -449,7 +455,7 @@ export class ExtensionHost {
             ctx._dispose(); // reclaim anything a half-finished enable() acquired
             throw e; // old instance untouched → last-good stays mounted
         } finally {
-            crumbClear();
+            crumbClear(enableCrumb);
         }
 
         // A hide (enabled:false) may have landed WHILE we were importing/building (the pre-await
@@ -660,10 +666,19 @@ export class ExtensionHost {
         const loads = [];
         for (const h of _hosts) {
             const dir = h._knownDirs.get(uuid);
-            if (dir && !h._disposed)
-                loads.push(h._loadExtension(dir).catch((e) => logError(e, `[bar/ext] re-enable ${uuid} failed`)));
+            if (dir && !h._disposed) loads.push(h._loadExtension(dir));
         }
-        return Promise.allSettled(loads);
+        // Resolve to a SUCCESS boolean, not a blanket allSettled: a reload that
+        // rejects (bad manifest, failed trust check, enable() threw) must reach
+        // the editor as failure so the Re-enable control comes back — swallowing
+        // it displayed a broken extension as recovered (bot review). A host where
+        // the extension is hidden/opted-out fulfills without mounting; that is
+        // not a failure.
+        return Promise.allSettled(loads).then((results) => {
+            const failed = results.filter((r) => r.status === 'rejected');
+            for (const f of failed) logError(f.reason, `[bar/ext] re-enable ${uuid} failed`);
+            return failed.length === 0;
+        });
     }
 
     // A soft strike just quarantined `uuid` at RUNTIME — tear its live instance down

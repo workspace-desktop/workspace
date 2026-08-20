@@ -533,20 +533,27 @@ function appendExtensions(box, c, actions, set) {
                 // for an extension that is already back (bot review).
                 reenable.set_sensitive(false);
                 reenable.set_label('Re-enabling…');
+                // clearQuarantine resolves true only when EVERY host reloaded
+                // cleanly — on any failure the control returns so the user can
+                // retry (a broken extension must not display as recovered).
+                const restore = (why) => {
+                    reenable.set_sensitive(true);
+                    reenable.set_label('Re-enable');
+                    reenable.set_tooltip_text(`Reload failed${why ? ` (${why})` : ''} — check the log, then retry`);
+                };
                 try {
-                    Promise.resolve(actions.clearQuarantine(e.uuid)).then(() => {
+                    Promise.resolve(actions.clearQuarantine(e.uuid)).then((ok) => {
+                        if (ok === false) return restore('');
                         nameLabel.set_label(e.name);
                         nameLabel.set_tooltip_text(null);
                         if (reenable.get_parent()) row1.remove(reenable);
                     }).catch((err) => {
                         logError(err, 'clearQuarantine');
-                        reenable.set_sensitive(true);
-                        reenable.set_label('Re-enable');
+                        restore(err?.message ?? '');
                     });
                 } catch (err) {
                     logError(err, 'clearQuarantine');
-                    reenable.set_sensitive(true);
-                    reenable.set_label('Re-enable');
+                    restore(err?.message ?? '');
                 }
             });
             row1.append(reenable);

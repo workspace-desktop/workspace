@@ -59,7 +59,12 @@ function nowMs() {
 
 let _crumbFile = null;
 let _lastWritten = null; // dedup identical consecutive writes (hot path)
-let _depth = 0; // nesting: a callback can enter another extension's callback
+// Active-entry STACK (not a depth counter): sync nesting pushes/pops in order,
+// while ASYNC holders (a module import awaiting evaluation) can be removed out
+// of order by token — the file always names the most recent still-active entry,
+// so an interleaved callback that hangs is attributed to ITSELF, not to whichever
+// import happens to be in flight.
+const _crumbStack = [];
 
 function crumbFile() {
     if (_crumbFile) return _crumbFile;
@@ -87,21 +92,26 @@ function writeCrumb(text) {
     }
 }
 
-// Mark the extension about to run. `phase` is enable|load|cb — informational, so
-// the log/notice can say what it was doing. Nesting-safe: only the OUTERMOST
-// entry's uuid is recorded (that's the one on the stack if we abort).
+// Mark the extension about to run. `phase` is import|enable|cb — informational,
+// so the log/notice can say what it was doing. Returns a TOKEN that must be
+// passed back to crumbClear — pairs of mark/clear can then overlap freely
+// (async imports) without corrupting each other's attribution.
 export function crumbMark(uuid, phase) {
     // No timestamp in the payload: it would defeat the writeCrumb dedup and force
     // two file replacements on every callback. uuid+phase is all attribution needs.
-    if (_depth === 0) writeCrumb(`${uuid}\t${phase}`);
-    _depth++;
+    const token = { text: `${uuid}\t${phase}` };
+    _crumbStack.push(token);
+    writeCrumb(token.text);
+    return token;
 }
 
-// Leave the extension. When the last frame unwinds, clear the breadcrumb so a
-// crash in the idle GTK loop (not our code) isn't misattributed.
-export function crumbClear() {
-    if (_depth > 0) _depth--;
-    if (_depth === 0) writeCrumb('');
+// Leave the extension: remove THAT entry (wherever it sits) and re-write the
+// file to the most recent still-active one — or empty, so a crash in the idle
+// GTK loop (not extension code) isn't misattributed.
+export function crumbClear(token) {
+    const i = _crumbStack.indexOf(token);
+    if (i >= 0) _crumbStack.splice(i, 1);
+    writeCrumb(_crumbStack.length ? _crumbStack[_crumbStack.length - 1].text : '');
 }
 
 // Read (and consume) a breadcrumb left by a PREVIOUS bar process. Returns
