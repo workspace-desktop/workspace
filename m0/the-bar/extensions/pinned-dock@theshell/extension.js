@@ -12,6 +12,11 @@
 // Right-click a pin to unpin it; right-click the dock's padding to pin a new file via
 // a file chooser.
 
+import {
+    makeIndicator,
+    normalizeIndicators,
+} from '../../indicators.js';
+
 export function enable(ctx) {
     const { Gtk, Gdk, Gio, GLib } = ctx;
 
@@ -43,14 +48,18 @@ export function enable(ctx) {
     // Dock-wide layout settings. `reverse` flips flow along the bar's axis: bottom-up
     // on a vertical bar, right-to-left on a horizontal one. NOTE: dataDir is per
     // extension, not per bar — two pinned docks on different bars share the flag.
-    let settings = { reverse: false };
+    let settings = { reverse: false, indicators: normalizeIndicators(ctx.settings?.indicators) };
     const readSettings = () => {
         try {
             const [ok, bytes] = GLib.file_get_contents(settingsPath);
             const parsed = ok ? JSON.parse(new TextDecoder().decode(bytes)) : null;
-            settings = { reverse: parsed?.reverse === true };
+            settings = {
+                reverse: parsed?.reverse === true,
+                indicators: normalizeIndicators(parsed?.indicators ?? ctx.settings?.indicators),
+            };
         } catch (e) {
-            settings = { reverse: false }; // missing/corrupt -> defaults, never a crash
+            // missing/corrupt -> defaults, never a crash
+            settings = { reverse: false, indicators: normalizeIndicators(ctx.settings?.indicators) };
         }
     };
     const writeSettings = () => {
@@ -157,6 +166,52 @@ export function enable(ctx) {
         }
     };
 
+    // app_id -> { count, focused } from org.theshell.Windows1. Fuzzy id match:
+    // window app_ids and .desktop ids differ in case/suffix across toolkits.
+    let runningByApp = new Map();
+    const idKey = (id) => (id || '').toLowerCase().replace(/\.desktop$/, '');
+    const readWindows = () => {
+        Gio.DBus.session.call(
+            'org.theshell.Core',
+            '/org/theshell/Windows',
+            'org.freedesktop.DBus.Properties',
+            'Get',
+            new GLib.Variant('(ss)', ['org.theshell.Windows1', 'Windows']),
+            new GLib.VariantType('(v)'),
+            Gio.DBusCallFlags.NONE,
+            -1,
+            null,
+            (conn, res) => {
+                try {
+                    const [v] = conn.call_finish(res).deepUnpack();
+                    const wins = v.deepUnpack();
+                    const map = new Map();
+                    for (const wv of wins) {
+                        const w = wv.deepUnpack?.() ?? wv;
+                        const get = (k) => w[k]?.deepUnpack?.() ?? w[k];
+                        const app = idKey(get('app_id'));
+                        if (!app) continue;
+                        const cur = map.get(app) || { count: 0, focused: false };
+                        cur.count += 1;
+                        if (get('focused') === true) cur.focused = true;
+                        map.set(app, cur);
+                    }
+                    runningByApp = map;
+                    render();
+                } catch (e) { /* Core gone mid-call: keep the last state */ }
+            }
+        );
+    };
+    try {
+        const WinProxy = Gio.DBusProxy.makeProxyWrapper(`
+<node><interface name="org.theshell.Windows1"><signal name="Changed"/></interface></node>`);
+        const wp = WinProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Windows');
+        ctx.subscribeSignal(wp, 'Changed', readWindows);
+        readWindows();
+    } catch (e) {
+        ctx.logError(e, 'pinned-dock: window-state subscription failed (indicators stay off)');
+    }
+
     const render = () => {
         box.set_orientation(vertical() ? Gtk.Orientation.VERTICAL : Gtk.Orientation.HORIZONTAL);
         for (let c = box.get_first_child(); c; c = box.get_first_child()) box.remove(c);
@@ -173,7 +228,21 @@ export function enable(ctx) {
             const img = Gtk.Image.new_from_gicon(iconOf(p));
             img.set_pixel_size(Math.max(16, side - 6)); // 16 = icon-theme floor
             btn.set_size_request(side, side);
-            btn.set_child(img);
+            const overlay = new Gtk.Overlay();
+            overlay.set_child(img);
+            const appKey = p.kind === 'app' ? idKey(p.app) : null;
+            overlay.add_overlay(makeIndicator({ Gtk, GLib }, () => {
+                const st = appKey ? runningByApp.get(appKey) : null;
+                return {
+                    running: !!st,
+                    focused: !!st?.focused,
+                    count: st?.count || 0,
+                    position: settings.indicators.position,
+                    styleFocused: settings.indicators.focused,
+                    styleRunning: settings.indicators.running,
+                };
+            }));
+            btn.set_child(overlay);
             btn.set_tooltip_text(nameOf(p));
             btn.connect('clicked', () => launch(p));
             box.append(btn);

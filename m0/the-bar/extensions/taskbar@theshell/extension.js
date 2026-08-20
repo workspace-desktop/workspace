@@ -27,6 +27,13 @@ const WINDOWS_IFACE = `
   </interface>
 </node>`;
 
+import {
+    INDICATOR_POSITIONS,
+    INDICATOR_STYLES,
+    makeIndicator,
+    normalizeIndicators,
+} from '../../indicators.js';
+
 const CORE_IFACE = `
 <node>
   <interface name="org.theshell.Core1">
@@ -51,7 +58,10 @@ export function enable(ctx) {
             // bar-button pill radius is overridden here on purpose).
             '.taskbar-item { padding: 4px; min-width: 16px; min-height: 16px; border-radius: 10px; }' +
                 '.taskbar-active { border-bottom: 2px solid rgba(80,110,255,0.95); }' +
-                '.taskbar-active-v { border-left: 2px solid rgba(80,110,255,0.95); }'
+                '.taskbar-active-v { border-left: 2px solid rgba(80,110,255,0.95); }' +
+                // Keyboard focus after a click left a bright theme background
+                // parked on the icon (read as a broken "selected" look).
+                '.taskbar-item:focus { background: transparent; outline: none; }'
         );
         Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
@@ -65,11 +75,14 @@ export function enable(ctx) {
     // Dock-wide layout settings. `reverse` flips flow along the bar's axis: bottom-up
     // on a vertical bar, right-to-left on a horizontal one. NOTE: dataDir is per
     // extension, not per bar — two taskbars on different bars share the flag.
-    let settings = { reverse: false };
+    let settings = { reverse: false, indicators: normalizeIndicators(ctx.settings?.indicators) };
     try {
         const [ok, bytes] = GLib.file_get_contents(settingsPath);
         const parsed = ok ? JSON.parse(new TextDecoder().decode(bytes)) : null;
-        settings = { reverse: parsed?.reverse === true };
+        settings = {
+            reverse: parsed?.reverse === true,
+            indicators: normalizeIndicators(parsed?.indicators ?? ctx.settings?.indicators),
+        };
     } catch (e) {
         // missing/corrupt -> defaults
     }
@@ -107,9 +120,12 @@ export function enable(ctx) {
                 try {
                     const [ok, bytes] = GLib.file_get_contents(settingsPath);
                     const parsed = ok ? JSON.parse(new TextDecoder().decode(bytes)) : null;
-                    settings = { reverse: parsed?.reverse === true };
+                    settings = {
+                        reverse: parsed?.reverse === true,
+                        indicators: normalizeIndicators(parsed?.indicators ?? ctx.settings?.indicators),
+                    };
                 } catch (e) {
-                    settings = { reverse: false };
+                    settings = { reverse: false, indicators: normalizeIndicators(ctx.settings?.indicators) };
                 }
                 render();
                 return GLib.SOURCE_REMOVE;
@@ -148,14 +164,23 @@ export function enable(ctx) {
             // which turns icons into wide rows on a thick dock.
             btn.set_halign(Gtk.Align.CENTER);
             btn.set_valign(Gtk.Align.CENTER);
-            // The accent marker hugs the window edge: underline on a horizontal bar,
-            // side bar on a vertical one.
-            if (w.focused) btn.add_css_class(vert ? 'taskbar-active-v' : 'taskbar-active');
             const side = iconSide();
             const img = Gtk.Image.new_from_gicon(iconFor(w.app_id));
             img.set_pixel_size(Math.max(16, side - 6)); // 16 = icon-theme floor
             btn.set_size_request(side, side);
-            btn.set_child(img);
+            // Dash-to-Dock style indicator: position + per-state style from
+            // settings, drawn over the button, never intercepting clicks.
+            const overlay = new Gtk.Overlay();
+            overlay.set_child(img);
+            overlay.add_overlay(makeIndicator({ Gtk, GLib }, () => ({
+                running: true,
+                focused: w.focused,
+                count: 1,
+                position: settings.indicators.position,
+                styleFocused: settings.indicators.focused,
+                styleRunning: settings.indicators.running,
+            })));
+            btn.set_child(overlay);
             btn.set_tooltip_text(w.title || w.app_id || `window ${w.id}`);
             btn.connect('clicked', () =>
                 proxy.ActivateRemote(w.id, 0, (_r, err) => {
@@ -250,6 +275,34 @@ export function enable(ctx) {
     // Icons re-stack when the bar moves to/from a side edge.
     ctx.onBarChanged(() => render());
 
+    const cycle = (list, cur) => list[(list.indexOf(cur) + 1) % list.length];
+    const indicatorEntries = () => [
+        {
+            label: `Indicators: ${settings.indicators.position}`,
+            activate: () => {
+                settings.indicators.position = cycle(INDICATOR_POSITIONS, settings.indicators.position);
+                writeSettings();
+                render();
+            },
+        },
+        {
+            label: `Focused style: ${settings.indicators.focused}`,
+            activate: () => {
+                settings.indicators.focused = cycle(INDICATOR_STYLES, settings.indicators.focused);
+                writeSettings();
+                render();
+            },
+        },
+        {
+            label: `Running style: ${settings.indicators.running}`,
+            activate: () => {
+                settings.indicators.running = cycle(INDICATOR_STYLES, settings.indicators.running);
+                writeSettings();
+                render();
+            },
+        },
+    ];
+
     const directionEntry = () => ({
         label: settings.reverse ? 'Direction: normal' : 'Direction: reverse',
         activate: () => {
@@ -263,7 +316,7 @@ export function enable(ctx) {
         widget: box,
         contextMenu: (x, y) => {
             const w = windowAt(typeof x === 'number' ? x : -1, typeof y === 'number' ? y : -1);
-            if (!w) return [directionEntry()];
+            if (!w) return [directionEntry(), ...indicatorEntries()];
             const entries = [];
             if (w.app_id && ctx.extensionEnabled && ctx.extensionEnabled(PINS_UUID)) {
                 // Human name over raw reverse-DNS app_id where a .desktop provides one.
@@ -279,6 +332,7 @@ export function enable(ctx) {
                     }),
             });
             entries.push(directionEntry());
+            entries.push(...indicatorEntries());
             return entries;
         },
     };
