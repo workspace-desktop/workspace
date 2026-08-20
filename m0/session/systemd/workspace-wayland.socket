@@ -1,6 +1,10 @@
 [Unit]
 Description=Workspace Wayland display socket
 Documentation=file:%h/.local/share/workspace/RUNNING-AS-A-SESSION.md
+# Tie the socket's lifetime to the session: once the session target stops, the
+# socket stops too, so a stray connection to %t/wayland-0 cannot socket-activate
+# the compositor headlessly outside a graphical session.
+PartOf=workspace-session.target
 
 [Socket]
 # systemd OWNS the wayland socket, so it outlives a compositor crash+restart:

@@ -48,9 +48,11 @@ mkdir -p "$UNIT_DIR/workspace-compositor.service.d" \
          "$UNIT_DIR/workspace-wallpaper.service.d" \
          "$UNIT_DIR/workspace-notifications.service.d"
 for svc in compositor bar wallpaper notifications; do
+    # Quote the value: a $HOME (hence $PREFIX) containing spaces would otherwise
+    # be split by systemd's Environment= parser and truncate the path.
     cat > "$UNIT_DIR/workspace-$svc.service.d/root.conf" <<CONF
 [Service]
-Environment=THESHELL_ROOT=$PREFIX
+Environment="THESHELL_ROOT=$PREFIX"
 CONF
 done
 systemctl --user daemon-reload 2>/dev/null || true  # non-fatal: units load at next login

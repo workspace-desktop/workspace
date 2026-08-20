@@ -13,6 +13,10 @@ export QT_QPA_PLATFORM=wayland
 # The wayland socket name, exported BEFORE import-environment so D-Bus-activated
 # apps get the right display (systemd owns wayland-0 via the .socket unit).
 export WAYLAND_DISPLAY=wayland-0
+# App-survival opt-in: launches from the compositor/launcher/components go into
+# app.slice so they outlive a compositor crash. Published below so every unit
+# and the D-Bus-activated launcher inherits it (consumers require exactly "1").
+export THESHELL_APP_SLICE=1
 
 # Seed the keyboard layout from the system config (the-core reads XKB_DEFAULT_*),
 # guarding each of layout/variant independently.
@@ -29,10 +33,11 @@ fi
 # Publish the session env to the user manager AND the D-Bus activation env, so
 # every unit and D-Bus-activated service (portal, polkit agent) sees it.
 vars="XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP GDK_BACKEND QT_QPA_PLATFORM \
-XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT XDG_RUNTIME_DIR WAYLAND_DISPLAY"
-# shellcheck disable=SC2086
+XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT XDG_RUNTIME_DIR WAYLAND_DISPLAY THESHELL_APP_SLICE"
+# shellcheck disable=SC2086  # word-splitting $vars into args is intentional
 systemctl --user import-environment $vars 2>/dev/null || true
 if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    # shellcheck disable=SC2086  # word-splitting $vars into args is intentional
     dbus-update-activation-environment --systemd $vars 2>/dev/null || true
 fi
 

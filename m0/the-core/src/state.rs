@@ -2895,27 +2895,93 @@ fn inherited_wayland_listener() -> Option<std::os::unix::net::UnixListener> {
         }
         n
     } else {
-        // systemd socket activation.
+        // systemd socket activation. LISTEN_PID must be PRESENT, parseable, and
+        // equal to our PID: a leaked LISTEN_FDS from a parent must NOT make us
+        // adopt an unrelated inherited descriptor instead of self-binding.
         let count = std::env::var("LISTEN_FDS").ok()?.trim().parse::<i32>().ok()?;
         if count < 1 {
             return None;
         }
-        // LISTEN_PID must match our PID (systemd sets it to the service PID).
-        if let Some(pid) = std::env::var("LISTEN_PID").ok().and_then(|p| p.trim().parse::<i32>().ok()) {
-            if pid != std::process::id() as i32 {
-                tracing::warn!(listen_pid = pid, "LISTEN_PID is not us; ignoring socket activation");
-                return None;
-            }
+        let pid = std::env::var("LISTEN_PID").ok()?.trim().parse::<i32>().ok()?;
+        if pid != std::process::id() as i32 {
+            tracing::warn!(listen_pid = pid, "LISTEN_PID is not us; ignoring socket activation");
+            return None;
         }
         3 // SD_LISTEN_FDS_START
     };
 
-    // SAFETY: the parent guarantees this fd is an owned, bound AF_UNIX listening
-    // socket passed to exactly us; we take sole ownership of it here.
+    // Validate the raw fd BEFORE taking ownership: a non-socket (e.g. a readable
+    // pipe) or a connected/non-listening socket would let `set_nonblocking`
+    // succeed and then spin the level-triggered accept loop forever (every
+    // accept() fails while the source keeps firing). Require AF_UNIX + a
+    // listening socket; otherwise fall back to self-bind.
+    if !fd_is_listening_unix_socket(fd) {
+        tracing::warn!(fd, "inherited wayland fd is not a listening AF_UNIX socket; self-binding");
+        return None;
+    }
+
+    // The activation fd arrives without FD_CLOEXEC (systemd/the supervisor pass
+    // it bare). Set it so children we later spawn do NOT inherit the compositor's
+    // listening socket (they could accept() clients meant for us, and it would
+    // leak into long-lived apps).
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+
+    // SAFETY: validated above as an owned, bound AF_UNIX listening socket passed
+    // to exactly us; we take sole ownership of it here.
     let listener = unsafe { UnixListener::from_raw_fd(fd) };
     if let Err(e) = listener.set_nonblocking(true) {
         tracing::error!(error = %e, "could not set the inherited wayland socket non-blocking");
         return None;
     }
+
+    // Clear the activation state (as sd_listen_fds(1) does) so children do not
+    // re-interpret it and try to adopt the same fd.
+    std::env::remove_var("LISTEN_FDS");
+    std::env::remove_var("LISTEN_PID");
+    std::env::remove_var("LISTEN_FDNAMES");
+    std::env::remove_var("THESHELL_WAYLAND_FD");
+
     Some(listener)
+}
+
+/// True iff `fd` is an AF_UNIX socket in the listening state — the exact shape a
+/// Wayland listener must have. Guards against adopting a pipe or a connected
+/// socket (both of which would busy-loop the level-triggered accept source).
+fn fd_is_listening_unix_socket(fd: i32) -> bool {
+    unsafe {
+        // Must be a socket whose accept-conn flag is set.
+        let mut accepting: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        if libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ACCEPTCONN,
+            &mut accepting as *mut _ as *mut libc::c_void,
+            &mut len,
+        ) != 0
+            || accepting == 0
+        {
+            return false;
+        }
+        // Must be in the AF_UNIX family.
+        let mut fam: libc::c_int = 0;
+        let mut flen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        if libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_DOMAIN,
+            &mut fam as *mut _ as *mut libc::c_void,
+            &mut flen,
+        ) != 0
+            || fam != libc::AF_UNIX as libc::c_int
+        {
+            return false;
+        }
+        true
+    }
 }

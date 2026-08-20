@@ -478,13 +478,25 @@ function maybeShowCrashNotice() {
             GLib.get_user_state_dir(), 'workspace']);
         const marker = GLib.build_filenamev([stateDir, 'last-crash']);
         if (!GLib.file_test(marker, GLib.FileTest.EXISTS)) return;
-        // Read (best-effort) then delete so it only fires once.
+        // CLAIM the marker atomically before reading: rename it to a private
+        // path so a concurrent crash writing a fresh 'last-crash' between our
+        // read and delete isn't clobbered (its notice would otherwise be lost).
+        const claimed = GLib.build_filenamev([stateDir, 'last-crash.claimed']);
+        try {
+            if (!Gio.File.new_for_path(marker).move(
+                Gio.File.new_for_path(claimed), Gio.FileCopyFlags.OVERWRITE, null, null))
+                return;
+        } catch (e) {
+            // Lost the race (another consumer claimed it) or move failed — bail.
+            return;
+        }
+        // Read (best-effort) the claimed copy, then delete it.
         let info = '';
         try {
-            const [ok, bytes] = GLib.file_get_contents(marker);
+            const [ok, bytes] = GLib.file_get_contents(claimed);
             if (ok) info = new TextDecoder().decode(bytes);
         } catch (e) { /* unreadable — still show the generic notice */ }
-        try { Gio.File.new_for_path(marker).delete(null); } catch (e) { /* ignore */ }
+        try { Gio.File.new_for_path(claimed).delete(null); } catch (e) { /* ignore */ }
         // The systemd units append here (StandardOutput=append:%S/workspace/session.log).
         const logPath = GLib.build_filenamev([
             GLib.get_user_state_dir(), 'workspace', 'session.log']);

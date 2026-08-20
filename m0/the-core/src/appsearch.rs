@@ -314,17 +314,27 @@ fn shq(s: &str) -> String {
 /// systemd-managed AND `systemd-run` is on PATH (so the fallback stays clean on
 /// non-systemd or nested sessions).
 fn launch_into_app_slice() -> bool {
-    if std::env::var_os("THESHELL_APP_SLICE").is_none() {
+    // Explicit opt-in: exactly "1" (matches the launcher). A `0`/empty/other
+    // value must DISABLE — otherwise disabling app-slicing routes launches
+    // through an unavailable user manager and they fail (bot review).
+    if std::env::var("THESHELL_APP_SLICE").ok().as_deref() != Some("1") {
         return false;
     }
-    // Cheap PATH probe, cached.
+    // Cheap PATH probe, cached. Require an EXECUTABLE `systemd-run`: a
+    // non-executable file of that name would make us pick the systemd path and
+    // then spawn fails with PermissionDenied, so clicking an app does nothing.
     use std::sync::OnceLock;
     static HAVE: OnceLock<bool> = OnceLock::new();
     *HAVE.get_or_init(|| {
+        use std::os::unix::fs::PermissionsExt;
         std::env::var_os("PATH")
             .map(|paths| {
-                std::env::split_paths(&paths)
-                    .any(|p| p.join("systemd-run").is_file())
+                std::env::split_paths(&paths).any(|p| {
+                    p.join("systemd-run")
+                        .metadata()
+                        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                        .unwrap_or(false)
+                })
             })
             .unwrap_or(false)
     })
