@@ -82,7 +82,26 @@ export function spawnOnCore(info, paths = []) {
         .trim();
     const [ok, argv] = GLib.shell_parse_argv(stripped);
     if (!ok || argv.length === 0) throw new Error(`unparseable Exec: ${cmd}`);
-    GLib.spawn_async(null, argv, childEnv(), GLib.SpawnFlags.SEARCH_PATH, null);
+    // APP SURVIVAL: under a systemd session, launch into a transient app.slice
+    // scope so the app lives OUTSIDE the compositor's control-group and a
+    // compositor crash+restart can't SIGKILL it (mirrors the-core's launch).
+    const launchArgv = appSliceArgv(argv);
+    GLib.spawn_async(null, launchArgv, childEnv(), GLib.SpawnFlags.SEARCH_PATH, null);
+}
+
+// Prefix argv with `systemd-run --user --scope --slice=app.slice` when the
+// session is systemd-managed (THESHELL_APP_SLICE=1) and systemd-run exists;
+// otherwise return argv unchanged (nested / dev-supervisor path).
+export function appSliceArgv(argv) {
+    if (GLib.getenv('THESHELL_APP_SLICE') !== '1') return argv;
+    if (!GLib.find_program_in_path('systemd-run')) return argv;
+    return ['systemd-run', '--user', '--scope', '--quiet', '--collect',
+        '--slice=app.slice',
+        // Reaped on logout (BindsTo the session), untouched by a compositor
+        // restart (lives in app.slice, not the compositor cgroup).
+        '--property=After=workspace-session.target',
+        '--property=BindsTo=workspace-session.target',
+        '--', ...argv];
 }
 
 // mtime (unix seconds) of a path, or 0 when unreadable — sorts degrade, never throw.

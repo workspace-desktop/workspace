@@ -237,7 +237,8 @@ function showToast(n) {
             const ab = new Gtk.Button({ label: a.label });
             ab.add_css_class('flat');
             ab.connect('clicked', () => {
-                emitAction(n.id, a.key);
+                if (n.onAction) n.onAction(a.key);
+                else emitAction(n.id, a.key);
                 closeToast(n.id, 2);
             });
             rowB.append(ab);
@@ -252,7 +253,10 @@ function showToast(n) {
 
     const click = new Gtk.GestureClick();
     click.connect('released', () => {
-        if (n.actions.some((a) => a.key === 'default')) emitAction(n.id, 'default');
+        if (n.actions.some((a) => a.key === 'default')) {
+            if (n.onAction) n.onAction('default');
+            else emitAction(n.id, 'default');
+        }
         closeToast(n.id, 2);
     });
     card.add_controller(click);
@@ -461,7 +465,74 @@ app.connect('startup', () => {
         });
     // A service with no windows needs an explicit hold to stay alive.
     _holdOn = app.hold();
+    // Crash-recovery notice (app survival): if the compositor restarted after a
+    // crash, crash-marker.sh left a breadcrumb — tell the user the shell
+    // recovered and that apps were kept running where possible, with a button
+    // to open the session log. Shown once, then the marker is cleared.
+    GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => { maybeShowCrashNotice(); return GLib.SOURCE_REMOVE; });
 });
+
+function maybeShowCrashNotice() {
+    try {
+        const stateDir = GLib.build_filenamev([
+            GLib.get_user_state_dir(), 'workspace']);
+        const marker = GLib.build_filenamev([stateDir, 'last-crash']);
+        if (!GLib.file_test(marker, GLib.FileTest.EXISTS)) return;
+        // CLAIM the marker atomically before reading: rename it to a private
+        // path so a concurrent crash writing a fresh 'last-crash' between our
+        // read and delete isn't clobbered (its notice would otherwise be lost).
+        const claimed = GLib.build_filenamev([stateDir, 'last-crash.claimed']);
+        try {
+            if (!Gio.File.new_for_path(marker).move(
+                Gio.File.new_for_path(claimed), Gio.FileCopyFlags.OVERWRITE, null, null))
+                return;
+        } catch (e) {
+            // Lost the race (another consumer claimed it) or move failed — bail.
+            return;
+        }
+        // Read (best-effort) the claimed copy, then delete it.
+        let info = '';
+        try {
+            const [ok, bytes] = GLib.file_get_contents(claimed);
+            if (ok) info = new TextDecoder().decode(bytes);
+        } catch (e) { /* unreadable — still show the generic notice */ }
+        try { Gio.File.new_for_path(claimed).delete(null); } catch (e) { /* ignore */ }
+        // The systemd units append here (StandardOutput=append:%S/workspace/session.log).
+        const logPath = GLib.build_filenamev([
+            GLib.get_user_state_dir(), 'workspace', 'session.log']);
+        const n = {
+            id: 0, // internal, never collides with fd.o ids (which start >0)
+            app: 'Workspace',
+            summary: 'Workspace recovered from a crash',
+            body: 'The desktop restarted. Apps that can reconnect kept running; '
+                + 'others may have closed, so check for unsaved work.',
+            iconName: 'dialog-warning-symbolic',
+            pixbuf: null,
+            urgency: URGENCY_CRITICAL, // bypass DND, stays until dismissed
+            expireMs: 0,
+            actions: [{ key: 'open-logs', label: 'Open logs' }],
+            when: GLib.DateTime.new_now_local().format('%H:%M'),
+            unread: true,
+            onAction: (key) => {
+                if (key !== 'open-logs') return;
+                try {
+                    // Open the log with the user's default handler, detached.
+                    const l = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE);
+                    l.spawnv(['xdg-open', logPath]);
+                } catch (e) { logError(e, 'the-notifications: could not open the log'); }
+            },
+        };
+        // Record in history too so it's in the notification center.
+        history.unshift({ ...n, pixbuf: undefined, onAction: undefined });
+        if (history.length > MAX_HISTORY) history.length = MAX_HISTORY;
+        emitChanged();
+        showToast(n);
+        log('the-notifications: showed crash-recovery notice');
+        void info; // reserved for a future details view
+    } catch (e) {
+        logError(e, 'the-notifications: crash-notice check failed');
+    }
+}
 
 app.connect('activate', () => { /* service: nothing to present */ });
 app.run([]);

@@ -1,0 +1,23 @@
+[Unit]
+Description=Workspace Wayland display socket
+Documentation=file:%h/.local/share/workspace/RUNNING-AS-A-SESSION.md
+# Tie the socket's lifetime to the session: once the session target stops, the
+# socket stops too, so a stray connection to %t/wayland-0 cannot socket-activate
+# the compositor headlessly outside a graphical session.
+PartOf=workspace-session.target
+
+[Socket]
+# systemd OWNS the wayland socket, so it outlives a compositor crash+restart:
+# the restarted compositor re-adopts this same fd and reconnect-capable clients
+# rejoin instead of being cut off. %t is $XDG_RUNTIME_DIR.
+ListenStream=%t/wayland-0
+SocketMode=0770
+# Never remove the socket file on stop — a compositor restart must find it.
+RemoveOnStop=no
+# Do not spawn a service instance per connection; the compositor accepts them.
+Accept=no
+# The service this socket activates (names differ from the socket's).
+Service=workspace-compositor.service
+
+[Install]
+WantedBy=sockets.target

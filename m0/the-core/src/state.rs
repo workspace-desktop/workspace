@@ -938,39 +938,80 @@ impl TheCore {
     /// Create the listening Wayland socket and wire both it and the display into
     /// calloop. New clients are inserted into the display from the socket
     /// callback; client requests are dispatched from the display source.
+    /// See [`inherited_wayland_listener`] for the socket-activation path.
     fn init_wayland_listener(
         display: Display<TheCore>,
         event_loop: &mut EventLoop<'static, CalloopData>,
     ) -> OsString {
-        // Honor an explicit socket name from the supervisor (THESHELL_BIND_SOCKET) so the
-        // session deterministically knows where to point clients — otherwise new_auto picks
-        // the first free wayland-N, which may not match what the supervisor exported (e.g. a
-        // live wayland-1 pushes us to wayland-2). libwayland's flock-based bind replaces a
-        // STALE leftover socket, so a name held by a crashed previous session still binds;
-        // a name held by a LIVE compositor fails — which is fatal at startup either way.
-        let listening_socket = match std::env::var_os("THESHELL_BIND_SOCKET") {
-            Some(name) if !name.is_empty() => {
-                let name = name.to_string_lossy().into_owned();
-                ListeningSocketSource::with_name(&name)
-                    .unwrap_or_else(|e| panic!("failed to bind wayland socket '{name}': {e}"))
-            }
-            _ => ListeningSocketSource::new_auto().unwrap(),
-        };
-        let socket_name = listening_socket.socket_name().to_os_string();
         let loop_handle = event_loop.handle();
 
-        loop_handle
-            .insert_source(listening_socket, move |client_stream, _, data| {
-                // Log and continue rather than panicking the whole compositor if a
-                // single client can't be inserted.
-                if let Err(err) = data
-                    .display_handle
-                    .insert_client(client_stream, Arc::new(ClientState::default()))
-                {
-                    tracing::warn!(?err, "failed to insert a new wayland client");
+        // A helper for the accept path shared by both socket modes: accept and
+        // register the client, logging (not panicking) on a per-client failure.
+        let insert_client = move |stream: std::os::unix::net::UnixStream, data: &mut CalloopData| {
+            if let Err(err) = data
+                .display_handle
+                .insert_client(stream, Arc::new(ClientState::default()))
+            {
+                tracing::warn!(?err, "failed to insert a new wayland client");
+            }
+        };
+
+        // APP SURVIVAL (socket persistence): if the wayland listening socket was
+        // handed to us by a parent (systemd socket activation, or the supervisor)
+        // via an inherited fd, ADOPT it instead of binding our own. The socket
+        // file then outlives THIS compositor process — on a crash+restart the
+        // new instance re-adopts the same fd, so the socket never disappears and
+        // reconnect-capable clients rejoin rather than being cut off. Falls back
+        // to self-binding (unchanged behaviour) when no fd is inherited, so the
+        // existing dev-supervisor path is untouched.
+        let socket_name = if let Some(listener) = inherited_wayland_listener() {
+            // The name isn't recoverable from the fd — the parent tells us via
+            // WAYLAND_DISPLAY (which it also exports to clients).
+            let name = std::env::var_os("WAYLAND_DISPLAY").unwrap_or_else(|| {
+                std::env::var_os("THESHELL_BIND_SOCKET").unwrap_or_else(|| "wayland-0".into())
+            });
+            tracing::info!(?name, "adopting an inherited wayland listening socket (socket activation)");
+            let source = Generic::new(listener, Interest::READ, Mode::Level);
+            loop_handle
+                .insert_source(source, move |_, listener, data| {
+                    // Accept every pending connection (level-triggered).
+                    loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => insert_client(stream, data),
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "wayland accept failed");
+                                break;
+                            }
+                        }
+                    }
+                    Ok(PostAction::Continue)
+                })
+                .expect("failed to init the inherited wayland socket source");
+            name
+        } else {
+            // Self-bind: honor an explicit name from the supervisor
+            // (THESHELL_BIND_SOCKET) so the session deterministically knows where
+            // to point clients — else new_auto picks the first free wayland-N.
+            // libwayland's flock-based bind replaces a STALE leftover socket, so a
+            // name held by a crashed previous session still binds; a name held by
+            // a LIVE compositor fails — fatal at startup either way.
+            let listening_socket = match std::env::var_os("THESHELL_BIND_SOCKET") {
+                Some(name) if !name.is_empty() => {
+                    let name = name.to_string_lossy().into_owned();
+                    ListeningSocketSource::with_name(&name)
+                        .unwrap_or_else(|e| panic!("failed to bind wayland socket '{name}': {e}"))
                 }
-            })
-            .expect("failed to init the wayland socket source");
+                _ => ListeningSocketSource::new_auto().unwrap(),
+            };
+            let socket_name = listening_socket.socket_name().to_os_string();
+            loop_handle
+                .insert_source(listening_socket, move |client_stream, _, data| {
+                    insert_client(client_stream, data);
+                })
+                .expect("failed to init the wayland socket source");
+            socket_name
+        };
 
         loop_handle
             .insert_source(
@@ -1694,13 +1735,7 @@ impl TheCore {
             return;
         }
 
-        let script = std::env::var_os("THESHELL_LAUNCHER").unwrap_or_else(|| {
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../the-launcher/run-launcher.sh"
-            )
-            .into()
-        });
+        let script = component_script("THESHELL_LAUNCHER", "the-launcher/run-launcher.sh");
         // Pre-flight the path so a missing / non-executable / bad `$THESHELL_LAUNCHER`
         // is logged with a clear message rather than only an opaque `spawn()` error.
         use std::os::unix::fs::PermissionsExt;
@@ -1753,9 +1788,7 @@ impl TheCore {
         if !self.grid_children.is_empty() {
             return; // already running (pre-warmed or open)
         }
-        let script = std::env::var_os("THESHELL_GRID").unwrap_or_else(|| {
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../the-grid/run-grid.sh").into()
-        });
+        let script = component_script("THESHELL_GRID", "the-grid/run-grid.sh");
         use std::os::unix::fs::PermissionsExt;
         match std::fs::metadata(&script) {
             Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {}
@@ -2029,9 +2062,7 @@ impl TheCore {
         }
         // A fresh lifecycle begins: the new prompt has not claimed the role yet.
         self.modal_claimed = false;
-        let script = std::env::var_os("THESHELL_PROMPT").unwrap_or_else(|| {
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../the-prompt/run-prompt.sh").into()
-        });
+        let script = component_script("THESHELL_PROMPT", "the-prompt/run-prompt.sh");
         use std::os::unix::fs::PermissionsExt;
         match std::fs::metadata(&script) {
             Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {}
@@ -2167,9 +2198,7 @@ impl TheCore {
             return;
         }
         self.last_shot_spawn = Some(std::time::Instant::now());
-        let script = std::env::var_os("THESHELL_SHOT").unwrap_or_else(|| {
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../the-shot/run-shot.sh").into()
-        });
+        let script = component_script("THESHELL_SHOT", "the-shot/run-shot.sh");
         use std::os::unix::fs::PermissionsExt;
         match std::fs::metadata(&script) {
             Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {}
@@ -2215,9 +2244,7 @@ impl TheCore {
     /// over that fd. No untrusted app can send those verbs. Headless — no Wayland surface —
     /// so it needs no `CORE_WAYLAND_DISPLAY`. Held in `portal_child` (killed on Drop).
     pub fn spawn_portal(&mut self) {
-        let script = std::env::var_os("THESHELL_PORTAL").unwrap_or_else(|| {
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../the-portal/run-portal.sh").into()
-        });
+        let script = component_script("THESHELL_PORTAL", "the-portal/run-portal.sh");
         use std::os::unix::fs::PermissionsExt;
         match std::fs::metadata(&script) {
             Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {}
@@ -2818,4 +2845,143 @@ pub fn layout_config() -> LayoutCfg {
     });
     *guard = Some((Instant::now(), cfg));
     cfg
+}
+
+
+/// Resolve a shell component's launch script: an explicit per-component env
+/// override wins; else `$THESHELL_ROOT/<rel>` (the installed prefix — the fix
+/// for the pre-release audit's "five components vanish on install"); else the
+/// in-tree dev path baked at build time.
+fn component_script(env_var: &str, rel: &str) -> OsString {
+    if let Some(explicit) = std::env::var_os(env_var) {
+        if !explicit.is_empty() {
+            return explicit;
+        }
+    }
+    if let Some(root) = std::env::var_os("THESHELL_ROOT") {
+        if !root.is_empty() {
+            let mut p = std::path::PathBuf::from(root);
+            p.push(rel);
+            return p.into_os_string();
+        }
+    }
+    let mut p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    p.push("..");
+    p.push(rel);
+    p.into_os_string()
+}
+
+/// The wayland listening socket handed to us by a parent, if any — supporting
+/// two conventions:
+///
+/// - **systemd socket activation**: `LISTEN_FDS` / `LISTEN_PID` are set and the
+///   first listen fd (SD_LISTEN_FDS_START = 3) is our socket. We check
+///   `LISTEN_PID` matches our own PID so a leaked value from an ancestor can't
+///   trick us into adopting the wrong fd.
+/// - **supervisor-passed**: `THESHELL_WAYLAND_FD=<n>` names an inherited fd the
+///   supervisor bound and holds open across compositor restarts.
+///
+/// Returns an owned [`UnixListener`] set non-blocking (the accept loop is
+/// level-triggered). `None` when neither convention applies → self-bind.
+fn inherited_wayland_listener() -> Option<std::os::unix::net::UnixListener> {
+    use std::os::unix::io::FromRawFd;
+    use std::os::unix::net::UnixListener;
+
+    let fd: i32 = if let Some(n) = std::env::var_os("THESHELL_WAYLAND_FD") {
+        let n = n.to_string_lossy().trim().parse::<i32>().ok()?;
+        if n < 3 {
+            tracing::warn!(fd = n, "THESHELL_WAYLAND_FD below 3; ignoring");
+            return None;
+        }
+        n
+    } else {
+        // systemd socket activation. LISTEN_PID must be PRESENT, parseable, and
+        // equal to our PID: a leaked LISTEN_FDS from a parent must NOT make us
+        // adopt an unrelated inherited descriptor instead of self-binding.
+        let count = std::env::var("LISTEN_FDS").ok()?.trim().parse::<i32>().ok()?;
+        if count < 1 {
+            return None;
+        }
+        let pid = std::env::var("LISTEN_PID").ok()?.trim().parse::<i32>().ok()?;
+        if pid != std::process::id() as i32 {
+            tracing::warn!(listen_pid = pid, "LISTEN_PID is not us; ignoring socket activation");
+            return None;
+        }
+        3 // SD_LISTEN_FDS_START
+    };
+
+    // Validate the raw fd BEFORE taking ownership: a non-socket (e.g. a readable
+    // pipe) or a connected/non-listening socket would let `set_nonblocking`
+    // succeed and then spin the level-triggered accept loop forever (every
+    // accept() fails while the source keeps firing). Require AF_UNIX + a
+    // listening socket; otherwise fall back to self-bind.
+    if !fd_is_listening_unix_socket(fd) {
+        tracing::warn!(fd, "inherited wayland fd is not a listening AF_UNIX socket; self-binding");
+        return None;
+    }
+
+    // The activation fd arrives without FD_CLOEXEC (systemd/the supervisor pass
+    // it bare). Set it so children we later spawn do NOT inherit the compositor's
+    // listening socket (they could accept() clients meant for us, and it would
+    // leak into long-lived apps).
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+
+    // SAFETY: validated above as an owned, bound AF_UNIX listening socket passed
+    // to exactly us; we take sole ownership of it here.
+    let listener = unsafe { UnixListener::from_raw_fd(fd) };
+    if let Err(e) = listener.set_nonblocking(true) {
+        tracing::error!(error = %e, "could not set the inherited wayland socket non-blocking");
+        return None;
+    }
+
+    // Clear the activation state (as sd_listen_fds(1) does) so children do not
+    // re-interpret it and try to adopt the same fd.
+    std::env::remove_var("LISTEN_FDS");
+    std::env::remove_var("LISTEN_PID");
+    std::env::remove_var("LISTEN_FDNAMES");
+    std::env::remove_var("THESHELL_WAYLAND_FD");
+
+    Some(listener)
+}
+
+/// True iff `fd` is an AF_UNIX socket in the listening state — the exact shape a
+/// Wayland listener must have. Guards against adopting a pipe or a connected
+/// socket (both of which would busy-loop the level-triggered accept source).
+fn fd_is_listening_unix_socket(fd: i32) -> bool {
+    unsafe {
+        // Must be a socket whose accept-conn flag is set.
+        let mut accepting: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        if libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ACCEPTCONN,
+            &mut accepting as *mut _ as *mut libc::c_void,
+            &mut len,
+        ) != 0
+            || accepting == 0
+        {
+            return false;
+        }
+        // Must be in the AF_UNIX family.
+        let mut fam: libc::c_int = 0;
+        let mut flen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        if libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_DOMAIN,
+            &mut fam as *mut _ as *mut libc::c_void,
+            &mut flen,
+        ) != 0
+            || fam != libc::AF_UNIX as libc::c_int
+        {
+            return false;
+        }
+        true
+    }
 }

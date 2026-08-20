@@ -1,0 +1,34 @@
+[Unit]
+Description=Workspace compositor (the-core)
+Documentation=file:%h/.local/share/workspace/RUNNING-AS-A-SESSION.md
+# The socket must exist first; systemd passes its fd via socket activation.
+Requires=workspace-wayland.socket
+After=workspace-wayland.socket
+PartOf=workspace-session.target
+# Bring the shell components up alongside the compositor; PartOf (in each
+# component) restarts them WITH it when the session script relaunches it.
+Wants=workspace-bar.service workspace-wallpaper.service workspace-notifications.service
+
+[Service]
+Type=exec
+# The units append here so the crash notice's "Open logs" has a real file.
+StateDirectory=workspace
+StandardOutput=append:%S/workspace/session.log
+StandardError=append:%S/workspace/session.log
+# Pass workspace-wayland.socket's fd to the-core (LISTEN_FDS); names differ so
+# this must be explicit. the-core adopts it; WAYLAND_DISPLAY names it for clients.
+Sockets=workspace-wayland.socket
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=THESHELL_BACKEND=tty
+# Tell the compositor to launch apps into app.slice so they survive a restart.
+Environment=THESHELL_APP_SLICE=1
+ExecStart=%h/.local/lib/workspace/the-core --tty
+# "Exit Workspace" exits 42 (the quit contract) — a clean stop. Any other exit
+# is a crash; the SESSION SCRIPT (not systemd Restart=) relaunches it, so it can
+# distinguish a crash (relaunch, keep the session + app.slice) from a clean exit
+# (end the session) — systemd's Restart= can't make that distinction here.
+SuccessExitStatus=42
+OOMScoreAdjust=-600
+
+[Install]
+WantedBy=workspace-session.target

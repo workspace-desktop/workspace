@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Entry point for the systemd-managed Workspace session (the wayland-sessions
+# .desktop Exec points here). Sets up the session environment, hands it to the
+# user systemd + D-Bus, then starts workspace-session.target and blocks until it
+# stops (so the display manager keeps the session alive until logout).
+set -u
+
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=Workspace
+export XDG_SESSION_DESKTOP=Workspace
+export GDK_BACKEND=wayland
+export QT_QPA_PLATFORM=wayland
+# The wayland socket name, exported BEFORE import-environment so D-Bus-activated
+# apps get the right display (systemd owns wayland-0 via the .socket unit).
+export WAYLAND_DISPLAY=wayland-0
+# App-survival opt-in: launches from the compositor/launcher/components go into
+# app.slice so they outlive a compositor crash. Published below so every unit
+# and the D-Bus-activated launcher inherits it (consumers require exactly "1").
+export THESHELL_APP_SLICE=1
+
+# Seed the keyboard layout from the system config (the-core reads XKB_DEFAULT_*),
+# guarding each of layout/variant independently.
+if { [ -z "${XKB_DEFAULT_LAYOUT:-}" ] || [ -z "${XKB_DEFAULT_VARIANT:-}" ]; } \
+    && command -v localectl >/dev/null 2>&1; then
+    _st="$(localectl status 2>/dev/null)"
+    _l="$(printf '%s\n' "$_st" | sed -n 's/.*X11 Layout:\s*//p' | tr -d ' ')"
+    _v="$(printf '%s\n' "$_st" | sed -n 's/.*X11 Variant:\s*//p' | tr -d ' ')"
+    [ -z "${XKB_DEFAULT_LAYOUT:-}" ] && [ -n "$_l" ] && export XKB_DEFAULT_LAYOUT="$_l"
+    [ -z "${XKB_DEFAULT_VARIANT:-}" ] && [ -n "$_v" ] && export XKB_DEFAULT_VARIANT="$_v"
+    unset _st _l _v
+fi
+
+# Publish the session env to the user manager AND the D-Bus activation env, so
+# every unit and D-Bus-activated service (portal, polkit agent) sees it.
+vars="XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP GDK_BACKEND QT_QPA_PLATFORM \
+XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT XDG_RUNTIME_DIR WAYLAND_DISPLAY THESHELL_APP_SLICE"
+# shellcheck disable=SC2086  # word-splitting $vars into args is intentional
+systemctl --user import-environment $vars 2>/dev/null || true
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    # shellcheck disable=SC2086  # word-splitting $vars into args is intentional
+    dbus-update-activation-environment --systemd $vars 2>/dev/null || true
+fi
+
+# Bring the session scaffolding up (socket, autostart target).
+systemctl --user start workspace-session.target || {
+    echo "workspace: failed to start the session target" >&2
+    exit 1
+}
+# Always tear the session down on the way out, so the display manager gets a
+# clean logout no matter how this loop ends.
+# Exit after cleanup: on INT/TERM (the display manager ending the session) we
+# must NOT fall back into the supervision loop and relaunch the compositor.
+trap 'systemctl --user stop workspace-session.target 2>/dev/null || true; exit 0' EXIT INT TERM
+
+# Compositor supervision loop. `start --wait` returns each time the compositor
+# stops; we then decide:
+#   - clean "Exit Workspace" (result success / status 42) → break → log out;
+#   - any crash → relaunch it. The session target, the wayland socket, and every
+#     app.slice scope stay alive across the relaunch, so apps and unsaved work
+#     survive the compositor going down.
+crashes=0
+while true; do
+    systemctl --user reset-failed workspace-compositor.service 2>/dev/null || true
+    _started=$(date +%s)
+    systemctl --user start --wait workspace-compositor.service || true
+    # A compositor that ran a good while before dying isn't part of a crash
+    # storm — reset the counter so crashes hours apart don't accumulate.
+    [ "$(( $(date +%s) - _started ))" -ge 30 ] && crashes=0
+    result="$(systemctl --user show -p Result --value workspace-compositor.service 2>/dev/null)"
+    status="$(systemctl --user show -p ExecMainStatus --value workspace-compositor.service 2>/dev/null)"
+    if [ "$result" = success ] || [ "$status" = 42 ]; then
+        break   # clean exit → end the session
+    fi
+    # Crash: drop the breadcrumb the notifications daemon shows on the next start
+    # ("Workspace recovered from a crash"). Written HERE, not from the unit's
+    # ExecStopPost, because systemctl-kill / SIGKILL bypasses ExecStopPost.
+    _sd="${XDG_STATE_HOME:-$HOME/.local/state}/workspace"
+    mkdir -p "$_sd" 2>/dev/null && {
+        printf 'result=%s
+status=%s
+when=%s
+'             "$result" "$status" "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"             > "$_sd/last-crash" 2>/dev/null || true
+    }
+    # Bound the restart storm: too many crashes in a row → give up so the
+    # user lands back at the greeter instead of an invisible flapping session.
+    crashes=$((crashes + 1))
+    if [ "$crashes" -ge 5 ]; then
+        echo "workspace: compositor crashed $crashes times; ending the session" >&2
+        break
+    fi
+    sleep 0.3
+done

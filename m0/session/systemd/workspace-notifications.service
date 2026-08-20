@@ -1,0 +1,30 @@
+[Unit]
+Description=Workspace notifications
+# Follows the compositor: needs its wayland socket, dies/restarts with it.
+Requires=workspace-compositor.service
+After=workspace-compositor.service
+PartOf=workspace-compositor.service
+PartOf=workspace-session.target
+
+# Restart rate-limit lives in [Unit] (ignored in [Service]).
+StartLimitIntervalSec=30
+StartLimitBurst=6
+
+[Service]
+Type=exec
+StateDirectory=workspace
+StandardOutput=append:%S/workspace/session.log
+StandardError=append:%S/workspace/session.log
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=GDK_BACKEND=wayland
+# Apps opened from this component (e.g. desktop icons, pinned apps) launch
+# into app.slice so they survive a compositor crash instead of dying with us.
+Environment=THESHELL_APP_SLICE=1
+# gtk4-layer-shell must be preloaded before libwayland (the bar/wallpaper/notifs
+# are layer-shell clients); the wrapper resolves the soname per-distro.
+ExecStart=%h/.local/lib/workspace/run-gjs.sh %h/.local/lib/workspace/the-notifications/notifications.js
+Restart=on-failure
+RestartSec=500ms
+
+[Install]
+WantedBy=workspace-session.target
