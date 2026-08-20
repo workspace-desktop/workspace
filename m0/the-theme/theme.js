@@ -57,9 +57,13 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }) {
     const configPath =
         GLib.getenv('THESHELL_CONFIG') ||
         GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
-    const accentProvider = new Gtk.CssProvider();
-    Gtk.StyleContext.add_provider_for_display(
-        display, accentProvider, Gtk.STYLE_PROVIDER_PRIORITY_USER - 1);
+    let accentProvider = display._theshellAccentProvider;
+    if (!accentProvider) {
+        accentProvider = new Gtk.CssProvider();
+        display._theshellAccentProvider = accentProvider;
+        Gtk.StyleContext.add_provider_for_display(
+            display, accentProvider, Gtk.STYLE_PROVIDER_PRIORITY_USER - 1);
+    }
     const loadAccent = () => {
         let hex = DEFAULT_ACCENT;
         try {

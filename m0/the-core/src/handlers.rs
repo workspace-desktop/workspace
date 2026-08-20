@@ -716,7 +716,22 @@ impl TheCore {
             .and_then(|o| {
                 let geo = self.space.output_geometry(o)?;
                 let zone = layer_map_for_output(o).non_exclusive_zone();
-                Some(Rectangle::new(geo.loc + zone.loc, zone.size))
+                // A hostile layer client can declare an exclusive zone/margin of
+                // billions, driving the non-exclusive zone to a huge NEGATIVE
+                // rect that collapses every app window to 1x1 (release) or panics
+                // (debug). The work area is the compositor's to decide — clamp
+                // the client-influenced zone to a sane floor and the output size.
+                const MIN_W: i32 = 320;
+                const MIN_H: i32 = 200;
+                let w = zone.size.w.clamp(MIN_W.min(geo.size.w), geo.size.w.max(1));
+                let h = zone.size.h.clamp(MIN_H.min(geo.size.h), geo.size.h.max(1));
+                // The zone loc can likewise be pushed off-screen; keep it within
+                // the output.
+                let lx = zone.loc.x.clamp(0, (geo.size.w - w).max(0));
+                let ly = zone.loc.y.clamp(0, (geo.size.h - h).max(0));
+                let loc = smithay::utils::Point::<i32, Logical>::from((lx, ly));
+                let size = smithay::utils::Size::<i32, Logical>::from((w, h));
+                Some(Rectangle::new(geo.loc + loc, size))
             })
             .unwrap_or_else(|| Rectangle::from_size((800, 600).into()))
     }

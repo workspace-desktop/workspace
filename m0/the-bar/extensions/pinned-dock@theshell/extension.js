@@ -169,6 +169,12 @@ export function enable(ctx) {
     // app_id -> { count, focused } from org.theshell.Windows1. Fuzzy id match:
     // window app_ids and .desktop ids differ in case/suffix across toolkits.
     let runningByApp = new Map();
+    // Raw hover timers, cancelled on teardown so none fire into a disposed tree.
+    const hoverTimers = new Set();
+    if (ctx.onCleanup) ctx.onCleanup(() => {
+        for (const id of hoverTimers) { try { GLib.source_remove(id); } catch (e) { /* fired */ } }
+        hoverTimers.clear();
+    });
     const idKey = (id) => (id || '').toLowerCase().replace(/\.desktop$/, '');
     const readWindows = () => {
         Gio.DBus.session.call(
@@ -282,8 +288,11 @@ export function enable(ctx) {
                 const hover = new Gtk.EventControllerMotion();
                 let hoverTimer = 0;
                 hover.connect('enter', () => {
-                    if (hoverTimer) GLib.source_remove(hoverTimer);
-                    hoverTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 350, () => {
+                    if (hoverTimer) { GLib.source_remove(hoverTimer); hoverTimers.delete(hoverTimer); }
+                    let hid;
+                    hoverTimer = 0;
+                    hid = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 350, () => {
+                        hoverTimers.delete(hid);
                         hoverTimer = 0;
                         const st2 = runningByApp.get(appKey);
                         if (!st2 || !st2.ids.length) return GLib.SOURCE_REMOVE;
@@ -307,15 +316,21 @@ export function enable(ctx) {
                         }
                         pop.set_child(vbox);
                         pop.set_parent(btn);
-                        pop.connect('closed', () => pop.unparent());
+                        pop.connect('closed', () => {
+                            pop.unparent();
+                            if (btn._hoverPop === pop) btn._hoverPop = null;
+                        });
                         pop.popup();
                         btn._hoverPop = pop;
                         return GLib.SOURCE_REMOVE;
                     });
+                    hoverTimer = hid;
+                    hoverTimers.add(hid);
                 });
                 hover.connect('leave', () => {
                     if (hoverTimer) {
                         GLib.source_remove(hoverTimer);
+                        hoverTimers.delete(hoverTimer);
                         hoverTimer = 0;
                     }
                     if (btn._hoverPop) {

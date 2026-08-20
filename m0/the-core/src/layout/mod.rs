@@ -444,6 +444,7 @@ impl LayoutKind {
             Self::Monocle => "monocle",
             Self::Spiral => "spiral",
             Self::Dwindle => "dwindle",
+            Self::Mixed(tiled::TilingStrategy::Rows) => "mixed-rows",
             Self::Mixed(_) => "mixed",
         }
     }

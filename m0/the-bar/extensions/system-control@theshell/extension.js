@@ -998,8 +998,10 @@ function buildToggleGrid(ctx, life) {
         const relabel = () => spawn(ctx, life, ['env', 'LC_ALL=C', 'nmcli', '-t', '-f', 'NAME,TYPE,DEVICE', 'connection', 'show', '--active'], (ok, out) => {
             if (!ok || !life.alive()) return;
             const rows = out.trim().split('\n').filter(Boolean).map((line) => {
-                const [name, type, device] = line.split(':');
-                return { name, type: type || '', device: device || '' };
+                // nmcli -t escapes literal colons in fields as '\:' — split on
+                // UNescaped colons, then unescape (names can contain colons).
+                const parts = line.split(/(?<!\\):/).map((p) => p.replace(/\\:/g, ':'));
+                return { name: parts[0], type: parts[1] || '', device: parts[2] || '' };
             }).filter((c) => c.type && !c.type.includes('loopback'));
             // Keep the LAST known connection when nothing is active, so the
             // toggle can turn networking back ON (Sol review: nulling it made

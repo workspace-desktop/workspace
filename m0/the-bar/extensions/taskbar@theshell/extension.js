@@ -183,6 +183,8 @@ export function enable(ctx) {
                 render();
             }
         });
+        // Cancel on teardown or every hot reload leaks an inotify watch (Kimi).
+        if (ctx.onCleanup) ctx.onCleanup(() => pinsMonitor.cancel());
     } catch (e) {
         ctx.logError(e, 'taskbar: could not watch pins.json (pin filtering needs a reload)');
     }

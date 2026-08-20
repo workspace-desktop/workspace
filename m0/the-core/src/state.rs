@@ -2681,7 +2681,7 @@ pub fn layout_config() -> LayoutCfg {
     use std::time::{Duration, Instant};
     static CACHE: OnceLock<Mutex<Option<(Instant, LayoutCfg)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = cache.lock().unwrap();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, v)) = guard.as_ref() {
         if at.elapsed() < Duration::from_secs(2) {
             return *v;

@@ -1253,12 +1253,26 @@ fn paint_surface(
             return;
         }
     };
+    // Fence-less drivers (vmwgfx, vboxvideo — our VM targets) can't attach a
+    // GPU fence to the flip, so we MUST block until the GL render finishes
+    // before queueing the page flip; otherwise the scanout races a
+    // half-composited buffer (the chunked/black-square artifacts). Smithay's
+    // own DRM output path does exactly this wait.
+    if frame.needs_sync() {
+        if let smithay::backend::drm::compositor::PrimaryPlaneElement::Swapchain(e) =
+            &frame.primary_element
+        {
+            let _ = e.sync.wait();
+        }
+    }
+    let frame_is_empty = frame.is_empty;
+    drop(frame); // release the &compositor borrow before re-borrowing state.udev below
     // `throttle` is inert here (the scanout closure always matches) — just future-proofing; the
     // real anti-spin is the vblank-gated queue_frame loop below.
     let throttle = Some(Duration::from_millis(16));
     let space = &state.space;
 
-    if frame.is_empty {
+    if frame_is_empty {
         state.perf.record_skip();
         // Damage-less commit: no flip to queue, but STILL answer committed clients — else a
         // live bar anchor edit (an anchor change that doesn't repaint) never re-commits and

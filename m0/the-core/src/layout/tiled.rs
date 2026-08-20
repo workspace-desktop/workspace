@@ -701,12 +701,12 @@ fn layout_node(
                 let cell = if horizontal {
                     Rectangle::new(
                         Point::from((prev_edge, area.loc.y)),
-                        Size::from((len, area.size.h)),
+                        Size::from((len.max(0), area.size.h.max(0))),
                     )
                 } else {
                     Rectangle::new(
                         Point::from((area.loc.x, prev_edge)),
-                        Size::from((area.size.w, len)),
+                        Size::from((area.size.w.max(0), len.max(0))),
                     )
                 };
                 // Inset interior boundaries by half a gap each so neighbours end
@@ -793,12 +793,12 @@ fn rows(area: Rectangle<i32, Logical>, ids: &[WinId]) -> Vec<(WinId, Rectangle<i
         let rect = if horizontal {
             Rectangle::new(
                 Point::from((prev, area.loc.y)),
-                Size::from((len, area.size.h)),
+                Size::from((len.max(0), area.size.h.max(0))),
             )
         } else {
             Rectangle::new(
                 Point::from((area.loc.x, prev)),
-                Size::from((area.size.w, len)),
+                Size::from((area.size.w.max(0), len.max(0))),
             )
         };
         out.push((id, rect));
@@ -1529,12 +1529,12 @@ fn gutters_node(
         let cell = if horizontal {
             Rectangle::new(
                 Point::from((prev_edge, area.loc.y)),
-                Size::from((len, area.size.h)),
+                Size::from((len.max(0), area.size.h.max(0))),
             )
         } else {
             Rectangle::new(
                 Point::from((area.loc.x, prev_edge)),
-                Size::from((area.size.w, len)),
+                Size::from((area.size.w.max(0), len.max(0))),
             )
         };
         // The strip between this child and the next.

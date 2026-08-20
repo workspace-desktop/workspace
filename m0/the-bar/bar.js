@@ -156,7 +156,9 @@ app.connect('activate', () => {
 // Accent color (`shell.accent`, set from Settings -> Appearance): one replaced
 // provider recoloring the shell's highlight marks. Validated as #rgb/#rrggbb —
 // a corrupt value must never inject arbitrary CSS.
-let _accentProvider = null;
+// Provider stored on the DISPLAY, not module state: a hot reload imports a
+// fresh module (null module state) so a module-level handle would leak the
+// previous provider onto the display forever (Kimi/resilience).
 let _accentApplied = null;
 function applyAccent(config) {
     const DEFAULT_ACCENT = '#3584e4'; // keep in sync with the-theme/theme.js
@@ -183,7 +185,6 @@ function applyAccent(config) {
         `.quick-settings .qs-chev.on:hover { background: shade(${hex}, 0.72); }` +
         `.quick-settings scale highlight { background: ${hex}; }`
     );
-    Gtk.StyleContext.add_provider_for_display(display, _accentProvider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
 }
 
 // Corner radius via dynamic classes: bars in this process may each use a different
