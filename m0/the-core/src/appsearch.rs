@@ -190,10 +190,14 @@ fn parse_entry(path: &Path, locales: &[String]) -> Option<AppEntry> {
 /// Recursively collect `.desktop` files under `dir`, deriving the desktop-id
 /// from the path relative to the applications ROOT (subdirs joined with `-`).
 ///
-/// `visited` holds the (dev, inode) of every directory already entered, so a
-/// symlinked directory CYCLE inside an applications dir terminates instead of
-/// descending forever / blowing the stack (bot review). `depth` is a belt-and-
-/// braces bound for pathological non-cycle nesting.
+/// `visited` holds the (dev, inode) of the directories on the ACTIVE ancestor
+/// chain only — each identity is removed again when its walk returns. A symlink
+/// CYCLE necessarily re-enters an ancestor, so it terminates (bot review), while
+/// the same physical directory reached via different non-cyclic routes (e.g.
+/// symlinked under two applications roots) is still walked per root — desktop-ids
+/// are root-relative, so a global dedup would silently drop the later root's
+/// canonical ids (bot review round 2). `depth` is a belt-and-braces bound for
+/// pathological non-cycle nesting.
 fn collect_desktop_entries(
     root: &Path,
     dir: &Path,
@@ -208,42 +212,54 @@ fn collect_desktop_entries(
         return; // applications dirs are shallow; deeper is hostile or broken
     }
     // Identify THIS directory by (device, inode) — the canonical identity even
-    // through symlinks — and refuse to enter it twice.
+    // through symlinks — and refuse to re-enter one still on the current chain.
     let Ok(meta) = std::fs::metadata(dir) else {
         return;
     };
-    if !visited.insert((meta.dev(), meta.ino())) {
-        return; // already walked (symlink cycle or duplicate mount)
+    let ident = (meta.dev(), meta.ino());
+    if !visited.insert(ident) {
+        return; // an ancestor — entering again would loop forever
     }
-    let Ok(rd) = std::fs::read_dir(dir) else {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for f in rd.flatten() {
+            let path = f.path();
+            if path.is_dir() {
+                collect_desktop_entries(root, &path, locales, seen, visited, depth + 1, out);
+                continue;
+            }
+            collect_desktop_file(root, &path, locales, seen, out);
+        }
+    }
+    visited.remove(&ident); // off the chain — reachable again via another route
+}
+
+/// Record one candidate `.desktop` file (helper for the walk above).
+fn collect_desktop_file(
+    root: &Path,
+    path: &Path,
+    locales: &[String],
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<(String, AppEntry)>,
+) {
+    if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
         return;
-    };
-    for f in rd.flatten() {
-        let path = f.path();
-        if path.is_dir() {
-            collect_desktop_entries(root, &path, locales, seen, visited, depth + 1, out);
-            continue;
-        }
-        if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
-            continue;
-        }
-        // desktop-id: path relative to root, sans .desktop, '/' → '-', lowercased.
-        let id = path
-            .strip_prefix(root)
-            .ok()
-            .and_then(|rel| rel.to_str())
-            .map(|rel| {
-                rel.trim_end_matches(".desktop")
-                    .replace('/', "-")
-                    .to_lowercase()
-            })
-            .unwrap_or_default();
-        if id.is_empty() || !seen.insert(id.clone()) {
-            continue;
-        }
-        if let Some(entry) = parse_entry(&path, locales) {
-            out.push((id, entry));
-        }
+    }
+    // desktop-id: path relative to root, sans .desktop, '/' → '-', lowercased.
+    let id = path
+        .strip_prefix(root)
+        .ok()
+        .and_then(|rel| rel.to_str())
+        .map(|rel| {
+            rel.trim_end_matches(".desktop")
+                .replace('/', "-")
+                .to_lowercase()
+        })
+        .unwrap_or_default();
+    if id.is_empty() || !seen.insert(id.clone()) {
+        return;
+    }
+    if let Some(entry) = parse_entry(path, locales) {
+        out.push((id, entry));
     }
 }
 
@@ -267,9 +283,9 @@ fn all_entries() -> std::sync::Arc<Vec<(String, AppEntry)>> {
     let locales = locale_keys();
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<(String, AppEntry)> = Vec::new();
-    // ONE visited set across all roots: overlapping roots (a symlinked dir
-    // appearing under two XDG data dirs) walk once, and cycles can't ping-pong
-    // between roots either.
+    // The visited set tracks only the active ancestor chain (entries are removed
+    // on walk return), so it is empty between roots — a directory symlinked under
+    // two XDG roots is walked per root, keeping each root's canonical desktop-ids.
     let mut visited = std::collections::HashSet::new();
     for dir in app_dirs() {
         // Recurse: a .desktop in applications/kde/foo.desktop has desktop-id
