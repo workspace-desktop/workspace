@@ -228,14 +228,25 @@ function build(ctx) {
         return d && typeof d === 'object' ? d : {};
     };
     const patchDesktop = (patch) => patchWp({ desktop: { ...desk(), ...patch } });
+    // Revert a switch to its persisted value without re-triggering onToggle.
+    let reverting = false;
+    const revert = (sw, value) => {
+        reverting = true;
+        sw.set_active(value);
+        reverting = false;
+    };
     const stacksR = switchRow('Use Stacks', 'macOS-style: group loose files into stacks by kind',
-        desk().stacks === true, (on) => patchDesktop({ stacks: on }));
+        desk().stacks === true, (on, sw) => {
+            if (reverting) return;
+            if (!patchDesktop({ stacks: on })) revert(sw, desk().stacks === true);
+        });
     const iconsR = switchRow('Show desktop icons', 'The contents of ~/Desktop, on the wallpaper',
-        desk().icons === true, (on) => {
-            // Only follow through on a LANDED write — a failed one already
-            // showed the oops, and greying/un-greying stacks would lie about
-            // the persisted state.
+        desk().icons === true, (on, sw) => {
+            if (reverting) return;
+            // Only follow through on a LANDED write — a failed one is reverted
+            // so the switch never shows an unpersisted state.
             if (patchDesktop({ icons: on })) stacksR._switch.set_sensitive(on);
+            else revert(sw, desk().icons === true);
         });
     stacksR._switch.set_sensitive(desk().icons === true);
     box.append(group('Desktop', [iconsR, stacksR]));

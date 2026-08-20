@@ -55,9 +55,10 @@ export function desktopDir() {
 // an unreadable Desktop must never take the wallpaper down.
 function listDesktop(dir) {
     const out = [];
+    let en = null;
     try {
         const myUid = new Gio.Credentials().get_unix_user();
-        const en = Gio.File.new_for_path(dir).enumerate_children(
+        en = Gio.File.new_for_path(dir).enumerate_children(
             'standard::name,standard::display-name,standard::type,standard::icon,standard::is-hidden,unix::uid,unix::mode',
             Gio.FileQueryInfoFlags.NONE, null);
         let info;
@@ -97,9 +98,12 @@ function listDesktop(dir) {
             }
             out.push(entry);
         }
-        en.close(null);
     } catch (e) {
         logError(e, 'the-wallpaper: could not read the Desktop folder');
+    } finally {
+        // Always close the enumerator, even on a mid-loop throw — otherwise a
+        // monitor-driven rebuild storm leaks fds (bot review).
+        if (en) { try { en.close(null); } catch (e2) { /* already closed */ } }
     }
     // Folders first, then files, each alphabetical — the classic arrangement.
     out.sort((a, b) => (a.isDir === b.isDir ? a.label.localeCompare(b.label) : a.isDir ? -1 : 1));
@@ -346,14 +350,28 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
     const ORIGIN_Y = 48;
     const layoutPath = GLib.build_filenamev([
         GLib.get_user_state_dir(), 'theshell', 'desktop-layout.json']);
+    const MAX_SLOT = 4096; // absurd upper bound; a real desktop is far smaller
     const loadLayout = () => {
         try {
             const [ok, bytes] = GLib.file_get_contents(layoutPath);
             if (ok) {
-                const l = JSON.parse(new TextDecoder().decode(bytes));
-                if (l && typeof l === 'object') return l;
+                const raw = JSON.parse(new TextDecoder().decode(bytes));
+                if (raw && typeof raw === 'object') {
+                    // Keep only well-formed { c, r } entries with finite,
+                    // in-range integer coords — a null or garbage value would
+                    // crash the first rebuild and loop the supervised wallpaper.
+                    const clean = {};
+                    for (const [k, v] of Object.entries(raw)) {
+                        if (v && typeof v === 'object'
+                            && Number.isInteger(v.c) && Number.isInteger(v.r)
+                            && v.c >= 0 && v.c < MAX_SLOT && v.r >= 0 && v.r < MAX_SLOT) {
+                            clean[k] = { c: v.c, r: v.r };
+                        }
+                    }
+                    return clean;
+                }
             }
-        } catch (e) { /* first run */ }
+        } catch (e) { /* first run / corrupt → empty */ }
         return {};
     };
     let layout = loadLayout(); // key -> { c, r }
