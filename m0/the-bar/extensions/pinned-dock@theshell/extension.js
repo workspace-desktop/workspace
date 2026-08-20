@@ -191,8 +191,9 @@ export function enable(ctx) {
                         const get = (k) => w[k]?.deepUnpack?.() ?? w[k];
                         const app = idKey(get('app_id'));
                         if (!app) continue;
-                        const cur = map.get(app) || { count: 0, focused: false };
+                        const cur = map.get(app) || { count: 0, focused: false, ids: [] };
                         cur.count += 1;
+                        cur.ids.push(get('id'));
                         if (get('focused') === true) cur.focused = true;
                         map.set(app, cur);
                     }
@@ -244,7 +245,37 @@ export function enable(ctx) {
             }));
             btn.set_child(overlay);
             btn.set_tooltip_text(nameOf(p));
-            btn.connect('clicked', () => launch(p));
+            btn.connect('clicked', () => {
+                const st = appKey ? runningByApp.get(appKey) : null;
+                if (st && st.ids.length) {
+                    // Focus the app; if it is already focused, cycle its windows.
+                    const next = st.focused && st.ids.length > 1
+                        ? st.ids[(st.ids.indexOf(st.lastActivated ?? st.ids[0]) + 1) % st.ids.length]
+                        : st.ids[0];
+                    st.lastActivated = next;
+                    Gio.DBus.session.call(
+                        'org.theshell.Core',
+                        '/org/theshell/Windows',
+                        'org.theshell.Windows1',
+                        'Activate',
+                        new GLib.Variant('(uu)', [next, 0]),
+                        null,
+                        Gio.DBusCallFlags.NONE,
+                        -1,
+                        null,
+                        (conn, res) => {
+                            try { conn.call_finish(res); } catch (e) {
+                                ctx.logError(e, 'pinned-dock: Activate failed');
+                            }
+                        }
+                    );
+                    return;
+                }
+                launch(p);
+            });
+            const mid = new Gtk.GestureClick({ button: 2 });
+            mid.connect('released', () => launch(p)); // middle-click: NEW instance
+            btn.add_controller(mid);
             box.append(btn);
         }
     };

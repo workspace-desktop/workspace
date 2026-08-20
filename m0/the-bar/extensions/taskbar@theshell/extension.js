@@ -151,11 +151,50 @@ export function enable(ctx) {
         return Gio.ThemedIcon.new_from_names(appId ? [appId, 'application-x-executable'] : ['application-x-executable']);
     };
 
+    // idKey mirrors the pinned-dock's fuzzy app-id match.
+    const idKey = (id) => (id || '').toLowerCase().replace(/\.desktop$/, '');
+    const pinsDir = GLib.build_filenamev([GLib.get_user_state_dir(), 'theshell', 'bar', PINS_UUID]);
+    const pinsPath = GLib.build_filenamev([pinsDir, 'pins.json']);
+    let pinnedIds = new Set();
+    const readPinned = () => {
+        try {
+            const [ok, bytes] = GLib.file_get_contents(pinsPath);
+            const pins = ok ? JSON.parse(new TextDecoder().decode(bytes)) : [];
+            pinnedIds = new Set(
+                (Array.isArray(pins) ? pins : [])
+                    .filter((p) => p && p.kind === 'app' && typeof p.app === 'string')
+                    .map((p) => idKey(p.app))
+            );
+        } catch (e) {
+            pinnedIds = new Set();
+        }
+    };
+    const dockActive = () => !!(ctx.extensionEnabled && ctx.extensionEnabled(PINS_UUID));
+    readPinned();
+    try {
+        GLib.mkdir_with_parents(pinsDir, 0o755);
+        const pinsMonitor = Gio.File.new_for_path(pinsDir).monitor_directory(
+            Gio.FileMonitorFlags.WATCH_MOVES, null);
+        ctx.connect(pinsMonitor, 'changed', (_m, file) => {
+            if (file && file.get_basename() === 'pins.json') {
+                readPinned();
+                render();
+            }
+        });
+    } catch (e) {
+        ctx.logError(e, 'taskbar: could not watch pins.json (pin filtering needs a reload)');
+    }
+
     const render = () => {
         const vert = vertical();
         box.set_orientation(vert ? Gtk.Orientation.VERTICAL : Gtk.Orientation.HORIZONTAL);
         for (let c = box.get_first_child(); c; c = box.get_first_child()) box.remove(c);
-        rendered = settings.reverse ? [...wins].reverse() : wins;
+        // Only windows of UNPINNED apps get taskbar entries while the pinned
+        // dock is present — its pins carry the indicator for the rest.
+        const shown = dockActive()
+            ? wins.filter((w) => !pinnedIds.has(idKey(w.app_id)))
+            : wins;
+        rendered = settings.reverse ? [...shown].reverse() : shown;
         for (const w of rendered) {
             const btn = new Gtk.Button();
             btn.add_css_class('flat');
@@ -234,8 +273,6 @@ export function enable(ctx) {
 
     // --- pin support (shared pins.json in the pinned dock's dataDir) -----------------
 
-    const pinsDir = GLib.build_filenamev([GLib.get_user_state_dir(), 'theshell', 'bar', PINS_UUID]);
-    const pinsPath = GLib.build_filenamev([pinsDir, 'pins.json']);
     const pinApp = (appId) => {
         let pins = [];
         try {
