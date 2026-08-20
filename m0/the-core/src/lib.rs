@@ -127,16 +127,38 @@ pub fn run() -> Result<bool, Box<dyn std::error::Error>> {
     data.state.spawn_launcher(true);
     data.state.spawn_grid(true);
 
-    event_loop.run(None, &mut data, move |data| {
-        // Flush queued protocol events (e.g. layer-surface / xdg configures) to
+    // Manual dispatch loop instead of `event_loop.run()`: `run()` propagates any
+    // event-SOURCE error (a transient libinput/udev/drm dispatch failure) out of
+    // the loop and ends the whole session. Here a dispatch error is logged and
+    // SURVIVED, with a consecutive-failure ceiling as the only hard exit — one
+    // hiccup from a backend source must not kill a user's session (resilience
+    // audit). Shutdown still flows through `loop_signal.stop()` (which wakes the
+    // blocking dispatch) + the `shutdown_requested` flag.
+    const MAX_CONSECUTIVE_ERRORS: u32 = 32;
+    let mut consecutive_errors: u32 = 0;
+    while !data.state.shutdown_requested {
+        match event_loop.dispatch(None, &mut data) {
+            Ok(()) => consecutive_errors = 0,
+            Err(e) => {
+                consecutive_errors += 1;
+                tracing::error!(
+                    error = %e,
+                    consecutive = consecutive_errors,
+                    "event loop dispatch error (surviving)"
+                );
+                if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+                    tracing::error!("too many consecutive dispatch errors; ending session");
+                    break;
+                }
+            }
+        }
+        // Flush queued protocol events (layer-surface / xdg configures) to
         // clients after every dispatch cycle. Under on-demand redraw a frame may
         // not render for a while (or ever, if the nested window is occluded), so
-        // we can no longer rely on the per-frame flush in the Redraw handler to
-        // bootstrap clients — otherwise a freshly mapped surface would block
-        // waiting for its first configure and never commit. Mirrors smallvil,
-        // which flushes here in the loop callback.
+        // the per-frame flush can't bootstrap clients — a freshly mapped surface
+        // would block on its first configure and never commit. Mirrors smallvil.
         let _ = data.display_handle.flush_clients();
-    })?;
+    }
 
     Ok(data.state.shutdown_requested)
 }

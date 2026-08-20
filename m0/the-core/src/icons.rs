@@ -17,11 +17,50 @@ pub fn render_app_icon(app_id: &str, size: u16) -> Option<Vec<u8>> {
     if app_id.is_empty() || size == 0 {
         return None;
     }
+    // SECURITY: app_id / icon-name is RAW client input (xdg_toplevel.set_app_id,
+    // or an Icon= field from a user-writable .desktop). freedesktop-icons' final
+    // fallback treats a name containing a path as a literal file path with a
+    // client-chosen PARENT directory, so an app_id like "/tmp/x/fifo" makes the
+    // compositor fs::read an arbitrary path on the render thread — a FIFO hangs
+    // it forever, /dev/zero exhausts memory. An icon NAME per the spec is never
+    // a path: reject anything with a separator, a `..`, or a leading dot.
+    if app_id.contains('/')
+        || app_id.contains("..")
+        || app_id.starts_with('.')
+        || app_id.contains('\0')
+    {
+        return None;
+    }
     let path = freedesktop_icons::lookup(app_id)
         .with_size(size)
         .with_scale(1)
         .find()?;
-    let data = std::fs::read(&path).ok()?;
+    // Defence in depth: even a clean name must resolve to a REGULAR file of
+    // bounded size — never a FIFO/device/socket (blocking read) — and the read
+    // is capped so a hostile theme file can't balloon memory on the render
+    // thread.
+    // Open NON-BLOCKING first, then stat the OPEN fd. A path-level stat-then-open
+    // is a TOCTOU: a user-writable icon theme could swap the file for a FIFO
+    // between the check and open(), and a blocking open() of a reader-less FIFO
+    // hangs the render thread. O_NONBLOCK makes the open return immediately for
+    // a FIFO, and fstat on the fd (not the path) then rejects anything that
+    // isn't a regular file — no window between the check and the file we read.
+    use std::os::unix::fs::OpenOptionsExt;
+    const MAX_ICON_BYTES: u64 = 8 * 1024 * 1024;
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+        .ok()?;
+    let opened_meta = f.metadata().ok()?;
+    if !opened_meta.is_file() || opened_meta.len() > MAX_ICON_BYTES {
+        return None;
+    }
+    // Drop O_NONBLOCK for the read itself (a regular file ignores it either way,
+    // but keep the read semantics ordinary).
+    use std::io::Read;
+    let mut data = Vec::new();
+    f.take(MAX_ICON_BYTES).read_to_end(&mut data).ok()?;
     let mut target = Pixmap::new(size as u32, size as u32)?;
     let dim = size as f32;
 
@@ -73,6 +112,25 @@ mod tests {
         assert!(render_app_icon("", 24).is_none());
         assert!(render_app_icon("org.gnome.Calculator", 0).is_none());
         assert!(render_app_icon("definitely-not-a-real-app-id-xyz-12345", 24).is_none());
+    }
+
+    #[test]
+    fn rejects_path_injected_app_ids() {
+        // Client-controlled app_id must never be treated as a filesystem path
+        // (a FIFO/device there would block the render thread forever).
+        for bad in [
+            "/etc/passwd",
+            "/tmp/x/fifo",
+            "../../etc/hostname",
+            "./relative",
+            "foo/bar",
+            "a/../b",
+        ] {
+            assert!(
+                render_app_icon(bad, 24).is_none(),
+                "path-like app_id must be rejected: {bad}"
+            );
+        }
     }
 
     #[test]
