@@ -110,8 +110,12 @@ export function enable(ctx) {
                 if (stage > 0) pill.add_css_class('overview-on');
                 else pill.remove_css_class('overview-on');
             };
-            syncLit(overview.State ?? 0);
-            overview.connectSignal('StateChanged', (_p, _s, [stage]) => syncLit(stage));
+            // ctx.subscribeSignal so the handler is disconnected on teardown —
+            // a raw connectSignal leaked a handler firing on the destroyed pill
+            // per hot reload (bot review + resilience S5). Subscribe BEFORE the
+            // initial read so a throwing State getter can't skip it.
+            ctx.subscribeSignal(overview, 'StateChanged', (_p, _s, [stage]) => syncLit(stage));
+            try { syncLit(overview.State ?? 0); } catch (e) { syncLit(0); }
         } catch (e) {
             ctx.logError(e, 'workspace-switcher: no Overview1 (nested without Core?)');
         }

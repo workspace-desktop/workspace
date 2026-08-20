@@ -193,6 +193,16 @@ impl TheCore {
         if !window.alive() || !self.space.elements().any(|w| w == window) {
             return;
         }
+        // The overview or a keyboard-interactive layer surface (launcher, grid,
+        // prompt) may have taken focus AFTER this focus was scheduled — stealing
+        // it now would deliver the user's launcher keystrokes to the app
+        // underneath (bot review: map-focus steal). Re-defer instead: the drain
+        // points (set_overview(false), refresh_layer_keyboard_focus) re-run this
+        // once the UI yields.
+        if self.overview_showing() || self.focused_layer.is_some() {
+            self.pending_map_focus = Some(window.clone());
+            return;
+        }
         self.space.raise_element(window, true);
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         for w in self.space.elements() {
@@ -205,6 +215,9 @@ impl TheCore {
             let focus = window.toplevel().map(|t| t.wl_surface().clone());
             keyboard.set_focus(self, focus, serial);
         }
+        // Stacking changed under a possibly-stationary pointer — the window now
+        // on top should receive hover/click without a wiggle (bot review).
+        self.refresh_pointer_focus();
         self.queue_redraw();
         self.refresh_windows_snapshot();
     }

@@ -1119,7 +1119,10 @@ function buildToggleGrid(ctx, life) {
                 ctx.subscribeSignal(p, 'Changed', sync);
                 sync();
                 ctx.connect(b, 'toggled', () => {
-                    if (!applying) p.SetDndRemote(b.get_active(), () => {});
+                    if (applying) return;
+                    p.SetDndRemote(b.get_active(), (_r, e3) => {
+                        if (e3) sync(); // backend refused — snap the pill back
+                    });
                 });
             });
         place(w);
@@ -1173,7 +1176,15 @@ function buildToggleGrid(ctx, life) {
             });
             refreshDevices();
             ctx.connect(b, 'toggled', () => {
-                if (!syncing) spawn(ctx, life, ['bluetoothctl', 'power', b.get_active() ? 'on' : 'off'], () => {});
+                if (syncing) return;
+                spawn(ctx, life, ['bluetoothctl', 'power', b.get_active() ? 'on' : 'off'], (okP) => {
+                    if (!okP && life.alive()) {
+                        // Command failed — reconcile the pill to real state.
+                        spawn(ctx, life, ['bluetoothctl', 'show'], (ok3, out3) => {
+                            if (ok3 && life.alive()) seed(out3);
+                        });
+                    }
+                });
             });
             // External power flips (settings app, another device) go stale
             // otherwise — re-probe every time the panel opens.

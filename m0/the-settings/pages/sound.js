@@ -234,8 +234,14 @@ function build(ctx) {
             check.connect('toggled', () => {
                 if (!check.get_active()) return;
                 if (current() !== value) {
-                    if (!writeConfigPatch({ shell: { ...shellCfg(), alertSound: value } }))
+                    if (!writeConfigPatch({ shell: { ...shellCfg(), alertSound: value } })) {
                         ctx.oops('Writing config.json failed — check permissions/disk.');
+                        // Restore the persisted selection so the UI doesn't show
+                        // a value that was never written (bot review).
+                        const persisted = current();
+                        (checks.find(([, v]) => v === persisted) ?? checks[0])[0].set_active(true);
+                        return;
+                    }
                     if (value !== 'none') runCmd(['paplay', value]); // preview the new pick
                 }
             });

@@ -59,18 +59,24 @@ export function enable(ctx) {
     const button = new Gtk.Button({ child: label });
     button.add_css_class('flat');
 
+    const fmtNow = () =>
+        GLib.DateTime.new_now_local().format(fmtOf()).replace(/\s+/g, ' ').trim();
+    let lastLabel = '';
     const render = () => {
-        label.set_label(GLib.DateTime.new_now_local().format(fmtOf()).replace(/\s+/g, ' ').trim());
+        lastLabel = fmtNow();
+        label.set_label(lastLabel);
     };
     render();
-    let lastMinute = -1;
     ctx.timeoutAddSeconds(1, () => {
         if (prefs.seconds) {
             render();
         } else {
-            const m = GLib.DateTime.new_now_local().get_minute();
-            if (m !== lastMinute) {
-                lastMinute = m;
+            // Compare the FORMATTED value, not just the minute: an hour/day/DST/
+            // manual time change can keep the same minute yet need a redraw
+            // (bot review).
+            const label = fmtNow();
+            if (label !== lastLabel) {
+                lastLabel = label;
                 render();
             }
         }

@@ -402,6 +402,7 @@ impl TheCore {
                                             self.workspaces.len(),
                                             self.active_workspace,
                                             self.overview_insets(),
+                                            !self.overview.app_grid && !self.overview.exit_from_grid,
                                         )
                                     {
                                         self.move_window_to_workspace(&drag.window, i);
@@ -466,6 +467,7 @@ impl TheCore {
                                 self.workspaces.len(),
                                 self.active_workspace,
                                 self.overview_insets(),
+                                !self.overview.app_grid && !self.overview.exit_from_grid,
                             );
                             // A press ON a window miniature arms a potential drag; the
                             // action (click-to-activate vs drop-to-move) resolves at

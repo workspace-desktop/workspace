@@ -871,6 +871,7 @@ pub fn hit(
     workspaces: usize,
     active: usize,
     insets: (i32, i32),
+    include_peeks: bool,
 ) -> OverviewHit {
     let lay = layout(full, 1.0, workspaces, insets);
     let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
@@ -879,9 +880,13 @@ pub fn hit(
             return OverviewHit::Thumb(i);
         }
     }
-    for (i, r) in peek_rects(lay.tile, active, workspaces) {
-        if r.contains(p) {
-            return OverviewHit::Thumb(i);
+    // Side peeks are click/drop targets ONLY while they are actually rendered
+    // (settled picker stage); otherwise a hit maps to an invisible workspace.
+    if include_peeks {
+        for (i, r) in peek_rects(lay.tile, active, workspaces) {
+            if r.contains(p) {
+                return OverviewHit::Thumb(i);
+            }
         }
     }
     if lay.tile.contains(p) {
@@ -1254,7 +1259,7 @@ where
         .drag
         .as_ref()
         .filter(|d| d.started)
-        .and_then(|d| match hit(full, d.pos, state.workspaces.len(), state.active_workspace, state.overview_insets()) {
+        .and_then(|d| match hit(full, d.pos, state.workspaces.len(), state.active_workspace, state.overview_insets(), !state.overview.app_grid && !state.overview.exit_from_grid) {
             OverviewHit::Thumb(i) => Some(i),
             _ => None,
         });
@@ -1864,14 +1869,14 @@ mod tests {
                 (th.loc.x + th.size.w / 2) as f64,
                 (th.loc.y + th.size.h / 2) as f64,
             );
-            assert_eq!(hit(full, c.into(), WORKSPACE_COUNT, 0, (0, 0)), OverviewHit::Thumb(i));
+            assert_eq!(hit(full, c.into(), WORKSPACE_COUNT, 0, (0, 0), true), OverviewHit::Thumb(i));
         }
         let tc = (
             (lay.tile.loc.x + lay.tile.size.w / 2) as f64,
             (lay.tile.loc.y + lay.tile.size.h / 2) as f64,
         );
-        assert_eq!(hit(full, tc.into(), WORKSPACE_COUNT, 0, (0, 0)), OverviewHit::Tile);
-        assert_eq!(hit(full, (1.0, (1080 - 2) as f64).into(), WORKSPACE_COUNT, 0, (0, 0)), OverviewHit::Backdrop);
+        assert_eq!(hit(full, tc.into(), WORKSPACE_COUNT, 0, (0, 0), true), OverviewHit::Tile);
+        assert_eq!(hit(full, (1.0, (1080 - 2) as f64).into(), WORKSPACE_COUNT, 0, (0, 0), true), OverviewHit::Backdrop);
     }
 
     #[test]
@@ -1882,7 +1887,7 @@ mod tests {
             let lay = layout(full, 1.0, WORKSPACE_COUNT, (0, 0));
             let _ = layout(full, 0.5, WORKSPACE_COUNT, (0, 0));
             assert_eq!(lay.thumbs.len(), WORKSPACE_COUNT);
-            let _ = hit(full, (0.0, 0.0).into(), WORKSPACE_COUNT, 0, (0, 0));
+            let _ = hit(full, (0.0, 0.0).into(), WORKSPACE_COUNT, 0, (0, 0), true);
         }
     }
 
