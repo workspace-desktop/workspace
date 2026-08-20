@@ -145,7 +145,11 @@ function buildHeader(ctx, life) {
     shot.set_tooltip_text('Screenshot');
     shot.update_property([Gtk.AccessibleProperty.LABEL], ['Screenshot']);
     shot.connect('clicked', () => {
-        life.close(); // the shot UI owns the screen next; the first Esc must reach IT
+        // Close FIRST and wait for the unmap: the tool freezes the frame at open,
+        // and a still-fading popover would be in the frozen shot (user report).
+        life.closeThen(() => fireShot(ctx));
+    });
+    const fireShot = (ctx) => {
         // Ask the Core to open the-shot — the Core must spawn it so it inherits the
         // private control fd captures flow over. Spawning run-shot.sh ourselves would
         // give the-shot no control channel (and no way to capture).
@@ -167,7 +171,7 @@ function buildHeader(ctx, life) {
                 }
             }
         );
-    });
+    };
     row.append(shot);
 
 
@@ -1179,6 +1183,8 @@ export function enable(ctx) {
         // the way, and its grab ate the first Esc meant for the new surface
         // (user report). Assigned once the popover exists below.
         close: () => {},
+        // Close, then run fn once the popover has actually unmapped (freeze-safe).
+        closeThen: (fn) => fn(),
     };
 
     const btn = new Gtk.MenuButton({ icon_name: 'emblem-system-symbolic', tooltip_text: 'System controls' });
@@ -1407,6 +1413,40 @@ export function enable(ctx) {
         try {
             pop.popdown();
         } catch (e) { /* already down */ }
+    };
+    // Close, then act only once the popover is genuinely gone: the screenshot
+    // tool freezes the frame the moment it opens, and firing while the popover
+    // was still fading captured the popover itself (user report). 'closed' +
+    // ~90ms covers the unmap commit reaching the compositor; a 400ms fallback
+    // guarantees the action fires even if 'closed' got swallowed.
+    life.closeThen = (fn) => {
+        const { GLib } = ctx;
+        let fired = false;
+        const done = () => {
+            if (fired) return;
+            fired = true;
+            GLib.timeout_add(GLib.PRIORITY_DEFAULT, 90, () => {
+                fn();
+                return GLib.SOURCE_REMOVE;
+            });
+        };
+        if (!pop.get_visible()) {
+            done();
+            return;
+        }
+        const id = pop.connect('closed', () => {
+            pop.disconnect(id);
+            done();
+        });
+        try {
+            pop.popdown();
+        } catch (e) {
+            done();
+        }
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
+            done();
+            return GLib.SOURCE_REMOVE;
+        });
     };
     btn.set_popover(pop);
     return btn;
