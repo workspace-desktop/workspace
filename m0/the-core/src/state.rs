@@ -231,12 +231,11 @@ pub struct TheCore {
     /// Accumulated wheel travel while the overview is up — scrolling walks
     /// workspaces (GNOME), one step per wheel notch (±15.0).
     pub overview_scroll_accum: f64,
-    /// Bitmask of VT numbers (bit N-1 = VT N) whose chords fired on key PRESS;
+    /// Per-VT COUNT of chord presses awaiting their release (index N-1 = VT N);
     /// each key's release is swallowed even if Ctrl/Alt lifted first (else the
-    /// focused client receives an unmatched key-up). A mask, not a single value:
-    /// overlapping chords (F3 pressed before F2's release) each keep their own
-    /// pending state.
-    pub pending_vt_release: u16,
+    /// focused client receives an unmatched key-up). Counts, not bits: several
+    /// keyboards pressing the SAME chord each balance independently.
+    pub pending_vt_release: [u8; 12],
     /// wl_surfaces whose zwlr_layer_surface role object the client has destroyed.
     /// smithay 0.7.0 resets their cached layer state to size 0×0 / no anchors but
     /// leaves its validating pre-commit hook installed, so the client's perfectly
@@ -665,7 +664,7 @@ impl TheCore {
             vmwgfx: vmwgfx_detected,
             hot_corner_inside: false,
             overview_scroll_accum: 0.0,
-            pending_vt_release: 0,
+            pending_vt_release: [0; 12],
             dead_layer_surfaces: std::collections::HashSet::new(),
             focused_layer: None,
             focus_before_layer: None,

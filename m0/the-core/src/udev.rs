@@ -1558,7 +1558,7 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
             // reached us — a stale pending bit would swallow the next ordinary
             // F-key release and stick that key in the focused client (bot
             // review). Coming back means every chord from before is over.
-            state.pending_vt_release = 0;
+            state.pending_vt_release = [0; 12];
             let mut activate_failed: std::collections::HashSet<u64> =
                 std::collections::HashSet::new();
             {

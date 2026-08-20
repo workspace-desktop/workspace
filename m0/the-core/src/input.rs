@@ -68,9 +68,9 @@ impl TheCore {
                         // press/release delivery (bot review round 2).
                         if !pressed {
                             if let Some(vt) = sym_vt {
-                                let bit = 1u16 << (vt - 1);
-                                if state.pending_vt_release & bit != 0 {
-                                    state.pending_vt_release &= !bit;
+                                let slot = &mut state.pending_vt_release[(vt - 1) as usize];
+                                if *slot > 0 {
+                                    *slot -= 1;
                                     return FilterResult::Intercept(());
                                 }
                             }
@@ -87,9 +87,13 @@ impl TheCore {
                                     if let Err(e) = udev.session.change_vt(vt) {
                                         tracing::warn!(error = %e, vt, "vt switch failed");
                                     }
-                                    state.pending_vt_release |= 1u16 << (vt - 1);
+                                    let slot =
+                                        &mut state.pending_vt_release[(vt - 1) as usize];
+                                    *slot = slot.saturating_add(1);
                                 } else {
-                                    state.pending_vt_release &= !(1u16 << (vt - 1));
+                                    let slot =
+                                        &mut state.pending_vt_release[(vt - 1) as usize];
+                                    *slot = slot.saturating_sub(1);
                                 }
                                 // Swallow press AND release: no client should see half a
                                 // chord for a key that moved the whole seat elsewhere.
