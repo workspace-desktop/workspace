@@ -913,6 +913,74 @@ function buildToggleGrid(ctx, life) {
         return { w: wrap, b, l, sub, rev, syncChecked };
     };
 
+    // Tiling on THIS workspace — Workspaces1.SetLayout(active, mode), state
+    // from the Layouts readback; the tooltip narrates on/off + what a click does.
+    try {
+        const WsProxy = Gio.DBusProxy.makeProxyWrapper(`
+<node><interface name="org.theshell.Workspaces1">
+  <property name="ActiveWorkspace" type="u" access="read"/>
+  <property name="Layouts" type="s" access="read"/>
+  <method name="SetLayout"><arg type="u" direction="in" name="workspace"/><arg type="s" direction="in" name="mode"/></method>
+  <signal name="ActiveChanged"><arg type="u" name="id"/></signal>
+  <signal name="LayoutsChanged"><arg type="s" name="layouts"/></signal>
+</interface></node>`);
+        const { w, b } = pill('view-grid-symbolic', 'Tiling');
+        b.set_sensitive(false);
+        let applying = false;
+        const tilingMode = () => {
+            try {
+                const path = GLib.getenv('THESHELL_CONFIG')
+                    || GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
+                const [ok, bytes] = GLib.file_get_contents(path);
+                const m = ok ? JSON.parse(new TextDecoder().decode(bytes))?.layout?.tilingMode : null;
+                return typeof m === 'string' && m !== 'floating' ? m : 'mixed';
+            } catch (e) { return 'mixed'; }
+        };
+        WsProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Workspaces', (p, err) => {
+            if (!life.alive() || err) return;
+            const sync = () => {
+                Gio.DBus.session.call('org.theshell.Core', '/org/theshell/Workspaces',
+                    'org.freedesktop.DBus.Properties', 'GetAll',
+                    new GLib.Variant('(s)', ['org.theshell.Workspaces1']),
+                    new GLib.VariantType('(a{sv})'), Gio.DBusCallFlags.NONE, -1, null,
+                    (conn, res) => {
+                        if (!life.alive()) return;
+                        try {
+                            const [props] = conn.call_finish(res).deepUnpack();
+                            const active = props.ActiveWorkspace?.deepUnpack?.() ?? 0;
+                            let layouts = [];
+                            try { layouts = JSON.parse(props.Layouts?.deepUnpack?.() ?? '[]'); } catch (e2) { /* empty */ }
+                            const on = layouts[active] && layouts[active] !== 'floating';
+                            applying = true;
+                            b.set_active(!!on);
+                            applying = false;
+                            b.set_sensitive(true);
+                            b.set_tooltip_text(on
+                                ? 'Tiling on this workspace is turned on. Click to turn off.'
+                                : 'Tiling on this workspace is turned off. Click to turn on.');
+                            b._activeWs = active;
+                        } catch (e2) { /* Core restarting */ }
+                    });
+            };
+            ctx.subscribeSignal(p, 'ActiveChanged', sync);
+            ctx.subscribeSignal(p, 'LayoutsChanged', sync);
+            sync();
+            life.onOpen(sync);
+            ctx.connect(b, 'toggled', () => {
+                if (applying) return;
+                const ws = b._activeWs ?? 0;
+                p.call('SetLayout',
+                    new GLib.Variant('(us)', [ws, b.get_active() ? tilingMode() : 'floating']),
+                    Gio.DBusCallFlags.NONE, -1, null, (pp, res) => {
+                        try { pp.call_finish(res); } catch (e2) {
+                            ctx.logError(e2, 'qs: SetLayout failed');
+                        }
+                    });
+            });
+        });
+        place(w);
+    } catch (e) { ctx.logError(e, 'qs: tiling toggle'); }
+
     // Network — GNOME's split pill: the toggle flips the active connection,
     // the chevron opens the connection list + a Settings link inline.
     {

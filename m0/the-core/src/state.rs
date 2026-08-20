@@ -869,17 +869,20 @@ impl TheCore {
                 // recv() blocks (keeping `conn` alive) until the compositor drops the
                 // Sender at shutdown, then the loop ends and the connection is dropped.
                 while let Ok(sig) = sig_rx.recv() {
-                    let res = match sig {
-                        BusSignal::ActiveChanged(id) => bus::emit_active_changed(&conn, id),
+                    let res = match &sig {
+                        BusSignal::ActiveChanged(id) => bus::emit_active_changed(&conn, *id),
                         BusSignal::WorkspacesChanged(count) => {
-                            bus::emit_workspaces_changed(&conn, count)
+                            bus::emit_workspaces_changed(&conn, *count)
                         }
                         BusSignal::OverviewChanged { state, progress } => {
-                            bus::emit_overview_changed(&conn, state, progress)
+                            bus::emit_overview_changed(&conn, *state, *progress)
                         }
                         BusSignal::WindowsChanged => bus::emit_windows_changed(&conn),
-                        BusSignal::FocusChanged(id) => bus::emit_focus_changed(&conn, id),
+                        BusSignal::FocusChanged(id) => bus::emit_focus_changed(&conn, *id),
                         BusSignal::OutputsChanged => bus::emit_outputs_changed(&conn),
+                        BusSignal::LayoutsChanged(json) => {
+                            bus::emit_layouts_changed(&conn, json)
+                        }
                     };
                     if let Err(e) = res {
                         tracing::warn!(error = %e, ?sig, "failed to emit a bus signal");
@@ -1543,6 +1546,10 @@ impl TheCore {
         &mut self,
         f: impl FnOnce(&mut dyn Layout, &mut Space<Window>, LayoutArea) -> R,
     ) -> R {
+        // The configurable tile gutter rides along on every layout pass — the
+        // TTL-cached read keeps a Settings change (`layout.gap`) live within
+        // seconds without a config-watch thread.
+        crate::layout::tiled::set_gap(layout_config().gap);
         let area = self.area();
         let idx = self.active_workspace;
 
@@ -2657,4 +2664,54 @@ mod tests {
         }
         assert!(g.gave_up());
     }
+}
+
+
+/// `layout` config section (`config.json`): tile gap + the mode NEW workspaces
+/// start in. TTL-cached like the alert-sound lookup — the compositor must
+/// never sync-read a file per layout pass.
+#[derive(Clone, Copy)]
+pub struct LayoutCfg {
+    pub gap: i32,
+    pub new_workspaces: crate::layout::LayoutKind,
+}
+
+pub fn layout_config() -> LayoutCfg {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<Option<(Instant, LayoutCfg)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap();
+    if let Some((at, v)) = guard.as_ref() {
+        if at.elapsed() < Duration::from_secs(2) {
+            return *v;
+        }
+    }
+    let cfg = (|| {
+        let path = std::env::var("THESHELL_CONFIG").unwrap_or_else(|_| {
+            format!(
+                "{}/.config/theshell/config.json",
+                std::env::var("HOME").unwrap_or_default()
+            )
+        });
+        let text = std::fs::read_to_string(path).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let l = v.get("layout")?;
+        let gap = l.get("gap").and_then(|g| g.as_i64()).map(|g| g.clamp(0, 128) as i32);
+        let mode = l
+            .get("newWorkspaces")
+            .and_then(|m| m.as_str())
+            .and_then(crate::layout::LayoutKind::from_mode);
+        Some(LayoutCfg {
+            gap: gap.unwrap_or(4),
+            new_workspaces: mode
+                .unwrap_or(crate::layout::LayoutKind::Mixed(crate::layout::tiled::TilingStrategy::Bsp)),
+        })
+    })()
+    .unwrap_or(LayoutCfg {
+        gap: 4,
+        new_workspaces: crate::layout::LayoutKind::Mixed(crate::layout::tiled::TilingStrategy::Bsp),
+    });
+    *guard = Some((Instant::now(), cfg));
+    cfg
 }

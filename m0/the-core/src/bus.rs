@@ -167,7 +167,7 @@ pub enum DbusCmd {
 
 /// Signal emissions the compositor queues for the dedicated bus-emit thread (the
 /// blocking zbus emit must never run on the calloop thread).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum BusSignal {
     /// `Workspaces1.ActiveChanged(id)`.
     ActiveChanged(u32),
@@ -182,6 +182,8 @@ pub enum BusSignal {
     FocusChanged(u32),
     /// `Outputs1.Changed` — hotplug, mode, layout, or mirror change; re-fetch GetState.
     OutputsChanged,
+    /// `Workspaces1.LayoutsChanged(json)` — per-workspace mode list changed.
+    LayoutsChanged(String),
 }
 
 /// One toplevel's Windows1 record (spec §7.6). `output`/`states` are additive fields
@@ -227,6 +229,8 @@ pub struct SharedState {
     /// `{"policy":"fixed","count":n}`) — the settings page initializes its
     /// controls from this instead of guessing.
     workspace_policy_json: std::sync::Mutex<String>,
+    /// Per-workspace layout modes ("floating"/"mixed"/...), for `Workspaces1.Layouts`.
+    layouts: std::sync::Mutex<Vec<String>>,
 }
 
 impl SharedState {
@@ -240,7 +244,21 @@ impl SharedState {
             reduced_animations: std::sync::atomic::AtomicBool::new(false),
             workspace_count: AtomicU32::new(workspace_count),
             workspace_policy_json: std::sync::Mutex::new(r#"{"policy":"dynamic"}"#.into()),
+            layouts: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    pub fn set_layouts(&self, modes: Vec<String>) {
+        if let Ok(mut guard) = self.layouts.lock() {
+            *guard = modes;
+        }
+    }
+
+    pub fn layouts_json(&self) -> String {
+        self.layouts
+            .lock()
+            .map(|g| serde_json::to_string(&*g).unwrap_or_else(|_| "[]".into()))
+            .unwrap_or_else(|_| "[]".into())
     }
 
     pub fn set_workspace_policy_json(&self, json: String) {
@@ -711,6 +729,14 @@ impl Workspaces1 {
         Ok(())
     }
 
+    /// Read-only `Layouts: s` — per-workspace layout modes as a JSON array
+    /// (`["mixed","floating",...]`, index = workspace). Derived
+    /// (`EmitsChangedSignal=false`); re-read after `LayoutsChanged`.
+    #[zbus(property(emits_changed_signal = "false"))]
+    fn layouts(&self) -> String {
+        self.shared.layouts_json()
+    }
+
     /// `ActiveChanged(u id)` — fired by the compositor via [`emit_active_changed`].
     #[zbus(signal)]
     async fn active_changed(emitter: &SignalEmitter<'_>, id: u32) -> zbus::Result<()>;
@@ -718,6 +744,10 @@ impl Workspaces1 {
     /// `WorkspacesChanged(u count)` — the workspace count changed.
     #[zbus(signal)]
     async fn workspaces_changed(emitter: &SignalEmitter<'_>, count: u32) -> zbus::Result<()>;
+
+    /// `LayoutsChanged(s json)` — a workspace's layout mode (or the set) changed.
+    #[zbus(signal)]
+    async fn layouts_changed(emitter: &SignalEmitter<'_>, layouts: &str) -> zbus::Result<()>;
 }
 
 //
@@ -1235,6 +1265,13 @@ pub fn emit_workspaces_changed(conn: &Connection, count: u32) -> zbus::Result<()
         iface.signal_emitter(),
         count,
     ))
+}
+
+/// Emit `org.theshell.Workspaces1.LayoutsChanged(json)` — bus-emit thread only.
+pub fn emit_layouts_changed(conn: &Connection, layouts: &str) -> zbus::Result<()> {
+    let object_server = conn.object_server();
+    let iface = object_server.interface::<_, Workspaces1>(WORKSPACES_PATH)?;
+    zbus::block_on(Workspaces1::layouts_changed(iface.signal_emitter(), layouts))
 }
 
 /// Emit `org.theshell.Overview1.StateChanged(state, progress)` from outside a handler.

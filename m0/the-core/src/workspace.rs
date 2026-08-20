@@ -210,11 +210,27 @@ impl TheCore {
     /// tiled and floating is a first-class interaction.
     ///
     /// Out-of-range `idx` is ignored (no panic on a stray bus call).
+    /// Push the per-workspace mode list to the bus (property + signal) — call
+    /// after anything that changes a workspace's kind or the workspace set.
+    pub fn publish_layouts(&self) {
+        let modes: Vec<String> = self
+            .workspaces
+            .iter()
+            .map(|w| w.kind.mode_str().to_string())
+            .collect();
+        self.shared.set_layouts(modes.clone());
+        if let Some(tx) = &self.bus_signal_tx {
+            let json = serde_json::to_string(&modes).unwrap_or_else(|_| "[]".into());
+            let _ = tx.send(crate::bus::BusSignal::LayoutsChanged(json));
+        }
+    }
+
     pub fn set_workspace_layout(&mut self, idx: usize, kind: LayoutKind) {
         if idx >= self.workspaces.len() {
             tracing::warn!(idx, "SetLayout: workspace index out of range");
             return;
         }
+        self.workspaces[idx].kind = kind;
         let area = self.area();
 
         if idx == self.active_workspace {
@@ -249,6 +265,7 @@ impl TheCore {
         }
 
         tracing::info!(idx, mode = self.workspaces[idx].layout.name(), "layout set");
+        self.publish_layouts();
     }
 
     /// SET the active workspace's layout mode directly (Super+T = Tiled, Super+M =
@@ -666,7 +683,7 @@ impl TheCore {
                     }
                 }
                 while self.workspaces.len() < count {
-                    self.workspaces.push(crate::layout::Workspace::new_mixed());
+                    self.workspaces.push(crate::layout::Workspace::new_of(crate::state::layout_config().new_workspaces));
                 }
             }
             crate::workspace::WorkspacePolicy::Dynamic => {
@@ -696,7 +713,7 @@ impl TheCore {
                 let mut it = keep.iter();
                 self.workspaces.retain(|_| *it.next().expect("lockstep"));
                 if self.workspaces.is_empty() {
-                    self.workspaces.push(crate::layout::Workspace::new_mixed());
+                    self.workspaces.push(crate::layout::Workspace::new_of(crate::state::layout_config().new_workspaces));
                 }
                 // Re-anchor the active INDEX before the trailing-empty check:
                 // workspace_occupied treats the (stale) active index as the
@@ -710,7 +727,7 @@ impl TheCore {
                 // (or is a fullscreen home, which must not double as "the empty").
                 let last = self.workspaces.len() - 1;
                 if self.workspace_occupied(last) || self.workspaces[last].fullscreen_home {
-                    self.workspaces.push(crate::layout::Workspace::new_mixed());
+                    self.workspaces.push(crate::layout::Workspace::new_of(crate::state::layout_config().new_workspaces));
                 }
             }
         }
@@ -738,6 +755,7 @@ impl TheCore {
             if let Some(tx) = &self.bus_signal_tx {
                 let _ = tx.send(crate::bus::BusSignal::WorkspacesChanged(now as u32));
             }
+            self.publish_layouts(); // count changed => the mode list changed shape
             self.queue_redraw(); // pills/pagers and the overview strip re-render
         }
         self.workspace_invariant_running = false;

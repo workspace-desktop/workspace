@@ -350,6 +350,10 @@ pub struct Workspace {
     /// A workspace created solely to host one macOS-style fullscreen window.
     /// Collapsed when the window unfullscreens or dies (whatever the policy).
     pub fullscreen_home: bool,
+    /// The CURRENT layout mode — kept in lockstep with `layout` so the bus can
+    /// report per-workspace modes (`Workspaces1.Layouts`) without asking the
+    /// boxed layout.
+    pub kind: LayoutKind,
 }
 
 impl Workspace {
@@ -360,6 +364,27 @@ impl Workspace {
             stashed: Vec::new(),
             stable_id: next_workspace_id(),
             fullscreen_home: false,
+            kind: LayoutKind::Floating,
+        }
+    }
+
+    /// A fresh EMPTY workspace in an arbitrary mode (config
+    /// `layout.newWorkspaces`): built from an empty snapshot, so every layout
+    /// kind is constructible.
+    pub fn new_of(kind: LayoutKind) -> Self {
+        Self {
+            layout: build(
+                kind,
+                LayoutSnapshot { items: Vec::new() },
+                LayoutArea {
+                    rect: smithay::utils::Rectangle::from_size((800, 600).into()),
+                    scroll: (0.0, 0.0).into(),
+                },
+            ),
+            stashed: Vec::new(),
+            stable_id: next_workspace_id(),
+            fullscreen_home: false,
+            kind,
         }
     }
 
@@ -371,6 +396,7 @@ impl Workspace {
             stashed: Vec::new(),
             stable_id: next_workspace_id(),
             fullscreen_home: false,
+            kind: LayoutKind::Mixed(tiled::TilingStrategy::Bsp),
         }
     }
 }
@@ -409,6 +435,19 @@ impl LayoutKind {
     /// anything else so the bus handler rejects it (→ `InvalidArgs`) rather than
     /// silently picking a default. `"mixed"`/`"mixed-bsp"` and `"mixed-rows"` select
     /// the Mixed layout with the respective tiled-subset strategy.
+    /// Canonical mode string (the inverse of [`from_mode`](Self::from_mode)).
+    pub fn mode_str(&self) -> &'static str {
+        match self {
+            Self::Floating => "floating",
+            Self::Tiled => "tiled",
+            Self::Rows => "rows",
+            Self::Monocle => "monocle",
+            Self::Spiral => "spiral",
+            Self::Dwindle => "dwindle",
+            Self::Mixed(_) => "mixed",
+        }
+    }
+
     pub fn from_mode(mode: &str) -> Option<Self> {
         match mode.to_ascii_lowercase().as_str() {
             "floating" => Some(Self::Floating),
