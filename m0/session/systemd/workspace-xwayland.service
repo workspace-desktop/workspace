@@ -15,7 +15,11 @@ StartLimitIntervalSec=30
 StartLimitBurst=6
 
 [Service]
-Type=exec
+# xwayland-satellite sd_notifies once the X socket is live (its own upstream
+# unit uses the same contract) — Type=notify makes "started" mean "X11 apps
+# can connect", not just "process spawned".
+Type=notify
+NotifyAccess=all
 StateDirectory=workspace
 StandardOutput=append:%S/workspace/session.log
 StandardError=append:%S/workspace/session.log
@@ -23,10 +27,13 @@ Environment=WAYLAND_DISPLAY=wayland-0
 # Fixed display number, matching the DISPLAY the session wrapper exports.
 # GNOME/KDE's own Xwayland uses low numbers; :12 keeps out of their way for
 # the switch-back-and-forth dogfooding phase.
-# env -S resolves the binary from PATH per-distro; a machine without
-# xwayland-satellite fails this unit only (Wants=, so the session is fine —
-# X11 apps just see no display, same as before this unit existed).
-ExecStart=/usr/bin/env xwayland-satellite :12
+# THESHELL_XWS_BIN is the absolute path the session wrapper resolved when it
+# decided to export DISPLAY — detection and startup use the SAME binary (a
+# PATH-divergence between the login shell and the user manager can't strand
+# an exported DISPLAY with a dead bridge). PATH lookup is only the fallback.
+# A machine without the binary fails this unit only (Wants=, so the session
+# is fine — X11 apps just see no display, same as before this unit existed).
+ExecStart=/bin/sh -c 'exec "${THESHELL_XWS_BIN:-xwayland-satellite}" :12'
 Restart=on-failure
 RestartSec=500ms
 

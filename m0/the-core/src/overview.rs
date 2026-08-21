@@ -258,6 +258,12 @@ pub struct OverviewDrag {
     pub press: Point<f64, Logical>,
     /// Current cursor position (the ghost follows it).
     pub pos: Point<f64, Logical>,
+    /// The frame `press`/`pos` live in: global origin + size of the output the
+    /// cursor is on (re-based when the cursor crosses outputs mid-drag). Every
+    /// consumer (ghost, drop feedback, release hit-test) uses THIS frame — the
+    /// press stored output-local while motion wrote global before (bot review).
+    pub origin: Point<i32, Logical>,
+    pub out_size: Size<i32, Logical>,
     /// True once the slop threshold was crossed — before that a release is a CLICK
     /// (thumb switch / tile-or-backdrop close), after it a release is a DROP.
     pub started: bool,
@@ -528,6 +534,46 @@ impl TheCore {
     }
 
     /// Enter (`true`) or leave (`false`) the WINDOW_PICKER stage.
+    /// Keep an in-flight overview drag in the OUTPUT-LOCAL frame of whichever
+    /// output the cursor is on: convert the global position, re-base when the
+    /// cursor crosses outputs (slop re-arms in the new frame — it is a small
+    /// radius check, not a path length), and run the slop test. Called from
+    /// BOTH motion paths (absolute/winit and relative/libinput — the relative
+    /// path never updated the drag before, freezing the ghost on real hardware).
+    pub fn update_overview_drag(&mut self, global: Point<f64, Logical>) {
+        if self.overview.drag.is_none() {
+            return;
+        }
+        let gp: Point<i32, Logical> = (global.x as i32, global.y as i32).into();
+        let geo = self
+            .space
+            .outputs()
+            .filter(|o| !self.displays.mirrors.contains_key(&o.name()))
+            .find_map(|o| self.space.output_geometry(o).filter(|g| g.contains(gp)))
+            .or_else(|| {
+                self.space
+                    .outputs()
+                    .next()
+                    .and_then(|o| self.space.output_geometry(o))
+            });
+        let Some(geo) = geo else { return };
+        let Some(drag) = self.overview.drag.as_mut() else {
+            return;
+        };
+        let local = Point::from((global.x - geo.loc.x as f64, global.y - geo.loc.y as f64));
+        if drag.origin != geo.loc {
+            drag.press = local;
+            drag.origin = geo.loc;
+            drag.out_size = geo.size;
+        }
+        drag.pos = local;
+        if !drag.started {
+            let dx = local.x - drag.press.x;
+            let dy = local.y - drag.press.y;
+            drag.started = (dx * dx + dy * dy).sqrt() > DRAG_SLOP;
+        }
+    }
+
     pub fn set_overview(&mut self, show: bool, animate: bool) {
         // A context flip ends any accumulate-toward-a-switch wheel session:
         // sub-threshold residue from the overview must not combine with a later

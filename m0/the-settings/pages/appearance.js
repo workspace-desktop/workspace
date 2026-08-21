@@ -340,8 +340,9 @@ function build(ctx) {
         // nothing on a stock install.
         const scanDir = (dir, depth) => {
             if (out.length >= 60) return; // decode budget (llvmpipe machines)
+            let en = null;
             try {
-                const en = Gio.File.new_for_path(dir).enumerate_children(
+                en = Gio.File.new_for_path(dir).enumerate_children(
                     'standard::name,standard::type', Gio.FileQueryInfoFlags.NONE, null);
                 let info;
                 while ((info = en.next_file(null)) !== null && out.length < 60) {
@@ -354,8 +355,11 @@ function build(ctx) {
                         out.push(GLib.build_filenamev([dir, n]));
                     }
                 }
-                en.close(null);
-            } catch (e) { /* missing dir — fine */ }
+            } catch (e) { /* missing dir — fine */
+            } finally {
+                // Close even when next_file throws mid-walk, or the handle leaks.
+                try { en?.close(null); } catch (e) { /* already closed */ }
+            }
         };
         for (const dir of WP_DIRS) scanDir(dir, 1);
         return [...new Set(out)].slice(0, 60);

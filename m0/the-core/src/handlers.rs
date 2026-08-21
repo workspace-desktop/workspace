@@ -656,9 +656,13 @@ impl TheCore {
             // the first in the straddle list. Constraining against a barely-
             // touched neighbor shoved popups onto the wrong monitor (user
             // report: a dropdown opened on another screen than its menu).
+            // Mirrors are excluded from the ranking: a mirror maps at its
+            // source's location (possibly larger) and can beat the real output,
+            // constraining the popup against the wrong display (bot review).
             let Some(output) = self
                 .space
                 .outputs()
+                .filter(|o| !self.displays.mirrors.contains_key(&o.name()))
                 .filter_map(|o| {
                     let og = self.space.output_geometry(o)?;
                     let ov = og.intersection(g)?;

@@ -20,7 +20,11 @@ THESHELL_HOME="${THESHELL_HOME:-$(cd "$(dirname "$0")/.." && pwd)}"
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=Workspace
 export GDK_BACKEND=wayland
-export QT_QPA_PLATFORM=wayland
+# Fallback list, not a hard pin: a Qt app whose wayland platform plugin is
+# missing (qt5-wayland is often not installed) qFatal-ABORTS on a pinned
+# "wayland" — with xcb second it lands on the X11 bridge instead (app-compat
+# sweep: baka-mplayer SIGABRT -> works).
+export QT_QPA_PLATFORM="wayland;xcb"
 
 # Keyboard layout: the-core reads XKB_DEFAULT_* (falling back to hardcoded "us").
 # Seed them from the system configuration so the session types what the user expects

@@ -132,7 +132,10 @@ app.connect('activate', () => {
             const inst = bars.get(cfg.id);
             // The container type is fixed at build (CenterBox for `fill`, plain Box
             // otherwise — see buildBar); a live edit crossing that boundary rebuilds.
-            if (inst && inst.fillLayout === (cfg.length === 'fill')) inst.reconcile(cfg);
+            // Output is applied at BUILD (set_monitor before map): an edit that
+            // changes it needs a rebuild, same as crossing the fill boundary.
+            const sameHome = inst && inst.outputCfg === (cfg.output || 'primary');
+            if (inst && sameHome && inst.fillLayout === (cfg.length === 'fill')) inst.reconcile(cfg);
             else if (inst) {
                 // DEFER the rebuild: syncBars is called synchronously from the
                 // bar's own editor commit path, and destroying the instance here
@@ -653,6 +656,7 @@ function buildBar(cfg0) {
             },
             /// Which container this bar was built with (syncBars rebuilds on change).
             fillLayout: isFill,
+            outputCfg: barCfg.output || 'primary',
         };
     }
 

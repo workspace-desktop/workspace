@@ -675,6 +675,7 @@ function buildPanel(ctx) {
     scroller.connect('destroy', () => {
         destroyed = true;
         stopRevertTimer();
+        hideIdentify(); // badges are separate windows; don't let them outlive the page
         if (proxy && signalId) proxy.disconnect(signalId);
         proxy = null;
     });
