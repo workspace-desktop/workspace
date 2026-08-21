@@ -12,6 +12,7 @@
 
 use smithay::desktop::Window;
 use smithay::utils::IsAlive;
+use smithay::reexports::wayland_server::Resource;
 
 use crate::bus::{BusSignal, WinRecord};
 use crate::layout;
@@ -21,6 +22,7 @@ use crate::state::TheCore;
 /// and monotonic, so the cast is collision-free for any realistic session), metadata,
 /// and where it lives.
 fn record(
+    dh: &smithay::reexports::wayland_server::DisplayHandle,
     window: &Window,
     workspace: u32,
     rect: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
@@ -42,6 +44,15 @@ fn record(
             })
             .unwrap_or_default()
     });
+    // The client's pid, so the shell can answer "how do I relaunch this?" for an
+    // app with no .desktop entry (an AppImage pinned to the dock could not be
+    // launched again — user report). 0 when the credentials are unavailable.
+    let pid = dh
+        .get_client(surface.id())
+        .ok()
+        .and_then(|c| c.get_credentials(dh).ok())
+        .map(|c| c.pid as u32)
+        .unwrap_or(0);
     Some(WinRecord {
         id,
         title,
@@ -49,6 +60,7 @@ fn record(
         workspace,
         focused: focused_surface == Some(surface),
         geometry: (rect.loc.x, rect.loc.y, rect.size.w, rect.size.h),
+        pid,
     })
 }
 
@@ -62,6 +74,7 @@ impl TheCore {
         // and re-entrancy-guarded (activate paths call back into here).
         self.ensure_workspace_invariant();
         let focused = self.seat.get_keyboard().and_then(|k| k.current_focus());
+        let dh = self.display_handle.clone();
 
         let mut records: Vec<WinRecord> = Vec::new();
         for w in self.space.elements() {
@@ -69,7 +82,7 @@ impl TheCore {
                 self.space.element_location(w).unwrap_or_default(),
                 w.geometry().size,
             );
-            if let Some(r) = record(w, self.active_workspace as u32, rect, focused.as_ref()) {
+            if let Some(r) = record(&dh, w, self.active_workspace as u32, rect, focused.as_ref()) {
                 records.push(r);
             }
         }
@@ -80,7 +93,7 @@ impl TheCore {
             for (w, loc) in &ws.stashed {
                 if w.alive() {
                     let rect = smithay::utils::Rectangle::new(*loc, w.geometry().size);
-                    if let Some(r) = record(w, i as u32, rect, focused.as_ref()) {
+                    if let Some(r) = record(&dh, w, i as u32, rect, focused.as_ref()) {
                         records.push(r);
                     }
                 }

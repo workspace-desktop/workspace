@@ -131,6 +131,44 @@ export function enable(ctx) {
         return Gio.ThemedIcon.new_from_names(['text-x-generic']);
     };
 
+    // --- launch feedback -----------------------------------------------------
+    // Starting an app can take seconds with no cursor or progress anywhere (user
+    // report). The icon dims and shows a spinner until its window appears, or
+    // until the attempt times out.
+    const LAUNCH_TIMEOUT_MS = 20000;
+    const launching = new Map(); // pin key -> timer id
+    const pinKey = (p) => (p.kind === 'app' ? `app:${idKey(p.app)}` : `file:${p.path}`);
+    const markLaunching = (p) => {
+        const key = pinKey(p);
+        if (launching.has(key)) return;
+        const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, LAUNCH_TIMEOUT_MS, () => {
+            launching.delete(key);
+            render();
+            return GLib.SOURCE_REMOVE;
+        });
+        launching.set(key, id);
+        render();
+    };
+    const clearLaunching = (key) => {
+        const id = launching.get(key);
+        if (id) GLib.source_remove(id);
+        launching.delete(key);
+    };
+
+    const notify = (summary, body) => {
+        try {
+            Gio.DBus.session.call(
+                'org.freedesktop.Notifications', '/org/freedesktop/Notifications',
+                'org.freedesktop.Notifications', 'Notify',
+                new GLib.Variant('(susssasa{sv}i)', [
+                    'Workspace', 0, 'dialog-warning', summary, body, [], {}, 5000,
+                ]),
+                null, Gio.DBusCallFlags.NONE, -1, null, (c, r) => {
+                    try { c.call_finish(r); } catch (e) { /* no daemon: the log stands */ }
+                });
+        } catch (e) { /* never let feedback break a launch */ }
+    };
+
     const isExecutable = (path) => {
         try {
             const f = Gio.File.new_for_path(path);
@@ -150,13 +188,31 @@ export function enable(ctx) {
         try {
             if (p.kind === 'app') {
                 const info = Gio.DesktopAppInfo.new(`${p.app}.desktop`);
-                if (info) info.launch([], null);
-                else ctx.log(`pinned-dock: no .desktop for '${p.app}'`);
+                if (info) {
+                    info.launch([], null);
+                    markLaunching(p);
+                    return;
+                }
+                // No .desktop (an AppImage, a self-contained binary): fall back to
+                // the command recorded when the app was pinned. Without this the
+                // click did nothing at all and only logged (user report: a pinned
+                // AppImage would not start).
+                if (p.exec) {
+                    GLib.spawn_async(null, [p.exec], null, GLib.SpawnFlags.DEFAULT, null);
+                    markLaunching(p);
+                    return;
+                }
+                ctx.log(`pinned-dock: no .desktop and no exec recorded for '${p.app}'`);
+                notify(
+                    `Can't start ${p.app}`,
+                    'This pin has no application entry. Re-pin it while the app is running to record how to launch it.'
+                );
                 return;
             }
             if (isExecutable(p.path)) {
                 // AppImages, scripts, binaries: run the file itself.
                 GLib.spawn_async(null, [p.path], null, GLib.SpawnFlags.DEFAULT, null);
+                markLaunching(p);
             } else {
                 // Any other file: open with its associated application.
                 Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(p.path).get_uri(), null);
@@ -208,6 +264,10 @@ export function enable(ctx) {
                         map.set(app, cur);
                     }
                     runningByApp = map;
+                    // A window appeared for something we started: drop its spinner.
+                    for (const key of [...launching.keys()]) {
+                        if (key.startsWith('app:') && map.has(key.slice(4))) clearLaunching(key);
+                    }
                     render();
                 } catch (e) { /* Core gone mid-call: keep the last state */ }
             }
@@ -241,6 +301,17 @@ export function enable(ctx) {
             btn.set_size_request(side, side);
             const overlay = new Gtk.Overlay();
             overlay.set_child(img);
+            const isLaunching = launching.has(pinKey(p));
+            if (isLaunching) {
+                img.set_opacity(0.35);
+                const spin = new Gtk.Spinner({
+                    halign: Gtk.Align.CENTER,
+                    valign: Gtk.Align.CENTER,
+                    can_target: false,
+                });
+                spin.start();
+                overlay.add_overlay(spin);
+            }
             const appKey = p.kind === 'app' ? idKey(p.app) : null;
             overlay.add_overlay(makeIndicator({ Gtk, GLib }, () => {
                 const st = appKey ? runningByApp.get(appKey) : null;

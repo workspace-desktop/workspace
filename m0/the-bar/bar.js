@@ -640,6 +640,46 @@ function buildBar(cfg0) {
         editor.popover.connect('closed', () => inbar.sync());
         host.onContentChanged = () => inbar.sync();
 
+        // Empty-bar watchdog. A bar whose slots all end up childless is unusable
+        // AND unfixable from the UI — the power menu and app grid live on it
+        // (dogfooding report: both bars went empty and there was no way to log
+        // out). Nothing should empty a configured bar, so treat it as a fault:
+        // check shortly after any content change and, if the bar really has no
+        // children while its config still lists enabled items, rebuild it once.
+        let emptyCheck = 0;
+        let selfHealed = false;
+        const slotsEmpty = () => {
+            for (const slot of [slots.start, slots.center, slots.end]) {
+                if (slot && slot.get_first_child()) return false;
+            }
+            return true;
+        };
+        const scheduleEmptyCheck = () => {
+            if (emptyCheck || selfHealed) return;
+            emptyCheck = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
+                emptyCheck = 0;
+                const wanted = (barCfg.items || []).filter((i) => i && i.enabled !== false);
+                if (!wanted.length || !slotsEmpty()) return GLib.SOURCE_REMOVE;
+                selfHealed = true; // once per bar instance: never loop on a real fault
+                log(`the-bar: '${barCfg.id}' lost all its items; rebuilding`);
+                GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                    const cur = bars.get(barCfg.id);
+                    if (cur) {
+                        cur.destroy();
+                        bars.delete(barCfg.id);
+                    }
+                    syncBars();
+                    return GLib.SOURCE_REMOVE;
+                });
+                return GLib.SOURCE_REMOVE;
+            });
+        };
+        host.onContentChanged = () => {
+            inbar.sync();
+            scheduleEmptyCheck();
+        };
+        scheduleEmptyCheck();
+
         return {
             /// Apply a fresh resolved config for this same bar id (live, in place).
             reconcile(cfg) {

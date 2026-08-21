@@ -200,6 +200,9 @@ pub struct WinRecord {
     /// same coarse lifecycle events as the rest of the snapshot. Consumers draw
     /// rudimentary window minis from it (the app grid's workspace strip).
     pub geometry: (i32, i32, i32, i32),
+    /// The client process's pid (0 = unknown). Lets the shell resolve a launch
+    /// command for an app that has no `.desktop` entry.
+    pub pid: u32,
 }
 
 /// Lock-free snapshot the compositor keeps current so the bus thread can serve
@@ -881,6 +884,12 @@ impl Windows1 {
                 m.insert(
                     "geometry".into(),
                     OwnedValue::try_from(Value::from(w.geometry)).ok()?,
+                );
+                // The client's pid (0 = unknown): the dock resolves a relaunch
+                // command from it for apps with no .desktop entry.
+                m.insert(
+                    "pid".into(),
+                    OwnedValue::try_from(Value::from(w.pid)).ok()?,
                 );
                 Some(m)
             })
