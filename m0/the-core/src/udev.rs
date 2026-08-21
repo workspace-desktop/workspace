@@ -29,6 +29,7 @@ use std::time::Duration;
 
 use smithay::{
     backend::{
+        input::InputEvent,
         allocator::{
             gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
             Fourcc,
@@ -277,6 +278,18 @@ pub fn init_udev(
     // relative `PointerMotion` branch (input.rs) that libinput mice use.
     handle
         .insert_source(libinput_backend, |event, _, data| {
+            // Device lifecycle first: a new device gets the user's `input`
+            // settings (config.json) applied BEFORE anything routes through it,
+            // so a replugged mouse never spends a frame at libinput's defaults.
+            match &event {
+                InputEvent::DeviceAdded { device } => {
+                    data.state.input_device_added(device.clone())
+                }
+                InputEvent::DeviceRemoved { device } => {
+                    data.state.input_device_removed(device)
+                }
+                _ => {}
+            }
             data.state.process_input_event(event);
         })
         .map_err(|e| format!("udev: failed to insert the libinput source: {e}"))?;
