@@ -92,8 +92,28 @@ cleanup_units() {
 # failed-start exit 1 into success, so GDM believed a dead session started —
 # bot review). INT/TERM is the display manager's deliberate teardown: exit 0,
 # which then flows through the EXIT trap's cleanup with rc=0.
+#
+# HUP is NOT optional. logind creates session scopes with SendSIGHUP=yes, so at
+# logout it sends SIGTERM and then SIGHUP to every process in the scope. Without a
+# HUP trap bash dies on that second signal WITHOUT running the TERM trap or the
+# EXIT trap, so cleanup_units never ran — and because the units live in the user
+# manager (which lingers past the session scope), the compositor, the wayland
+# socket and every component survived the logout. The next login then found
+# workspace-session.target already active, started nothing, and adopted the old
+# VT-switched-away compositor: a desktop that could never draw again.
 trap 'rc=$?; cleanup_units; exit $rc' EXIT
-trap 'exit 0' INT TERM
+trap 'exit 0' INT TERM HUP
+
+# Never inherit a previous session. The trap above is the first line of defence,
+# but it cannot cover every way a session can end (SIGKILL, a crashed script, a
+# killed user manager), and the failure mode is the worst one we have: a login
+# that silently attaches to a dead compositor. Starting from a clean slate costs
+# nothing when there is nothing to clean.
+if systemctl --user is-active --quiet workspace-session.target 2>/dev/null \
+    || systemctl --user is-active --quiet workspace-compositor.service 2>/dev/null; then
+    echo "workspace: a previous session was still up; tearing it down first" >&2
+    cleanup_units
+fi
 
 # Bring the session scaffolding up (socket, autostart target).
 systemctl --user start workspace-session.target || {
