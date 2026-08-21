@@ -596,7 +596,17 @@ impl TheCore {
                             // release. Presses on empty overview ground keep their
                             // immediate click semantics. In APP_GRID the grid client
                             // overlay owns all pointer input, so no drags arm here.
-                            if let Some(i) = self.overview_app_at(size, loc) {
+                            let btn_origin = out_geo.map(|g| g.loc).unwrap_or_default();
+                            if let Some(w) =
+                                crate::overview::close_button_at(self, size, btn_origin, loc)
+                            {
+                                // Close button beats everything under it: no drag
+                                // arms, the overview stays open, the window closes.
+                                if let Some(t) = w.toplevel() {
+                                    t.send_close();
+                                }
+                                self.queue_redraw();
+                            } else if let Some(i) = self.overview_app_at(size, loc) {
                                 // App tiles draw ABOVE the spread: they win the
                                 // hit even when a large window sits underneath.
                                 let app = self.overview.search_apps[i].clone();

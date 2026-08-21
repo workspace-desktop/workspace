@@ -54,6 +54,9 @@ const MARGIN: i32 = 24;
 const THUMB_GAP: i32 = 16;
 /// Gap between spread windows (and to the spread area's edges).
 const SPREAD_GAP: i32 = 24;
+/// Diameter of a miniature's close button (GNOME puts one on every overview
+/// window; user request). Kept small enough not to cover tiny previews.
+const CLOSE_BTN: i32 = 26;
 /// Ring width around a workspace thumbnail.
 const RING_W: i32 = 2;
 
@@ -225,6 +228,9 @@ pub struct OverviewChrome {
     tile_corners: Option<((u32, u32, u32), [MemoryRenderBuffer; 4])>,
     /// Base fills behind the two neighbor peeks (left/right).
     peek_fills: Vec<SolidColorBuffer>,
+    /// Close-button raster (circle + glyph), keyed by theme. One buffer per
+    /// on-screen button so each render element keeps a stable id.
+    close_btns: Vec<(bool, MemoryRenderBuffer)>,
 }
 
 impl Default for OverviewChrome {
@@ -245,6 +251,7 @@ impl Default for OverviewChrome {
             search_dim: SolidColorBuffer::new((0, 0), [0.0; 4]),
             tile_corners: None,
             peek_fills: Vec::new(),
+            close_btns: Vec::new(),
         }
     }
 }
@@ -850,14 +857,45 @@ pub fn spread_rects(
     if n == 0 || avail.size.w <= 0 || avail.size.h <= 0 {
         return Vec::new();
     }
-    let cols = (n as f32).sqrt().ceil() as i32;
-    let rows = (n + cols - 1) / cols;
-    // Gaps shrink before cells do: a pathological (tiny) area must not push cells
-    // outside it. Real outputs never get near this; the belt keeps the function total.
-    let gap_x = SPREAD_GAP.min(avail.size.w / (cols + 1));
-    let gap_y = SPREAD_GAP.min(avail.size.h / (rows + 1));
-    let cell_w = ((avail.size.w - (cols + 1) * gap_x) / cols).max(1);
-    let cell_h = ((avail.size.h - (rows + 1) * gap_y) / rows).max(1);
+    // Pick the column count that keeps the miniatures BIGGEST instead of always
+    // taking ceil(sqrt(n)): on a wide output three windows fit one row at ~1/3
+    // scale, where the square grid gave a half-empty second row and quarter-size
+    // tiles (user report: "when there is more than 2 it makes them super tiny").
+    // Score = mean of the per-window fit scales, which is what the eye reads as
+    // "how big are the previews".
+    let cell_metrics = |cols: i32| {
+        let rows = (n + cols - 1) / cols;
+        let gap_x = SPREAD_GAP.min(avail.size.w / (cols + 1));
+        let gap_y = SPREAD_GAP.min(avail.size.h / (rows + 1));
+        let cell_w = ((avail.size.w - (cols + 1) * gap_x) / cols).max(1);
+        let cell_h = ((avail.size.h - (rows + 1) * gap_y) / rows).max(1);
+        (rows, gap_x, gap_y, cell_w, cell_h)
+    };
+    let cols = (1..=n)
+        .max_by(|a, b| {
+            let score = |c: i32| {
+                let (_, _, _, cw, ch) = cell_metrics(c);
+                let total: f32 = sizes
+                    .iter()
+                    .map(|sz| {
+                        (cw as f32 / sz.w.max(1) as f32)
+                            .min(ch as f32 / sz.h.max(1) as f32)
+                            .min(1.0)
+                    })
+                    .sum();
+                total / n as f32
+            };
+            score(*a)
+                .partial_cmp(&score(*b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                // Tie-break toward fewer rows: a single row reads better than a
+                // grid at the same scale.
+                .then((*b).cmp(a))
+        })
+        .unwrap_or(1);
+    let (rows, gap_x, gap_y, cell_w, cell_h) = cell_metrics(cols);
+    // (Gaps shrink before cells do — see cell_metrics: a pathological (tiny) area
+    // must not push cells outside `avail`.)
 
     sizes
         .iter()
@@ -921,6 +959,22 @@ pub fn spread_windows(
             Some((w.clone(), Rectangle::new(loc, w.geometry().size)))
         })
         .collect();
+    // Cells are handed out in READING order of where the windows actually are on
+    // screen, so a window on the left stays on the left. Space order is STACKING
+    // order, which made the miniatures swap places on every raise (user report:
+    // "it swaps their places"). Rows are banded by half the median height so
+    // roughly-aligned windows sort left-to-right rather than by a few stray px.
+    let mut windows = windows;
+    let band = {
+        let mut hs: Vec<i32> = windows.iter().map(|(_, r)| r.size.h.max(1)).collect();
+        hs.sort_unstable();
+        (hs.get(hs.len() / 2).copied().unwrap_or(1) / 2).max(1)
+    };
+    windows.sort_by_key(|(_, r)| {
+        let cx = r.loc.x + r.size.w / 2;
+        let cy = r.loc.y + r.size.h / 2;
+        (cy.div_euclid(band), cx)
+    });
     let sizes: Vec<Size<i32, Logical>> = windows.iter().map(|(_, r)| r.size).collect();
     let cells = spread_rects(avail, &sizes);
     windows
@@ -975,6 +1029,38 @@ fn ensure_scrim(scrims: &mut Vec<SolidColorBuffer>, idx: usize) -> &mut SolidCol
         scrims.push(SolidColorBuffer::new((0, 0), [0.0; 4]));
     }
     &mut scrims[idx]
+}
+
+/// The close button for a miniature at `dest`: a circle straddling its top-right
+/// corner. The overhang (a third of the button) always lands inside the spread's
+/// own gap — cells are inset by `SPREAD_GAP`, which is larger — so it never
+/// leaves the tile. Returns None for previews too small to carry one without
+/// swallowing the thumbnail.
+pub fn close_button_rect(dest: Rectangle<i32, Logical>) -> Option<Rectangle<i32, Logical>> {
+    if dest.size.w < CLOSE_BTN * 2 || dest.size.h < CLOSE_BTN * 2 {
+        return None;
+    }
+    let x = dest.loc.x + dest.size.w - CLOSE_BTN * 2 / 3;
+    let y = dest.loc.y - CLOSE_BTN / 3;
+    Some(Rectangle::new((x, y).into(), (CLOSE_BTN, CLOSE_BTN).into()))
+}
+
+/// The window whose overview close button sits under `pos` (settled layout), if
+/// any. Checked BEFORE [`window_at`] so the button wins over the miniature.
+pub fn close_button_at(
+    state: &TheCore,
+    full: Size<i32, Logical>,
+    origin: Point<i32, Logical>,
+    pos: Point<f64, Logical>,
+) -> Option<Window> {
+    if full.w <= 0 || full.h <= 0 || state.overview.app_grid {
+        return None;
+    }
+    let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
+    spread_windows(state, full, origin, 1.0)
+        .into_iter()
+        .find(|(_, dest)| close_button_rect(*dest).is_some_and(|r| r.contains(p)))
+        .map(|(w, _)| w)
 }
 
 /// What a click at `pos` lands on, tested against the SETTLED (t = 1) layout — the
@@ -1339,6 +1425,46 @@ impl TheCore {
 /// Rasterize a rounded rectangle into premultiplied RGBA (the same contract as
 /// the text/icon buffers), with ~1px antialiased corners. Pure math — no
 /// dependencies — and only run when a cached size/color goes stale.
+/// A close button: filled circle with a centred ×, premultiplied RGBA. Drawn
+/// rather than themed so it needs no icon lookup and reads on any wallpaper.
+fn close_button_rgba(d: i32, dark: bool) -> Vec<u8> {
+    let bg = if dark {
+        [0.16, 0.16, 0.18, 0.92]
+    } else {
+        [0.95, 0.95, 0.97, 0.94]
+    };
+    let fg: [f32; 3] = if dark { [0.93, 0.93, 0.95] } else { [0.15, 0.15, 0.17] };
+    let mut out = rounded_rect_rgba(d, d, d as f32 / 2.0, bg);
+    // Glyph: two diagonals through the centre, ~1/4 of the diameter each way.
+    let c = d as f32 / 2.0;
+    let arm = d as f32 * 0.22;
+    let half = (d as f32 * 0.055).max(1.0); // stroke half-width
+    for y in 0..d {
+        for x in 0..d {
+            let fx = x as f32 + 0.5 - c;
+            let fy = y as f32 + 0.5 - c;
+            if fx.abs() > arm + half || fy.abs() > arm + half {
+                continue;
+            }
+            // Distance to each diagonal line (x=y and x=-y), antialiased.
+            let d1 = (fx - fy).abs() / std::f32::consts::SQRT_2;
+            let d2 = (fx + fy).abs() / std::f32::consts::SQRT_2;
+            let cov = (1.0 - (d1.min(d2) - half + 0.5).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let i = ((y * d + x) * 4) as usize;
+            let dst_a = out[i + 3] as f32 / 255.0;
+            let a = cov * dst_a; // stay inside the circle's own alpha
+            for ch in 0..3 {
+                let dst = out[i + ch] as f32 / 255.0;
+                out[i + ch] = (((fg[ch] * a) + dst * (1.0 - a)).clamp(0.0, 1.0) * 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
 fn rounded_rect_rgba(w: i32, h: i32, radius: f32, color: [f32; 4]) -> Vec<u8> {
     let mut out = vec![0u8; (w.max(1) * h.max(1) * 4) as usize];
     let r = radius.min(w as f32 / 2.0).min(h as f32 / 2.0).max(0.0);
@@ -2040,6 +2166,53 @@ where
                 )));
                 scrim_slot += 1;
             }
+            // Close button, IN FRONT of the miniature (pushed first): one per
+            // window, hanging on its top-right corner (user request).
+            if !searching {
+                if let Some(btn) = close_button_rect(*dest) {
+                    while state.overview.chrome.close_btns.len() <= i {
+                        let idx = state.overview.chrome.close_btns.len();
+                        let _ = idx;
+                        let rgba = close_button_rgba(CLOSE_BTN, dark);
+                        state.overview.chrome.close_btns.push((
+                            dark,
+                            MemoryRenderBuffer::from_slice(
+                                &rgba,
+                                Fourcc::Abgr8888,
+                                (CLOSE_BTN, CLOSE_BTN),
+                                1,
+                                Transform::Normal,
+                                None,
+                            ),
+                        ));
+                    }
+                    if state.overview.chrome.close_btns[i].0 != dark {
+                        let rgba = close_button_rgba(CLOSE_BTN, dark);
+                        state.overview.chrome.close_btns[i] = (
+                            dark,
+                            MemoryRenderBuffer::from_slice(
+                                &rgba,
+                                Fourcc::Abgr8888,
+                                (CLOSE_BTN, CLOSE_BTN),
+                                1,
+                                Transform::Normal,
+                                None,
+                            ),
+                        );
+                    }
+                    if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                        renderer,
+                        btn.loc.to_physical_precise_round(oscale),
+                        &state.overview.chrome.close_btns[i].1,
+                        Some(alpha),
+                        None,
+                        None,
+                        Kind::Unspecified,
+                    ) {
+                        out.push(OverviewElement::Text(e));
+                    }
+                }
+            }
             let mut elems = Vec::new();
             window_elements(renderer, w, (0, 0).into(), 1.0, oscale, &mut elems);
             // The window tree renders at its own origin; wrap_into maps a FULL-scene
@@ -2102,6 +2275,71 @@ mod tests {
 
     fn size(w: i32, h: i32) -> Size<i32, Logical> {
         (w, h).into()
+    }
+
+    #[test]
+    fn the_grid_is_never_smaller_than_the_old_square_one() {
+        // The point of searching column counts: previews are at least as large
+        // as ceil(sqrt(n)) columns gave them, and strictly larger where that
+        // shape wasted space (the "more than 2 windows go super tiny" report).
+        for (aw, ah) in [(2400, 1300), (3400, 900), (1200, 1800), (2560, 1440)] {
+            let avail = Rectangle::<i32, Logical>::new((0, 0).into(), (aw, ah).into());
+            for n in 1..=8usize {
+                let sizes = vec![size(1920, 1080); n];
+                let cells = spread_rects(avail, &sizes);
+                assert_eq!(cells.len(), n);
+                let area_of = |cs: &[Rectangle<i32, Logical>]| -> i64 {
+                    cs.iter().map(|c| c.size.w as i64 * c.size.h as i64).sum()
+                };
+                // Reference: what the plain square grid would have produced.
+                let sq_cols = (n as f32).sqrt().ceil() as i32;
+                let sq_rows = (n as i32 + sq_cols - 1) / sq_cols;
+                let gx = SPREAD_GAP.min(aw / (sq_cols + 1));
+                let gy = SPREAD_GAP.min(ah / (sq_rows + 1));
+                let cw = ((aw - (sq_cols + 1) * gx) / sq_cols).max(1);
+                let ch = ((ah - (sq_rows + 1) * gy) / sq_rows).max(1);
+                let sq_area: i64 = sizes
+                    .iter()
+                    .map(|sz| {
+                        let s = (cw as f32 / sz.w as f32).min(ch as f32 / sz.h as f32).min(1.0);
+                        ((sz.w as f32 * s) as i64) * ((sz.h as f32 * s) as i64)
+                    })
+                    .sum();
+                // Allow a hair of rounding slack; never a real regression.
+                assert!(
+                    area_of(&cells) + 4096 >= sq_area,
+                    "{aw}x{ah} n={n}: {} < square {}",
+                    area_of(&cells),
+                    sq_area
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spread_cells_never_leave_the_area_for_any_count() {
+        let avail = Rectangle::<i32, Logical>::new((10, 20).into(), (1600, 900).into());
+        for n in 1..=12 {
+            let sizes = vec![size(1280, 800); n];
+            for c in spread_rects(avail, &sizes) {
+                assert!(c.size.w >= 1 && c.size.h >= 1);
+                assert!(c.loc.x >= avail.loc.x && c.loc.y >= avail.loc.y, "n={n} {c:?}");
+                assert!(c.loc.x + c.size.w <= avail.loc.x + avail.size.w, "n={n} {c:?}");
+                assert!(c.loc.y + c.size.h <= avail.loc.y + avail.size.h, "n={n} {c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn close_button_hangs_on_the_corner_and_skips_tiny_previews() {
+        let big = Rectangle::<i32, Logical>::new((100, 100).into(), (400, 300).into());
+        let btn = close_button_rect(big).expect("big preview carries a button");
+        // Straddles the top-right corner.
+        assert!(btn.loc.x > big.loc.x + big.size.w - CLOSE_BTN);
+        assert!(btn.loc.y < big.loc.y);
+        assert_eq!(btn.size.w, CLOSE_BTN);
+        let tiny = Rectangle::<i32, Logical>::new((0, 0).into(), (40, 40).into());
+        assert!(close_button_rect(tiny).is_none());
     }
 
     #[test]

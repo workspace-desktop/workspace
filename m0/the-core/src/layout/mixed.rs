@@ -141,7 +141,18 @@ impl Mixed {
                 .get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
             let c = cached.current();
             let fixed = |a: i32, b: i32| a > 0 && b > 0 && a == b;
-            fixed(c.min_size.w, c.max_size.w) && fixed(c.min_size.h, c.max_size.h)
+            let float = fixed(c.min_size.w, c.max_size.w) && fixed(c.min_size.h, c.max_size.h);
+            if float {
+                // Why a window ended up floating is otherwise invisible from a
+                // session log — and "this app tiled, that one didn't" is a
+                // recurring dogfooding question.
+                tracing::info!(
+                    min = ?c.min_size,
+                    max = ?c.max_size,
+                    "layout: auto-floating a fixed-size window"
+                );
+            }
+            float
         })
     }
 
