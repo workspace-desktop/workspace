@@ -677,6 +677,15 @@ function buildBar(cfg0) {
         host.onContentChanged = () => {
             inbar.sync();
             scheduleEmptyCheck();
+            // A `fit` bar is exactly as wide as its content, and the layer surface
+            // only shrinks if GTK re-measures: removing an item (a window closing,
+            // so its taskbar button goes) otherwise left the old, wider background
+            // with a button-sized hole at the end (user report: "empty space of
+            // the size of the app grid button to the right of the app grid ...
+            // appears sometimes only"). Growing never showed it because the
+            // natural size was already bigger.
+            bar.queue_resize();
+            win.queue_resize();
         };
         scheduleEmptyCheck();
 
