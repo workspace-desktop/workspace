@@ -230,6 +230,11 @@ impl TheCore {
                         let is_g = keysym.modified_sym().raw() == keysyms::KEY_g;
                         // Super+Space summons the app launcher (a separate process).
                         let is_space = keysym.modified_sym().raw() == keysyms::KEY_space;
+                        // Log-out escape hatch (see the binding below).
+                        let is_delete = matches!(
+                            keysym.modified_sym().raw(),
+                            keysyms::KEY_Delete | keysyms::KEY_KP_Delete
+                        );
                         // Super+F toggles the focused window tiled<->floating (Mixed);
                         // Super+Shift+F pins/unpins its app to always-float. Match both
                         // cases since Shift maps the modified sym to 'F'.
@@ -281,6 +286,18 @@ impl TheCore {
                             if mods.logo && is_g {
                                 state.pending_super_g_release = true;
                                 state.set_active_mode(crate::layout::LayoutKind::Floating);
+                                return FilterResult::Intercept(());
+                            }
+                            // ESCAPE HATCH: Ctrl+Alt+Super+Delete logs out, the same
+                            // clean path as the bar's power menu (fade, exit 42, the
+                            // supervisor ends the session). The bar is the ONLY way out
+                            // otherwise, so a broken or empty bar stranded the session
+                            // with no way to log out (dogfooding report). Deliberately
+                            // a four-key chord: nothing hits it by accident.
+                            if mods.logo && mods.ctrl && mods.alt && is_delete {
+                                state.pending_logout_release = true;
+                                tracing::info!("logout requested via Ctrl+Alt+Super+Delete");
+                                state.start_shutdown_fade();
                                 return FilterResult::Intercept(());
                             }
                             if mods.logo && is_space {
@@ -337,6 +354,9 @@ impl TheCore {
                             return FilterResult::Intercept(());
                         } else if is_f && state.pending_super_f_release {
                             state.pending_super_f_release = false;
+                            return FilterResult::Intercept(());
+                        } else if is_delete && state.pending_logout_release {
+                            state.pending_logout_release = false;
                             return FilterResult::Intercept(());
                         }
                         FilterResult::Forward
