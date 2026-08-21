@@ -308,21 +308,123 @@ function build(ctx) {
     };
 
     // --- the switch-over ---------------------------------------------------
-    const repoint = async (dnsValue, ignoreAuto) => {
-        const connections = await activeConnections();
-        const failures = [];
-        for (const c of connections) {
-            const args = ['nmcli', 'connection', 'modify', c.uuid,
-                'ipv4.dns', dnsValue, 'ipv4.ignore-auto-dns', ignoreAuto ? 'yes' : 'no'];
-            const res = await runCmd(args, { timeoutMs: MUTATE_TIMEOUT_MS });
-            if (!res.ok) failures.push(`${c.name}: ${(res.stderr || '').trim().split('\n').pop()}`);
+    // The four properties that decide where a connection's DNS goes. IPv6 is in
+    // here for a reason: a connection that gets nameservers over DHCPv6 or a
+    // router advertisement will happily keep resolving through them, so
+    // repointing IPv4 alone leaves every AAAA-capable lookup escaping the
+    // resolver — silently, while the page reports that everything is encrypted.
+    const DNS_PROPS = ['ipv4.dns', 'ipv4.ignore-auto-dns', 'ipv6.dns', 'ipv6.ignore-auto-dns'];
+
+    // Where a connection's ORIGINAL DNS settings are kept while ours are in
+    // force. Without this, turning the resolver off would "restore" a hand-
+    // configured connection to automatic DNS and lose the user's servers for
+    // good — the settings are only in NetworkManager, and we overwrote them.
+    const savedPath = () => GLib.build_filenamev(
+        [GLib.get_user_state_dir(), 'theshell', 'dns-previous.json']);
+
+    const readSaved = () => {
+        const raw = readFile(savedPath());
+        if (!raw) return {};
+        try {
+            const parsed = JSON.parse(raw);
+            return parsed && typeof parsed === 'object' ? parsed : {};
+        } catch (e) {
+            return {};
         }
-        // Re-activating is what makes it take effect now rather than at the
-        // next reconnect.
+    };
+
+    const writeSaved = (state) => {
+        try {
+            GLib.mkdir_with_parents(GLib.path_get_dirname(savedPath()), 0o755);
+            GLib.file_set_contents(savedPath(), `${JSON.stringify(state, null, 2)}\n`);
+            return true;
+        } catch (e) {
+            logError(e, 'the-settings: could not record the previous DNS settings');
+            return false;
+        }
+    };
+
+    // Read the four properties off one connection.
+    const readDnsProps = async (uuid) => {
+        const res = await runCmd(['nmcli', '-t', '-f', DNS_PROPS.join(','),
+            'connection', 'show', uuid], { timeoutMs: READ_TIMEOUT_MS });
+        if (!res.ok) return null;
+        const out = {};
+        for (const line of res.stdout.split('\n')) {
+            const at = line.indexOf(':');
+            if (at < 0) continue;
+            const key = line.slice(0, at);
+            if (DNS_PROPS.includes(key)) out[key] = line.slice(at + 1);
+        }
+        return out;
+    };
+
+    const applyDnsProps = async (uuid, props) => {
+        const args = ['nmcli', 'connection', 'modify', uuid];
+        for (const key of DNS_PROPS) args.push(key, props[key] ?? '');
+        return runCmd(args, { timeoutMs: MUTATE_TIMEOUT_MS });
+    };
+
+    // Re-activating is what makes a change take effect now rather than at the
+    // next reconnect.
+    const reactivate = async (connections) => {
         for (const c of connections) {
             await runCmd(['nmcli', 'connection', 'up', c.uuid], { timeoutMs: MUTATE_TIMEOUT_MS });
         }
-        return failures;
+    };
+
+    // Point every active connection at our resolver, recording what was there
+    // first. IPv6 gets no servers at all rather than a second address to listen
+    // on: ignore-auto-dns with an empty list means the connection contributes no
+    // IPv6 nameservers, so there is nothing for a lookup to leak to.
+    const takeOverDns = async () => {
+        const connections = await activeConnections();
+        const saved = readSaved();
+        const failures = [];
+        for (const c of connections) {
+            const before = await readDnsProps(c.uuid);
+            if (destroyed) return { failures, connections };
+            // Only record the FIRST time: enabling twice must not overwrite the
+            // user's originals with our own values.
+            if (before && !saved[c.uuid]) saved[c.uuid] = { name: c.name, props: before };
+            const res = await applyDnsProps(c.uuid, {
+                'ipv4.dns': RESOLVER_ADDRESS,
+                'ipv4.ignore-auto-dns': 'yes',
+                'ipv6.dns': '',
+                'ipv6.ignore-auto-dns': 'yes',
+            });
+            if (!res.ok) failures.push(`${c.name}: ${(res.stderr || '').trim().split('\n').pop()}`);
+        }
+        // Persist BEFORE re-activating: if anything goes wrong from here on, the
+        // originals are already on disk to restore from.
+        writeSaved(saved);
+        await reactivate(connections);
+        return { failures, connections };
+    };
+
+    // Put every connection back exactly as it was. A connection we have no
+    // record for falls back to automatic DNS, which is the only sensible guess —
+    // and the caller says so rather than pretending it was a clean restore.
+    const restoreDns = async () => {
+        const connections = await activeConnections();
+        const saved = readSaved();
+        const guessed = [];
+        for (const c of connections) {
+            const entry = saved[c.uuid];
+            if (entry?.props) {
+                await applyDnsProps(c.uuid, entry.props);
+            } else {
+                guessed.push(c.name);
+                await applyDnsProps(c.uuid, {
+                    'ipv4.dns': '', 'ipv4.ignore-auto-dns': 'no',
+                    'ipv6.dns': '', 'ipv6.ignore-auto-dns': 'no',
+                });
+            }
+            delete saved[c.uuid];
+        }
+        writeSaved(saved);
+        await reactivate(connections);
+        return guessed;
     };
 
     const enableResolver = async () => {
@@ -359,18 +461,21 @@ function build(ctx) {
             }
 
             say('Pointing this machine at it…');
-            const failures = await repoint(RESOLVER_ADDRESS, true);
+            const { failures } = await takeOverDns();
             if (destroyed) return;
 
             // 2. Verify through the REAL path, not the probe. If name
             //    resolution is broken now, put it back immediately — this is
             //    the step that makes the feature safe to try.
+            // `getent hosts` goes through NSS exactly as an application would,
+            // which is the point: the probe proved the upstreams work, this
+            // proves the SYSTEM is actually reaching them.
             const check = await runCmd(['getent', 'hosts', 'example.com'],
                 { timeoutMs: MUTATE_TIMEOUT_MS });
             if (destroyed) return;
             if (!check.ok) {
                 say('That did not work — putting your DNS back…');
-                await repoint('', false);
+                await restoreDns();
                 await ctl('disable');
                 ctx.oops('The resolver started but the machine could not resolve through it, so your previous DNS settings were restored.');
             } else if (failures.length) {
@@ -388,8 +493,11 @@ function build(ctx) {
             say('Restoring your connection’s DNS…');
             // Order matters: hand DNS back BEFORE stopping the resolver, so
             // there is never a moment pointing at something that isn't running.
-            await repoint('', false);
+            const guessed = await restoreDns();
             if (destroyed) return;
+            if (guessed.length) {
+                ctx.oops(`No record of the previous DNS settings for ${guessed.join(', ')}, so ${guessed.length === 1 ? 'it was' : 'they were'} set back to automatic. Check them if you had servers configured by hand.`);
+            }
             const stopped = await ctl('disable');
             if (destroyed) return;
             if (!stopped.ok) {

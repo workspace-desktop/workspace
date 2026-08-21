@@ -144,14 +144,27 @@ fix it. So the order is fixed:
 1. **Probe** the proposed upstreams (`--probe`, no binding) while the *current*
    resolver is still in charge. If they can't resolve, nothing is changed.
 2. Write the config, start the unit.
-3. Point NetworkManager's per-connection DNS at the listen address. NM is the
-   persistent store; `resolvectl` writes are runtime-only.
+3. Point NetworkManager's per-connection DNS at the listen address, **IPv4 and
+   IPv6 both**. A connection that gets nameservers over DHCPv6 or a router
+   advertisement would otherwise keep resolving through them, so repointing IPv4
+   alone leaves every AAAA-capable lookup escaping the resolver — silently, while
+   the page reports everything is encrypted. IPv6 is given no servers at all
+   rather than a second address to listen on, so there is nothing to leak to.
+   NM is the persistent store; `resolvectl` writes are runtime-only.
+
+   The connection's **previous** DNS settings are recorded first, in
+   `$XDG_STATE_HOME/theshell/dns-previous.json`. They live nowhere else — we are
+   about to overwrite them — so without that record, turning the resolver off
+   would "restore" a hand-configured connection to automatic DNS and lose the
+   user's servers permanently.
 4. **Verify through the real path** (`getent hosts`), not the probe. If that
    fails, the previous DNS settings are restored and the unit stopped, before
    the user is told.
 
-Turning it off restores the connection's DNS *first* and stops the unit second,
-so there is never a moment pointing at something that isn't running. That path
+Turning it off restores each connection's recorded settings exactly, *first*,
+and stops the unit second — so there is never a moment pointing at something
+that isn't running. A connection with no record falls back to automatic DNS,
+and the page says so rather than presenting a guess as a clean restore. That path
 is deliberately as well-tested as turning it on — a DNS feature you can't back
 out of is a trap.
 
