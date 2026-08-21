@@ -396,6 +396,11 @@ pub struct TheCore {
     pub system_bell_state: smithay::wayland::xdg_system_bell::XdgSystemBellState,
     /// Monotonic gate so a bell storm (hold backspace) can't stack players.
     pub last_bell: std::cell::Cell<std::time::Duration>,
+    /// Every libinput device the TTY backend currently owns, so a settings
+    /// change can be re-applied to the hardware that's already plugged in (a
+    /// device that arrives later is configured on its `DeviceAdded`). Empty on
+    /// the nested winit backend, which has no libinput devices of its own.
+    pub input_devices: Vec<smithay::reexports::input::Device>,
     pub viewporter_state: smithay::wayland::viewporter::ViewporterState,
     pub xdg_shell_state: XdgShellState,
     pub layer_shell_state: WlrLayerShellState,
@@ -542,7 +547,11 @@ impl TheCore {
         // compositor at startup. Try the env-derived default, then fall back to an
         // explicit, always-compilable us layout. (Other code assumes a keyboard exists,
         // so we keep one rather than continuing keyboardless.)
-        if let Err(e) = seat.add_keyboard(Default::default(), 200, 25) {
+        // Key repeat comes from config.json's `input.keyboard` section (Settings ->
+        // Keyboard -> Repeat rate); an absent section yields the Core's historical
+        // 200 ms / 25 Hz, so nothing changes for a user who never touched it.
+        let repeat = crate::inputcfg::read().keyboard;
+        if let Err(e) = seat.add_keyboard(Default::default(), repeat.repeat_delay, repeat.repeat_rate) {
             tracing::warn!(
                 error = ?e,
                 "keyboard init failed with the default xkb config (bad XKB_DEFAULT_*?); \
@@ -555,7 +564,7 @@ impl TheCore {
                 variant: "",
                 options: None,
             };
-            seat.add_keyboard(fallback, 200, 25)
+            seat.add_keyboard(fallback, repeat.repeat_delay, repeat.repeat_rate)
                 .expect("keyboard init failed even with the us fallback xkb config");
         }
         seat.add_pointer();
@@ -720,6 +729,7 @@ impl TheCore {
             fractional_scale_state,
             system_bell_state,
             last_bell: std::cell::Cell::new(std::time::Duration::ZERO),
+            input_devices: Vec::new(),
             viewporter_state,
             xdg_shell_state,
             layer_shell_state,
@@ -847,6 +857,7 @@ impl TheCore {
                         DbusCmd::MoveWindow { id, ws } => {
                             data.state.move_window_by_id(id, ws as usize)
                         }
+                        DbusCmd::ReloadInput => data.state.apply_input_config(),
                         DbusCmd::Quit => {
                             // Fade the scene to black first (a session shouldn't
                             // vanish mid-frame); the fade's completion — or its
@@ -2411,6 +2422,53 @@ impl TheCore {
         } else {
             Self::SPLASH_FADE
         }
+    }
+
+    /// Re-read `config.json`'s `input` section and push it at the hardware:
+    /// every libinput device we own, plus the seat keyboard's repeat info.
+    /// Driven by `Core1.ReloadInput` right after the settings app writes the
+    /// file, so a slider drag moves the real pointer.
+    ///
+    /// Best-effort by design — a device that rejects a setting keeps its old
+    /// one and the rest still apply. Input tuning must never take the session
+    /// down with it.
+    pub fn apply_input_config(&mut self) {
+        let cfg = crate::inputcfg::read();
+        // The devices live in the state; take them for the pass so the borrow
+        // checker lets `apply_to_device` have `&mut` on each.
+        let mut devices = std::mem::take(&mut self.input_devices);
+        for device in &mut devices {
+            crate::inputcfg::apply_to_device(device, &cfg);
+        }
+        self.input_devices = devices;
+        if let Some(kbd) = self.seat.get_keyboard() {
+            // NOTE the flipped argument order vs add_keyboard: (rate, delay).
+            kbd.change_repeat_info(cfg.keyboard.repeat_rate, cfg.keyboard.repeat_delay);
+        }
+        tracing::info!(
+            devices = self.input_devices.len(),
+            repeat_delay = cfg.keyboard.repeat_delay,
+            repeat_rate = cfg.keyboard.repeat_rate,
+            "input: re-applied the config.json input section"
+        );
+    }
+
+    /// A libinput device appeared (TTY backend): configure it before its first
+    /// event and remember it for later reloads.
+    pub fn input_device_added(&mut self, mut device: smithay::reexports::input::Device) {
+        crate::inputcfg::apply_to_device(&mut device, &crate::inputcfg::read());
+        // Replug of a device we already track (libinput can re-add after a
+        // suspend/VT cycle): replace rather than accumulate duplicates.
+        if let Some(slot) = self.input_devices.iter_mut().find(|d| **d == device) {
+            *slot = device;
+        } else {
+            self.input_devices.push(device);
+        }
+    }
+
+    /// A libinput device went away: stop holding a reference to it.
+    pub fn input_device_removed(&mut self, device: &smithay::reexports::input::Device) {
+        self.input_devices.retain(|d| d != device);
     }
 
     /// Ring the system bell: play the user's alert sound (`shell.alertSound`

@@ -160,6 +160,10 @@ pub enum DbusCmd {
     RevertOutputs {
         reply: async_channel::Sender<String>,
     },
+    /// `Core1.ReloadInput` — re-read config.json's `input` section and push it
+    /// at every libinput device plus the seat keyboard's repeat info. Sent by
+    /// the settings app right after it writes the file.
+    ReloadInput,
     /// A client asked the shell to exit (`Core1.Quit`). Stops the event loop; the process
     /// then exits with the shutdown code so the supervisor ends the session.
     Quit,
@@ -432,6 +436,26 @@ impl Core1 {
             .map_err(to_fdo)?,
         );
         Ok(map)
+    }
+
+    /// `ReloadInput()` — re-read the `input` section of config.json and apply it
+    /// to the pointing devices and the keyboard's repeat info. The settings app
+    /// calls this after every write so a slider drag is felt immediately; the
+    /// Core re-reads the file itself rather than trusting a payload, so the file
+    /// on disk stays the single source of truth.
+    ///
+    /// PRIVILEGED: shell components only. An arbitrary bus peer must not be able
+    /// to make the compositor do file I/O in a loop, and — since the settings it
+    /// re-reads include pointer acceleration — must not be able to reset the
+    /// user's input mid-gesture.
+    async fn reload_input(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
+        self.cmd_tx.send(DbusCmd::ReloadInput).map_err(to_fdo)?;
+        Ok(())
     }
 
     /// Ask the shell to exit cleanly (M0: quits the compositor, which ends the session;

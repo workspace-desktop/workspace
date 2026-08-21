@@ -25,7 +25,8 @@ supported too. Loader: [`the-bar/config.js`](the-bar/config.js).
 ```jsonc
 {
   "version": 1,
-  "bars": [ /* Bar objects */ ]
+  "bars": [ /* Bar objects */ ],
+  "input": { /* pointer / touchpad / key-repeat tuning, below */ }
   // reserved (optional, ignored until implemented): "defaults", "theme", "keybinds", "supervisor"
 }
 ```
@@ -243,6 +244,58 @@ Set `"source": "folder"` to draw from a directory of images instead of a fixed f
   folders stay individual, a single-file "stack" renders as the plain file, and clicking
   a stack opens its contents in a grid. `stacks` without `icons` is ignored. The
   Settings app greys the toggle out accordingly (Appearance → Desktop).
+
+## Input (`input`)
+
+Pointer, touchpad and key-repeat tuning, written by **Settings → Mouse & Touchpad**
+and **Settings → Keyboard**, read and applied by the **Core**. After a write the
+settings app calls `Core1.ReloadInput`, which re-reads this section and pushes it at
+every libinput device the compositor owns plus the seat's key repeat — so a slider
+drag is felt immediately, with no restart.
+
+```jsonc
+"input": {
+  "mouse": {
+    "speed": 0.0,              // -1.0 (slowest) .. 1.0 (fastest), libinput's normalized scale
+    "accel": true,             // false = flat 1:1 profile (games, drawing tablets)
+    "naturalScroll": false,
+    "leftHanded": false,
+    "middleEmulation": false   // left+right chord = middle click
+  },
+  "touchpad": {
+    "speed": 0.0,
+    "accel": true,
+    "naturalScroll": true,
+    "tapToClick": true,
+    "twoFingerScroll": true,   // false = edge scrolling
+    "disableWhileTyping": true
+  },
+  "keyboard": {
+    "repeatDelay": 200,        // ms before a held key repeats (clamped 100..2000)
+    "repeatRate": 25           // repeats per second (clamped 1..100)
+  }
+}
+```
+
+**An absent key means "don't touch it".** This is the rule that matters: libinput's
+per-device defaults are good and they *differ per device* (tap-to-click ships on for
+some touchpads and off for others), so the Core only calls a setter for a key that is
+actually present in the file. A user who never opens the settings app gets exactly the
+hardware behaviour they had before. "Reset to hardware defaults" on the Mouse &
+Touchpad page removes the keys rather than writing "neutral" values.
+
+`input.keyboard` is the exception: it has real defaults (200 / 25), because those are
+the values the Core has always passed to the seat.
+
+Only the two device *classes* exist — all mice share one block, all touchpads share
+another. Per-device tuning needs a stable device identity in the UI and isn't here yet.
+The `mouse` block applies to any non-touchpad pointing device; touchpads are the ones
+libinput reports a nonzero tap-finger count for.
+
+Unparseable values, an unparseable file, or a missing file all fall back to "touch
+nothing" — input tuning must never be able to lock the user out of their session.
+The nested winit backend has no libinput devices of its own, so only `keyboard`
+applies there.
 
 ## Workspaces (`workspaces.json`)
 

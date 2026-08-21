@@ -10,6 +10,7 @@
 //! - [`state`]    — compositor state, Wayland socket/display sources, the seat.
 //! - [`handlers`] — protocol handlers and `delegate_*!` wiring.
 //! - [`input`]    — keyboard/pointer routing.
+//! - [`inputcfg`] — pointer/keyboard tuning from config.json (`input` section).
 //! - [`layout`]   — per-workspace window-placement policy over the `Space`.
 //! - [`overview`] — the GNOME-style overview (shrunken scene + workspace strip).
 //! - [`windows`] — the Windows1 toplevel snapshot + focus/close by id.
@@ -27,6 +28,7 @@ pub mod grabs;
 pub mod handlers;
 pub mod icons;
 pub mod input;
+pub mod inputcfg;
 pub mod layout;
 pub mod overlay;
 pub mod overview;
