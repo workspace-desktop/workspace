@@ -300,6 +300,25 @@ export function enable(ctx) {
 
     // --- pin support (shared pins.json in the pinned dock's dataDir) -----------------
 
+    const unpinApp = (appId) => {
+        let pins = [];
+        try {
+            const [ok, bytes] = GLib.file_get_contents(pinsPath);
+            if (ok) pins = JSON.parse(new TextDecoder().decode(bytes));
+        } catch (e) {
+            return; // nothing to unpin
+        }
+        if (!Array.isArray(pins)) return;
+        const key = idKey(appId);
+        const next = pins.filter((p) => !(p && p.kind === 'app' && idKey(p.app) === key));
+        if (next.length === pins.length) return;
+        try {
+            GLib.file_set_contents(pinsPath, `${JSON.stringify(next, null, 2)}\n`);
+        } catch (e) {
+            ctx.logError(e, 'taskbar: could not write pins.json');
+        }
+    };
+
     const pinApp = (appId) => {
         let pins = [];
         try {
@@ -389,13 +408,11 @@ export function enable(ctx) {
         contextMenu: (x, y) => {
             const w = windowAt(typeof x === 'number' ? x : -1, typeof y === 'number' ? y : -1);
             if (!w) return [directionEntry(), groupEntry(), ...indicatorEntries()];
+            // ICON menus are APP menus only (GNOME dash shape): New Window, pin
+            // toggle, details, quit. The taskbar's own knobs live on the
+            // empty-area menu above — mixing them here buried "keep in dock"
+            // in a wall of settings (user report).
             const entries = [];
-            if (w.app_id && ctx.extensionEnabled && ctx.extensionEnabled(PINS_UUID)) {
-                // Human name over raw reverse-DNS app_id where a .desktop provides one.
-                const info = Gio.DesktopAppInfo.new(`${w.app_id}.desktop`);
-                const name = (info && info.get_display_name()) || w.app_id;
-                entries.push({ label: `Pin ${name}`, activate: () => pinApp(w.app_id) });
-            }
             if (w.app_id) {
                 const info = Gio.DesktopAppInfo.new(`${w.app_id}.desktop`);
                 if (info) {
@@ -407,6 +424,12 @@ export function enable(ctx) {
                             }
                         },
                     });
+                }
+                if (dockActive()) {
+                    const pinned = pinnedIds.has(idKey(w.app_id));
+                    entries.push(pinned
+                        ? { label: 'Unpin from Dock', activate: () => unpinApp(w.app_id) }
+                        : { label: 'Pin to Dock', activate: () => pinApp(w.app_id) });
                 }
                 // App Info: the software center's detail page (works for Flatpaks
                 // and repo apps alike). Only offered when a store exists to open it.
@@ -441,9 +464,6 @@ export function enable(ctx) {
                     }
                 },
             });
-            entries.push(directionEntry());
-            entries.push(groupEntry());
-            entries.push(...indicatorEntries());
             return entries;
         },
     };
