@@ -54,7 +54,8 @@ update-desktop-database "$APPS_DIR" 2>/dev/null || true
 echo "==> Installing systemd user units to $UNIT_DIR"
 for u in workspace-wayland.socket workspace-compositor.service \
          workspace-bar.service workspace-wallpaper.service \
-         workspace-notifications.service workspace-session.target; do
+         workspace-notifications.service workspace-xwayland.service \
+         workspace-session.target; do
     install -m644 "$HERE/session/systemd/$u" "$UNIT_DIR/$u"
 done
 # THESHELL_ROOT for the component units (so extensions/config resolve).

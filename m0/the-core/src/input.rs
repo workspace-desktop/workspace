@@ -358,6 +358,15 @@ impl TheCore {
 
                 let pos = self.clamp_to_outputs(pointer.current_location() + event.delta());
                 self.check_hot_corner(pos);
+                // The overview drag must follow RELATIVE motion too (libinput mice
+                // on the TTY backend) — it only tracked the absolute path before,
+                // so on real hardware the ghost froze and the slop never crossed.
+                if self.overview.drag.is_some() {
+                    self.update_overview_drag(pos);
+                    if self.overview_render_active() {
+                        self.queue_redraw();
+                    }
+                }
 
                 let serial = SERIAL_COUNTER.next_serial();
                 let under = self.pointer_surface_under(pos);
@@ -394,14 +403,13 @@ impl TheCore {
                 // An armed overview drag follows the cursor; past the slop threshold it
                 // becomes a real drag (the renderer draws the ghost + drop feedback).
                 let mut drag_active = false;
-                if let Some(drag) = &mut self.overview.drag {
-                    drag.pos = pos;
-                    if !drag.started {
-                        let dx = pos.x - drag.press.x;
-                        let dy = pos.y - drag.press.y;
-                        drag.started = (dx * dx + dy * dy).sqrt() > crate::overview::DRAG_SLOP;
-                    }
-                    drag_active = drag.started;
+                if self.overview.drag.is_some() {
+                    self.update_overview_drag(pos);
+                    drag_active = self
+                        .overview
+                        .drag
+                        .as_ref()
+                        .is_some_and(|d| d.started);
                 }
                 if drag_active {
                     self.queue_redraw();
@@ -488,14 +496,15 @@ impl TheCore {
                 {
                     if button == BTN_LEFT {
                         if let Some(drag) = self.overview.drag.take() {
-                            let size = self
-                                .space
-                                .outputs()
-                                .next()
-                                .and_then(|o| self.space.output_geometry(o))
-                                .map(|g| g.size);
+                            let size = Some(drag.out_size);
                             if let Some(size) = size {
-                                let loc = pointer.current_location();
+                                // The drag's own output-local frame (motion kept it
+                                // current) — not the first output + a global pos.
+                                let gloc = pointer.current_location();
+                                let loc = smithay::utils::Point::<f64, smithay::utils::Logical>::from((
+                                    gloc.x - drag.origin.x as f64,
+                                    gloc.y - drag.origin.y as f64,
+                                ));
                                 if drag.started {
                                     // DROP: on a workspace thumbnail → move the window
                                     // there (staying in the overview); anywhere else →
@@ -594,13 +603,21 @@ impl TheCore {
                                 crate::appsearch::launch(&app, self.socket_name.as_os_str());
                                 self.set_overview(false, true);
                             } else if let Some((window, _ws)) = (!self.overview.app_grid)
-                                .then(|| crate::overview::window_at(self, size, loc))
+                                .then(|| {
+                                    let origin = out_geo.map(|g| g.loc).unwrap_or_default();
+                                    crate::overview::window_at(self, size, origin, loc)
+                                })
                                 .flatten()
                             {
+                                let (origin, out_size) = out_geo
+                                    .map(|g| (g.loc, g.size))
+                                    .unwrap_or((smithay::utils::Point::default(), size));
                                 self.overview.drag = Some(crate::overview::OverviewDrag {
                                     window,
                                     press: loc,
                                     pos: loc,
+                                    origin,
+                                    out_size,
                                     started: false,
                                     hit: h,
                                 });

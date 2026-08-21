@@ -20,42 +20,42 @@ window.theshell-settings .titlebar {
 }
 
 /* Window controls: a soft CIRCLE at all times — not a bare square that only
- * rounds on hover. GNOME's close button is a permanent filled circle. */
+ * rounds on hover. GNOME's close button is a permanent filled circle.
+ *
+ * The circle is painted on the IMAGE node, not the button: wides like WhiteSur
+ * stretch the button to the full headerbar height (30x42 measured), and a 99px
+ * radius on that box renders a tall capsule (user report from the native
+ * session). The image is a fixed 14px icon that stays valign-centered under
+ * every theme, so a circle painted there is a circle everywhere. */
 window.theshell-settings headerbar windowcontrols button {
   color: #eceaf0;
-  /* Kill the widget theme's own button drawing (Adwaita/Yaru background-image,
-   * borders) so the circle survives ANY underlying theme — the square close
-   * button after a theme flip was the stock asset showing through. */
+  /* Kill the widget theme's own button drawing (Adwaita/Yaru/WhiteSur
+   * background-image, borders) — the stock asset showing through was the
+   * square/pill close button. */
+  background: none;
   background-image: none;
   border: none;
   box-shadow: none;
-  background: alpha(currentColor, 0.1);
-  border-radius: 99px;
-  min-width: 22px;
-  min-height: 22px;
-  padding: 1px;
+  padding: 0;
   margin: 0 3px;
-}
-
-window.theshell-settings headerbar windowcontrols button image {
-  -gtk-icon-size: 14px;
-}
-
-/* Belt-and-braces against foreign widget themes (nested fallback state): keep
- * the controls a fixed small circle even when the theme wants big pills. */
-window.theshell-settings headerbar windowcontrols button {
-  min-width: 22px;
-  min-height: 22px;
 }
 window.theshell-settings headerbar windowcontrols {
   margin: 0;
 }
 
-window.theshell-settings headerbar windowcontrols button:hover {
+window.theshell-settings headerbar windowcontrols button image {
+  -gtk-icon-size: 14px;
+  color: #eceaf0;
+  background: alpha(currentColor, 0.1);
+  border-radius: 99px;
+  padding: 4px; /* 14px glyph + 2x4 = a 22px circle */
+}
+
+window.theshell-settings headerbar windowcontrols button:hover image {
   background: alpha(currentColor, 0.2);
 }
 
-window.theshell-settings headerbar windowcontrols button:active {
+window.theshell-settings headerbar windowcontrols button:active image {
   background: alpha(currentColor, 0.3);
 }
 

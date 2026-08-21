@@ -258,6 +258,12 @@ pub struct OverviewDrag {
     pub press: Point<f64, Logical>,
     /// Current cursor position (the ghost follows it).
     pub pos: Point<f64, Logical>,
+    /// The frame `press`/`pos` live in: global origin + size of the output the
+    /// cursor is on (re-based when the cursor crosses outputs mid-drag). Every
+    /// consumer (ghost, drop feedback, release hit-test) uses THIS frame — the
+    /// press stored output-local while motion wrote global before (bot review).
+    pub origin: Point<i32, Logical>,
+    pub out_size: Size<i32, Logical>,
     /// True once the slop threshold was crossed — before that a release is a CLICK
     /// (thumb switch / tile-or-backdrop close), after it a release is a DROP.
     pub started: bool,
@@ -528,6 +534,46 @@ impl TheCore {
     }
 
     /// Enter (`true`) or leave (`false`) the WINDOW_PICKER stage.
+    /// Keep an in-flight overview drag in the OUTPUT-LOCAL frame of whichever
+    /// output the cursor is on: convert the global position, re-base when the
+    /// cursor crosses outputs (slop re-arms in the new frame — it is a small
+    /// radius check, not a path length), and run the slop test. Called from
+    /// BOTH motion paths (absolute/winit and relative/libinput — the relative
+    /// path never updated the drag before, freezing the ghost on real hardware).
+    pub fn update_overview_drag(&mut self, global: Point<f64, Logical>) {
+        if self.overview.drag.is_none() {
+            return;
+        }
+        let gp: Point<i32, Logical> = (global.x as i32, global.y as i32).into();
+        let geo = self
+            .space
+            .outputs()
+            .filter(|o| !self.displays.mirrors.contains_key(&o.name()))
+            .find_map(|o| self.space.output_geometry(o).filter(|g| g.contains(gp)))
+            .or_else(|| {
+                self.space
+                    .outputs()
+                    .next()
+                    .and_then(|o| self.space.output_geometry(o))
+            });
+        let Some(geo) = geo else { return };
+        let Some(drag) = self.overview.drag.as_mut() else {
+            return;
+        };
+        let local = Point::from((global.x - geo.loc.x as f64, global.y - geo.loc.y as f64));
+        if drag.origin != geo.loc {
+            drag.press = local;
+            drag.origin = geo.loc;
+            drag.out_size = geo.size;
+        }
+        drag.pos = local;
+        if !drag.started {
+            let dx = local.x - drag.press.x;
+            let dy = local.y - drag.press.y;
+            drag.started = (dx * dx + dy * dy).sqrt() > DRAG_SLOP;
+        }
+    }
+
     pub fn set_overview(&mut self, show: bool, animate: bool) {
         // A context flip ends any accumulate-toward-a-switch wheel session:
         // sub-threshold residue from the overview must not combine with a later
@@ -857,6 +903,7 @@ pub fn spread_rects(
 pub fn spread_windows(
     state: &TheCore,
     full: Size<i32, Logical>,
+    origin: Point<i32, Logical>,
     t: f32,
 ) -> Vec<(Window, Rectangle<i32, Logical>)> {
     let avail = layout(full, 1.0, state.workspaces.len(), state.overview_insets()).tile;
@@ -865,7 +912,12 @@ pub fn spread_windows(
         .elements()
         .filter(|w| w.alive())
         .filter_map(|w| {
-            let loc = state.space.element_location(w)?;
+            // OUTPUT-LOCAL scene rect: element locations are global, the morph
+            // target (spread cell) is output-local — without folding the view
+            // origin in, every zoom's first frames rendered windows displaced by
+            // the output's global position (triple-head report: "windows move
+            // down-right first, then into position").
+            let loc = state.space.element_location(w)? - origin;
             Some((w.clone(), Rectangle::new(loc, w.geometry().size)))
         })
         .collect();
@@ -1025,7 +1077,12 @@ pub fn unmap_point(
 /// a spread cell (active workspace) or a point inside a thumbnail (any workspace;
 /// stashed windows hit-test topmost-first against their stashed rects). Drives the
 /// drag's grab and its drop feedback.
-pub fn window_at(state: &TheCore, full: Size<i32, Logical>, pos: Point<f64, Logical>) -> Option<(Window, usize)> {
+pub fn window_at(
+    state: &TheCore,
+    full: Size<i32, Logical>,
+    origin: Point<i32, Logical>,
+    pos: Point<f64, Logical>,
+) -> Option<(Window, usize)> {
     if full.w <= 0 || full.h <= 0 {
         return None;
     }
@@ -1044,7 +1101,9 @@ pub fn window_at(state: &TheCore, full: Size<i32, Logical>, pos: Point<f64, Logi
             if !w.alive() {
                 continue;
             }
-            let rect = Rectangle::new(*loc, w.geometry().size);
+            // Same output-local frame the thumbnail RENDERS in (stash locs are
+            // global) — or clicks land on the wrong window off-origin outputs.
+            let rect = Rectangle::new(*loc - origin, w.geometry().size);
             let spi: Point<i32, Logical> = (sp.x as i32, sp.y as i32).into();
             if rect.contains(spi) {
                 return Some((w.clone(), i));
@@ -1055,7 +1114,7 @@ pub fn window_at(state: &TheCore, full: Size<i32, Logical>, pos: Point<f64, Logi
 
     // Spread cells never overlap; scan front-to-back anyway for determinism.
     let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
-    spread_windows(state, full, 1.0)
+    spread_windows(state, full, origin, 1.0)
         .into_iter()
         .rev()
         .find(|(_, r)| r.contains(p))
@@ -1129,6 +1188,7 @@ fn window_elements<R>(
 fn stashed_scene<R>(
     renderer: &mut R,
     stashed: &[(Window, Point<i32, Logical>)],
+    origin: Point<i32, Logical>,
     alpha: f32,
     oscale: f64,
 ) -> Vec<WaylandSurfaceRenderElement<R>>
@@ -1139,7 +1199,9 @@ where
     let mut v = Vec::new();
     for (w, loc) in stashed.iter().rev() {
         if w.alive() {
-            window_elements(renderer, w, *loc, alpha, oscale, &mut v);
+            // Stash locations are global Space coordinates; every consumer
+            // (slide, thumbs, peeks) composes in an output-local frame.
+            window_elements(renderer, w, *loc - origin, alpha, oscale, &mut v);
         }
     }
     v
@@ -1368,13 +1430,15 @@ where
     let dir = slide.dir as f64;
     let from = slide.from;
     // New content: enters from dir side, settles at 0. Old: leaves opposite.
-    // Window/stash locations are GLOBAL Space coordinates; the destination rect
-    // is OUTPUT-LOCAL — fold the output's origin into the relocation so a
-    // secondary output doesn't displace/crop the whole slide (bot review).
+    // Window/stash locations are GLOBAL Space coordinates; the overview's
+    // composition frame is OUTPUT-LOCAL — subtract the output origin at the
+    // SOURCE (each element's location), never by shifting the dest rect: dest
+    // doubles as wrap_into's crop target, and a shifted dest mis-clips the
+    // scene on any output with a nonzero global position.
     let origin = out_geo.loc;
-    let dx_new = (dir * full.w as f64 * (1.0 - e as f64)) as i32 - origin.x;
-    let dx_old = (-dir * full.w as f64 * e as f64) as i32 - origin.x;
-    let dy = -origin.y;
+    let dx_new = (dir * full.w as f64 * (1.0 - e as f64)) as i32;
+    let dx_old = (-dir * full.w as f64 * e as f64) as i32;
+    let dy = 0;
     let from_valid = from < state.workspaces.len();
     if p >= 1.0 {
         state.ws_slide = None;
@@ -1405,7 +1469,10 @@ where
             .space
             .elements()
             .rev()
-            .map(|w| (w.clone(), state.space.element_location(w).unwrap_or_default()))
+            .map(|w| {
+                let loc = state.space.element_location(w).unwrap_or_default() - origin;
+                (w.clone(), loc)
+            })
             .collect();
         for (w, loc) in windows {
             window_elements(renderer, &w, loc, 1.0, oscale, &mut elems);
@@ -1423,7 +1490,7 @@ where
     //    workspace list can SHRINK mid-slide (dynamic workspaces) — skip rather
     //    than index out of bounds.
     if from_valid {
-        let elems = stashed_scene(renderer, &state.workspaces[from].stashed, 1.0, oscale);
+        let elems = stashed_scene(renderer, &state.workspaces[from].stashed, origin, 1.0, oscale);
         wrap_into(
             elems,
             full,
@@ -1806,7 +1873,11 @@ where
                     .space
                     .elements()
                     .rev()
-                    .map(|w| (w.clone(), state.space.element_location(w).unwrap_or_default()))
+                    .map(|w| {
+                        let loc =
+                            state.space.element_location(w).unwrap_or_default() - out_geo.loc;
+                        (w.clone(), loc)
+                    })
                     .collect();
                 let mut elems = Vec::new();
                 for (w, loc) in windows {
@@ -1814,7 +1885,7 @@ where
                 }
                 wrap_into_reid(elems, full, dest, oscale, i, &mut ids, &mut used, &mut out);
             } else {
-                let scene = stashed_scene(renderer, &state.workspaces[i].stashed, alpha, oscale);
+                let scene = stashed_scene(renderer, &state.workspaces[i].stashed, out_geo.loc, alpha, oscale);
                 wrap_into_reid(scene, full, dest, oscale, i, &mut ids, &mut used, &mut out);
             }
             // Last workspace of the frame: prune ids whose surfaces stopped
@@ -1869,7 +1940,7 @@ where
     if !state.overview.app_grid && !state.overview.exit_from_grid && t > 0.6 {
         let peeks = peek_rects(lay.tile, state.active_workspace, state.workspaces.len());
         for (idx, (i, dest)) in peeks.iter().enumerate() {
-            let scene = stashed_scene(renderer, &state.workspaces[*i].stashed, alpha * 0.75, oscale);
+            let scene = stashed_scene(renderer, &state.workspaces[*i].stashed, out_geo.loc, alpha * 0.75, oscale);
             wrap_into(scene, full, *dest, oscale, &mut out);
             let fbuf = ensure_scrim(&mut state.overview.chrome.peek_fills, idx);
             fbuf.update(dest.size, if dark { FILL_DARK } else { FILL_LIGHT });
@@ -1938,7 +2009,7 @@ where
     if !state.overview.app_grid {
         let query = state.overview.search.to_lowercase();
         let searching = !query.is_empty();
-        let spread = spread_windows(state, full, t);
+        let spread = spread_windows(state, full, out_geo.loc, t);
         // Matches in reading order (spread == row-major window order). The selected
         // one is ringed in accent; the rest are dimmed by a scrim.
         let matches: Vec<usize> = spread

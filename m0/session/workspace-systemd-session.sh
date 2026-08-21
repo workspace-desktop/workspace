@@ -9,7 +9,11 @@ export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=Workspace
 export XDG_SESSION_DESKTOP=Workspace
 export GDK_BACKEND=wayland
-export QT_QPA_PLATFORM=wayland
+# Fallback list, not a hard pin: a Qt app whose wayland platform plugin is
+# missing (qt5-wayland is often not installed) qFatal-ABORTS on a pinned
+# "wayland" — with xcb second it lands on the X11 bridge instead (app-compat
+# sweep: baka-mplayer SIGABRT -> works).
+export QT_QPA_PLATFORM="wayland;xcb"
 # The wayland socket name, exported BEFORE import-environment so D-Bus-activated
 # apps get the right display (systemd owns wayland-0 via the .socket unit).
 export WAYLAND_DISPLAY=wayland-0
@@ -23,6 +27,22 @@ export THESHELL_APP_SLICE=1
 # directory, and the spawn dies with status=209/STDOUT on a fresh machine.
 # Guarantee it here, where nothing has raced yet.
 mkdir -p "${XDG_STATE_HOME:-$HOME/.local/state}/workspace" 2>/dev/null || true
+
+# X11 bridge: when xwayland-satellite is installed, its unit (see
+# workspace-xwayland.service) serves DISPLAY :12 — publish it so X11-only
+# apps and native modules find the bridge. Exported BEFORE import-environment,
+# like WAYLAND_DISPLAY. The RESOLVED path travels along (THESHELL_XWS_BIN) so
+# the unit starts exactly the binary this check found. Without the binary,
+# scrub DISPLAY everywhere — a GDM-inherited or stale value would point X11
+# clients at a socket that never answers (worse than no DISPLAY at all).
+if _xws="$(command -v xwayland-satellite 2>/dev/null)" && [ -n "$_xws" ]; then
+    export DISPLAY=:12
+    export THESHELL_XWS_BIN="$_xws"
+else
+    unset DISPLAY
+    systemctl --user unset-environment DISPLAY 2>/dev/null || true
+fi
+unset _xws
 
 # Seed the keyboard layout from the system config (the-core reads XKB_DEFAULT_*),
 # guarding each of layout/variant independently.
@@ -40,6 +60,8 @@ fi
 # every unit and D-Bus-activated service (portal, polkit agent) sees it.
 vars="XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP GDK_BACKEND QT_QPA_PLATFORM \
 XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT XDG_RUNTIME_DIR WAYLAND_DISPLAY THESHELL_APP_SLICE"
+# DISPLAY + the resolved bridge path, only when the bridge is present (above).
+[ -n "${DISPLAY:-}" ] && vars="$vars DISPLAY THESHELL_XWS_BIN"
 # shellcheck disable=SC2086  # word-splitting $vars into args is intentional
 systemctl --user import-environment $vars 2>/dev/null || true
 if command -v dbus-update-activation-environment >/dev/null 2>&1; then

@@ -132,7 +132,10 @@ app.connect('activate', () => {
             const inst = bars.get(cfg.id);
             // The container type is fixed at build (CenterBox for `fill`, plain Box
             // otherwise — see buildBar); a live edit crossing that boundary rebuilds.
-            if (inst && inst.fillLayout === (cfg.length === 'fill')) inst.reconcile(cfg);
+            // Output is applied at BUILD (set_monitor before map): an edit that
+            // changes it needs a rebuild, same as crossing the fill boundary.
+            const sameHome = inst && inst.outputCfg === (cfg.output || 'primary');
+            if (inst && sameHome && inst.fillLayout === (cfg.length === 'fill')) inst.reconcile(cfg);
             else if (inst) {
                 // DEFER the rebuild: syncBars is called synchronously from the
                 // bar's own editor commit path, and destroying the instance here
@@ -253,6 +256,40 @@ const _slidIn = new Set();
 // Build ONE bar: its layer-shell window, slot boxes, extension host, resize
 // handle, popup editor and in-bar chrome — everything closured per instance, so
 // bars are fully independent (each mounts its own extension instances).
+// The Core's configured primary connector (Outputs1.GetState), or null (unset /
+// unreachable) — the caller then leaves the monitor unset and the compositor
+// places the surface on ITS primary. One synchronous read per build.
+function primaryConnector() {
+    try {
+        const r = Gio.DBus.session.call_sync(
+            'org.theshell.Core', '/org/theshell/Outputs',
+            'org.theshell.Outputs1', 'GetState', null, null,
+            Gio.DBusCallFlags.NONE, 1000, null);
+        const st = JSON.parse(r.deep_unpack()[0]);
+        const outs = Array.isArray(st.outputs) ? st.outputs : [];
+        const p = outs.find((o) => o && o.primary === true);
+        return p && typeof p.name === 'string' ? p.name : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+// The Gdk monitor a bar belongs on: its config `output` connector, with
+// 'primary' resolved through the Core. null → leave the layer surface's output
+// unset (the compositor defaults it to the primary output).
+function monitorForBar(cfg) {
+    let want = cfg.output || 'primary';
+    if (want === 'primary') want = primaryConnector();
+    if (!want) return null;
+    const mons = Gdk.Display.get_default()?.get_monitors?.();
+    if (!mons) return null;
+    for (let i = 0; i < mons.get_n_items(); i++) {
+        const m = mons.get_item(i);
+        if (m.get_connector?.() === want) return m;
+    }
+    return null;
+}
+
 function buildBar(cfg0) {
         let barCfg = cfg0;
 
@@ -263,6 +300,11 @@ function buildBar(cfg0) {
         win.add_css_class('theshell-bar-window');
         // Layer-shell setup MUST happen before the window is realized/presented.
         const derived = applyLayerShell(LayerShell, win, barCfg);
+        // Home the bar on its configured output (default: the primary/"main"
+        // screen). Must land before the window is mapped, like the rest of the
+        // layer-shell setup.
+        const mon = monitorForBar(barCfg);
+        if (mon) LayerShell.set_monitor(win, mon);
         // Track the live namespace so a reveal edit (always <-> overview) re-applies it —
         // the Core gates dash layers by namespace, and set_namespace remaps the window
         // itself when it changes.
@@ -614,11 +656,39 @@ function buildBar(cfg0) {
             },
             /// Which container this bar was built with (syncBars rebuilds on change).
             fillLayout: isFill,
+            outputCfg: barCfg.output || 'primary',
         };
     }
 
     syncBars();
     watchConfig(() => syncBars());
+    // Bars follow the output topology LIVE: setting a new main screen or
+    // plugging/unplugging a monitor re-homes them (a mapped layer surface never
+    // moves on its own, so rebuild). Debounced — one Apply fires several
+    // notifications.
+    let outputsRebuild = 0;
+    const rebuildForOutputs = (reason) => {
+        if (outputsRebuild) return;
+        outputsRebuild = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
+            outputsRebuild = 0;
+            log(`the-bar: rebuilding bars (${reason})`);
+            for (const [id, inst] of [...bars]) {
+                try {
+                    inst.destroy();
+                } catch (e) {
+                    logError(e, `the-bar: teardown of '${id}' failed (continuing)`);
+                }
+                bars.delete(id);
+            }
+            syncBars();
+            return GLib.SOURCE_REMOVE;
+        });
+    };
+    Gio.DBus.session.signal_subscribe(
+        null, 'org.theshell.Outputs1', 'Changed', '/org/theshell/Outputs', null,
+        Gio.DBusSignalFlags.NONE, () => rebuildForOutputs('outputs changed'));
+    Gdk.Display.get_default()?.get_monitors?.()?.connect(
+        'items-changed', () => rebuildForOutputs('monitor set changed'));
 
     // Mark started only after a SUCCESSFUL startup: if anything above throws, the
     // next 'activate' must be allowed to retry rather than stay permanently stuck.
