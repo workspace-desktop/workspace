@@ -2434,13 +2434,9 @@ impl TheCore {
     /// down with it.
     pub fn apply_input_config(&mut self) {
         let cfg = crate::inputcfg::read();
-        // The devices live in the state; take them for the pass so the borrow
-        // checker lets `apply_to_device` have `&mut` on each.
-        let mut devices = std::mem::take(&mut self.input_devices);
-        for device in &mut devices {
+        for device in &mut self.input_devices {
             crate::inputcfg::apply_to_device(device, &cfg);
         }
-        self.input_devices = devices;
         if let Some(kbd) = self.seat.get_keyboard() {
             // NOTE the flipped argument order vs add_keyboard: (rate, delay).
             kbd.change_repeat_info(cfg.keyboard.repeat_rate, cfg.keyboard.repeat_delay);

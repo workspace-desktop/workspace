@@ -78,6 +78,9 @@ function build(ctx) {
 
     let haveWifi = false;
     let scanning = false;
+    // nmcli calls take real time; the page can be closed mid-flight, and
+    // touching its widgets after that is a use-after-destroy.
+    let destroyed = false;
     const clearHolder = (h) => {
         let child = h.get_first_child();
         while (child) {
@@ -88,11 +91,12 @@ function build(ctx) {
     };
 
     const scanWifi = async (rescan) => {
-        if (scanning || !haveWifi) return;
+        if (scanning || !haveWifi || destroyed) return;
         scanning = true;
         const res = await runCmd(['nmcli', '-t', '-f', 'IN-USE,SSID,SIGNAL,SECURITY',
             'dev', 'wifi', 'list', '--rescan', rescan ? 'yes' : 'auto']);
         scanning = false;
+        if (destroyed) return;
         clearHolder(wifiHolder);
         // The Rescan control must survive a failed scan, or a transient nmcli
         // error leaves the page with no way to retry.
@@ -149,10 +153,11 @@ function build(ctx) {
     // actionable than anything we could write ("secrets were required, but not
     // provided" tells the user exactly what to fix).
     const vpnAct = async (argv, failLabel) => {
-        if (vpnBusy) return;
+        if (vpnBusy || destroyed) return;
         vpnBusy = true;
         const res = await runCmd(argv);
         vpnBusy = false;
+        if (destroyed) return;
         if (!res.ok) {
             const why = (res.stderr || res.stdout).trim().split('\n').filter(Boolean).pop() || 'unknown error';
             ctx.oops(`${failLabel}: ${why}`);
@@ -186,9 +191,23 @@ function build(ctx) {
     // rows every 10 seconds: that would destroy a button out from under the
     // cursor mid-click. Rebuild only when something actually changed.
     let vpnSig = null;
+    let vpnRefreshing = false;
 
     const refreshVpn = async () => {
+        // The poll and a just-finished connect/disconnect can both land here;
+        // two concurrent passes would append the group twice.
+        if (vpnRefreshing || destroyed) return;
+        vpnRefreshing = true;
+        try {
+            await renderVpn();
+        } finally {
+            vpnRefreshing = false;
+        }
+    };
+
+    const renderVpn = async () => {
         const res = await runCmd(['nmcli', '-t', '-f', 'NAME,TYPE,DEVICE,STATE', 'connection', 'show']);
+        if (destroyed) return;
         if (!res.ok) {
             // NM unreachable — the status block above already says so.
             vpnSig = null;
@@ -223,10 +242,11 @@ function build(ctx) {
 
     let refreshing = false;
     const refresh = async () => {
-        if (refreshing) return;
+        if (refreshing || destroyed) return;
         refreshing = true;
         const res = await runCmd(['nmcli', '-t', '-f', 'DEVICE,TYPE,STATE,CONNECTION', 'device']);
         refreshing = false;
+        if (destroyed) return;
         let child = statusHolder.get_first_child();
         while (child) {
             const next = child.get_next_sibling();
@@ -267,7 +287,10 @@ function build(ctx) {
         if (widget.get_mapped()) refresh();
         return GLib.SOURCE_CONTINUE;
     });
-    widget.connect('destroy', () => GLib.source_remove(poll));
+    widget.connect('destroy', () => {
+        destroyed = true;
+        GLib.source_remove(poll);
+    });
 
     return widget;
 }

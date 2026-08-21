@@ -95,7 +95,11 @@ function build(ctx) {
     widget.connect('destroy', () => GLib.source_remove(timer));
 
     (async () => {
-        const res = await runCmd(['timedatectl', 'show', '--property=Timezone,NTP,NTPSynchronized']);
+        // One `-p` PER property: systemd does not accept a comma-separated list
+        // in a single --property=, it just prints nothing and exits 0 — which
+        // is why this row used to read "unknown" on every machine.
+        const res = await runCmd(['timedatectl', 'show',
+            '-p', 'Timezone', '-p', 'NTP', '-p', 'NTPSynchronized']);
         if (res.ok) {
             const tz = (res.stdout.match(/Timezone=(.+)/) || [])[1] || 'unknown';
             const ntp = /NTP=yes/.test(res.stdout);

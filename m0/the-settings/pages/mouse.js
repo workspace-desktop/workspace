@@ -61,6 +61,20 @@ function build(ctx) {
     // Every control re-reads and re-renders from this, so a failed write can
     // put the UI back where the file actually is.
     let cfg = inputConfig();
+    // Deferred rebuilds must not outlive the page: an idle that fires after the
+    // window closed would touch destroyed widgets.
+    let destroyed = false;
+    let pendingRebuild = 0;
+    const rebuildSoon = () => {
+        if (destroyed || pendingRebuild) return;
+        pendingRebuild = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            pendingRebuild = 0;
+            if (destroyed) return GLib.SOURCE_REMOVE;
+            cfg = inputConfig();
+            rebuild();
+            return GLib.SOURCE_REMOVE;
+        });
+    };
     const valueOf = (cls, key) => (cfg[cls][key] !== undefined ? cfg[cls][key] : LIBINPUT_DEFAULTS[cls][key]);
 
     const set = (cls, key, value) => {
@@ -72,11 +86,7 @@ function build(ctx) {
         // Snap the controls back to what the file really says, but NOT from
         // inside this widget's own signal handler: rebuild() destroys the
         // switch we were called from.
-        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-            cfg = inputConfig();
-            rebuild();
-            return GLib.SOURCE_REMOVE;
-        });
+        rebuildSoon();
         return false;
     };
 
@@ -140,11 +150,7 @@ function build(ctx) {
                     }
                     // Deferred for the same reason as `set`: rebuild()
                     // destroys the button we're being called from.
-                    GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-                        cfg = inputConfig();
-                        rebuild();
-                        return GLib.SOURCE_REMOVE;
-                    });
+                    rebuildSoon();
                 }),
         ]));
 
@@ -152,6 +158,11 @@ function build(ctx) {
     }
 
     rebuild();
+    widget.connect('destroy', () => {
+        destroyed = true;
+        if (pendingRebuild) GLib.source_remove(pendingRebuild);
+        pendingRebuild = 0;
+    });
     return widget;
 }
 

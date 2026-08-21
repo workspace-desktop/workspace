@@ -204,7 +204,10 @@ export function plannedBadge(text = 'Planned') {
     return l;
 }
 
-// A full placeholder section: honest about what's coming, styled, not sad.
+// A full "this isn't available here" section: styled, not sad. Used for STATES
+// — no battery, no Bluetooth adapter, no notification service — so it carries
+// no "Planned" badge. Nothing is coming; the hardware or service simply isn't
+// there. (`plannedRow` is the one that badges a roadmap item.)
 export function placeholder(iconName, title, body) {
     const box = new Gtk.Box({
         orientation: Gtk.Orientation.VERTICAL,
@@ -223,9 +226,6 @@ export function placeholder(iconName, title, body) {
     const b = new Gtk.Label({ label: body, wrap: true, justify: Gtk.Justification.CENTER, max_width_chars: 54 });
     b.add_css_class('dim-label');
     box.append(b);
-    box.append(plannedBadge());
-    const badge = box.get_last_child();
-    badge.halign = Gtk.Align.CENTER;
     return box;
 }
 

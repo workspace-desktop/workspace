@@ -62,6 +62,7 @@ function build(ctx) {
     let switching = false;     // suppress the switch's own notify during sync
     let scanned = [];          // MACs seen by the last scan
     let lastSig = null;        // what the visible rows were rendered from
+    let destroyed = false;     // the page went away while a command was in flight
 
     const setBusy = (on, label) => {
         busy = on;
@@ -77,6 +78,7 @@ function build(ctx) {
         if (busy) return;
         setBusy(true, busyLabel);
         const res = await runCmd(argv);
+        if (destroyed) return;
         setBusy(false, null);
         lastSig = null; // we just changed the world: re-render unconditionally
         if (!res.ok) {
@@ -99,7 +101,9 @@ function build(ctx) {
         setBusy(true, `Scanning for ${SCAN_SECONDS} seconds…`);
         // Non-interactive scan: bluetoothctl exits when the timeout expires.
         await runCmd(['bluetoothctl', '--timeout', String(SCAN_SECONDS), 'scan', 'on']);
-        scanned = (await listDevices(null)).map((d) => d.mac);
+        const seen = await listDevices(null);
+        if (destroyed) return;
+        scanned = seen.map((d) => d.mac);
         setBusy(false, null);
         await refresh();
     });
@@ -116,6 +120,7 @@ function build(ctx) {
         // only lives for that process.
         const paired = await runCmd(
             ['bluetoothctl', '--agent', 'NoInputNoOutput', '--timeout', '30', 'pair', dev.mac]);
+        if (destroyed) return;
         lastSig = null;
         if (!paired.ok) {
             setBusy(false, null);
@@ -127,6 +132,7 @@ function build(ctx) {
         setBusy(true, `Connecting to ${dev.name}…`);
         await runCmd(['bluetoothctl', 'trust', dev.mac]);
         const connected = await runCmd(['bluetoothctl', 'connect', dev.mac]);
+        if (destroyed) return;
         setBusy(false, null);
         if (!connected.ok) {
             const why = (connected.stderr || connected.stdout).trim().split('\n').filter(Boolean).pop() || 'unknown error';
@@ -155,10 +161,13 @@ function build(ctx) {
 
     let refreshing = false;
     const refresh = async () => {
-        if (refreshing) return;
+        if (refreshing || destroyed) return;
         refreshing = true;
         try {
             const show = await runCmd(['bluetoothctl', 'show']);
+            // bluetoothctl takes real time; the page can be gone by now, and
+            // touching its widgets after that is a use-after-destroy.
+            if (destroyed) return;
             haveAdapter = show.ok && show.stdout.includes('Controller');
 
             // Read EVERYTHING first, then decide whether to redraw. The poll
@@ -237,7 +246,10 @@ function build(ctx) {
         if (widget.get_mapped() && !busy) refresh();
         return GLib.SOURCE_CONTINUE;
     });
-    widget.connect('destroy', () => GLib.source_remove(poll));
+    widget.connect('destroy', () => {
+        destroyed = true;
+        GLib.source_remove(poll);
+    });
 
     return widget;
 }

@@ -40,9 +40,12 @@ function connectPpd(done) {
         const [name, path] = PPD_BUSES[i];
         Gio.DBusProxy.new_for_bus(
             Gio.BusType.SYSTEM,
-            // DO_NOT_AUTO_START: the fallback attempt must fail fast on a box
-            // where only the other name exists, not try to activate a service.
-            Gio.DBusProxyFlags.DO_NOT_AUTO_START, null,
+            // Auto-start deliberately ALLOWED: power-profiles-daemon is usually
+            // D-Bus-activated, so refusing to start it would report "not
+            // installed" on a machine where it is merely idle. A name that
+            // isn't there at all fails fast with ServiceUnknown and we fall
+            // through to the next candidate.
+            Gio.DBusProxyFlags.NONE, null,
             name, path, name, null,
             (_s, res) => {
                 let proxy = null;
@@ -122,12 +125,19 @@ function build(ctx) {
     const note = dim('Reading power status…');
     holder.append(note);
 
+    // Both proxies resolve asynchronously and can land after the page is gone;
+    // building UI into a destroyed page (and leaving a property-changed handler
+    // behind on a system-bus proxy) is a leak with visible side effects.
+    let destroyed = false;
+    widget.connect('destroy', () => { destroyed = true; });
+
     Gio.DBusProxy.new_for_bus(
         Gio.BusType.SYSTEM, Gio.DBusProxyFlags.NONE, null,
         'org.freedesktop.UPower',
         '/org/freedesktop/UPower/devices/DisplayDevice',
         'org.freedesktop.UPower.Device', null,
         (_s, res) => {
+            if (destroyed) return;
             try {
                 const proxy = Gio.DBusProxy.new_for_bus_finish(res);
                 const get = (name) => {
@@ -164,6 +174,7 @@ function build(ctx) {
             }
 
             connectPpd((ppd, busName) => {
+                if (destroyed) return;
                 if (ppd) {
                     powerProfiles(ppd, busName, holder, widget, (msg) => ctx.oops(msg));
                 } else {
