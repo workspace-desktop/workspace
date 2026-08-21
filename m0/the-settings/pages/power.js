@@ -63,7 +63,7 @@ function connectPpd(done) {
 // The profile group: one radio per profile the daemon actually offers, kept in
 // sync with the daemon (the battery-saver applet or a lid event can change it
 // behind our back).
-function powerProfiles(proxy, busName, holder, widget, onError) {
+function powerProfiles(proxy, busName, holder, onTeardown, onError) {
     const read = (name) => {
         const v = proxy.get_cached_property(name);
         return v ? v.deep_unpack() : null;
@@ -89,8 +89,14 @@ function powerProfiles(proxy, busName, holder, widget, onError) {
                 new GLib.Variant('(ssv)', [busName, 'ActiveProfile', new GLib.Variant('s', id)]),
                 null, Gio.DBusCallFlags.NONE, 5000, null,
                 (bus, res) => {
-                    try { bus.call_finish(res); } catch (e) {
+                    try {
+                        bus.call_finish(res);
+                    } catch (e) {
                         onError(`Could not switch to ${PROFILE_LABELS[id] || id}: ${e.message}`);
+                        // A refused Set need not emit g-properties-changed, so
+                        // nothing else would put the radio back — and it would
+                        // sit there claiming a profile the daemon never entered.
+                        sync();
                     }
                 });
         });
@@ -111,7 +117,7 @@ function powerProfiles(proxy, busName, holder, widget, onError) {
     };
     sync();
     const sig = proxy.connect('g-properties-changed', sync);
-    widget.connect('destroy', () => proxy.disconnect(sig));
+    onTeardown(() => proxy.disconnect(sig));
 
     holder.append(group('Power Mode', rows));
     holder.append(degraded);
@@ -129,7 +135,7 @@ function build(ctx) {
     // building UI into a destroyed page (and leaving a property-changed handler
     // behind on a system-bus proxy) is a leak with visible side effects.
     let destroyed = false;
-    widget.connect('destroy', () => { destroyed = true; });
+    ctx.onTeardown(() => { destroyed = true; });
 
     Gio.DBusProxy.new_for_bus(
         Gio.BusType.SYSTEM, Gio.DBusProxyFlags.NONE, null,
@@ -165,7 +171,7 @@ function build(ctx) {
                     sync();
                     // Track charge/discharge live for the page's lifetime.
                     const sig = proxy.connect('g-properties-changed', sync);
-                    widget.connect('destroy', () => proxy.disconnect(sig));
+                    ctx.onTeardown(() => proxy.disconnect(sig));
                 }
             } catch (e) {
                 note.set_label('');
@@ -176,7 +182,7 @@ function build(ctx) {
             connectPpd((ppd, busName) => {
                 if (destroyed) return;
                 if (ppd) {
-                    powerProfiles(ppd, busName, holder, widget, (msg) => ctx.oops(msg));
+                    powerProfiles(ppd, busName, holder, ctx.onTeardown, (msg) => ctx.oops(msg));
                 } else {
                     holder.append(group('Power Mode', [
                         row('Power mode', 'power-profiles-daemon is not running on this system',

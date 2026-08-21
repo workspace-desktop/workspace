@@ -208,6 +208,7 @@ every call, something GNOME's in-process model cannot do at all.
 | `prop Features` | `as` (read) | optional features this build supports |
 | `GetSnapshot` | `() → (a{sv})` | one-shot full state for late joiners |
 | `ReloadInput` | `() → ()` | re-read `config.json`'s `input` section and apply it to the pointing devices + key repeat. **Privileged.** No payload — the file is the single source of truth |
+| `GetInputState` | `() → (s)` | JSON: the pointer/keyboard settings the hardware is actually using, read back off libinput. Unprivileged (it reveals only the caller's own preferences) |
 | `signal Ready` | `()` | Core is up; safe to register & draw |
 
 ### 7.2 `org.theshell.Registry1`

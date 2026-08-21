@@ -305,21 +305,30 @@ export function replaceConfig(doc) {
     }
 }
 
-// Shallow top-level merge, atomic write. Returns false (without writing) when
-// the existing file is corrupt — never clobber the user's config — or when
-// ANOTHER writer (the bar's in-place editor, a second settings instance) got
-// in between our read and write: the mtime is captured before reading and
-// checked just before writing, shrinking the read-modify-write race from
-// "whole edit" to microseconds. On a detected race nothing is written; the
-// caller reports and the user simply retries against fresh state.
-export function writeConfigPatch(patch) {
+// Read-modify-write config.json under a race guard, atomically. `mutate` is
+// handed the parsed document and edits it in place; returning false from it
+// aborts without writing.
+//
+// Returns false (without writing) when the existing file is corrupt — never
+// clobber the user's config — or when ANOTHER writer (the bar's in-place
+// editor, a second settings instance) got in between our read and write: the
+// mtime is captured before reading and checked just before writing. On a
+// detected race nothing is written; the caller reports and the user retries
+// against fresh state.
+//
+// EVERY caller that needs "read some of the config, then write it back" must go
+// through here rather than reading first and calling a write helper afterwards.
+// A read taken outside this window is unguarded, and the merge would silently
+// drop whatever landed in between — which for a whole-subtree write like
+// `bars` or `input` means losing an unrelated edit entirely.
+export function mutateConfig(mutate) {
     try {
         const before = configMtime();
         const existing = GLib.file_test(CONFIG_TARGET, GLib.FileTest.EXISTS)
             ? readConfig()
             : defaultConfig();
         if (existing === 'corrupt') return false;
-        Object.assign(existing, patch);
+        if (mutate(existing) === false) return false;
         if (configMtime() !== before) {
             log('the-settings: config.json changed under us; not overwriting — retry');
             return false;
@@ -333,35 +342,101 @@ export function writeConfigPatch(patch) {
     }
 }
 
+// Shallow top-level merge. For a patch whose value is a whole subtree built
+// from a PREVIOUS read, use mutateConfig instead — see the note above.
+export function writeConfigPatch(patch) {
+    return mutateConfig((existing) => {
+        Object.assign(existing, patch);
+    });
+}
+
 // --- input settings (config.json `input`) -----------------------------------------------
 
-// The `input` section, always a well-formed object with its two device classes
-// present, so callers can read `inputConfig().touchpad.tapToClick` without
-// guarding every level. A corrupt file reads as empty (the caller's write will
-// refuse anyway).
-export function inputConfig() {
-    const cfg = readConfig();
-    const input = (cfg !== 'corrupt' && cfg.input && typeof cfg.input === 'object') ? cfg.input : {};
-    const cls = (name) => (input[name] && typeof input[name] === 'object' ? { ...input[name] } : {});
+// Normalize a raw `input` value into the three device classes, so callers can
+// read `.touchpad.tapToClick` without guarding every level.
+function normalizeInput(raw) {
+    const input = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
+    const cls = (name) => (input[name] && typeof input[name] === 'object' && !Array.isArray(input[name])
+        ? { ...input[name] } : {});
     return { mouse: cls('mouse'), touchpad: cls('touchpad'), keyboard: cls('keyboard') };
 }
 
-// Merge one key into one device class of the `input` section and tell the Core.
-// writeConfigPatch is a SHALLOW top-level merge, so we re-read and rebuild the
-// whole `input` object rather than handing it a partial one — otherwise setting
-// the mouse speed would delete every touchpad setting.
+// The `input` section as it currently stands on disk. A corrupt file reads as
+// empty (the caller's write will refuse anyway).
+export function inputConfig() {
+    const cfg = readConfig();
+    return normalizeInput(cfg === 'corrupt' ? {} : cfg.input);
+}
+
+// Set one key of one device class and tell the Core. The read and the write
+// happen INSIDE mutateConfig's race guard: `input` is written as a whole
+// subtree, so a stale read would drop a setting another page (or another
+// settings window) saved a moment earlier.
 export function setInputOption(cls, key, value) {
-    const input = inputConfig();
-    input[cls] = { ...input[cls], [key]: value };
-    // Don't persist empty device classes: an unset key means "leave libinput's
-    // own default alone", so `"touchpad": {}` is pure noise in a file people
-    // hand-edit.
+    const ok = mutateConfig((cfg) => {
+        const input = normalizeInput(cfg.input);
+        input[cls] = { ...input[cls], [key]: value };
+        cfg.input = pruneInput(input);
+    });
+    if (ok) reloadInput();
+    return ok;
+}
+
+// Forget every key of the named device classes, keeping the others ("Reset to
+// hardware defaults", which must not touch key repeat). The Core reads an
+// absent key as "restore this device's own default", so removing the keys is
+// what actually resets the hardware.
+export function clearInputOptions(classes) {
+    const ok = mutateConfig((cfg) => {
+        const input = normalizeInput(cfg.input);
+        for (const cls of classes) input[cls] = {};
+        cfg.input = pruneInput(input);
+    });
+    if (ok) reloadInput();
+    return ok;
+}
+
+// Don't persist empty device classes: an unset key means "this device's own
+// default", so `"touchpad": {}` is pure noise in a file people hand-edit.
+function pruneInput(input) {
     for (const name of Object.keys(input)) {
         if (!Object.keys(input[name]).length) delete input[name];
     }
-    if (!writeConfigPatch({ input })) return false;
-    reloadInput();
-    return true;
+    return Object.keys(input).length ? input : undefined;
+}
+
+// The settings the hardware is ACTUALLY using, straight from the compositor —
+// which reads them back off libinput, so they reflect each device's real
+// defaults rather than a guess. Resolves null when the Core isn't reachable
+// (a nested dev session, or a Core older than this method).
+export function inputState() {
+    return new Promise((resolve) => {
+        try {
+            Gio.DBus.session.call(
+                'org.theshell.Core', '/org/theshell/Core', 'org.theshell.Core1',
+                'GetInputState', null, new GLib.VariantType('(s)'),
+                Gio.DBusCallFlags.NONE, 2000, null,
+                (bus, res) => {
+                    try {
+                        const [json] = bus.call_finish(res).deep_unpack();
+                        const parsed = JSON.parse(json);
+                        // Resolve null unless BOTH device classes are present in
+                        // the payload: callers read `state.mouse.present`, and a
+                        // partial answer (an older Core, a state published before
+                        // the first device) would fault there instead of falling
+                        // back cleanly.
+                        const usable = parsed && typeof parsed === 'object'
+                            && parsed.mouse && typeof parsed.mouse === 'object'
+                            && parsed.touchpad && typeof parsed.touchpad === 'object';
+                        resolve(usable ? parsed : null);
+                    } catch (e) {
+                        resolve(null);
+                    }
+                });
+        } catch (e) {
+            resolve(null);
+        }
+    });
 }
 
 // Ask the compositor to re-read and re-apply the input section. Fire-and-forget:

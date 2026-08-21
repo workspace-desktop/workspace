@@ -277,12 +277,18 @@ drag is felt immediately, with no restart.
 }
 ```
 
-**An absent key means "don't touch it".** This is the rule that matters: libinput's
-per-device defaults are good and they *differ per device* (tap-to-click ships on for
-some touchpads and off for others), so the Core only calls a setter for a key that is
-actually present in the file. A user who never opens the settings app gets exactly the
-hardware behaviour they had before. "Reset to hardware defaults" on the Mouse &
-Touchpad page removes the keys rather than writing "neutral" values.
+**An absent key means "this device's own default".** This is the rule that matters:
+libinput's per-device defaults are good and they *differ per device* (tap-to-click
+ships on for some touchpads and off for others). The Core enforces it **actively** —
+for an absent key it writes libinput's default value for that specific device, rather
+than skipping the setter. Writing a device its own default is a no-op, so a user who
+never opens the settings app still gets exactly the hardware behaviour they had; but
+after "Reset to hardware defaults" removes the keys, the *live* devices go back to
+their defaults too, instead of keeping the last values until they're replugged.
+
+Because those defaults are per-device, the settings app doesn't guess at them: it asks
+the compositor (`Core1.GetInputState`) what the hardware is currently doing and draws
+its controls from that.
 
 `input.keyboard` is the exception: it has real defaults (200 / 25), because those are
 the values the Core has always passed to the seat.
@@ -292,8 +298,13 @@ another. Per-device tuning needs a stable device identity in the UI and isn't he
 The `mouse` block applies to any non-touchpad pointing device; touchpads are the ones
 libinput reports a nonzero tap-finger count for.
 
-Unparseable values, an unparseable file, or a missing file all fall back to "touch
-nothing" — input tuning must never be able to lock the user out of their session.
+A **missing** file means "nothing is customized" and is applied normally. An
+**unreadable or unparseable** file — or a malformed `input` section, including one with
+a misspelled key — is a different thing: the Core cannot tell what you wanted, so it
+changes nothing at all and logs a warning. That distinction matters because a reload
+can race a half-written file, and "I don't know" must never be treated as "reset
+everything". Input tuning must not be able to lock the user out of their session.
+
 The nested winit backend has no libinput devices of its own, so only `keyboard`
 applies there.
 

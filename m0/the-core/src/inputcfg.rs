@@ -3,14 +3,19 @@
 //! The settings app writes the section; the Core applies it to every libinput
 //! device it owns (TTY backend) and to the seat's keyboard repeat info (both
 //! backends). `Core1.ReloadInput` re-reads the file and re-applies, so the
-//! sliders in Mouse & Touchpad move the real pointer while you drag them.
+//! sliders in Mouse & Touchpad move the real pointer while you drag them, and
+//! `Core1.GetInputState` reports back what the hardware is ACTUALLY doing so
+//! the settings app never has to guess.
 //!
-//! **Every field is optional and unset means "don't touch it".** libinput's own
-//! per-device defaults are good, and they differ per device (tap-to-click is on
-//! for some touchpads, off for others). A shell that stamped its own defaults
-//! over all of them would silently change hardware behaviour for users who never
-//! opened the settings app, so the Core only ever calls a setter for a key that
-//! is actually present in the file.
+//! **An absent key means "this device's own default"** — and the Core enforces
+//! that actively, by writing libinput's per-device default value rather than by
+//! skipping the setter. The difference matters exactly once, and it is the case
+//! that made this design necessary: after "Reset to hardware defaults" removes
+//! the keys, merely skipping would leave the *old* speed and tap settings live
+//! on the hardware until the device was replugged.
+//!
+//! Setting a device to its own default is a no-op, so a user who never opens
+//! the settings app still gets untouched hardware behaviour.
 //!
 //! ```jsonc
 //! "input": {
@@ -24,13 +29,13 @@
 //! ```
 
 use serde::Deserialize;
-use smithay::reexports::input::{self, AccelProfile, ScrollMethod};
+use smithay::reexports::input::{self, AccelProfile, DeviceCapability, ScrollMethod};
 
 /// Tuning for one CLASS of pointing device (all mice, or all touchpads). Not
 /// per-device: per-device identity needs a stable device key in the UI, which is
-/// a later step. Fields absent from the file stay `None` = leave libinput alone.
+/// a later step. A field absent from the file is `None` = this device's default.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeviceCfg {
     /// libinput's normalized pointer speed, -1.0 (slowest) .. 1.0 (fastest).
     pub speed: Option<f64>,
@@ -54,7 +59,7 @@ pub struct DeviceCfg {
 /// the Core has always passed 200/25 to `add_keyboard` — keeping those as the
 /// fallback means an absent section reproduces today's behaviour exactly.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct KeyboardCfg {
     /// Milliseconds held before a key starts repeating.
     pub repeat_delay: i32,
@@ -90,7 +95,7 @@ impl KeyboardCfg {
 
 /// The whole `input` section.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct InputCfg {
     pub mouse: DeviceCfg,
     pub touchpad: DeviceCfg,
@@ -108,144 +113,300 @@ fn config_path() -> String {
     })
 }
 
-/// Read the `input` section. Any failure — missing file, corrupt JSON, wrong
-/// types — yields defaults, which mean "leave every device alone". Input
-/// tuning must never be able to break the session's input.
-pub fn read() -> InputCfg {
+/// Read the `input` section.
+///
+/// `None` means **the file did not yield a usable answer** — it was missing,
+/// unreadable, not JSON, or its `input` section was malformed — and the ONLY
+/// safe response to that is to change nothing at all. This distinction is the
+/// whole point of the return type: a config that is momentarily half-written
+/// (another writer mid-rename) must not be able to yank the user's key repeat
+/// back to the default, which is exactly what happens if a parse failure is
+/// quietly reported as `InputCfg::default()`.
+///
+/// `Some(cfg)` with an absent `input` section is a different, deliberate
+/// answer: "no customizations" — reset every device to its own default and put
+/// key repeat back to the Core's 200/25.
+pub fn read() -> Option<InputCfg> {
     read_from(&config_path())
 }
 
 /// [`read`] against an explicit file (the seam the tests use).
-pub fn read_from(path: &str) -> InputCfg {
-    let parsed = (|| {
-        let text = std::fs::read_to_string(path).ok()?;
-        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-        serde_json::from_value::<InputCfg>(v.get("input")?.clone()).ok()
-    })();
-    let mut cfg = parsed.unwrap_or_default();
-    cfg.keyboard = cfg.keyboard.sanitized();
-    cfg
+pub fn read_from(path: &str) -> Option<InputCfg> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // No config at all is a legitimate, complete answer: nothing is
+            // customized. (A first boot, or a user who never opened Settings.)
+            return Some(InputCfg::default());
+        }
+        Err(e) => {
+            tracing::warn!(path, error = %e, "input: config unreadable; leaving input untouched");
+            return None;
+        }
+    };
+    let v: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(path, error = %e, "input: config is not valid JSON; leaving input untouched");
+            return None;
+        }
+    };
+    let Some(section) = v.get("input") else {
+        return Some(InputCfg::default());
+    };
+    match serde_json::from_value::<InputCfg>(section.clone()) {
+        Ok(mut cfg) => {
+            cfg.keyboard = cfg.keyboard.sanitized();
+            Some(cfg)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "input: the `input` section is malformed; leaving input untouched");
+            None
+        }
+    }
 }
 
-/// Is this device a touchpad? libinput reports a nonzero tap finger count only
-/// for touch-capable pads, which is the same heuristic Anvil and the other
-/// Smithay compositors use — the `Touch` capability would also catch
-/// touchscreens, which want none of these settings.
+/// Is this device a touchpad?
+///
+/// A nonzero tap-finger count is the usual tell, but it only identifies pads
+/// whose TAPPING is configurable — a pad that reports zero would otherwise be
+/// treated as a mouse and get the wrong settings entirely. Gesture capability
+/// catches the rest: touchpads report it, mice don't. Requiring Pointer as well
+/// keeps touchscreens (Touch + Gesture, no Pointer) out.
 fn is_touchpad(device: &input::Device) -> bool {
     device.config_tap_finger_count() > 0
+        || (device.has_capability(DeviceCapability::Pointer)
+            && device.has_capability(DeviceCapability::Gesture))
 }
 
 /// Apply the matching device class's settings to one libinput device.
 ///
 /// Every setter is guarded by libinput's own availability check where one
-/// exists, and failures are logged at debug, never propagated: a mouse that
+/// exists, and failures are dropped rather than propagated: a mouse that
 /// doesn't support middle-button emulation is not an error, it's a mouse.
 pub fn apply_to_device(device: &mut input::Device, cfg: &InputCfg) {
     let touchpad = is_touchpad(device);
     let d = if touchpad { &cfg.touchpad } else { &cfg.mouse };
 
-    if let Some(speed) = d.speed {
-        if device.config_accel_is_available() {
-            let _ = device.config_accel_set_speed(speed.clamp(-1.0, 1.0));
+    if device.config_accel_is_available() {
+        // `unwrap_or(default)` — NOT `if let Some` — is what makes an unset key
+        // actively restore the device's default instead of leaving the last
+        // value we wrote in place. Same shape for every setting below.
+        let speed = d.speed.unwrap_or_else(|| device.config_accel_default_speed());
+        let _ = device.config_accel_set_speed(speed.clamp(-1.0, 1.0));
+
+        let profile = match d.accel {
+            Some(true) => Some(AccelProfile::Adaptive),
+            Some(false) => Some(AccelProfile::Flat),
+            None => device.config_accel_default_profile(),
+        };
+        // Not every device offers both profiles (some tablets are flat-only).
+        if let Some(profile) = profile.filter(|p| device.config_accel_profiles().contains(p)) {
+            let _ = device.config_accel_set_profile(profile);
         }
     }
-    if let Some(accel) = d.accel {
-        if device.config_accel_is_available() {
-            let profile = if accel {
-                AccelProfile::Adaptive
-            } else {
-                AccelProfile::Flat
-            };
-            // Not every device offers both profiles (some tablets are flat-only).
-            if device.config_accel_profiles().contains(&profile) {
-                let _ = device.config_accel_set_profile(profile);
-            }
-        }
+    if device.config_scroll_has_natural_scroll() {
+        let natural = d
+            .natural_scroll
+            .unwrap_or_else(|| device.config_scroll_default_natural_scroll_enabled());
+        let _ = device.config_scroll_set_natural_scroll_enabled(natural);
     }
-    if let Some(natural) = d.natural_scroll {
-        if device.config_scroll_has_natural_scroll() {
-            let _ = device.config_scroll_set_natural_scroll_enabled(natural);
-        }
+    if device.config_left_handed_is_available() {
+        let left = d.left_handed.unwrap_or_else(|| device.config_left_handed_default());
+        let _ = device.config_left_handed_set(left);
     }
-    if let Some(left) = d.left_handed {
-        if device.config_left_handed_is_available() {
-            let _ = device.config_left_handed_set(left);
-        }
-    }
-    if let Some(middle) = d.middle_emulation {
-        if device.config_middle_emulation_is_available() {
-            let _ = device.config_middle_emulation_set_enabled(middle);
-        }
+    if device.config_middle_emulation_is_available() {
+        let middle = d
+            .middle_emulation
+            .unwrap_or_else(|| device.config_middle_emulation_default_enabled());
+        let _ = device.config_middle_emulation_set_enabled(middle);
     }
 
     if !touchpad {
         return;
     }
-    if let Some(tap) = d.tap_to_click {
+    if device.config_tap_finger_count() > 0 {
+        let tap = d.tap_to_click.unwrap_or_else(|| device.config_tap_default_enabled());
         let _ = device.config_tap_set_enabled(tap);
     }
-    if let Some(two_finger) = d.two_finger_scroll {
-        let want = if two_finger {
-            ScrollMethod::TwoFinger
+    let scroll = match d.two_finger_scroll {
+        Some(true) => Some(ScrollMethod::TwoFinger),
+        Some(false) => Some(ScrollMethod::Edge),
+        None => device.config_scroll_default_method(),
+    };
+    match scroll.filter(|m| device.config_scroll_methods().contains(m)) {
+        Some(method) => {
+            let _ = device.config_scroll_set_method(method);
+        }
+        // Fall back to leaving scrolling alone rather than to a method the pad
+        // doesn't offer: a pad with no edge zone keeps two-finger scrolling
+        // instead of losing scroll entirely.
+        None => tracing::debug!(
+            device = device.name(),
+            "input: touchpad does not support the requested scroll method; left as-is"
+        ),
+    }
+    if device.config_dwt_is_available() {
+        let dwt = d
+            .disable_while_typing
+            .unwrap_or_else(|| device.config_dwt_default_enabled());
+        let _ = device.config_dwt_set_enabled(dwt);
+    }
+}
+
+/// What a device class is ACTUALLY doing right now, read back off the hardware.
+///
+/// The settings app renders its switches from this instead of assuming a
+/// universal default, because there isn't one: tap-to-click ships on for some
+/// touchpads and off for others, and a switch that guesses wrong shows "on"
+/// while the pad is off — so the user's first click writes `false` and nothing
+/// appears to happen.
+#[derive(Debug, Clone, Default, serde::Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceState {
+    /// False when no device of this class is connected; the rest is then unset.
+    pub present: bool,
+    pub speed: Option<f64>,
+    pub accel: Option<bool>,
+    pub natural_scroll: Option<bool>,
+    pub left_handed: Option<bool>,
+    pub middle_emulation: Option<bool>,
+    pub tap_to_click: Option<bool>,
+    pub two_finger_scroll: Option<bool>,
+    pub disable_while_typing: Option<bool>,
+}
+
+/// `Core1.GetInputState` payload.
+#[derive(Debug, Clone, Default, serde::Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct InputState {
+    pub mouse: DeviceState,
+    pub touchpad: DeviceState,
+    pub repeat_delay: i32,
+    pub repeat_rate: i32,
+}
+
+fn state_of(device: &input::Device) -> DeviceState {
+    let touchpad = is_touchpad(device);
+    DeviceState {
+        present: true,
+        speed: device.config_accel_is_available().then(|| device.config_accel_speed()),
+        accel: device
+            .config_accel_profile()
+            .map(|p| p != AccelProfile::Flat),
+        natural_scroll: device
+            .config_scroll_has_natural_scroll()
+            .then(|| device.config_scroll_natural_scroll_enabled()),
+        left_handed: device
+            .config_left_handed_is_available()
+            .then(|| device.config_left_handed()),
+        middle_emulation: device
+            .config_middle_emulation_is_available()
+            .then(|| device.config_middle_emulation_enabled()),
+        tap_to_click: (touchpad && device.config_tap_finger_count() > 0)
+            .then(|| device.config_tap_enabled()),
+        two_finger_scroll: touchpad
+            .then(|| device.config_scroll_method())
+            .flatten()
+            .map(|m| m == ScrollMethod::TwoFinger),
+        disable_while_typing: (touchpad && device.config_dwt_is_available())
+            .then(|| device.config_dwt_enabled()),
+    }
+}
+
+/// Summarize the connected devices: the FIRST device of each class stands for
+/// the class, matching the UI, which tunes classes rather than devices.
+pub fn state_of_devices(devices: &[input::Device], keyboard: KeyboardCfg) -> InputState {
+    let mut state = InputState {
+        repeat_delay: keyboard.repeat_delay,
+        repeat_rate: keyboard.repeat_rate,
+        ..Default::default()
+    };
+    for device in devices {
+        if !device.has_capability(DeviceCapability::Pointer) {
+            continue;
+        }
+        let slot = if is_touchpad(device) {
+            &mut state.touchpad
         } else {
-            ScrollMethod::Edge
+            &mut state.mouse
         };
-        // Fall back to whatever the pad DOES offer rather than leaving scrolling
-        // in a method the user didn't pick: a pad with no edge zone keeps
-        // two-finger scrolling instead of losing scroll entirely.
-        if device.config_scroll_methods().contains(&want) {
-            let _ = device.config_scroll_set_method(want);
-        } else {
-            tracing::debug!(
-                device = device.name(),
-                "input: touchpad does not support the requested scroll method; left as-is"
-            );
+        if !slot.present {
+            *slot = state_of(device);
         }
     }
-    if let Some(dwt) = d.disable_while_typing {
-        if device.config_dwt_is_available() {
-            let _ = device.config_dwt_set_enabled(dwt);
-        }
-    }
+    state
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn absent_section_leaves_everything_untouched() {
-        let cfg: InputCfg = serde_json::from_str("{}").unwrap();
-        assert_eq!(cfg.mouse, DeviceCfg::default());
-        assert!(cfg.mouse.speed.is_none());
-        assert!(cfg.touchpad.tap_to_click.is_none());
-        assert_eq!(cfg.keyboard.repeat_delay, DEFAULT_REPEAT_DELAY);
-        assert_eq!(cfg.keyboard.repeat_rate, DEFAULT_REPEAT_RATE);
+    fn tmp(name: &str, body: &str) -> String {
+        let path = std::env::temp_dir().join(format!(
+            "theshell-input-{name}-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, body).unwrap();
+        path.to_str().unwrap().to_string()
     }
 
     #[test]
-    fn partial_section_only_sets_what_it_names() {
-        let cfg: InputCfg =
-            serde_json::from_str(r#"{"touchpad":{"tapToClick":true}}"#).unwrap();
+    fn absent_section_means_no_customizations_not_unreadable() {
+        let path = tmp("nosection", r#"{"version":1,"bars":[]}"#);
+        let cfg = read_from(&path).expect("a parseable file always yields an answer");
+        assert_eq!(cfg.mouse, DeviceCfg::default());
+        assert!(cfg.mouse.speed.is_none());
+        assert_eq!(cfg.keyboard.repeat_delay, DEFAULT_REPEAT_DELAY);
+        assert_eq!(cfg.keyboard.repeat_rate, DEFAULT_REPEAT_RATE);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_missing_file_is_an_answer_an_unparseable_one_is_not() {
+        // No config yet = "nothing customized", a complete answer.
+        assert_eq!(
+            read_from("/nonexistent/theshell/config.json"),
+            Some(InputCfg::default())
+        );
+        // Garbage = "I don't know", so callers must not touch the hardware.
+        let bad = tmp("garbage", "{ this is not json");
+        assert_eq!(read_from(&bad), None);
+        let _ = std::fs::remove_file(&bad);
+    }
+
+    /// The regression this return type exists for: a malformed section must not
+    /// be reported as "no customizations", or reloading over a half-written
+    /// file would silently reset the user's key repeat.
+    #[test]
+    fn a_malformed_section_touches_nothing() {
+        for body in [
+            r#"{"input":{"mouse":{"speed":"fast"}}}"#,
+            r#"{"input":{"keyboard":{"repeatDelay":"quick"}}}"#,
+            r#"{"input":{"mouse":{"speeed":0.5}}}"#, // typo'd key: don't half-apply
+            r#"{"input":[1,2,3]}"#,
+        ] {
+            let path = tmp("malformed", body);
+            assert_eq!(read_from(&path), None, "{body}");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn partial_section_only_names_what_it_sets() {
+        let path = tmp("partial", r#"{"input":{"touchpad":{"tapToClick":true}}}"#);
+        let cfg = read_from(&path).unwrap();
         assert_eq!(cfg.touchpad.tap_to_click, Some(true));
         assert!(cfg.touchpad.natural_scroll.is_none());
         assert!(cfg.mouse.speed.is_none());
+        let _ = std::fs::remove_file(&path);
     }
 
-    #[test]
-    fn unknown_keys_are_ignored_not_fatal() {
-        let cfg: InputCfg =
-            serde_json::from_str(r#"{"mouse":{"speed":0.5},"gamepad":{"rumble":true}}"#).unwrap();
-        assert_eq!(cfg.mouse.speed, Some(0.5));
-    }
-
-    /// A whole config.json, not just the section: the `input` key has to be
-    /// found under the top level and everything else ignored.
+    /// The exact shape the settings app writes, inside a whole config document.
     #[test]
     fn reads_the_input_section_out_of_a_whole_config() {
-        let path = std::env::temp_dir().join(format!("theshell-input-test-{}.json", std::process::id()));
-        std::fs::write(
-            &path,
+        let path = tmp(
+            "whole",
             r#"{
                  "version": 1,
                  "bars": [{"id":"top"}],
@@ -255,9 +416,8 @@ mod tests {
                    "keyboard": {"repeatDelay": 300, "repeatRate": 40}
                  }
                }"#,
-        )
-        .unwrap();
-        let cfg = read_from(path.to_str().unwrap());
+        );
+        let cfg = read_from(&path).unwrap();
         assert_eq!(cfg.mouse.speed, Some(-0.4));
         assert_eq!(cfg.mouse.accel, Some(false));
         assert!(cfg.mouse.natural_scroll.is_none());
@@ -268,39 +428,13 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A config with no `input` section, an unreadable file, and outright
-    /// garbage must all land on "touch nothing" rather than propagating.
+    /// Unknown TOP-LEVEL keys stay ignorable (the config.json compatibility
+    /// rule); only unknown keys INSIDE `input` are rejected, so a typo can't
+    /// look like it applied.
     #[test]
-    fn missing_or_corrupt_config_touches_nothing() {
-        let dir = std::env::temp_dir();
-        let no_section = dir.join(format!("theshell-input-none-{}.json", std::process::id()));
-        std::fs::write(&no_section, r#"{"version":1,"bars":[]}"#).unwrap();
-        let corrupt = dir.join(format!("theshell-input-bad-{}.json", std::process::id()));
-        std::fs::write(&corrupt, "{ this is not json").unwrap();
-
-        for path in [
-            no_section.to_str().unwrap(),
-            corrupt.to_str().unwrap(),
-            "/nonexistent/theshell/config.json",
-        ] {
-            let cfg = read_from(path);
-            assert_eq!(cfg.mouse, DeviceCfg::default(), "{path}");
-            assert_eq!(cfg.touchpad, DeviceCfg::default(), "{path}");
-            assert_eq!(cfg.keyboard, KeyboardCfg::default(), "{path}");
-        }
-        let _ = std::fs::remove_file(&no_section);
-        let _ = std::fs::remove_file(&corrupt);
-    }
-
-    /// A hand-edited file that names a key with the wrong TYPE must not take
-    /// the whole section down with it... but it also must not be silently
-    /// half-applied: serde rejects the section and we fall back to defaults.
-    #[test]
-    fn wrong_types_fall_back_instead_of_panicking() {
-        let path = std::env::temp_dir().join(format!("theshell-input-type-{}.json", std::process::id()));
-        std::fs::write(&path, r#"{"input":{"mouse":{"speed":"fast"}}}"#).unwrap();
-        let cfg = read_from(path.to_str().unwrap());
-        assert_eq!(cfg.mouse, DeviceCfg::default());
+    fn unknown_top_level_keys_are_still_ignored() {
+        let path = tmp("extra", r#"{"gamepad":{"rumble":true},"input":{"mouse":{"speed":0.5}}}"#);
+        assert_eq!(read_from(&path).unwrap().mouse.speed, Some(0.5));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -320,5 +454,24 @@ mod tests {
         .sanitized();
         assert_eq!(slow.repeat_delay, 2000);
         assert_eq!(slow.repeat_rate, 1);
+    }
+
+    #[test]
+    fn state_serializes_as_the_settings_app_expects() {
+        let state = InputState {
+            mouse: DeviceState {
+                present: true,
+                speed: Some(-0.25),
+                natural_scroll: Some(false),
+                ..Default::default()
+            },
+            repeat_delay: 300,
+            repeat_rate: 40,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(json.contains(r#""naturalScroll":false"#), "{json}");
+        assert!(json.contains(r#""repeatDelay":300"#), "{json}");
+        assert!(json.contains(r#""present":false"#), "touchpad absent: {json}");
     }
 }

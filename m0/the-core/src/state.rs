@@ -548,9 +548,10 @@ impl TheCore {
         // explicit, always-compilable us layout. (Other code assumes a keyboard exists,
         // so we keep one rather than continuing keyboardless.)
         // Key repeat comes from config.json's `input.keyboard` section (Settings ->
-        // Keyboard -> Repeat rate); an absent section yields the Core's historical
+        // Keyboard -> Repeat rate); an absent section — or an unreadable config,
+        // which is all we can do at startup — yields the Core's historical
         // 200 ms / 25 Hz, so nothing changes for a user who never touched it.
-        let repeat = crate::inputcfg::read().keyboard;
+        let repeat = crate::inputcfg::read().unwrap_or_default().keyboard;
         if let Err(e) = seat.add_keyboard(Default::default(), repeat.repeat_delay, repeat.repeat_rate) {
             tracing::warn!(
                 error = ?e,
@@ -639,7 +640,7 @@ impl TheCore {
         // compositor thread; the returned sender lets us request signal emits.
         let (bus_signal_tx, dbus_cmd_tx) = Self::init_shell_bus(event_loop, shared.clone());
 
-        Self {
+        let state = Self {
             start_time,
             display_handle: dh,
             space,
@@ -740,7 +741,14 @@ impl TheCore {
             popups,
             seat,
             udev: None,
-        }
+        };
+        // Publish an input state immediately, so `Core1.GetInputState` never
+        // answers with a bare `{}` a client would have to special-case. With no
+        // libinput devices yet (winit always; TTY until the first DeviceAdded)
+        // this reports both classes absent, plus the repeat info actually in
+        // force — which is a true answer, not a placeholder.
+        state.publish_input_state(repeat);
+        state
     }
 
     /// Spawn the Shell Bus on its own thread and insert its command channel into the
@@ -2433,7 +2441,13 @@ impl TheCore {
     /// one and the rest still apply. Input tuning must never take the session
     /// down with it.
     pub fn apply_input_config(&mut self) {
-        let cfg = crate::inputcfg::read();
+        // No usable answer (unreadable file, half-written JSON, malformed
+        // section) means change NOTHING — not "apply the defaults". A reload
+        // that races another writer must never yank the user's settings back.
+        let Some(cfg) = crate::inputcfg::read() else {
+            tracing::warn!("input: config unusable; leaving the current input settings in place");
+            return;
+        };
         for device in &mut self.input_devices {
             crate::inputcfg::apply_to_device(device, &cfg);
         }
@@ -2441,6 +2455,7 @@ impl TheCore {
             // NOTE the flipped argument order vs add_keyboard: (rate, delay).
             kbd.change_repeat_info(cfg.keyboard.repeat_rate, cfg.keyboard.repeat_delay);
         }
+        self.publish_input_state(cfg.keyboard);
         tracing::info!(
             devices = self.input_devices.len(),
             repeat_delay = cfg.keyboard.repeat_delay,
@@ -2449,10 +2464,20 @@ impl TheCore {
         );
     }
 
+    /// Read the effective settings back off the hardware and publish them for
+    /// `Core1.GetInputState`. The settings app renders its switches from this,
+    /// so it never has to invent a "libinput default" that differs per device.
+    pub fn publish_input_state(&self, keyboard: crate::inputcfg::KeyboardCfg) {
+        let state = crate::inputcfg::state_of_devices(&self.input_devices, keyboard);
+        let json = serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string());
+        self.shared.set_input_state_json(json);
+    }
+
     /// A libinput device appeared (TTY backend): configure it before its first
     /// event and remember it for later reloads.
     pub fn input_device_added(&mut self, mut device: smithay::reexports::input::Device) {
-        crate::inputcfg::apply_to_device(&mut device, &crate::inputcfg::read());
+        let cfg = crate::inputcfg::read().unwrap_or_default();
+        crate::inputcfg::apply_to_device(&mut device, &cfg);
         // Replug of a device we already track (libinput can re-add after a
         // suspend/VT cycle): replace rather than accumulate duplicates.
         if let Some(slot) = self.input_devices.iter_mut().find(|d| **d == device) {
@@ -2460,11 +2485,13 @@ impl TheCore {
         } else {
             self.input_devices.push(device);
         }
+        self.publish_input_state(cfg.keyboard);
     }
 
     /// A libinput device went away: stop holding a reference to it.
     pub fn input_device_removed(&mut self, device: &smithay::reexports::input::Device) {
         self.input_devices.retain(|d| d != device);
+        self.publish_input_state(crate::inputcfg::read().unwrap_or_default().keyboard);
     }
 
     /// Ring the system bell: play the user's alert sound (`shell.alertSound`

@@ -287,7 +287,7 @@ function build(ctx) {
         if (widget.get_mapped()) refresh();
         return GLib.SOURCE_CONTINUE;
     });
-    widget.connect('destroy', () => {
+    ctx.onTeardown(() => {
         destroyed = true;
         GLib.source_remove(poll);
     });

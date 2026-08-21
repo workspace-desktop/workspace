@@ -1,6 +1,11 @@
-// Date & Time — live clock + timezone/NTP status from systemd-timedated, plus
-// the bar clock's 12/24-hour format. Setting the time zone stays read-only:
-// timedated is polkit-gated and the shell has no polkit agent yet (S3).
+// Date & Time — live clock, time zone and NTP over systemd-timedated, plus the
+// bar clock's 12/24-hour format.
+//
+// Setting the time zone and toggling NTP are polkit-gated. That used to be the
+// blocker on this page; it isn't anymore — the-portal registers the session's
+// polkit authentication agent (S3), so the authorization prompt comes up on the
+// shell's own un-spoofable system modal. We just run timedatectl and report
+// what it says; the password never comes near this process.
 //
 // The format control writes `settings.format` onto every clock@theshell
 // placement in config.json (the bar hot-reloads an extension whose settings
@@ -11,9 +16,89 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 
 import {
-    page, group, comboRow, infoRow, dim, runCmd, plannedRow,
-    readConfig, writeConfigPatch,
+    page, group, comboRow, infoRow, dim, runCmd, row,
+    readConfig, mutateConfig,
 } from '../lib/widgets.js';
+
+// A time zone is `Area/Location` (some have a third component, e.g.
+// America/Argentina/Salta; a few are bare, e.g. UTC). Everything we offer comes
+// from timedatectl's own list, but it is still validated before going back to
+// timedatectl — a parse slip must never become an argument we didn't intend.
+const TZ_NAME = /^[A-Za-z][A-Za-z0-9+_-]*(\/[A-Za-z0-9+_-]+){0,2}$/;
+
+// Modal time-zone picker: the full tzdata list, filtered as you type.
+function pickTimezone(parent, current, onPick) {
+    const win = new Gtk.Window({
+        transient_for: parent, modal: true, title: 'Time Zone',
+        default_width: 380, default_height: 480,
+    });
+    const v = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL, spacing: 12,
+        margin_top: 18, margin_bottom: 18, margin_start: 18, margin_end: 18,
+    });
+    const search = new Gtk.SearchEntry({ placeholder_text: 'Search time zones' });
+    v.append(search);
+    const list = new Gtk.ListBox({ selection_mode: Gtk.SelectionMode.SINGLE });
+    list.add_css_class('settings-card');
+    const scroller = new Gtk.ScrolledWindow({ hexpand: true, vexpand: true });
+    scroller.set_child(list);
+    v.append(scroller);
+
+    const btns = new Gtk.Box({ spacing: 8, halign: Gtk.Align.END });
+    const cancel = new Gtk.Button({ label: 'Cancel' });
+    const ok = new Gtk.Button({ label: 'Set', sensitive: false });
+    ok.add_css_class('suggested-action');
+    btns.append(cancel);
+    btns.append(ok);
+    v.append(btns);
+    win.set_child(v);
+
+    let selected = null;
+    list.connect('row-selected', (_l, r) => {
+        selected = r?._tz ?? null;
+        ok.set_sensitive(!!selected);
+    });
+    list.set_filter_func((r) => {
+        const q = search.get_text().trim().toLowerCase();
+        return !q || r._tz.toLowerCase().includes(q);
+    });
+    search.connect('search-changed', () => list.invalidate_filter());
+
+    const submit = () => {
+        const tz = selected;
+        win.destroy();
+        if (tz) onPick(tz);
+    };
+    ok.connect('clicked', submit);
+    list.connect('row-activated', submit);
+    cancel.connect('clicked', () => win.destroy());
+
+    runCmd(['timedatectl', 'list-timezones']).then((res) => {
+        const zones = (res.ok ? res.stdout : '').split('\n')
+            .map((z) => z.trim()).filter((z) => TZ_NAME.test(z));
+        if (!zones.length) {
+            list.append(new Gtk.Label({ label: 'Could not read the time-zone list.', margin_top: 12, margin_bottom: 12 }));
+            return;
+        }
+        for (const tz of zones) {
+            const r = new Gtk.ListBoxRow();
+            r._tz = tz;
+            const l = new Gtk.Label({ label: tz, xalign: 0 });
+            l.add_css_class('settings-row');
+            r.set_child(l);
+            list.append(r);
+            if (tz === current) {
+                list.select_row(r);
+                // Defer: the row has no allocation until the list is laid out.
+                GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                    r.grab_focus();
+                    return GLib.SOURCE_REMOVE;
+                });
+            }
+        }
+    });
+    win.present();
+}
 
 const CLOCK_UUID = 'clock@theshell';
 // Where the clock extension keeps the popover's per-widget overrides.
@@ -78,10 +163,38 @@ function currentFormat(config) {
 function build(ctx) {
     const { widget, box } = page('Date & Time');
 
+    // timedatectl can block for a while on the polkit prompt; the page may be
+    // gone by the time it returns.
+    let destroyed = false;
+
     const clockRow = infoRow('Current time', '…');
     const dateRow = infoRow('Date', '…');
-    const tzRow = infoRow('Time zone', '…');
-    const ntpRow = infoRow('Automatic time (NTP)', '…');
+
+    // The time zone and NTP rows carry BOTH the current value and the control
+    // that changes it — one row per fact, rather than a read-only row up top
+    // and a second row further down repeating its name.
+    const tzValue = new Gtk.Label({ label: '…', xalign: 1 });
+    tzValue.add_css_class('dim-label');
+    const tzBtn = new Gtk.Button({ label: 'Change…' });
+    const tzControls = new Gtk.Box({ spacing: 10 });
+    tzControls.append(tzValue);
+    tzControls.append(tzBtn);
+    const tzRow = row('Time zone', 'Changing it asks for authorization on the shell’s secure prompt', tzControls);
+
+    const ntpValue = new Gtk.Label({ label: '…', xalign: 1 });
+    ntpValue.add_css_class('dim-label');
+    const ntpSwitch = new Gtk.Switch({ valign: Gtk.Align.CENTER });
+    const ntpControls = new Gtk.Box({ spacing: 10 });
+    ntpControls.append(ntpValue);
+    ntpControls.append(ntpSwitch);
+    ntpSwitch.connect('notify::active', () => {
+        if (ntpSyncing) return;
+        const on = ntpSwitch.get_active();
+        runPrivileged(['timedatectl', 'set-ntp', on ? 'true' : 'false'],
+            on ? 'Could not turn automatic time on' : 'Could not turn automatic time off');
+    });
+    const ntpRow = row('Automatic time', 'Keep the clock synchronized over the network (NTP)', ntpControls);
+
     box.append(group(null, [clockRow, dateRow, tzRow, ntpRow]));
 
     const tick = () => {
@@ -92,25 +205,33 @@ function build(ctx) {
     };
     tick();
     const timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, tick);
-    widget.connect('destroy', () => GLib.source_remove(timer));
+    ctx.onTeardown(() => GLib.source_remove(timer));
 
-    (async () => {
+    let currentTz = null;
+    let ntpSyncing = false;
+
+    const readTimedate = async () => {
         // One `-p` PER property: systemd does not accept a comma-separated list
         // in a single --property=, it just prints nothing and exits 0 — which
         // is why this row used to read "unknown" on every machine.
         const res = await runCmd(['timedatectl', 'show',
             '-p', 'Timezone', '-p', 'NTP', '-p', 'NTPSynchronized']);
+        if (destroyed) return;
         if (res.ok) {
-            const tz = (res.stdout.match(/Timezone=(.+)/) || [])[1] || 'unknown';
+            const tz = ((res.stdout.match(/Timezone=(.+)/) || [])[1] || '').trim();
             const ntp = /NTP=yes/.test(res.stdout);
             const sync = /NTPSynchronized=yes/.test(res.stdout);
-            tzRow._value.set_label(tz.trim());
-            ntpRow._value.set_label(ntp ? (sync ? 'On, synchronized' : 'On, not synchronized') : 'Off');
+            currentTz = TZ_NAME.test(tz) ? tz : null;
+            tzValue.set_label(currentTz || 'unknown');
+            ntpValue.set_label(ntp ? (sync ? 'synchronized' : 'not synchronized') : 'off');
+            ntpSyncing = true;
+            ntpSwitch.set_active(ntp);
+            ntpSyncing = false;
         } else {
-            tzRow._value.set_label(GLib.DateTime.new_now_local().get_timezone_abbreviation());
-            ntpRow._value.set_label('unknown');
+            tzValue.set_label(GLib.DateTime.new_now_local().get_timezone_abbreviation());
+            ntpValue.set_label('unknown');
         }
-    })();
+    };
 
     const config = readConfig();
     const targets = config === 'corrupt' ? [] : clockTargets(config);
@@ -122,38 +243,57 @@ function build(ctx) {
         config === 'corrupt' ? 0 : (currentFormat(config) === '12h' ? 1 : 0),
         (idx) => {
             const format = idx === 1 ? '12h' : '24h';
-            const fresh = readConfig();
-            if (fresh === 'corrupt') {
-                ctx.oops('config.json is unparseable — fix or move it aside before changing the clock format.');
+            // The bars array is edited IN PLACE inside the race guard. Reading
+            // it first and writing it back afterwards would silently discard
+            // any bar-editor change that landed in between — the whole
+            // arrangement, not just the clock.
+            const ok = mutateConfig((cfg) => {
+                if (!Array.isArray(cfg.bars)) return false; // no bars to place a clock on
+                for (const { bar, item } of clockTargets(cfg)) {
+                    if (item) item.settings = { ...(item.settings || {}), format };
+                    else {
+                        bar.items = Array.isArray(bar.items) ? bar.items : [];
+                        // An items[] entry is an ADDITIVE per-uuid override, so
+                        // this only sets the format — the clock keeps its
+                        // auto-mounted slot and order.
+                        bar.items.push({ uuid: CLOCK_UUID, settings: { format } });
+                    }
+                }
+                return true;
+            });
+            if (!ok) {
+                ctx.oops('Could not save the clock format — config.json is unwritable, unparseable, or changed under us. Try again.');
                 return;
             }
-            if (!Array.isArray(fresh.bars)) return; // no bars to place a clock on
-            // Clear the popover override BEFORE the write: the write is what
-            // makes the bar hot-reload the clock, and the clock reads its
-            // override file on enable. Clearing after would race the reload.
+            // Only now drop the clock popover's own override, so a failed write
+            // can't cost the user a preference it didn't replace. The bar's file
+            // watcher is debounced, so this lands before the clock re-reads.
             clearClockFormatOverride();
-            for (const { bar, item } of clockTargets(fresh)) {
-                if (item) item.settings = { ...(item.settings || {}), format };
-                else {
-                    bar.items = Array.isArray(bar.items) ? bar.items : [];
-                    // An items[] entry is an ADDITIVE per-uuid override, so this
-                    // only sets the format — the clock keeps its auto-mounted
-                    // slot and order.
-                    bar.items.push({ uuid: CLOCK_UUID, settings: { format } });
-                }
-            }
-            if (!writeConfigPatch({ bars: fresh.bars })) {
-                ctx.oops('Could not save the clock format — config.json is unwritable or changed under us. Try again.');
-            }
         });
     fmtRow._dropdown.set_sensitive(targets.length > 0 && config !== 'corrupt');
     box.append(group('Clock', [fmtRow]));
 
-    const tzBtn = new Gtk.Button({ label: 'Change…' });
-    box.append(group('Coming soon', [
-        plannedRow('Set time zone', 'timedated needs a polkit agent; the shell has none yet (S3)', tzBtn),
-    ]));
-    box.append(dim('Until then: `timedatectl set-timezone <Region/City>` from a terminal.'));
+    // Both of these are polkit-gated: timedatectl blocks until the shell's
+    // system modal resolves the authorization, and we report whatever it says.
+    const runPrivileged = async (argv, failLabel) => {
+        const res = await runCmd(argv);
+        if (destroyed) return false;
+        if (!res.ok) {
+            const why = (res.stderr || res.stdout).trim().split('\n').filter(Boolean).pop()
+                || 'authorization was refused';
+            ctx.oops(`${failLabel}: ${why}`);
+        }
+        await readTimedate();
+        return res.ok;
+    };
+
+    tzBtn.connect('clicked', () => pickTimezone(ctx.getWindow(), currentTz, (tz) => {
+        if (!TZ_NAME.test(tz)) return;
+        runPrivileged(['timedatectl', 'set-timezone', tz], `Could not set the time zone to ${tz}`);
+    }));
+
+    readTimedate();
+    ctx.onTeardown(() => { destroyed = true; });
     return widget;
 }
 
@@ -164,8 +304,8 @@ export default {
     group: 'System',
     keywords: ['time', 'date', 'clock', 'timezone', 'ntp'],
     sections: [
-        { title: "Time zone", keywords: ["timezone", "region"] },
-        { title: "Automatic time", keywords: ["ntp", "sync"] },
+        { title: "Time zone", keywords: ["timezone", "region", "city", "change"] },
+        { title: "Automatic time", keywords: ["ntp", "sync", "network time"] },
         { title: "Clock format", keywords: ["12 hour", "24 hour"] },
     ],
     build,

@@ -4,23 +4,30 @@
 // speed slider moves the real pointer while you drag it.
 //
 // UNSET IS NOT A VALUE. A control the user has never touched leaves its key out
-// of the file entirely, and the Core then leaves libinput's per-device default
-// alone — which is the right behaviour, because those defaults differ per
-// device (tap-to-click ships on for some pads, off for others). So the switches
-// start at the libinput default they'd inherit, and only start writing once the
-// user actually moves one. "Reset to defaults" removes the keys again.
+// of the file entirely, and the Core then puts that device on its OWN libinput
+// default — which differs per device (tap-to-click ships on for some touchpads,
+// off for others). That is also why this page does not invent a default to draw
+// the switches from: it asks the Core, via Core1.GetInputState, what the
+// hardware is actually doing. A switch that guessed wrong would read "on" while
+// the pad was off, so the user's first click would write `false` and nothing
+// would appear to happen.
+//
+// "Reset to hardware defaults" removes the keys, and the Core reads an absent
+// key as "restore this device's default" — so it resets the live devices, not
+// just the file.
 
 import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 
 import {
     page, group, row, dim, switchRow, buttonRow,
-    inputConfig, setInputOption, writeConfigPatch, reloadInput,
+    inputConfig, inputState, setInputOption, clearInputOptions,
 } from '../lib/widgets.js';
 
-// What libinput does when we say nothing — used purely to position the controls
-// before the user's first edit, never written to the file.
-const LIBINPUT_DEFAULTS = {
+// Last-resort values for drawing the controls when the compositor can't be
+// reached at all (a nested dev session). Never written to the file — they only
+// decide which way a switch points before the real answer arrives.
+const FALLBACK = {
     mouse: { speed: 0, accel: true, naturalScroll: false, leftHanded: false, middleEmulation: false },
     touchpad: {
         speed: 0, accel: true, naturalScroll: true, tapToClick: true,
@@ -30,7 +37,7 @@ const LIBINPUT_DEFAULTS = {
 
 // A speed slider bound to one device class. -1 .. 1 is libinput's own
 // normalized range; the tick at 0 is the hardware's neutral speed.
-function speedRow(cls, title, current, onSet) {
+function speedRow(title, current, onCancel, onSet) {
     const scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, -1, 1, 0.05);
     scale.set_size_request(220, -1);
     scale.set_draw_value(false);
@@ -48,52 +55,74 @@ function speedRow(cls, title, current, onSet) {
             return GLib.SOURCE_REMOVE;
         });
     });
-    scale.connect('destroy', () => { if (pending) GLib.source_remove(pending); });
-    const r = row(title, 'Slower ← → faster', scale);
-    r._scale = scale;
-    return r;
+    // The page owns the cancel: a rebuild replaces this scale while its debounce
+    // is still pending, and letting that fire would write a value the user has
+    // already moved past. (Gtk.Widget::destroy can't do this job — in GJS it is
+    // emitted from dispose, which the JS wrapper's own reference postpones.)
+    onCancel(() => { if (pending) GLib.source_remove(pending); pending = 0; });
+    return row(title, 'Slower ← → faster', scale);
 }
 
 function build(ctx) {
     const { widget, box } = page('Mouse & Touchpad',
         'Applies to every mouse (or every touchpad) at once and takes effect immediately.');
 
-    // Every control re-reads and re-renders from this, so a failed write can
-    // put the UI back where the file actually is.
-    let cfg = inputConfig();
-    // Deferred rebuilds must not outlive the page: an idle that fires after the
-    // window closed would touch destroyed widgets.
+    let cfg = inputConfig();   // what the file says the user chose
+    let live = null;           // what the hardware reports (null until it answers)
     let destroyed = false;
+
+    // The file wins where it has an opinion; otherwise show what the device is
+    // really doing; only if the compositor never answered do we fall back to a
+    // guess — and then the page says so rather than pretending.
+    const valueOf = (cls, key) => {
+        if (cfg[cls][key] !== undefined) return cfg[cls][key];
+        const reported = live?.[cls]?.present ? live[cls][key] : undefined;
+        return reported ?? FALLBACK[cls][key];
+    };
+
     let pendingRebuild = 0;
     const rebuildSoon = () => {
         if (destroyed || pendingRebuild) return;
         pendingRebuild = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
             pendingRebuild = 0;
             if (destroyed) return GLib.SOURCE_REMOVE;
-            cfg = inputConfig();
-            rebuild();
+            refresh();
             return GLib.SOURCE_REMOVE;
         });
     };
-    const valueOf = (cls, key) => (cfg[cls][key] !== undefined ? cfg[cls][key] : LIBINPUT_DEFAULTS[cls][key]);
+
+    // Re-read both sources, then redraw. Called after every save so the controls
+    // show what actually took effect, not what we asked for.
+    const refresh = async () => {
+        cfg = inputConfig();
+        const reported = await inputState();
+        if (destroyed) return;
+        if (reported) live = reported;
+        rebuild();
+    };
 
     const set = (cls, key, value) => {
-        if (setInputOption(cls, key, value)) {
-            cfg = inputConfig();
-            return true;
+        if (!setInputOption(cls, key, value)) {
+            ctx.oops('Could not save the pointer settings — config.json is unwritable or changed under us. Try again.');
         }
-        ctx.oops('Could not save the pointer settings — config.json is unwritable or changed under us. Try again.');
-        // Snap the controls back to what the file really says, but NOT from
-        // inside this widget's own signal handler: rebuild() destroys the
-        // switch we were called from.
+        // Redraw either way, and never from inside the signal handler of the
+        // widget we're about to destroy.
         rebuildSoon();
-        return false;
     };
 
     const content = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 14 });
     box.append(content);
 
+    // Debounce cancels for the sliders currently on screen; dropped and rebuilt
+    // with them.
+    let cancels = [];
+    const cancelPending = () => {
+        for (const fn of cancels) fn();
+        cancels = [];
+    };
+
     const clear = () => {
+        cancelPending();
         let child = content.get_first_child();
         while (child) {
             const next = child.get_next_sibling();
@@ -106,7 +135,7 @@ function build(ctx) {
         clear();
 
         content.append(group('Mouse', [
-            speedRow('mouse', 'Pointer speed', valueOf('mouse', 'speed'),
+            speedRow('Pointer speed', valueOf('mouse', 'speed'), (c) => cancels.push(c),
                 (v) => set('mouse', 'speed', v)),
             switchRow('Mouse acceleration', 'Off is a flat 1:1 profile — what most games and drawing tablets want',
                 valueOf('mouse', 'accel'), (on) => set('mouse', 'accel', on)),
@@ -119,7 +148,7 @@ function build(ctx) {
         ]));
 
         content.append(group('Touchpad', [
-            speedRow('touchpad', 'Touchpad speed', valueOf('touchpad', 'speed'),
+            speedRow('Touchpad speed', valueOf('touchpad', 'speed'), (c) => cancels.push(c),
                 (v) => set('touchpad', 'speed', v)),
             switchRow('Touchpad acceleration', null,
                 valueOf('touchpad', 'accel'), (on) => set('touchpad', 'accel', on)),
@@ -138,28 +167,29 @@ function build(ctx) {
             buttonRow('Reset to hardware defaults',
                 customized
                     ? `${customized} setting${customized === 1 ? '' : 's'} customized`
-                    : 'Nothing customized — every device is on its own libinput default',
+                    : 'Nothing customized — every device is on its own default',
                 'Reset', () => {
-                    // Drop the two device classes but KEEP `input.keyboard`:
-                    // this page doesn't own the key-repeat settings.
-                    const kept = { keyboard: inputConfig().keyboard };
-                    if (!writeConfigPatch({ input: kept })) {
+                    // Only the two pointer classes: this page doesn't own key repeat.
+                    if (!clearInputOptions(['mouse', 'touchpad'])) {
                         ctx.oops('Could not reset the pointer settings — config.json is unwritable or changed under us.');
-                    } else {
-                        reloadInput();
                     }
-                    // Deferred for the same reason as `set`: rebuild()
-                    // destroys the button we're being called from.
                     rebuildSoon();
                 }),
         ]));
 
+        if (!live) {
+            content.append(dim('The compositor did not report its input devices, so these controls show the shell’s defaults rather than your hardware’s. Saving still works.'));
+        } else if (!live.mouse.present && !live.touchpad.present) {
+            content.append(dim('No pointing device is connected right now. Settings saved here apply as soon as one is.'));
+        }
         content.append(dim('Settings apply to all mice or all touchpads. Per-device tuning needs a stable device identity in the UI and is still to come.'));
     }
 
     rebuild();
-    widget.connect('destroy', () => {
+    refresh();
+    ctx.onTeardown(() => {
         destroyed = true;
+        cancelPending();
         if (pendingRebuild) GLib.source_remove(pendingRebuild);
         pendingRebuild = 0;
     });

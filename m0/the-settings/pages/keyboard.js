@@ -19,7 +19,7 @@ const DEFAULT_RATE = 25;
 
 // A repeat slider: coalesced like the pointer sliders, because each change is a
 // config write plus a bus call. Live — hold a key in any text field to feel it.
-function repeatRow(title, subtitle, value, { min, max, step }, onSet) {
+function repeatRow(title, subtitle, value, { min, max, step }, onCancel, onSet) {
     const scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, min, max, step);
     scale.set_size_request(220, -1);
     scale.set_draw_value(true);
@@ -35,7 +35,8 @@ function repeatRow(title, subtitle, value, { min, max, step }, onSet) {
             return GLib.SOURCE_REMOVE;
         });
     });
-    scale.connect('destroy', () => { if (pending) GLib.source_remove(pending); });
+    // Owned by the page, not by Gtk.Widget::destroy — see the note in mouse.js.
+    onCancel(() => { if (pending) GLib.source_remove(pending); pending = 0; });
     return row(title, subtitle, scale);
 }
 
@@ -74,6 +75,8 @@ function build(ctx) {
 
     box.append(group('Shell Shortcuts', SHORTCUTS.map(([k, d]) => infoRow(d, k))));
 
+    const cancels = [];
+    ctx.onTeardown(() => { for (const fn of cancels) fn(); });
     const kb = inputConfig().keyboard;
     const saveRepeat = (key, value) => {
         if (!setInputOption('keyboard', key, value)) {
@@ -83,10 +86,10 @@ function build(ctx) {
     box.append(group('Key Repeat', [
         repeatRow('Delay', 'How long a key is held before it starts repeating (ms)',
             kb.repeatDelay ?? DEFAULT_DELAY, { min: 100, max: 2000, step: 10 },
-            (v) => saveRepeat('repeatDelay', v)),
+            (c) => cancels.push(c), (v) => saveRepeat('repeatDelay', v)),
         repeatRow('Speed', 'Repeats per second once it starts',
             kb.repeatRate ?? DEFAULT_RATE, { min: 1, max: 100, step: 1 },
-            (v) => saveRepeat('repeatRate', v)),
+            (c) => cancels.push(c), (v) => saveRepeat('repeatRate', v)),
     ]));
 
     const add = new Gtk.Button({ label: 'Add Shortcut…' });

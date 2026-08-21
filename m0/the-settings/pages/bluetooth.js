@@ -175,8 +175,11 @@ function build(ctx) {
             // unconditionally would destroy a Connect button out from under the
             // cursor mid-click. Only an actual change redraws.
             const paired = haveAdapter ? await listDevices('Paired') : [];
+            if (destroyed) return;
             const connected = haveAdapter ? await listDevices('Connected') : [];
+            if (destroyed) return;
             const known = haveAdapter ? await listDevices(null) : [];
+            if (destroyed) return;
             const sig = JSON.stringify([haveAdapter, show.stdout, paired, connected, known, scanned]);
             if (sig === lastSig) return;
             lastSig = sig;
@@ -246,7 +249,7 @@ function build(ctx) {
         if (widget.get_mapped() && !busy) refresh();
         return GLib.SOURCE_CONTINUE;
     });
-    widget.connect('destroy', () => {
+    ctx.onTeardown(() => {
         destroyed = true;
         GLib.source_remove(poll);
     });

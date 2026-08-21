@@ -235,12 +235,17 @@ pub struct SharedState {
     workspace_policy_json: std::sync::Mutex<String>,
     /// Per-workspace layout modes ("floating"/"mixed"/...), for `Workspaces1.Layouts`.
     layouts: std::sync::Mutex<Vec<String>>,
+    /// The effective pointer/keyboard settings read back off the hardware, as
+    /// JSON (see [`crate::inputcfg::InputState`]) — what `Core1.GetInputState`
+    /// serves. Same clone-out contract as `windows`.
+    input_state_json: std::sync::Mutex<String>,
 }
 
 impl SharedState {
     pub fn new(active: u32, workspace_count: u32) -> Arc<Self> {
         Arc::new(Self {
             active: AtomicU32::new(active),
+            input_state_json: std::sync::Mutex::new("{}".to_string()),
             overview: AtomicU32::new(0),
             focused_window: AtomicU32::new(0),
             windows: std::sync::Mutex::new(Vec::new()),
@@ -250,6 +255,21 @@ impl SharedState {
             workspace_policy_json: std::sync::Mutex::new(r#"{"policy":"dynamic"}"#.into()),
             layouts: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// Replace the published input-state JSON (compositor thread only).
+    pub fn set_input_state_json(&self, json: String) {
+        if let Ok(mut guard) = self.input_state_json.lock() {
+            *guard = json;
+        }
+    }
+
+    /// The published input state, or `{}` before the first device is seen.
+    pub fn input_state_json(&self) -> String {
+        self.input_state_json
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "{}".to_string())
     }
 
     pub fn set_layouts(&self, modes: Vec<String>) {
@@ -436,6 +456,19 @@ impl Core1 {
             .map_err(to_fdo)?,
         );
         Ok(map)
+    }
+
+    /// `GetInputState() -> s` — the pointer and keyboard settings the hardware
+    /// is ACTUALLY using right now, as JSON, read back off libinput rather than
+    /// echoed from the config file. The settings app renders Mouse & Touchpad
+    /// from this so its switches show the real per-device defaults instead of
+    /// guessing at a universal one that doesn't exist.
+    ///
+    /// Unprivileged: it reveals only the user's own pointer preferences, which
+    /// any peer that can read `~/.config` already has.
+    #[zbus(name = "GetInputState")]
+    async fn get_input_state(&self) -> String {
+        self.shared.input_state_json()
     }
 
     /// `ReloadInput()` — re-read the `input` section of config.json and apply it
