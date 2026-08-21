@@ -30,6 +30,16 @@ export const readFile = (path) => {
 // { ok: false, timedOut: true }. Not optional for anything mutating:
 // `bluetoothctl connect` on a device that is merely off never returns on its
 // own, and a page that gates a `busy` flag on the result wedges permanently.
+// Deadlines for the two kinds of command a settings page runs. READ is for
+// status queries, which should be instant and are safe to abandon. MUTATE is for
+// anything that changes the system and may legitimately take a while (a Wi-Fi
+// association, a VPN handshake).
+export const READ_TIMEOUT_MS = 8_000;
+export const MUTATE_TIMEOUT_MS = 30_000;
+// A polkit-gated command blocks until a HUMAN answers the authorization prompt.
+// Anything shorter than this would kill a legitimate password entry mid-typing.
+export const PRIVILEGED_TIMEOUT_MS = 180_000;
+
 export const runCmd = (argv, { timeoutMs = 0 } = {}) => new Promise((resolve) => {
     let done = false;
     let timer = 0;

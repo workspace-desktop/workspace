@@ -6,7 +6,10 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import { page, group, row, dim, runCmd, placeholder, readConfig, writeConfigPatch } from '../lib/widgets.js';
+import {
+    page, group, row, dim, runCmd, placeholder, readConfig, writeConfigPatch,
+    READ_TIMEOUT_MS, MUTATE_TIMEOUT_MS,
+} from '../lib/widgets.js';
 
 const SINK = '@DEFAULT_AUDIO_SINK@';
 const SOURCE = '@DEFAULT_AUDIO_SOURCE@';
@@ -33,7 +36,7 @@ function volumeRow(title, target, onStatus) {
     let syncing = false;
     let pending = 0;
     const refresh = async () => {
-        const res = await runCmd(['wpctl', 'get-volume', target]);
+        const res = await runCmd(['wpctl', 'get-volume', target], { timeoutMs: READ_TIMEOUT_MS });
         const v = res.ok ? parseVolume(res.stdout) : null;
         if (!v) { onStatus(false); return; }
         // A user edit is in flight (debounce armed): do NOT write the polled —
@@ -53,13 +56,14 @@ function volumeRow(title, target, onStatus) {
         if (pending) GLib.source_remove(pending);
         pending = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 80, () => {
             pending = 0;
-            runCmd(['wpctl', 'set-volume', '-l', '1.5', target, `${(scale.get_value() / 100).toFixed(2)}`]);
+            runCmd(['wpctl', 'set-volume', '-l', '1.5', target, `${(scale.get_value() / 100).toFixed(2)}`],
+                { timeoutMs: READ_TIMEOUT_MS });
             return GLib.SOURCE_REMOVE;
         });
     });
     mute.connect('toggled', () => {
         if (syncing) return;
-        runCmd(['wpctl', 'set-mute', target, mute.get_active() ? '1' : '0']);
+        runCmd(['wpctl', 'set-mute', target, mute.get_active() ? '1' : '0'], { timeoutMs: READ_TIMEOUT_MS });
     });
     const r = row(title, null, controls);
     r._refresh = refresh;
@@ -99,11 +103,11 @@ function deviceRow(title, section, onStatus) {
     dd.connect('notify::selected', () => {
         if (syncing) return;
         const d = devices[dd.get_selected()];
-        if (d && !d.isDefault) runCmd(['wpctl', 'set-default', d.id]);
+        if (d && !d.isDefault) runCmd(['wpctl', 'set-default', d.id], { timeoutMs: READ_TIMEOUT_MS });
     });
     const r = row(title, null, dd);
     r._refresh = async () => {
-        const res = await runCmd(['wpctl', 'status']);
+        const res = await runCmd(['wpctl', 'status'], { timeoutMs: READ_TIMEOUT_MS });
         if (!res.ok) { onStatus(false); return; }
         const next = parseDevices(res.stdout, section);
         if (!next.length) { r.set_visible(false); return; }
@@ -322,7 +326,7 @@ function build(ctx) {
                         (checks.find(([, v]) => v === persisted) ?? checks[0])[0].set_active(true);
                         return;
                     }
-                    if (value !== 'none') runCmd(['paplay', value]); // preview the new pick
+                    if (value !== 'none') runCmd(['paplay', value], { timeoutMs: MUTATE_TIMEOUT_MS }); // preview the new pick
                 }
             });
         }

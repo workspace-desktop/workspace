@@ -7,7 +7,10 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import { page, group, row, infoRow, dim, runCmd, placeholder, addRow } from '../lib/widgets.js';
+import {
+    page, group, row, infoRow, dim, runCmd, placeholder, addRow,
+    READ_TIMEOUT_MS, MUTATE_TIMEOUT_MS,
+} from '../lib/widgets.js';
 
 // Connection types nmcli reports that belong under "VPN". WireGuard is its own
 // type (a kernel device, not NM's vpn plugin API) but it is a VPN to the user.
@@ -93,8 +96,10 @@ function build(ctx) {
     const scanWifi = async (rescan) => {
         if (scanning || !haveWifi || destroyed) return;
         scanning = true;
+        // A rescan powers up the radio and genuinely takes seconds.
         const res = await runCmd(['nmcli', '-t', '-f', 'IN-USE,SSID,SIGNAL,SECURITY',
-            'dev', 'wifi', 'list', '--rescan', rescan ? 'yes' : 'auto']);
+            'dev', 'wifi', 'list', '--rescan', rescan ? 'yes' : 'auto'],
+            { timeoutMs: MUTATE_TIMEOUT_MS });
         scanning = false;
         if (destroyed) return;
         clearHolder(wifiHolder);
@@ -159,11 +164,13 @@ function build(ctx) {
     const vpnAct = async (argv, failLabel) => {
         if (vpnBusy || destroyed) return;
         vpnBusy = true;
-        const res = await runCmd(argv);
+        const res = await runCmd(argv, { timeoutMs: MUTATE_TIMEOUT_MS });
         vpnBusy = false;
         if (destroyed) return;
         if (!res.ok) {
-            const why = (res.stderr || res.stdout).trim().split('\n').filter(Boolean).pop() || 'unknown error';
+            const why = res.timedOut
+                ? 'it did not finish in time'
+                : (res.stderr || res.stdout).trim().split('\n').filter(Boolean).pop() || 'unknown error';
             ctx.oops(`${failLabel}: ${why}`);
         }
         vpnSig = null; // we just changed the world: re-render unconditionally
@@ -210,7 +217,8 @@ function build(ctx) {
     };
 
     const renderVpn = async () => {
-        const res = await runCmd(['nmcli', '-t', '-f', 'NAME,TYPE,DEVICE,STATE', 'connection', 'show']);
+        const res = await runCmd(['nmcli', '-t', '-f', 'NAME,TYPE,DEVICE,STATE', 'connection', 'show'],
+            { timeoutMs: READ_TIMEOUT_MS });
         if (destroyed) return;
         if (!res.ok) {
             // NM unreachable — the status block above already says so.
@@ -250,7 +258,8 @@ function build(ctx) {
     const refresh = async () => {
         if (refreshing || destroyed) return;
         refreshing = true;
-        const res = await runCmd(['nmcli', '-t', '-f', 'DEVICE,TYPE,STATE,CONNECTION', 'device']);
+        const res = await runCmd(['nmcli', '-t', '-f', 'DEVICE,TYPE,STATE,CONNECTION', 'device'],
+            { timeoutMs: READ_TIMEOUT_MS });
         refreshing = false;
         if (destroyed) return;
         let child = statusHolder.get_first_child();

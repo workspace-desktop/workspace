@@ -18,6 +18,7 @@ import GLib from 'gi://GLib';
 import {
     page, group, comboRow, infoRow, dim, runCmd, row,
     readConfig, defaultConfig, mutateConfig,
+    READ_TIMEOUT_MS, PRIVILEGED_TIMEOUT_MS,
 } from '../lib/widgets.js';
 
 // A time zone is `Area/Location` (some have a third component, e.g.
@@ -76,7 +77,7 @@ function pickTimezone(parent, current, onPick) {
     list.connect('row-activated', submit);
     cancel.connect('clicked', () => win.destroy());
 
-    runCmd(['timedatectl', 'list-timezones']).then((res) => {
+    runCmd(['timedatectl', 'list-timezones'], { timeoutMs: READ_TIMEOUT_MS }).then((res) => {
         const zones = (res.ok ? res.stdout : '').split('\n')
             .map((z) => z.trim()).filter((z) => TZ_NAME.test(z));
         if (!zones.length) {
@@ -218,7 +219,8 @@ function build(ctx) {
         // in a single --property=, it just prints nothing and exits 0 — which
         // is why this row used to read "unknown" on every machine.
         const res = await runCmd(['timedatectl', 'show',
-            '-p', 'Timezone', '-p', 'NTP', '-p', 'NTPSynchronized']);
+            '-p', 'Timezone', '-p', 'NTP', '-p', 'NTPSynchronized'],
+            { timeoutMs: READ_TIMEOUT_MS });
         if (destroyed) return;
         if (res.ok) {
             const tz = ((res.stdout.match(/Timezone=(.+)/) || [])[1] || '').trim();
@@ -285,10 +287,15 @@ function build(ctx) {
     // Both of these are polkit-gated: timedatectl blocks until the shell's
     // system modal resolves the authorization, and we report whatever it says.
     const runPrivileged = async (argv, failLabel) => {
-        const res = await runCmd(argv);
+        // Long deadline on purpose: this blocks on the secure modal while a
+        // person types a password. It exists to catch a wedged timedatectl, not
+        // to hurry the user.
+        const res = await runCmd(argv, { timeoutMs: PRIVILEGED_TIMEOUT_MS });
         if (destroyed) return false;
         if (!res.ok) {
-            const why = (res.stderr || res.stdout).trim().split('\n').filter(Boolean).pop()
+            const why = res.timedOut
+                ? 'the authorization prompt never resolved'
+                : (res.stderr || res.stdout).trim().split('\n').filter(Boolean).pop()
                 || 'authorization was refused';
             ctx.oops(`${failLabel}: ${why}`);
         }

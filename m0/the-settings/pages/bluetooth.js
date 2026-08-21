@@ -21,6 +21,10 @@ import {
 const MAC = /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/;
 
 const SCAN_SECONDS = 10;
+
+// BlueZ says this two ways depending on version and code path.
+const alreadyConnected = (res) =>
+    /AlreadyConnected|already connected/i.test(`${res.stderr}\n${res.stdout}`);
 // Hard deadlines. `bluetoothctl --timeout` bounds only its own idle loop, not a
 // verb like `connect` against a device that is switched off — that one simply
 // never returns, and the page would sit `busy` forever.
@@ -150,7 +154,10 @@ function build(ctx) {
             { timeoutMs: ACT_TIMEOUT_MS });
         if (destroyed) return;
         setBusy(false, null);
-        if (!connected.ok) {
+        // `pair` often connects the device itself, in which case this `connect`
+        // comes back AlreadyConnected. That is the success case arriving by a
+        // different route, not a failure to report at the user.
+        if (!connected.ok && !alreadyConnected(connected)) {
             const why = (connected.stderr || connected.stdout).trim().split('\n').filter(Boolean).pop() || 'unknown error';
             ctx.oops(`${dev.name} is paired, but did not connect: ${why}`);
         }
