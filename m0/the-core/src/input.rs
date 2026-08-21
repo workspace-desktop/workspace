@@ -591,13 +591,20 @@ impl TheCore {
                         // The overview rects are in the pointer's OUTPUT-local
                         // space; resolve that output and shift loc into it.
                         let gp = smithay::utils::Point::<i32, smithay::utils::Logical>::from((gloc.x as i32, gloc.y as i32));
-                        let out_geo = self
+                        // Keep the OUTPUT, not just its geometry: the overview spreads
+                        // only that output's windows, so the hit-tests need it too or a
+                        // click would be matched against a different screen's spread.
+                        let hit_output = self
                             .space
                             .outputs()
-                            .find_map(|o| self.space.output_geometry(o).filter(|g| g.contains(gp)))
-                            .or_else(|| {
-                                self.space.outputs().next().and_then(|o| self.space.output_geometry(o))
-                            });
+                            .find(|o| {
+                                self.space.output_geometry(o).is_some_and(|g| g.contains(gp))
+                            })
+                            .or_else(|| self.space.outputs().next())
+                            .cloned();
+                        let out_geo = hit_output
+                            .as_ref()
+                            .and_then(|o| self.space.output_geometry(o));
                         let loc = out_geo
                             .map(|g| smithay::utils::Point::<f64, smithay::utils::Logical>::from((gloc.x - g.loc.x as f64, gloc.y - g.loc.y as f64)))
                             .unwrap_or(gloc);
@@ -618,7 +625,7 @@ impl TheCore {
                             // overlay owns all pointer input, so no drags arm here.
                             let btn_origin = out_geo.map(|g| g.loc).unwrap_or_default();
                             if let Some(w) =
-                                crate::overview::close_button_at(self, size, btn_origin, loc)
+                                crate::overview::close_button_at(self, size, btn_origin, loc, hit_output.as_ref())
                             {
                                 // Close button beats everything under it: no drag
                                 // arms, the overview stays open, the window closes.
@@ -635,7 +642,7 @@ impl TheCore {
                             } else if let Some((window, _ws)) = (!self.overview.app_grid)
                                 .then(|| {
                                     let origin = out_geo.map(|g| g.loc).unwrap_or_default();
-                                    crate::overview::window_at(self, size, origin, loc)
+                                    crate::overview::window_at(self, size, origin, loc, hit_output.as_ref())
                                 })
                                 .flatten()
                             {

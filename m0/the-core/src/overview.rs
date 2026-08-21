@@ -943,11 +943,18 @@ pub fn spread_windows(
     full: Size<i32, Logical>,
     origin: Point<i32, Logical>,
     t: f32,
+    output: Option<&Output>,
 ) -> Vec<(Window, Rectangle<i32, Logical>)> {
     let avail = layout(full, 1.0, state.workspaces.len(), state.overview_insets()).tile;
-    let windows: Vec<(Window, Rectangle<i32, Logical>)> = state
-        .space
-        .elements()
+    // ONLY this output's windows. The overview is drawn once per output, so
+    // spreading the whole space here put a miniature of every window on every
+    // screen — one terminal became three, one per monitor (triple-head report).
+    let on_output: Vec<&Window> = match output {
+        Some(o) => state.space.elements_for_output(o).collect(),
+        None => state.space.elements().collect(),
+    };
+    let windows: Vec<(Window, Rectangle<i32, Logical>)> = on_output
+        .into_iter()
         .filter(|w| w.alive())
         .filter_map(|w| {
             // OUTPUT-LOCAL scene rect: element locations are global, the morph
@@ -1052,12 +1059,13 @@ pub fn close_button_at(
     full: Size<i32, Logical>,
     origin: Point<i32, Logical>,
     pos: Point<f64, Logical>,
+    output: Option<&Output>,
 ) -> Option<Window> {
     if full.w <= 0 || full.h <= 0 || state.overview.app_grid {
         return None;
     }
     let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
-    spread_windows(state, full, origin, 1.0)
+    spread_windows(state, full, origin, 1.0, output)
         .into_iter()
         .find(|(_, dest)| close_button_rect(*dest).is_some_and(|r| r.contains(p)))
         .map(|(w, _)| w)
@@ -1168,6 +1176,7 @@ pub fn window_at(
     full: Size<i32, Logical>,
     origin: Point<i32, Logical>,
     pos: Point<f64, Logical>,
+    output: Option<&Output>,
 ) -> Option<(Window, usize)> {
     if full.w <= 0 || full.h <= 0 {
         return None;
@@ -1200,7 +1209,7 @@ pub fn window_at(
 
     // Spread cells never overlap; scan front-to-back anyway for determinism.
     let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
-    spread_windows(state, full, origin, 1.0)
+    spread_windows(state, full, origin, 1.0, output)
         .into_iter()
         .rev()
         .find(|(_, r)| r.contains(p))
@@ -1995,9 +2004,12 @@ where
             let mut ids = std::mem::take(&mut state.overview.thumb_ids);
             let mut used = std::mem::take(&mut state.overview.thumb_ids_used);
             if i == state.active_workspace {
+                // This output's windows only — see spread_windows: the overview
+                // renders once per output, so iterating the whole space drew every
+                // window on every screen.
                 let windows: Vec<(Window, Point<i32, Logical>)> = state
                     .space
-                    .elements()
+                    .elements_for_output(output)
                     .rev()
                     .map(|w| {
                         let loc =
@@ -2135,7 +2147,7 @@ where
     if !state.overview.app_grid {
         let query = state.overview.search.to_lowercase();
         let searching = !query.is_empty();
-        let spread = spread_windows(state, full, out_geo.loc, t);
+        let spread = spread_windows(state, full, out_geo.loc, t, Some(output));
         // Matches in reading order (spread == row-major window order). The selected
         // one is ringed in accent; the rest are dimmed by a scrim.
         let matches: Vec<usize> = spread
