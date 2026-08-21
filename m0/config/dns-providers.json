@@ -1,0 +1,54 @@
+{
+  "//": "Well-known public resolvers, so picking one is a click rather than a research task. Addresses are the providers' own published anycast IPs; `name` is the certificate name TLS/HTTPS validate against. Nothing here is a recommendation — a provider sees every name you look up, which is why 'Your router / DHCP' is the default and this list is opt-in.",
+  "providers": [
+    {
+      "id": "quad9",
+      "label": "Quad9",
+      "note": "Blocks known-malicious domains. Swiss foundation, no logging of personal data.",
+      "servers": {
+        "udp":   [{ "address": "9.9.9.9" }, { "address": "149.112.112.112" }],
+        "tls":   [{ "address": "9.9.9.9", "name": "dns.quad9.net" }, { "address": "149.112.112.112", "name": "dns.quad9.net" }],
+        "https": [{ "address": "9.9.9.9", "name": "dns.quad9.net", "path": "/dns-query" }]
+      }
+    },
+    {
+      "id": "cloudflare",
+      "label": "Cloudflare",
+      "note": "Fast and widely peered. 1.1.1.2 additionally blocks malware.",
+      "servers": {
+        "udp":   [{ "address": "1.1.1.1" }, { "address": "1.0.0.1" }],
+        "tls":   [{ "address": "1.1.1.1", "name": "cloudflare-dns.com" }, { "address": "1.0.0.1", "name": "cloudflare-dns.com" }],
+        "https": [{ "address": "1.1.1.1", "name": "cloudflare-dns.com", "path": "/dns-query" }]
+      }
+    },
+    {
+      "id": "google",
+      "label": "Google Public DNS",
+      "note": "Very widely deployed.",
+      "servers": {
+        "udp":   [{ "address": "8.8.8.8" }, { "address": "8.8.4.4" }],
+        "tls":   [{ "address": "8.8.8.8", "name": "dns.google" }, { "address": "8.8.4.4", "name": "dns.google" }],
+        "https": [{ "address": "8.8.8.8", "name": "dns.google", "path": "/dns-query" }]
+      }
+    },
+    {
+      "id": "mullvad",
+      "label": "Mullvad",
+      "note": "No logging, no accounts. Encrypted transports only.",
+      "servers": {
+        "tls":   [{ "address": "194.242.2.2", "name": "dns.mullvad.net" }],
+        "https": [{ "address": "194.242.2.2", "name": "dns.mullvad.net", "path": "/dns-query" }]
+      }
+    },
+    {
+      "id": "adguard",
+      "label": "AdGuard DNS",
+      "note": "Blocks ads and trackers at the DNS layer.",
+      "servers": {
+        "udp":   [{ "address": "94.140.14.14" }, { "address": "94.140.15.15" }],
+        "tls":   [{ "address": "94.140.14.14", "name": "dns.adguard-dns.com" }],
+        "https": [{ "address": "94.140.14.14", "name": "dns.adguard-dns.com", "path": "/dns-query" }]
+      }
+    }
+  ]
+}

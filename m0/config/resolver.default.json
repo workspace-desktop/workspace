@@ -1,0 +1,11 @@
+{
+  "listen": ["127.0.0.60:53"],
+  "strategy": "failover",
+  "servers": [
+    { "address": "9.9.9.9", "protocol": "tls", "name": "dns.quad9.net" },
+    { "address": "1.1.1.1", "protocol": "tls", "name": "cloudflare-dns.com" }
+  ],
+  "cacheSize": 1024,
+  "timeoutMs": 3000,
+  "attempts": 2
+}
