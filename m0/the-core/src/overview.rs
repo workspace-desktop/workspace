@@ -379,14 +379,20 @@ impl TheCore {
         if !self.overview.showing {
             return self.overview.insets.get();
         }
-        let Some(output) = self.space.outputs().next() else {
+        // The geometry and the work area MUST come from the SAME output. Both used to
+        // be "the first output"; once the layout moved to the configured PRIMARY,
+        // reading `geo` from the first output while `work` came from the primary made
+        // `top` the primary's GLOBAL y offset — a ~300px empty band above the overview
+        // on a desk whose primary monitor does not sit at y=0 (user report: "too much
+        // space above the overview").
+        let Some(output) = self.layout_output() else {
             return (0, 0);
         };
-        let geo = self.space.output_geometry(output).unwrap_or_default();
-        let work = self.non_exclusive_geometry();
+        let geo = self.space.output_geometry(&output).unwrap_or_default();
+        let work = self.work_area_of(&output).unwrap_or(geo);
         let mut top = (work.loc.y - geo.loc.y).max(0);
         let mut bottom = 0;
-        let map = smithay::desktop::layer_map_for_output(output);
+        let map = smithay::desktop::layer_map_for_output(&output);
         for g in map
             .layers()
             .filter(|l| l.namespace().starts_with("theshell-dash:"))

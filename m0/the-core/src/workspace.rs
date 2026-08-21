@@ -524,71 +524,16 @@ impl TheCore {
     /// being torn down) grab's `motion` and re-float the window. The caller refreshes
     /// focus after the grab is fully gone.
     pub fn end_drag_tile(&mut self, window: &Window, pos: Point<f64, Logical>) {
-        // Dropped on a DIFFERENT output than the tiling area's? The layout only
-        // spans one output today, so re-tiling would snap the window straight
-        // back — the user's cross-screen drag silently failed (triple-head
-        // report). Instead: un-tile it and leave it floating where it was
-        // dropped. Cross-screen tiled-to-tiled moves come with per-output
-        // layout areas; floating on arrival is the honest behavior until then.
-        let area = self.non_exclusive_geometry();
-        let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
-        // Skip mirror outputs in both lookups: a mirror maps AT its source's
-        // location, so point-in-geometry would nondeterministically resolve to
-        // the mirror and fake a cross-output drop on a same-screen release.
-        let drop_output = self
-            .space
-            .outputs()
-            .find(|o| {
-                !self.displays.mirrors.contains_key(&o.name())
-                    && self
-                        .space
-                        .output_geometry(o)
-                        .is_some_and(|g| g.contains(p))
-            })
-            .cloned();
-        let area_output = self
-            .space
-            .outputs()
-            .find(|o| {
-                !self.displays.mirrors.contains_key(&o.name())
-                    && self
-                        .space
-                        .output_geometry(o)
-                        .is_some_and(|g| g.contains(area.loc))
-            })
-            .cloned();
-        if let (Some(d), Some(a)) = (&drop_output, &area_output) {
-            if d != a {
-                // The grab's unset SNAPPED the window back to its pre-drag tile
-                // position before calling here — re-map it under the cursor on
-                // the target output first, clamped fully on-screen so it can't
-                // straddle back onto the source monitor.
-                let size = window.geometry().size;
-                if let Some(g) = self.space.output_geometry(d) {
-                    let x = (pos.x as i32 - size.w / 2)
-                        .clamp(g.loc.x, (g.loc.x + g.size.w - size.w).max(g.loc.x));
-                    let y = (pos.y as i32 - 16)
-                        .clamp(g.loc.y, (g.loc.y + g.size.h - size.h).max(g.loc.y));
-                    self.space.map_element(window.clone(), (x, y), false);
-                }
-                // toggle_float is the layout's own tile->float transition: it
-                // drops the window from the tree AND keeps tracking it as a
-                // floating window (Placement::Floating, snapshot, Super+F back).
-                // In a pure-tiled workspace it is a no-op and the arrange below
-                // re-tiles — nothing can float there, so that is the honest
-                // outcome.
-                let out = self.output_name_at(pos);
-                self.with_layout_on(&out, |layout, space, area| {
-                    layout.toggle_float(space, area, window)
-                });
-                self.arrange_all();
-                self.queue_redraw();
-                self.needs_pointer_refresh = true;
-                return;
-            }
-        }
-        // The drop decides the screen. If the window came from ANOTHER monitor, hand it
-        // over first — the target's relocate cannot place a window it has never seen.
+        // The drop decides the screen. A cross-monitor drop HANDS THE WINDOW OVER: the
+        // source layout forgets it, the target adopts it as a tile.
+        //
+        // This used to bail out early and `toggle_float` instead, on the single-output
+        // assumption that only one screen had a layout at all, so a drop anywhere else
+        // could only be "float it under the cursor". With a layout per output that
+        // branch floated the window on the TARGET's layout — which does not track it,
+        // so it was a no-op: the source kept tiling the window, the source never
+        // reflowed, and the next arrange snapped the window back to where it came from
+        // (user report: preview shows on the other screen, drop does nothing).
         let out = self.output_name_at(pos);
         if !self.hand_window_to_output(window, &out) {
             self.with_layout_on(&out, |layout, space, area| {
