@@ -754,8 +754,8 @@ fn create_connector_surface(
         return None;
     };
 
-    let drm_surface = match drm.create_surface(crtc, mode, &[conn_handle]) {
-        Ok(s) => s,
+    let mut drm_surface = match drm.create_surface(crtc, mode, &[conn_handle]) {
+        Ok(s) => Some(s),
         Err(e) => {
             tracing::warn!(error = %e, "udev: create_surface failed");
             return None;
@@ -840,70 +840,88 @@ fn create_connector_surface(
     );
     let exporter = GbmFramebufferExporter::new(gbm.clone(), Some(render_node));
     let render_formats = renderer.dmabuf_formats();
-    // A driver-specific (e.g. AMD DCC) modifier the RENDERER offers can still be
-    // unscannable on this connector's plane: the atomic test then fails with
-    // EINVAL for every format and the monitor never lights up (user report: the
-    // second display enabled but stayed black). Retry once with the universally
-    // scannable subset — linear and implicit modifiers — before giving up.
-    let compositor = match GbmDrmCompositor::new(
-        &output,
-        drm_surface,
-        None,
-        allocator.clone(),
-        exporter.clone(),
-        [Fourcc::Argb8888, Fourcc::Xrgb8888],
-        render_formats.clone(),
-        drm.cursor_size(),
-        Some(gbm.clone()),
-    ) {
-        Ok(c) => Some(c),
-        Err(e) => {
-            tracing::warn!(error = %e, "udev: DrmCompositor::new failed; retrying with linear/implicit modifiers");
-            None
+    // Bringing a SECOND monitor up used to fail here on every buffer format,
+    // including Linear, so the connector kept the mode set by create_surface
+    // (backlight on) but nothing ever rendered to it — three black screens and a
+    // pointer that could not leave the primary (user report). Two independent
+    // causes, so the retries are a ladder, each attempt on a FRESH DrmSurface
+    // (DrmCompositor consumes it and it is not Clone):
+    //
+    //   1. shared OVERLAY planes. On this AMD GPU two overlay planes carry
+    //      possible_crtcs = 0xff, so they appear in EVERY crtc's plane set. The
+    //      atomic test smithay builds includes them, and a test that also does a
+    //      modeset while another crtc holds those planes is rejected with EINVAL.
+    //      Dropping the overlays costs direct-scanout candidates, nothing else.
+    //   2. a driver-specific modifier the renderer offers but this connector's
+    //      plane cannot scan out — retried with the linear/implicit subset.
+    let linear_only: FormatSet = render_formats
+        .iter()
+        .filter(|f| f.modifier == DrmModifier::Linear || f.modifier == DrmModifier::Invalid)
+        .copied()
+        .collect();
+    // (primary + cursor, no overlays) — built per attempt from the live surface.
+    let no_overlays = |surface: &smithay::backend::drm::DrmSurface| {
+        let p = surface.planes();
+        smithay::backend::drm::Planes {
+            primary: p.primary.clone(),
+            cursor: p.cursor.clone(),
+            overlay: Vec::new(),
         }
     };
-    let compositor = match compositor {
-        Some(c) => c,
-        None => {
-            let fallback: FormatSet = render_formats
-                .iter()
-                .filter(|f| {
-                    f.modifier == DrmModifier::Linear || f.modifier == DrmModifier::Invalid
-                })
-                .copied()
-                .collect();
-            if fallback.iter().next().is_none() {
-                tracing::warn!("udev: no linear/implicit scanout format; output stays down");
-                return None;
+
+    let mut attempt = 0usize;
+    let compositor = loop {
+        // Attempt 0: everything. 1: no overlays. 2: no overlays + linear only.
+        let (label, planes_arg, formats) = match attempt {
+            0 => ("all planes, all formats", None, render_formats.clone()),
+            1 => ("no overlay planes", Some(()), render_formats.clone()),
+            _ => ("no overlay planes + linear/implicit", Some(()), linear_only.clone()),
+        };
+        if attempt == 2 && linear_only.iter().next().is_none() {
+            tracing::warn!("udev: no linear/implicit scanout format; output stays down");
+            return None;
+        }
+        // Attempt 0 reuses the surface we already made; later attempts need a new
+        // one because the failed DrmCompositor consumed it.
+        let surface = if attempt == 0 {
+            match drm_surface.take() {
+                Some(s) => s,
+                None => return None,
             }
-            // DrmSurface is consumed by the failed attempt (not Clone) — make a
-            // fresh one for the retry.
-            let retry_surface = match drm.create_surface(crtc, mode, &[conn_handle]) {
+        } else {
+            match drm.create_surface(crtc, mode, &[conn_handle]) {
                 Ok(s) => s,
                 Err(e) => {
-                    tracing::warn!(error = %e, "udev: create_surface failed on the fallback retry");
+                    tracing::warn!(error = %e, "udev: create_surface failed on retry");
                     return None;
                 }
-            };
-            match GbmDrmCompositor::new(
-                &output,
-                retry_surface,
-                None,
-                allocator,
-                exporter,
-                [Fourcc::Argb8888, Fourcc::Xrgb8888],
-                fallback,
-                drm.cursor_size(),
-                Some(gbm.clone()),
-            ) {
-                Ok(c) => {
-                    tracing::info!("udev: scanout came up on the linear/implicit fallback");
-                    c
+            }
+        };
+        let planes = planes_arg.map(|()| no_overlays(&surface));
+        match GbmDrmCompositor::new(
+            &output,
+            surface,
+            planes,
+            allocator.clone(),
+            exporter.clone(),
+            [Fourcc::Argb8888, Fourcc::Xrgb8888],
+            formats,
+            drm.cursor_size(),
+            Some(gbm.clone()),
+        ) {
+            Ok(c) => {
+                if attempt > 0 {
+                    tracing::info!(fallback = label, "udev: scanout came up on a fallback");
                 }
-                Err(e) => {
-                    tracing::warn!(error = %e, "udev: DrmCompositor::new failed on the fallback too");
+                break c;
+            }
+            Err(e) => {
+                if attempt >= 2 {
+                    tracing::warn!(error = %e, "udev: every scanout fallback failed; output stays down");
                     return None;
                 }
+                tracing::warn!(error = %e, tried = label, "udev: DrmCompositor::new failed; trying the next fallback");
+                attempt += 1;
             }
         }
     };
