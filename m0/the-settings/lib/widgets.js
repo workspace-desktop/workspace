@@ -119,9 +119,11 @@ export function row(title, subtitle = null, control = null) {
     const h = new Gtk.Box({ spacing: 12 });
     h.add_css_class('settings-row');
     const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, hexpand: true, valign: Gtk.Align.CENTER });
-    v.append(new Gtk.Label({ label: title, xalign: 0, wrap: true }));
+    const t = new Gtk.Label({ label: title, xalign: 0, wrap: true });
+    v.append(t);
+    let s = null;
     if (subtitle) {
-        const s = new Gtk.Label({ label: subtitle, xalign: 0, wrap: true });
+        s = new Gtk.Label({ label: subtitle, xalign: 0, wrap: true });
         s.add_css_class('dim-label');
         s.add_css_class('settings-row-subtitle');
         v.append(s);
@@ -131,6 +133,10 @@ export function row(title, subtitle = null, control = null) {
         control.valign = Gtk.Align.CENTER;
         h.append(control);
     }
+    // Handles so a page can retitle a row in place instead of walking the
+    // widget tree (which breaks the moment this layout changes).
+    h._title = t;
+    h._subtitle = s;
     return h;
 }
 
@@ -324,5 +330,54 @@ export function writeConfigPatch(patch) {
     } catch (e) {
         logError(e, 'the-settings: could not write config.json');
         return false;
+    }
+}
+
+// --- input settings (config.json `input`) -----------------------------------------------
+
+// The `input` section, always a well-formed object with its two device classes
+// present, so callers can read `inputConfig().touchpad.tapToClick` without
+// guarding every level. A corrupt file reads as empty (the caller's write will
+// refuse anyway).
+export function inputConfig() {
+    const cfg = readConfig();
+    const input = (cfg !== 'corrupt' && cfg.input && typeof cfg.input === 'object') ? cfg.input : {};
+    const cls = (name) => (input[name] && typeof input[name] === 'object' ? { ...input[name] } : {});
+    return { mouse: cls('mouse'), touchpad: cls('touchpad'), keyboard: cls('keyboard') };
+}
+
+// Merge one key into one device class of the `input` section and tell the Core.
+// writeConfigPatch is a SHALLOW top-level merge, so we re-read and rebuild the
+// whole `input` object rather than handing it a partial one — otherwise setting
+// the mouse speed would delete every touchpad setting.
+export function setInputOption(cls, key, value) {
+    const input = inputConfig();
+    input[cls] = { ...input[cls], [key]: value };
+    // Don't persist empty device classes: an unset key means "leave libinput's
+    // own default alone", so `"touchpad": {}` is pure noise in a file people
+    // hand-edit.
+    for (const name of Object.keys(input)) {
+        if (!Object.keys(input[name]).length) delete input[name];
+    }
+    if (!writeConfigPatch({ input })) return false;
+    reloadInput();
+    return true;
+}
+
+// Ask the compositor to re-read and re-apply the input section. Fire-and-forget:
+// the file on disk is the source of truth, so a Core that isn't up yet (or a
+// nested dev session) just picks the settings up at its next start.
+export function reloadInput() {
+    try {
+        Gio.DBus.session.call(
+            'org.theshell.Core', '/org/theshell/Core', 'org.theshell.Core1',
+            'ReloadInput', null, null, Gio.DBusCallFlags.NONE, 2000, null,
+            (bus, res) => {
+                try { bus.call_finish(res); } catch (e) {
+                    log(`the-settings: Core1.ReloadInput failed (${e.message}); settings apply at next start`);
+                }
+            });
+    } catch (e) {
+        logError(e, 'the-settings: could not reach the compositor to reload input settings');
     }
 }
