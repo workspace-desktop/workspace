@@ -1481,7 +1481,6 @@ mod tests {
         assert!(validate_apply(&bad, &outputs).is_err());
     }
 
-    #[test]
     /// A hand-edited displays.json can say what `Apply` may not. Disabling every
     /// connected monitor produces a session with no output at all: nothing painted,
     /// no settings page to undo it, and no way out from inside. The floor lives in

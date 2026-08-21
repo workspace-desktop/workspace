@@ -305,7 +305,8 @@ impl XdgShellHandler for TheCore {
             win = id,
             "placing window in the non-exclusive zone"
         );
-        self.with_layout(|layout, space, area| layout.map_new(space, area, window));
+        let (out, at) = self.pointer_layout_target();
+        self.with_layout_in(&out, at, |layout, space, area| layout.map_new(space, area, window));
         self.refresh_windows_snapshot(); // a window appeared (Windows1)
     }
 
@@ -916,10 +917,16 @@ delegate_layer_shell!(TheCore);
 impl TheCore {
     /// Whether `window` floats in the active layout (per-window in Mixed).
     fn window_floats(&self, window: &Window) -> bool {
-        let layout = &self.workspaces[self.active_workspace].layout;
-        crate::layout::window_state(window)
-            .map(|s| layout.floats(s.id))
-            .unwrap_or_else(|| layout.allows_floating())
+        // The layout of the screen the window is ON — each output has its own.
+        let output = self.output_name_for_window(window);
+        let ws = &self.workspaces[self.active_workspace];
+        match ws.layout(&output) {
+            Some(layout) => crate::layout::window_state(window)
+                .map(|s| layout.floats(s.id))
+                .unwrap_or_else(|| layout.allows_floating()),
+            // Nothing laid out on that screen yet: the workspace's MODE decides.
+            None => matches!(ws.kind, crate::layout::LayoutKind::Floating),
+        }
     }
 
     /// Start a pointer-driven move of `window`. A TILED window is engine-authoritative
@@ -1011,20 +1018,23 @@ impl TheCore {
         // set (app_id may only arrive a commit or two after mapping), so the autofloat
         // check below sees it — but NOT once the window's placement was already decided
         // (auto or a manual Super+F), or the re-sync would fight that decision.
+        let output = self.output_name_for_window(&window);
         let decided = crate::layout::window_state(&window).is_some_and(|s| {
             self.workspaces[self.active_workspace]
-                .layout
-                .is_user_decided(s.id)
+                .layout(&output)
+                .is_some_and(|l| l.is_user_decided(s.id))
         });
         if !decided {
             let force = crate::layout::app_id_of(&window)
                 .is_some_and(|id| self.always_float_apps.contains(&id));
             crate::layout::set_force_float(&window, force);
         }
-        let floated =
-            self.with_layout(|layout, space, area| layout.autofloat_dialog(space, area, &window));
+        let out = self.output_name_for_window(&window);
+        let floated = self.with_layout_on(&out, |layout, space, area| {
+            layout.autofloat_dialog(space, area, &window)
+        });
         if floated {
-            self.with_layout(|layout, space, area| layout.arrange(space, area));
+            self.arrange_all();
             self.space.raise_element(&window, true);
             self.queue_redraw();
             // Auto-floating moved the window out from under the cursor; without this a
@@ -1040,7 +1050,9 @@ impl TheCore {
         let grabbed = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
         if !grabbed {
             let recentered = self
-                .with_layout(|layout, space, area| layout.settle_recenter(space, area, &window));
+                .with_layout_on(&out, |layout, space, area| {
+                    layout.settle_recenter(space, area, &window)
+                });
             if recentered {
                 self.queue_redraw();
                 // The centre can move the dialog out from under the cursor.
@@ -1139,7 +1151,7 @@ impl TheCore {
         // otherwise already-tiled windows keep their old geometry and overlap or leave a
         // gap under the bar until the next unrelated window event.
         if zones_changed {
-            self.with_layout(|layout, space, area| layout.arrange(space, area));
+            self.arrange_all();
             self.queue_redraw();
         }
 

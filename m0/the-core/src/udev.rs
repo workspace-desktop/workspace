@@ -2085,7 +2085,7 @@ fn device_changed(state: &mut TheCore, device_id: u64) {
     sync_mirror_positions(state);
     // The output set changed: reflow the active layout over the new work area
     // (rehomed floating windows keep their shifted positions; tiled windows re-tile).
-    state.with_layout(|layout, space, area| layout.arrange(space, area));
+    state.arrange_all();
     state.refresh_outputs_snapshot();
     state.queue_redraw();
 }
@@ -2283,7 +2283,7 @@ pub(crate) fn realize_output_config(state: &mut TheCore) {
     for output in outputs {
         layer_map_for_output(&output).arrange();
     }
-    state.with_layout(|layout, space, area| layout.arrange(space, area));
+    state.arrange_all();
     state.queue_redraw();
     // New scales must reach fractional-scale clients without a remap.
     state.update_preferred_scales();
@@ -2705,7 +2705,7 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     // smaller set) and the desktop reflows over the reduced work area.
     sync_surfaces_to_desired(state);
     sync_mirror_positions(state);
-    state.with_layout(|layout, space, area| layout.arrange(space, area));
+    state.arrange_all();
     state.refresh_outputs_snapshot();
     state.queue_redraw();
 }

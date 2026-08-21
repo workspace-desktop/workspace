@@ -178,7 +178,7 @@ impl TheCore {
         // a no-op (clients own their geometry), so this is behaviour-neutral today;
         // tiling/rows modes re-flow here in later phases.
         self.active_workspace = target;
-        self.with_layout(|layout, space, area| layout.arrange(space, area));
+        self.arrange_all();
 
         // Activate the topmost restored window (space.elements() yields
         // back-to-front z-order, so the last element is on top) and give it
@@ -274,7 +274,6 @@ impl TheCore {
             return;
         }
         self.workspaces[idx].kind = kind;
-        let area = self.area();
 
         if idx == self.active_workspace {
             // Cancel any in-flight grab first: rebuilding + arranging the active
@@ -284,30 +283,59 @@ impl TheCore {
             // Snapshot the live layout (reads self.space), then build + install +
             // arrange. with_layout takes the boxed layout out and restores it, so
             // we capture the snapshot inside it and swap the box afterwards.
-            let snap = self.with_layout(|layout, space, _area| layout.snapshot(space));
-            self.workspaces[idx].layout = layout::build(kind, snap, area);
-            self.with_layout(|layout, space, area| layout.arrange(space, area));
+            // One rebuild PER OUTPUT, each from its own screen's snapshot.
+            for output in self.layout_outputs() {
+                let name = output.name();
+                let snap = self.with_layout_on(&name, |layout, space, _area| layout.snapshot(space));
+                let out_area = self.work_area_for(&name);
+                self.workspaces[idx]
+                    .layouts
+                    .insert(name, layout::build(kind, snap, out_area));
+            }
+            self.arrange_all();
             self.queue_redraw();
             // Tiles moved under a possibly-stationary cursor — refresh focus.
             self.refresh_pointer_focus();
         } else {
             // Inactive: windows are stashed (in no Space). Build the snapshot from
             // the stash + each window's per-window WinId.
-            let items = self.workspaces[idx]
+            let items: Vec<_> = self.workspaces[idx]
                 .stashed
                 .iter()
                 .filter_map(|(w, loc)| {
                     let st = layout::window_state(w)?;
                     let geo = Rectangle::new(*loc, w.geometry().size);
-                    Some((st.id, geo, st.placement))
+                    let centre = smithay::utils::Point::<f64, smithay::utils::Logical>::from((
+                        (loc.x + geo.size.w / 2) as f64,
+                        (loc.y + geo.size.h / 2) as f64,
+                    ));
+                    Some(((st.id, geo, st.placement), centre))
                 })
                 .collect();
-            let snap = LayoutSnapshot { items };
-            self.workspaces[idx].layout = layout::build(kind, snap, area);
+            // Split the stash by the screen each window was last on, so every output
+            // gets a layout that tracks its own windows.
+            let mut per_output: std::collections::BTreeMap<String, Vec<_>> =
+                std::collections::BTreeMap::new();
+            for (item, centre) in items {
+                per_output
+                    .entry(self.output_name_at(centre))
+                    .or_default()
+                    .push(item);
+            }
+            let outputs: Vec<String> =
+                self.layout_outputs().iter().map(|o| o.name()).collect();
+            self.workspaces[idx].layouts.clear();
+            for name in outputs {
+                let items = per_output.remove(&name).unwrap_or_default();
+                let out_area = self.work_area_for(&name);
+                self.workspaces[idx]
+                    .layouts
+                    .insert(name, layout::build(kind, LayoutSnapshot { items }, out_area));
+            }
             // No arrange now: activate_workspace arranges the target on entry.
         }
 
-        tracing::info!(idx, mode = self.workspaces[idx].layout.name(), "layout set");
+        tracing::info!(idx, mode = ?self.workspaces[idx].kind, "layout set");
         self.publish_layouts();
     }
 
@@ -316,7 +344,7 @@ impl TheCore {
     /// re-pressing the key never rebuilds or disturbs the existing layout — unlike a
     /// toggle, pressing the same key twice keeps you there.
     pub fn set_active_mode(&mut self, kind: LayoutKind) {
-        let name = self.workspaces[self.active_workspace].layout.name();
+        let name = self.workspaces[self.active_workspace].kind.mode_str();
         let already = match kind {
             LayoutKind::Tiled => name == "tiled",
             LayoutKind::Mixed(_) => name == "mixed",
@@ -350,15 +378,22 @@ impl TheCore {
         // keep acting on the window's OLD role (re-tiling a just-floated window, or
         // re-mapping a just-tiled one), same as set_workspace_layout does.
         self.cancel_pointer_grab();
-        self.with_layout(|layout, space, area| layout.toggle_float(space, area, &window));
-        self.with_layout(|layout, space, area| layout.arrange(space, area));
+        let out = self.output_name_for_window(&window);
+        self.with_layout_on(&out, |layout, space, area| {
+            layout.toggle_float(space, area, &window)
+        });
+        self.arrange_all();
         // Keep force_float consistent with this manual per-window choice: a window the
         // user just tiled is no longer force-floating (even if its app is pinned), so
         // the (frozen, now is_user_decided) flag matches reality.
         let pinned =
             layout::app_id_of(&window).is_some_and(|id| self.always_float_apps.contains(&id));
-        let floats_now = layout::window_state(&window)
-            .is_some_and(|s| self.workspaces[self.active_workspace].layout.floats(s.id));
+        let out = self.output_name_for_window(&window);
+        let floats_now = layout::window_state(&window).is_some_and(|s| {
+            self.workspaces[self.active_workspace]
+                .layout(&out)
+                .is_some_and(|l| l.floats(s.id))
+        });
         layout::set_force_float(&window, floats_now && pinned);
         // Raise the just-toggled (still-focused) window to the top. arrange re-raises
         // all floats, so without this a freshly-floated window could sit under an
@@ -416,15 +451,20 @@ impl TheCore {
             // Target = what the layout WANTS now that force_float changed. On unpin this
             // is should_float, so a dialog / fixed-size window stays floating instead of
             // being wrongly tiled; on pin it's true.
-            let desired = self.workspaces[self.active_workspace].layout.wants_float(w);
-            if self.workspaces[self.active_workspace].layout.floats(id) != desired {
-                self.with_layout(|layout, space, area| layout.toggle_float(space, area, w));
+            let out = self.output_name_for_window(w);
+            let ws = &self.workspaces[self.active_workspace];
+            let desired = ws.layout(&out).is_some_and(|l| l.wants_float(w));
+            let floats = ws.layout(&out).is_some_and(|l| l.floats(id));
+            if floats != desired {
+                self.with_layout_on(&out, |layout, space, area| {
+                    layout.toggle_float(space, area, w)
+                });
                 if desired {
                     floated.push(w.clone());
                 }
             }
         }
-        self.with_layout(|layout, space, area| layout.arrange(space, area));
+        self.arrange_all();
         // Newly-floated windows (and the focused one) go on top so they aren't hidden
         // under older floats — arrange preserves existing float z-order otherwise.
         for w in &floated {
@@ -442,8 +482,17 @@ impl TheCore {
     /// [`GutterResizeGrab`]: crate::grabs::GutterResizeGrab
     /// [`Layout::resize_gutter`]: crate::layout::Layout::resize_gutter
     pub fn resize_active_gutter(&mut self, gutter: &layout::Gutter, delta_fraction: f32) {
-        self.with_layout(|layout, _space, _area| layout.resize_gutter(gutter, delta_fraction));
-        self.with_layout(|layout, space, area| layout.arrange(space, area));
+        // The gutter belongs to one screen's layout — resolve it from the gutter's
+        // own rect rather than assuming the primary output.
+        let centre = smithay::utils::Point::<f64, smithay::utils::Logical>::from((
+            (gutter.rect.loc.x + gutter.rect.size.w / 2) as f64,
+            (gutter.rect.loc.y + gutter.rect.size.h / 2) as f64,
+        ));
+        let out = self.output_name_at(centre);
+        self.with_layout_on(&out, |layout, _space, _area| {
+            layout.resize_gutter(gutter, delta_fraction)
+        });
+        self.arrange_all();
         self.queue_redraw();
     }
 
@@ -516,19 +565,25 @@ impl TheCore {
                 // In a pure-tiled workspace it is a no-op and the arrange below
                 // re-tiles — nothing can float there, so that is the honest
                 // outcome.
-                self.with_layout(|layout, space, area| {
-                    layout.toggle_float(space, area, window);
-                    layout.arrange(space, area);
+                let out = self.output_name_at(pos);
+                self.with_layout_on(&out, |layout, space, area| {
+                    layout.toggle_float(space, area, window)
                 });
+                self.arrange_all();
                 self.queue_redraw();
                 self.needs_pointer_refresh = true;
                 return;
             }
         }
-        self.with_layout(|layout, space, area| {
-            layout.drag_end(space, area, window, pos);
-            layout.arrange(space, area);
-        });
+        // The drop decides the screen. If the window came from ANOTHER monitor, hand it
+        // over first — the target's relocate cannot place a window it has never seen.
+        let out = self.output_name_at(pos);
+        if !self.hand_window_to_output(window, &out) {
+            self.with_layout_on(&out, |layout, space, area| {
+                layout.drag_end(space, area, window, pos)
+            });
+        }
+        self.arrange_all();
         self.queue_redraw();
         // Tiles moved under a possibly-stationary cursor, but we're inside the grab's
         // pointer dispatch — defer the focus refresh to after it returns.
@@ -586,14 +641,16 @@ impl TheCore {
         // Detach from the source…
         let loc = if in_active {
             let loc = self.space.element_location(window).unwrap_or_default();
-            self.with_layout(|layout, _space, _area| layout.forget(window));
+            self.forget_window_everywhere(window);
             self.space.unmap_elem(window);
-            self.with_layout(|layout, space, area| layout.arrange(space, area));
+            self.arrange_all();
             loc
         } else {
             let (i, j) = stash_pos.expect("checked above");
             let (w, loc) = self.workspaces[i].stashed.remove(j);
-            self.workspaces[i].layout.forget(&w);
+            for layout in self.workspaces[i].layouts.values_mut() {
+                layout.forget(&w);
+            }
             loc
         };
 
@@ -602,8 +659,10 @@ impl TheCore {
             self.space.map_element(window.clone(), loc, false);
             // map_new ADOPTS the window into the layout (a bare arrange only lays out
             // windows the layout already tracks — the moved one would float unmanaged).
-            let at = crate::layout::LayoutArea { rect: self.pointer_work_area(), scroll: (0.0, 0.0).into() };
-            self.with_layout_in(at, |layout, space, area| layout.map_new(space, area, window.clone()));
+            let (out, at) = self.pointer_layout_target();
+            self.with_layout_in(&out, at, |layout, space, area| {
+                layout.map_new(space, area, window.clone())
+            });
         } else {
             self.workspaces[target].stashed.push((window.clone(), loc));
             // Deactivate while stashed, mirroring activate_workspace's stash path.
@@ -615,14 +674,10 @@ impl TheCore {
             // its next activation (the same snapshot+build path SetLayout uses for
             // inactive workspaces). Costs that workspace's transient layout state
             // (split ratios) — correctness over split memory, for now.
-            let name = self.workspaces[target].layout.name();
-            match crate::layout::LayoutKind::from_mode(name) {
-                Some(kind) => self.set_workspace_layout(target, kind),
-                None => tracing::warn!(
-                    name,
-                    "unknown layout kind; moved window joins on next SetLayout"
-                ),
-            }
+            // `kind` is kept in lockstep with the layouts, so there is no longer a
+            // name round-trip that could fail to parse.
+            let kind = self.workspaces[target].kind;
+            self.set_workspace_layout(target, kind);
         }
 
         // Re-anchor keyboard focus if the moved window had it: the new top window on
@@ -715,9 +770,9 @@ impl TheCore {
             // Let the active layout forget it (Floating: no-op), then unmap from the
             // authoritative Space, then re-arrange so the survivors fill the freed
             // space (tiled reflow; Floating's arrange is a no-op).
-            self.with_layout(|layout, _space, _area| layout.forget(&window));
+            self.forget_window_everywhere(&window);
             self.space.unmap_elem(&window);
-            self.with_layout(|layout, space, area| layout.arrange(space, area));
+            self.arrange_all();
             self.queue_redraw();
         }
         // Reap from every inactive workspace's stash too (Space::refresh only reaps
@@ -728,7 +783,9 @@ impl TheCore {
             let stashed = std::mem::take(&mut ws.stashed);
             for (w, loc) in stashed {
                 if w.toplevel().is_some_and(|t| t.wl_surface() == surface) {
-                    ws.layout.forget(&w);
+                    for layout in ws.layouts.values_mut() {
+                        layout.forget(&w);
+                    }
                 } else {
                     ws.stashed.push((w, loc));
                 }
@@ -894,14 +951,14 @@ impl TheCore {
     ) {
         if target == self.active_workspace {
             self.space.map_element(window.clone(), loc, false);
-            let at = crate::layout::LayoutArea { rect: self.pointer_work_area(), scroll: (0.0, 0.0).into() };
-            self.with_layout_in(at, |layout, space, area| layout.map_new(space, area, window.clone()));
+            let (out, at) = self.pointer_layout_target();
+            self.with_layout_in(&out, at, |layout, space, area| {
+                layout.map_new(space, area, window.clone())
+            });
         } else {
             self.workspaces[target].stashed.push((window, loc));
-            let name = self.workspaces[target].layout.name();
-            if let Some(kind) = crate::layout::LayoutKind::from_mode(name) {
-                self.set_workspace_layout(target, kind);
-            }
+            let kind = self.workspaces[target].kind;
+            self.set_workspace_layout(target, kind);
         }
     }
 
@@ -968,9 +1025,9 @@ impl TheCore {
             .unwrap_or_default();
 
         // Detach from the active workspace…
-        self.with_layout(|layout, _space, _area| layout.forget(window));
+        self.forget_window_everywhere(window);
         self.space.unmap_elem(window);
-        self.with_layout(|layout, space, area| layout.arrange(space, area));
+        self.arrange_all();
         // …into the new home (at the output origin — it will fill the output).
         home.stashed.push((window.clone(), home_loc));
         self.workspaces.insert(insert_at, home);

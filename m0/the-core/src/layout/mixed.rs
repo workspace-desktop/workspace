@@ -316,6 +316,10 @@ impl Layout for Mixed {
 
     // --- chrome + drag: delegate to the tiled subset (floating windows have none) ---
 
+    fn tracks(&self, win: WinId) -> bool {
+        self.floating.contains(&win) || self.tiled.tracks(win)
+    }
+
     fn gutters(&self) -> &[Gutter] {
         self.tiled.gutters()
     }

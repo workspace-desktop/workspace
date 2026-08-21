@@ -1645,7 +1645,9 @@ impl TheCore {
     /// [`drop_target`](crate::layout::Layout::drop_target)) and request a repaint.
     /// Driven by [`DragTileGrab`](crate::grabs::DragTileGrab) on each motion.
     pub fn update_drag_preview(&mut self, pos: Point<f64, Logical>) {
-        let preview = self.with_layout(|layout, space, area| layout.drop_target(space, area, pos));
+        let out = self.output_name_at(pos);
+        let preview =
+            self.with_layout_on(&out, |layout, space, area| layout.drop_target(space, area, pos));
         if preview != self.drag_preview {
             // Restart the fade/scale-in only when the drop ZONE changes (not when the
             // pill merely follows the cursor within the same zone).
@@ -1682,15 +1684,193 @@ impl TheCore {
         &mut self,
         f: impl FnOnce(&mut dyn Layout, &mut Space<Window>, LayoutArea) -> R,
     ) -> R {
+        let output = self.layout_output_name();
         let area = self.area();
-        self.with_layout_in(area, f)
+        self.with_layout_in(&output, area, f)
     }
 
-    /// [`Self::with_layout`] against an explicit area. Used for placing a NEW window,
-    /// which goes on the output under the POINTER rather than the layout's own output
-    /// (see [`Self::pointer_work_area`]).
+    /// The outputs the tiling layout runs on, in a stable order: every non-mirror
+    /// output. A MIRROR shows its source's pixels, so laying out into it separately
+    /// would fight the source.
+    pub fn layout_outputs(&self) -> Vec<smithay::output::Output> {
+        self.space
+            .outputs()
+            .filter(|o| !self.displays.mirrors.contains_key(&o.name()))
+            .cloned()
+            .collect()
+    }
+
+    /// The output whose layout answers workspace-wide questions (mode name, whether a
+    /// window floats): the one the layout is "anchored" to. See `layout_output`.
+    pub fn layout_output_name(&self) -> String {
+        self.layout_output().map(|o| o.name()).unwrap_or_default()
+    }
+
+    /// The output `window` belongs to: the one containing the centre of its geometry.
+    /// A window straddling two screens has ONE owner, so it cannot be laid out twice.
+    pub fn output_name_for_window(&self, window: &Window) -> String {
+        let centre = self.space.element_location(window).map(|loc| {
+            let size = window.geometry().size;
+            loc + smithay::utils::Point::<i32, Logical>::from((size.w / 2, size.h / 2))
+        });
+        centre
+            .and_then(|c| {
+                self.space
+                    .outputs()
+                    .find(|o| {
+                        !self.displays.mirrors.contains_key(&o.name())
+                            && self.space.output_geometry(o).is_some_and(|g| g.contains(c))
+                    })
+                    .map(|o| o.name())
+            })
+            .unwrap_or_else(|| self.layout_output_name())
+    }
+
+    /// The output under `pos` (global logical), else the layout output.
+    pub fn output_name_at(&self, pos: Point<f64, Logical>) -> String {
+        let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
+        self.space
+            .outputs()
+            .find(|o| {
+                !self.displays.mirrors.contains_key(&o.name())
+                    && self.space.output_geometry(o).is_some_and(|g| g.contains(p))
+            })
+            .map(|o| o.name())
+            .unwrap_or_else(|| self.layout_output_name())
+    }
+
+    /// Run `f` against the active workspace's layout FOR ONE OUTPUT, with that
+    /// output's own work area. Every layout operation is scoped to a screen — which
+    /// is what lets a window tile, resize and reflow on the monitor it is actually on.
+    pub fn with_layout_on<R>(
+        &mut self,
+        output_name: &str,
+        f: impl FnOnce(&mut dyn Layout, &mut Space<Window>, LayoutArea) -> R,
+    ) -> R {
+        let area = self.work_area_for(output_name);
+        self.with_layout_in(output_name, area, f)
+    }
+
+    /// Arrange EVERY output's layout. Replaces the old single `arrange`, which laid
+    /// every window in the session out over one screen's rect.
+    pub fn arrange_all(&mut self) {
+        // Prune layouts for monitors that are gone first, or every connector name ever
+        // seen would keep a layout (and its per-window state) alive for the session.
+        let live: std::collections::HashSet<String> =
+            self.space.outputs().map(|o| o.name()).collect();
+        for ws in &mut self.workspaces {
+            ws.retain_outputs(&live);
+        }
+        for output in self.layout_outputs() {
+            let name = output.name();
+            self.with_layout_on(&name, |layout, space, area| layout.arrange(space, area));
+        }
+    }
+
+    /// The work area of the output named `output_name`, falling back to the layout
+    /// output's when that output is gone.
+    pub fn work_area_for(&self, output_name: &str) -> LayoutArea {
+        let rect = self
+            .space
+            .outputs()
+            .find(|o| o.name() == output_name)
+            .and_then(|o| self.work_area_of(o))
+            .unwrap_or_else(|| self.non_exclusive_geometry());
+        LayoutArea {
+            rect,
+            scroll: (0.0, 0.0).into(),
+        }
+    }
+
+    /// Drop `window` from EVERY output's layout in the active workspace. A window is
+    /// only ever tracked by one screen's layout, but which one is not always known at
+    /// the call site (it may already have been unmapped), and `forget` is idempotent.
+    pub fn forget_window_everywhere(&mut self, window: &Window) {
+        let idx = self.active_workspace;
+        for layout in self.workspaces[idx].layouts.values_mut() {
+            layout.forget(window);
+        }
+    }
+
+    /// Every output's tab bars. Shell chrome is drawn for the whole desk, so it has to
+    /// come from every screen's layout, not just one.
+    pub fn all_tab_bars(&mut self) -> Vec<crate::layout::TabBar> {
+        let mut out = Vec::new();
+        for output in self.layout_outputs() {
+            let name = output.name();
+            out.extend(self.with_layout_on(&name, |layout, _, _| layout.tab_bars().to_vec()));
+        }
+        out
+    }
+
+    /// Every output's tile rects (see [`Self::all_tab_bars`]).
+    pub fn all_tiles(&mut self) -> Vec<(crate::layout::WinId, Rectangle<i32, Logical>)> {
+        let mut out = Vec::new();
+        for output in self.layout_outputs() {
+            let name = output.name();
+            out.extend(self.with_layout_on(&name, |layout, _, _| layout.tiles()));
+        }
+        out
+    }
+
+    /// Hand `window` to the layout of the output under `pos`, if it is not already
+    /// there. A drag that crosses monitors has to MOVE the window between layouts:
+    /// every other output forgets it and the target adopts it, because the target's
+    /// `drag_end` relocate only works on a window already in its tree. Returns true
+    /// when a handover happened, so the caller knows the drop point was consumed.
+    pub fn hand_window_to_output(&mut self, window: &Window, output_name: &str) -> bool {
+        let Some(id) = crate::layout::window_state(window).map(|s| s.id) else {
+            return false;
+        };
+        let idx = self.active_workspace;
+        if self.workspaces[idx]
+            .layout(output_name)
+            .is_some_and(|l| l.tracks(id))
+        {
+            return false; // already this screen's window
+        }
+        let others: Vec<String> = self.workspaces[idx]
+            .layouts
+            .keys()
+            .filter(|n| n.as_str() != output_name)
+            .cloned()
+            .collect();
+        for name in others {
+            if let Some(layout) = self.workspaces[idx].layouts.get_mut(&name) {
+                layout.forget(window);
+            }
+        }
+        let w = window.clone();
+        self.with_layout_on(output_name, |layout, space, area| {
+            layout.map_new(space, area, w)
+        });
+        true
+    }
+
+    /// Where a window the user is mapping RIGHT NOW should go: the name and work area
+    /// of the output under the pointer. A desktop puts a window you just opened on the
+    /// screen you are working on.
+    pub fn pointer_layout_target(&self) -> (String, LayoutArea) {
+        let rect = self.pointer_work_area();
+        let centre = smithay::utils::Point::<f64, Logical>::from((
+            (rect.loc.x + rect.size.w / 2) as f64,
+            (rect.loc.y + rect.size.h / 2) as f64,
+        ));
+        (
+            self.output_name_at(centre),
+            LayoutArea {
+                rect,
+                scroll: (0.0, 0.0).into(),
+            },
+        )
+    }
+
+    /// [`Self::with_layout_on`] against an explicit area. Used for placing a NEW
+    /// window, which goes on the output under the POINTER (see
+    /// [`Self::pointer_work_area`]).
     pub fn with_layout_in<R>(
         &mut self,
+        output_name: &str,
         area: LayoutArea,
         f: impl FnOnce(&mut dyn Layout, &mut Space<Window>, LayoutArea) -> R,
     ) -> R {
@@ -1699,31 +1879,12 @@ impl TheCore {
         // seconds without a config-watch thread.
         crate::layout::tiled::set_gap(layout_config().gap);
         let idx = self.active_workspace;
-
-        // Disjoint field borrows: the guard owns the layout slot, `f` gets the space.
+        // Disjoint field borrows: `workspaces` and `space` are sibling fields, so both
+        // can be borrowed mutably at once. The layout is created on demand for an
+        // output that has not been laid out on yet.
         let space = &mut self.space;
-        let slot = &mut self.workspaces[idx].layout;
-
-        /// Restores the taken layout into its slot on drop (normal return or panic).
-        struct Restore<'a> {
-            slot: &'a mut Box<dyn Layout>,
-            layout: Option<Box<dyn Layout>>,
-        }
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                if let Some(layout) = self.layout.take() {
-                    *self.slot = layout;
-                }
-            }
-        }
-
-        let taken = std::mem::replace(slot, Box::new(crate::layout::floating::Floating));
-        let mut guard = Restore {
-            slot,
-            layout: Some(taken),
-        };
-        let layout = guard.layout.as_deref_mut().expect("layout taken above");
-        f(layout, space, area)
+        let layout = self.workspaces[idx].layout_mut(output_name);
+        f(layout.as_mut(), space, area)
     }
 
     /// Show/hide the app launcher (bound to `Super+Space`; see [`crate::input`]).

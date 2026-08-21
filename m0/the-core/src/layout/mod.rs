@@ -22,6 +22,7 @@ pub mod mixed;
 pub mod tiled;
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 use smithay::desktop::{Space, Window};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge;
@@ -327,6 +328,17 @@ pub trait Layout {
     /// Whether the float/tile placement of window `id` was already decided (auto at
     /// map/commit, or a manual toggle), so a per-commit re-sync must not override it.
     /// Default: false. (Mixed tracks this; single-mode layouts don't mix.)
+    /// Whether this layout currently TRACKS `win`.
+    ///
+    /// Per-output layouts need it to hand a window over when a drag crosses screens:
+    /// the source layout must forget the window and the target must ADOPT it, which
+    /// `drag_end`'s relocate cannot do for a window it has never seen (it would drop
+    /// the window on the floor). Defaults to false — a layout that tracks nothing per
+    /// window (Floating) always lets the target adopt, which for it is just a map.
+    fn tracks(&self, _win: WinId) -> bool {
+        false
+    }
+
     fn is_user_decided(&self, _id: WinId) -> bool {
         false
     }
@@ -340,7 +352,17 @@ pub trait Layout {
 /// in [`TheCore::space`](crate::state::TheCore::space) instead, so the `Space`
 /// stays authoritative for everything on screen.
 pub struct Workspace {
-    pub layout: Box<dyn Layout>,
+    /// One layout PER OUTPUT, keyed by output name. Tiling used to be a single
+    /// layout computed over a single rect (the primary output's work area), so
+    /// windows only ever tiled on one screen: on any other monitor nothing tiled,
+    /// a tiled window could not be resized (its gutters live inside the layout's
+    /// own rect), moving a window across did not re-tile it, and the tiling modes
+    /// looked inert. Each screen now owns its own layout of the same `kind`.
+    ///
+    /// Entries are created on demand by [`Self::layout_mut`] — an output that has
+    /// never been laid out on has no entry, and a monitor that is unplugged keeps
+    /// its layout until [`Self::retain_outputs`] drops it.
+    pub layouts: BTreeMap<String, Box<dyn Layout>>,
     /// Windows of this workspace while it is INACTIVE, with last-known location.
     pub stashed: Vec<(Window, Point<i32, Logical>)>,
     /// Stable identity, unique for the session. Dynamic workspaces insert and
@@ -360,7 +382,7 @@ impl Workspace {
     /// A fresh Floating workspace with no stashed windows.
     pub fn new_floating() -> Self {
         Self {
-            layout: Box::new(floating::Floating),
+            layouts: BTreeMap::new(),
             stashed: Vec::new(),
             stable_id: next_workspace_id(),
             fullscreen_home: false,
@@ -373,14 +395,7 @@ impl Workspace {
     /// kind is constructible.
     pub fn new_of(kind: LayoutKind) -> Self {
         Self {
-            layout: build(
-                kind,
-                LayoutSnapshot { items: Vec::new() },
-                LayoutArea {
-                    rect: smithay::utils::Rectangle::from_size((800, 600).into()),
-                    scroll: (0.0, 0.0).into(),
-                },
-            ),
+            layouts: BTreeMap::new(),
             stashed: Vec::new(),
             stable_id: next_workspace_id(),
             fullscreen_home: false,
@@ -392,12 +407,87 @@ impl Workspace {
     /// fixed-size apps auto-float, and any window can be toggled with Super+F.
     pub fn new_mixed() -> Self {
         Self {
-            layout: Box::new(mixed::Mixed::new()),
+            layouts: BTreeMap::new(),
             stashed: Vec::new(),
             stable_id: next_workspace_id(),
             fullscreen_home: false,
             kind: LayoutKind::Mixed(tiled::TilingStrategy::Bsp),
         }
+    }
+}
+
+impl Workspace {
+    /// A placeholder area for a layout built before its output's real work area is
+    /// known. Every caller passes the real rect to `arrange` immediately after, and
+    /// `build` only uses the area to seed geometry it then recomputes.
+    fn seed_area() -> LayoutArea {
+        LayoutArea {
+            rect: smithay::utils::Rectangle::from_size((800, 600).into()),
+            scroll: (0.0, 0.0).into(),
+        }
+    }
+
+    /// This workspace's layout for `output`, created on demand in the workspace's
+    /// current [`kind`](Self::kind).
+    pub fn layout_mut(&mut self, output: &str) -> &mut Box<dyn Layout> {
+        let kind = self.kind;
+        self.layouts.entry(output.to_string()).or_insert_with(|| {
+            build(kind, LayoutSnapshot { items: Vec::new() }, Self::seed_area())
+        })
+    }
+
+    /// This workspace's layout for `output`, if one has been built.
+    pub fn layout(&self, output: &str) -> Option<&dyn Layout> {
+        self.layouts.get(output).map(|b| b.as_ref())
+    }
+
+    /// Drop layouts for outputs that no longer exist (monitor unplugged). Keeping
+    /// them would leak one layout per connector name ever seen.
+    pub fn retain_outputs(&mut self, live: &std::collections::HashSet<String>) {
+        self.layouts.retain(|name, _| live.contains(name));
+    }
+}
+
+#[cfg(test)]
+mod workspace_layout_tests {
+    use super::*;
+
+    /// Each screen gets its OWN layout, created on demand in the workspace's mode.
+    /// Tiling used to be one layout over one rect, so only one monitor ever tiled.
+    #[test]
+    fn every_output_gets_its_own_layout() {
+        let mut ws = Workspace::new_mixed();
+        assert!(ws.layouts.is_empty(), "layouts are built lazily");
+        assert_eq!(ws.layout_mut("DP-1").name(), "mixed");
+        assert_eq!(ws.layout_mut("DP-3").name(), "mixed");
+        assert_eq!(ws.layouts.len(), 2, "one layout per output");
+        assert!(ws.layout("DP-2").is_none(), "untouched output has no layout");
+    }
+
+    /// A monitor that is unplugged must not leak its layout (and the per-window state
+    /// inside it) for the rest of the session.
+    #[test]
+    fn unplugged_outputs_drop_their_layout() {
+        let mut ws = Workspace::new_mixed();
+        ws.layout_mut("DP-1");
+        ws.layout_mut("DP-2");
+        ws.layout_mut("DP-3");
+        let live: std::collections::HashSet<String> =
+            ["DP-1".to_string(), "DP-3".to_string()].into_iter().collect();
+        ws.retain_outputs(&live);
+        assert_eq!(ws.layouts.len(), 2);
+        assert!(ws.layout("DP-2").is_none(), "unplugged monitor's layout was kept");
+        assert!(ws.layout("DP-1").is_some());
+    }
+
+    /// A layout built on demand follows the workspace's CURRENT mode, so a screen that
+    /// is first used after a mode switch does not come up in the old mode.
+    #[test]
+    fn on_demand_layout_uses_the_workspace_mode() {
+        let mut ws = Workspace::new_floating();
+        assert_eq!(ws.layout_mut("DP-1").name(), "floating");
+        ws.kind = LayoutKind::Tiled;
+        assert_eq!(ws.layout_mut("DP-9").name(), "tiled", "new screen uses the new mode");
     }
 }
 

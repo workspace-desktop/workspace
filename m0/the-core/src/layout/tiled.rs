@@ -1273,6 +1273,10 @@ impl Layout for Tiled {
         }
     }
 
+    fn tracks(&self, win: WinId) -> bool {
+        self.tree.leaves.contains_key(&win)
+    }
+
     fn gutters(&self) -> &[Gutter] {
         &self.gutters
     }

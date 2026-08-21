@@ -748,14 +748,15 @@ impl TheCore {
                     // Both return the window to focus, so the block below is shared.
                     // Detach is checked first (its button sits inside the tab).
                     let tab_win = if button == BTN_LEFT {
-                        self.with_layout(|layout, _, _| {
+                        let out = self.output_name_at(loc);
+                        self.with_layout_on(&out, |layout, _, _| {
                             layout.tab_detach(loc).or_else(|| layout.click_tab(loc))
                         })
                     } else {
                         None
                     };
                     if let Some(active_win) = tab_win {
-                        self.with_layout(|layout, space, area| layout.arrange(space, area));
+                        self.arrange_all();
                         // Give the newly-shown window keyboard focus + activated state.
                         let win_handle = self
                             .space
@@ -793,7 +794,12 @@ impl TheCore {
                     // held, so don't start it for other buttons.) Floating returns Move
                     // (ignored here), so only ResizeGutter diverts.
                     let action = if button == BTN_LEFT {
-                        self.with_layout(|layout, space, area| {
+                        // The gutter under the cursor belongs to the layout of the
+                        // screen the cursor is on — a single-output lookup could only
+                        // ever find gutters on one monitor, so a tiled window was not
+                        // resizable anywhere else.
+                        let out = self.output_name_at(loc);
+                        self.with_layout_on(&out, |layout, space, area| {
                             layout.pointer_action(space, area, loc)
                         })
                     } else {
