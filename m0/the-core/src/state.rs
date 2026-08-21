@@ -545,10 +545,13 @@ impl TheCore {
             &dh,
             vec![smithay::reexports::wayland_server::protocol::wl_shm::Format::Abgr8888],
         );
-        // Do not advertise zwlr_screencopy globally: every Wayland client could otherwise
-        // bypass portal consent and repeatedly force synchronous full-scene readbacks on the
-        // compositor thread. Keep the implementation dormant until client authorization is
-        // tied to the portal's inherited capability.
+        // zwlr_screencopy IS advertised — but only to the screencast portal, via
+        // `GlobalDispatch::can_view` on the manager (see `crate::screencopy`). The
+        // protocol has no consent step, so every other client is denied even the sight
+        // of the global; the portal is what asks the user. This is what lets
+        // xdg-desktop-portal-wlr serve `org.freedesktop.impl.portal.ScreenCast`, which
+        // is how OBS and friends capture the screen.
+        dh.create_global::<Self, crate::screencopy::ScreencopyManager, _>(3, ());
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let mut seat_state = SeatState::new();
         let data_device_state = DataDeviceState::new::<Self>(&dh);
@@ -996,10 +999,9 @@ impl TheCore {
         // A helper for the accept path shared by both socket modes: accept and
         // register the client, logging (not panicking) on a per-client failure.
         let insert_client = move |stream: std::os::unix::net::UnixStream, data: &mut CalloopData| {
-            if let Err(err) = data
-                .display_handle
-                .insert_client(stream, Arc::new(ClientState::default()))
-            {
+            // Resolve the permission BEFORE the stream moves into insert_client.
+            let client_state = Arc::new(ClientState::for_stream(&stream));
+            if let Err(err) = data.display_handle.insert_client(stream, client_state) {
                 tracing::warn!(?err, "failed to insert a new wayland client");
             }
         };
@@ -2989,6 +2991,52 @@ pub const VT_PENDING_TTL: Duration = Duration::from_secs(60);
 #[derive(Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
+    /// May this client bind `zwlr_screencopy_v1`? Decided ONCE, from the connecting
+    /// socket's peer credentials, before the client has sent a single request — so the
+    /// answer cannot be influenced by anything the client does later. See
+    /// [`crate::authz::pid_is_screencast_portal`].
+    pub screencast_allowed: bool,
+}
+
+/// The pid on the other end of a connected AF_UNIX socket, or `None`.
+///
+/// `UnixStream::peer_cred` is still nightly-only, so this is the `SO_PEERCRED`
+/// getsockopt it wraps. The kernel fills the struct at CONNECT time, so it cannot be
+/// spoofed by the peer and stays valid even if the peer later execs or exits.
+fn peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` is a correctly sized, initialised `ucred` and `len` describes it;
+    // the fd is borrowed from a live `UnixStream` for the duration of the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::addr_of_mut!(cred).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    (rc == 0 && cred.pid > 0).then_some(cred.pid as u32)
+}
+
+impl ClientState {
+    /// Build the per-client state for a freshly accepted connection, resolving the
+    /// screencast permission from the socket's peer credentials while they are still
+    /// unambiguous (the peer is alive and has done nothing yet).
+    fn for_stream(stream: &std::os::unix::net::UnixStream) -> Self {
+        let screencast_allowed = peer_pid(stream)
+            .is_some_and(crate::authz::pid_is_screencast_portal);
+        Self {
+            compositor_state: CompositorClientState::default(),
+            screencast_allowed,
+        }
+    }
 }
 
 impl ClientData for ClientState {
