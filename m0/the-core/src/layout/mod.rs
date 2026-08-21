@@ -680,6 +680,36 @@ pub fn prefullscreen_geometry(window: &Window) -> Option<Rectangle<i32, Logical>
     })
 }
 
+/// The window's location+size before `maximize_request`, cleared on the way back.
+/// Separate from [`PreFullscreen`] because xdg lets a window be maximized AND
+/// fullscreen at once — sharing one slot would make whichever came back first
+/// restore the other's geometry.
+struct PreMaximize(RefCell<Option<Rectangle<i32, Logical>>>);
+
+pub fn set_premaximize_geometry(window: &Window, geo: Option<Rectangle<i32, Logical>>) {
+    let Some(toplevel) = window.toplevel() else {
+        return;
+    };
+    with_states(toplevel.wl_surface(), |states| {
+        states
+            .data_map
+            .insert_if_missing(|| PreMaximize(RefCell::new(None)));
+        if let Some(cell) = states.data_map.get::<PreMaximize>() {
+            *cell.0.borrow_mut() = geo;
+        }
+    });
+}
+
+pub fn premaximize_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> {
+    let toplevel = window.toplevel()?;
+    with_states(toplevel.wl_surface(), |states| {
+        states
+            .data_map
+            .get::<PreMaximize>()
+            .and_then(|cell| *cell.0.borrow())
+    })
+}
+
 /// Read the per-window [`WindowState`], if one has been minted for `window`.
 pub fn window_state(window: &Window) -> Option<WindowState> {
     let toplevel = window.toplevel()?;

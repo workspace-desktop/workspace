@@ -422,6 +422,120 @@ impl XdgShellHandler for TheCore {
         self.refresh_windows_snapshot();
     }
 
+    /// The maximise button. Two behaviours, because a tiling desktop and a floating
+    /// one want different things from it:
+    ///
+    /// - `layout.maximizeToNewWorkspace` ON: the window gets a workspace of ITS OWN,
+    ///   created on the fly and collapsing again when it unmaximises — the same
+    ///   machinery fullscreen already uses, so nothing else can tile alongside it.
+    ///   Only on screens that HAVE workspaces: with `workspacesOnlyOnPrimary` a
+    ///   secondary screen never shows a workspace switch, so conjuring one there
+    ///   would move the window somewhere the user cannot follow it to.
+    /// - otherwise: the ordinary thing — fill the current screen's work area.
+    ///
+    /// Either way the window is left MAXIMIZED (not fullscreen): it keeps the bar,
+    /// which is what a maximise button means, and what the client asked for.
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
+        let Some(window) = self
+            .space
+            .elements()
+            .find(|w| {
+                w.toplevel()
+                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
+            })
+            .cloned()
+        else {
+            // Stashed on an inactive workspace: record the state in place and let it
+            // take effect when that workspace is next activated, rather than yanking
+            // the user across (mirrors fullscreen_request).
+            let size = self.non_exclusive_geometry().size;
+            surface.with_pending_state(|st| {
+                st.states.set(XdgState::Maximized);
+                st.size = Some(size);
+            });
+            surface.send_configure();
+            return;
+        };
+        // Remember where it was, but only the FIRST time — a re-request while
+        // maximised must not overwrite the original with the maximised geometry.
+        if crate::layout::premaximize_geometry(&window).is_none() {
+            let prev = Rectangle::new(
+                self.space.element_location(&window).unwrap_or_default(),
+                window.geometry().size,
+            );
+            crate::layout::set_premaximize_geometry(&window, Some(prev));
+        }
+
+        let own_workspace = crate::state::layout_config().maximize_to_new_workspace
+            && self.screen_has_workspaces(&window);
+        if own_workspace {
+            // Records the origin workspace and collapses the home on the way back.
+            self.fullscreen_to_new_workspace(&window);
+        }
+
+        // The work area of the screen it is ON — maximise fills the screen minus the
+        // bar, and after a move that screen is the one it landed on.
+        let area = self.work_area_for(&self.output_name_for_window(&window)).rect;
+        surface.with_pending_state(|st| {
+            st.states.set(XdgState::Maximized);
+            st.size = Some(area.size);
+        });
+        surface.send_configure();
+        if self.space.elements().any(|w| w == &window) {
+            self.space.map_element(window.clone(), area.loc, true);
+        }
+        self.arrange_all();
+        self.queue_redraw();
+        self.refresh_windows_snapshot();
+    }
+
+    /// Restore a maximised window: back to its remembered geometry, and back to the
+    /// workspace it came from if maximising gave it one of its own (which then
+    /// collapses, exactly as an unfullscreen does).
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
+        let window = self
+            .space
+            .elements()
+            .find(|w| {
+                w.toplevel()
+                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
+            })
+            .cloned()
+            .or_else(|| {
+                self.workspaces.iter().find_map(|ws| {
+                    ws.stashed
+                        .iter()
+                        .map(|(w, _)| w)
+                        .find(|w| {
+                            w.toplevel()
+                                .is_some_and(|t| t.wl_surface() == surface.wl_surface())
+                        })
+                        .cloned()
+                })
+            });
+        let prev = window.as_ref().and_then(crate::layout::premaximize_geometry);
+        surface.with_pending_state(|st| {
+            st.states.unset(XdgState::Maximized);
+            st.size = prev.map(|r| r.size);
+        });
+        surface.send_configure();
+        if let Some(window) = window {
+            crate::layout::set_premaximize_geometry(&window, None);
+            // No-op unless maximising actually moved it.
+            self.return_from_fullscreen_workspace(&window);
+            if let Some(prev) = prev {
+                if self.space.elements().any(|w| w == &window) {
+                    self.space.map_element(window.clone(), prev.loc, true);
+                }
+            }
+            self.arrange_all();
+        }
+        self.queue_redraw();
+        self.refresh_windows_snapshot();
+    }
+
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
         let window = self

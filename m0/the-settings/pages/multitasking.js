@@ -121,6 +121,12 @@ function build(ctx) {
             layoutCfg.workspacesOnlyOnPrimary === true,
             (on) => patchLayout({ workspacesOnlyOnPrimary: on }),
         ),
+        switchRow(
+            'Maximise gives a window its own workspace',
+            'Created on the fly and closed again when the window is restored. Only on screens that have workspaces; elsewhere maximise just fills the screen',
+            layoutCfg.maximizeToNewWorkspace === true,
+            (on) => patchLayout({ maximizeToNewWorkspace: on }),
+        ),
     ]));
 
 

@@ -1827,6 +1827,16 @@ impl TheCore {
         owner == output_name
     }
 
+    /// Whether the screen `window` is on participates in workspace switching. With
+    /// `layout.workspacesOnlyOnPrimary` only the primary does, so a maximise on a
+    /// secondary screen must not conjure a workspace that screen never shows.
+    pub fn screen_has_workspaces(&self, window: &Window) -> bool {
+        if !layout_config().workspaces_only_on_primary {
+            return true;
+        }
+        self.output_name_for_window(window) == self.layout_output_name()
+    }
+
     /// Every output's tab bars. Shell chrome is drawn for the whole desk, so it has to
     /// come from every screen's layout, not just one.
     pub fn all_tab_bars(&mut self) -> Vec<crate::layout::TabBar> {
@@ -3085,6 +3095,11 @@ pub struct LayoutCfg {
     /// `workspaces-only-on-primary` behaves. Off by default: it changes what a
     /// workspace switch does, which should be the user's explicit choice.
     pub workspaces_only_on_primary: bool,
+    /// `layout.maximizeToNewWorkspace` — the maximise button gives a window a
+    /// workspace of its own (created on the fly, collapsing when it unmaximises),
+    /// instead of just filling the current screen. Only on screens that HAVE
+    /// workspaces: with `workspaces_only_on_primary` that is the primary alone.
+    pub maximize_to_new_workspace: bool,
 }
 
 pub fn layout_config() -> LayoutCfg {
@@ -3121,12 +3136,17 @@ pub fn layout_config() -> LayoutCfg {
                 .get("workspacesOnlyOnPrimary")
                 .and_then(|b| b.as_bool())
                 .unwrap_or(false),
+            maximize_to_new_workspace: l
+                .get("maximizeToNewWorkspace")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false),
         })
     })()
     .unwrap_or(LayoutCfg {
         gap: 4,
         new_workspaces: crate::layout::LayoutKind::Mixed(crate::layout::tiled::TilingStrategy::Bsp),
         workspaces_only_on_primary: false,
+        maximize_to_new_workspace: false,
     });
     *guard = Some((Instant::now(), cfg));
     cfg
