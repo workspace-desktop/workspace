@@ -39,8 +39,9 @@ use super::{
 
 /// Inset applied around and between tiles, in logical pixels. A single knob: it
 /// is subtracted as a half-gap on every interior edge of every leaf, so adjacent
-/// tiles end up `GAP` px apart and the outermost tiles sit `GAP / 2` from the
-/// work-area edge. Bumping this is the only change needed to retune spacing.
+/// tiles end up `GAP` px apart — and the whole grid is inset by a further `GAP`
+/// from the work-area edge, so the margin around the outside MATCHES the gutters
+/// inside it. Bumping this is the only change needed to retune spacing.
 static GAP_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(4);
 
 /// Set the tile gutter width (config `layout.gap`, px). Applied by
@@ -625,9 +626,13 @@ fn layout_tree(
 ) -> Vec<(WinId, Rectangle<i32, Logical>)> {
     let mut out = Vec::with_capacity(tree.len());
     if let Some(root) = tree.root {
-        // Outer margin: inset the whole work area by half a gap so the outermost
-        // tiles sit gap()/2 from the edge (mirroring the gap() between interior tiles).
-        layout_node(tree, root, inset(area, gap() / 2), &mut out, 0);
+        // Outer margin: a FULL gap, so the space around the grid reads the same as
+        // the space between tiles. Each leaf then takes another half-gap off its own
+        // edges, and two neighbours contribute half each — so an interior gutter is
+        // gap() wide and the outer margin is gap() too. (It used to inset by half,
+        // which made the screen edge look half as loose as every gutter and left the
+        // wallpaper barely visible around the grid.)
+        layout_node(tree, root, inset(area, gap()), &mut out, 0);
     }
     out
 }
@@ -1007,11 +1012,17 @@ impl Tiled {
         if ids.is_empty() {
             return Vec::new();
         }
+        // Outer margin, so the wallpaper shows around the grid and the screen edge
+        // reads the same as the gutters inside it (see `layout_tree`): half here,
+        // half again per tile below. MONOCLE is deliberately excluded — its contract
+        // is that every window fills the work area exactly (Macroscope High), which
+        // is also what a user picking "one window at a time" is asking for.
+        let outer = inset(area, gap() / 2);
         let raw = match self.strategy {
-            TilingStrategy::Rows => rows(area, &ids),
+            TilingStrategy::Rows => rows(outer, &ids),
             TilingStrategy::Monocle => monocle(area, &ids),
-            TilingStrategy::Spiral => fib(area, &ids, MFACT, false),
-            TilingStrategy::Dwindle => fib(area, &ids, MFACT, true),
+            TilingStrategy::Spiral => fib(outer, &ids, MFACT, false),
+            TilingStrategy::Dwindle => fib(outer, &ids, MFACT, true),
             TilingStrategy::Bsp => unreachable!("handled above"),
         };
         // Monocle stacks windows that each fill the WHOLE work area — no inter-tile
@@ -1485,7 +1496,9 @@ fn collect_leaves(
 fn gutters_for(tree: &Tree, area: Rectangle<i32, Logical>) -> Vec<Gutter> {
     let mut out = Vec::new();
     if let Some(root) = tree.root {
-        gutters_node(tree, root, inset(area, gap() / 2), &mut out, 0);
+        // Same outer inset as `layout_tree` — a gutter strip that does not line up
+        // with the tiles it sits between cannot be grabbed.
+        gutters_node(tree, root, inset(area, gap()), &mut out, 0);
     }
     out
 }
@@ -1645,9 +1658,10 @@ mod tests {
         assert_eq!(rects.len(), 1);
         let (win, r) = rects[0];
         assert_eq!(win, 1);
-        // Single leaf == root inset by gap()/2 on every side.
-        assert_eq!(r.loc, Point::from((gap() / 2, gap() / 2)));
-        assert_eq!(r.size, Size::from((1000 - gap(), 800 - gap())));
+        // Single leaf == root inset by a FULL gap on every side, so the wallpaper
+        // shows around it by the same amount as an interior gutter.
+        assert_eq!(r.loc, Point::from((gap(), gap())));
+        assert_eq!(r.size, Size::from((1000 - 2 * gap(), 800 - 2 * gap())));
     }
 
     // (b) Two windows split 50/50 along the default (horizontal) orientation.
@@ -1658,17 +1672,19 @@ mod tests {
         rects.sort_by_key(|(_, r)| r.loc.x);
         assert_eq!(rects.len(), 2);
 
-        // Work area after the outer margin: x in [2, 998], width 996; the shared
-        // boundary is at the midpoint (2 + 996/2 = 500), each side then loses
-        // gap()/2 (=2) at the shared edge.
+        // Work area after the FULL-gap outer margin: x in [g, 1000-g]; the shared
+        // boundary is at its midpoint (500), and each side then loses gap()/2 at
+        // that shared edge.
+        let g = gap();
+        let h = g / 2;
         let (_, left) = rects[0];
         let (_, right) = rects[1];
-        // Left: from x=2 to the gutter (500 - 2).
-        assert_eq!(left.loc, Point::from((2, 2)));
-        assert_eq!(left.size, Size::from((500 - 2 - 2, 800 - 4)));
-        // Right: from (500 + 2) to 998.
-        assert_eq!(right.loc, Point::from((500 + 2, 2)));
-        assert_eq!(right.size, Size::from((998 - (500 + 2), 800 - 4)));
+        // Left: from x=g to the gutter (500 - h).
+        assert_eq!(left.loc, Point::from((g, g)));
+        assert_eq!(left.size, Size::from((500 - h - g, 800 - 2 * g)));
+        // Right: from (500 + h) to 1000-g.
+        assert_eq!(right.loc, Point::from((500 + h, g)));
+        assert_eq!(right.size, Size::from((1000 - g - (500 + h), 800 - 2 * g)));
         // Equal halves.
         assert_eq!(left.size.w, right.size.w);
         // gap() px between them.
@@ -1688,12 +1704,12 @@ mod tests {
         // margin, last ends at the inset right edge) and share full height.
         let mut by_x = rects.clone();
         by_x.sort_by_key(|(_, r)| r.loc.x);
-        assert_eq!(by_x[0].1.loc.x, gap() / 2);
+        assert_eq!(by_x[0].1.loc.x, gap());
         let last = by_x.last().unwrap().1;
-        assert_eq!(last.loc.x + last.size.w, 1200 - gap() / 2);
+        assert_eq!(last.loc.x + last.size.w, 1200 - gap());
         for (_, r) in &rects {
-            assert_eq!(r.loc.y, gap() / 2);
-            assert_eq!(r.size.h, 800 - gap());
+            assert_eq!(r.loc.y, gap());
+            assert_eq!(r.size.h, 800 - 2 * gap());
         }
     }
 
@@ -1711,9 +1727,9 @@ mod tests {
         // Survivors still cover the full width.
         let mut by_x = rects.clone();
         by_x.sort_by_key(|(_, r)| r.loc.x);
-        assert_eq!(by_x[0].1.loc.x, gap() / 2);
+        assert_eq!(by_x[0].1.loc.x, gap());
         let last = by_x.last().unwrap().1;
-        assert_eq!(last.loc.x + last.size.w, 1200 - gap() / 2);
+        assert_eq!(last.loc.x + last.size.w, 1200 - gap());
     }
 
     // (e) A single-child split collapses on removal (tree shape, not just geo).
@@ -1734,7 +1750,7 @@ mod tests {
         // And it now fills the area minus gaps, like a fresh single window.
         let rects = t.compute(area(1000, 800));
         assert_eq!(rects.len(), 1);
-        assert_eq!(rects[0].1.size, Size::from((1000 - gap(), 800 - gap())));
+        assert_eq!(rects[0].1.size, Size::from((1000 - 2 * gap(), 800 - 2 * gap())));
     }
 
     // (f) Output-resize re-flows proportionally (same tree, different area).
@@ -1754,8 +1770,8 @@ mod tests {
         assert_eq!(l[0].1.size.w, l[1].1.size.w);
         assert!(l[0].1.size.w > s[0].1.size.w);
         // Full-width coverage at the new size.
-        assert_eq!(l[0].1.loc.x, gap() / 2);
-        assert_eq!(l[1].1.loc.x + l[1].1.size.w, 2000 - gap() / 2);
+        assert_eq!(l[0].1.loc.x, gap());
+        assert_eq!(l[1].1.loc.x + l[1].1.size.w, 2000 - gap());
         assert!(!overlaps_any(&large));
     }
 
@@ -1837,7 +1853,7 @@ mod tests {
         let g = g.unwrap();
         assert_eq!(g.boundary, 0);
         assert_eq!(g.axis, Orientation::Horizontal);
-        assert_eq!(g.span, 1000 - gap()); // span is the split area minus the outer half-gaps
+        assert_eq!(g.span, 1000 - 2 * gap()); // the split area, minus the outer margin
                                         // Deep inside the left tile is not a gutter.
         assert!(t.gutter_under(Point::from((120.0, 400.0)), 6).is_none());
     }
