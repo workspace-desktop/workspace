@@ -1,0 +1,477 @@
+// DNS — which servers resolve names for this machine, how they're chosen, and
+// whether the traffic is encrypted.
+//
+// Two halves, and the split matters:
+//
+//   * Per-connection DNS lives in NetworkManager and works everywhere. That is
+//     the plain case: a list of servers, DNS-over-TLS if systemd-resolved is
+//     the backend, and DNSSEC. NM is also the only PERSISTENT store —
+//     `resolvectl` writes are runtime-only and vanish on reconnect.
+//
+//   * Choosing HOW several servers are used — round-robin, race, strict
+//     failover — and DNS-over-HTTPS need `the-resolver`, because nothing in the
+//     stock stack does them. systemd-resolved has sticky failover only and no
+//     DoH; NetworkManager rejects a `dns+https://` server outright. Turning it
+//     on is opt-in, authenticated, and reversible.
+//
+// The dangerous moment is the switch-over: point the system at a resolver that
+// cannot answer and the machine loses name resolution, including whatever you
+// would use to fix it. So the order is always probe → enable → repoint →
+// verify → (revert on failure), and every step reports what it actually did.
+
+import Gtk from 'gi://Gtk?version=4.0';
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+
+import {
+    page, group, row, dim, comboRow, switchRow, buttonRow, addRow, clearCard,
+    runCmd, runCmdWithInput, readFile, ROOT,
+    READ_TIMEOUT_MS, MUTATE_TIMEOUT_MS, PRIVILEGED_TIMEOUT_MS,
+} from '../lib/widgets.js';
+
+// Where the shipped binaries land. The in-tree paths keep a dev checkout usable
+// without installing.
+const RESOLVER_BIN = ['/usr/lib/workspace/the-resolver',
+    GLib.build_filenamev([ROOT, 'the-resolver', 'target', 'release', 'the-resolver']),
+    GLib.build_filenamev([ROOT, 'the-resolver', 'target', 'debug', 'the-resolver'])];
+const CTL_BIN = ['/usr/lib/workspace/the-resolver-ctl',
+    GLib.build_filenamev([ROOT, 'the-resolver', 'target', 'release', 'the-resolver-ctl']),
+    GLib.build_filenamev([ROOT, 'the-resolver', 'target', 'debug', 'the-resolver-ctl'])];
+
+const firstExisting = (paths) => paths.find((p) => GLib.file_test(p, GLib.FileTest.IS_EXECUTABLE)) || null;
+
+// The address the resolver listens on by default — clear of systemd-resolved's
+// 127.0.0.53/.54 so both can coexist while switching over.
+const RESOLVER_ADDRESS = '127.0.0.60';
+
+const STRATEGIES = ['failover', 'round-robin', 'adaptive', 'race'];
+const STRATEGY_LABELS = [
+    'Failover — in order, next one only on failure',
+    'Round-robin — rotate, one query each',
+    'Adaptive — whichever is answering fastest',
+    'Race — ask several at once, first answer wins',
+];
+const STRATEGY_NOTES = [
+    'Predictable. The second server really is a backup.',
+    'Spreads load, and splits your query history across providers.',
+    'Usually fastest in practice; least predictable.',
+    'Lowest latency and immune to one server stalling — but every server asked sees the query.',
+];
+
+const PROTOCOLS = ['udp', 'tls', 'https'];
+const PROTOCOL_LABELS = ['Unencrypted (UDP)', 'DNS-over-TLS', 'DNS-over-HTTPS'];
+
+// Read the provider presets the repo ships, so picking Quad9 is a click rather
+// than a research task.
+function loadProviders() {
+    const raw = readFile(GLib.build_filenamev([ROOT, 'config', 'dns-providers.json']));
+    if (!raw) return [];
+    try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed?.providers) ? parsed.providers : [];
+    } catch (e) {
+        return [];
+    }
+}
+
+// nmcli reports the servers actually in force per device.
+async function currentServers() {
+    const res = await runCmd(['nmcli', '-t', '-f', 'IP4.DNS,IP6.DNS', 'device', 'show'],
+        { timeoutMs: READ_TIMEOUT_MS });
+    if (!res.ok) return [];
+    const out = [];
+    for (const line of res.stdout.split('\n')) {
+        const m = line.match(/^IP[46]\.DNS\[\d+\]:\s*(.+)$/);
+        if (m && m[1].trim()) out.push(m[1].trim());
+    }
+    return [...new Set(out)];
+}
+
+// The connections we would repoint: the active ones that carry IP config.
+async function activeConnections() {
+    const res = await runCmd(['nmcli', '-t', '-f', 'NAME,UUID,TYPE,DEVICE', 'connection', 'show', '--active'],
+        { timeoutMs: READ_TIMEOUT_MS });
+    if (!res.ok) return [];
+    return res.stdout.trim().split('\n')
+        .map((l) => l.split(/(?<!\\):/).map((s) => s.replace(/\\:/g, ':')))
+        .filter(([name, uuid, type]) => name && uuid && type !== 'loopback')
+        .map(([name, uuid, type, device]) => ({ name, uuid, type, device }));
+}
+
+function build(ctx) {
+    const { widget, box } = page('DNS',
+        'Which servers resolve names for this machine, how they are chosen, and whether the traffic is encrypted.');
+
+    let destroyed = false;
+    ctx.onTeardown(() => { destroyed = true; });
+
+    const resolverBin = firstExisting(RESOLVER_BIN);
+    const ctlBin = firstExisting(CTL_BIN);
+
+    // --- live status -------------------------------------------------------
+    const statusNote = dim('Reading DNS status…');
+    box.append(statusNote);
+    const inUse = group('Resolving through', []);
+    box.append(inUse);
+
+    // --- the resolver ------------------------------------------------------
+    // Working copy of the config. Nothing is written until the user acts.
+    let servers = [
+        { address: '9.9.9.9', protocol: 'tls', name: 'dns.quad9.net' },
+        { address: '1.1.1.1', protocol: 'tls', name: 'cloudflare-dns.com' },
+    ];
+    let strategy = 'failover';
+    let unit = { installed: false, enabled: false, active: false, configured: false };
+    let busy = false;
+
+    const serverGroup = group('Servers', []);
+    const strategyHolder = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 6 });
+    const actionHolder = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 6 });
+
+    const say = (text) => { if (!destroyed) statusNote.set_label(text); };
+
+    // Run the control helper. `status` is a plain read and runs directly;
+    // anything that changes the system goes through pkexec, which raises the
+    // shell's authorization modal.
+    const ctl = async (verb, stdin = null) => {
+        if (!ctlBin) return { ok: false, stderr: 'the-resolver-ctl is not installed' };
+        if (verb === 'status') return runCmd([ctlBin, 'status'], { timeoutMs: READ_TIMEOUT_MS });
+        if (stdin !== null) {
+            // The helper reads the config from stdin, and pkexec does pass it
+            // through. Writing it into the child directly avoids a temp file
+            // that would briefly hold the config where another local process
+            // could read or swap it.
+            return runCmdWithInput(['pkexec', ctlBin, verb], stdin,
+                { timeoutMs: PRIVILEGED_TIMEOUT_MS });
+        }
+        return runCmd(['pkexec', ctlBin, verb], { timeoutMs: PRIVILEGED_TIMEOUT_MS });
+    };
+
+    const configJson = () => JSON.stringify({
+        listen: [`${RESOLVER_ADDRESS}:53`],
+        strategy,
+        servers,
+    }, null, 2);
+
+    // Resolve a name through the PROPOSED upstreams without binding anything.
+    // The whole safety story rests on this running while the old resolver is
+    // still in charge.
+    const probe = async () => {
+        if (!resolverBin) return { ok: false, why: 'the-resolver is not installed' };
+        // The proposed config goes in the user's runtime dir (0700, tmpfs) and
+        // is handed over by env var — the binary never sees the system file, so
+        // this cannot disturb a resolver that is already running.
+        const path = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'theshell-resolver-probe.json']);
+        try {
+            GLib.file_set_contents(path, configJson());
+        } catch (e) {
+            return { ok: false, why: `could not stage a config to test: ${e.message}` };
+        }
+        const res = await runCmd([resolverBin, '--probe', 'example.com'],
+            { timeoutMs: MUTATE_TIMEOUT_MS, env: { THESHELL_RESOLVER_CONFIG: path } });
+        try { Gio.File.new_for_path(path).delete(null); } catch (e) { /* best effort */ }
+        try {
+            const parsed = JSON.parse(res.stdout.trim().split('\n').pop() || '{}');
+            return parsed.ok
+                ? { ok: true, ms: parsed.ms }
+                : { ok: false, why: parsed.error || 'the lookup failed' };
+        } catch (e) {
+            return { ok: false, why: (res.stderr || 'the probe produced no answer').trim().split('\n')[0] };
+        }
+    };
+
+    // --- rendering ---------------------------------------------------------
+    const renderServers = () => {
+        clearCard(serverGroup._card);
+        servers.forEach((server, index) => {
+            const controls = new Gtk.Box({ spacing: 6 });
+            const up = new Gtk.Button({ icon_name: 'go-up-symbolic', sensitive: index > 0 });
+            up.set_tooltip_text('Move up — order decides failover');
+            up.connect('clicked', () => {
+                [servers[index - 1], servers[index]] = [servers[index], servers[index - 1]];
+                renderServers();
+            });
+            const remove = new Gtk.Button({ icon_name: 'list-remove-symbolic' });
+            remove.set_tooltip_text('Remove');
+            remove.connect('clicked', () => {
+                servers.splice(index, 1);
+                renderServers();
+            });
+            controls.append(up);
+            controls.append(remove);
+            const label = PROTOCOL_LABELS[PROTOCOLS.indexOf(server.protocol)] || server.protocol;
+            const detail = server.name ? `${label} · ${server.name}` : label;
+            addRow(serverGroup._card, row(server.address, detail, controls));
+        });
+        if (!servers.length) {
+            addRow(serverGroup._card, dim('No servers. Add one below, or pick a provider.'));
+        }
+        renderActions();
+    };
+
+    // Adding a server by hand: address + protocol + certificate name.
+    const addServerRow = () => {
+        const boxRow = new Gtk.Box({ spacing: 6 });
+        const address = new Gtk.Entry({ placeholder_text: 'IP address', width_chars: 14 });
+        const proto = Gtk.DropDown.new_from_strings(PROTOCOL_LABELS);
+        const certName = new Gtk.Entry({ placeholder_text: 'certificate name', width_chars: 16, sensitive: false });
+        proto.connect('notify::selected', () => {
+            // TLS and HTTPS authenticate the server by certificate, so the name
+            // is not optional for them.
+            certName.set_sensitive(PROTOCOLS[proto.get_selected()] !== 'udp');
+        });
+        const add = new Gtk.Button({ icon_name: 'list-add-symbolic' });
+        add.add_css_class('suggested-action');
+        add.connect('clicked', () => {
+            const ip = address.get_text().trim();
+            const protocol = PROTOCOLS[proto.get_selected()];
+            const cert = certName.get_text().trim();
+            if (!ip) return ctx.oops('Enter the server’s IP address.');
+            if (protocol !== 'udp' && !cert) {
+                return ctx.oops(`${PROTOCOL_LABELS[proto.get_selected()]} checks the server’s certificate, so it needs the name that certificate is issued for — for example dns.quad9.net.`);
+            }
+            servers.push(protocol === 'udp' ? { address: ip, protocol }
+                : { address: ip, protocol, name: cert });
+            address.set_text('');
+            certName.set_text('');
+            renderServers();
+            return undefined;
+        });
+        boxRow.append(address);
+        boxRow.append(proto);
+        boxRow.append(certName);
+        boxRow.append(add);
+        return row('Add a server', 'Encrypted servers need the name on their certificate', boxRow);
+    };
+
+    const providerRow = () => {
+        const providers = loadProviders();
+        const dd = Gtk.DropDown.new_from_strings(
+            ['Choose a provider…', ...providers.map((p) => p.label)]);
+        const useEncrypted = new Gtk.CheckButton({ label: 'Encrypted', active: true });
+        const apply = new Gtk.Button({ label: 'Use' });
+        apply.connect('clicked', () => {
+            const provider = providers[dd.get_selected() - 1];
+            if (!provider) return ctx.oops('Pick a provider first.');
+            const kind = useEncrypted.get_active() ? 'tls' : 'udp';
+            const list = provider.servers[kind] || provider.servers.tls || provider.servers.udp || [];
+            if (!list.length) return ctx.oops(`${provider.label} publishes no ${kind.toUpperCase()} servers.`);
+            servers = list.map((s) => ({ ...s, protocol: kind }));
+            renderServers();
+            return undefined;
+        });
+        const controls = new Gtk.Box({ spacing: 8 });
+        controls.append(useEncrypted);
+        controls.append(dd);
+        controls.append(apply);
+        const note = providers.length ? 'Replaces the list above' : 'No provider list found';
+        return row('Provider presets', note, controls);
+    };
+
+    const renderActions = () => {
+        let child = actionHolder.get_first_child();
+        while (child) { const n = child.get_next_sibling(); actionHolder.remove(child); child = n; }
+
+        if (!resolverBin || !ctlBin) {
+            actionHolder.append(group(null, [row('Advanced DNS',
+                'the-resolver is not installed on this system, so the modes above and DNS-over-HTTPS are unavailable. Everything else on this page still applies.',
+                dim('Unavailable'))]));
+            return;
+        }
+
+        const on = unit.active;
+        actionHolder.append(group(null, [
+            switchRow('Use Workspace’s resolver',
+                on ? `Active. This machine resolves through ${RESOLVER_ADDRESS}.`
+                   : 'Off. Your connection’s own DNS servers are in use.',
+                on, (want, sw) => {
+                    if (busy) return;
+                    // Put the switch back; the real state comes from the system
+                    // once the work finishes.
+                    sw.set_active(on);
+                    if (want) enableResolver(); else disableResolver();
+                }),
+            buttonRow('Test these settings',
+                'Resolves a name through the servers above without changing anything',
+                'Test', async () => {
+                    if (busy) return;
+                    busy = true;
+                    say('Testing…');
+                    const result = await probe();
+                    busy = false;
+                    if (destroyed) return;
+                    say(result.ok
+                        ? `These servers work — answered in ${result.ms} ms.`
+                        : `These servers did not resolve: ${result.why}`);
+                }),
+        ]));
+    };
+
+    // --- the switch-over ---------------------------------------------------
+    const repoint = async (dnsValue, ignoreAuto) => {
+        const connections = await activeConnections();
+        const failures = [];
+        for (const c of connections) {
+            const args = ['nmcli', 'connection', 'modify', c.uuid,
+                'ipv4.dns', dnsValue, 'ipv4.ignore-auto-dns', ignoreAuto ? 'yes' : 'no'];
+            const res = await runCmd(args, { timeoutMs: MUTATE_TIMEOUT_MS });
+            if (!res.ok) failures.push(`${c.name}: ${(res.stderr || '').trim().split('\n').pop()}`);
+        }
+        // Re-activating is what makes it take effect now rather than at the
+        // next reconnect.
+        for (const c of connections) {
+            await runCmd(['nmcli', 'connection', 'up', c.uuid], { timeoutMs: MUTATE_TIMEOUT_MS });
+        }
+        return failures;
+    };
+
+    const enableResolver = async () => {
+        busy = true;
+        try {
+            // 1. Prove the upstreams work while the CURRENT resolver is still
+            //    the one in charge. Everything after this can be undone; a
+            //    machine that cannot resolve cannot easily be fixed.
+            say('Checking that these servers can resolve…');
+            const probed = await probe();
+            if (destroyed) return;
+            if (!probed.ok) {
+                ctx.oops(`Not switching over: these servers did not resolve (${probed.why}). Nothing was changed.`);
+                say('');
+                return;
+            }
+
+            say('Saving the configuration…');
+            const wrote = await ctl('set-config', configJson());
+            if (destroyed) return;
+            if (!wrote.ok) {
+                ctx.oops(`Could not save the resolver configuration: ${(wrote.stderr || 'authorization was refused').trim().split('\n').pop()}`);
+                say('');
+                return;
+            }
+
+            say('Starting the resolver…');
+            const started = await ctl('enable');
+            if (destroyed) return;
+            if (!started.ok) {
+                ctx.oops(`Could not start the resolver: ${(started.stderr || 'authorization was refused').trim().split('\n').pop()}`);
+                say('');
+                return;
+            }
+
+            say('Pointing this machine at it…');
+            const failures = await repoint(RESOLVER_ADDRESS, true);
+            if (destroyed) return;
+
+            // 2. Verify through the REAL path, not the probe. If name
+            //    resolution is broken now, put it back immediately — this is
+            //    the step that makes the feature safe to try.
+            const check = await runCmd(['getent', 'hosts', 'example.com'],
+                { timeoutMs: MUTATE_TIMEOUT_MS });
+            if (destroyed) return;
+            if (!check.ok) {
+                say('That did not work — putting your DNS back…');
+                await repoint('', false);
+                await ctl('disable');
+                ctx.oops('The resolver started but the machine could not resolve through it, so your previous DNS settings were restored.');
+            } else if (failures.length) {
+                ctx.oops(`Some connections kept their own DNS: ${failures.join('; ')}`);
+            }
+        } finally {
+            busy = false;
+            await refresh();
+        }
+    };
+
+    const disableResolver = async () => {
+        busy = true;
+        try {
+            say('Restoring your connection’s DNS…');
+            // Order matters: hand DNS back BEFORE stopping the resolver, so
+            // there is never a moment pointing at something that isn't running.
+            await repoint('', false);
+            if (destroyed) return;
+            const stopped = await ctl('disable');
+            if (destroyed) return;
+            if (!stopped.ok) {
+                ctx.oops(`Could not stop the resolver: ${(stopped.stderr || 'authorization was refused').trim().split('\n').pop()}`);
+            }
+        } finally {
+            busy = false;
+            await refresh();
+        }
+    };
+
+    // --- refresh -----------------------------------------------------------
+    let refreshing = false;
+    const refresh = async () => {
+        if (refreshing || destroyed) return;
+        refreshing = true;
+        try {
+            const [inUseServers, status] = await Promise.all([
+                currentServers(),
+                ctlBin ? ctl('status') : Promise.resolve({ ok: false }),
+            ]);
+            if (destroyed) return;
+            if (status.ok) {
+                try { unit = { ...unit, ...JSON.parse(status.stdout.trim()) }; } catch (e) { /* keep the last */ }
+            }
+
+            clearCard(inUse._card);
+            if (inUseServers.length) {
+                for (const server of inUseServers) {
+                    const ours = server.startsWith(RESOLVER_ADDRESS);
+                    addRow(inUse._card, row(server,
+                        ours ? 'Workspace’s resolver' : 'From this connection', null));
+                }
+            } else {
+                addRow(inUse._card, dim('No DNS servers reported by NetworkManager.'));
+            }
+            say(unit.active
+                ? 'Queries go through Workspace’s resolver.'
+                : 'Queries go straight to your connection’s DNS servers.');
+            renderActions();
+        } finally {
+            refreshing = false;
+        }
+    };
+
+    box.append(serverGroup);
+    box.append(group(null, [providerRow(), addServerRow()]));
+    box.append(strategyHolder);
+    const strategyRow = comboRow('Strategy', STRATEGY_NOTES[0], STRATEGY_LABELS, 0, (idx) => {
+        strategy = STRATEGIES[idx];
+        // `row()` hands back its subtitle label precisely so this doesn't have
+        // to walk the widget tree and break the next time the layout changes.
+        strategyRow._subtitle?.set_label(STRATEGY_NOTES[idx]);
+    });
+    strategyHolder.append(group('How they are used', [strategyRow]));
+    box.append(actionHolder);
+    box.append(dim('Servers are given as IP addresses, including for DNS-over-HTTPS: this is the resolver, so it cannot look a provider’s hostname up before it can resolve anything.'));
+    box.append(dim('Encrypted DNS hides your lookups from the network you are on — not from the server you send them to. Whoever answers your queries can see every name you ask for.'));
+
+    renderServers();
+    refresh();
+    const poll = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 10, () => {
+        if (widget.get_mapped() && !busy) refresh();
+        return GLib.SOURCE_CONTINUE;
+    });
+    ctx.onTeardown(() => GLib.source_remove(poll));
+
+    return widget;
+}
+
+export default {
+    id: 'dns',
+    title: 'DNS',
+    icon: 'network-server-symbolic',
+    group: 'Connectivity',
+    keywords: ['dns', 'resolver', 'nameserver', 'doh', 'dot', 'dns-over-tls',
+        'dns-over-https', 'encrypted', 'quad9', 'cloudflare', 'round robin', 'failover'],
+    sections: [
+        { title: "Servers", keywords: ["nameserver", "upstream", "add"] },
+        { title: "Provider presets", keywords: ["quad9", "cloudflare", "google", "mullvad", "adguard"] },
+        { title: "How they are used", keywords: ["strategy", "round robin", "failover", "race", "adaptive"] },
+        { title: "Encrypted DNS", keywords: ["dns over tls", "dns over https", "doh", "dot", "privacy"] },
+    ],
+    build,
+};

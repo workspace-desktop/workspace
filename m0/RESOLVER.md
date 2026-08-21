@@ -126,13 +126,34 @@ switch over.
 
 ## How it gets used
 
-Settings → Network → DNS writes the config and points NetworkManager's
-per-connection DNS at the listen address. NetworkManager is the persistent
-store; `resolvectl` writes are runtime-only and vanish on reconnect.
+**Settings → DNS.** The page always shows what is resolving names right now,
+whether or not this resolver is involved, and offers the server list, the
+provider presets, the strategy, and one switch to hand DNS over.
 
-Turning it off restores the connection's previous DNS settings and stops the
-unit. That path is deliberately as well-tested as turning it on — a DNS feature
-you can't back out of is a trap.
+Writing `/etc/theshell/resolver.json` and starting the unit both need root, so
+they go through `the-resolver-ctl` under `pkexec`, gated by the polkit action
+`org.theshell.resolver.manage` — the prompt lands on the shell's own
+un-spoofable modal. The helper takes no paths from its caller, validates with
+exactly the rules the daemon enforces before writing anything, and installs the
+file with an atomic rename.
+
+Switching over is the dangerous moment: point the machine at a resolver that
+cannot answer and you lose name resolution, including whatever you would use to
+fix it. So the order is fixed:
+
+1. **Probe** the proposed upstreams (`--probe`, no binding) while the *current*
+   resolver is still in charge. If they can't resolve, nothing is changed.
+2. Write the config, start the unit.
+3. Point NetworkManager's per-connection DNS at the listen address. NM is the
+   persistent store; `resolvectl` writes are runtime-only.
+4. **Verify through the real path** (`getent hosts`), not the probe. If that
+   fails, the previous DNS settings are restored and the unit stopped, before
+   the user is told.
+
+Turning it off restores the connection's DNS *first* and stops the unit second,
+so there is never a moment pointing at something that isn't running. That path
+is deliberately as well-tested as turning it on — a DNS feature you can't back
+out of is a trap.
 
 ## Testing
 

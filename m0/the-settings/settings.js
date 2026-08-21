@@ -32,6 +32,7 @@ import multitasking from './pages/multitasking.js';
 import notifications from './pages/notifications.js';
 import network from './pages/network.js';
 import bluetooth from './pages/bluetooth.js';
+import dns from './pages/dns.js';
 import sound from './pages/sound.js';
 import power from './pages/power.js';
 import keyboard from './pages/keyboard.js';
@@ -48,7 +49,7 @@ import fonts from './pages/fonts.js';
 
 // Sidebar order (groups appear in first-page order).
 const PAGES = [
-    network, bluetooth,
+    network, dns, bluetooth,
     displays, appearance, fonts, bars, extensions, profiles, multitasking, notifications,
     sound, power, keyboard, mouse,
     apps, startup, datetime, users, privacy, about,
