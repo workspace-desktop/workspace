@@ -1682,11 +1682,22 @@ impl TheCore {
         &mut self,
         f: impl FnOnce(&mut dyn Layout, &mut Space<Window>, LayoutArea) -> R,
     ) -> R {
+        let area = self.area();
+        self.with_layout_in(area, f)
+    }
+
+    /// [`Self::with_layout`] against an explicit area. Used for placing a NEW window,
+    /// which goes on the output under the POINTER rather than the layout's own output
+    /// (see [`Self::pointer_work_area`]).
+    pub fn with_layout_in<R>(
+        &mut self,
+        area: LayoutArea,
+        f: impl FnOnce(&mut dyn Layout, &mut Space<Window>, LayoutArea) -> R,
+    ) -> R {
         // The configurable tile gutter rides along on every layout pass — the
         // TTL-cached read keeps a Settings change (`layout.gap`) live within
         // seconds without a config-watch thread.
         crate::layout::tiled::set_gap(layout_config().gap);
-        let area = self.area();
         let idx = self.active_workspace;
 
         // Disjoint field borrows: the guard owns the layout slot, `f` gets the space.

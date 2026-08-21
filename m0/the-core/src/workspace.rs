@@ -602,7 +602,8 @@ impl TheCore {
             self.space.map_element(window.clone(), loc, false);
             // map_new ADOPTS the window into the layout (a bare arrange only lays out
             // windows the layout already tracks — the moved one would float unmanaged).
-            self.with_layout(|layout, space, area| layout.map_new(space, area, window.clone()));
+            let at = crate::layout::LayoutArea { rect: self.pointer_work_area(), scroll: (0.0, 0.0).into() };
+            self.with_layout_in(at, |layout, space, area| layout.map_new(space, area, window.clone()));
         } else {
             self.workspaces[target].stashed.push((window.clone(), loc));
             // Deactivate while stashed, mirroring activate_workspace's stash path.
@@ -893,7 +894,8 @@ impl TheCore {
     ) {
         if target == self.active_workspace {
             self.space.map_element(window.clone(), loc, false);
-            self.with_layout(|layout, space, area| layout.map_new(space, area, window.clone()));
+            let at = crate::layout::LayoutArea { rect: self.pointer_work_area(), scroll: (0.0, 0.0).into() };
+            self.with_layout_in(at, |layout, space, area| layout.map_new(space, area, window.clone()));
         } else {
             self.workspaces[target].stashed.push((window, loc));
             let name = self.workspaces[target].layout.name();

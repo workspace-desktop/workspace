@@ -716,16 +716,30 @@ impl TheCore {
         }
     }
 
-    /// The (first) output's area not covered by exclusive layer surfaces, in
-    /// global logical coordinates. Falls back to a default if there is no output.
-    /// MIRROR outputs are skipped — a mirror occupies its source's region (and
-    /// may be smaller, e.g. a projector); using it as the work area would
-    /// shrink the tiling grid to the projector's size.
-    pub(crate) fn non_exclusive_geometry(&self) -> Rectangle<i32, Logical> {
-        self.space
-            .outputs()
-            .find(|o| !self.displays.mirrors.contains_key(&o.name()))
-            .or_else(|| self.space.outputs().next())
+    /// The output the tiling layout lives on: the user's configured PRIMARY, else the
+    /// first non-mirror output. It used to be unconditionally the FIRST output, which
+    /// ignored the primary the user had actually chosen — on a three-head desk whose
+    /// primary is the middle screen, every window was laid out on the far-LEFT one
+    /// ("new apps all end on the left screen").
+    ///
+    /// MIRROR outputs are skipped — a mirror occupies its source's region (and may be
+    /// smaller, e.g. a projector); using it as the work area would shrink the tiling
+    /// grid to the projector's size.
+    pub(crate) fn layout_output(&self) -> Option<smithay::output::Output> {
+        let usable = |o: &smithay::output::Output| !self.displays.mirrors.contains_key(&o.name());
+        self.primary_output()
+            .filter(usable)
+            .or_else(|| self.space.outputs().find(|o| usable(o)).cloned())
+            .or_else(|| self.space.outputs().next().cloned())
+    }
+
+    /// `output`'s area not covered by exclusive layer surfaces, in global logical
+    /// coordinates.
+    pub(crate) fn work_area_of(
+        &self,
+        output: &smithay::output::Output,
+    ) -> Option<Rectangle<i32, Logical>> {
+        Some(output)
             .and_then(|o| {
                 let geo = self.space.output_geometry(o)?;
                 let zone = layer_map_for_output(o).non_exclusive_zone();
@@ -746,7 +760,39 @@ impl TheCore {
                 let size = smithay::utils::Size::<i32, Logical>::from((w, h));
                 Some(Rectangle::new(geo.loc + loc, size))
             })
+    }
+
+    /// The layout's work area (see [`Self::layout_output`]). Falls back to a default
+    /// rect when there is no output at all.
+    pub(crate) fn non_exclusive_geometry(&self) -> Rectangle<i32, Logical> {
+        self.layout_output()
+            .and_then(|o| self.work_area_of(&o))
             .unwrap_or_else(|| Rectangle::from_size((800, 600).into()))
+    }
+
+    /// Where a window the user is opening RIGHT NOW should land: the work area of the
+    /// output under the pointer. A desktop puts a new window on the screen you are
+    /// working on, not on whichever one the compositor enumerated first. Falls back to
+    /// the layout output when the pointer is off every output.
+    ///
+    /// Only [`Layout::map_new`] uses this: `Floating::arrange` is a no-op, so a floating
+    /// window STAYS where it is mapped. A tiled window is still pulled back into the
+    /// layout output by the next `arrange` — tiling is single-output until per-output
+    /// layouts land, and placing it elsewhere would only make it jump.
+    pub(crate) fn pointer_work_area(&self) -> Rectangle<i32, Logical> {
+        let under = self.seat.get_pointer().map(|p| p.current_location()).and_then(|loc| {
+            let p = smithay::utils::Point::<i32, Logical>::from((loc.x as i32, loc.y as i32));
+            self.space
+                .outputs()
+                .find(|o| {
+                    !self.displays.mirrors.contains_key(&o.name())
+                        && self.space.output_geometry(o).is_some_and(|g| g.contains(p))
+                })
+                .cloned()
+        });
+        under
+            .and_then(|o| self.work_area_of(&o))
+            .unwrap_or_else(|| self.non_exclusive_geometry())
     }
 }
 
