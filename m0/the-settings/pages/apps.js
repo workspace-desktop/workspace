@@ -70,7 +70,7 @@ function build(ctx) {
 
     const rows = CATEGORIES.map(([label, types]) => appRow(label, types, (msg) => ctx.oops(msg)));
     box.append(group(null, rows));
-    box.append(dim('Startup applications and per-app permissions are planned alongside the notifications stack.'));
+    box.append(dim('Startup applications have their own page (System → Startup Apps). Per-app permissions arrive with the portal permission store.'));
     return widget;
 }
 
