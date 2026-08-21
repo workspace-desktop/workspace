@@ -7,7 +7,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import { page, group, comboRow, row, dim, plannedRow, spinRow, readConfig, writeConfigPatch } from '../lib/widgets.js';
+import { page, group, comboRow, row, dim, plannedRow, spinRow, switchRow, readConfig, writeConfigPatch } from '../lib/widgets.js';
 
 const LAYOUTS = ['mixed', 'tiled', 'rows', 'monocle', 'spiral', 'dwindle', 'floating'];
 const LAYOUT_LABELS = [
@@ -110,6 +110,19 @@ function build(ctx) {
         spinRow('Window gaps', 'Pixels between tiled windows', Number.isInteger(layoutCfg.gap) ? layoutCfg.gap : 4,
             (v) => patchLayout({ gap: v }), { min: 0, max: 64, step: 1 }),
     ]));
+
+    // Multi-monitor: confine workspace switching to the main screen, so a reference
+    // monitor keeps what is on it while you flip through workspaces on the primary.
+    // Mirrors GNOME's `workspaces-only-on-primary`.
+    box.append(group('Multiple monitors', [
+        switchRow(
+            'Only use multiple workspaces on the main monitor',
+            'Other screens keep their windows on every workspace',
+            layoutCfg.workspacesOnlyOnPrimary === true,
+            (on) => patchLayout({ workspacesOnlyOnPrimary: on }),
+        ),
+    ]));
+
 
     const wsCard = group('Workspaces', []);
     box.append(wsCard);

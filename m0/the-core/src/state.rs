@@ -3045,6 +3045,11 @@ mod tests {
 pub struct LayoutCfg {
     pub gap: i32,
     pub new_workspaces: crate::layout::LayoutKind,
+    /// `layout.workspacesOnlyOnPrimary` — switching workspace only changes the PRIMARY
+    /// screen; every other monitor keeps its windows, the way GNOME's
+    /// `workspaces-only-on-primary` behaves. Off by default: it changes what a
+    /// workspace switch does, which should be the user's explicit choice.
+    pub workspaces_only_on_primary: bool,
 }
 
 pub fn layout_config() -> LayoutCfg {
@@ -3077,11 +3082,16 @@ pub fn layout_config() -> LayoutCfg {
             gap: gap.unwrap_or(4),
             new_workspaces: mode
                 .unwrap_or(crate::layout::LayoutKind::Mixed(crate::layout::tiled::TilingStrategy::Bsp)),
+            workspaces_only_on_primary: l
+                .get("workspacesOnlyOnPrimary")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false),
         })
     })()
     .unwrap_or(LayoutCfg {
         gap: 4,
         new_workspaces: crate::layout::LayoutKind::Mixed(crate::layout::tiled::TilingStrategy::Bsp),
+        workspaces_only_on_primary: false,
     });
     *guard = Some((Instant::now(), cfg));
     cfg

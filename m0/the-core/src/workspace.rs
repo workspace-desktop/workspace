@@ -144,7 +144,19 @@ impl TheCore {
         // Stash the current active workspace's windows with their locations into
         // its Workspace. The active workspace keeps its windows in `space`; an
         // inactive one keeps them in `stashed`.
-        let windows: Vec<Window> = self.space.elements().cloned().collect();
+        // `layout.workspacesOnlyOnPrimary`: a workspace switch changes the PRIMARY
+        // screen only, and every other monitor keeps what is on it — the reference
+        // monitor stays put while you flip through workspaces on the main one. Windows
+        // on other screens are simply never stashed, so they stay mapped (and stay in
+        // their own output's layout, which is not touched).
+        let only_primary = crate::state::layout_config().workspaces_only_on_primary;
+        let primary = self.layout_output_name();
+        let windows: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|w| !only_primary || self.output_name_for_window(w) == primary)
+            .cloned()
+            .collect();
         let current: Vec<(Window, Point<i32, Logical>)> = windows
             .into_iter()
             .map(|w| {
