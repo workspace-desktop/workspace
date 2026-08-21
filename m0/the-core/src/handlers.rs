@@ -769,6 +769,13 @@ impl WlrLayerShellHandler for TheCore {
     // changes would sit half off-screen forever.
     fn new_popup(&mut self, _parent: WlrLayerSurface, popup: PopupSurface) {
         self.unconstrain_popup(&popup);
+        // TRACK it too: a layer popup only learns its parent here (the xdg
+        // new_popup above fires before the layer parent is set, so tracking
+        // there fails). Without a tracked popup, XdgShellHandler::grab can't
+        // build a popup grab — the pointer grab that dismisses a popover on a
+        // click outside it. That is why the quick-settings panel stayed open
+        // when clicking away from it (user report).
+        let _ = self.popups.track_popup(PopupKind::Xdg(popup));
     }
 
     fn new_layer_surface(

@@ -31,7 +31,8 @@ use smithay::{
     backend::{
         allocator::{
             gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
-            Fourcc,
+            format::FormatSet,
+            Fourcc, Modifier as DrmModifier,
         },
         drm::{
             compositor::{DrmCompositor, FrameFlags},
@@ -62,6 +63,12 @@ use smithay::{
 
 use crate::state::TheCore;
 use crate::CalloopData;
+
+/// How long a retiring `wl_output` global stays bindable-but-disabled before its
+/// registry slot is freed (see [`retire_output_global`]). Long enough to cover a
+/// client's in-flight registry bind, short enough that a monitor unplugged and
+/// replugged repeatedly can't pile globals up.
+const GLOBAL_RETIRE_GRACE: Duration = Duration::from_secs(5);
 
 render_elements! {
     /// Everything the udev path draws into one frame: the software cursor (front-most,
@@ -678,6 +685,36 @@ fn read_identity(
 /// per-GPU backend borrowed out of `state.udev`. `None` on any failure — one bad
 /// output must not take the others down.
 #[allow(clippy::too_many_arguments)]
+/// Retire an output's `wl_output` global WITHOUT racing clients into a protocol
+/// error: disable it now (clients get `global_remove` and stop advertising it),
+/// then free the registry slot a few seconds later. Freeing it immediately makes
+/// any bind already in flight fail with "Invalid binding of wl_output ... for
+/// global N", which disconnects that client — the failure mode that killed every
+/// app in the session when a display change was applied. Upstream
+/// `wayland_server::DisplayHandle::remove_global` documents exactly this
+/// two-step.
+/// Takes the two handles by reference (not `&mut TheCore`) so callers can invoke
+/// it while another field of the state — e.g. `state.udev` — is mutably borrowed.
+fn retire_output_global(
+    display_handle: &smithay::reexports::wayland_server::DisplayHandle,
+    loop_handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>,
+    global: GlobalId,
+) {
+    display_handle.disable_global::<TheCore>(global.clone());
+    let timer = smithay::reexports::calloop::timer::Timer::from_duration(GLOBAL_RETIRE_GRACE);
+    if loop_handle
+        .insert_source(timer, move |_, _, data| {
+            data.state
+                .display_handle
+                .remove_global::<TheCore>(global.clone());
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        })
+        .is_err()
+    {
+        tracing::warn!("udev: could not schedule the global retire; leaving it disabled");
+    }
+}
+
 fn create_connector_surface(
     space: &mut smithay::desktop::Space<smithay::desktop::Window>,
     display_handle: &smithay::reexports::wayland_server::DisplayHandle,
@@ -774,7 +811,13 @@ fn create_connector_surface(
     // From<DrmMode> derives the refresh precisely from clock/htotal/vtotal (handles
     // interlace / 59.94-style rates), more accurate than vrefresh()*1000.
     let output_mode = OutputMode::from(mode);
-    let global = output.create_global::<TheCore>(display_handle);
+    // NOTE: the wl_output global is created AFTER the DrmCompositor below, never
+    // here. Announcing it first and withdrawing it on failure kills every client
+    // that had a bind in flight ("Invalid binding of wl_output version 4 for
+    // global N" — wayland-backend frees the registry slot immediately, so the
+    // late bind finds nothing and the client is disconnected by protocol error).
+    // Enabling a monitor whose mode-set then failed took down the whole session
+    // that way (user report: every app closed when applying a display change).
     // `at` pins the position (a mode-change rebuild returns the output to its old
     // spot, a saved profile restores its arrangement); otherwise append right of
     // everything and advance the running edge.
@@ -790,32 +833,85 @@ fn create_connector_surface(
         Some(output_location.into()),
     );
     output.set_preferred(output_mode);
-    space.map_output(&output, output_location);
 
     let allocator = GbmAllocator::new(
         gbm.clone(),
         GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
     );
     let exporter = GbmFramebufferExporter::new(gbm.clone(), Some(render_node));
+    let render_formats = renderer.dmabuf_formats();
+    // A driver-specific (e.g. AMD DCC) modifier the RENDERER offers can still be
+    // unscannable on this connector's plane: the atomic test then fails with
+    // EINVAL for every format and the monitor never lights up (user report: the
+    // second display enabled but stayed black). Retry once with the universally
+    // scannable subset — linear and implicit modifiers — before giving up.
     let compositor = match GbmDrmCompositor::new(
         &output,
         drm_surface,
         None,
-        allocator,
-        exporter,
+        allocator.clone(),
+        exporter.clone(),
         [Fourcc::Argb8888, Fourcc::Xrgb8888],
-        renderer.dmabuf_formats(),
+        render_formats.clone(),
         drm.cursor_size(),
         Some(gbm.clone()),
     ) {
-        Ok(c) => c,
+        Ok(c) => Some(c),
         Err(e) => {
-            tracing::warn!(error = %e, "udev: DrmCompositor::new failed");
-            space.unmap_output(&output);
-            display_handle.remove_global::<TheCore>(global);
-            return None;
+            tracing::warn!(error = %e, "udev: DrmCompositor::new failed; retrying with linear/implicit modifiers");
+            None
         }
     };
+    let compositor = match compositor {
+        Some(c) => c,
+        None => {
+            let fallback: FormatSet = render_formats
+                .iter()
+                .filter(|f| {
+                    f.modifier == DrmModifier::Linear || f.modifier == DrmModifier::Invalid
+                })
+                .copied()
+                .collect();
+            if fallback.iter().next().is_none() {
+                tracing::warn!("udev: no linear/implicit scanout format; output stays down");
+                return None;
+            }
+            // DrmSurface is consumed by the failed attempt (not Clone) — make a
+            // fresh one for the retry.
+            let retry_surface = match drm.create_surface(crtc, mode, &[conn_handle]) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(error = %e, "udev: create_surface failed on the fallback retry");
+                    return None;
+                }
+            };
+            match GbmDrmCompositor::new(
+                &output,
+                retry_surface,
+                None,
+                allocator,
+                exporter,
+                [Fourcc::Argb8888, Fourcc::Xrgb8888],
+                fallback,
+                drm.cursor_size(),
+                Some(gbm.clone()),
+            ) {
+                Ok(c) => {
+                    tracing::info!("udev: scanout came up on the linear/implicit fallback");
+                    c
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "udev: DrmCompositor::new failed on the fallback too");
+                    return None;
+                }
+            }
+        }
+    };
+
+    // Proven: NOW announce the output and map it. Nothing below this line may
+    // fail in a way that withdraws the global (see the note above).
+    let global = output.create_global::<TheCore>(display_handle);
+    space.map_output(&output, output_location);
 
     used_crtcs.insert(crtc);
     tracing::info!(connector = ?info.interface(), width = w, height = h, "udev: scanout output up");
@@ -2132,9 +2228,7 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
             state
                 .hidden_dashes
                 .retain(|(o, _)| o != &surface.output);
-            state
-                .display_handle
-                .remove_global::<TheCore>(surface.global);
+            retire_output_global(&state.display_handle, &state.loop_handle, surface.global);
             tracing::info!(connector = ?surface.connector, "udev: output gone; surface dropped");
         }
     }
@@ -2250,9 +2344,7 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
             state
                 .hidden_dashes
                 .retain(|(o, _)| o != &surface.output);
-            state
-                .display_handle
-                .remove_global::<TheCore>(surface.global);
+            retire_output_global(&state.display_handle, &state.loop_handle, surface.global);
         }
         // Retire this GPU's connectors from the display-identity map (its
         // monitors are gone with it) and re-resolve for whatever remains.
