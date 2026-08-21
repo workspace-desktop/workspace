@@ -162,9 +162,13 @@ pub fn run() -> Result<bool, Box<dyn std::error::Error>> {
 
     // A fatal state (see `TheCore::fail_fatally`) must leave NON-ZERO: the session
     // script reads a zero exit as "the user asked to log out" and ends the session,
-    // where what we want is for it to relaunch us.
+    // where what we want is for it to relaunch us. A requested shutdown still wins —
+    // the user asking to log out is never a crash.
+    if data.state.shutdown_requested {
+        return Ok(true);
+    }
     if let Some(reason) = data.state.fatal.take() {
         return Err(reason.into());
     }
-    Ok(data.state.shutdown_requested)
+    Ok(false)
 }

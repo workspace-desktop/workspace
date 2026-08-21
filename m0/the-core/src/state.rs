@@ -2545,6 +2545,12 @@ impl TheCore {
     /// escape — a restart by the supervisor is strictly better than sitting there. The
     /// FIRST reason wins, so the original cause survives any later cascade.
     pub(crate) fn fail_fatally(&mut self, reason: impl Into<String>) {
+        // A logout already in flight WINS. Outputs legitimately go away during the exit
+        // fade, and turning that into a non-zero exit would make the supervisor relaunch
+        // the compositor the user just asked to close.
+        if self.shutdown_requested || self.shutdown_fade_started.is_some() {
+            return;
+        }
         if self.fatal.is_none() {
             self.fatal = Some(reason.into());
             self.loop_signal.stop();
