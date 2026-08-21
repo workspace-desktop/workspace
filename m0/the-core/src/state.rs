@@ -69,6 +69,13 @@ pub struct TheCore {
     /// the supervisor reads as "end the session" rather than "restart the compositor".
     pub shutdown_requested: bool,
 
+    /// Set when the compositor has hit a state it cannot serve the user from — today
+    /// only "every connected monitor failed to light up". `run()` turns this into an
+    /// `Err`, so the process exits non-zero and the session supervisor RESTARTS the
+    /// compositor, instead of the exit-42 path that would end the session. Distinct
+    /// from [`Self::shutdown_requested`] for exactly that reason.
+    pub fatal: Option<String>,
+
     /// True once damage exists and a frame is owed; cleared at the top of the
     /// [`WinitEvent::Redraw`](crate::winit) handler. When false the winit backend
     /// idles (no busy-loop redraw). See [`Self::queue_redraw`].
@@ -639,6 +646,7 @@ impl TheCore {
             space,
             loop_signal,
             shutdown_requested: false,
+            fatal: None,
             redraw_queued: false,
             needs_pointer_refresh: false,
             cursor_status: smithay::input::pointer::CursorImageStatus::default_named(),
@@ -2528,6 +2536,17 @@ impl TheCore {
     pub(crate) fn finish_shutdown(&mut self) {
         if !self.shutdown_requested {
             self.shutdown_requested = true;
+            self.loop_signal.stop();
+        }
+    }
+
+    /// Give up: end the event loop with a failure `run()` reports as an `Err`. Use only
+    /// where continuing would leave the user with a session they can neither see nor
+    /// escape — a restart by the supervisor is strictly better than sitting there. The
+    /// FIRST reason wins, so the original cause survives any later cascade.
+    pub(crate) fn fail_fatally(&mut self, reason: impl Into<String>) {
+        if self.fatal.is_none() {
+            self.fatal = Some(reason.into());
             self.loop_signal.stop();
         }
     }

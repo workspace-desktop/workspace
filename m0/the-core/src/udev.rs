@@ -70,6 +70,21 @@ use crate::CalloopData;
 /// replugged repeatedly can't pile globals up.
 const GLOBAL_RETIRE_GRACE: Duration = Duration::from_secs(5);
 
+/// How long to keep re-trying scanout for a monitor that is plugged in and enabled but
+/// did not come up. The display manager's greeter keeps DRM master for a while after it
+/// hands the session over — measured at ~10s with GDM, which waits for a session
+/// registration that Workspace never sends — and until it lets go every atomic modeset
+/// is rejected. The ladder deliberately outlasts that window; the total is ~15.75s.
+const SCANOUT_RETRY_BACKOFF: [Duration; 7] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+    Duration::from_secs(4),
+    Duration::from_secs(5),
+];
+
 render_elements! {
     /// Everything the udev path draws into one frame: the software cursor (front-most,
     /// so [`DrmCompositor`] can also try the hardware cursor plane on it), then either
@@ -462,6 +477,10 @@ fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu:
 
     // Kick the first frame on each new surface so the vblank loop starts turning.
     render(state);
+
+    // Startup is the one moment we race the outgoing compositor for the device, so a
+    // monitor that is plugged in and enabled but dark here is usually just early.
+    arm_scanout_retry(state, device_id, node, 0);
 }
 
 /// Create a [`SurfaceData`] for every connected connector on `drm`, mapping each output
@@ -538,8 +557,21 @@ fn build_surfaces(
         .collect();
     let mut next_x = rightmost_output_edge(&existing);
     let mut used_crtcs: HashSet<crtc::Handle> = HashSet::new();
+    // A saved profile that switches off EVERY connected monitor leaves a session the
+    // user cannot see — including the settings page that would undo it. Honour the
+    // profile only while it leaves something lit.
+    let all_disabled = !conns.is_empty()
+        && conns
+            .iter()
+            .all(|(_, name, _, _)| state.displays.disabled.contains(name));
+    if all_disabled {
+        tracing::warn!(
+            "displays: the saved profile disables every connected monitor; ignoring it \
+             for this scan so the session stays usable"
+        );
+    }
     for (conn_handle, name, identity, modes) in conns {
-        if state.displays.disabled.contains(&name) {
+        if !all_disabled && state.displays.disabled.contains(&name) {
             tracing::info!(connector = %name, "udev: output disabled by saved configuration");
             state.displays.offline.insert(name, modes);
             continue;
@@ -715,6 +747,118 @@ fn retire_output_global(
     }
 }
 
+/// How many connectors on `node` SHOULD be lit but are not: connected, not switched off
+/// by the saved profile, yet with no scanout surface. Zero for a genuinely headless
+/// machine and for a profile that deliberately disables a monitor — neither is a fault.
+fn dark_connector_count(state: &TheCore, node: DrmNode) -> usize {
+    let Some(udev) = state.udev.as_ref() else {
+        return 0;
+    };
+    let Some(backend) = udev.backends.get(&node) else {
+        return 0;
+    };
+    let want = backend
+        .known_connectors
+        .iter()
+        .filter(|name| !state.displays.disabled.contains(*name))
+        .count();
+    want.saturating_sub(backend.surfaces.len())
+}
+
+/// True when NOTHING is scanning out on ANY GPU. This is the unusable case — no
+/// `wl_output`, no frame callbacks, nothing painted anywhere. A session with one live
+/// monitor and one dark one is DEGRADED, not dead, and must never be killed for it.
+fn no_output_anywhere(state: &TheCore) -> bool {
+    match state.udev.as_ref() {
+        Some(udev) => udev.backends.values().all(|b| b.surfaces.is_empty()),
+        None => false,
+    }
+}
+
+/// A connected, enabled monitor is dark. Retry the scanout build on
+/// [`SCANOUT_RETRY_BACKOFF`]; what happens when the ladder runs out depends on whether
+/// ANY monitor is live.
+///
+/// A compositor with zero outputs is not "up": it advertises no `wl_output`, so every
+/// layer surface (both bars and the wallpaper) is dropped on arrival, no client is ever
+/// sent a frame callback, and nothing is painted on any screen — while input keeps
+/// working, so the session looks hung when it is really just blind. There is no way for
+/// the user to get out of that from inside, so we fail and hand control back to the
+/// session supervisor, which relaunches us (and, if that keeps failing, drops the user
+/// at the greeter). Both beat an event loop that can never draw.
+///
+/// One live monitor and one dark one is a different story: the session is DEGRADED, not
+/// dead, and killing it would be worse than the black screen. There we stop retrying and
+/// carry on with the outputs that came up.
+fn arm_scanout_retry(state: &mut TheCore, device_id: u64, node: DrmNode, attempt: usize) {
+    if dark_connector_count(state, node) == 0 {
+        return;
+    }
+    // VT switched away: the seat belongs to someone else and modesetting is *expected*
+    // to fail, so this is not evidence of a broken GPU. Wait without spending an
+    // attempt — `ActivateSession` replays the deferred reconcile when we come back.
+    let paused = state
+        .udev
+        .as_ref()
+        .is_some_and(|udev| !udev.session.is_active());
+    let (delay, next) = if paused {
+        (SCANOUT_RETRY_BACKOFF[SCANOUT_RETRY_BACKOFF.len() - 1], attempt)
+    } else {
+        match SCANOUT_RETRY_BACKOFF.get(attempt) {
+            Some(d) => (*d, attempt + 1),
+            None if no_output_anywhere(state) => {
+                tracing::error!(
+                    ?node,
+                    attempts = SCANOUT_RETRY_BACKOFF.len(),
+                    "udev: no monitor came up after every scanout retry; ending this \
+                     compositor so the session supervisor can start a fresh one"
+                );
+                state.fail_fatally(
+                    "no usable output: every connected monitor failed to start scanning out",
+                );
+                return;
+            }
+            // Some monitor IS live, so the session is usable. Stop retrying the ones that
+            // are not and leave them dark — degrade, never die.
+            None => {
+                tracing::warn!(
+                    ?node,
+                    dark = dark_connector_count(state, node),
+                    attempts = SCANOUT_RETRY_BACKOFF.len(),
+                    "udev: a connected monitor never started scanning out; continuing on \
+                     the outputs that did"
+                );
+                return;
+            }
+        }
+    };
+    tracing::warn!(
+        ?node,
+        attempt,
+        paused,
+        delay_ms = delay.as_millis() as u64,
+        dark = dark_connector_count(state, node),
+        "udev: a connected monitor has no scanout; retrying"
+    );
+    let timer = smithay::reexports::calloop::timer::Timer::from_duration(delay);
+    if state
+        .loop_handle
+        .insert_source(timer, move |_, _, data| {
+            // Re-reads the connectors and builds a surface for any that lacks one.
+            // Self-defers while the session is paused, which the branch above expects.
+            device_changed(&mut data.state, device_id);
+            arm_scanout_retry(&mut data.state, device_id, node, next);
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        })
+        .is_err()
+    {
+        tracing::error!("udev: could not schedule the scanout retry");
+        if no_output_anywhere(state) {
+            state.fail_fatally("no usable output and the scanout retry could not be scheduled");
+        }
+    }
+}
+
 fn create_connector_surface(
     space: &mut smithay::desktop::Space<smithay::desktop::Window>,
     display_handle: &smithay::reexports::wayland_server::DisplayHandle,
@@ -736,9 +880,24 @@ fn create_connector_surface(
         return None;
     };
 
-    // Pick a free CRTC reachable from one of the connector's encoders.
-    let mut chosen = None;
+    // Prefer the CRTC this connector is ALREADY driving. We take over a device the
+    // display manager's greeter just had lit, and its routing survives until someone
+    // reprograms it. Picking a different free CRTC asks the kernel for a second pipe
+    // feeding the same connector, and the atomic test rejects the whole commit with
+    // EINVAL — for every format, linear included, which reads exactly like a format
+    // problem and is not one. Re-using the connector's own CRTC makes our modeset
+    // REPLACE that pipe instead of racing it.
+    let mut chosen = info
+        .current_encoder()
+        .and_then(|enc| drm.get_encoder(enc).ok())
+        .and_then(|enc| enc.crtc())
+        .filter(|crtc| !used_crtcs.contains(crtc));
+
+    // Otherwise the first free CRTC reachable from one of the connector's encoders.
     'find: for enc_handle in info.encoders() {
+        if chosen.is_some() {
+            break;
+        }
         let Ok(enc) = drm.get_encoder(*enc_handle) else {
             continue;
         };
@@ -2419,6 +2578,8 @@ fn state_unmap(space: &mut smithay::desktop::Space<smithay::desktop::Window>, ou
 #[cfg(test)]
 mod tests {
     use super::rightmost_output_edge;
+    use super::SCANOUT_RETRY_BACKOFF;
+    use std::time::Duration;
 
     #[test]
     fn output_layout_starts_after_the_rightmost_edge() {
@@ -2426,5 +2587,20 @@ mod tests {
         assert_eq!(rightmost_output_edge(&[(0, 1920), (1920, 2560)]), 4480);
         assert_eq!(rightmost_output_edge(&[(-1280, 1280), (0, 1920)]), 1920);
         assert_eq!(rightmost_output_edge(&[(-1920, 1280)]), 0);
+    }
+
+    /// The ladder exists to outlast a display manager that still holds the device.
+    /// GDM was measured at ~10s (it waits for a session registration Workspace never
+    /// sends). Giving up inside that window is what left a user staring at a blind
+    /// session, so a shorter ladder is a regression even though nothing crashes.
+    #[test]
+    fn scanout_retry_outlasts_a_greeter_holding_the_device() {
+        let total: Duration = SCANOUT_RETRY_BACKOFF.iter().sum();
+        assert!(
+            total >= Duration::from_secs(12),
+            "scanout retry ladder is {total:?}; it must outlast a ~10s greeter handover"
+        );
+        // Start fast so the common case (device free already) recovers imperceptibly.
+        assert!(SCANOUT_RETRY_BACKOFF[0] <= Duration::from_millis(500));
     }
 }
