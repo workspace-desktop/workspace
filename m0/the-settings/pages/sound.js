@@ -57,13 +57,13 @@ function volumeRow(title, target, onStatus) {
         pending = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 80, () => {
             pending = 0;
             runCmd(['wpctl', 'set-volume', '-l', '1.5', target, `${(scale.get_value() / 100).toFixed(2)}`],
-                { timeoutMs: READ_TIMEOUT_MS });
+                { timeoutMs: MUTATE_TIMEOUT_MS });
             return GLib.SOURCE_REMOVE;
         });
     });
     mute.connect('toggled', () => {
         if (syncing) return;
-        runCmd(['wpctl', 'set-mute', target, mute.get_active() ? '1' : '0'], { timeoutMs: READ_TIMEOUT_MS });
+        runCmd(['wpctl', 'set-mute', target, mute.get_active() ? '1' : '0'], { timeoutMs: MUTATE_TIMEOUT_MS });
     });
     const r = row(title, null, controls);
     r._refresh = refresh;
@@ -103,7 +103,7 @@ function deviceRow(title, section, onStatus) {
     dd.connect('notify::selected', () => {
         if (syncing) return;
         const d = devices[dd.get_selected()];
-        if (d && !d.isDefault) runCmd(['wpctl', 'set-default', d.id], { timeoutMs: READ_TIMEOUT_MS });
+        if (d && !d.isDefault) runCmd(['wpctl', 'set-default', d.id], { timeoutMs: MUTATE_TIMEOUT_MS });
     });
     const r = row(title, null, dd);
     r._refresh = async () => {
