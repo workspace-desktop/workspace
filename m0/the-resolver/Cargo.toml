@@ -14,6 +14,11 @@ path = "src/lib.rs"
 name = "the-resolver"
 path = "src/main.rs"
 
+# The privileged helper behind the DNS settings page (pkexec + polkit).
+[[bin]]
+name = "the-resolver-ctl"
+path = "src/bin/ctl.rs"
+
 [dependencies]
 # The DNS stack. We implement the POLICY (which upstream, in what order, how
 # many at once) and let hickory own the protocol: wire format, EDNS, TCP
