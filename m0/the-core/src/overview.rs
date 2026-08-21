@@ -956,7 +956,17 @@ pub fn spread_windows(
     // spreading the whole space here put a miniature of every window on every
     // screen — one terminal became three, one per monitor (triple-head report).
     let on_output: Vec<&Window> = match output {
-        Some(o) => state.space.elements_for_output(o).collect(),
+        // OWNERSHIP, not overlap. `elements_for_output` returns every window that
+        // TOUCHES the output, which is right for compositing (a window straddling two
+        // screens must be drawn on both) and wrong here: with edge-adjacent monitors a
+        // window that pokes a pixel over the boundary appeared as a second copy of
+        // itself in the neighbour's overview (user report: windows from the top screen
+        // cloned onto the main one). One window, one owner: the screen its centre is on.
+        Some(o) => state
+            .space
+            .elements()
+            .filter(|w| state.output_name_for_window(w) == o.name())
+            .collect(),
         None => state.space.elements().collect(),
     };
     let windows: Vec<(Window, Rectangle<i32, Logical>)> = on_output
@@ -1198,9 +1208,16 @@ pub fn window_at(
             return None;
         }
         // Stash order is back-to-front (it mirrors Space order): scan topmost-first.
+        // Only this screen's stashed windows: the thumbnail draws the same subset, so
+        // testing the rest would put invisible click targets over it.
         for (w, loc) in state.workspaces[i].stashed.iter().rev() {
             if !w.alive() {
                 continue;
+            }
+            if let Some(o) = output {
+                if !state.stash_belongs_to(w, *loc, &o.name()) {
+                    continue;
+                }
             }
             // Same output-local frame the thumbnail RENDERS in (stash locs are
             // global) — or clicks land on the wrong window off-origin outputs.
@@ -1286,19 +1303,23 @@ fn window_elements<R>(
 /// reversed. Stashed surfaces are alive and keep their last-committed buffer; they
 /// receive no frame callbacks while stashed, so the thumbnail shows the workspace as
 /// it was left — exactly right for a preview.
+/// `own` decides which stashed windows belong to the screen being drawn — stash
+/// entries carry a GLOBAL location and no output, so without it every inactive
+/// workspace thumbnail drew every stashed window on every monitor.
 fn stashed_scene<R>(
     renderer: &mut R,
     stashed: &[(Window, Point<i32, Logical>)],
     origin: Point<i32, Logical>,
     alpha: f32,
     oscale: f64,
+    own: &dyn Fn(&Window, Point<i32, Logical>) -> bool,
 ) -> Vec<WaylandSurfaceRenderElement<R>>
 where
     R: Renderer + ImportAll,
     R::TextureId: Clone + 'static,
 {
     let mut v = Vec::new();
-    for (w, loc) in stashed.iter().rev() {
+    for (w, loc) in stashed.iter().rev().filter(|(w, loc)| own(w, *loc)) {
         if w.alive() {
             // Stash locations are global Space coordinates; every consumer
             // (slide, thumbs, peeks) composes in an output-local frame.
@@ -1631,7 +1652,15 @@ where
     //    workspace list can SHRINK mid-slide (dynamic workspaces) — skip rather
     //    than index out of bounds.
     if from_valid {
-        let elems = stashed_scene(renderer, &state.workspaces[from].stashed, origin, 1.0, oscale);
+        let own_name = output.name();
+        let elems = stashed_scene(
+            renderer,
+            &state.workspaces[from].stashed,
+            origin,
+            1.0,
+            oscale,
+            &|w, loc| state.stash_belongs_to(w, loc, &own_name),
+        );
         wrap_into(
             elems,
             full,
@@ -1665,6 +1694,7 @@ where
         return Vec::new();
     };
     let oscale = output.current_scale().fractional_scale();
+    let own_name = output.name();
     let full = out_geo.size;
     let lay = layout(full, t, state.workspaces.len(), state.overview_insets());
     let alpha = t; // overview chrome fades in with the zoom
@@ -2010,12 +2040,15 @@ where
             let mut ids = std::mem::take(&mut state.overview.thumb_ids);
             let mut used = std::mem::take(&mut state.overview.thumb_ids_used);
             if i == state.active_workspace {
-                // This output's windows only — see spread_windows: the overview
-                // renders once per output, so iterating the whole space drew every
-                // window on every screen.
-                let windows: Vec<(Window, Point<i32, Logical>)> = state
+                // This output's windows only — see spread_windows for why this is
+                // ownership by centre rather than `elements_for_output`'s overlap.
+                let owned: Vec<&Window> = state
                     .space
-                    .elements_for_output(output)
+                    .elements()
+                    .filter(|w| state.output_name_for_window(w) == output.name())
+                    .collect();
+                let windows: Vec<(Window, Point<i32, Logical>)> = owned
+                    .into_iter()
                     .rev()
                     .map(|w| {
                         let loc =
@@ -2029,7 +2062,14 @@ where
                 }
                 wrap_into_reid(elems, full, dest, oscale, i, &mut ids, &mut used, &mut out);
             } else {
-                let scene = stashed_scene(renderer, &state.workspaces[i].stashed, out_geo.loc, alpha, oscale);
+                let scene = stashed_scene(
+                    renderer,
+                    &state.workspaces[i].stashed,
+                    out_geo.loc,
+                    alpha,
+                    oscale,
+                    &|w, loc| state.stash_belongs_to(w, loc, &own_name),
+                );
                 wrap_into_reid(scene, full, dest, oscale, i, &mut ids, &mut used, &mut out);
             }
             // Last workspace of the frame: prune ids whose surfaces stopped
@@ -2084,7 +2124,14 @@ where
     if !state.overview.app_grid && !state.overview.exit_from_grid && t > 0.6 {
         let peeks = peek_rects(lay.tile, state.active_workspace, state.workspaces.len());
         for (idx, (i, dest)) in peeks.iter().enumerate() {
-            let scene = stashed_scene(renderer, &state.workspaces[*i].stashed, out_geo.loc, alpha * 0.75, oscale);
+            let scene = stashed_scene(
+                renderer,
+                &state.workspaces[*i].stashed,
+                out_geo.loc,
+                alpha * 0.75,
+                oscale,
+                &|w, loc| state.stash_belongs_to(w, loc, &own_name),
+            );
             wrap_into(scene, full, *dest, oscale, &mut out);
             let fbuf = ensure_scrim(&mut state.overview.chrome.peek_fills, idx);
             fbuf.update(dest.size, if dark { FILL_DARK } else { FILL_LIGHT });

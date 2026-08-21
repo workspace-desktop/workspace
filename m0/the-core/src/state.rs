@@ -1804,6 +1804,29 @@ impl TheCore {
         }
     }
 
+    /// Whether a STASHED window belongs to `output_name`. A stash entry carries a
+    /// global location and no output of its own, so ownership is decided the same way
+    /// as for live windows: the screen its centre lands on.
+    pub fn stash_belongs_to(
+        &self,
+        window: &Window,
+        loc: Point<i32, Logical>,
+        output_name: &str,
+    ) -> bool {
+        let size = window.geometry().size;
+        let centre = loc + Point::<i32, Logical>::from((size.w / 2, size.h / 2));
+        let owner = self
+            .space
+            .outputs()
+            .find(|o| {
+                !self.displays.mirrors.contains_key(&o.name())
+                    && self.space.output_geometry(o).is_some_and(|g| g.contains(centre))
+            })
+            .map(|o| o.name())
+            .unwrap_or_else(|| self.layout_output_name());
+        owner == output_name
+    }
+
     /// Every output's tab bars. Shell chrome is drawn for the whole desk, so it has to
     /// come from every screen's layout, not just one.
     pub fn all_tab_bars(&mut self) -> Vec<crate::layout::TabBar> {
