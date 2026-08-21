@@ -1284,6 +1284,10 @@ impl Layout for Tiled {
         }
     }
 
+    fn gutter_axis_at(&self, pos: Point<f64, Logical>, slop: i32) -> Option<Orientation> {
+        self.gutter_under(pos, slop).map(|g| g.axis)
+    }
+
     fn tracks(&self, win: WinId) -> bool {
         self.tree.leaves.contains_key(&win)
     }

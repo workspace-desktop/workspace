@@ -3,6 +3,7 @@
 //! Lifted from smallvil. Pointer-button press also raises + focuses the window
 //! under the cursor (click-to-focus), satisfying acceptance criterion 2.
 
+use smithay::utils::{Logical, Point};
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
@@ -23,6 +24,49 @@ use crate::layout::PointerAction;
 use crate::state::TheCore;
 
 impl TheCore {
+    /// Show a resize cursor when the pointer is over something draggable.
+    ///
+    /// The compositor drew ONE cursor and never changed it, so every grab affordance
+    /// it owns was invisible — the reason a mouse-driven tiler reads as having no
+    /// grab points at all. Only applied where the compositor actually owns the
+    /// pointer (no client surface under it, i.e. in the gap between tiles): inside a
+    /// window the client sets its own cursor on enter, and overriding it there would
+    /// strand the wrong shape until the pointer left and came back.
+    pub(crate) fn update_resize_hint(&mut self, pos: Point<f64, Logical>) {
+        if self.overview_showing() || self.seat.get_pointer().is_some_and(|p| p.is_grabbed()) {
+            return;
+        }
+        let client_owns_cursor =
+            self.space.element_under(pos).is_some() || self.chrome_surface_under(pos).is_some();
+        let icon = if client_owns_cursor {
+            None
+        } else {
+            let out = self.output_name_at(pos);
+            self.with_layout_on(&out, |layout, _, _| {
+                layout.gutter_axis_at(pos, crate::layout::GUTTER_HOVER_SLOP)
+            })
+            .map(|axis| match axis {
+                // A split laid out along X puts its children side by side, so the
+                // strip between them is dragged left/right.
+                crate::layout::Orientation::Horizontal => smithay::input::pointer::CursorIcon::EwResize,
+                crate::layout::Orientation::Vertical => smithay::input::pointer::CursorIcon::NsResize,
+            })
+        };
+        if icon == self.resize_hint {
+            return;
+        }
+        // Only ever clear a hint WE set: a client that owns the cursor here has
+        // already told us what it wants.
+        if icon.is_none() && !client_owns_cursor {
+            self.cursor_status = smithay::input::pointer::CursorImageStatus::default_named();
+        }
+        if let Some(i) = icon {
+            self.cursor_status = smithay::input::pointer::CursorImageStatus::Named(i);
+        }
+        self.resize_hint = icon;
+        self.queue_redraw();
+    }
+
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         match event {
             InputEvent::Keyboard { event, .. } => {
@@ -400,6 +444,7 @@ impl TheCore {
                     },
                 );
                 pointer.frame(self);
+                self.update_resize_hint(pos);
                 // The udev backend draws the cursor itself — every motion is damage.
                 if self.udev.is_some() {
                     self.queue_redraw();
@@ -449,6 +494,7 @@ impl TheCore {
                     },
                 );
                 pointer.frame(self);
+                self.update_resize_hint(pos);
                 // The udev backend draws the cursor itself — every motion is damage.
                 // (The drag-redraw above covers the overview case; this is the normal one.)
                 if self.udev.is_some() {

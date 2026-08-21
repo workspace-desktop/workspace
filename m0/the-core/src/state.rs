@@ -91,6 +91,16 @@ pub struct TheCore {
     /// Lazily built embedded fallback-arrow buffer for named cursors on the udev path
     /// (cached so the texture uploads once, not per frame). See [`crate::cursor`].
     pub cursor_fallback: Option<smithay::backend::renderer::element::memory::MemoryRenderBuffer>,
+    /// Procedurally drawn resize cursors, built on first use (see [`crate::cursor`]).
+    /// At most four entries, so a linear scan beats hashing.
+    pub cursor_shapes: Vec<(
+        smithay::input::pointer::CursorIcon,
+        smithay::backend::renderer::element::memory::MemoryRenderBuffer,
+    )>,
+    /// The resize shape the COMPOSITOR is currently showing, or None when the cursor
+    /// is whatever the client (or the default) set. Tracked so a hint is only cleared
+    /// by whoever put it there.
+    pub resize_hint: Option<smithay::input::pointer::CursorIcon>,
     /// `zwp_linux_dmabuf_v1`: delegate state + the global (created by whichever backend
     /// initializes first, advertising its renderer's formats). Without the global,
     /// GPU-buffer clients (browsers, GTK4-GL, mpv, games) fall back to wl_shm.
@@ -651,6 +661,8 @@ impl TheCore {
             needs_pointer_refresh: false,
             cursor_status: smithay::input::pointer::CursorImageStatus::default_named(),
             cursor_fallback: None,
+            cursor_shapes: Vec::new(),
+            resize_hint: None,
             dmabuf_state: smithay::wayland::dmabuf::DmabufState::new(),
             dmabuf_global: None,
             dmabuf_main_node: None,

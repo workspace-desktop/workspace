@@ -1443,6 +1443,7 @@ fn paint_surface(
         renderer,
         &state.cursor_status,
         &mut state.cursor_fallback,
+        &mut state.cursor_shapes,
         pointer_location,
         output_geo,
         view_scale,

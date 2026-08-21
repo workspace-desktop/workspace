@@ -188,6 +188,10 @@ pub struct LayoutSnapshot {
 
 /// Placement strategy for one workspace. Object-safe, so it lives behind a
 /// `Box<dyn Layout>` and can be hot-swapped per workspace.
+/// Slop (px) around a gutter that counts as a HOVER for cursor feedback. Matches the
+/// grab slop so the shape appears exactly where a press would take hold.
+pub const GUTTER_HOVER_SLOP: i32 = 6;
+
 pub trait Layout {
     /// Stable human-readable mode name (`"floating"`, `"tiled"`, …).
     fn name(&self) -> &'static str;
@@ -328,6 +332,13 @@ pub trait Layout {
     /// Whether the float/tile placement of window `id` was already decided (auto at
     /// map/commit, or a manual toggle), so a per-commit re-sync must not override it.
     /// Default: false. (Mixed tracks this; single-mode layouts don't mix.)
+    /// The axis of the gutter under `pos`, if any — a READ-ONLY query used to show a
+    /// resize cursor on hover. Without it the grab strips are invisible, which is the
+    /// whole reason a mouse-driven tiler can feel like it has no grab points.
+    fn gutter_axis_at(&self, _pos: Point<f64, Logical>, _slop: i32) -> Option<Orientation> {
+        None
+    }
+
     /// Whether this layout currently TRACKS `win`.
     ///
     /// Per-output layouts need it to hand a window over when a drag crosses screens:
