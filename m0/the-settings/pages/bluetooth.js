@@ -21,13 +21,19 @@ import {
 const MAC = /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/;
 
 const SCAN_SECONDS = 10;
+// Hard deadlines. `bluetoothctl --timeout` bounds only its own idle loop, not a
+// verb like `connect` against a device that is switched off — that one simply
+// never returns, and the page would sit `busy` forever.
+const ACT_TIMEOUT_MS = 20_000;
+const PAIR_TIMEOUT_MS = 45_000;
+const READ_TIMEOUT_MS = 8_000;
 
 // `bluetoothctl devices [filter]` → [{ mac, name }]. Unparseable lines (errors,
 // the "no default controller" notice) are dropped rather than shown as devices.
 async function listDevices(filter) {
     const argv = ['bluetoothctl', 'devices'];
     if (filter) argv.push(filter);
-    const res = await runCmd(argv);
+    const res = await runCmd(argv, { timeoutMs: READ_TIMEOUT_MS });
     if (!res.ok) return [];
     const out = [];
     for (const line of res.stdout.split('\n')) {
@@ -77,12 +83,14 @@ function build(ctx) {
     const act = async (argv, busyLabel, failLabel) => {
         if (busy) return;
         setBusy(true, busyLabel);
-        const res = await runCmd(argv);
+        const res = await runCmd(argv, { timeoutMs: ACT_TIMEOUT_MS });
         if (destroyed) return;
         setBusy(false, null);
         lastSig = null; // we just changed the world: re-render unconditionally
         if (!res.ok) {
-            const why = (res.stderr || res.stdout).trim().split('\n').filter(Boolean).pop() || 'unknown error';
+            const why = res.timedOut
+                ? `it did not respond within ${Math.round(ACT_TIMEOUT_MS / 1000)}s`
+                : (res.stderr || res.stdout).trim().split('\n').filter(Boolean).pop() || 'unknown error';
             ctx.oops(`${failLabel}: ${why}`);
         }
         await refresh();
@@ -100,10 +108,16 @@ function build(ctx) {
         if (busy) return;
         setBusy(true, `Scanning for ${SCAN_SECONDS} seconds…`);
         // Non-interactive scan: bluetoothctl exits when the timeout expires.
-        await runCmd(['bluetoothctl', '--timeout', String(SCAN_SECONDS), 'scan', 'on']);
+        // The outer deadline is generous — it exists only in case it doesn't.
+        await runCmd(['bluetoothctl', '--timeout', String(SCAN_SECONDS), 'scan', 'on'],
+            { timeoutMs: (SCAN_SECONDS + 10) * 1000 });
         const seen = await listDevices(null);
         if (destroyed) return;
         scanned = seen.map((d) => d.mac);
+        // Force a redraw even when the scan found nothing new: otherwise the
+        // signature still matches, refresh() returns early, and the note is
+        // left reading "Scanning for 10 seconds…" indefinitely.
+        lastSig = null;
         setBusy(false, null);
         await refresh();
     });
@@ -119,7 +133,8 @@ function build(ctx) {
         // The agent must be registered by the SAME bluetoothctl that pairs — it
         // only lives for that process.
         const paired = await runCmd(
-            ['bluetoothctl', '--agent', 'NoInputNoOutput', '--timeout', '30', 'pair', dev.mac]);
+            ['bluetoothctl', '--agent', 'NoInputNoOutput', '--timeout', '30', 'pair', dev.mac],
+            { timeoutMs: PAIR_TIMEOUT_MS });
         if (destroyed) return;
         lastSig = null;
         if (!paired.ok) {
@@ -130,8 +145,9 @@ function build(ctx) {
             return;
         }
         setBusy(true, `Connecting to ${dev.name}…`);
-        await runCmd(['bluetoothctl', 'trust', dev.mac]);
-        const connected = await runCmd(['bluetoothctl', 'connect', dev.mac]);
+        await runCmd(['bluetoothctl', 'trust', dev.mac], { timeoutMs: ACT_TIMEOUT_MS });
+        const connected = await runCmd(['bluetoothctl', 'connect', dev.mac],
+            { timeoutMs: ACT_TIMEOUT_MS });
         if (destroyed) return;
         setBusy(false, null);
         if (!connected.ok) {
@@ -164,7 +180,7 @@ function build(ctx) {
         if (refreshing || destroyed) return;
         refreshing = true;
         try {
-            const show = await runCmd(['bluetoothctl', 'show']);
+            const show = await runCmd(['bluetoothctl', 'show'], { timeoutMs: READ_TIMEOUT_MS });
             // bluetoothctl takes real time; the page can be gone by now, and
             // touching its widgets after that is a use-after-destroy.
             if (destroyed) return;

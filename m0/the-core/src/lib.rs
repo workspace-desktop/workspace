@@ -35,6 +35,7 @@ pub mod overview;
 pub mod perf;
 pub mod screencopy;
 pub mod screenshot;
+pub mod shellcfg;
 pub mod state;
 pub mod text;
 pub mod udev;

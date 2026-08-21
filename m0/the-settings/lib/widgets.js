@@ -19,22 +19,55 @@ export const readFile = (path) => {
 // Run a command asynchronously; resolves { ok, stdout, stderr }. Never
 // rejects — a missing binary resolves { ok: false } so pages degrade to
 // their fallback instead of breaking.
-export const runCmd = (argv) => new Promise((resolve) => {
+//
+// ALWAYS runs in the C locale. Every caller parses machine output —
+// nmcli's `activated`, bluetoothctl's `Powered: yes`, localectl's
+// `X11 Layout:` — and all of those are translated strings. Under a German
+// session an active VPN read as not-connected, so its button offered to
+// connect an already-connected profile.
+//
+// `timeoutMs` (0 = wait forever) force-kills the child and resolves
+// { ok: false, timedOut: true }. Not optional for anything mutating:
+// `bluetoothctl connect` on a device that is merely off never returns on its
+// own, and a page that gates a `busy` flag on the result wedges permanently.
+export const runCmd = (argv, { timeoutMs = 0 } = {}) => new Promise((resolve) => {
+    let done = false;
+    let timer = 0;
+    const finish = (result) => {
+        if (done) return;
+        done = true;
+        if (timer) GLib.source_remove(timer);
+        timer = 0;
+        resolve(result);
+    };
     try {
-        const proc = Gio.Subprocess.new(
-            argv,
-            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
-        );
+        const launcher = new Gio.SubprocessLauncher({
+            flags: Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
+        });
+        launcher.setenv('LC_ALL', 'C', true);
+        launcher.setenv('LANGUAGE', 'C', true); // GNU gettext consults this FIRST
+        const proc = launcher.spawnv(argv);
+        if (timeoutMs > 0) {
+            timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, timeoutMs, () => {
+                timer = 0;
+                // SIGKILL, not SIGTERM: the point is a hard deadline, and a
+                // child ignoring TERM is exactly the case being defended
+                // against. communicate_utf8_finish then fails and is ignored.
+                try { proc.force_exit(); } catch (e) { /* already gone */ }
+                finish({ ok: false, stdout: '', stderr: 'timed out', timedOut: true });
+                return GLib.SOURCE_REMOVE;
+            });
+        }
         proc.communicate_utf8_async(null, null, (p, res) => {
             try {
                 const [, stdout, stderr] = p.communicate_utf8_finish(res);
-                resolve({ ok: p.get_successful(), stdout: stdout || '', stderr: stderr || '' });
+                finish({ ok: p.get_successful(), stdout: stdout || '', stderr: stderr || '' });
             } catch (e) {
-                resolve({ ok: false, stdout: '', stderr: `${e.message}` });
+                finish({ ok: false, stdout: '', stderr: `${e.message}` });
             }
         });
     } catch (e) {
-        resolve({ ok: false, stdout: '', stderr: `${e.message}` });
+        finish({ ok: false, stdout: '', stderr: `${e.message}` });
     }
 });
 
@@ -264,7 +297,12 @@ export function readConfig() {
     }
 }
 
-function defaultConfig() {
+// The document the bar would load when the user has no config.json yet: the
+// system-wide file, else the in-tree default. Exported because a settings page
+// that asks "what is on the bar right now" and only reads the (absent) user
+// config gets a WRONG answer — the bar is running the defaults, which do place
+// a clock.
+export function defaultConfig() {
     for (const p of [
         '/etc/xdg/theshell/config.json',
         GLib.build_filenamev([ROOT, 'config', 'config.default.json']),
@@ -291,18 +329,21 @@ const configMtime = () => {
 };
 
 // REPLACE the whole config document (profile apply): unlike writeConfigPatch,
-// keys absent from `doc` are gone afterwards — a profile IS the complete
-// arrangement. Deliberately no merge and no corrupt-guard: the caller has
-// user confirmation for a destructive replace.
-export function replaceConfig(doc) {
-    try {
-        GLib.mkdir_with_parents(GLib.path_get_dirname(CONFIG_TARGET), 0o755);
-        GLib.file_set_contents(CONFIG_TARGET, `${JSON.stringify(doc, null, 2)}\n`);
-        return true;
-    } catch (e) {
-        logError(e, 'the-settings: could not replace config.json');
-        return false;
-    }
+// keys absent from the new document are gone afterwards — a profile IS the
+// complete arrangement.
+//
+// `build(current)` is called INSIDE the same race guard mutateConfig uses and
+// returns the document to write, so a replace that needs to carry anything over
+// from the current config (the personal keys) reads it under the guard rather
+// than before it. Refuses on a corrupt file and on a detected concurrent write,
+// exactly like every other writer.
+export function replaceConfig(build) {
+    let next = null;
+    const ok = mutateConfig((current) => {
+        next = build(current);
+        return next !== false && next !== null && next !== undefined;
+    }, { replaceWith: () => next });
+    return ok;
 }
 
 // Read-modify-write config.json under a race guard, atomically. `mutate` is
@@ -321,7 +362,7 @@ export function replaceConfig(doc) {
 // A read taken outside this window is unguarded, and the merge would silently
 // drop whatever landed in between — which for a whole-subtree write like
 // `bars` or `input` means losing an unrelated edit entirely.
-export function mutateConfig(mutate) {
+export function mutateConfig(mutate, { replaceWith = null } = {}) {
     try {
         const before = configMtime();
         const existing = GLib.file_test(CONFIG_TARGET, GLib.FileTest.EXISTS)
@@ -333,8 +374,9 @@ export function mutateConfig(mutate) {
             log('the-settings: config.json changed under us; not overwriting — retry');
             return false;
         }
+        const doc = replaceWith ? replaceWith() : existing;
         GLib.mkdir_with_parents(GLib.path_get_dirname(CONFIG_TARGET), 0o755);
-        GLib.file_set_contents(CONFIG_TARGET, `${JSON.stringify(existing, null, 2)}\n`);
+        GLib.file_set_contents(CONFIG_TARGET, `${JSON.stringify(doc, null, 2)}\n`);
         return true;
     } catch (e) {
         logError(e, 'the-settings: could not write config.json');

@@ -401,6 +401,12 @@ pub struct TheCore {
     /// device that arrives later is configured on its `DeviceAdded`). Empty on
     /// the nested winit backend, which has no libinput devices of its own.
     pub input_devices: Vec<smithay::reexports::input::Device>,
+    /// The last `input` section that PARSED. Device hot-plug must not re-read
+    /// the file: a replug that races a settings write would see the half-written
+    /// document, get `None`, and — because an absent key now actively restores
+    /// the device default — reset the arriving device to factory settings
+    /// instead of applying the user's. Reads happen only on an explicit reload.
+    pub input_cfg: crate::inputcfg::InputCfg,
     pub viewporter_state: smithay::wayland::viewporter::ViewporterState,
     pub xdg_shell_state: XdgShellState,
     pub layer_shell_state: WlrLayerShellState,
@@ -551,7 +557,8 @@ impl TheCore {
         // Keyboard -> Repeat rate); an absent section — or an unreadable config,
         // which is all we can do at startup — yields the Core's historical
         // 200 ms / 25 Hz, so nothing changes for a user who never touched it.
-        let repeat = crate::inputcfg::read().unwrap_or_default().keyboard;
+        let input_cfg_at_start = crate::inputcfg::read().unwrap_or_default();
+        let repeat = input_cfg_at_start.keyboard;
         if let Err(e) = seat.add_keyboard(Default::default(), repeat.repeat_delay, repeat.repeat_rate) {
             tracing::warn!(
                 error = ?e,
@@ -731,6 +738,7 @@ impl TheCore {
             system_bell_state,
             last_bell: std::cell::Cell::new(std::time::Duration::ZERO),
             input_devices: Vec::new(),
+            input_cfg: input_cfg_at_start,
             viewporter_state,
             xdg_shell_state,
             layer_shell_state,
@@ -747,7 +755,7 @@ impl TheCore {
         // libinput devices yet (winit always; TTY until the first DeviceAdded)
         // this reports both classes absent, plus the repeat info actually in
         // force — which is a true answer, not a placeholder.
-        state.publish_input_state(repeat);
+        state.publish_input_state();
         state
     }
 
@@ -2448,6 +2456,10 @@ impl TheCore {
             tracing::warn!("input: config unusable; leaving the current input settings in place");
             return;
         };
+        // Cache BEFORE applying: everything downstream (hot-plug, state
+        // publishing) reads this, never the file.
+        self.input_cfg = cfg;
+        let cfg = self.input_cfg.clone();
         for device in &mut self.input_devices {
             crate::inputcfg::apply_to_device(device, &cfg);
         }
@@ -2455,7 +2467,7 @@ impl TheCore {
             // NOTE the flipped argument order vs add_keyboard: (rate, delay).
             kbd.change_repeat_info(cfg.keyboard.repeat_rate, cfg.keyboard.repeat_delay);
         }
-        self.publish_input_state(cfg.keyboard);
+        self.publish_input_state();
         tracing::info!(
             devices = self.input_devices.len(),
             repeat_delay = cfg.keyboard.repeat_delay,
@@ -2467,8 +2479,12 @@ impl TheCore {
     /// Read the effective settings back off the hardware and publish them for
     /// `Core1.GetInputState`. The settings app renders its switches from this,
     /// so it never has to invent a "libinput default" that differs per device.
-    pub fn publish_input_state(&self, keyboard: crate::inputcfg::KeyboardCfg) {
-        let state = crate::inputcfg::state_of_devices(&self.input_devices, keyboard);
+    pub fn publish_input_state(&self) {
+        // The CACHED repeat info, which is what is actually in force on the
+        // seat — re-reading the file here would report values that were never
+        // applied (and do file I/O on a hot-plug path).
+        let state =
+            crate::inputcfg::state_of_devices(&self.input_devices, self.input_cfg.keyboard);
         let json = serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string());
         self.shared.set_input_state_json(json);
     }
@@ -2476,7 +2492,7 @@ impl TheCore {
     /// A libinput device appeared (TTY backend): configure it before its first
     /// event and remember it for later reloads.
     pub fn input_device_added(&mut self, mut device: smithay::reexports::input::Device) {
-        let cfg = crate::inputcfg::read().unwrap_or_default();
+        let cfg = self.input_cfg.clone();
         crate::inputcfg::apply_to_device(&mut device, &cfg);
         // Replug of a device we already track (libinput can re-add after a
         // suspend/VT cycle): replace rather than accumulate duplicates.
@@ -2485,13 +2501,13 @@ impl TheCore {
         } else {
             self.input_devices.push(device);
         }
-        self.publish_input_state(cfg.keyboard);
+        self.publish_input_state();
     }
 
     /// A libinput device went away: stop holding a reference to it.
     pub fn input_device_removed(&mut self, device: &smithay::reexports::input::Device) {
         self.input_devices.retain(|d| d != device);
-        self.publish_input_state(crate::inputcfg::read().unwrap_or_default().keyboard);
+        self.publish_input_state();
     }
 
     /// Ring the system bell: play the user's alert sound (`shell.alertSound`
@@ -2519,14 +2535,7 @@ impl TheCore {
                 Some((at, v)) if at.elapsed() < Duration::from_secs(2) => v.clone(),
                 _ => {
                     let resolved = (|| {
-                        let path = std::env::var("THESHELL_CONFIG").unwrap_or_else(|_| {
-                            format!(
-                                "{}/.config/theshell/config.json",
-                                std::env::var("HOME").unwrap_or_default()
-                            )
-                        });
-                        let text = std::fs::read_to_string(path).ok()?;
-                        let cfg: serde_json::Value = serde_json::from_str(&text).ok()?;
+                        let cfg = crate::shellcfg::read_json()?;
                         match cfg.get("shell")?.get("alertSound")?.as_str()? {
                             "none" => Some(None), // explicit silence
                             p if std::path::Path::new(p).exists() => {
@@ -2939,14 +2948,7 @@ pub fn layout_config() -> LayoutCfg {
         }
     }
     let cfg = (|| {
-        let path = std::env::var("THESHELL_CONFIG").unwrap_or_else(|_| {
-            format!(
-                "{}/.config/theshell/config.json",
-                std::env::var("HOME").unwrap_or_default()
-            )
-        });
-        let text = std::fs::read_to_string(path).ok()?;
-        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let v = crate::shellcfg::read_json()?;
         let l = v.get("layout")?;
         let gap = l.get("gap").and_then(|g| g.as_i64()).map(|g| g.clamp(0, 128) as i32);
         let mode = l

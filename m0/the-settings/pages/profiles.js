@@ -136,17 +136,23 @@ function applyProfile(profile) {
     // carried across so switching arrangement doesn't reset the user's pointer
     // and keyboard tuning. A profile that still carries one (saved by an older
     // build, or hand-written) is ignored on that key for the same reason.
-    const current = readConfig();
-    const applied = { ...cfg };
-    for (const key of PERSONAL_KEYS) {
-        delete applied[key];
-        if (current !== 'corrupt' && current[key] !== undefined) applied[key] = current[key];
-    }
-    if (!replaceConfig(applied)) {
+    //
+    // The carry-over reads `current` INSIDE replaceConfig's race guard. Reading
+    // it out here would mean a `setInputOption` from the Mouse page — in this
+    // same window — could land in between and be discarded by the very code
+    // trying to preserve it.
+    if (!replaceConfig((current) => {
+        const applied = { ...cfg };
+        for (const key of PERSONAL_KEYS) {
+            delete applied[key];
+            if (current[key] !== undefined) applied[key] = current[key];
+        }
+        return applied;
+    })) {
         if (hasTheme && previousTheme !== null) {
             try { GLib.file_set_contents(THEME_TARGET, previousTheme); } catch (e) { /* best effort */ }
         }
-        return 'Writing config.json failed. Check permissions and disk space.';
+        return 'Writing config.json failed — it is unwritable, unparseable, or changed under us.';
     }
     return null;
 }

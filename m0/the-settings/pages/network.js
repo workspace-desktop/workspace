@@ -119,9 +119,13 @@ function build(ctx) {
                 note.set_label(`Connecting to ${ssid}…`);
                 const argv = ['nmcli', 'dev', 'wifi', 'connect', ssid];
                 if (pw) argv.push('password', pw);
-                runCmd(argv).then((r) => {
+                // Joining a network can take tens of seconds (association,
+                // DHCP), so this is the most likely callback to outlive its page.
+                runCmd(argv, { timeoutMs: 60_000 }).then((r) => {
+                    if (destroyed) return;
                     note.set_label(r.ok ? `Connected to ${ssid}.` :
-                        `Could not connect to ${ssid}: ${(r.stderr || r.stdout).trim().split('\n')[0]}`);
+                        `Could not connect to ${ssid}: ${r.timedOut ? 'it timed out'
+                            : (r.stderr || r.stdout).trim().split('\n')[0]}`);
                     refresh();
                     scanWifi(false);
                 });
@@ -223,6 +227,8 @@ function build(ctx) {
             .filter(([name, type]) => name && VPN_TYPES.has(type));
         for (const [name, type, , state] of vpns) {
             // nmcli leaves STATE empty for a connection that isn't active.
+            // `runCmd` pins LC_ALL=C, so this compares against the untranslated
+            // string rather than whatever the session language would print.
             const active = state === 'activated';
             const btn = new Gtk.Button({ label: active ? 'Disconnect' : 'Connect' });
             if (!active) btn.add_css_class('suggested-action');

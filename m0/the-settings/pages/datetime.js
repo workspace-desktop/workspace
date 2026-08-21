@@ -17,7 +17,7 @@ import GLib from 'gi://GLib';
 
 import {
     page, group, comboRow, infoRow, dim, runCmd, row,
-    readConfig, mutateConfig,
+    readConfig, defaultConfig, mutateConfig,
 } from '../lib/widgets.js';
 
 // A time zone is `Area/Location` (some have a third component, e.g.
@@ -59,6 +59,9 @@ function pickTimezone(parent, current, onPick) {
         ok.set_sensitive(!!selected);
     });
     list.set_filter_func((r) => {
+        // The "could not read the list" row is a bare label, which ListBox wraps
+        // in an implicit row carrying no _tz — typing would throw on it.
+        if (!r._tz) return true;
         const q = search.get_text().trim().toLowerCase();
         return !q || r._tz.toLowerCase().includes(q);
     });
@@ -233,7 +236,13 @@ function build(ctx) {
         }
     };
 
-    const config = readConfig();
+    // With no user config.json the bar runs config.default.json, which DOES
+    // place a clock — reading only the (absent) user file would disable a
+    // control that has something to act on. mutateConfig seeds from the same
+    // defaults when it writes, so the two agree.
+    const onDisk = readConfig();
+    const config = onDisk === 'corrupt' ? 'corrupt'
+        : (Object.keys(onDisk).length ? onDisk : defaultConfig());
     const targets = config === 'corrupt' ? [] : clockTargets(config);
     const fmtRow = comboRow('Clock format',
         targets.length

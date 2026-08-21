@@ -102,17 +102,6 @@ pub struct InputCfg {
     pub keyboard: KeyboardCfg,
 }
 
-/// Where `config.json` lives — the same resolution the bar and the alert-sound
-/// lookup use.
-fn config_path() -> String {
-    std::env::var("THESHELL_CONFIG").unwrap_or_else(|_| {
-        format!(
-            "{}/.config/theshell/config.json",
-            std::env::var("HOME").unwrap_or_default()
-        )
-    })
-}
-
 /// Read the `input` section.
 ///
 /// `None` means **the file did not yield a usable answer** — it was missing,
@@ -127,7 +116,12 @@ fn config_path() -> String {
 /// answer: "no customizations" — reset every device to its own default and put
 /// key repeat back to the Core's 200/25.
 pub fn read() -> Option<InputCfg> {
-    read_from(&config_path())
+    // No resolvable config path (no HOME) is the same as no config: nothing is
+    // customized. It is not an "I don't know".
+    let Some(path) = crate::shellcfg::config_path() else {
+        return Some(InputCfg::default());
+    };
+    read_from(&path.to_string_lossy())
 }
 
 /// [`read`] against an explicit file (the seam the tests use).

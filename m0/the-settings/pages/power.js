@@ -63,6 +63,14 @@ function connectPpd(done) {
 // The profile group: one radio per profile the daemon actually offers, kept in
 // sync with the daemon (the battery-saver applet or a lid event can change it
 // behind our back).
+// Shown when there is no usable profile list — a missing daemon, or one that
+// reports an empty `Profiles`. Either way the page must still have the Power
+// Mode section its search metadata advertises.
+function unavailableProfiles(holder, why) {
+    holder.append(group('Power Mode', [row('Power mode', why, dim('Unavailable'))]));
+}
+
+// Returns false when the daemon offered nothing to show.
 function powerProfiles(proxy, busName, holder, onTeardown, onError) {
     const read = (name) => {
         const v = proxy.get_cached_property(name);
@@ -71,7 +79,7 @@ function powerProfiles(proxy, busName, holder, onTeardown, onError) {
     const available = (read('Profiles') || [])
         .map((p) => (p.Profile ? p.Profile.deep_unpack() : null))
         .filter(Boolean);
-    if (!available.length) return;
+    if (!available.length) return false;
 
     const buttons = new Map();
     let syncing = false;
@@ -121,6 +129,7 @@ function powerProfiles(proxy, busName, holder, onTeardown, onError) {
 
     holder.append(group('Power Mode', rows));
     holder.append(degraded);
+    return true;
 }
 
 function build(ctx) {
@@ -181,13 +190,12 @@ function build(ctx) {
 
             connectPpd((ppd, busName) => {
                 if (destroyed) return;
-                if (ppd) {
-                    powerProfiles(ppd, busName, holder, ctx.onTeardown, (msg) => ctx.oops(msg));
-                } else {
-                    holder.append(group('Power Mode', [
-                        row('Power mode', 'power-profiles-daemon is not running on this system',
-                            dim('Unavailable')),
-                    ]));
+                const shown = ppd
+                    && powerProfiles(ppd, busName, holder, ctx.onTeardown, (msg) => ctx.oops(msg));
+                if (!shown) {
+                    unavailableProfiles(holder, ppd
+                        ? 'power-profiles-daemon offers no profiles on this hardware'
+                        : 'power-profiles-daemon is not running on this system');
                 }
                 const blank = Gtk.DropDown.new_from_strings(['5 minutes', '10 minutes', '15 minutes', 'Never']);
                 holder.append(group('Coming soon', [
