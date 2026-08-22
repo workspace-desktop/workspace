@@ -184,6 +184,15 @@ export function enable(ctx) {
         return false;
     };
 
+    // Detached stdio for every direct spawn below. The bar's stdout/stderr are the
+    // session's shared session.log, so an app that inherits them logs into the SHELL's
+    // log for its whole life — and under app.slice it outlives the compositor. One
+    // chatty app is enough to fill the disk (OBS wrote 5.0 GB of v4l2 errors there in
+    // a single evening), and a full disk is a session that will not start.
+    const SPAWN_FLAGS = GLib.SpawnFlags.DEFAULT
+        | GLib.SpawnFlags.STDOUT_TO_DEV_NULL
+        | GLib.SpawnFlags.STDERR_TO_DEV_NULL;
+
     const launch = (p) => {
         try {
             if (p.kind === 'app') {
@@ -198,7 +207,7 @@ export function enable(ctx) {
                 // click did nothing at all and only logged (user report: a pinned
                 // AppImage would not start).
                 if (p.exec) {
-                    GLib.spawn_async(null, [p.exec], null, GLib.SpawnFlags.DEFAULT, null);
+                    GLib.spawn_async(null, [p.exec], null, SPAWN_FLAGS, null);
                     markLaunching(p);
                     return;
                 }
@@ -211,7 +220,7 @@ export function enable(ctx) {
             }
             if (isExecutable(p.path)) {
                 // AppImages, scripts, binaries: run the file itself.
-                GLib.spawn_async(null, [p.path], null, GLib.SpawnFlags.DEFAULT, null);
+                GLib.spawn_async(null, [p.path], null, SPAWN_FLAGS, null);
                 markLaunching(p);
             } else {
                 // Any other file: open with its associated application.

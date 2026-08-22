@@ -26,7 +26,31 @@ export THESHELL_APP_SLICE=1
 # On some systemd versions stdio setup runs BEFORE StateDirectory= creates the
 # directory, and the spawn dies with status=209/STDOUT on a fresh machine.
 # Guarantee it here, where nothing has raced yet.
-mkdir -p "${XDG_STATE_HOME:-$HOME/.local/state}/workspace" 2>/dev/null || true
+_state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/workspace"
+mkdir -p "$_state_dir" 2>/dev/null || true
+
+# Rotate session.log before anything opens it. SIX units append to this one file
+# with O_APPEND and nothing ever truncates it, so its size is bounded only by how
+# much its noisiest writer chooses to say. That is not a theoretical bound: an app
+# kept alive by app.slice across a compositor restart (OBS spinning on
+# "/dev/video0: select timed out") grew it to 5.0 GB in a single evening. On a
+# normal-sized root that fills the disk, and a full disk is a session that cannot
+# start — the failure lands at the NEXT login, far from the app that caused it.
+#
+# Rotate rather than truncate so the log that explains a bad session survives into
+# the session where it gets read. One generation is enough; keeping more just moves
+# the same unbounded growth into .1, .2, .3.
+_log="$_state_dir/session.log"
+_log_max=$((256 * 1024 * 1024))
+if _sz=$(stat -c %s "$_log" 2>/dev/null) && [ "$_sz" -gt "$_log_max" ] 2>/dev/null; then
+    mv -f "$_log" "$_log.1" 2>/dev/null || : > "$_log" 2>/dev/null || true
+fi
+# A start marker, so "did the session script even run?" is answerable from the log
+# alone. A login that fails BEFORE this line failed outside Workspace (the display
+# manager never handed off); one that fails after it is ours to explain.
+printf '=== workspace session start: %s ===\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" >> "$_log" 2>/dev/null || true
+unset _sz _log _log_max
 
 # X11 bridge: when xwayland-satellite is installed, its unit (see
 # workspace-xwayland.service) serves DISPLAY :12 — publish it so X11-only
