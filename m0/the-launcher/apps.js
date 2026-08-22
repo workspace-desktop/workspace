@@ -214,7 +214,13 @@ export function scanAppImages(apps) {
                         null,
                         appSliceArgv([path]),
                         childEnv(),
-                        GLib.SpawnFlags.DO_NOT_REAP_CHILD | GLib.SpawnFlags.SEARCH_PATH,
+                        // Detached stdio, same reason as the .desktop path above: an
+                        // AppImage is a user app wrapped in app.slice, so an inherited
+                        // fd on session.log outlives the compositor and grows forever.
+                        GLib.SpawnFlags.DO_NOT_REAP_CHILD
+                            | GLib.SpawnFlags.SEARCH_PATH
+                            | GLib.SpawnFlags.STDOUT_TO_DEV_NULL
+                            | GLib.SpawnFlags.STDERR_TO_DEV_NULL,
                         null
                     );
                     reap(pid); // no zombies in a resident process

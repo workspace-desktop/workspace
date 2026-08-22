@@ -184,21 +184,61 @@ export function enable(ctx) {
         return false;
     };
 
-    // Detached stdio for every direct spawn below. The bar's stdout/stderr are the
-    // session's shared session.log, so an app that inherits them logs into the SHELL's
-    // log for its whole life — and under app.slice it outlives the compositor. One
-    // chatty app is enough to fill the disk (OBS wrote 5.0 GB of v4l2 errors there in
-    // a single evening), and a full disk is a session that will not start.
+    // Detached stdio for every launch below. The bar's stdout/stderr are the session's
+    // shared session.log, so an app that inherits them logs into the SHELL's log for its
+    // whole life — and under app.slice it outlives the compositor. One chatty app is
+    // enough to fill the disk (OBS wrote 5.0 GB of v4l2 errors there in a single
+    // evening), and a full disk is a session that will not start.
     const SPAWN_FLAGS = GLib.SpawnFlags.DEFAULT
         | GLib.SpawnFlags.STDOUT_TO_DEV_NULL
         | GLib.SpawnFlags.STDERR_TO_DEV_NULL;
+
+    // ONE write-only /dev/null, opened lazily and kept for the process lifetime.
+    // `launch_uris_as_manager_with_fds` does NOT take ownership of the fds it is
+    // handed (verified against this GLib), so opening one per click would leak an
+    // fd per launch until the bar hit its descriptor limit.
+    let devNullFd = -1;
+    const devNull = () => {
+        if (devNullFd < 0) {
+            try {
+                devNullFd = GLib.open('/dev/null', 1 /* O_WRONLY */, 0);
+            } catch (e) {
+                devNullFd = -1; // fall back to inherited stdio below
+            }
+        }
+        return devNullFd;
+    };
+    // Closed on unload/reload, or a hot-reloaded dock leaks one fd per reload.
+    if (ctx.onCleanup) {
+        ctx.onCleanup(() => {
+            if (devNullFd >= 0) {
+                try { GLib.close(devNullFd); } catch (e) { /* already gone */ }
+                devNullFd = -1;
+            }
+        });
+    }
+
+    // Launch a GAppInfo with its output sent to /dev/null instead of our stdio.
+    // Uses the AppInfo path (not a raw spawn) so Exec field codes, DBusActivatable
+    // entries and startup notification keep their normal semantics — only the fds
+    // change. Degrades to a plain launch(): inherited stdio beats not launching.
+    const launchDetached = (info, uris = []) => {
+        const fd = devNull();
+        if (fd >= 0 && typeof info.launch_uris_as_manager_with_fds === 'function') {
+            info.launch_uris_as_manager_with_fds(
+                uris, null, GLib.SpawnFlags.DEFAULT, null, null, -1, fd, fd
+            );
+            return;
+        }
+        info.launch(uris.map((u) => Gio.File.new_for_uri(u)), null);
+    };
 
     const launch = (p) => {
         try {
             if (p.kind === 'app') {
                 const info = Gio.DesktopAppInfo.new(`${p.app}.desktop`);
                 if (info) {
-                    info.launch([], null);
+                    launchDetached(info);
                     markLaunching(p);
                     return;
                 }
@@ -223,8 +263,19 @@ export function enable(ctx) {
                 GLib.spawn_async(null, [p.path], null, SPAWN_FLAGS, null);
                 markLaunching(p);
             } else {
-                // Any other file: open with its associated application.
-                Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(p.path).get_uri(), null);
+                // Any other file: open with its associated application. Resolve the
+                // handler ourselves so it can be launched with detached stdio — a
+                // document viewer is as capable of flooding session.log as any app.
+                const file = Gio.File.new_for_path(p.path);
+                const uri = file.get_uri();
+                let handler = null;
+                try {
+                    handler = file.query_default_handler(null);
+                } catch (e) {
+                    handler = null; // no handler registered — fall through below
+                }
+                if (handler) launchDetached(handler, [uri]);
+                else Gio.AppInfo.launch_default_for_uri(uri, null);
             }
         } catch (e) {
             ctx.logError(e, `pinned-dock: launch failed for ${nameOf(p)}`);
