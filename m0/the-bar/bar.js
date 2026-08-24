@@ -120,6 +120,8 @@ app.connect('activate', () => {
      * populated, so a later, genuinely transient fault still gets its retries.
      */
     const healAttempts = new Map();
+    /** Bar ids we've already reported as unhealable, so the notice is logged once. */
+    const healGaveUp = new Set();
     const MAX_HEALS = 2;
 
     // Reconcile the RUNNING set of bars against the on-disk config: build the new,
@@ -682,21 +684,34 @@ function buildBar(cfg0) {
                 const wanted = (barCfg.items || []).filter((i) => i && i.enabled !== false);
                 if (!wanted.length) return GLib.SOURCE_REMOVE;
                 if (!slotsEmpty()) {
-                    healAttempts.delete(barCfg.id); // healthy again: retries are back
+                    // Healthy: retries are back, for this instance and for the id.
+                    healAttempts.delete(barCfg.id);
+                    healGaveUp.delete(barCfg.id);
                     return GLib.SOURCE_REMOVE;
                 }
-                selfHealed = true; // once per instance…
-                // …and bounded ACROSS instances, or a fault that survives the rebuild
-                // just heals into another empty bar forever. An empty bar is bad; an
-                // empty bar rebuilding twice a second is worse, and hides the cause.
+                // Bounded ACROSS instances, or a fault that survives the rebuild just
+                // heals into another empty bar forever. An empty bar is bad; an empty
+                // bar rebuilding twice a second is worse, and hides the cause.
                 const heals = healAttempts.get(barCfg.id) || 0;
                 if (heals >= MAX_HEALS) {
-                    log(
-                        `the-bar: '${barCfg.id}' still empty after ${heals} rebuilds; ` +
-                            `leaving it alone (check the extension fault ledger)`
-                    );
+                    // Deliberately NOT latching selfHealed on this path. Giving up on
+                    // rebuilding is not giving up on WATCHING: the bar can still recover
+                    // in place (its missing extension gets installed and hot-loads), and
+                    // only a check that is still allowed to arm can notice that and clear
+                    // the counter above. Latching here left the watchdog dead for this id
+                    // for the rest of the session, even once it was healthy again (Sol).
+                    // Log once per id so a wedged bar cannot spam every content change.
+                    if (!healGaveUp.has(barCfg.id)) {
+                        healGaveUp.add(barCfg.id);
+                        log(
+                            `the-bar: '${barCfg.id}' still empty after ${heals} rebuilds; ` +
+                                `leaving it alone (check the extension fault ledger)`
+                        );
+                    }
                     return GLib.SOURCE_REMOVE;
                 }
+                // Latch only now, when this instance really is about to be replaced.
+                selfHealed = true;
                 healAttempts.set(barCfg.id, heals + 1);
                 log(`the-bar: '${barCfg.id}' lost all its items; rebuilding`);
                 emptyRebuild = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
