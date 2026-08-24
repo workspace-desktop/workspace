@@ -111,6 +111,16 @@ app.connect('activate', () => {
 
     /** Live bar instances by config id. */
     const bars = new Map();
+    /**
+     * Consecutive empty-bar self-heals per bar id. The heal REPLACES the instance, and
+     * its once-per-instance guard is reset by that replacement — so a persistent fault
+     * (every extension failing to mount, a quarantined set, a bad config) heals, comes
+     * back empty, heals again, forever at the 1.5s check cadence. Counting across
+     * rebuilds is what actually bounds it. Cleared as soon as a check finds the bar
+     * populated, so a later, genuinely transient fault still gets its retries.
+     */
+    const healAttempts = new Map();
+    const MAX_HEALS = 2;
 
     // Reconcile the RUNNING set of bars against the on-disk config: build the new,
     // destroy the gone/disabled, live-reconcile the rest. Every config-change source
@@ -670,8 +680,24 @@ function buildBar(cfg0) {
                 emptyCheck = 0;
                 if (destroyed) return GLib.SOURCE_REMOVE;
                 const wanted = (barCfg.items || []).filter((i) => i && i.enabled !== false);
-                if (!wanted.length || !slotsEmpty()) return GLib.SOURCE_REMOVE;
-                selfHealed = true; // once per bar instance: never loop on a real fault
+                if (!wanted.length) return GLib.SOURCE_REMOVE;
+                if (!slotsEmpty()) {
+                    healAttempts.delete(barCfg.id); // healthy again: retries are back
+                    return GLib.SOURCE_REMOVE;
+                }
+                selfHealed = true; // once per instance…
+                // …and bounded ACROSS instances, or a fault that survives the rebuild
+                // just heals into another empty bar forever. An empty bar is bad; an
+                // empty bar rebuilding twice a second is worse, and hides the cause.
+                const heals = healAttempts.get(barCfg.id) || 0;
+                if (heals >= MAX_HEALS) {
+                    log(
+                        `the-bar: '${barCfg.id}' still empty after ${heals} rebuilds; ` +
+                            `leaving it alone (check the extension fault ledger)`
+                    );
+                    return GLib.SOURCE_REMOVE;
+                }
+                healAttempts.set(barCfg.id, heals + 1);
                 log(`the-bar: '${barCfg.id}' lost all its items; rebuilding`);
                 emptyRebuild = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
                     emptyRebuild = 0;
