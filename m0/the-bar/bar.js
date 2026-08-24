@@ -647,7 +647,17 @@ function buildBar(cfg0) {
         // check shortly after any content change and, if the bar really has no
         // children while its config still lists enabled items, rebuild it once.
         let emptyCheck = 0;
+        let emptyRebuild = 0;
         let selfHealed = false;
+        // Set BEFORE host.dispose() in destroy(). Tearing the host down unloads every
+        // extension, and each unload fires onContentChanged — which would otherwise
+        // schedule an empty-check on THIS, already-dying, instance. That check then
+        // fired 1.5s later against slots that were empty precisely because we tore
+        // them down, and destroyed whatever bar had since taken this id. Its teardown
+        // scheduled another, so ONE output change (a monitor plugged, or Apply in
+        // display settings) put the bars into a permanent 1.5s rebuild loop —
+        // reproduced at 26 rebuilds in 14s before this guard.
+        let destroyed = false;
         const slotsEmpty = () => {
             for (const slot of [slots.start, slots.center, slots.end]) {
                 if (slot && slot.get_first_child()) return false;
@@ -655,19 +665,23 @@ function buildBar(cfg0) {
             return true;
         };
         const scheduleEmptyCheck = () => {
-            if (emptyCheck || selfHealed) return;
+            if (emptyCheck || selfHealed || destroyed) return;
             emptyCheck = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
                 emptyCheck = 0;
+                if (destroyed) return GLib.SOURCE_REMOVE;
                 const wanted = (barCfg.items || []).filter((i) => i && i.enabled !== false);
                 if (!wanted.length || !slotsEmpty()) return GLib.SOURCE_REMOVE;
                 selfHealed = true; // once per bar instance: never loop on a real fault
                 log(`the-bar: '${barCfg.id}' lost all its items; rebuilding`);
-                GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-                    const cur = bars.get(barCfg.id);
-                    if (cur) {
-                        cur.destroy();
-                        bars.delete(barCfg.id);
-                    }
+                emptyRebuild = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                    emptyRebuild = 0;
+                    if (destroyed) return GLib.SOURCE_REMOVE;
+                    // Only ever replace OURSELVES. Between scheduling and running, a
+                    // rebuild may have put a different, healthy instance under this id;
+                    // destroying that one is what turned a self-heal into a loop.
+                    if (bars.get(barCfg.id) !== instance) return GLib.SOURCE_REMOVE;
+                    instance.destroy();
+                    bars.delete(barCfg.id);
                     syncBars();
                     return GLib.SOURCE_REMOVE;
                 });
@@ -689,7 +703,7 @@ function buildBar(cfg0) {
         };
         scheduleEmptyCheck();
 
-        return {
+        const instance = {
             /// Apply a fresh resolved config for this same bar id (live, in place).
             reconcile(cfg) {
                 rawBarCache = null; // the on-disk raw may have changed
@@ -700,6 +714,17 @@ function buildBar(cfg0) {
             /// Tear the bar down: the host frees every extension/watcher/timer, then
             /// the window (and its popovers/gestures) goes with the widget tree.
             destroy() {
+                // First, so the onContentChanged storm that host.dispose() triggers
+                // cannot arm a check that outlives us (see `destroyed` above).
+                destroyed = true;
+                if (emptyCheck) {
+                    GLib.source_remove(emptyCheck);
+                    emptyCheck = 0;
+                }
+                if (emptyRebuild) {
+                    GLib.source_remove(emptyRebuild);
+                    emptyRebuild = 0;
+                }
                 host.dispose();
                 win.destroy();
             },
@@ -707,6 +732,7 @@ function buildBar(cfg0) {
             fillLayout: isFill,
             outputCfg: barCfg.output || 'primary',
         };
+        return instance;
     }
 
     syncBars();
