@@ -308,6 +308,30 @@ everything". Input tuning must not be able to lock the user out of their session
 The nested winit backend has no libinput devices of its own, so only `keyboard`
 applies there.
 
+## Restore points
+
+Workspace keeps copies of the four files that make up your arrangement — `config.json`,
+`displays.json`, `theme.css` and `workspaces.json` — under
+`~/.local/state/workspace/snapshots/`. Ten are kept; they are a few KB each.
+
+One is saved automatically once a session has been up for two minutes, which is the only
+moment anything can tell that a configuration works. **After three crashes in a row the
+session restores the newest of those by itself**, once per session, and says so in the
+log. A desktop that will not start cannot be repaired from the settings app that lives on
+it, so this does not wait to be asked.
+
+From the desktop: Settings → Shell Profiles → Restore points. From a TTY, when the
+desktop is the thing that is broken:
+
+```
+~/.local/lib/workspace/workspace-restore              # list them
+~/.local/lib/workspace/workspace-restore good         # the newest one that stayed up
+~/.local/lib/workspace/workspace-restore --snapshot   # save one before trying something
+```
+
+Restoring always saves what it is about to replace first, so picking the wrong point is
+not a one-way door.
+
 ## Workspaces (`workspaces.json`)
 
 `~/.config/theshell/workspaces.json` (override: `$THESHELL_WORKSPACES`) stores the

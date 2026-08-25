@@ -16,6 +16,101 @@ import Gio from 'gi://Gio';
 import { page, group, row, dim, readFile, readConfig, replaceConfig, addRow, ROOT } from '../lib/widgets.js';
 
 const PROFILES_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'profiles']);
+const CONFIG_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell']);
+const SNAP_ROOT = GLib.build_filenamev([
+    GLib.get_user_state_dir(), 'workspace', 'snapshots',
+]);
+/** The four files that ARE the arrangement — the same set session/lib/snapshot.sh keeps. */
+const SNAP_FILES = ['config.json', 'displays.json', 'theme.css', 'workspaces.json'];
+
+/** Restore points on disk, newest first. */
+function listSnapshots() {
+    const out = [];
+    try {
+        const e = Gio.File.new_for_path(SNAP_ROOT).enumerate_children(
+            'standard::name,standard::type', Gio.FileQueryInfoFlags.NONE, null);
+        let info;
+        while ((info = e.next_file(null)) !== null) {
+            if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
+            const name = info.get_name();
+            const dir = GLib.build_filenamev([SNAP_ROOT, name]);
+            const reason = (readFile(GLib.build_filenamev([dir, '.reason'])) || '').trim();
+            out.push({ name, dir, reason });
+        }
+    } catch (err) {
+        // No snapshots directory yet: the first is taken once a session has stayed up.
+    }
+    return out.sort((a, b) => b.name.localeCompare(a.name));
+}
+
+/**
+ * How a snapshot's name reads to a person. The directory is `YYYYMMDD-HHMMSS-reason`,
+ * in UTC, because that sorts — but nobody thinks in UTC stamps.
+ */
+function snapshotLabel(snap) {
+    const m = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/.exec(snap.name);
+    let when = snap.name;
+    if (m) {
+        const utc = GLib.DateTime.new_utc(
+            Number(m[1]), Number(m[2]), Number(m[3]),
+            Number(m[4]), Number(m[5]), Number(m[6]));
+        const local = utc && utc.to_local();
+        if (local) when = local.format('%e %b, %H:%M').trim();
+    }
+    const why = {
+        good: 'after a session that stayed up',
+        manual: 'saved by hand',
+        'pre-restore': 'replaced by a restore',
+    }[snap.reason] || snap.reason || '';
+    return why ? `${when} — ${why}` : when;
+}
+
+/** Copy a snapshot's files back over the live config. Returns an error string or null. */
+function applySnapshot(snap) {
+    // Keep what is about to be replaced. Restoring the wrong point should not be the
+    // step there is no way back from — the shell script does the same before it writes.
+    takeSnapshot('pre-restore');
+    let restored = 0;
+    for (const f of SNAP_FILES) {
+        const src = GLib.build_filenamev([snap.dir, f]);
+        if (!GLib.file_test(src, GLib.FileTest.EXISTS)) continue;
+        const body = readFile(src);
+        if (body === null) continue;
+        try {
+            GLib.mkdir_with_parents(CONFIG_DIR, 0o755);
+            const tmp = GLib.build_filenamev([CONFIG_DIR, `${f}.restore-tmp`]);
+            if (!GLib.file_set_contents(tmp, body)) continue;
+            if (GLib.rename(tmp, GLib.build_filenamev([CONFIG_DIR, f])) === 0) restored += 1;
+            else GLib.unlink(tmp);
+        } catch (err) {
+            logError(err, `the-settings: could not restore ${f}`);
+        }
+    }
+    return restored ? null : 'Nothing could be restored — check permissions on ~/.config/theshell.';
+}
+
+/** Take a restore point now. Mirrors session/lib/snapshot.sh, minus the pruning. */
+function takeSnapshot(reason) {
+    const now = GLib.DateTime.new_now_utc();
+    const dir = GLib.build_filenamev([SNAP_ROOT, `${now.format('%Y%m%d-%H%M%S')}-${reason}`]);
+    let copied = 0;
+    try {
+        GLib.mkdir_with_parents(dir, 0o755);
+        for (const f of SNAP_FILES) {
+            const body = readFile(GLib.build_filenamev([CONFIG_DIR, f]));
+            if (body === null) continue;
+            if (GLib.file_set_contents(GLib.build_filenamev([dir, f]), body)) copied += 1;
+        }
+        // A restore point holding nothing is not a restore point; it is something that
+        // would wipe the config it claims to protect.
+        if (!copied) return null;
+        GLib.file_set_contents(GLib.build_filenamev([dir, '.reason']), `${reason}\n`);
+        return dir;
+    } catch (err) {
+        logError(err, 'the-settings: could not save a restore point');
+        return null;
+    }
+}
 const THEME_TARGET =
     GLib.getenv('THESHELL_THEME') ||
     GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'theme.css']);
@@ -316,6 +411,80 @@ function build(ctx) {
         }
     });
 
+    // --- Restore points ----------------------------------------------------------
+    //
+    // Distinct from profiles on purpose. A profile is an arrangement you CHOSE and
+    // named; a restore point is a copy taken automatically of one that WORKED. The
+    // session takes one once it has stayed up for two minutes, and rolls back to the
+    // newest one by itself after three crashes in a row — because a desktop that will
+    // not start cannot be repaired from the settings app that is on it.
+    //
+    // This is the same set of files and the same directory the session script uses, so
+    // a point saved here can be restored from a TTY with `workspace-restore` and the
+    // other way round.
+    const restoreBox = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL, spacing: 4,
+        margin_start: 10, margin_end: 10, margin_top: 4, margin_bottom: 10,
+    });
+    const refreshRestore = () => {
+        for (let c = restoreBox.get_first_child(); c; c = restoreBox.get_first_child()) {
+            restoreBox.remove(c);
+        }
+        const snaps = listSnapshots();
+        if (!snaps.length) {
+            restoreBox.append(dim(
+                'No restore points yet. One is saved automatically once a session has been '
+                + 'up for two minutes.'));
+            return;
+        }
+        for (const snap of snaps.slice(0, 10)) {
+            const line = new Gtk.Box({ spacing: 8 });
+            const lbl = new Gtk.Label({
+                label: snapshotLabel(snap), xalign: 0, hexpand: true, ellipsize: 3,
+            });
+            const btn = new Gtk.Button({ label: 'Restore' });
+            btn.connect('clicked', () => {
+                const d = new Gtk.AlertDialog({
+                    message: 'Restore this point?',
+                    detail: 'Your bars, theme, workspaces and display arrangement go back to '
+                        + `how they were ${snapshotLabel(snap)}. What you have now is saved as `
+                        + 'a restore point first, so this can be undone.',
+                    buttons: ['Cancel', 'Restore'],
+                    cancel_button: 0,
+                    default_button: 1,
+                });
+                d.choose(ctx.getWindow ? ctx.getWindow() : null, null, (dlg, res) => {
+                    let pick = 0;
+                    try { pick = dlg.choose_finish(res); } catch (e) { return; }
+                    if (pick !== 1) return;
+                    const err = applySnapshot(snap);
+                    if (err) ctx.oops(err);
+                    else {
+                        ctx.oops('Restored. The bars and wallpaper follow immediately; '
+                            + 'the display arrangement needs a log out and back in.');
+                    }
+                    refreshRestore();
+                });
+            });
+            line.append(lbl);
+            line.append(btn);
+            restoreBox.append(line);
+        }
+    };
+    const savePointBtn = new Gtk.Button({ label: 'Save a restore point now' });
+    savePointBtn.connect('clicked', () => {
+        if (takeSnapshot('manual')) refreshRestore();
+        else ctx.oops('Could not save a restore point. Check ~/.local/state/workspace.');
+    });
+    const rg = group('Restore points', [row(
+        'Go back to a configuration that worked',
+        'Saved automatically after a session has been up for two minutes, and after three '
+        + 'crashes in a row the session restores the newest one by itself.',
+        savePointBtn)]);
+    rg._card.append(restoreBox);
+    box.append(rg);
+    refreshRestore();
+
     box.append(dim('Profiles are plain JSON in ~/.config/theshell/profiles/ and move between machines. Display layouts stay separate, per monitor set, on the Displays page; pointer, touchpad and keyboard tuning stays with the machine too.'));
     return widget;
 }
@@ -330,6 +499,7 @@ export default {
         { title: 'Save current setup', keywords: ['snapshot', 'backup'] },
         { title: 'Apply a saved profile', keywords: ['restore', 'switch setup'] },
         { title: 'Pre-made workspaces', keywords: ['preset', 'garden', 'asthma', 'united', 'headcanon', 'gnome', 'plasma', 'unity', 'ubuntu', 'layout'] },
+        { title: 'Restore points', keywords: ['restore', 'recover', 'undo', 'rollback', 'broken', 'stuck', 'snapshot', 'backup'] },
     ],
     build,
 };

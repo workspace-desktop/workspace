@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Snapshots of the shell's configuration, and the way back to one.
+#
+# Workspace keeps its entire arrangement in four small files. Every one of them can be
+# edited from the UI, from a profile, from a preset, or by hand — and a bad enough edit
+# takes the desktop with it: a config that empties the bars removes the power menu, and
+# a compositor that will not start removes everything.
+#
+# There are already guards against particular versions of that (a display arrangement
+# that blanks every monitor is refused, an unparseable config is kept aside, an empty bar
+# rebuilds itself a bounded number of times). This is the general one: a copy of the
+# whole set from when things worked, and one command to go back to it.
+#
+# Sourced by the session wrapper and by workspace-restore.
+
+SNAP_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/theshell"
+SNAP_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/workspace/snapshots"
+# The four files that ARE the arrangement. Anything else under the config dir is either
+# derived or belongs to something that can rebuild it.
+#
+# Emitted one per line and read back line-wise rather than held in a space-separated
+# string. `for f in $VAR` splits on whitespace in bash and does NOT in zsh, where the
+# whole list arrives as a single filename — so a snapshot taken by a zsh-invoked script
+# copied nothing, reported success, and would have been restored over a working config.
+snap_files() {
+    printf '%s\n' config.json displays.json theme.css workspaces.json
+}
+# Keep this many. Enough to step back past a bad afternoon, small enough that nobody
+# has to think about the disk: these are a few KB each.
+SNAP_KEEP=10
+
+# snapshot_take <reason>  — reason is a bare word, e.g. "good" or "pre-profile".
+snapshot_take() {
+    # EVERY variable is local. snapshot_restore holds the source directory in `dir` and
+    # calls this function first, to keep a copy of what it is about to replace — without
+    # `local` that call reassigns the caller's `dir`, and the restore then copies the
+    # snapshot it just took of the BROKEN state back over itself and reports success.
+    local reason dir copied f
+    reason="${1:-manual}"
+    case "$reason" in *[!a-zA-Z0-9_-]*) reason=manual ;; esac
+    dir="$SNAP_ROOT/$(date -u +%Y%m%d-%H%M%S)-$reason"
+    mkdir -p "$dir" 2>/dev/null || return 1
+    copied=0
+    while IFS= read -r f; do
+        if [ -f "$SNAP_CONFIG_DIR/$f" ]; then
+            cp -p "$SNAP_CONFIG_DIR/$f" "$dir/$f" 2>/dev/null && copied=$((copied + 1))
+        fi
+    done <<EOF
+$(snap_files)
+EOF
+    # A snapshot of nothing is not a restore point; it is a trap that would wipe the
+    # config it claims to protect.
+    if [ "$copied" = 0 ]; then
+        rmdir "$dir" 2>/dev/null
+        return 1
+    fi
+    printf '%s\n' "$reason" > "$dir/.reason" 2>/dev/null || true
+    snapshot_prune
+    printf '%s\n' "$dir"
+}
+
+# Drop the oldest beyond SNAP_KEEP. Names sort chronologically, so `ls` is the order.
+snapshot_prune() {
+    local old
+    [ -d "$SNAP_ROOT" ] || return 0
+    # shellcheck disable=SC2012  # names are ours and contain no newlines
+    ls -1 "$SNAP_ROOT" 2>/dev/null | sort | head -n -"$SNAP_KEEP" | while IFS= read -r old; do
+        [ -n "$old" ] && rm -rf "$SNAP_ROOT/$old"
+    done
+    return 0
+}
+
+# snapshot_latest [reason] — newest snapshot, optionally of one reason. Empty if none.
+snapshot_latest() {
+    local want d
+    want="${1:-}"
+    [ -d "$SNAP_ROOT" ] || return 0
+    # shellcheck disable=SC2012
+    for d in $(ls -1 "$SNAP_ROOT" 2>/dev/null | sort -r); do
+        [ -d "$SNAP_ROOT/$d" ] || continue
+        if [ -z "$want" ] || [ "$(cat "$SNAP_ROOT/$d/.reason" 2>/dev/null)" = "$want" ]; then
+            printf '%s\n' "$SNAP_ROOT/$d"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# snapshot_restore <dir> — put a snapshot back, keeping a copy of what it replaced.
+snapshot_restore() {
+    local dir restored f
+    dir="$1"
+    [ -d "$dir" ] || return 1
+    # The state being replaced is itself worth keeping: restoring the wrong snapshot
+    # should not be the thing there is no way back from.
+    snapshot_take "pre-restore" >/dev/null 2>&1 || true
+    mkdir -p "$SNAP_CONFIG_DIR" 2>/dev/null || return 1
+    restored=0
+    while IFS= read -r f; do
+        if [ -f "$dir/$f" ]; then
+            cp -p "$dir/$f" "$SNAP_CONFIG_DIR/$f.restore-tmp" 2>/dev/null || continue
+            mv -f "$SNAP_CONFIG_DIR/$f.restore-tmp" "$SNAP_CONFIG_DIR/$f" 2>/dev/null \
+                && restored=$((restored + 1))
+        fi
+    done <<EOF
+$(snap_files)
+EOF
+    [ "$restored" -gt 0 ]
+}
