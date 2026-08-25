@@ -247,6 +247,7 @@ export class ExtensionHost {
         for (const uuid of [...this._exts.keys()]) {
             this._teardown(uuid, /*keepMonitor=*/ false);
         }
+        this._parentMonitors?.clear();
         for (const m of this._rootMonitors) {
             try {
                 m.cancel();
@@ -1172,6 +1173,13 @@ export class ExtensionHost {
         const parent = GLib.path_get_dirname(root);
         const base = GLib.path_get_basename(root);
         if (!parent || parent === root) return;
+        // ONCE per parent. `_watchRoot` runs again every time a vanished root comes
+        // back, and unlike the root's own monitor the parent's survives that — the
+        // parent never went anywhere. Re-arming would stack a second live monitor on
+        // each recovery, so a root that came and went a few times would rediscover
+        // itself several times over for one event.
+        this._parentMonitors ??= new Set();
+        if (this._parentMonitors.has(parent)) return;
         let parentMonitor;
         try {
             parentMonitor = Gio.File.new_for_path(parent).monitor_directory(
@@ -1196,6 +1204,7 @@ export class ExtensionHost {
                 this._rediscoverRoot(root);
             }
         });
+        this._parentMonitors.add(parent);
         this._rootMonitors.push(parentMonitor);
     }
 
