@@ -574,7 +574,7 @@ fn build_surfaces(
         // Same verdict as the hotplug reconcile: a DisplayPort link with nothing
         // behind it is an empty port at boot too (the dock was already there).
         let mm = info.size().unwrap_or((0, 0));
-        let verdict = phantom_reason(edid_evidence(read), false, false, info.interface(), mm);
+        let verdict = phantom_reason(edid_evidence(read, false), false, false, info.interface(), mm);
         let modes = info
             .modes()
             .iter()
@@ -2236,12 +2236,19 @@ fn device_changed(state: &mut TheCore, device_id: u64) {
     state.queue_redraw();
 }
 
-/// What a read result says to the empty-port verdict: only the kernel's own
-/// "there is no EDID" counts as evidence of an empty port. A failed read is
-/// treated like a present EDID — benefit of the doubt — because tearing down a
-/// working monitor over an i2c error is the worse mistake.
-fn edid_evidence(read: EdidRead) -> bool {
-    read != EdidRead::Absent
+/// What a read result says to the empty-port verdict. Only the kernel's own
+/// "there is no EDID" is evidence of an empty port. A failed read says nothing,
+/// so the port keeps whatever standing it had: a monitor this session already
+/// identified is still a monitor (tearing down a working panel over an i2c
+/// error is the worse mistake), and a port that never showed one is still an
+/// unknown — an empty port has no i2c device to fail at, so treating its failed
+/// read as a monitor would light the phantom back up (review).
+fn edid_evidence(read: EdidRead, had_edid: bool) -> bool {
+    match read {
+        EdidRead::Present => true,
+        EdidRead::Absent => false,
+        EdidRead::Unreadable => had_edid,
+    }
 }
 
 /// Why a connector the kernel reports as connected should be treated as an EMPTY
@@ -2681,7 +2688,7 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
         // stuck on a screen that doesn't exist"). Treat it as unplugged.
         let mm = info.size().unwrap_or((0, 0));
         let verdict = phantom_reason(
-            edid_evidence(read),
+            edid_evidence(read, had_edid),
             had_edid,
             state.displays.phantom.contains_key(&name),
             info.interface(),
@@ -3078,13 +3085,17 @@ mod tests {
     #[test]
     fn only_the_kernels_own_no_edid_counts_as_evidence() {
         use super::{edid_evidence, EdidRead};
-        assert!(edid_evidence(EdidRead::Present));
-        assert!(!edid_evidence(EdidRead::Absent));
-        // An i2c hiccup on a working panel: benefit of the doubt.
-        assert!(edid_evidence(EdidRead::Unreadable));
+        assert!(edid_evidence(EdidRead::Present, false));
+        assert!(!edid_evidence(EdidRead::Absent, true));
+        // An i2c hiccup on a working panel: benefit of the doubt, still a monitor.
+        assert!(edid_evidence(EdidRead::Unreadable, true));
         let dp = Interface::DisplayPort;
-        let doubt = edid_evidence(EdidRead::Unreadable);
+        let doubt = edid_evidence(EdidRead::Unreadable, true);
         assert_eq!(phantom_reason(doubt, true, false, dp, NONE), None);
+        // The same failed read on a port already judged empty is not a monitor
+        // appearing: the phantom stays dark.
+        let none = edid_evidence(EdidRead::Unreadable, false);
+        assert!(phantom_reason(none, false, true, dp, NONE).is_some());
     }
 
     #[test]
