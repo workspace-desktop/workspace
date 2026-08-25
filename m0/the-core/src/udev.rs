@@ -175,6 +175,10 @@ pub struct DeviceBackend {
     /// `displays.connected`, so hotplug/removal can retire exactly its own
     /// entries from the global identity map.
     pub known_connectors: HashSet<String>,
+    /// Connector names on this GPU judged to be empty ports (see
+    /// `phantom_reason`). They are NOT in `known_connectors`, so GPU removal
+    /// needs its own list to retire their verdicts (review).
+    pub phantom_connectors: HashSet<String>,
 }
 
 /// One scanout output: its DRM compositor, the smithay [`Output`] (mapped into the
@@ -469,7 +473,7 @@ fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu:
     }
 
     // Build a scanout surface per connected output.
-    let (surfaces, known_connectors) =
+    let (surfaces, known_connectors, phantom_connectors) =
         build_surfaces(state, &mut drm, &gbm, &mut renderer, render_node, &path);
 
     // Insert the vblank source (drives the per-surface render loop).
@@ -505,6 +509,7 @@ fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu:
             scanout_retry: None,
             surfaces,
             known_connectors,
+            phantom_connectors,
         },
     );
     tracing::info!(path = %path.display(), outputs = count, "udev: GPU opened + scanout ready");
@@ -532,14 +537,19 @@ fn build_surfaces(
     renderer: &mut GlesRenderer,
     render_node: DrmNode,
     path: &std::path::Path,
-) -> (HashMap<crtc::Handle, SurfaceData>, HashSet<String>) {
+) -> (
+    HashMap<crtc::Handle, SurfaceData>,
+    HashSet<String>,
+    HashSet<String>,
+) {
     let mut surfaces = HashMap::new();
     let mut known: HashSet<String> = HashSet::new();
+    let mut phantoms: HashSet<String> = HashSet::new();
     let res = match drm.resource_handles() {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(path = %path.display(), error = %e, "udev: resource_handles failed");
-            return (surfaces, known);
+            return (surfaces, known, phantoms);
         }
     };
 
@@ -574,7 +584,8 @@ fn build_surfaces(
         // Same verdict as the hotplug reconcile: a DisplayPort link with nothing
         // behind it is an empty port at boot too (the dock was already there).
         let mm = info.size().unwrap_or((0, 0));
-        let verdict = phantom_reason(edid_evidence(read, false), false, false, info.interface(), mm);
+        let evidence = edid_evidence(read, false);
+        let verdict = phantom_reason(evidence, false, false, info.interface(), mm);
         let modes = info
             .modes()
             .iter()
@@ -593,8 +604,13 @@ fn build_surfaces(
             None => conns.push((conn_handle, name, identity, modes)),
         }
     }
+    // Decided ONCE, before any held-back port is promoted (promoting the first
+    // made `conns` non-empty and left the rest dark), and for the whole session:
+    // a GPU with no accepted port is not a blind session when another GPU is
+    // already driving screens (review).
+    let light_all = conns.is_empty() && state.space.outputs().next().is_none();
     for (conn_handle, name, identity, modes, reason) in held_back {
-        if conns.is_empty() {
+        if light_all {
             // Every connected port looks empty. The verdict is a heuristic and a
             // blind session is the one outcome it must never produce: light them
             // all, and say so.
@@ -611,6 +627,7 @@ fn build_surfaces(
                 reason,
                 "udev: port reports connected but no monitor; leaving it dark"
             );
+            phantoms.insert(name.clone());
             state.displays.phantom.insert(name, reason.to_string());
         }
     }
@@ -665,7 +682,7 @@ fn build_surfaces(
             surfaces.insert(crtc, surface);
         }
     }
-    (surfaces, known)
+    (surfaces, known, phantoms)
 }
 
 /// The mode to drive a connector at: PREFERRED when the EDID offers one, else the
@@ -767,8 +784,12 @@ fn read_identity(
         let Ok(props) = drm.get_properties(conn_handle) else {
             return (None, EdidRead::Unreadable);
         };
+        // A property whose metadata cannot be read might have been the EDID; only
+        // a scan that saw every property's name can say the EDID is absent (review).
+        let mut metadata_failed = false;
         for (prop, value) in props.iter() {
             let Ok(info) = drm.get_property(*prop) else {
+                metadata_failed = true;
                 continue;
             };
             if info.name().to_bytes() != b"EDID" {
@@ -783,7 +804,11 @@ fn read_identity(
                 Err(_) => (None, EdidRead::Unreadable),
             };
         }
-        (None, EdidRead::Absent)
+        if metadata_failed {
+            (None, EdidRead::Unreadable)
+        } else {
+            (None, EdidRead::Absent)
+        }
     })();
     match edid.as_deref().and_then(crate::edid::parse) {
         Some(identity) => (identity, EdidRead::Present),
@@ -2634,6 +2659,12 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
     let Some(udev) = state.udev.as_mut() else {
         return;
     };
+    let outputs_elsewhere: usize = udev
+        .backends
+        .iter()
+        .filter(|(n, _)| **n != node)
+        .map(|(_, b)| b.surfaces.len())
+        .sum();
     let Some(backend) = udev.backends.get_mut(&node) else {
         return;
     };
@@ -2717,8 +2748,12 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
             }
         }
     }
+    // See `build_surfaces`: decided once, and never a blind session. The outputs
+    // of OTHER GPUs count; this GPU's own are the ones being reconsidered.
+    let light_all = current.is_empty() && outputs_elsewhere == 0;
+    let mut phantoms: HashSet<String> = HashSet::new();
     for (h, name, identity, modes, reason) in held_back {
-        if current.is_empty() {
+        if light_all {
             // See `build_surfaces`: never let the heuristic black out the session.
             tracing::warn!(
                 connector = %name,
@@ -2735,9 +2770,11 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
                     "udev: port reports connected but no monitor; treating it as unplugged"
                 );
             }
+            phantoms.insert(name.clone());
             state.displays.phantom.insert(name, reason.to_string());
         }
     }
+    backend.phantom_connectors = phantoms;
     let connected: HashSet<connector::Handle> = current.iter().map(|c| c.0).collect();
     let current_names: HashSet<String> = current.iter().map(|c| c.1.clone()).collect();
 
@@ -3014,12 +3051,14 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
         }
         // Retire this GPU's connectors from the display-identity map (its
         // monitors are gone with it) and re-resolve for whatever remains.
+        // A verdict about a port on a GPU that is gone is a verdict about
+        // nothing; keeping it would also keep the port dark if the GPU came
+        // back with a real monitor behind that name (review).
+        for name in &backend.phantom_connectors {
+            state.displays.phantom.remove(name);
+        }
         for name in &backend.known_connectors {
             state.displays.connected.remove(name);
-            // A verdict about a port on a GPU that is gone is a verdict about
-            // nothing; keeping it would also keep the port dark if the GPU came
-            // back with a real monitor behind that name (review).
-            state.displays.phantom.remove(name);
             state.displays.offline.remove(name);
         }
         state.displays.resolve_from_profiles();
