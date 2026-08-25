@@ -1146,6 +1146,10 @@ export class ExtensionHost {
                 this._scheduleRootAdd(dir);
             } else if (event === E.DELETED || event === E.MOVED_OUT) {
                 this._unloadByDir(dir);
+                // Some backends report the watched directory's own removal here, with
+                // `file` being the root. That is one event standing for every extension
+                // under it.
+                if (dir === root) this._unloadUnderRoot(root);
                 // The ROOT itself can go (an installer replacing the payload
                 // tree). Its monitor dies with it, so nothing would ever notice
                 // the tree coming back — the bar just stayed empty, with the
@@ -1196,6 +1200,9 @@ export class ExtensionHost {
             );
             if (!hit) return;
             if (event === E.DELETED || event === E.MOVED_OUT) {
+                // The whole tree went, so every extension in it went with it. No
+                // per-directory event will arrive to say so.
+                this._unloadUnderRoot(root);
                 this._scheduleRootRecovery(root);
             } else if (event === E.CREATED || event === E.MOVED_IN) {
                 // The tree is back. Rediscover the ROOT — not _scheduleRootAdd, which
@@ -1330,6 +1337,22 @@ export class ExtensionHost {
         this._loadExtension(dir).catch((err) =>
             logError(err, `[bar/ext ${uuid}] reload failed (keeping last-good)`)
         );
+    }
+
+    /// Unload every extension living under `root`.
+    ///
+    /// Losing the root is losing all of them, but only the CHILD monitor reports a
+    /// child leaving — when the root itself goes, no per-directory event ever arrives.
+    /// Without this they stayed mounted, with their `_knownDirs` entries intact, long
+    /// after their files were gone: still drawn in the bar, still listed in the editor's
+    /// palette, and behaving differently from an extension deleted on its own.
+    _unloadUnderRoot(root) {
+        const prefix = root.endsWith('/') ? root : `${root}/`;
+        // Snapshot: _unloadByDir mutates the maps it would otherwise be iterating.
+        const dirs = [...this._byDir.keys(), ...this._knownDirs.values()].filter(
+            (d) => typeof d === 'string' && (d === root || d.startsWith(prefix))
+        );
+        for (const dir of new Set(dirs)) this._unloadByDir(dir);
     }
 
     _unloadByDir(dir) {
