@@ -393,10 +393,21 @@ function build(ctx) {
 
     // Re-activating is what makes a change take effect now rather than at the
     // next reconnect.
+    /** True when NetworkManager still knows this uuid at all. */
+    const connectionExists = async (uuid) => {
+        const res = await runCmd(['nmcli', '-t', '-f', 'connection.uuid', 'connection', 'show', uuid],
+            { timeoutMs: READ_TIMEOUT_MS });
+        return res.ok;
+    };
+
+    /** Bring connections back up, returning the names that would not come. */
     const reactivate = async (connections) => {
+        const stuck = [];
         for (const c of connections) {
-            await runCmd(['nmcli', 'connection', 'up', c.uuid], { timeoutMs: MUTATE_TIMEOUT_MS });
+            const res = await runCmd(['nmcli', 'connection', 'up', c.uuid], { timeoutMs: MUTATE_TIMEOUT_MS });
+            if (!res.ok) stuck.push(c.name);
         }
+        return stuck;
     };
 
     // Point every active connection at our resolver, recording what was there
@@ -509,15 +520,31 @@ function build(ctx) {
             // the profile pointed at 127.0.0.60 with nothing listening AND no copy of
             // what it used to say — the one state there is no way back from. Keeping it
             // means the next attempt, or the next session, can still put it right.
-            if (res?.ok) delete saved[c.uuid];
-            else failed.push(c.name);
+            if (res?.ok) {
+                delete saved[c.uuid];
+            } else if (!(await connectionExists(c.uuid))) {
+                // The profile is GONE, not unwritable. There is nothing left to restore
+                // and never will be, so the record goes too — keeping it would fail the
+                // same way at every disable and leave the resolver impossible to turn
+                // off, which is a worse end state than the one this record protects
+                // against.
+                delete saved[c.uuid];
+            } else {
+                failed.push(c.name);
+            }
         }
         writeSaved(saved);
         // Bounce only what we changed AND is actually up. An untouched connection has no
         // reason to be dropped and brought back, and one that is down will read its
         // profile when it next connects.
         const active = new Set(connections.map((c) => c.uuid));
-        await reactivate([...byUuid.values()].filter((c) => active.has(c.uuid)));
+        const stuck = await reactivate([...byUuid.values()].filter((c) => active.has(c.uuid)));
+        // A profile whose file was rewritten but which would not come back up still has
+        // 127.0.0.60 in its LIVE state. Stopping the resolver on top of that is exactly
+        // the failure the `failed` list exists to prevent, so it counts the same.
+        for (const name of stuck) {
+            if (!failed.includes(name)) failed.push(name);
+        }
         return { guessed, failed };
     };
 
