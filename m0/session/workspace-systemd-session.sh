@@ -158,10 +158,54 @@ if systemctl --user is-active --quiet workspace-session.target 2>/dev/null \
 fi
 
 # Bring the session scaffolding up (socket, autostart target).
+# Clear any FAILED state the desktop portals are carrying into this session.
+#
+# The portal backends are D-Bus activated and carry systemd's default restart limit. If
+# anything asks for a portal while no compositor is up — which is exactly what a
+# logout/login transition looks like, and OBS holding a screencast session makes it
+# certain — the backend fails "wayland: failed to connect to display", burns all its
+# restart attempts in under a second, and lands in start-limit-hit. systemd then refuses
+# to activate it for the REST OF THE SESSION, so the capability is silently gone: OBS
+# offers no screen-capture source at all and nothing ever explains why.
+#
+# Observed exactly that: xdg-desktop-portal-wlr failed 3x at 21:39:22, four minutes
+# before the compositor started, and screencast stayed dead until the unit was manually
+# reset. A fresh login must not inherit the previous session's exhausted restart budget,
+# for the same reason it must not inherit its units. reset-failed only clears the
+# counter — a backend that still cannot start will fail again and say so.
+for _p in xdg-desktop-portal-wlr xdg-desktop-portal xdg-desktop-portal-gtk \
+          xdg-desktop-portal-gnome; do
+    systemctl --user reset-failed "$_p.service" 2>/dev/null || true
+done
+unset _p
+
 systemctl --user start workspace-session.target || {
     echo "workspace: failed to start the session target" >&2
     exit 1
 }
+
+# First run: show the setup wizard once, in the background.
+#
+# Backgrounded and display-gated on purpose. The session must come up whether or not the
+# wizard runs, and the wizard needs a compositor to draw on, so it waits for the display
+# socket rather than racing it. It writes its own marker when finished OR skipped, so
+# this reappears only if that marker is deleted.
+_marker="${XDG_STATE_HOME:-$HOME/.local/state}/workspace/first-run-done"
+_setup="$HOME/.local/lib/workspace/the-setup/run-setup.sh"
+if [ ! -e "$_marker" ] && [ -x "$_setup" ]; then
+    (
+        _sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/${WAYLAND_DISPLAY:-wayland-0}"
+        for _ in $(seq 1 60); do
+            [ -S "$_sock" ] && break
+            sleep 0.5
+        done
+        # Output goes to the session log, not /dev/null: a wizard that cannot start
+        # would otherwise fail invisibly AND retry at every login, with nothing
+        # anywhere to say why.
+        [ -S "$_sock" ] && "$_setup" || true
+    ) &
+fi
+unset _marker _setup
 
 # Compositor supervision loop. `start --wait` returns each time the compositor
 # stops; we then decide:

@@ -52,7 +52,7 @@ install -m755 "$HERE/session/lib/crash-marker.sh" "$PREFIX/crash-marker.sh"
 # wide instead of a whole recursive copy, and a component that reloads mid-swap
 # still finds a complete tree.
 for d in the-bar the-wallpaper the-notifications the-launcher the-settings \
-         the-grid the-shot the-prompt the-portal the-theme config; do
+         the-grid the-shot the-prompt the-portal the-theme the-setup the-intro config; do
     # Per-process names as well as the lock: the lock covers concurrent runs of THIS
     # script, and a stale `.the-bar.new` left by a run that was killed mid-copy would
     # otherwise be adopted as if it were ours.
@@ -119,6 +119,26 @@ sudo install -Dm644 "$HERE/the-portal/theshell.portal" \
     /usr/share/xdg-desktop-portal/portals/theshell.portal
 sudo install -Dm644 "$HERE/the-portal/workspace-portals.conf" \
     /usr/share/xdg-desktop-portal/workspace-portals.conf
+
+# The screencast output picker. xdpw's default chooser is slurp — a bare crosshair with
+# no indication that a choice is being asked for; this points it at the shell's own
+# window instead. USER-scoped and desktop-specific ($XDG_CURRENT_DESKTOP filename), so it
+# applies only to Workspace logins and needs no root.
+#
+# Never clobber a hand-edited file: only write when it is absent or still carries our
+# marker, so someone who tuned max_fps or swapped the chooser keeps their version.
+XDPW_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal-wlr"
+XDPW_CONF="$XDPW_DIR/Workspace"
+if [ ! -e "$XDPW_CONF" ] || grep -q 'the-shot/run-output-chooser.sh' "$XDPW_CONF" 2>/dev/null; then
+    mkdir -p "$XDPW_DIR"
+    sed "s|@PREFIX@|$PREFIX|g" "$HERE/the-portal/xdpw-workspace.conf.in" > "$XDPW_CONF"
+    echo "    screencast chooser -> $XDPW_CONF"
+else
+    echo "    NOTE: $XDPW_CONF exists and is hand-edited; left alone."
+    echo "          For the visual screen picker set, under [screencast]:"
+    echo "            chooser_type=simple"
+    echo "            chooser_cmd=$PREFIX/the-shot/run-output-chooser.sh"
+fi
 
 echo "==> Done. Log out and pick 'Workspace (systemd)' at the greeter."
 echo "    Live test now (nested) with: systemctl --user start workspace-session.target"
