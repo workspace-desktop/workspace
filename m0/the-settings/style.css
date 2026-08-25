@@ -310,3 +310,40 @@ window.theshell-settings switch {
 .wp-thumb { padding: 0; border-radius: 10px; }
 .wp-thumb picture { border-radius: 10px; }
 .wp-thumb:hover { background: alpha(currentColor, 0.15); }
+
+/* Identify badges (Displays): GNOME shows a big, instantly readable number in a
+   rounded square on each screen — you should be able to read it from across the desk
+   while arranging monitors. These had NO styling at all, so they rendered as ordinary
+   body text and were barely legible (user report: GNOME's is "at least 4x the size").
+   The window itself must be transparent: it is a full OVERLAY layer surface, and any
+   background on it would tint the whole monitor. */
+window.identify-window,
+window.identify-window > * {
+  background: none;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+.identify-badge {
+  background-color: rgba(0, 0, 0, 0.82);
+  color: #ffffff;
+  border-radius: 28px;
+  padding: 26px 40px;
+  border: 2px solid alpha(#ffffff, 0.16);
+}
+
+.identify-number {
+  font-size: 5.5em;
+  font-weight: 800;
+  /* Tabular figures so 1 and 2 occupy the same width and the badges do not jitter
+     between monitors; lh keeps the tall glyph from padding the box vertically. */
+  font-feature-settings: "tnum";
+  line-height: 1.0;
+}
+
+.identify-name {
+  font-size: 1.05em;
+  font-weight: 600;
+  opacity: 0.78;
+  padding-top: 6px;
+}

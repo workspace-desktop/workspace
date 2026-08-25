@@ -1,0 +1,20 @@
+{
+  "_comment": [
+    "The shell's accent palette. Shared data, not a per-app list: Settings and the",
+    "first-run wizard both read this file, so the colours you can pick during setup",
+    "are exactly the colours you can pick afterwards. They used to be two hand-kept",
+    "arrays and had already drifted to six entries against nine.",
+    "Each entry is a display name and an '#rrggbb' value. Order is the order shown."
+  ],
+  "accents": [
+    { "name": "Blue",   "hex": "#3584e4" },
+    { "name": "Teal",   "hex": "#2190a4" },
+    { "name": "Green",  "hex": "#3a944a" },
+    { "name": "Yellow", "hex": "#c88800" },
+    { "name": "Orange", "hex": "#ed5b00" },
+    { "name": "Red",    "hex": "#e62d42" },
+    { "name": "Pink",   "hex": "#d56199" },
+    { "name": "Purple", "hex": "#9141ac" },
+    { "name": "Slate",  "hex": "#6f8396" }
+  ]
+}
