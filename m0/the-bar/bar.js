@@ -255,7 +255,7 @@ app.connect('activate', () => {
             const t = orphanGrace.get(conn);
             if (t) GLib.source_remove(t);
             const nid = orphanNotice.get(conn);
-            if (nid) closeNotification(nid);
+            if (nid) closeNotification(nid);  // to the current owner: the notice is ours either way
             orphanGrace.delete(conn);
             orphanChoices.delete(conn);
             orphanNotice.delete(conn);

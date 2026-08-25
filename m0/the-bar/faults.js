@@ -181,8 +181,11 @@ export class FaultLedger {
                 const parsed = JSON.parse(new TextDecoder().decode(bytes));
                 if (parsed && typeof parsed === 'object') {
                     const ext = sanitizeExt(parsed.ext);
-                    // No version at all is v1 too (a hand-edited or pre-version file).
-                    const fromV1 = !('version' in parsed) || Number(parsed.version) < 2;
+                    // No version, or one that is not a finite number, is v1 too (a
+                    // hand-edited or pre-version file): a ledger that cannot say it
+                    // is v2 keeps no v1 strikes (review).
+                    const version = Number(parsed.version);
+                    const fromV1 = !Number.isFinite(version) || version < 2;
                     if (fromV1) {
                         for (const uuid of Object.keys(ext)) {
                             const r = ext[uuid];
