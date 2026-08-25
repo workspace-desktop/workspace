@@ -117,8 +117,36 @@ const readProcs = () => {
     return out;
 };
 
+/**
+ * Read utime+stime for pids we already know, without walking /proc again.
+ *
+ * Enumerating /proc and reading every cmdline five times a second would make the probe
+ * part of the problem it is measuring. The pid list only changes when a component
+ * starts or dies, so it is refreshed on a slow cadence and the per-tick read is a
+ * handful of /proc/<pid>/stat opens.
+ */
+const readTicks = (known) => {
+    const out = new Map();
+    for (const [name, info] of known) {
+        try {
+            const [ok, b] = GLib.file_get_contents(`/proc/${info.pid}/stat`);
+            if (!ok) continue;
+            const parts = new TextDecoder().decode(b).split(') ').pop().split(' ');
+            out.set(name, { pid: info.pid, ticks: parseInt(parts[11], 10) + parseInt(parts[12], 10) });
+        } catch (e) { /* exited since the last scan; the next rescan drops it */ }
+    }
+    return out;
+};
+
 // --- state ------------------------------------------------------------------------
-let prevProcs = readProcs();
+/** Refresh the pid list this often (ticks). Components rarely come and go. */
+const RESCAN_TICKS = 25;
+let known = readProcs();
+// Sampled EVERY tick, not only when a stall fires. Comparing against a snapshot taken
+// at startup or at the previous stall averages the CPU over everything in between,
+// which buries the short burst that caused this stall and can credit it to a process
+// that was busy minutes ago.
+let prevProcs = known;
 let prevProcAt = GLib.get_monotonic_time();
 let expected = GLib.get_monotonic_time() + TICK_MS * 1000;
 let ticks = 0;
@@ -138,30 +166,37 @@ GLib.timeout_add(GLib.PRIORITY_HIGH, TICK_MS, () => {
     const now = GLib.get_monotonic_time();
     // 1. how late were WE dispatched
     const lateMs = Math.max(0, (now - expected) / 1000);
-    expected = now + TICK_MS * 1000;
 
     // 2. how long the COMPOSITOR takes to answer a roundtrip
     const t0 = GLib.get_monotonic_time();
     try { display.sync(); } catch (e) { /* compositor gone; the exit check below fires */ }
     const syncMs = (GLib.get_monotonic_time() - t0) / 1000;
 
+    // The next deadline is set AFTER the roundtrip, not before it. sync() is a blocking
+    // call we make ourselves, so counting its duration against the next tick's deadline
+    // reported a compositor stall as system lateness as well — and the one thing this
+    // probe is for is telling those two apart.
+    expected = GLib.get_monotonic_time() + TICK_MS * 1000;
+
     ticks++;
     worstLate = Math.max(worstLate, lateMs);
     worstSync = Math.max(worstSync, syncMs);
 
+    // 3. CPU since the PREVIOUS TICK, sampled every time so a stall is attributed to
+    // the burst that caused it rather than to an average since the last one.
+    if (ticks % RESCAN_TICKS === 0) known = readProcs();
+    const procs = readTicks(known);
+    const sampleAt = GLib.get_monotonic_time();
+
     if (lateMs >= THRESHOLD_MS || syncMs >= THRESHOLD_MS) {
         stalls++;
-        // 3. attribute it: CPU since the previous sample, per shell process
-        const procs = readProcs();
-        const span = (now - prevProcAt) / 1e6;
+        const span = (sampleAt - prevProcAt) / 1e6;
         const cpu = {};
         for (const [name, cur] of procs) {
             const prev = prevProcs.get(name);
             if (!prev || prev.pid !== cur.pid) { cpu[name] = 'restarted'; continue; }
             cpu[name] = Number((((cur.ticks - prev.ticks) / CLK) / Math.max(span, 0.001) * 100).toFixed(1));
         }
-        prevProcs = procs;
-        prevProcAt = now;
         emit({
             t: stamp(),
             event: 'stall',
@@ -175,6 +210,8 @@ GLib.timeout_add(GLib.PRIORITY_HIGH, TICK_MS, () => {
         });
         printerr(`stall-probe: ${stamp()} late=${lateMs.toFixed(0)}ms sync=${syncMs.toFixed(0)}ms`);
     }
+    prevProcs = procs;
+    prevProcAt = sampleAt;
     if ((now - started) / 1e6 >= SECONDS) { loop.quit(); return GLib.SOURCE_REMOVE; }
     return GLib.SOURCE_CONTINUE;
 });
