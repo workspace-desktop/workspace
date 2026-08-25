@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 
 use smithay::desktop::{Space, Window};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge;
-use smithay::utils::{Logical, Point, Rectangle};
+use smithay::utils::{Logical, Point, Rectangle, Size};
 use smithay::wayland::compositor::with_states;
 
 /// Stable id minted at map time ([`handlers::new_toplevel`](crate::handlers)).
@@ -186,6 +186,47 @@ pub struct LayoutSnapshot {
     pub items: Vec<(WinId, Rectangle<i32, Logical>, Placement)>,
 }
 
+/// One entry of a [`LayoutSnapshot`]: which window, where it was, and how it was placed.
+pub type SnapshotItem = (WinId, Rectangle<i32, Logical>, Placement);
+
+/// Bucket snapshot items by the output each one belongs to, keyed by window CENTRE.
+///
+/// Pulled out of `set_workspace_layout` so it can be tested without a compositor. The
+/// rule has to match `output_name_for_window`: a window straddling two screens belongs
+/// to the one its middle is on, and it must land in exactly ONE bucket, or the same
+/// window ends up tracked by two layouts and gets mapped twice per arrange.
+///
+/// `owner` resolves a point to an output name. Items whose centre resolves to a name not
+/// in `outputs` are dropped, which is what should happen to a window on a monitor that
+/// has just been unplugged.
+pub fn partition_by_output<F>(
+    items: Vec<SnapshotItem>,
+    outputs: &[String],
+    owner: F,
+) -> std::collections::BTreeMap<String, Vec<SnapshotItem>>
+where
+    F: Fn(Point<f64, Logical>) -> String,
+{
+    let mut per_output: std::collections::BTreeMap<String, Vec<_>> =
+        std::collections::BTreeMap::new();
+    let mut seen: std::collections::HashSet<WinId> = std::collections::HashSet::new();
+    for (id, geo, placement) in items {
+        if !seen.insert(id) {
+            continue;
+        }
+        let centre = Point::<f64, Logical>::from((
+            (geo.loc.x + geo.size.w / 2) as f64,
+            (geo.loc.y + geo.size.h / 2) as f64,
+        ));
+        let name = owner(centre);
+        if !outputs.contains(&name) {
+            continue;
+        }
+        per_output.entry(name).or_default().push((id, geo, placement));
+    }
+    per_output
+}
+
 /// Placement strategy for one workspace. Object-safe, so it lives behind a
 /// `Box<dyn Layout>` and can be hot-swapped per workspace.
 /// Slop (px) around a gutter that counts as a HOVER for cursor feedback. Matches the
@@ -203,6 +244,27 @@ pub trait Layout {
     /// Forget a window (closed / migrated). For tiling: remove the leaf, collapse a
     /// now-single-child split into its parent, and renormalize sizes. (graft:
     /// Design 2) The caller still owns `Space::unmap_elem`.
+    /// Take over a window that is ALREADY open, arriving from another screen's layout.
+    ///
+    /// Distinct from [`Self::map_new`] because "should this float?" is a question about
+    /// a window appearing for the FIRST time — a dialog, a fixed-size palette. Re-asking
+    /// it when a window merely crosses a monitor boundary answers about the wrong
+    /// moment: a tiled terminal dragged to the next screen came out floating at that
+    /// screen's origin, still wearing the tile size it had on the old one, which is how
+    /// a window ends up wider than the monitor it is sitting on.
+    ///
+    /// `floating` is what the window was doing on the screen it came from.
+    fn adopt(
+        &mut self,
+        space: &mut Space<Window>,
+        area: LayoutArea,
+        window: Window,
+        floating: bool,
+    ) {
+        let _ = floating;
+        self.map_new(space, area, window);
+    }
+
     fn forget(&mut self, window: &Window);
 
     /// Recompute geometry for `area` and apply it: `space.map_element(loc)` for
@@ -700,6 +762,19 @@ pub fn set_premaximize_geometry(window: &Window, geo: Option<Rectangle<i32, Logi
     });
 }
 
+/// Bound `size` by `area`, keeping whichever axes already fit.
+///
+/// A floating window that crossed a monitor boundary carries the size it had on the
+/// old screen, and screens differ. On this desk a terminal tiled to half of a 2560-wide
+/// monitor (1276px) landed on a 1080-wide portrait one and stayed 1276px: wider than
+/// the screen it was sitting on.
+pub fn fit_within(
+    size: Size<i32, Logical>,
+    area: Size<i32, Logical>,
+) -> Size<i32, Logical> {
+    Size::from((size.w.min(area.w), size.h.min(area.h)))
+}
+
 pub fn premaximize_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> {
     let toplevel = window.toplevel()?;
     with_states(toplevel.wl_surface(), |states| {
@@ -734,4 +809,110 @@ pub fn set_placement(window: &Window, placement: Placement) {
             cell.borrow_mut().placement = placement;
         }
     });
+}
+
+#[cfg(test)]
+mod partition_tests {
+    use super::*;
+
+    /// The user's real desk: a portrait panel left, a landscape one above, and the
+    /// primary bottom-right. These exact rects are what the bug was reported on.
+    const DP1: (i32, i32, i32, i32) = (0, 800, 1080, 1920);
+    const DP2: (i32, i32, i32, i32) = (1380, 0, 1920, 1080);
+    const DP3: (i32, i32, i32, i32) = (1080, 1080, 2560, 1440);
+
+    /// Reported on that same desk: a terminal tiled to half of DP3 was moved onto the
+    /// portrait DP1 and stayed 1276px wide on a 1080px screen, hanging off the side.
+    #[test]
+    fn a_window_never_stays_wider_than_the_screen_it_landed_on() {
+        let portrait = Size::<i32, Logical>::from((DP1.2, DP1.3));
+        let half_of_dp3 = Size::<i32, Logical>::from((1276, 1404));
+        let fitted = fit_within(half_of_dp3, portrait);
+        assert_eq!(fitted.w, 1080, "must not be wider than the screen it is on");
+        assert_eq!(fitted.h, 1404, "it already fits vertically; leave that alone");
+    }
+
+    #[test]
+    fn a_window_that_already_fits_is_left_exactly_as_it_is() {
+        let dp3 = Size::<i32, Logical>::from((DP3.2, DP3.3));
+        let small = Size::<i32, Logical>::from((800, 600));
+        assert_eq!(fit_within(small, dp3), small);
+    }
+
+    #[test]
+    fn both_axes_clamp_when_both_overflow() {
+        let portrait = Size::<i32, Logical>::from((DP1.2, DP1.3));
+        let huge = Size::<i32, Logical>::from((4000, 4000));
+        assert_eq!(fit_within(huge, portrait), portrait);
+    }
+
+    fn owner_of(x: f64, y: f64) -> String {
+        for (name, (ox, oy, ow, oh)) in [("DP-1", DP1), ("DP-2", DP2), ("DP-3", DP3)] {
+            if x >= ox as f64 && x < (ox + ow) as f64 && y >= oy as f64 && y < (oy + oh) as f64 {
+                return name.to_string();
+            }
+        }
+        String::new()
+    }
+
+    fn item(id: WinId, x: i32, y: i32, w: i32, h: i32) -> SnapshotItem {
+        (
+            id,
+            Rectangle::new((x, y).into(), (w, h).into()),
+            Placement::Floating,
+        )
+    }
+
+    fn outputs() -> Vec<String> {
+        vec!["DP-1".into(), "DP-2".into(), "DP-3".into()]
+    }
+
+    /// The actual bug: one unpartitioned list fed to every output put every window in
+    /// every tree. Each window must land in exactly one.
+    #[test]
+    fn every_window_lands_on_exactly_one_output() {
+        let items = vec![
+            item(1, 100, 900, 400, 300),   // DP-1
+            item(2, 1500, 100, 600, 400),  // DP-2
+            item(3, 1200, 1200, 800, 600), // DP-3
+        ];
+        let per = partition_by_output(items, &outputs(), |c| owner_of(c.x, c.y));
+        assert_eq!(per.get("DP-1").map(Vec::len), Some(1));
+        assert_eq!(per.get("DP-2").map(Vec::len), Some(1));
+        assert_eq!(per.get("DP-3").map(Vec::len), Some(1));
+        let total: usize = per.values().map(Vec::len).sum();
+        assert_eq!(total, 3, "a window must not be tracked by two layouts");
+    }
+
+    /// The same id arriving from several snapshots (Floating returns the whole Space
+    /// once per output) must not be duplicated.
+    #[test]
+    fn a_repeated_id_is_kept_once() {
+        let items = vec![
+            item(7, 1200, 1200, 800, 600),
+            item(7, 1200, 1200, 800, 600),
+            item(7, 1200, 1200, 800, 600),
+        ];
+        let per = partition_by_output(items, &outputs(), |c| owner_of(c.x, c.y));
+        assert_eq!(per.values().map(Vec::len).sum::<usize>(), 1);
+    }
+
+    /// Ownership is by CENTRE. This window's top-left is on DP-1 and its middle is on
+    /// DP-3, so DP-3 owns it, matching output_name_for_window.
+    #[test]
+    fn a_straddling_window_follows_its_centre() {
+        let items = vec![item(4, 900, 1500, 800, 400)];
+        let per = partition_by_output(items, &outputs(), |c| owner_of(c.x, c.y));
+        assert!(!per.contains_key("DP-1"));
+        assert_eq!(per.get("DP-3").map(Vec::len), Some(1));
+    }
+
+    /// A window whose centre is on a monitor that is no longer present is dropped
+    /// rather than assigned to an arbitrary survivor.
+    #[test]
+    fn a_window_on_an_unplugged_output_is_dropped() {
+        let items = vec![item(5, 100, 900, 400, 300)];
+        let per = partition_by_output(items, &["DP-3".to_string()], |c| owner_of(c.x, c.y));
+        assert!(per.is_empty());
+    }
 }

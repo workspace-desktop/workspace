@@ -35,6 +35,12 @@ pub struct PerfStats {
     pub hud_timer_armed: bool,
 }
 
+impl Default for PerfStats {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PerfStats {
     pub fn new() -> Self {
         Self {

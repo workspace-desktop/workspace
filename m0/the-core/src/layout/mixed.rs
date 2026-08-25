@@ -159,10 +159,21 @@ impl Mixed {
     /// Map `window` as floating (client owns its geometry): advertise the work area
     /// as bounds and map at its origin, exactly as [`Floating`](super::floating) does.
     fn map_floating(space: &mut Space<Window>, area: LayoutArea, window: Window) {
+        // A window arriving from another screen carries that screen's size, and screens
+        // are not the same size. Landing a 1276px-wide window on a 1080px monitor and
+        // calling it floating is not the client owning its geometry, it is us handing
+        // over a window that does not fit. Bound it by the work area; anything smaller
+        // is left exactly as the client wants it.
+        let size = window.geometry().size;
+        let capped = super::fit_within(size, area.rect.size);
         if let Some(toplevel) = window.toplevel() {
             toplevel.with_pending_state(|state| {
                 state.bounds = Some(area.rect.size);
+                if capped != size && capped.w > 0 && capped.h > 0 {
+                    state.size = Some(capped);
+                }
             });
+            toplevel.send_pending_configure();
         }
         space.map_element(window, area.rect.loc, false);
     }
@@ -179,6 +190,25 @@ impl Layout for Mixed {
                 self.floating.insert(id);
                 self.auto_handled.insert(id); // decision made; don't re-float later
                 self.needs_recenter.insert(id); // centre it once it settles
+            }
+            Self::map_floating(space, area, window);
+        } else {
+            self.tiled.map_new(space, area, window);
+        }
+    }
+
+    fn adopt(
+        &mut self,
+        space: &mut Space<Window>,
+        area: LayoutArea,
+        window: Window,
+        floating: bool,
+    ) {
+        if floating {
+            if let Some(id) = window_state(&window).map(|s| s.id) {
+                self.floating.insert(id);
+                // The decision travelled with the window; do not re-make it here.
+                self.auto_handled.insert(id);
             }
             Self::map_floating(space, area, window);
         } else {

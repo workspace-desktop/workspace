@@ -281,7 +281,22 @@ fn handle(line: &str, cmd_tx: &Sender<DbusCmd>, channel: Channel) -> String {
     };
 
     let cmd = match kind {
-        "FULL" if nums.is_empty() => DbusCmd::Screenshot(name.to_string()),
+        // `FULL <name>` still means "choose a screen for me". `FULL <output> <name>`
+        // names one. Without this there was NO way to ask for a particular screen, so
+        // capturing anything but the one under the pointer was impossible.
+        "FULL" if nums.is_empty() => DbusCmd::Screenshot {
+            name: name.to_string(),
+            output: None,
+        },
+        "FULL" if nums.len() == 1 => {
+            if !valid_name(nums[0]) {
+                return "ERR FULL output must be a bare connector name".into();
+            }
+            DbusCmd::Screenshot {
+                name: name.to_string(),
+                output: Some(nums[0].to_string()),
+            }
+        }
         "AREA" if nums.len() == 4 => {
             let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
                 nums[0].parse::<i32>(),
@@ -481,6 +496,40 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
+
+    /// `FULL <name>` keeps meaning "you choose"; `FULL <output> <name>` names a screen.
+    /// Before this there was no way to ask for a particular monitor at all, so the only
+    /// screen you could photograph was the one the pointer happened to be on — and this
+    /// tool holds the pointer while you use it.
+    #[test]
+    fn full_takes_an_optional_output() {
+        let (tx, rx) = channel::<DbusCmd>();
+        // The reply is "OK <path where the file will land>".
+        assert!(handle("FULL shot-1", &tx, Channel::Screenshot).starts_with("OK "));
+        assert!(handle("FULL DP-2 shot-2", &tx, Channel::Screenshot).starts_with("OK "));
+        let mut seen = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let DbusCmd::Screenshot { name, output } = cmd {
+                seen.push((name, output));
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![
+                ("shot-1".to_string(), None),
+                ("shot-2".to_string(), Some("DP-2".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn full_rejects_an_output_that_is_not_a_bare_name() {
+        let (tx, _rx) = channel::<DbusCmd>();
+        assert!(handle("FULL ../etc shot", &tx, Channel::Screenshot).starts_with("ERR"));
+        assert!(handle("FULL a/b shot", &tx, Channel::Screenshot).starts_with("ERR"));
+        // Three fields is not a shape FULL has.
+        assert!(handle("FULL DP-1 DP-2 shot", &tx, Channel::Screenshot).starts_with("ERR"));
+    }
 
     #[test]
     fn channels_are_scoped_to_their_component() {

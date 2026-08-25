@@ -170,8 +170,9 @@ pub struct TheCore {
     /// and no-ops). Deliberately NOT frame-coupled: the winit window only gets host
     /// frames while visible, and a udev CRTC may be mid-flip. See [`crate::screenshot`].
     #[allow(clippy::type_complexity)]
-    pub screenshot_hook:
-        Option<Rc<dyn Fn(&mut TheCore, Option<Rectangle<i32, Logical>>, &std::path::Path)>>,
+    pub screenshot_hook: Option<
+        Rc<dyn Fn(&mut TheCore, Option<Rectangle<i32, Logical>>, &std::path::Path, Option<&str>)>,
+    >,
     /// The raw-pixel capture for `zwlr_screencopy` (see [`crate::screencopy`]): renders the
     /// scene and returns the `Abgr8888` read-back (top-down rows, matching the screencopy
     /// blit) + its size, or `None`. Same backend-renderer bridge as [`screenshot_hook`];
@@ -435,6 +436,18 @@ pub struct TheCore {
     pub seat_state: SeatState<TheCore>,
     pub data_device_state: DataDeviceState,
     pub popups: PopupManager,
+    /// The popup grab currently installed on the seat, if any.
+    ///
+    /// smithay keeps its grab stack in the SEAT's user_data — one stack shared by every
+    /// client — and `PopupPointerGrab::unset` tears down only the KEYBOARD grab. So
+    /// dropping the pointer grab from outside (a workspace switch, the overview opening,
+    /// a modal appearing) leaves the popup alive AND still recorded as the seat's
+    /// topmost grab, with nothing left that could ever dismiss it. From that moment the
+    /// next `xdg_popup.grab` from ANY client whose parent is not that orphan is killed
+    /// with `not_the_topmost_popup` — one client's stale menu executing another client's
+    /// process. Holding the grab here is what lets [`Self::dismiss_popup_grab`] unwind it
+    /// properly instead of orphaning it.
+    pub popup_grab: Option<smithay::desktop::PopupGrab<TheCore>>,
 
     pub seat: Seat<Self>,
 }
@@ -774,6 +787,7 @@ impl TheCore {
             seat_state,
             data_device_state,
             popups,
+            popup_grab: None,
             seat,
             udev: None,
         };
@@ -850,9 +864,9 @@ impl TheCore {
                                 data.state.queue_redraw();
                             }
                         }
-                        DbusCmd::Screenshot(name) => {
+                        DbusCmd::Screenshot { name, output } => {
                             if data.state.screenshot_rate_ok() {
-                                data.state.take_screenshot(None, &name);
+                                data.state.take_screenshot_on(None, &name, output.as_deref());
                             }
                         }
                         DbusCmd::ScreenshotArea { x, y, w, h, name } => {
@@ -1623,6 +1637,10 @@ impl TheCore {
             // stuck click/drag. (A second button pressed alongside is a rare edge
             // the PointerHandle API doesn't let us enumerate; the initiating button
             // covers real-world holds.)
+            // Same hazard as `cancel_pointer_grab`: a popup grab dropped from outside
+            // survives on the seat-wide stack and poisons every later client's popup.
+            // A modal taking the seat is exactly when a menu should be closed anyway.
+            self.dismiss_popup_grab();
             if let Some(pointer) = self.seat.get_pointer() {
                 if let Some(start_data) = pointer.grab_start_data() {
                     let serial = smithay::utils::SERIAL_COUNTER.next_serial();
@@ -1767,6 +1785,22 @@ impl TheCore {
             .unwrap_or_else(|| self.layout_output_name())
     }
 
+    /// The name of the output the window's CENTRE sits on, or `None` when it sits on
+    /// no output at all. Unlike [`Self::output_name_for_window`] this does not fall
+    /// back to the primary, so a caller can tell "somewhere else" from "nowhere".
+    pub fn output_under_window(&self, window: &Window) -> Option<String> {
+        let loc = self.space.element_location(window)?;
+        let size = window.geometry().size;
+        let centre = loc + smithay::utils::Point::<i32, Logical>::from((size.w / 2, size.h / 2));
+        self.space
+            .outputs()
+            .find(|o| {
+                !self.displays.mirrors.contains_key(&o.name())
+                    && self.space.output_geometry(o).is_some_and(|g| g.contains(centre))
+            })
+            .map(|o| o.name())
+    }
+
     /// The output under `pos` (global logical), else the layout output.
     pub fn output_name_at(&self, pos: Point<f64, Logical>) -> String {
         let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
@@ -1802,6 +1836,9 @@ impl TheCore {
         for ws in &mut self.workspaces {
             ws.retain_outputs(&live);
         }
+        // Before laying anything out: make sure each window belongs to the screen it
+        // is on. Arranging first would just re-confirm a stray window's old tile.
+        self.reconcile_window_outputs();
         for output in self.layout_outputs() {
             let name = output.name();
             self.with_layout_on(&name, |layout, space, area| layout.arrange(space, area));
@@ -1909,6 +1946,14 @@ impl TheCore {
             .filter(|n| n.as_str() != output_name)
             .cloned()
             .collect();
+        // What was it doing on the screen it came from? Read this BEFORE forgetting it
+        // there, and carry it over. Letting the target decide afresh asks "is this a
+        // dialog?" about a window that has been open and tiled for an hour.
+        let was_floating = others.iter().any(|name| {
+            self.workspaces[idx]
+                .layout(name)
+                .is_some_and(|l| l.tracks(id) && l.floats(id))
+        });
         for name in others {
             if let Some(layout) = self.workspaces[idx].layouts.get_mut(&name) {
                 layout.forget(window);
@@ -1916,22 +1961,140 @@ impl TheCore {
         }
         let w = window.clone();
         self.with_layout_on(output_name, |layout, space, area| {
-            layout.map_new(space, area, w)
+            layout.adopt(space, area, w, was_floating)
         });
         true
+    }
+
+    /// Put every window in the layout of the screen it is actually ON.
+    ///
+    /// A window can end up tracked by one screen's layout while sitting on another —
+    /// dragged by a path that does not hand it over, left behind when a monitor's
+    /// geometry changed, or adopted by nothing at all. Nothing corrects that on its
+    /// own, and the tiled arrange makes it permanent: it only re-maps tiles whose
+    /// computed geometry CHANGED, and a window that never moved within its old tree
+    /// has no change to notice. The result sits there indefinitely wearing the other
+    /// screen's tile — a terminal at the left monitor's origin, 1276px wide on a
+    /// 1080px screen (triple-head report).
+    ///
+    /// Cheap and idempotent: `hand_window_to_output` returns early when the target
+    /// already tracks the window, so the common case is one lookup per window.
+    fn reconcile_window_outputs(&mut self) {
+        let idx = self.active_workspace;
+        let strays: Vec<(Window, String)> = self
+            .space
+            .elements()
+            .filter_map(|w| {
+                let id = crate::layout::window_state(w).map(|s| s.id)?;
+                // A window whose centre is over NO output is mid-move, off to the side,
+                // or on a screen that just went away. `output_name_for_window` answers
+                // "the primary" for those, and acting on that answer would drag windows
+                // onto the primary that nobody asked to move.
+                let on = self.output_under_window(w)?;
+                if self.workspaces[idx]
+                    .layout(&on)
+                    .is_some_and(|l| l.tracks(id))
+                {
+                    return None;   // already this screen's window
+                }
+                // Only move a window that some OTHER screen is holding. "This layout
+                // does not track it" is not evidence of anything on its own: a purely
+                // floating layout tracks nothing at all by design, and treating that as
+                // misfiled would re-map every floating window to the work-area origin
+                // on every single arrange, rewriting z-order each time.
+                let misfiled = self.workspaces[idx]
+                    .layouts
+                    .iter()
+                    .any(|(name, l)| name.as_str() != on && l.tracks(id));
+                if !misfiled {
+                    return None;
+                }
+                Some((w.clone(), on))
+            })
+            .collect();
+        for (window, output) in strays {
+            self.hand_window_to_output(&window, &output);
+        }
     }
 
     /// Where a window the user is mapping RIGHT NOW should go: the name and work area
     /// of the output under the pointer. A desktop puts a window you just opened on the
     /// screen you are working on.
+    /// The layout target under the POINTER. Name first, then its area: the old order
+    /// resolved the rect and round-tripped rect -> centre -> name, so the two came from
+    /// different lookups and agreed only by luck of the monitor arrangement.
     pub fn pointer_layout_target(&self) -> (String, LayoutArea) {
         let rect = self.pointer_work_area();
-        let centre = smithay::utils::Point::<f64, Logical>::from((
+        let name = self.output_name_at(smithay::utils::Point::<f64, Logical>::from((
             (rect.loc.x + rect.size.w / 2) as f64,
             (rect.loc.y + rect.size.h / 2) as f64,
+        )));
+        self.layout_target_named(name)
+    }
+
+    /// The layout target for a window that is already placed at `loc`.
+    ///
+    /// Migrations (a window returning from another workspace, a drop from the overview)
+    /// have a real location and must be adopted by the screen they are ON. Routing them
+    /// by pointer or by focus would re-home a window the user just put somewhere.
+    pub fn layout_target_at(
+        &self,
+        window: &Window,
+        loc: smithay::utils::Point<i32, Logical>,
+    ) -> (String, LayoutArea) {
+        // The window's CENTRE, not its top-left. A floating window straddling two
+        // screens has its corner on one and its body on the other, and ownership
+        // everywhere else in the compositor (output_name_for_window) is decided by the
+        // centre. Using the corner here adopted such a window into the wrong layout and
+        // made it jump on the next arrange.
+        let size = window.geometry().size;
+        let centre = smithay::utils::Point::<f64, Logical>::from((
+            loc.x as f64 + size.w as f64 / 2.0,
+            loc.y as f64 + size.h as f64 / 2.0,
         ));
+        let name = self.output_name_at(centre);
+        if name.is_empty() {
+            return self.pointer_layout_target();
+        }
+        self.layout_target_named(name)
+    }
+
+    /// The layout target for a BRAND-NEW window.
+    ///
+    /// The focused window's screen wins; the pointer is the fallback. Routing purely by
+    /// pointer meant a keyboard-only launch — typing in the overview, a keybinding, a
+    /// D-Bus activation — put the window on whatever monitor the cursor happened to be
+    /// resting on, which on a desk with differently shaped screens also decides how it
+    /// is tiled. Observed: an app launched by typing on the primary opened tiled into
+    /// the side monitor's portrait area.
+    ///
+    /// Only NEW windows use this. An existing window being re-homed goes through
+    /// [`Self::layout_target_at`], which keeps the location it already has.
+    pub fn new_window_layout_target(&self) -> (String, LayoutArea) {
+        if let Some(focused) = self
+            .seat
+            .get_keyboard()
+            .and_then(|k| k.current_focus())
+            .and_then(|surface| {
+                self.space
+                    .elements()
+                    .find(|w| w.toplevel().is_some_and(|t| *t.wl_surface() == surface))
+                    .cloned()
+            })
+        {
+            let name = self.output_name_for_window(&focused);
+            if !name.is_empty() {
+                return self.layout_target_named(name);
+            }
+        }
+        self.pointer_layout_target()
+    }
+
+    /// Pair an output NAME with its work area. One lookup, one answer.
+    fn layout_target_named(&self, name: String) -> (String, LayoutArea) {
+        let rect = self.work_area_for(&name).rect;
         (
-            self.output_name_at(centre),
+            name,
             LayoutArea {
                 rect,
                 scroll: (0.0, 0.0).into(),
@@ -2588,8 +2751,22 @@ impl TheCore {
     /// backend hook. The bus validated the name; the path is always inside the
     /// shell's private screenshot dir.
     pub fn take_screenshot(&mut self, region: Option<Rectangle<i32, Logical>>, name: &str) {
+        self.take_screenshot_on(region, name, None)
+    }
+
+    /// As [`Self::take_screenshot`], but `output` names the screen to capture. A
+    /// whole-screen capture had no way to say WHICH screen, so it always fell to the
+    /// one under the pointer — and the screenshot tool grabs the pointer, so any other
+    /// monitor was simply unreachable (report: "it can't do screens other than the
+    /// main one").
+    pub fn take_screenshot_on(
+        &mut self,
+        region: Option<Rectangle<i32, Logical>>,
+        name: &str,
+        output: Option<&str>,
+    ) {
         match (crate::screenshot::path_for(name), self.screenshot_hook.clone()) {
-            (Some(path), Some(hook)) => hook(self, region, &path),
+            (Some(path), Some(hook)) => hook(self, region, &path, output),
             (None, _) => tracing::warn!("Screenshot: XDG_RUNTIME_DIR unset"),
             (_, None) => tracing::warn!("Screenshot: no render backend hook (TTY/tests)"),
         }
@@ -2758,7 +2935,10 @@ impl TheCore {
         // compositor thread more than once per 2s. THREE states matter: an
         // explicit "none" is SILENCE (not the default!), a configured file
         // plays, and unset/missing falls back to GNOME's click.
-        static SOUND: OnceLock<Mutex<Option<(Instant, Option<String>)>>> = OnceLock::new();
+        /// When the setting was last read, and the file it named. The inner Option is
+        /// meaningful on its own: `None` is an explicit "silence", not "unread".
+        type SoundCache = Mutex<Option<(Instant, Option<String>)>>;
+        static SOUND: OnceLock<SoundCache> = OnceLock::new();
         let cache = SOUND.get_or_init(|| Mutex::new(None));
         let file = {
             let mut guard = cache.lock().unwrap();

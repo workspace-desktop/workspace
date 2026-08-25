@@ -30,6 +30,28 @@ impl Layout for Floating {
         "floating"
     }
 
+    fn adopt(
+        &mut self,
+        space: &mut Space<Window>,
+        area: LayoutArea,
+        window: Window,
+        _floating: bool,
+    ) {
+        // Everything here floats, so there is no placement to carry over — but a window
+        // arriving from another screen still has to FIT this one, which map_new does
+        // not do for a window that already has a size.
+        let size = window.geometry().size;
+        let capped = super::fit_within(size, area.rect.size);
+        if capped != size && capped.w > 0 && capped.h > 0 {
+            if let Some(toplevel) = window.toplevel() {
+                toplevel.with_pending_state(|state| {
+                    state.size = Some(capped);
+                });
+            }
+        }
+        self.map_new(space, area, window);
+    }
+
     fn map_new(&mut self, space: &mut Space<Window>, area: LayoutArea, window: Window) {
         // Bit-for-bit the old new_toplevel: advertise the non-exclusive area as
         // bounds (so the window does not overlap the bar) and map at its origin.
