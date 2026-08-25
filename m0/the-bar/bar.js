@@ -111,28 +111,20 @@ app.connect('activate', () => {
 
     /** Live bar instances by config id. */
     const bars = new Map();
-<<<<<<< HEAD
     /**
      * Consecutive empty-bar self-heals per bar id. The heal REPLACES the instance, and
      * its once-per-instance guard is reset by that replacement — so a persistent fault
      * (every extension failing to mount, a quarantined set, a bad config) heals, comes
      * back empty, heals again, forever at the 1.5s check cadence. Counting across
-     * rebuilds is what actually bounds it. Cleared as soon as a check finds the bar
-     * populated, so a later, genuinely transient fault still gets its retries.
+     * rebuilds is what actually bounds it: without this, two bars rebuilt ~4x a second
+     * for 100k+ cycles, which reads as a flickering bar you cannot click (user report).
+     * Cleared as soon as a check finds the bar populated, so a later, genuinely
+     * transient fault still gets its retries.
      */
     const healAttempts = new Map();
     /** Bar ids we've already reported as unhealable, so the notice is logged once. */
     const healGaveUp = new Set();
-    const MAX_HEALS = 2;
-=======
-    // How many times each bar id has been rebuilt by the empty-bar watchdog. This
-    // MUST live outside the per-bar closure: the watchdog's remedy replaces the bar
-    // instance, so a per-instance "already healed" flag is reset by its own fix and
-    // the guard can never bite. It didn't — two bars rebuilt ~4x a second for
-    // 100k+ cycles, which reads as a flickering bar you cannot click (user report).
-    const healAttempts = new Map();
     const MAX_HEALS = 1;
->>>>>>> a82106ce59033c43598a65af2046669bd5fbfc4a
 
     // Reconcile the RUNNING set of bars against the on-disk config: build the new,
     // destroy the gone/disabled, live-reconcile the rest. Every config-change source
@@ -669,9 +661,7 @@ function buildBar(cfg0) {
         // check shortly after any content change and, if the bar really has no
         // children while its config still lists enabled items, rebuild it once.
         let emptyCheck = 0;
-<<<<<<< HEAD
         let emptyRebuild = 0;
-        let selfHealed = false;
         // Set BEFORE host.dispose() in destroy(). Tearing the host down unloads every
         // extension, and each unload fires onContentChanged — which would otherwise
         // schedule an empty-check on THIS, already-dying, instance. That check then
@@ -681,9 +671,6 @@ function buildBar(cfg0) {
         // display settings) put the bars into a permanent 1.5s rebuild loop —
         // reproduced at 26 rebuilds in 14s before this guard.
         let destroyed = false;
-=======
-        let gaveUp = false;
->>>>>>> a82106ce59033c43598a65af2046669bd5fbfc4a
         const slotsEmpty = () => {
             for (const slot of [slots.start, slots.center, slots.end]) {
                 if (slot && slot.get_first_child()) return false;
@@ -691,19 +678,16 @@ function buildBar(cfg0) {
             return true;
         };
         const scheduleEmptyCheck = () => {
-<<<<<<< HEAD
-            if (emptyCheck || selfHealed || destroyed) return;
-=======
-            // The CHECK always runs — only the REBUILD is capped. Gating the check on
-            // the cap too would strand a bar that had used its rebuild: the recovery
-            // branch below, which clears the cap, could never run again.
-            if (emptyCheck) return;
->>>>>>> a82106ce59033c43598a65af2046669bd5fbfc4a
+            // The CHECK always re-arms — only the REBUILD is capped. Gating the check
+            // on the cap too would strand a bar that had used its rebuild: the recovery
+            // branch below, which clears the cap, could never run again. A DESTROYED
+            // instance is the one exception: its slots are empty because we emptied
+            // them, and letting it arm is what produced the permanent rebuild loop.
+            if (emptyCheck || destroyed) return;
             emptyCheck = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
                 emptyCheck = 0;
                 if (destroyed) return GLib.SOURCE_REMOVE;
                 const wanted = (barCfg.items || []).filter((i) => i && i.enabled !== false);
-<<<<<<< HEAD
                 if (!wanted.length) return GLib.SOURCE_REMOVE;
                 if (!slotsEmpty()) {
                     // Healthy: retries are back, for this instance and for the id.
@@ -716,12 +700,11 @@ function buildBar(cfg0) {
                 // bar rebuilding twice a second is worse, and hides the cause.
                 const heals = healAttempts.get(barCfg.id) || 0;
                 if (heals >= MAX_HEALS) {
-                    // Deliberately NOT latching selfHealed on this path. Giving up on
-                    // rebuilding is not giving up on WATCHING: the bar can still recover
-                    // in place (its missing extension gets installed and hot-loads), and
-                    // only a check that is still allowed to arm can notice that and clear
-                    // the counter above. Latching here left the watchdog dead for this id
-                    // for the rest of the session, even once it was healthy again (Sol).
+                    // Giving up on rebuilding is not giving up on WATCHING: the bar can
+                    // still recover in place — its missing extension gets installed and
+                    // hot-loads — and only a check that is still allowed to arm can
+                    // notice that and clear the counter above. That is why the gate at
+                    // the top of scheduleEmptyCheck excludes only a DESTROYED instance.
                     // Log once per id so a wedged bar cannot spam every content change.
                     if (!healGaveUp.has(barCfg.id)) {
                         healGaveUp.add(barCfg.id);
@@ -729,43 +712,12 @@ function buildBar(cfg0) {
                             `the-bar: '${barCfg.id}' still empty after ${heals} rebuilds; ` +
                                 `leaving it alone (check the extension fault ledger)`
                         );
-=======
-                if (!wanted.length || !slotsEmpty()) {
-                    // Healthy again: forget past heals, so a LATER empty episode is
-                    // still allowed one rebuild. Only a bar that stays empty after
-                    // its rebuild stops retrying.
-                    healAttempts.delete(barCfg.id);
-                    gaveUp = false;
-                    return GLib.SOURCE_REMOVE;
-                }
-                // Count against the bar ID, not this instance — the rebuild below
-                // makes a new one, and a per-instance flag would come back false.
-                const tries = (healAttempts.get(barCfg.id) || 0) + 1;
-                if (tries > MAX_HEALS) {
-                    // Rebuilding did not help: it is a real fault, not a transient.
-                    // An empty bar is bad; an empty bar rebuilt four times a second
-                    // is worse — it cannot be clicked at all.
-                    if (!gaveUp) {
-                        gaveUp = true;
-                        log(`the-bar: '${barCfg.id}' is still empty after ${MAX_HEALS} rebuild(s); leaving it alone`);
                     }
                     return GLib.SOURCE_REMOVE;
                 }
-                healAttempts.set(barCfg.id, tries);
-                log(`the-bar: '${barCfg.id}' lost all its items; rebuilding (attempt ${tries}/${MAX_HEALS})`);
-                GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-                    const cur = bars.get(barCfg.id);
-                    if (cur) {
-                        cur.destroy();
-                        bars.delete(barCfg.id);
->>>>>>> a82106ce59033c43598a65af2046669bd5fbfc4a
-                    }
-                    return GLib.SOURCE_REMOVE;
-                }
-                // Latch only now, when this instance really is about to be replaced.
-                selfHealed = true;
                 healAttempts.set(barCfg.id, heals + 1);
-                log(`the-bar: '${barCfg.id}' lost all its items; rebuilding`);
+                log(`the-bar: '${barCfg.id}' lost all its items; rebuilding `
+                    + `(attempt ${heals + 1}/${MAX_HEALS})`);
                 emptyRebuild = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
                     emptyRebuild = 0;
                     if (destroyed) return GLib.SOURCE_REMOVE;
