@@ -1,0 +1,17 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /m0/the-core
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    # Patch bumps of a dozen transitive crates each week is noise that trains people
+    # to ignore the bot. Group them; a real advisory arrives through cargo-deny.
+    groups:
+      cargo-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

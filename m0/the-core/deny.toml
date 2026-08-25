@@ -1,0 +1,40 @@
+# cargo-deny configuration. CI runs `cargo deny check advisories licenses bans`.
+
+[advisories]
+# Fail on any known advisory. If one has no fix yet, add it here with a comment
+# saying why it cannot reach us, rather than lowering the whole gate.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# The project is GPL-3.0, so a dependency has to be compatible with it. These are.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "CC0-1.0",
+    "BSL-1.0",
+    "0BSD",
+    "MIT-0",
+    "Unicode-DFS-2015",
+    "GPL-3.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+# Several copies of one crate bloat the binary and, worse, make "which version is
+# actually running" ambiguous when reading a backtrace.
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
