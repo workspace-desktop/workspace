@@ -390,12 +390,19 @@ function build(ctx) {
         // record of what they held. Disabling the resolver afterwards found no saved
         // originals, fell back to "automatic", and a hand-configured DNS server was
         // gone for good.
+        // A profile is only redirected if we managed to WRITE DOWN what it said. When
+        // nmcli fails or times out on the read there is no record, and redirecting it
+        // anyway means the eventual restore has nothing to put back and falls through to
+        // "automatic" — silently discarding hand-configured servers.
+        const recorded = new Set();
         for (const c of connections) {
             const before = await readDnsProps(c.uuid);
             if (destroyed) return { failures, connections };
             // Only record the FIRST time: enabling twice must not overwrite the
             // user's originals with our own values.
             if (before && !saved[c.uuid]) saved[c.uuid] = { name: c.name, props: before };
+            if (before || saved[c.uuid]) recorded.add(c.uuid);
+            else failures.push(`${c.name}: could not read its current DNS, so it was left alone`);
         }
         if (!writeSaved(saved)) {
             return {
@@ -408,18 +415,22 @@ function build(ctx) {
             };
         }
 
+        const changed = [];
         for (const c of connections) {
             if (destroyed) return { failures, connections };
+            if (!recorded.has(c.uuid)) continue;
             const res = await applyDnsProps(c.uuid, {
                 'ipv4.dns': RESOLVER_ADDRESS,
                 'ipv4.ignore-auto-dns': 'yes',
                 'ipv6.dns': '',
                 'ipv6.ignore-auto-dns': 'yes',
             });
-            if (!res.ok) failures.push(`${c.name}: ${(res.stderr || '').trim().split('\n').pop()}`);
+            if (res.ok) changed.push(c);
+            else failures.push(`${c.name}: ${(res.stderr || '').trim().split('\n').pop()}`);
         }
-        await reactivate(connections);
-        return { failures, connections };
+        // Only the ones we actually changed need bouncing.
+        await reactivate(changed);
+        return { failures, connections: changed };
     };
 
     // Put every connection back exactly as it was. A connection we have no
@@ -429,15 +440,29 @@ function build(ctx) {
         const connections = await activeConnections();
         const saved = readSaved();
         const guessed = [];
-        // Everything we TOUCHED, not just what is connected right now. A profile that
-        // was redirected during takeover and has since disconnected is not in the
-        // active list, so it kept pointing at 127.0.0.60 — and once the resolver stops,
-        // reconnecting it means no DNS at all, with nothing listening there. nmcli
-        // edits a profile by uuid whether or not it is up.
-        const byUuid = new Map(connections.map((c) => [c.uuid, c]));
+        // Only profiles that are OURS to put back — and all of them, not just the ones
+        // connected right now: a profile redirected during takeover that has since
+        // disconnected is not in the active list, so it kept pointing at 127.0.0.60, and
+        // reconnecting it after the resolver stops means no DNS at all. nmcli edits a
+        // profile by uuid whether or not it is up. Everything we recorded, plus any
+        // active profile whose DNS is currently our resolver — that one we clearly
+        // redirected and then lost the record for, and leaving it would strand it at an
+        // address with nothing listening.
+        //
+        // Emphatically NOT "every active connection": one that came up after takeover
+        // with its own hand-configured servers was never touched by us, and sending it
+        // through the automatic-DNS fallback would erase exactly the settings this code
+        // exists to protect.
+        const byUuid = new Map();
         for (const [uuid, entry] of Object.entries(saved)) {
-            if (!byUuid.has(uuid)) {
-                byUuid.set(uuid, { uuid, name: entry?.name || uuid });
+            byUuid.set(uuid, { uuid, name: entry?.name || uuid });
+        }
+        for (const c of connections) {
+            if (byUuid.has(c.uuid)) continue;
+            const now = await readDnsProps(c.uuid);
+            if (destroyed) return { guessed, failed: [] };
+            if (now && String(now['ipv4.dns'] || '').includes(RESOLVER_ADDRESS)) {
+                byUuid.set(c.uuid, c);
             }
         }
         const failed = [];
@@ -462,7 +487,11 @@ function build(ctx) {
             else failed.push(c.name);
         }
         writeSaved(saved);
-        await reactivate(connections);
+        // Bounce only what we changed AND is actually up. An untouched connection has no
+        // reason to be dropped and brought back, and one that is down will read its
+        // profile when it next connects.
+        const active = new Set(connections.map((c) => c.uuid));
+        await reactivate([...byUuid.values()].filter((c) => active.has(c.uuid)));
         return { guessed, failed };
     };
 
