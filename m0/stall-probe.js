@@ -149,6 +149,8 @@ let known = readProcs();
 let prevProcs = known;
 let prevProcAt = GLib.get_monotonic_time();
 let expected = GLib.get_monotonic_time() + TICK_MS * 1000;
+/** How far the PREVIOUS tick ran past its interval; the next tick cannot start sooner. */
+let selfOverrunMs = 0;
 let ticks = 0;
 let worstLate = 0;
 let worstSync = 0;
@@ -164,19 +166,29 @@ const loop = GLib.MainLoop.new(null, false);
 
 GLib.timeout_add(GLib.PRIORITY_HIGH, TICK_MS, () => {
     const now = GLib.get_monotonic_time();
-    // 1. how late were WE dispatched
-    const lateMs = Math.max(0, (now - expected) / 1000);
+    // 1. how late were WE dispatched — discounting the part we caused ourselves.
+    //
+    // GLib schedules a repeating timeout from the START of its dispatch, so the next
+    // firing is due at `now + TICK_MS` and `expected` follows that rule below. The one
+    // way this probe distorts its own reading is by OVERRUNNING a tick: when the
+    // Wayland roundtrip blocks for longer than TICK_MS, the deadline has already passed
+    // by the time we return, GLib fires again immediately, and the overrun shows up as
+    // system lateness — reporting a pure compositor stall as "both".
+    //
+    // Subtracting only the measured overrun fixes that without hiding anything.
+    // Re-basing `expected` after the roundtrip instead — which is what this did for one
+    // revision — pushes the deadline past GLib's actual next firing, so a REAL system
+    // delay following a slow roundtrip gets clamped to zero and the compositor takes
+    // the blame alone.
+    const lateMs = Math.max(0, (now - expected) / 1000 - selfOverrunMs);
 
     // 2. how long the COMPOSITOR takes to answer a roundtrip
     const t0 = GLib.get_monotonic_time();
     try { display.sync(); } catch (e) { /* compositor gone; the exit check below fires */ }
     const syncMs = (GLib.get_monotonic_time() - t0) / 1000;
 
-    // The next deadline is set AFTER the roundtrip, not before it. sync() is a blocking
-    // call we make ourselves, so counting its duration against the next tick's deadline
-    // reported a compositor stall as system lateness as well — and the one thing this
-    // probe is for is telling those two apart.
-    expected = GLib.get_monotonic_time() + TICK_MS * 1000;
+    // GLib's own rule: the next firing is due one interval after this dispatch began.
+    expected = now + TICK_MS * 1000;
 
     ticks++;
     worstLate = Math.max(worstLate, lateMs);
@@ -212,6 +224,9 @@ GLib.timeout_add(GLib.PRIORITY_HIGH, TICK_MS, () => {
     }
     prevProcs = procs;
     prevProcAt = sampleAt;
+    // Measured at the very end, so it covers everything this callback does — the
+    // roundtrip and the /proc reads alike.
+    selfOverrunMs = Math.max(0, (GLib.get_monotonic_time() - now) / 1000 - TICK_MS);
     if ((now - started) / 1e6 >= SECONDS) { loop.quit(); return GLib.SOURCE_REMOVE; }
     return GLib.SOURCE_CONTINUE;
 });
