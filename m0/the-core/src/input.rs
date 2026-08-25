@@ -3,6 +3,7 @@
 //! Lifted from smallvil. Pointer-button press also raises + focuses the window
 //! under the cursor (click-to-focus), satisfying acceptance criterion 2.
 
+use smithay::utils::{Logical, Point};
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
@@ -23,6 +24,49 @@ use crate::layout::PointerAction;
 use crate::state::TheCore;
 
 impl TheCore {
+    /// Show a resize cursor when the pointer is over something draggable.
+    ///
+    /// The compositor drew ONE cursor and never changed it, so every grab affordance
+    /// it owns was invisible — the reason a mouse-driven tiler reads as having no
+    /// grab points at all. Only applied where the compositor actually owns the
+    /// pointer (no client surface under it, i.e. in the gap between tiles): inside a
+    /// window the client sets its own cursor on enter, and overriding it there would
+    /// strand the wrong shape until the pointer left and came back.
+    pub(crate) fn update_resize_hint(&mut self, pos: Point<f64, Logical>) {
+        if self.overview_showing() || self.seat.get_pointer().is_some_and(|p| p.is_grabbed()) {
+            return;
+        }
+        let client_owns_cursor =
+            self.space.element_under(pos).is_some() || self.chrome_surface_under(pos).is_some();
+        let icon = if client_owns_cursor {
+            None
+        } else {
+            let out = self.output_name_at(pos);
+            self.with_layout_on(&out, |layout, _, _| {
+                layout.gutter_axis_at(pos, crate::layout::GUTTER_HOVER_SLOP)
+            })
+            .map(|axis| match axis {
+                // A split laid out along X puts its children side by side, so the
+                // strip between them is dragged left/right.
+                crate::layout::Orientation::Horizontal => smithay::input::pointer::CursorIcon::EwResize,
+                crate::layout::Orientation::Vertical => smithay::input::pointer::CursorIcon::NsResize,
+            })
+        };
+        if icon == self.resize_hint {
+            return;
+        }
+        // Only ever clear a hint WE set: a client that owns the cursor here has
+        // already told us what it wants.
+        if icon.is_none() && !client_owns_cursor {
+            self.cursor_status = smithay::input::pointer::CursorImageStatus::default_named();
+        }
+        if let Some(i) = icon {
+            self.cursor_status = smithay::input::pointer::CursorImageStatus::Named(i);
+        }
+        self.resize_hint = icon;
+        self.queue_redraw();
+    }
+
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         match event {
             InputEvent::Keyboard { event, .. } => {
@@ -230,6 +274,11 @@ impl TheCore {
                         let is_g = keysym.modified_sym().raw() == keysyms::KEY_g;
                         // Super+Space summons the app launcher (a separate process).
                         let is_space = keysym.modified_sym().raw() == keysyms::KEY_space;
+                        // Log-out escape hatch (see the binding below).
+                        let is_delete = matches!(
+                            keysym.modified_sym().raw(),
+                            keysyms::KEY_Delete | keysyms::KEY_KP_Delete
+                        );
                         // Super+F toggles the focused window tiled<->floating (Mixed);
                         // Super+Shift+F pins/unpins its app to always-float. Match both
                         // cases since Shift maps the modified sym to 'F'.
@@ -281,6 +330,18 @@ impl TheCore {
                             if mods.logo && is_g {
                                 state.pending_super_g_release = true;
                                 state.set_active_mode(crate::layout::LayoutKind::Floating);
+                                return FilterResult::Intercept(());
+                            }
+                            // ESCAPE HATCH: Ctrl+Alt+Super+Delete logs out, the same
+                            // clean path as the bar's power menu (fade, exit 42, the
+                            // supervisor ends the session). The bar is the ONLY way out
+                            // otherwise, so a broken or empty bar stranded the session
+                            // with no way to log out (dogfooding report). Deliberately
+                            // a four-key chord: nothing hits it by accident.
+                            if mods.logo && mods.ctrl && mods.alt && is_delete {
+                                state.pending_logout_release = true;
+                                tracing::info!("logout requested via Ctrl+Alt+Super+Delete");
+                                state.start_shutdown_fade();
                                 return FilterResult::Intercept(());
                             }
                             if mods.logo && is_space {
@@ -338,6 +399,9 @@ impl TheCore {
                         } else if is_f && state.pending_super_f_release {
                             state.pending_super_f_release = false;
                             return FilterResult::Intercept(());
+                        } else if is_delete && state.pending_logout_release {
+                            state.pending_logout_release = false;
+                            return FilterResult::Intercept(());
                         }
                         FilterResult::Forward
                     },
@@ -380,6 +444,7 @@ impl TheCore {
                     },
                 );
                 pointer.frame(self);
+                self.update_resize_hint(pos);
                 // The udev backend draws the cursor itself — every motion is damage.
                 if self.udev.is_some() {
                     self.queue_redraw();
@@ -429,6 +494,7 @@ impl TheCore {
                     },
                 );
                 pointer.frame(self);
+                self.update_resize_hint(pos);
                 // The udev backend draws the cursor itself — every motion is damage.
                 // (The drag-redraw above covers the overview case; this is the normal one.)
                 if self.udev.is_some() {
@@ -571,13 +637,31 @@ impl TheCore {
                         // The overview rects are in the pointer's OUTPUT-local
                         // space; resolve that output and shift loc into it.
                         let gp = smithay::utils::Point::<i32, smithay::utils::Logical>::from((gloc.x as i32, gloc.y as i32));
-                        let out_geo = self
+                        // Keep the OUTPUT, not just its geometry: the overview spreads
+                        // only that output's windows, so the hit-tests need it too or a
+                        // click would be matched against a different screen's spread.
+                        // Mirrors are skipped, exactly as the renderer skips them. A
+                        // mirror and its source cover the SAME global region, so a plain
+                        // "which output contains this point" answers with whichever the
+                        // iteration reached first. When that was the mirror, the click
+                        // was matched against a spread computed for a different output
+                        // than the one on screen, and clicks and close buttons landed on
+                        // the wrong window or on nothing.
+                        let usable = |o: &&smithay::output::Output| {
+                            !self.displays.mirrors.contains_key(&o.name())
+                        };
+                        let hit_output = self
                             .space
                             .outputs()
-                            .find_map(|o| self.space.output_geometry(o).filter(|g| g.contains(gp)))
-                            .or_else(|| {
-                                self.space.outputs().next().and_then(|o| self.space.output_geometry(o))
-                            });
+                            .filter(usable)
+                            .find(|o| {
+                                self.space.output_geometry(o).is_some_and(|g| g.contains(gp))
+                            })
+                            .or_else(|| self.space.outputs().find(usable))
+                            .cloned();
+                        let out_geo = hit_output
+                            .as_ref()
+                            .and_then(|o| self.space.output_geometry(o));
                         let loc = out_geo
                             .map(|g| smithay::utils::Point::<f64, smithay::utils::Logical>::from((gloc.x - g.loc.x as f64, gloc.y - g.loc.y as f64)))
                             .unwrap_or(gloc);
@@ -596,7 +680,17 @@ impl TheCore {
                             // release. Presses on empty overview ground keep their
                             // immediate click semantics. In APP_GRID the grid client
                             // overlay owns all pointer input, so no drags arm here.
-                            if let Some(i) = self.overview_app_at(size, loc) {
+                            let btn_origin = out_geo.map(|g| g.loc).unwrap_or_default();
+                            if let Some(w) =
+                                crate::overview::close_button_at(self, size, btn_origin, loc, hit_output.as_ref())
+                            {
+                                // Close button beats everything under it: no drag
+                                // arms, the overview stays open, the window closes.
+                                if let Some(t) = w.toplevel() {
+                                    t.send_close();
+                                }
+                                self.queue_redraw();
+                            } else if let Some(i) = self.overview_app_at(size, loc) {
                                 // App tiles draw ABOVE the spread: they win the
                                 // hit even when a large window sits underneath.
                                 let app = self.overview.search_apps[i].clone();
@@ -605,7 +699,7 @@ impl TheCore {
                             } else if let Some((window, _ws)) = (!self.overview.app_grid)
                                 .then(|| {
                                     let origin = out_geo.map(|g| g.loc).unwrap_or_default();
-                                    crate::overview::window_at(self, size, origin, loc)
+                                    crate::overview::window_at(self, size, origin, loc, hit_output.as_ref())
                                 })
                                 .flatten()
                             {
@@ -711,14 +805,15 @@ impl TheCore {
                     // Both return the window to focus, so the block below is shared.
                     // Detach is checked first (its button sits inside the tab).
                     let tab_win = if button == BTN_LEFT {
-                        self.with_layout(|layout, _, _| {
+                        let out = self.output_name_at(loc);
+                        self.with_layout_on(&out, |layout, _, _| {
                             layout.tab_detach(loc).or_else(|| layout.click_tab(loc))
                         })
                     } else {
                         None
                     };
                     if let Some(active_win) = tab_win {
-                        self.with_layout(|layout, space, area| layout.arrange(space, area));
+                        self.arrange_all();
                         // Give the newly-shown window keyboard focus + activated state.
                         let win_handle = self
                             .space
@@ -756,7 +851,12 @@ impl TheCore {
                     // held, so don't start it for other buttons.) Floating returns Move
                     // (ignored here), so only ResizeGutter diverts.
                     let action = if button == BTN_LEFT {
-                        self.with_layout(|layout, space, area| {
+                        // The gutter under the cursor belongs to the layout of the
+                        // screen the cursor is on — a single-output lookup could only
+                        // ever find gutters on one monitor, so a tiled window was not
+                        // resizable anywhere else.
+                        let out = self.output_name_at(loc);
+                        self.with_layout_on(&out, |layout, space, area| {
                             layout.pointer_action(space, area, loc)
                         })
                     } else {

@@ -32,7 +32,8 @@ use smithay::{
         input::InputEvent,
         allocator::{
             gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
-            Fourcc,
+            format::FormatSet,
+            Fourcc, Modifier as DrmModifier,
         },
         drm::{
             compositor::{DrmCompositor, FrameFlags},
@@ -63,6 +64,27 @@ use smithay::{
 
 use crate::state::TheCore;
 use crate::CalloopData;
+
+/// How long a retiring `wl_output` global stays bindable-but-disabled before its
+/// registry slot is freed (see [`retire_output_global`]). Long enough to cover a
+/// client's in-flight registry bind, short enough that a monitor unplugged and
+/// replugged repeatedly can't pile globals up.
+const GLOBAL_RETIRE_GRACE: Duration = Duration::from_secs(5);
+
+/// How long to keep re-trying scanout for a monitor that is plugged in and enabled but
+/// did not come up. The display manager's greeter keeps DRM master for a while after it
+/// hands the session over — measured at ~10s with GDM, which waits for a session
+/// registration that Workspace never sends — and until it lets go every atomic modeset
+/// is rejected. The ladder deliberately outlasts that window; the total is ~15.75s.
+const SCANOUT_RETRY_BACKOFF: [Duration; 7] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+    Duration::from_secs(4),
+    Duration::from_secs(5),
+];
 
 render_elements! {
     /// Everything the udev path draws into one frame: the software cursor (front-most,
@@ -129,6 +151,11 @@ pub struct DeviceBackend {
     pub renderer: Option<GlesRenderer>,
     pub render_node: DrmNode,
     pub drm_token: RegistrationToken,
+    /// The pending scanout retry for this GPU, if one is armed (see
+    /// [`arm_scanout_retry`]). Held so arming is idempotent — exactly one chain per
+    /// GPU, however many times a reconcile asks for one — and so the timer is
+    /// dropped with the device rather than firing against a GPU that is gone.
+    pub scanout_retry: Option<RegistrationToken>,
     pub surfaces: HashMap<crtc::Handle, SurfaceData>,
     /// Connector names last seen CONNECTED on this GPU (including disabled
     /// ones, which have no surface) — the per-GPU slice of
@@ -248,9 +275,16 @@ pub fn init_udev(
         libinput: libinput_handle,
         pending_device_changed: Vec::new(),
     });
-    for (device_id, path) in initial {
+    for (device_id, path) in initial.clone() {
         device_added(&mut data.state, device_id, path, &primary_gpu_path);
     }
+    // `device_added` bails out early on every step that can fail before a surface
+    // exists — opening the node through libseat, DrmDevice, GBM, EGL, the renderer —
+    // and each of those returns BEFORE the per-GPU retry is armed. Losing the device
+    // open to the same handover race that loses the modeset would therefore still
+    // strand the user in a session that can never draw. Arm the ladder from out here
+    // too, where it does not depend on any of that having worked.
+    arm_device_open_retry(&mut data.state, initial, primary_gpu_path.clone(), 0);
 
     let handle = event_loop.handle();
 
@@ -454,6 +488,7 @@ fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu:
             renderer: Some(renderer),
             render_node,
             drm_token,
+            scanout_retry: None,
             surfaces,
             known_connectors,
         },
@@ -468,6 +503,10 @@ fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu:
 
     // Kick the first frame on each new surface so the vblank loop starts turning.
     render(state);
+
+    // Startup is the one moment we race the outgoing compositor for the device, so a
+    // monitor that is plugged in and enabled but dark here is usually just early.
+    arm_scanout_retry(state, device_id, node, 0);
 }
 
 /// Create a [`SurfaceData`] for every connected connector on `drm`, mapping each output
@@ -545,6 +584,8 @@ fn build_surfaces(
     let mut next_x = rightmost_output_edge(&existing);
     let mut used_crtcs: HashSet<crtc::Handle> = HashSet::new();
     for (conn_handle, name, identity, modes) in conns {
+        // `DisplayState::rederive` guarantees this never covers every connected
+        // monitor, so honouring it here cannot black the session out.
         if state.displays.disabled.contains(&name) {
             tracing::info!(connector = %name, "udev: output disabled by saved configuration");
             state.displays.offline.insert(name, modes);
@@ -691,6 +732,248 @@ fn read_identity(
 /// per-GPU backend borrowed out of `state.udev`. `None` on any failure — one bad
 /// output must not take the others down.
 #[allow(clippy::too_many_arguments)]
+/// Retire an output's `wl_output` global WITHOUT racing clients into a protocol
+/// error: disable it now (clients get `global_remove` and stop advertising it),
+/// then free the registry slot a few seconds later. Freeing it immediately makes
+/// any bind already in flight fail with "Invalid binding of wl_output ... for
+/// global N", which disconnects that client — the failure mode that killed every
+/// app in the session when a display change was applied. Upstream
+/// `wayland_server::DisplayHandle::remove_global` documents exactly this
+/// two-step.
+/// Takes the two handles by reference (not `&mut TheCore`) so callers can invoke
+/// it while another field of the state — e.g. `state.udev` — is mutably borrowed.
+fn retire_output_global(
+    display_handle: &smithay::reexports::wayland_server::DisplayHandle,
+    loop_handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>,
+    global: GlobalId,
+) {
+    display_handle.disable_global::<TheCore>(global.clone());
+    let timer = smithay::reexports::calloop::timer::Timer::from_duration(GLOBAL_RETIRE_GRACE);
+    if loop_handle
+        .insert_source(timer, move |_, _, data| {
+            data.state
+                .display_handle
+                .remove_global::<TheCore>(global.clone());
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        })
+        .is_err()
+    {
+        tracing::warn!("udev: could not schedule the global retire; leaving it disabled");
+    }
+}
+
+/// How many connectors on `node` SHOULD be lit but are not: connected, not switched off
+/// by the saved profile, yet with no scanout surface. Zero for a genuinely headless
+/// machine and for a profile that deliberately disables a monitor — neither is a fault.
+fn dark_connector_count(state: &TheCore, node: DrmNode) -> usize {
+    let Some(udev) = state.udev.as_ref() else {
+        return 0;
+    };
+    let Some(backend) = udev.backends.get(&node) else {
+        return 0;
+    };
+    let want = backend
+        .known_connectors
+        .iter()
+        .filter(|name| !state.displays.disabled.contains(*name))
+        .count();
+    want.saturating_sub(backend.surfaces.len())
+}
+
+/// True when NOTHING is scanning out on ANY GPU. This is the unusable case — no
+/// `wl_output`, no frame callbacks, nothing painted anywhere. A session with one live
+/// monitor and one dark one is DEGRADED, not dead, and must never be killed for it.
+fn no_output_anywhere(state: &TheCore) -> bool {
+    match state.udev.as_ref() {
+        Some(udev) => udev.backends.values().all(|b| b.surfaces.is_empty()),
+        None => false,
+    }
+}
+
+/// No GPU opened at all. This is the coarser sibling of [`arm_scanout_retry`]: that one
+/// needs a `DeviceBackend` to exist before it can notice anything, so it cannot cover a
+/// `device_added` that failed at the libseat open, DrmDevice, GBM, EGL or renderer step.
+/// Re-runs the whole enumeration on the same ladder, then gives up the same way.
+///
+/// Only armed when udev listed at least one DRM device: a genuinely headless or virtual
+/// machine has nothing to wait for, and killing that session would be wrong.
+fn arm_device_open_retry(
+    state: &mut TheCore,
+    devices: Vec<(u64, PathBuf)>,
+    primary_gpu: Option<PathBuf>,
+    attempt: usize,
+) {
+    if devices.is_empty() || !no_output_anywhere(state) {
+        return;
+    }
+    // Someone else holds the seat; nothing can be opened for scanout until we are back.
+    if state
+        .udev
+        .as_ref()
+        .is_some_and(|udev| !udev.session.is_active())
+    {
+        return;
+    }
+    let Some(delay) = SCANOUT_RETRY_BACKOFF.get(attempt).copied() else {
+        tracing::error!(
+            devices = devices.len(),
+            "udev: no GPU produced an output after every retry; ending this compositor \
+             so the session supervisor can start a fresh one"
+        );
+        state.fail_fatally("no usable output: no GPU produced a scanout surface");
+        return;
+    };
+    tracing::warn!(
+        attempt,
+        devices = devices.len(),
+        delay_ms = delay.as_millis() as u64,
+        "udev: no GPU is scanning out; retrying the device open"
+    );
+    let timer = smithay::reexports::calloop::timer::Timer::from_duration(delay);
+    if state
+        .loop_handle
+        .insert_source(timer, move |_, _, data| {
+            for (device_id, path) in devices.clone() {
+                // Already-open devices are skipped inside device_added; this only
+                // re-attempts the ones that never made it into `backends`.
+                if data
+                    .state
+                    .udev
+                    .as_ref()
+                    .and_then(|u| DrmNode::from_dev_id(device_id).ok().map(|n| u.backends.contains_key(&n)))
+                    != Some(true)
+                {
+                    device_added(&mut data.state, device_id, path, &primary_gpu);
+                }
+            }
+            arm_device_open_retry(
+                &mut data.state,
+                devices.clone(),
+                primary_gpu.clone(),
+                attempt + 1,
+            );
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        })
+        .is_err()
+    {
+        tracing::error!("udev: could not schedule the device-open retry");
+        state.fail_fatally("no usable output and the device-open retry could not be scheduled");
+    }
+}
+
+/// A connected, enabled monitor is dark. Retry the scanout build on
+/// [`SCANOUT_RETRY_BACKOFF`]; what happens when the ladder runs out depends on whether
+/// ANY monitor is live.
+///
+/// A compositor with zero outputs is not "up": it advertises no `wl_output`, so every
+/// layer surface (both bars and the wallpaper) is dropped on arrival, no client is ever
+/// sent a frame callback, and nothing is painted on any screen — while input keeps
+/// working, so the session looks hung when it is really just blind. There is no way for
+/// the user to get out of that from inside, so we fail and hand control back to the
+/// session supervisor, which relaunches us (and, if that keeps failing, drops the user
+/// at the greeter). Both beat an event loop that can never draw.
+///
+/// One live monitor and one dark one is a different story: the session is DEGRADED, not
+/// dead, and killing it would be worse than the black screen. There we stop retrying and
+/// carry on with the outputs that came up.
+fn arm_scanout_retry(state: &mut TheCore, device_id: u64, node: DrmNode, attempt: usize) {
+    // Whatever we decide below, any chain already pending for this GPU is superseded.
+    // Dropping it here is what makes arming idempotent: reconciles, hotplugs and the
+    // ActivateSession re-arm can all ask for a retry without stacking timers.
+    if let Some(token) = state
+        .udev
+        .as_mut()
+        .and_then(|udev| udev.backends.get_mut(&node))
+        .and_then(|backend| backend.scanout_retry.take())
+    {
+        state.loop_handle.remove(token);
+    }
+    if dark_connector_count(state, node) == 0 {
+        return;
+    }
+    // VT switched away: the seat belongs to someone else and modesetting is *expected*
+    // to fail, so this is not evidence of a broken GPU — and retrying is pointless,
+    // since `device_changed` only defers while paused. `ActivateSession` re-arms us.
+    if state
+        .udev
+        .as_ref()
+        .is_some_and(|udev| !udev.session.is_active())
+    {
+        return;
+    }
+    let (delay, next) = {
+        match SCANOUT_RETRY_BACKOFF.get(attempt) {
+            Some(d) => (*d, attempt + 1),
+            None if no_output_anywhere(state) => {
+                tracing::error!(
+                    ?node,
+                    attempts = SCANOUT_RETRY_BACKOFF.len(),
+                    "udev: no monitor came up after every scanout retry; ending this \
+                     compositor so the session supervisor can start a fresh one"
+                );
+                state.fail_fatally(
+                    "no usable output: every connected monitor failed to start scanning out",
+                );
+                return;
+            }
+            // Some monitor IS live, so the session is usable. Stop retrying the ones that
+            // are not and leave them dark — degrade, never die.
+            None => {
+                tracing::warn!(
+                    ?node,
+                    dark = dark_connector_count(state, node),
+                    attempts = SCANOUT_RETRY_BACKOFF.len(),
+                    "udev: a connected monitor never started scanning out; continuing on \
+                     the outputs that did"
+                );
+                return;
+            }
+        }
+    };
+    tracing::warn!(
+        ?node,
+        attempt,
+        delay_ms = delay.as_millis() as u64,
+        dark = dark_connector_count(state, node),
+        "udev: a connected monitor has no scanout; retrying"
+    );
+    let timer = smithay::reexports::calloop::timer::Timer::from_duration(delay);
+    match state.loop_handle.insert_source(timer, move |_, _, data| {
+        // The token is spent the moment we fire, so clear it before the callback can
+        // arm a fresh one — otherwise the re-arm would remove a token calloop has
+        // already retired with this one-shot source.
+        if let Some(backend) = data
+            .state
+            .udev
+            .as_mut()
+            .and_then(|udev| udev.backends.get_mut(&node))
+        {
+            backend.scanout_retry = None;
+        }
+        // Re-reads the connectors and builds a surface for any that lacks one.
+        device_changed(&mut data.state, device_id);
+        arm_scanout_retry(&mut data.state, device_id, node, next);
+        smithay::reexports::calloop::timer::TimeoutAction::Drop
+    }) {
+        Ok(token) => {
+            if let Some(backend) = state
+                .udev
+                .as_mut()
+                .and_then(|udev| udev.backends.get_mut(&node))
+            {
+                backend.scanout_retry = Some(token);
+            }
+        }
+        Err(_) => {
+            tracing::error!("udev: could not schedule the scanout retry");
+            if no_output_anywhere(state) {
+                state
+                    .fail_fatally("no usable output and the scanout retry could not be scheduled");
+            }
+        }
+    }
+}
+
 fn create_connector_surface(
     space: &mut smithay::desktop::Space<smithay::desktop::Window>,
     display_handle: &smithay::reexports::wayland_server::DisplayHandle,
@@ -712,9 +995,24 @@ fn create_connector_surface(
         return None;
     };
 
-    // Pick a free CRTC reachable from one of the connector's encoders.
-    let mut chosen = None;
+    // Prefer the CRTC this connector is ALREADY driving. We take over a device the
+    // display manager's greeter just had lit, and its routing survives until someone
+    // reprograms it. Picking a different free CRTC asks the kernel for a second pipe
+    // feeding the same connector, and the atomic test rejects the whole commit with
+    // EINVAL — for every format, linear included, which reads exactly like a format
+    // problem and is not one. Re-using the connector's own CRTC makes our modeset
+    // REPLACE that pipe instead of racing it.
+    let mut chosen = info
+        .current_encoder()
+        .and_then(|enc| drm.get_encoder(enc).ok())
+        .and_then(|enc| enc.crtc())
+        .filter(|crtc| !used_crtcs.contains(crtc));
+
+    // Otherwise the first free CRTC reachable from one of the connector's encoders.
     'find: for enc_handle in info.encoders() {
+        if chosen.is_some() {
+            break;
+        }
         let Ok(enc) = drm.get_encoder(*enc_handle) else {
             continue;
         };
@@ -730,8 +1028,8 @@ fn create_connector_surface(
         return None;
     };
 
-    let drm_surface = match drm.create_surface(crtc, mode, &[conn_handle]) {
-        Ok(s) => s,
+    let mut drm_surface = match drm.create_surface(crtc, mode, &[conn_handle]) {
+        Ok(s) => Some(s),
         Err(e) => {
             tracing::warn!(error = %e, "udev: create_surface failed");
             return None;
@@ -787,7 +1085,13 @@ fn create_connector_surface(
     // From<DrmMode> derives the refresh precisely from clock/htotal/vtotal (handles
     // interlace / 59.94-style rates), more accurate than vrefresh()*1000.
     let output_mode = OutputMode::from(mode);
-    let global = output.create_global::<TheCore>(display_handle);
+    // NOTE: the wl_output global is created AFTER the DrmCompositor below, never
+    // here. Announcing it first and withdrawing it on failure kills every client
+    // that had a bind in flight ("Invalid binding of wl_output version 4 for
+    // global N" — wayland-backend frees the registry slot immediately, so the
+    // late bind finds nothing and the client is disconnected by protocol error).
+    // Enabling a monitor whose mode-set then failed took down the whole session
+    // that way (user report: every app closed when applying a display change).
     // `at` pins the position (a mode-change rebuild returns the output to its old
     // spot, a saved profile restores its arrangement); otherwise append right of
     // everything and advance the running edge.
@@ -803,32 +1107,103 @@ fn create_connector_surface(
         Some(output_location.into()),
     );
     output.set_preferred(output_mode);
-    space.map_output(&output, output_location);
 
     let allocator = GbmAllocator::new(
         gbm.clone(),
         GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
     );
     let exporter = GbmFramebufferExporter::new(gbm.clone(), Some(render_node));
-    let compositor = match GbmDrmCompositor::new(
-        &output,
-        drm_surface,
-        None,
-        allocator,
-        exporter,
-        [Fourcc::Argb8888, Fourcc::Xrgb8888],
-        renderer.dmabuf_formats(),
-        drm.cursor_size(),
-        Some(gbm.clone()),
-    ) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(error = %e, "udev: DrmCompositor::new failed");
-            space.unmap_output(&output);
-            display_handle.remove_global::<TheCore>(global);
-            return None;
+    let render_formats = renderer.dmabuf_formats();
+    // Bringing a SECOND monitor up used to fail here on every buffer format,
+    // including Linear, so the connector kept the mode set by create_surface
+    // (backlight on) but nothing ever rendered to it — three black screens and a
+    // pointer that could not leave the primary (user report). Two independent
+    // causes, so the retries are a ladder, each attempt on a FRESH DrmSurface
+    // (DrmCompositor consumes it and it is not Clone):
+    //
+    //   1. shared OVERLAY planes. On this AMD GPU two overlay planes carry
+    //      possible_crtcs = 0xff, so they appear in EVERY crtc's plane set. The
+    //      atomic test smithay builds includes them, and a test that also does a
+    //      modeset while another crtc holds those planes is rejected with EINVAL.
+    //      Dropping the overlays costs direct-scanout candidates, nothing else.
+    //   2. a driver-specific modifier the renderer offers but this connector's
+    //      plane cannot scan out — retried with the linear/implicit subset.
+    let linear_only: FormatSet = render_formats
+        .iter()
+        .filter(|f| f.modifier == DrmModifier::Linear || f.modifier == DrmModifier::Invalid)
+        .copied()
+        .collect();
+    // (primary + cursor, no overlays) — built per attempt from the live surface.
+    let no_overlays = |surface: &smithay::backend::drm::DrmSurface| {
+        let p = surface.planes();
+        smithay::backend::drm::Planes {
+            primary: p.primary.clone(),
+            cursor: p.cursor.clone(),
+            overlay: Vec::new(),
         }
     };
+
+    let mut attempt = 0usize;
+    let compositor = loop {
+        // Attempt 0: everything. 1: no overlays. 2: no overlays + linear only.
+        let (label, planes_arg, formats) = match attempt {
+            0 => ("all planes, all formats", None, render_formats.clone()),
+            1 => ("no overlay planes", Some(()), render_formats.clone()),
+            _ => ("no overlay planes + linear/implicit", Some(()), linear_only.clone()),
+        };
+        if attempt == 2 && linear_only.iter().next().is_none() {
+            tracing::warn!("udev: no linear/implicit scanout format; output stays down");
+            return None;
+        }
+        // Attempt 0 reuses the surface we already made; later attempts need a new
+        // one because the failed DrmCompositor consumed it.
+        let surface = if attempt == 0 {
+            match drm_surface.take() {
+                Some(s) => s,
+                None => return None,
+            }
+        } else {
+            match drm.create_surface(crtc, mode, &[conn_handle]) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(error = %e, "udev: create_surface failed on retry");
+                    return None;
+                }
+            }
+        };
+        let planes = planes_arg.map(|()| no_overlays(&surface));
+        match GbmDrmCompositor::new(
+            &output,
+            surface,
+            planes,
+            allocator.clone(),
+            exporter.clone(),
+            [Fourcc::Argb8888, Fourcc::Xrgb8888],
+            formats,
+            drm.cursor_size(),
+            Some(gbm.clone()),
+        ) {
+            Ok(c) => {
+                if attempt > 0 {
+                    tracing::info!(fallback = label, "udev: scanout came up on a fallback");
+                }
+                break c;
+            }
+            Err(e) => {
+                if attempt >= 2 {
+                    tracing::warn!(error = %e, "udev: every scanout fallback failed; output stays down");
+                    return None;
+                }
+                tracing::warn!(error = %e, tried = label, "udev: DrmCompositor::new failed; trying the next fallback");
+                attempt += 1;
+            }
+        }
+    };
+
+    // Proven: NOW announce the output and map it. Nothing below this line may
+    // fail in a way that withdraws the global (see the note above).
+    let global = output.create_global::<TheCore>(display_handle);
+    space.map_output(&output, output_location);
 
     used_crtcs.insert(crtc);
     tracing::info!(connector = ?info.interface(), width = w, height = h, "udev: scanout output up");
@@ -904,9 +1279,28 @@ pub(crate) fn capture_with<T>(
                 .find(|(_, geo)| geo.contains(center))
                 .or_else(|| outputs.first())
         };
+        // A full-screen shot with no region used to take `outputs.first()`, which is
+        // whichever output happens to be first in the space — on a multi-head desk
+        // that is nearly never the screen the user is looking at (triple-head report:
+        // a full-screen capture returned the left portrait monitor). Prefer the output
+        // under the POINTER, then the configured primary, then first.
+        let pointer_output = state
+            .seat
+            .get_pointer()
+            .map(|p| p.current_location())
+            .and_then(|loc| {
+                let p = smithay::utils::Point::<i32, smithay::utils::Logical>::from((
+                    loc.x as i32,
+                    loc.y as i32,
+                ));
+                outputs.iter().find(|(_, geo)| geo.contains(p))
+            });
+        let primary = state
+            .primary_output()
+            .and_then(|po| outputs.iter().find(|(o, _)| o == &po));
         let (output, geo) = match &region {
             Some(r) => pick(*r)?,
-            None => outputs.first()?,
+            None => pointer_output.or(primary).or_else(|| outputs.first())?,
         };
         let local = region.map(|mut r| {
             r.loc -= geo.loc;
@@ -1062,6 +1456,7 @@ fn paint_surface(
         renderer,
         &state.cursor_status,
         &mut state.cursor_fallback,
+        &mut state.cursor_shapes,
         pointer_location,
         output_geo,
         view_scale,
@@ -1634,6 +2029,21 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
             for device_id in deferred {
                 device_changed(state, device_id);
             }
+            // We do not retry scanout while paused (modesetting is someone else's right
+            // then), so coming back is where a monitor that never lit gets its chance.
+            // Re-arm from the top: the reason it failed — another compositor holding the
+            // device — is exactly what switching back resolves. Nodes that failed to
+            // re-activate are skipped; their turn comes on the next activation.
+            let nodes: Vec<DrmNode> = state
+                .udev
+                .as_ref()
+                .map(|u| u.backends.keys().copied().collect())
+                .unwrap_or_default();
+            for node in nodes {
+                if !activate_failed.contains(&node.dev_id()) {
+                    arm_scanout_retry(state, node.dev_id(), node, 0);
+                }
+            }
             // Borrow released — repaint (a full modeset, since reset_state set reset_pending).
             render(state);
         }
@@ -1689,7 +2099,7 @@ fn device_changed(state: &mut TheCore, device_id: u64) {
     sync_mirror_positions(state);
     // The output set changed: reflow the active layout over the new work area
     // (rehomed floating windows keep their shifted positions; tiled windows re-tile).
-    state.with_layout(|layout, space, area| layout.arrange(space, area));
+    state.arrange_all();
     state.refresh_outputs_snapshot();
     state.queue_redraw();
 }
@@ -1887,7 +2297,7 @@ pub(crate) fn realize_output_config(state: &mut TheCore) {
     for output in outputs {
         layer_map_for_output(&output).arrange();
     }
-    state.with_layout(|layout, space, area| layout.arrange(space, area));
+    state.arrange_all();
     state.queue_redraw();
     // New scales must reach fractional-scale clients without a remap.
     state.update_preferred_scales();
@@ -2145,9 +2555,7 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
             state
                 .hidden_dashes
                 .retain(|(o, _)| o != &surface.output);
-            state
-                .display_handle
-                .remove_global::<TheCore>(surface.global);
+            retire_output_global(&state.display_handle, &state.loop_handle, surface.global);
             tracing::info!(connector = ?surface.connector, "udev: output gone; surface dropped");
         }
     }
@@ -2239,6 +2647,10 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     };
     if let Some(backend) = udev.backends.remove(&node) {
         loop_handle.remove(backend.drm_token);
+        // Don't leave a retry armed against a GPU that is gone.
+        if let Some(token) = backend.scanout_retry {
+            loop_handle.remove(token);
+        }
         // Names of every output going away with this GPU, so the window-rehome
         // target below is never one of them.
         let dying: HashSet<String> = backend.surfaces.values().map(|s| s.output.name()).collect();
@@ -2263,9 +2675,7 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
             state
                 .hidden_dashes
                 .retain(|(o, _)| o != &surface.output);
-            state
-                .display_handle
-                .remove_global::<TheCore>(surface.global);
+            retire_output_global(&state.display_handle, &state.loop_handle, surface.global);
         }
         // Retire this GPU's connectors from the display-identity map (its
         // monitors are gone with it) and re-resolve for whatever remains.
@@ -2309,7 +2719,7 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     // smaller set) and the desktop reflows over the reduced work area.
     sync_surfaces_to_desired(state);
     sync_mirror_positions(state);
-    state.with_layout(|layout, space, area| layout.arrange(space, area));
+    state.arrange_all();
     state.refresh_outputs_snapshot();
     state.queue_redraw();
 }
@@ -2322,6 +2732,8 @@ fn state_unmap(space: &mut smithay::desktop::Space<smithay::desktop::Window>, ou
 #[cfg(test)]
 mod tests {
     use super::rightmost_output_edge;
+    use super::SCANOUT_RETRY_BACKOFF;
+    use std::time::Duration;
 
     #[test]
     fn output_layout_starts_after_the_rightmost_edge() {
@@ -2329,5 +2741,20 @@ mod tests {
         assert_eq!(rightmost_output_edge(&[(0, 1920), (1920, 2560)]), 4480);
         assert_eq!(rightmost_output_edge(&[(-1280, 1280), (0, 1920)]), 1920);
         assert_eq!(rightmost_output_edge(&[(-1920, 1280)]), 0);
+    }
+
+    /// The ladder exists to outlast a display manager that still holds the device.
+    /// GDM was measured at ~10s (it waits for a session registration Workspace never
+    /// sends). Giving up inside that window is what left a user staring at a blind
+    /// session, so a shorter ladder is a regression even though nothing crashes.
+    #[test]
+    fn scanout_retry_outlasts_a_greeter_holding_the_device() {
+        let total: Duration = SCANOUT_RETRY_BACKOFF.iter().sum();
+        assert!(
+            total >= Duration::from_secs(12),
+            "scanout retry ladder is {total:?}; it must outlast a ~10s greeter handover"
+        );
+        // Start fast so the common case (device free already) recovers imperceptibly.
+        assert!(SCANOUT_RETRY_BACKOFF[0] <= Duration::from_millis(500));
     }
 }

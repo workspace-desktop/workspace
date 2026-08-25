@@ -71,7 +71,10 @@ export function makeIndicator({ Gtk, GLib }, state) {
             const [r, g, b] = accentRgb(GLib);
             cr.setSourceRGBA(r, g, b, 1.0);
         } else {
-            cr.setSourceRGBA(0.85, 0.86, 0.9, 0.55);
+            // Running-but-unfocused must READ as an indicator, not a smudge: at
+            // 0.55 alpha on a dark dock it was invisible and the dock looked like
+            // it only marked the active window (user report).
+            cr.setSourceRGBA(0.88, 0.89, 0.93, 0.85);
         }
 
         // Everything is drawn in a normalized frame: X axis = along the edge,

@@ -23,7 +23,7 @@ use smithay::{
         gles::GlesRenderer,
         ImportAll, ImportMem,
     },
-    input::pointer::{CursorImageStatus, CursorImageSurfaceData},
+    input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
     render_elements,
     utils::{Logical, Point, Rectangle, Transform},
     wayland::compositor::with_states,
@@ -70,6 +70,87 @@ render_elements! {
 /// Build the fallback buffer lazily (it needs no renderer to construct — the texture
 /// upload happens inside `from_buffer`, which also re-uploads after a GPU reset because
 /// the damage bag spans the whole buffer until first import).
+/// Side of the procedurally drawn resize cursors. The hotspot is the CENTRE (unlike
+/// the arrow, whose hotspot is its tip).
+pub const RESIZE_CURSOR_SIZE: (i32, i32) = (32, 32);
+
+/// Whether `icon` is one of the resize shapes we draw ourselves.
+pub fn is_resize_shape(icon: CursorIcon) -> bool {
+    matches!(
+        icon,
+        CursorIcon::EwResize | CursorIcon::NsResize | CursorIcon::NwseResize | CursorIcon::NeswResize
+    )
+}
+
+/// A double-headed arrow for `icon`, as premultiplied ARGB.
+///
+/// The compositor embeds exactly one cursor and loads no xcursor theme, so a resize
+/// affordance had nothing to show itself with — which is why a mouse-driven tiling
+/// desktop felt like it had no grab points at all ("the cursor never changes and I
+/// don't think I can hit any point"). Drawn rather than themed to avoid a new
+/// dependency, in the same spirit as the overview's other RGBA helpers. White core,
+/// black outline, so it reads against any wallpaper.
+fn resize_cursor_rgba(icon: CursorIcon) -> Vec<u8> {
+    const LEN: f32 = 13.0; // half-length of the whole arrow
+    const HEAD: f32 = 6.0; // length of each arrowhead
+    const SHAFT: f32 = 1.6; // half-width of the shaft
+    let (w, h) = RESIZE_CURSOR_SIZE;
+    let diag = std::f32::consts::FRAC_1_SQRT_2;
+    let (dx, dy) = match icon {
+        CursorIcon::EwResize => (1.0, 0.0),
+        CursorIcon::NsResize => (0.0, 1.0),
+        CursorIcon::NwseResize => (diag, diag),
+        _ => (diag, -diag), // NeswResize
+    };
+    let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let vx = x as f32 + 0.5 - cx;
+            let vy = y as f32 + 0.5 - cy;
+            let along = (vx * dx + vy * dy).abs();
+            let perp = (-vx * dy + vy * dx).abs();
+            // Half-width at this point along the axis: the shaft, flaring into a
+            // triangular head over the last HEAD px and tapering to a point.
+            let half = if along > LEN - HEAD {
+                (LEN - along).max(0.0) * (HEAD - 1.0) / HEAD
+            } else {
+                SHAFT
+            };
+            let (v, a) = if along <= LEN && perp <= half {
+                (255u8, 255u8)
+            } else if along <= LEN + 1.2 && perp <= half + 1.2 {
+                (0, 255)
+            } else {
+                (0, 0)
+            };
+            out.extend_from_slice(&[v, v, v, a]);
+        }
+    }
+    out
+}
+
+/// The cached buffer for a resize shape, drawn on first use. At most four entries,
+/// so a linear scan beats hashing.
+pub fn resize_buffer<'a>(
+    cache: &'a mut Vec<(CursorIcon, MemoryRenderBuffer)>,
+    icon: CursorIcon,
+) -> &'a MemoryRenderBuffer {
+    if let Some(i) = cache.iter().position(|(k, _)| *k == icon) {
+        return &cache[i].1;
+    }
+    let buffer = MemoryRenderBuffer::from_slice(
+        &resize_cursor_rgba(icon),
+        Fourcc::Argb8888,
+        RESIZE_CURSOR_SIZE,
+        1,
+        Transform::Normal,
+        None,
+    );
+    cache.push((icon, buffer));
+    &cache.last().expect("just pushed").1
+}
+
 pub fn fallback_buffer(slot: &mut Option<MemoryRenderBuffer>) -> &MemoryRenderBuffer {
     slot.get_or_insert_with(|| {
         MemoryRenderBuffer::from_slice(
@@ -90,6 +171,7 @@ pub fn cursor_elements(
     renderer: &mut GlesRenderer,
     status: &CursorImageStatus,
     fallback: &mut Option<MemoryRenderBuffer>,
+    shapes: &mut Vec<(CursorIcon, MemoryRenderBuffer)>,
     pointer_location: Point<f64, Logical>,
     output_geo: Rectangle<i32, Logical>,
     scale: f64,
@@ -117,6 +199,29 @@ pub fn cursor_elements(
                 1.0,
                 Kind::Cursor,
             )
+        }
+        CursorImageStatus::Named(icon) if is_resize_shape(*icon) => {
+            // Centre hotspot: a double-headed arrow points at the boundary it moves,
+            // so it must straddle the pointer rather than hang below-right of it.
+            let (w, h) = RESIZE_CURSOR_SIZE;
+            let at = rel - Point::<f64, Logical>::from((w as f64 / 2.0, h as f64 / 2.0));
+            let buffer = resize_buffer(shapes, *icon);
+            let element = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                at.to_physical(scale),
+                buffer,
+                None,
+                None,
+                None,
+                Kind::Cursor,
+            );
+            match element {
+                Ok(e) => vec![e.into()],
+                Err(e) => {
+                    tracing::warn!(error = %e, "udev: resize cursor texture import failed");
+                    Vec::new()
+                }
+            }
         }
         CursorImageStatus::Named(_) => {
             let buffer = fallback_buffer(fallback);

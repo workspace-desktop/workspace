@@ -174,7 +174,7 @@ pub fn init_winit(
                     smithay::desktop::layer_map_for_output(&output).arrange();
                     // Reflow the active tiling layout (tiles, gutters AND tab strips
                     // are all derived from the work area, which just changed).
-                    state.with_layout(|layout, space, area| layout.arrange(space, area));
+                    state.arrange_all();
                     // The output geometry changed: repaint at the next frame.
                     state.refresh_outputs_snapshot();
                     state.queue_redraw();

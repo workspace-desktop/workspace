@@ -139,7 +139,7 @@ pub fn run() -> Result<bool, Box<dyn std::error::Error>> {
     // blocking dispatch) + the `shutdown_requested` flag.
     const MAX_CONSECUTIVE_ERRORS: u32 = 32;
     let mut consecutive_errors: u32 = 0;
-    while !data.state.shutdown_requested {
+    while !data.state.shutdown_requested && data.state.fatal.is_none() {
         match event_loop.dispatch(None, &mut data) {
             Ok(()) => consecutive_errors = 0,
             Err(e) => {
@@ -163,5 +163,15 @@ pub fn run() -> Result<bool, Box<dyn std::error::Error>> {
         let _ = data.display_handle.flush_clients();
     }
 
-    Ok(data.state.shutdown_requested)
+    // A fatal state (see `TheCore::fail_fatally`) must leave NON-ZERO: the session
+    // script reads a zero exit as "the user asked to log out" and ends the session,
+    // where what we want is for it to relaunch us. A requested shutdown still wins —
+    // the user asking to log out is never a crash.
+    if data.state.shutdown_requested {
+        return Ok(true);
+    }
+    if let Some(reason) = data.state.fatal.take() {
+        return Err(reason.into());
+    }
+    Ok(false)
 }
