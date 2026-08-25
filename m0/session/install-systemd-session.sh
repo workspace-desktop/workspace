@@ -129,9 +129,16 @@ sudo install -Dm644 "$HERE/the-portal/workspace-portals.conf" \
 # marker, so someone who tuned max_fps or swapped the chooser keeps their version.
 XDPW_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal-wlr"
 XDPW_CONF="$XDPW_DIR/Workspace"
-if [ ! -e "$XDPW_CONF" ] || grep -q 'the-shot/run-output-chooser.sh' "$XDPW_CONF" 2>/dev/null; then
+XDPW_TEMPLATE="$HERE/the-portal/xdpw-workspace.conf.in"
+if [ ! -e "$XDPW_TEMPLATE" ]; then
+    # The screen picker is optional, and the installer must not die because it is
+    # missing — `set -e` would abort here, half-installed, over a feature the user may
+    # not even use. Screencasting still works; xdg-desktop-portal-wlr falls back to its
+    # own chooser.
+    echo "    NOTE: no screencast chooser template; leaving $XDPW_CONF alone."
+elif [ ! -e "$XDPW_CONF" ] || grep -q 'the-shot/run-output-chooser.sh' "$XDPW_CONF" 2>/dev/null; then
     mkdir -p "$XDPW_DIR"
-    sed "s|@PREFIX@|$PREFIX|g" "$HERE/the-portal/xdpw-workspace.conf.in" > "$XDPW_CONF"
+    sed "s|@PREFIX@|$PREFIX|g" "$XDPW_TEMPLATE" > "$XDPW_CONF"
     echo "    screencast chooser -> $XDPW_CONF"
 else
     echo "    NOTE: $XDPW_CONF exists and is hand-edited; left alone."

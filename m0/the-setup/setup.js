@@ -45,6 +45,14 @@ const MARKER = GLib.build_filenamev([stateDir, 'first-run-done']);
 const configPath = GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
 
 /**
+ * Config keys that belong to the PERSON rather than to the arrangement, and so are
+ * carried across a preset. Mirrors the-settings/pages/profiles.js, which does the same
+ * for the profile path — a preset applied there and the same preset applied here must
+ * not differ in what they keep.
+ */
+const PERSONAL_KEYS = ['input'];
+
+/**
  * Everything the wizard collects. Seeded from the existing config so a question left
  * untouched stays untouched: writing `theme: auto` over somebody's chosen dark theme
  * because they only came here to change the wallpaper is not a default, it is a bug.
@@ -383,6 +391,18 @@ function compose() {
         ? JSON.parse(JSON.stringify(preset.data.config))
         : (baseline ? JSON.parse(JSON.stringify(baseline)) : null);
     if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) cfg = { version: 1 };
+
+    // Settings that belong to the PERSON, not to the arrangement, survive a preset.
+    // A preset replaces the document by design — that is what makes it a preset — but
+    // pointer speed and friends were never part of the arrangement, and Settings' own
+    // preset path already carries them across. Dropping them here would mean the wizard
+    // silently undid a keyboard or touchpad preference that was set deliberately, which
+    // is not a choice anybody made in this window.
+    if (preset && baseline) {
+        for (const key of PERSONAL_KEYS) {
+            if (baseline[key] !== undefined) cfg[key] = baseline[key];
+        }
+    }
 
     /** The named sub-object, created empty if the document has no usable one. */
     const sub = (key) => {
