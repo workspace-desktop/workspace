@@ -456,6 +456,16 @@ pub fn launch(entry: &AppEntry, socket: &std::ffi::OsStr) {
     } else {
         cmd.env("LD_PRELOAD", preload);
     }
+    // Detach the app's stdio from OURS. Under a systemd session the compositor's
+    // stdout/stderr are `append:session.log`, so an inherited fd makes every app we
+    // launch write into the SHELL's log for as long as it lives — and app.slice means
+    // it outlives the compositor, so the writing continues after a restart with no
+    // shell process left to blame. A chatty app is enough to run the disk out: OBS
+    // spinning on "/dev/video0: select timed out" put 5.0 GB into session.log in one
+    // evening. An app's own output is its business; ours is not its logfile.
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     match cmd.spawn() {
         Ok(child) => {
             // Reap in the background so the child never zombies under us.

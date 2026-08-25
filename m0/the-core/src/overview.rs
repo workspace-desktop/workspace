@@ -855,6 +855,23 @@ pub fn layout(
 /// Justified exposé cells: place `sizes` windows inside `avail` in a near-square
 /// grid, each scaled UNIFORMLY to fit its cell (never upscaled past 1.0 — miniatures
 /// stay crisp) and centred in it; the last row is centred horizontally. Pure.
+/// The column count that shows `n` windows largest, breaking ties toward fewer ROWS.
+///
+/// Fewer rows means MORE columns, which is the part that was wrong: the comparison
+/// picked the smaller column count and therefore the taller grid, the opposite of what
+/// its comment claimed, and at scale 1.0 — where several layouts score identically —
+/// it could pick a single vertical column over a perfectly good wide one.
+fn best_columns(n: i32, score: impl Fn(i32) -> f32) -> i32 {
+    (1..=n)
+        .max_by(|a, b| {
+            score(*a)
+                .partial_cmp(&score(*b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.cmp(b))
+        })
+        .unwrap_or(1)
+}
+
 pub fn spread_rects(
     avail: Rectangle<i32, Logical>,
     sizes: &[Size<i32, Logical>],
@@ -877,28 +894,18 @@ pub fn spread_rects(
         let cell_h = ((avail.size.h - (rows + 1) * gap_y) / rows).max(1);
         (rows, gap_x, gap_y, cell_w, cell_h)
     };
-    let cols = (1..=n)
-        .max_by(|a, b| {
-            let score = |c: i32| {
-                let (_, _, _, cw, ch) = cell_metrics(c);
-                let total: f32 = sizes
-                    .iter()
-                    .map(|sz| {
-                        (cw as f32 / sz.w.max(1) as f32)
-                            .min(ch as f32 / sz.h.max(1) as f32)
-                            .min(1.0)
-                    })
-                    .sum();
-                total / n as f32
-            };
-            score(*a)
-                .partial_cmp(&score(*b))
-                .unwrap_or(std::cmp::Ordering::Equal)
-                // Tie-break toward fewer rows: a single row reads better than a
-                // grid at the same scale.
-                .then((*b).cmp(a))
-        })
-        .unwrap_or(1);
+    let cols = best_columns(n, |c| {
+        let (_, _, _, cw, ch) = cell_metrics(c);
+        let total: f32 = sizes
+            .iter()
+            .map(|sz| {
+                (cw as f32 / sz.w.max(1) as f32)
+                    .min(ch as f32 / sz.h.max(1) as f32)
+                    .min(1.0)
+            })
+            .sum();
+        total / n as f32
+    });
     let (rows, gap_x, gap_y, cell_w, cell_h) = cell_metrics(cols);
     // (Gaps shrink before cells do — see cell_metrics: a pathological (tiny) area
     // must not push cells outside `avail`.)
@@ -1068,20 +1075,30 @@ pub fn close_button_rect(dest: Rectangle<i32, Logical>) -> Option<Rectangle<i32,
     Some(Rectangle::new((x, y).into(), (CLOSE_BTN, CLOSE_BTN).into()))
 }
 
-/// The window whose overview close button sits under `pos` (settled layout), if
-/// any. Checked BEFORE [`window_at`] so the button wins over the miniature.
+/// The window whose overview close button sits under `pos`, if any. Checked BEFORE
+/// [`window_at`] so the button wins over the miniature.
+///
+/// `t` is the transition the renderer is CURRENTLY drawing at, not the settled 1.0 the
+/// rest of the hit testing uses. A miniature is large and moves a little, so aiming at
+/// where it will settle is fine; a close button is small and moves the whole way, so
+/// during the 220ms entry the settled button sat under the pointer while nothing was
+/// drawn there — a click closed a window with no button visible — and the button that
+/// WAS on screen could not be hit at all.
 pub fn close_button_at(
     state: &TheCore,
     full: Size<i32, Logical>,
     origin: Point<i32, Logical>,
     pos: Point<f64, Logical>,
+    t: f32,
     output: Option<&Output>,
 ) -> Option<Window> {
     if full.w <= 0 || full.h <= 0 || state.overview.app_grid {
         return None;
     }
     let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
-    spread_windows(state, full, origin, 1.0, output)
+    // `t` from the caller, not 1.0: the button you can SEE is the button you hit.
+    // `output` so the spread is this screen's, not the whole session's.
+    spread_windows(state, full, origin, t, output)
         .into_iter()
         .find(|(_, dest)| close_button_rect(*dest).is_some_and(|r| r.contains(p)))
         .map(|(w, _)| w)
@@ -2578,6 +2595,28 @@ mod tests {
 
 #[cfg(test)]
 mod raster_tests {
+    /// The tie-break said "fewer rows" and did the opposite. With every layout scoring
+    /// the same — which is what happens once everything fits at 1.0 — it chose one
+    /// column and stacked the windows vertically.
+    #[test]
+    fn ties_go_to_the_wider_grid() {
+        assert_eq!(best_columns(4, |_| 1.0), 4, "all equal: take the widest");
+        assert_eq!(best_columns(9, |_| 0.5), 9);
+        assert_eq!(best_columns(1, |_| 1.0), 1);
+    }
+
+    #[test]
+    fn a_better_score_still_wins_over_the_tie_break() {
+        // Two columns fit these windows best; the tie-break must not drag it wider.
+        let score = |c: i32| if c == 2 { 1.0 } else { 0.25 };
+        assert_eq!(best_columns(6, score), 2);
+    }
+
+    #[test]
+    fn best_columns_never_returns_zero() {
+        assert_eq!(best_columns(0, |_| 1.0), 1, "no windows still needs a valid divisor");
+    }
+
     use super::*;
 
     #[test]

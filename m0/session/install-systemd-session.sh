@@ -22,6 +22,20 @@ fi
 CORE_BIN="$HERE/the-core/target/release/the-core"
 [ -x "$CORE_BIN" ] || { echo "the-core release binary missing: $CORE_BIN"; exit 1; }
 
+# ONE installer at a time. Two runs share $PREFIX, and with fixed staging names they
+# also share their scratch and backup trees: the second run's `rm -rf` deletes the tree
+# the first is about to publish, and $PREFIX/the-bar can end up absent entirely — at
+# which point workspace-bar.service restarts with no ExecStart script to run. The lock
+# is released when this shell exits, however it exits.
+mkdir -p "$PREFIX"
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$PREFIX/.install.lock"
+    if ! flock -w 120 9; then
+        echo "another install is running (waited 120s); giving up" >&2
+        exit 1
+    fi
+fi
+
 echo "==> Installing shell payload to $PREFIX"
 mkdir -p "$PREFIX" "$UNIT_DIR" "$DATA_DIR"
 # The units append logs under the state dir; create it at install time too so
@@ -39,14 +53,24 @@ install -m755 "$HERE/session/lib/crash-marker.sh" "$PREFIX/crash-marker.sh"
 # still finds a complete tree.
 for d in the-bar the-wallpaper the-notifications the-launcher the-settings \
          the-grid the-shot the-prompt the-portal the-theme config; do
-    stage="$PREFIX/.$d.new"
-    old="$PREFIX/.$d.old"
+    # Per-process names as well as the lock: the lock covers concurrent runs of THIS
+    # script, and a stale `.the-bar.new` left by a run that was killed mid-copy would
+    # otherwise be adopted as if it were ours.
+    stage="$PREFIX/.$d.new.$$"
+    old="$PREFIX/.$d.old.$$"
     rm -rf "$stage" "$old"
     cp -a "$HERE/$d" "$stage"
     if [ -e "$PREFIX/$d" ]; then
         mv "$PREFIX/$d" "$old"
     fi
-    mv "$stage" "$PREFIX/$d"
+    if ! mv "$stage" "$PREFIX/$d"; then
+        # Publishing failed with the old tree already moved aside: put it back rather
+        # than leave the component with no files at all.
+        echo "install: publishing $d failed; restoring the previous copy" >&2
+        [ -e "$old" ] && mv "$old" "$PREFIX/$d"
+        rm -rf "$stage"
+        exit 1
+    fi
     rm -rf "$old"
 done
 # The systemd path launches components with THESHELL_ROOT at the install prefix.

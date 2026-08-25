@@ -86,7 +86,20 @@ export function spawnOnCore(info, paths = []) {
     // scope so the app lives OUTSIDE the compositor's control-group and a
     // compositor crash+restart can't SIGKILL it (mirrors the-core's launch).
     const launchArgv = appSliceArgv(argv);
-    GLib.spawn_async(null, launchArgv, childEnv(), GLib.SpawnFlags.SEARCH_PATH, null);
+    // Detach the app's stdio from ours (mirrors the-core's launch). Every shell
+    // component writes to the session's single session.log, so an app that inherits
+    // our stdout/stderr logs into it for its whole life — and under app.slice that
+    // outlives the compositor. One chatty app can fill the disk (OBS wrote 5.0 GB of
+    // v4l2 errors there in an evening), and a full disk is a session that won't start.
+    GLib.spawn_async(
+        null,
+        launchArgv,
+        childEnv(),
+        GLib.SpawnFlags.SEARCH_PATH
+            | GLib.SpawnFlags.STDOUT_TO_DEV_NULL
+            | GLib.SpawnFlags.STDERR_TO_DEV_NULL,
+        null
+    );
 }
 
 // Prefix argv with `systemd-run --user --scope --slice=app.slice` when the
@@ -201,7 +214,13 @@ export function scanAppImages(apps) {
                         null,
                         appSliceArgv([path]),
                         childEnv(),
-                        GLib.SpawnFlags.DO_NOT_REAP_CHILD | GLib.SpawnFlags.SEARCH_PATH,
+                        // Detached stdio, same reason as the .desktop path above: an
+                        // AppImage is a user app wrapped in app.slice, so an inherited
+                        // fd on session.log outlives the compositor and grows forever.
+                        GLib.SpawnFlags.DO_NOT_REAP_CHILD
+                            | GLib.SpawnFlags.SEARCH_PATH
+                            | GLib.SpawnFlags.STDOUT_TO_DEV_NULL
+                            | GLib.SpawnFlags.STDERR_TO_DEV_NULL,
                         null
                     );
                     reap(pid); // no zombies in a resident process

@@ -119,6 +119,10 @@ type GbmDrmCompositor =
 
 /// TTY-backend state: the libseat session + one [`DeviceBackend`] per opened DRM GPU.
 /// Stored in [`TheCore::udev`] so the udev/DRM event callbacks can reach it.
+/// A device-open retry waiting for the seat: the devices udev listed, the primary GPU
+/// if one was chosen, and how many attempts the chain had already made.
+type DeferredDeviceOpen = (Vec<(u64, PathBuf)>, Option<PathBuf>, usize);
+
 pub struct UdevData {
     /// libseat handle used to open/close DRM device fds without root. (The session is
     /// kept ALIVE by the inserted `LibSeatSessionNotifier`, not by this handle.)
@@ -136,6 +140,15 @@ pub struct UdevData {
     /// good outputs (observed live: greeter takeover → "no output" session).
     /// Deferred and replayed on `ActivateSession`.
     pub pending_device_changed: Vec<u64>,
+    /// A device-open retry that could not run because the session was inactive, kept so
+    /// [`SessionEvent::ActivateSession`] can start it again.
+    ///
+    /// `arm_scanout_retry` only covers GPUs that already have a `DeviceBackend`, so a
+    /// GPU that failed BEFORE its backend existed — at the libseat open, the DrmDevice,
+    /// GBM, EGL or the renderer — had nothing to re-arm it. Bailing out of the retry
+    /// while VT-switched away therefore dropped the chain for good, and the compositor
+    /// could come back from the switch with no output at all and nothing left trying.
+    pub deferred_device_open: Option<DeferredDeviceOpen>,
 }
 
 /// Per-GPU render stack: the DRM device, its GBM allocator device, a GLES renderer on
@@ -274,6 +287,7 @@ pub fn init_udev(
         backends: HashMap::new(),
         libinput: libinput_handle,
         pending_device_changed: Vec::new(),
+        deferred_device_open: None,
     });
     for (device_id, path) in initial.clone() {
         device_added(&mut data.state, device_id, path, &primary_gpu_path);
@@ -812,6 +826,12 @@ fn arm_device_open_retry(
         .as_ref()
         .is_some_and(|udev| !udev.session.is_active())
     {
+        // Park it rather than drop it. Nothing can be opened for scanout until the seat
+        // comes back, and there is no other path that would re-arm this particular
+        // chain (see `deferred_device_open`).
+        if let Some(udev) = state.udev.as_mut() {
+            udev.deferred_device_open = Some((devices, primary_gpu, attempt));
+        }
         return;
     }
     let Some(delay) = SCANOUT_RETRY_BACKOFF.get(attempt).copied() else {
@@ -2044,6 +2064,15 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
                     arm_scanout_retry(state, node.dev_id(), node, 0);
                 }
             }
+            // A GPU that never got as far as a DeviceBackend is not in `nodes`, so the
+            // loop above cannot reach it. Restart the chain that parked itself when the
+            // session went away, from the attempt it had reached — not from zero, or a
+            // GPU that is genuinely broken would retry forever across VT switches.
+            if let Some((devices, primary_gpu, attempt)) =
+                state.udev.as_mut().and_then(|u| u.deferred_device_open.take())
+            {
+                arm_device_open_retry(state, devices, primary_gpu, attempt);
+            }
             // Borrow released — repaint (a full modeset, since reset_state set reset_pending).
             render(state);
         }
@@ -2645,6 +2674,15 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     let Some(udev) = state.udev.as_mut() else {
         return;
     };
+    // A parked device-open retry must not outlive the device it was waiting for: the
+    // GPU is gone, so retrying its open on the next VT switch would only fail again,
+    // and its entry would keep a path alive that no longer names anything.
+    if let Some((devices, _, _)) = udev.deferred_device_open.as_mut() {
+        devices.retain(|(id, _)| *id != device_id);
+        if devices.is_empty() {
+            udev.deferred_device_open = None;
+        }
+    }
     if let Some(backend) = udev.backends.remove(&node) {
         loop_handle.remove(backend.drm_token);
         // Don't leave a retry armed against a GPU that is gone.
