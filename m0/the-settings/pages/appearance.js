@@ -17,6 +17,113 @@ const THEME_TARGET =
     GLib.getenv('THESHELL_THEME') ||
     GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'theme.css']);
 
+/**
+ * The accent palette, shared with the first-run wizard.
+ *
+ * Shared data rather than a list per app: the colours offered during setup and the
+ * colours offered here have to be the same set, and two hand-kept arrays had already
+ * drifted to six entries against nine. config/ is where the shell already keeps data
+ * both apps read, presets included.
+ */
+const ACCENT_FALLBACK = [
+    ['#3584e4', 'Blue'], ['#9141ac', 'Purple'], ['#3a944a', 'Green'], ['#ed5b00', 'Orange'],
+];
+function loadAccents() {
+    try {
+        const raw = readFile(GLib.build_filenamev([ROOT, 'config', 'palette.json']));
+        const data = raw ? JSON.parse(raw) : null;
+        const list = data && Array.isArray(data.accents) ? data.accents : [];
+        const clean = list
+            .filter((a) => a && typeof a.hex === 'string' && /^#[0-9a-fA-F]{6}$/.test(a.hex))
+            .map((a) => [a.hex, typeof a.name === 'string' && a.name ? a.name : a.hex]);
+        if (clean.length) return clean;
+    } catch (e) {
+        // Unreadable or not JSON. Fall through to the built-in list rather than
+        // leaving the page with no colours at all.
+    }
+    return ACCENT_FALLBACK;
+}
+
+/**
+ * A texture of exactly `w` x `h`, cropped from the centre of `path`.
+ *
+ * Scaling alone is not enough. A Gtk.Picture reports its paintable's size as its
+ * NATURAL size, so an image-shaped texture makes an image-shaped request however the
+ * cell around it is configured, and a flow box sizing cells from that put one square
+ * thumbnail on a row of its own. Cropping to the cell's shape makes the natural size
+ * the shape we actually want — and it is the same centre crop the wallpaper daemon
+ * makes when it puts the picture on the screen, so the thumbnail shows the part of the
+ * image that will really be visible.
+ */
+function croppedTexture(path, w, h) {
+    // Decode INSIDE twice the target box. Bounded work whatever the source is, and
+    // still more pixels than the thumbnail needs, so nothing visible is lost.
+    const src = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, w * 2, h * 2, true);
+    const sw = Math.max(1, src.get_width());
+    const sh = Math.max(1, src.get_height());
+    // Scale to COVER, compositing straight into a w x h destination so the intermediate
+    // can never be bigger than what we draw. Scaling to cover FIRST and cropping after
+    // is the obvious order and the wrong one: covering a 444x250 box with a 10000x10
+    // panorama means a 250000px-wide pixbuf on the way to a thumbnail.
+    const scale = Math.max(w / sw, h / sh);
+    const dest = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, true, 8, w, h);
+    dest.fill(0x00000000);
+    src.composite(dest, 0, 0, w, h,
+                  (w - sw * scale) / 2, (h - sh * scale) / 2,   // centre the overflow
+                  scale, scale, GdkPixbuf.InterpType.BILINEAR, 255);
+    return Gdk.Texture.new_for_pixbuf(dest);
+}
+
+/**
+ * The shape of the screen, as a width/height ratio.
+ *
+ * Wallpaper thumbnails and the preview are drawn at this ratio so they are small
+ * pictures of the desktop. Showing the same image as a square in one place and a
+ * sliver in another is showing two different crops and calling both the wallpaper.
+ *
+ * "The screen" means the one this window is on. That cannot be known until the window
+ * is mapped, so the page is built against the largest monitor — the desk's main screen,
+ * near enough — and re-shaped on map. Taking monitor zero instead looked right until it
+ * met a three-monitor desk with a portrait panel first in the list, and shaped every
+ * thumbnail 9:16.
+ */
+const DEFAULT_ASPECT = 16 / 9;
+function monitorList() {
+    try {
+        const display = Gdk.Display.get_default();
+        const monitors = display ? display.get_monitors() : null;
+        const n = monitors ? monitors.get_n_items() : 0;
+        const out = [];
+        for (let i = 0; i < n; i++) {
+            const geo = monitors.get_item(i).get_geometry();
+            if (geo && geo.width > 0 && geo.height > 0) out.push(geo);
+        }
+        return out;
+    } catch (e) {
+        return [];   // no display, or a backend without monitor geometry
+    }
+}
+function screenAspect() {
+    let best = null;
+    for (const geo of monitorList()) {
+        if (!best || geo.width * geo.height > best.width * best.height) best = geo;
+    }
+    return best ? best.width / best.height : DEFAULT_ASPECT;
+}
+/** The ratio of the monitor `widget` is displayed on, or null while it is on none. */
+function aspectUnder(widget) {
+    try {
+        const root = widget ? widget.get_root() : null;
+        const surface = root ? root.get_surface() : null;
+        const display = Gdk.Display.get_default();
+        if (!surface || !display) return null;
+        const geo = display.get_monitor_at_surface(surface)?.get_geometry();
+        return geo && geo.width > 0 && geo.height > 0 ? geo.width / geo.height : null;
+    } catch (e) {
+        return null;
+    }
+}
+
 // Shipped themes + swatch colors for the preview cards (bg, accent, text).
 const THEMES = [
     { id: 'stock', name: 'Stock', desc: 'The default look', file: null, sw: ['#241f31', '#3584e4', '#ffffff'] },
@@ -25,7 +132,6 @@ const THEMES = [
     { id: 'mono', name: 'Mono', desc: 'Flat near-black', file: 'config/themes/mono.css', sw: ['#101014', '#e0e0e0', '#ffffff'] },
     { id: 'example', name: 'Starter', desc: 'Documented base to edit', file: 'config/theme.example.css', sw: ['#1e1e26', '#7aa2f7', '#e6e6f0'] },
 ];
-
 const themeSource = (t) => (t.file ? readFile(GLib.build_filenamev([ROOT, t.file])) : '');
 
 function currentThemeId() {
@@ -179,11 +285,7 @@ function build(ctx) {
     // Stored as `shell.accent` in config.json; the bar consumes it live (active
     // dot, running-app underline, notification badge). Portal-served accent for
     // third-party apps is tracked as follow-up work.
-    const ACCENTS = [
-        ['#3584e4', 'Blue'], ['#2190a4', 'Teal'], ['#3a944a', 'Green'],
-        ['#c88800', 'Yellow'], ['#ed5b00', 'Orange'], ['#e62d42', 'Red'],
-        ['#d56199', 'Pink'], ['#9141ac', 'Purple'], ['#6f8396', 'Slate'],
-    ];
+    const ACCENTS = loadAccents();
     const shellCfg = () => {
         const c = readConfig();
         const s = c && typeof c === 'object' ? c.shell : null;
@@ -230,25 +332,57 @@ function build(ctx) {
         return w && typeof w === 'object' ? w : {};
     };
     const patchWp = (patch) => {
-        const ok = writeConfigPatch({ wallpaper: { ...wp(), ...patch } });
+        // Any change made HERE is the user's own choice, so clear the marker that says
+        // the current wallpaper was supplied by a profile. Applying a shell profile
+        // consults it: a profile may replace a wallpaper it (or a preset) put there,
+        // and must never replace one the user picked. This is the single funnel for
+        // every wallpaper edit in Settings, so clearing it here covers all of them.
+        const next = { ...wp(), ...patch };
+        delete next.from_profile;
+        const ok = writeConfigPatch({ wallpaper: next });
         if (!ok) ctx.oops('Writing config.json failed. Check permissions and disk space.');
         syncPreview();
         return ok;
     };
 
+    // The preview is a small picture of the desktop, so it is drawn in the shape of
+    // the screen and nothing else. It used to be a full-width strip 160px tall, which
+    // meant its proportions came from how wide the window happened to be: 16:9 at one
+    // size, a letterbox slit at another, and every one of those is a different crop of
+    // the same image. Centred at a fixed height, the shape is the screen's, always.
+    // Mutable: corrected on map, once there is a screen to be the shape of.
+    let ASPECT = screenAspect();
+    /** [frame, width, picture, path] for every cell that must stay screen-shaped. */
+    const aspectCells = [];
+    const PREVIEW_H = 190;
+    let PREVIEW_W = Math.round(PREVIEW_H * ASPECT);
     const preview = new Gtk.Picture({ content_fit: Gtk.ContentFit.COVER });
-    preview.set_size_request(-1, 160);
     preview.add_css_class('theme-swatch');
+    // The frame is what holds the shape. A centred Picture with a size request does
+    // not: a size request is a minimum, and the picture's natural size comes from the
+    // texture, so a square wallpaper produced a square preview. obey_child:false makes
+    // the frame allocate its child at OUR ratio and centre it, whatever the image is.
+    const previewFrame = new Gtk.AspectFrame({ ratio: ASPECT, obey_child: false, child: preview });
+    previewFrame.set_size_request(-1, PREVIEW_H);
     const previewNote = dim('');
     const syncPreview = () => {
         const c = wp();
         const img = typeof c.default === 'string' ? c.default : (c.default?.dark || c.default?.light || null);
         if (c.source !== 'folder' && img && GLib.file_test(img, GLib.FileTest.EXISTS)) {
-            preview.set_filename(img);
-            preview.set_visible(true);
+            // Decoded at preview size, not full size. set_filename() decoded the whole
+            // 4K photograph on every wallpaper change, and its natural size then fought
+            // the layout for how big the preview should be.
+            try {
+                // 3x the nominal box: the frame fills the card, so the preview is
+                // drawn well above its minimum height on any normal window.
+                preview.set_paintable(croppedTexture(img, PREVIEW_W * 3, PREVIEW_H * 3));
+            } catch (e) {
+                preview.set_filename(img);   // odd format the pixbuf loader refused
+            }
+            previewFrame.set_visible(true);
             previewNote.set_label(`Image: ${img}`);
         } else if (c.source === 'folder') {
-            preview.set_visible(false);
+            previewFrame.set_visible(false);
             const f = typeof c.folder === 'string' ? c.folder : (c.folder?.light || c.folder?.dark || '—');
             // Rotation lives INSIDE the folder object (the-wallpaper's contract).
             const rotation = (typeof c.folder === 'object' && c.folder?.rotation) || 'slideshow';
@@ -258,7 +392,7 @@ function build(ctx) {
             // configured image, incl. per-output) keeps the daemon in image
             // mode even when the global file is missing; only a truly unset
             // config falls back to the FOLDER rotation ("no wallpaper" lied).
-            preview.set_visible(false);
+            previewFrame.set_visible(false);
             const outputs = c.outputs && typeof c.outputs === 'object' ? c.outputs : {};
             const anyImage = !!img || Object.keys(outputs).length > 0;
             if (c.source === 'image' || anyImage) {
@@ -306,7 +440,7 @@ function build(ctx) {
     while (c0) { const n = c0.get_next_sibling(); card.remove(c0); c0 = n; }
     const pv = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 8 });
     pv.add_css_class('settings-row');
-    pv.append(preview);
+    pv.append(previewFrame);
     pv.append(previewNote);
     pv.append(btns);
     card.append(pv);
@@ -376,6 +510,7 @@ function build(ctx) {
             : { ...prev, dark: path };
         patchWp({ source: 'image', default: next });
     };
+    const THUMB_W = 148;
     const wallFlow = new Gtk.FlowBox({
         selection_mode: Gtk.SelectionMode.NONE,
         max_children_per_line: 6,
@@ -398,16 +533,34 @@ function build(ctx) {
                 try {
                     // Aspect-preserving decode; the COVER picture crops it into the
                     // 16:9 cell (preserve=false squished every non-16:9 image).
-                    const pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(p, 288, -1, true);
-                    const pic = new Gtk.Picture({ content_fit: Gtk.ContentFit.COVER, width_request: 144, height_request: 81 });
-                    pic.set_paintable(Gdk.Texture.new_for_pixbuf(pb));
+                    const pic = new Gtk.Picture({ content_fit: Gtk.ContentFit.COVER });
+                    // 3x, not 2x: a cell is allocated the row width divided by however
+                    // many fit, which on a wide window is comfortably more than THUMB_W,
+                    // and a 2x texture was already being upscaled.
+                    pic.set_paintable(
+                        croppedTexture(p, THUMB_W * 3, Math.round((THUMB_W * 3) / ASPECT)));
+                    // An AspectFrame, not a size request. A size request is only a
+                    // MINIMUM, so the flow box was free to hand a cell any width it
+                    // liked while the height stayed put — which is how a 16:9 wallpaper
+                    // came out square in a narrow window and a sliver in a wide one.
+                    // obey_child:false makes the frame allocate its CHILD at this ratio
+                    // and centre it there. The frame itself still takes whatever shape
+                    // the flow box hands it; the picture inside is the part that is
+                    // guaranteed, and the picture is what you see.
+                    const cell = new Gtk.AspectFrame({ ratio: ASPECT, obey_child: false, child: pic });
+                    cell.set_size_request(THUMB_W, Math.round(THUMB_W / ASPECT));
+                    aspectCells.push([cell, THUMB_W, pic, p]);
                     const btn = new Gtk.Button({ tooltip_text: p });
                     btn.add_css_class('flat');
                     btn.add_css_class('wp-thumb');
-                    btn.set_child(pic);
+                    btn.set_child(cell);
                     btn.connect('clicked', () => applyWall(p));
                     wallFlow.append(btn);
-                } catch (e) { /* undecodable — skip */ }
+                } catch (e) {
+                    // Say so. This catch is how a decode bug that hits EVERY wallpaper
+                    // looks like "no wallpapers installed" instead of a stack trace.
+                    printerr(`the-settings: could not read ${p}: ${e}`);
+                }
             }
             if (!pending.length) stepId = 0;
             return pending.length ? GLib.SOURCE_CONTINUE : GLib.SOURCE_REMOVE;
@@ -461,6 +614,34 @@ function build(ctx) {
     box.append(group('Desktop', [iconsR, stacksR]));
 
     box.append(dim('Per-monitor and per-workspace wallpapers are supported in config.json (see CONFIG.md); UI for them is planned.'));
+
+    // Which screen this window is on is only knowable once it is on one, so the
+    // screen-shaped things are built against the largest monitor and corrected here.
+    // Re-run on every map, not just the first: opening this page again after dragging
+    // the window to a differently shaped monitor picks up the new shape.
+    widget.connect('map', () => {
+        const r = aspectUnder(widget);
+        if (!r || Math.abs(r - ASPECT) < 0.001) return;
+        ASPECT = r;
+        PREVIEW_W = Math.round(PREVIEW_H * ASPECT);
+        previewFrame.set_ratio(ASPECT);
+        // Re-decode: the texture was cropped to the old shape, and leaving it would
+        // show a crop of a crop.
+        syncPreview();
+        for (const [cell, w, pic, path] of aspectCells) {
+            cell.set_ratio(ASPECT);
+            cell.set_size_request(w, Math.round(w / ASPECT));
+            // Re-cropped, not just re-framed: the texture was cut to the shape we
+            // guessed before the window had a screen, and showing it in a differently
+            // shaped frame would be a crop of a crop.
+            try {
+                pic.set_paintable(croppedTexture(path, w * 3, Math.round((w * 3) / ASPECT)));
+            } catch (e) {
+                printerr(`the-settings: could not re-read ${path}: ${e}`);
+            }
+        }
+    });
+
     return widget;
 }
 

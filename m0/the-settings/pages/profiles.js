@@ -132,20 +132,66 @@ function applyProfile(profile) {
     }
     // Whole-document REPLACE, not a merge: a top-level key the profile doesn't
     // carry must not survive from the current config (e.g. a wallpaper set
-    // after the snapshot was taken) — EXCEPT the personal keys, which are
-    // carried across so switching arrangement doesn't reset the user's pointer
-    // and keyboard tuning. A profile that still carries one (saved by an older
-    // build, or hand-written) is ignored on that key for the same reason.
+    // after the snapshot was taken) — EXCEPT what belongs to the USER rather than to the
+    // arrangement. Two things do.
     //
-    // The carry-over reads `current` INSIDE replaceConfig's race guard. Reading
-    // it out here would mean a `setInputOption` from the Mouse page — in this
-    // same window — could land in between and be discarded by the very code
-    // trying to preserve it.
+    // The personal keys (pointer speed and friends) travel with the person, so switching
+    // arrangement does not reset them.
+    //
+    // And a wallpaper the user chose is theirs. The image lives in `default` / `outputs`
+    // / `workspaces` (Settings writes those and deliberately leaves `source` unset — see
+    // the-wallpaper's resolveSource). The shipped presets carry `wallpaper: {mode, theme}`
+    // and nothing else, because a preset is a LAYOUT with no picture to offer, so a
+    // wholesale replace simply deleted the user's wallpaper and resolveSource fell back to
+    // the folder slideshow. Reported as "changing shell profiles resets my wallpaper".
+    //
+    // Presets are expected to ship their own wallpapers later, so "keep it when the profile
+    // has none" would only postpone the problem: the day a preset carries an image it would
+    // start overwriting deliberate choices again. The rule is OWNERSHIP, not absence.
+    // `from_profile` marks a wallpaper this code installed; Settings clears it on any user
+    // edit (appearance.js patchWp). So:
+    //   - user-owned image (present, unmarked) -> ALWAYS kept, even against a profile that
+    //     ships one;
+    //   - profile-owned or absent             -> the profile's wallpaper applies, and is
+    //     stamped so the next profile may replace it in turn.
+    // `source` travels with the image keys: alone it selects between images that would no
+    // longer exist. `mode` and `theme` still come from the profile — those are how the
+    // picture is shown, not which picture it is.
+    //
+    // Both reads happen INSIDE replaceConfig's race guard. Reading them out here would mean
+    // a `setInputOption` from the Mouse page — in this same window — could land in between
+    // and be discarded by the very code trying to preserve it.
     if (!replaceConfig((current) => {
         const applied = { ...cfg };
         for (const key of PERSONAL_KEYS) {
             delete applied[key];
             if (current[key] !== undefined) applied[key] = current[key];
+        }
+        const incoming = applied.wallpaper;
+        if (incoming && typeof incoming === 'object' && !Array.isArray(incoming)) {
+            // Cloned: `applied` is a shallow copy, so mutating this in place would edit
+            // the caller's profile object too.
+            const wp = { ...incoming };
+            applied.wallpaper = wp;
+            const IMAGE_KEYS = ['default', 'outputs', 'workspaces', 'source'];
+            const hasImage = (w) =>
+                !!w && IMAGE_KEYS.some((k) => k !== 'source' && w[k] !== undefined);
+            const currentWp = current.wallpaper;
+            const userOwns =
+                currentWp &&
+                typeof currentWp === 'object' &&
+                !Array.isArray(currentWp) &&
+                hasImage(currentWp) &&
+                currentWp.from_profile === undefined;
+            if (userOwns) {
+                for (const k of IMAGE_KEYS) {
+                    delete wp[k];
+                    if (currentWp[k] !== undefined) wp[k] = currentWp[k];
+                }
+                delete wp.from_profile;
+            } else if (hasImage(wp)) {
+                wp.from_profile = profile.name ?? true;
+            }
         }
         return applied;
     })) {
@@ -159,7 +205,7 @@ function applyProfile(profile) {
 
 function build(ctx) {
     const { widget, box } = page('Shell Profiles',
-        'A profile is your whole arrangement: every bar, its widgets and their settings, the wallpaper, and the theme. Applying one reshapes the desktop live.');
+        'A profile is your whole arrangement: every bar, its widgets and their settings, the wallpaper, and the theme. Applying one reshapes the desktop live \u2014 except a wallpaper you chose yourself, which is always kept.');
 
     const saveBox = new Gtk.Box({ spacing: 8 });
     const nameEntry = new Gtk.Entry({ placeholder_text: 'Profile name (e.g. "Work", "Streaming")', hexpand: true });
@@ -178,7 +224,7 @@ function build(ctx) {
             apply.connect('clicked', () => {
                 const dialog = new Gtk.AlertDialog({
                     message: `Switch to the "${p.name}" workspace?`,
-                    detail: 'This replaces your current bars, wallpaper, and theme. Save them as a profile first if you want them back.',
+                    detail: 'This replaces your current bars and theme. A wallpaper you chose yourself is kept. Save your current setup as a profile first if you want it back.',
                     buttons: ['Cancel', 'Apply'],
                     cancel_button: 0,
                     default_button: 1,
@@ -221,7 +267,7 @@ function build(ctx) {
             apply.connect('clicked', () => {
                 const dialog = new Gtk.AlertDialog({
                     message: `Apply "${p.name}"?`,
-                    detail: 'Your current bars, wallpaper, and theme are replaced (save them as a profile first if you want them back).',
+                    detail: 'Your current bars and theme are replaced; a wallpaper you chose yourself is kept (save your current setup as a profile first if you want it back).',
                     buttons: ['Cancel', 'Apply'],
                     cancel_button: 0,
                     default_button: 1,

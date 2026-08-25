@@ -148,6 +148,8 @@ function buildPanel(ctx) {
     box.append(content);
 
     // --- identify badges: a numbered square on every live monitor ------------
+    // Assigned at the end of build(); the identify helpers close over it.
+    let root = null;
     let identifyWins = [];
     let identifyTimer = 0;
     // Whether badges BELONG on screen, as distinct from whether they are on screen
@@ -172,11 +174,21 @@ function buildPanel(ctx) {
             const idx = working.findIndex((o) => o.name === conn);
             if (idx < 0) continue;
             const w = new Gtk.Window();
+            // Marks the window itself transparent in style.css: with no layer-shell
+            // anchors the surface is content-sized and centred on the monitor, but a
+            // Gtk.Window still paints its own background behind the badge, which would
+            // show as a pale rectangle around it.
+            w.add_css_class('identify-window');
             LayerShell.init_for_window(w);
             LayerShell.set_namespace(w, 'theshell-identify');
             LayerShell.set_layer(w, LayerShell.Layer.OVERLAY);
             LayerShell.set_monitor(w, mon);
-            const badge = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
+            const badge = new Gtk.Box({
+                orientation: Gtk.Orientation.VERTICAL,
+                spacing: 2,
+                halign: Gtk.Align.CENTER,
+                valign: Gtk.Align.CENTER,
+            });
             badge.add_css_class('identify-badge');
             const num = new Gtk.Label({ label: `${idx + 1}` });
             num.add_css_class('identify-number');
@@ -193,8 +205,17 @@ function buildPanel(ctx) {
     // Badges stay up for as long as the Displays page is open (the user asked to
     // see which screen is which WHILE arranging them, not for a 2.5s flash).
     // Re-shown whenever the state reloads so a hotplug/enable keeps them right.
+    // Only while the Displays page is ACTUALLY on screen. The badges are separate
+    // OVERLAY layer surfaces, so nothing about switching stack pages hides them on its
+    // own: once built, the page kept them up for the entire life of the settings app,
+    // and the user saw numbered badges floating over every screen while reading, say,
+    // the Keyboard page (user report). `mapped` is the honest signal — Gtk.Stack unmaps
+    // the children that are not the visible child, so this covers page switches, the
+    // window being minimised, and the window closing, without the page needing to know
+    // anything about the stack that hosts it.
+    const pageOnScreen = () => !destroyed && root !== null && root.get_mapped();
     const refreshIdentify = () => {
-        if (!canIdentify || destroyed) return;
+        if (!canIdentify || !pageOnScreen()) return;
         showIdentify();
     };
 
@@ -672,6 +693,10 @@ function buildPanel(ctx) {
     const scroller = new Gtk.ScrolledWindow({ hexpand: true, vexpand: true });
     scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC);
     scroller.set_child(box);
+    root = scroller;
+    // Badges follow the page on and off screen.
+    scroller.connect('map', () => refreshIdentify());
+    scroller.connect('unmap', () => hideIdentify());
     // Page teardown: stop the countdown and detach the hotplug handler so no
     // callback touches disposed widgets.
     // The settings stack keeps every page MOUNTED and just swaps which is visible, so

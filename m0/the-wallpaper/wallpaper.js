@@ -18,6 +18,8 @@ import Graphene from 'gi://Graphene';
 import { installUserTheme } from '../the-theme/theme.js';
 
 let _themeMonitor = null; // keeps the theme file watch alive
+let _colorScheme = null; // GSettings handle for the system light/dark preference
+let _lastTheme = null; // the light/dark choice the current surfaces were built with
 import LayerShell from 'gi://Gtk4LayerShell';
 import cairo from 'cairo';
 import system from 'system';
@@ -130,9 +132,102 @@ const CONTENT_FIT = {
     center: Gtk.ContentFit.SCALE_DOWN,
 };
 
+/**
+ * Decode `path` at the size this SCREEN needs, rather than at the size the file
+ * happens to be.
+ *
+ * A wallpaper is loaded once per monitor, and `Gtk.Picture.set_filename` decodes the
+ * whole file every time. A 5120x3200 photograph is 6.5MB on disk and 62MB decoded, so
+ * three monitors cost ~190MB of pixels plus a GPU copy each — to draw at most 2560x1440
+ * of it. Measured on a live session: 346MB resident for one wallpaper.
+ *
+ * The three screens COMBINED are 7.8 megapixels against the file's 16.4, which is why
+ * the fix is not "share one copy between them" but "never hold the full-size copy at
+ * all". Each screen decodes what it will actually draw: ~30MB for all three.
+ *
+ * `target` is the monitor size in device pixels. Returns a Gdk.Texture, or null.
+ */
+/**
+ * Decoded wallpapers, keyed by image + mode + SHAPE.
+ *
+ * Two screens of the same aspect want the same crop of the same picture at different
+ * sizes, so one texture at the larger size serves both — a 2560x1440 texture drawn on
+ * a 1920x1080 screen is just a downscale. On this desk that is 7.9MB saved, a third of
+ * what the wallpaper holds.
+ *
+ * Sharing a single master across DIFFERENT aspects does not pay: a portrait screen's
+ * cover crop uses the full height of the source and a landscape one uses the full
+ * width, so between them they need the whole image — 22.5MB for a master that keeps
+ * everyone sharp, against 22.0MB for one texture per aspect. Same memory, much more
+ * machinery, and no plain Gtk.Picture.
+ *
+ * Cleared on every rebuild, so it never outlives the config that produced it.
+ */
+let _textures = new Map();
+function clearTextureCache() {
+    _textures = new Map();
+}
+
+function decodeForScreen(path, mode, target) {
+    if (!target || !(target.w > 0) || !(target.h > 0)) return null;
+    const { w, h } = target;
+    // Rounded, because 1920/1080 and 2560/1440 are the same shape but not the same
+    // float. Four places is finer than any real monitor's aspect and coarse enough
+    // that arithmetic noise does not split a shape in two.
+    const key = `${path}|${mode}|${(w / h).toFixed(4)}`;
+    const hit = _textures.get(key);
+    // A cached texture is reusable when it is at least as big as this screen needs;
+    // anything smaller would be upscaled, so decode again and let the bigger one serve
+    // both. Only for modes where the texture IS the screen's shape.
+    const shareable = mode === 'cover' || mode === 'fill';
+    if (shareable && hit && hit.get_width() >= w && hit.get_height() >= h) return hit;
+    try {
+        const info = GdkPixbuf.Pixbuf.get_file_info(path);
+        const iw = info ? info[1] : 0;
+        const ih = info ? info[2] : 0;
+        let pb;
+        if (mode === 'fill') {
+            // Stretched to the screen: the screen's pixels are exactly what is drawn.
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, w, h, false);
+        } else if (mode === 'center') {
+            // Natural size, only ever scaled DOWN. An image already smaller than the
+            // screen must not be blown up to fill it.
+            pb = iw > 0 && ih > 0 && iw <= w && ih <= h
+                ? GdkPixbuf.Pixbuf.new_from_file(path)
+                : GdkPixbuf.Pixbuf.new_from_file_at_scale(path, w, h, true);
+        } else if (mode === 'contain') {
+            // Letterboxed: the whole image inside the screen box.
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, w, h, true);
+        } else {
+            // cover: scale so the image covers the screen, constraining whichever edge
+            // would otherwise fall short, then centre-crop to exactly the screen. The
+            // crop is what the compositor would have shown anyway.
+            pb = iw > 0 && ih > 0 && iw / ih > w / h
+                ? GdkPixbuf.Pixbuf.new_from_file_at_scale(path, -1, h, true)
+                : GdkPixbuf.Pixbuf.new_from_file_at_scale(path, w, -1, true);
+            const cw = Math.min(w, pb.get_width());
+            const ch = Math.min(h, pb.get_height());
+            // A METHOD on the pixbuf, not a static: gdk_pixbuf_new_subpixbuf takes the
+            // source as its first argument.
+            pb = pb.new_subpixbuf(
+                Math.floor((pb.get_width() - cw) / 2),
+                Math.floor((pb.get_height() - ch) / 2),
+                cw,
+                ch
+            );
+        }
+        const texture = Gdk.Texture.new_for_pixbuf(pb);
+        if (shareable) _textures.set(key, texture);
+        return texture;
+    } catch (e) {
+        logError(e, `the-wallpaper: could not decode ${path} for ${w}x${h}`);
+        return null;
+    }
+}
+
 // The image widget for a mode: a tiled DrawingArea, or a Gtk.Picture. Returns null if the
 // image can't be loaded (caller falls back to the solid color).
-function makeImageWidget(path, mode) {
+function makeImageWidget(path, mode, target) {
     if (mode === 'tile') {
         let pixbuf;
         try {
@@ -154,7 +249,11 @@ function makeImageWidget(path, mode) {
         return area;
     }
     const picture = new Gtk.Picture({ content_fit: CONTENT_FIT[mode] || Gtk.ContentFit.COVER, can_shrink: true });
-    picture.set_filename(path);
+    // Decoded at the screen's size when we know it. set_filename is the fallback for
+    // callers with no monitor in hand; it decodes the file at its full size.
+    const texture = decodeForScreen(path, mode, target);
+    if (texture) picture.set_paintable(texture);
+    else picture.set_filename(path);
     return picture;
 }
 
@@ -253,10 +352,10 @@ function listImages(dir) {
 
 // The first image (scanning forward from `start`) that actually decodes, as { widget, idx },
 // or null if none in the folder decode. Skips corrupt files instead of blanking the output.
-function firstDecodable(images, start, mode) {
+function firstDecodable(images, start, mode, target) {
     for (let n = 0; n < images.length; n++) {
         const i = (start + n) % images.length;
-        const widget = makeImageWidget(images[i], mode);
+        const widget = makeImageWidget(images[i], mode, target);
         if (widget) return { widget, idx: i };
     }
     return null;
@@ -266,8 +365,8 @@ function firstDecodable(images, start, mode) {
 // `interval`s. Keeps at most two Stack children (the visible one + the incoming one); each
 // tick removes the already-faded pages, adds the next, and crossfades to it. Returns null if
 // no image in the folder decodes.
-function makeSlideshow(images, mode, interval, fade) {
-    const start = firstDecodable(images, Math.floor(Math.random() * images.length), mode);
+function makeSlideshow(images, mode, interval, fade, target) {
+    const start = firstDecodable(images, Math.floor(Math.random() * images.length), mode, target);
     if (!start) return null;
     const stack = new Gtk.Stack({ hexpand: true, vexpand: true });
     if (fade) {
@@ -283,7 +382,7 @@ function makeSlideshow(images, mode, interval, fade) {
     // stack forever (a leak that also pins the textures).
     stack._slideTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, interval, () => {
         idx = (idx + 1) % images.length;
-        const next = makeImageWidget(images[idx], mode);
+        const next = makeImageWidget(images[idx], mode, target);
         if (!next) return GLib.SOURCE_CONTINUE; // skip an undecodable image, try the next tick
         const visible = stack.get_visible_child();
         // Drop every non-visible (already fully faded-out) child before adding the next;
@@ -317,14 +416,14 @@ function contentKey(wp, theme, connector, ws) {
 // The content widget for an output on workspace `ws`: a PER-WORKSPACE image override if
 // set, else the global folder slideshow/random/static or single image. Returns null when
 // nothing is available (caller shows the solid color).
-function makeContent(wp, theme, mode, connector, ws) {
+function makeContent(wp, theme, mode, connector, ws, target) {
     // A per-workspace image override wins over the global source — it's always a single
     // static image for that workspace. A missing file falls through to the global source
     // rather than blanking the output.
     const wsPath = imageForWorkspace(wp, connector, theme, ws);
     if (wsPath) {
         if (GLib.file_test(wsPath, GLib.FileTest.EXISTS)) {
-            return makeImageWidget(wsPath, mode);
+            return makeImageWidget(wsPath, mode, target);
         }
         log(`the-wallpaper: workspace ${ws} image not found for '${connector}': ${wsPath}`);
     }
@@ -339,12 +438,12 @@ function makeContent(wp, theme, mode, connector, ws) {
         }
         const rotation = resolveRotation(wp);
         if (rotation === 'slideshow' && images.length > 1) {
-            return makeSlideshow(images, mode, resolveInterval(wp), resolveFade(wp));
+            return makeSlideshow(images, mode, resolveInterval(wp), resolveFade(wp), target);
         }
         // random → a random start; static / single image → the first. Both scan forward for
         // the first that decodes, so one corrupt file doesn't blank the output.
         const start = rotation === 'random' ? Math.floor(Math.random() * images.length) : 0;
-        const pick = firstDecodable(images, start, mode);
+        const pick = firstDecodable(images, start, mode, target);
         return pick ? pick.widget : null;
     }
     const path = imageFor(wp, connector, theme);
@@ -352,7 +451,7 @@ function makeContent(wp, theme, mode, connector, ws) {
         log(`the-wallpaper: image not found for '${connector}': ${path}`);
         return null;
     }
-    return path ? makeImageWidget(path, mode) : null;
+    return path ? makeImageWidget(path, mode, target) : null;
 }
 
 // A subtle solid background when no image is set, so the desktop isn't bare.
@@ -395,7 +494,7 @@ let activeWs = 0;
 
 app.connect('activate', () => {
     if (!LayerShell.is_supported()) {
-        printerr('the-wallpaper: FATAL — compositor does not support wlr-layer-shell');
+        printerr('the-wallpaper: FATAL. The compositor does not support wlr-layer-shell.');
         system.exit(1);
     }
     installFallbackCss();
@@ -409,6 +508,28 @@ app.connect('activate', () => {
     if (_mons) {
         _mons.connect('items-changed', () => scheduleRebuild('monitor set changed'));
     }
+    // Follow the system light/dark preference. `theme: "auto"` resolves the colour
+    // scheme ONCE, when a surface is built, and nothing was listening for it to change
+    // — so with a light and a dark image configured, switching the system between them
+    // did nothing until some unrelated event happened to force a rebuild. (The theme
+    // monitor above watches the CSS theme FILE, which is a different thing.)
+    try {
+        const src = Gio.SettingsSchemaSource.get_default();
+        if (src && src.lookup('org.gnome.desktop.interface', true)) {
+            _colorScheme = Gio.Settings.new('org.gnome.desktop.interface');
+            _colorScheme.connect('changed::color-scheme', () => {
+                // Only when the choice is actually ours to make. An explicit
+                // theme: "light" / "dark" is the user overriding the system, and
+                // following the system anyway would ignore what they asked for.
+                if (resolveTheme(loadWallpaper()) !== _lastTheme) {
+                    scheduleRebuild('system colour scheme changed');
+                }
+            });
+        }
+    } catch (e) {
+        // No schema (a non-GNOME box): there is no preference to follow.
+    }
+
     let wpSig = JSON.stringify(loadWallpaper());
     watchConfig(() => {
         const sig = JSON.stringify(loadWallpaper());
@@ -443,6 +564,8 @@ app.connect('activate', () => {
 // Restart=always would trip the start-limit when the user click-browses
 // wallpapers. Reloading in place has no such cliff, and no black flash.
 function rebuildAll() {
+    // The old textures belong to the old config; a new one may point somewhere else.
+    clearTextureCache();
     closeDesktopPopovers(); // an open popover must not ride through the unparent
     for (const w of _windows.splice(0)) {
         try {
@@ -495,11 +618,25 @@ function buildAll() {
             }
         }
     }
-    for (let i = 0; i < count; i++) {
+    // BIGGEST FIRST, so screens of the same shape share a texture instead of each
+    // decoding their own. The cache reuses a texture that is at least as large as the
+    // screen asking, so whichever of a pair is decoded first decides: reach the 2560
+    // one first and the 1920 one reuses it; the other way round and both are held.
+    // Only the decode order changes — every monitor still gets its own surface.
+    const order = Array.from({ length: count }, (_, i) => i).sort((a, b) => {
+        const area = (i) => {
+            const g = monitors.get_item(i).get_geometry?.();
+            const sc = monitors.get_item(i).get_scale_factor?.() || 1;
+            return g ? g.width * sc * (g.height * sc) : 0;
+        };
+        return area(b) - area(a);
+    });
+    for (const i of order) {
         const monitor = monitors.get_item(i);
         const connector = monitor.get_connector() || `monitor-${i}`;
         safeBuildOne(wp, theme, mode, monitor, connector, activeWs, i === primaryIdx);
     }
+    _lastTheme = theme;
     log(`the-wallpaper: ${count} monitor(s), theme=${theme}, mode=${mode}, workspace=${activeWs}`);
 }
 
@@ -627,6 +764,18 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary) {
     LayerShell.set_exclusive_zone(win, -1); // fill the whole output, reserve nothing
     if (monitor) LayerShell.set_monitor(win, monitor);
 
+    // The size this screen actually draws, in device pixels: the wallpaper is decoded to
+    // THIS, not to whatever the file happens to be. Without a monitor (a compositor that
+    // did not report one) `target` stays null and the decode falls back to full size.
+    let target = null;
+    if (monitor) {
+        const geo = monitor.get_geometry?.();
+        const scale = monitor.get_scale_factor?.() || 1;
+        if (geo && geo.width > 0 && geo.height > 0) {
+            target = { w: geo.width * scale, h: geo.height * scale };
+        }
+    }
+
     // A colored box always backs the surface, so letterbox margins (center/contain) and an
     // undecodable image fall back to the theme color instead of the compositor's black clear.
     // The wallpaper image rides ABOVE it as an overlay child, so a per-workspace swap can
@@ -647,7 +796,7 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary) {
         const key = contentKey(wp, theme, connector, wsIdx);
         if (key === curKey) return;
         curKey = key;
-        let next = makeContent(wp, theme, mode, connector, wsIdx);
+        let next = makeContent(wp, theme, mode, connector, wsIdx, target);
         // Login entry: the FIRST wallpaper zoom-settles + fades in. Workspace
         // swaps keep the plain overlay crossfade (a zoom per switch would tire).
         if (next && firstBuild) {

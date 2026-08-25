@@ -381,7 +381,7 @@ export function mutateConfig(mutate, { replaceWith = null } = {}) {
         if (existing === 'corrupt') return false;
         if (mutate(existing) === false) return false;
         if (configMtime() !== before) {
-            log('the-settings: config.json changed under us; not overwriting — retry');
+            log('the-settings: config.json changed under us. Not overwriting, retrying.');
             return false;
         }
         const doc = replaceWith ? replaceWith() : existing;
