@@ -143,19 +143,23 @@ const USER_DIR = GLib.build_filenamev([
 // Wrap an extension callback so a THROW is logged and contained instead of escaping
 // into the GTK main loop. For GLib sources, returning SOURCE_REMOVE on throw kills only
 // that one timer rather than letting the exception abort the loop.
-// Nanoseconds this thread has actually RUN on a CPU (Linux: first field of
-// /proc/thread-self/schedstat). Wall-clock time is the wrong ruler for blame: a
-// callback that took a second because every core was busy compiling did not hold
-// anything — it was waiting for a CPU like everyone else. Measured at ~10us a
-// read, so two reads per callback are cheap. -1 when unavailable (not Linux, or
-// /proc not mounted), in which case the caller falls back to wall time.
-function threadCpuNs() {
+// Nanoseconds this thread has spent WAITING for a CPU (Linux: the second field
+// of /proc/thread-self/schedstat, run-queue wait). Wall-clock time is the wrong
+// ruler for blame: a callback that took a second because every core was busy
+// compiling did not hold anything — it was queued like everyone else. But CPU
+// time alone is the wrong ruler too: a callback that blocks on a synchronous
+// D-Bus call or a file read holds the main loop just as surely while using no
+// CPU (review). So the charge is wall time MINUS run-queue wait: everything the
+// callback did, minus the time the machine kept it from doing anything.
+// ~10us a read, so two reads per callback are cheap. -1 when unavailable (not
+// Linux, or /proc not mounted), in which case wall time is all there is.
+function threadRunqueueWaitNs() {
     try {
         const [ok, bytes] = GLib.file_get_contents('/proc/thread-self/schedstat');
         if (!ok) return -1;
-        // A JS number is exact below 2^53 ns, which is 104 days of CPU time for
+        // A JS number is exact below 2^53 ns, which is 104 days of waiting for
         // ONE thread; the bar's main thread does not get there in a session.
-        const n = Number(new TextDecoder().decode(bytes).split(' ')[0]);
+        const n = Number(new TextDecoder().decode(bytes).split(' ')[1]);
         return Number.isFinite(n) ? n : -1;
     } catch (e) {
         return -1;
@@ -174,7 +178,7 @@ function guard(uuid, fn) {
         // next bar start attributes the crash to this extension. Cleared on return.
         const crumb = crumbMark(uuid, 'cb');
         const t0 = GLib.get_monotonic_time();
-        const c0 = threadCpuNs();
+        const w0 = threadRunqueueWaitNs();
         try {
             return fn(...args);
         } catch (e) {
@@ -184,14 +188,16 @@ function guard(uuid, fn) {
             const wallMs = (GLib.get_monotonic_time() - t0) / 1000;
             crumbClear(crumb);
             if (wallMs > SLOW_CALLBACK_MS) {
-                // The strike is for holding the main loop: time this callback spent
-                // RUNNING, not time it spent descheduled. Eighteen strikes on this
-                // machine — every one during a release build on all cores — took the
-                // quick-settings menu away for the rest of the day, and the extension
-                // had done ten milliseconds of work each time. Without a CPU clock
-                // (no /proc) wall time is all there is, as before.
-                const c1 = c0 >= 0 ? threadCpuNs() : -1;
-                const cpuMs = c0 >= 0 && c1 >= 0 ? (c1 - c0) / 1e6 : wallMs;
+                // The strike is for holding the main loop: the time this callback
+                // was on the clock MINUS the time it spent queued for a CPU.
+                // Eighteen strikes on this machine — every one during a release
+                // build on all cores — took the quick-settings menu away for the
+                // rest of the day, and the extension had done ten milliseconds of
+                // work each time. Without schedstat (no /proc) wall time is all
+                // there is, as before.
+                const w1 = w0 >= 0 ? threadRunqueueWaitNs() : -1;
+                const waitedMs = w0 >= 0 && w1 >= 0 ? Math.max(0, (w1 - w0) / 1e6) : 0;
+                const cpuMs = Math.max(0, wallMs - waitedMs);
                 if (cpuMs > SLOW_CALLBACK_MS) {
                     // Soft fault: a callback that held the single main-loop thread past
                     // the threshold blocked every other extension and the bar's own
@@ -200,7 +206,8 @@ function guard(uuid, fn) {
                     const q = ledger().softStrike(uuid,
                         `callback held the bar ${Math.round(cpuMs)}ms`);
                     log(`[bar/ext ${uuid}] slow callback held the main loop `
-                        + `${Math.round(cpuMs)}ms of CPU (${Math.round(wallMs)}ms wall)`
+                        + `${Math.round(cpuMs)}ms (${Math.round(wallMs)}ms on the clock, `
+                        + `${Math.round(waitedMs)}ms of it queued for a CPU)`
                         + (q ? ' — now QUARANTINED (repeated jank)' : ''));
                     // Newly quarantined → tear it down now (deferred past this
                     // callback), so a chronically-janky extension actually stops
@@ -212,8 +219,8 @@ function guard(uuid, fn) {
                     if (now - (_starvedLoggedAt.get(uuid) ?? -Infinity) > STARVED_LOG_EVERY_MS) {
                         _starvedLoggedAt.set(uuid, now);
                         log(`[bar/ext ${uuid}] callback took ${Math.round(wallMs)}ms on the `
-                            + `clock but ${Math.round(cpuMs)}ms of CPU — the machine was `
-                            + `busy, not the extension; no strike`);
+                            + `clock but spent ${Math.round(waitedMs)}ms of it queued for a `
+                            + `CPU — the machine was busy, not the extension; no strike`);
                     }
                 }
             }

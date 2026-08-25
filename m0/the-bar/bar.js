@@ -20,7 +20,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import { installUserTheme } from '../the-theme/theme.js';
 import { instanceKey, orphanedScreens, resolveHomes } from './homes.js';
-import { sendNotification } from './notify.js';
+import { closeNotification, sendNotification } from './notify.js';
 
 let _themeMonitor = null; // keeps the theme file watch alive
 import LayerShell from 'gi://Gtk4LayerShell';
@@ -198,7 +198,7 @@ app.connect('activate', () => {
                 bars.set(key, buildBar(cfg, home, key));
             }
         }
-        askAboutOrphans(orphanedScreens(homes));
+        askAboutOrphans(orphanedScreens(homes), liveMonitors().map((m) => m.connector));
     }
     /** The Gdk monitors as homes.js wants them: connector + logical size. */
     function liveMonitors() {
@@ -219,12 +219,18 @@ app.connect('activate', () => {
     // is still gone, ask which set to keep. No answer means both stay. The answer
     // lasts until the screen returns, when every screen gets its own bars back.
     const ORPHAN_GRACE_MS = 20 * 1000;
-    function askAboutOrphans(orphaned) {
-        // Screens that came back: forget the timer, the notice and the answer.
+    function askAboutOrphans(orphaned, live) {
+        // Screens that came BACK — judged by the live monitor set, not by the homes:
+        // after "keep this screen's bars" the orphans are filtered out of the homes
+        // while the screen is still gone, and that must not read as a return
+        // (review). Forget the timer, the answer, and close the notice, which is
+        // sticky and would otherwise keep claiming a connected screen is unplugged.
         for (const conn of new Set([...orphanGrace.keys(), ...orphanChoices.keys(), ...orphanNotice.keys()])) {
-            if (orphaned.includes(conn)) continue;
+            if (!live.includes(conn)) continue;
             const t = orphanGrace.get(conn);
             if (t) GLib.source_remove(t);
+            const nid = orphanNotice.get(conn);
+            if (nid) closeNotification(nid);
             orphanGrace.delete(conn);
             orphanChoices.delete(conn);
             orphanNotice.delete(conn);
@@ -264,8 +270,6 @@ app.connect('activate', () => {
                 });
                 return GLib.SOURCE_REMOVE;
             }));
-        }
-    }
         }
     }
 

@@ -34,6 +34,9 @@ const dash = { id: 'garden-dash', output: 'primary' };
     // no monitors at all: one instance, compositor default
     assert.deepEqual(resolveHomes([{ id: 'b', output: 'all' }], [], null),
         [{ bar: { id: 'b', output: 'all' }, connector: null, orphanOf: null }]);
+    // an unnamed monitor still gets a bar (the default instance), never none
+    const anon = resolveHomes([{ id: 'b', output: 'all' }], [DP1, { connector: null, width: 1, height: 1 }], null);
+    assert.deepEqual(anon.map((h) => h.connector), ['DP-1', null]);
 }
 {
     // pinned to a present port

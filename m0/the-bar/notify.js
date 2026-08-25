@@ -11,6 +11,19 @@ import GLib from 'gi://GLib';
 const BUS = 'org.freedesktop.Notifications';
 const PATH = '/org/freedesktop/Notifications';
 
+/** Take a notification down (no-op for id 0). Fire-and-forget. */
+export function closeNotification(id) {
+    if (!id) return;
+    Gio.DBus.session.call(
+        BUS, PATH, BUS, 'CloseNotification', new GLib.Variant('(u)', [id]),
+        null, Gio.DBusCallFlags.NONE, 2000, null,
+        (conn, res) => {
+            try {
+                conn.call_finish(res);
+            } catch (e) { /* already gone, or no daemon: nothing to close */ }
+        });
+}
+
 /**
  * @param summary  one line
  * @param body     a sentence or two
@@ -58,11 +71,18 @@ export function sendNotification({ summary, body, actions = [], onAction, icon =
                 };
                 lease = GLib.timeout_add_seconds(GLib.PRIORITY_LOW, 24 * 3600, () => {
                     lease = 0;
+                    // A sticky notice must not outlive its handler with a button that
+                    // does nothing (review): take it down with the subscriptions.
+                    closeNotification(id);
                     done();
                     return GLib.SOURCE_REMOVE;
                 });
+                // Sender = the well-known name: GDBus matches signals against its
+                // CURRENT owner, so only the daemon can answer. With a null sender
+                // any bus peer could forge an ActionInvoked with a guessed id and
+                // re-enable a crash-quarantined extension at will (review).
                 subA = Gio.DBus.session.signal_subscribe(
-                    null, BUS, 'ActionInvoked', PATH, null, Gio.DBusSignalFlags.NONE,
+                    BUS, BUS, 'ActionInvoked', PATH, null, Gio.DBusSignalFlags.NONE,
                     (_c, _s, _p, _i, _sig, params) => {
                         const [nid, key] = params.deep_unpack();
                         if (nid !== id) return;
@@ -74,7 +94,7 @@ export function sendNotification({ summary, body, actions = [], onAction, icon =
                         }
                     });
                 subC = Gio.DBus.session.signal_subscribe(
-                    null, BUS, 'NotificationClosed', PATH, null, Gio.DBusSignalFlags.NONE,
+                    BUS, BUS, 'NotificationClosed', PATH, null, Gio.DBusSignalFlags.NONE,
                     (_c, _s, _p, _i, _sig, params) => {
                         const [nid] = params.deep_unpack();
                         if (nid === id) done();
