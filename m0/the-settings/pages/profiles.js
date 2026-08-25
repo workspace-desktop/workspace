@@ -17,6 +17,23 @@ import { page, group, row, dim, readFile, readConfig, replaceConfig, addRow, ROO
 
 const PROFILES_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'profiles']);
 const CONFIG_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell']);
+/**
+ * Where each snapshotted file actually LIVES.
+ *
+ * $THESHELL_CONFIG and $THESHELL_THEME redirect the config and the theme, and every
+ * other component honours them. Reading and writing the XDG paths regardless would
+ * snapshot a file the session is not using and "restore" without touching the broken
+ * one — reporting success either way. Mirrors snap_target in session/lib/snapshot.sh.
+ */
+const snapTarget = (f) => {
+    if (f === 'config.json') {
+        return GLib.getenv('THESHELL_CONFIG') || GLib.build_filenamev([CONFIG_DIR, f]);
+    }
+    if (f === 'theme.css') {
+        return GLib.getenv('THESHELL_THEME') || GLib.build_filenamev([CONFIG_DIR, f]);
+    }
+    return GLib.build_filenamev([CONFIG_DIR, f]);
+};
 const SNAP_ROOT = GLib.build_filenamev([
     GLib.get_user_state_dir(), 'workspace', 'snapshots',
 ]);
@@ -77,10 +94,11 @@ function applySnapshot(snap) {
         const body = readFile(src);
         if (body === null) continue;
         try {
-            GLib.mkdir_with_parents(CONFIG_DIR, 0o755);
-            const tmp = GLib.build_filenamev([CONFIG_DIR, `${f}.restore-tmp`]);
+            const dest = snapTarget(f);
+            GLib.mkdir_with_parents(GLib.path_get_dirname(dest), 0o755);
+            const tmp = `${dest}.restore-tmp`;
             if (!GLib.file_set_contents(tmp, body)) continue;
-            if (GLib.rename(tmp, GLib.build_filenamev([CONFIG_DIR, f])) === 0) restored += 1;
+            if (GLib.rename(tmp, dest) === 0) restored += 1;
             else GLib.unlink(tmp);
         } catch (err) {
             logError(err, `the-settings: could not restore ${f}`);
@@ -97,7 +115,7 @@ function takeSnapshot(reason) {
     try {
         GLib.mkdir_with_parents(dir, 0o755);
         for (const f of SNAP_FILES) {
-            const body = readFile(GLib.build_filenamev([CONFIG_DIR, f]));
+            const body = readFile(snapTarget(f));
             if (body === null) continue;
             if (GLib.file_set_contents(GLib.build_filenamev([dir, f]), body)) copied += 1;
         }

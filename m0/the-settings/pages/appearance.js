@@ -587,10 +587,13 @@ function build(ctx) {
             all[String(pickWorkspace - 1)] = one;
             root.workspaces = all;
         }
-        // `source` only ever belongs to the global scope; a per-scope override is always
-        // a single image, and setting source on the root is what stops the daemon
-        // falling back to the folder slideshow.
-        if (patch.source) root.source = patch.source;
+        // `source` is GLOBAL, so only a change to the global default may set it.
+        //
+        // Setting it from a scoped write turned the folder slideshow off everywhere to
+        // put one image on one screen — and clearing that override afterwards left
+        // folder mode off, because nothing turned it back on. A per-workspace entry
+        // already overrides folder mode on its own (see CONFIG.md), so it needs no help.
+        if (patch.source && pickWorkspace === 0 && pickScreen === 0) root.source = patch.source;
         return patchWp(root);
     };
 
@@ -612,6 +615,19 @@ function build(ctx) {
         const next = applyTarget === 0 ? { light: path, dark: path }
             : applyTarget === 1 ? { ...prev, light: path }
             : { ...prev, dark: path };
+        // A per-MONITOR override does nothing while the folder slideshow is running:
+        // resolveSource is global, so folder mode draws from the folder on every screen
+        // and never consults `outputs`. Rather than silently do nothing — or silently
+        // switch the whole desktop to image mode to make it work — say so. (A
+        // per-WORKSPACE override is different: it wins over folder mode by design.)
+        const folderMode = wp().source === 'folder';
+        if (folderMode && pickScreen !== 0 && pickWorkspace === 0) {
+            ctx.oops(
+                'Per-monitor wallpapers need image mode — the folder slideshow draws the '
+                + 'same folder on every screen. Switch the source to a single image first, '
+                + 'or set this for a workspace instead.');
+            return;
+        }
         patchScope({ source: 'image', default: next });
         refreshOverrides();
     };

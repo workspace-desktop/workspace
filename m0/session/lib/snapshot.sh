@@ -14,6 +14,17 @@
 # Sourced by the session wrapper and by workspace-restore.
 
 SNAP_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/theshell"
+# Where each file actually LIVES. $THESHELL_CONFIG and $THESHELL_THEME redirect the
+# config and the theme, and every other component honours them — a snapshot that read
+# and wrote the XDG paths regardless would quietly protect a file the session is not
+# using, and "restored" without touching the broken one.
+snap_target() {
+    case "$1" in
+        config.json) printf '%s\n' "${THESHELL_CONFIG:-$SNAP_CONFIG_DIR/config.json}" ;;
+        theme.css)   printf '%s\n' "${THESHELL_THEME:-$SNAP_CONFIG_DIR/theme.css}" ;;
+        *)           printf '%s\n' "$SNAP_CONFIG_DIR/$1" ;;
+    esac
+}
 SNAP_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/workspace/snapshots"
 # The four files that ARE the arrangement. Anything else under the config dir is either
 # derived or belongs to something that can rebuild it.
@@ -35,15 +46,21 @@ snapshot_take() {
     # calls this function first, to keep a copy of what it is about to replace — without
     # `local` that call reassigns the caller's `dir`, and the restore then copies the
     # snapshot it just took of the BROKEN state back over itself and reports success.
-    local reason dir copied f
+    local reason dir copied f src protect
     reason="${1:-manual}"
+    # A directory prune must never remove: the restore path takes a snapshot of what it
+    # is about to replace, and that eleventh snapshot would otherwise prune the oldest —
+    # which is exactly the one being restored when you reach back that far. The command
+    # then failed AND had deleted the point you asked for.
+    protect="${2:-}"
     case "$reason" in *[!a-zA-Z0-9_-]*) reason=manual ;; esac
     dir="$SNAP_ROOT/$(date -u +%Y%m%d-%H%M%S)-$reason"
     mkdir -p "$dir" 2>/dev/null || return 1
     copied=0
     while IFS= read -r f; do
-        if [ -f "$SNAP_CONFIG_DIR/$f" ]; then
-            cp -p "$SNAP_CONFIG_DIR/$f" "$dir/$f" 2>/dev/null && copied=$((copied + 1))
+        src="$(snap_target "$f")"
+        if [ -f "$src" ]; then
+            cp -p "$src" "$dir/$f" 2>/dev/null && copied=$((copied + 1))
         fi
     done <<EOF
 $(snap_files)
@@ -55,17 +72,20 @@ EOF
         return 1
     fi
     printf '%s\n' "$reason" > "$dir/.reason" 2>/dev/null || true
-    snapshot_prune
+    snapshot_prune "$protect"
     printf '%s\n' "$dir"
 }
 
 # Drop the oldest beyond SNAP_KEEP. Names sort chronologically, so `ls` is the order.
 snapshot_prune() {
-    local old
+    local old protect
+    protect="${1:-}"
     [ -d "$SNAP_ROOT" ] || return 0
     # shellcheck disable=SC2012  # names are ours and contain no newlines
     ls -1 "$SNAP_ROOT" 2>/dev/null | sort | head -n -"$SNAP_KEEP" | while IFS= read -r old; do
-        [ -n "$old" ] && rm -rf "$SNAP_ROOT/$old"
+        [ -n "$old" ] || continue
+        [ -n "$protect" ] && [ "$SNAP_ROOT/$old" = "$protect" ] && continue
+        rm -rf "$SNAP_ROOT/$old"
     done
     return 0
 }
@@ -88,19 +108,20 @@ snapshot_latest() {
 
 # snapshot_restore <dir> — put a snapshot back, keeping a copy of what it replaced.
 snapshot_restore() {
-    local dir restored f
+    local dir restored f dest
     dir="$1"
     [ -d "$dir" ] || return 1
     # The state being replaced is itself worth keeping: restoring the wrong snapshot
     # should not be the thing there is no way back from.
-    snapshot_take "pre-restore" >/dev/null 2>&1 || true
+    snapshot_take "pre-restore" "$dir" >/dev/null 2>&1 || true
     mkdir -p "$SNAP_CONFIG_DIR" 2>/dev/null || return 1
     restored=0
     while IFS= read -r f; do
         if [ -f "$dir/$f" ]; then
-            cp -p "$dir/$f" "$SNAP_CONFIG_DIR/$f.restore-tmp" 2>/dev/null || continue
-            mv -f "$SNAP_CONFIG_DIR/$f.restore-tmp" "$SNAP_CONFIG_DIR/$f" 2>/dev/null \
-                && restored=$((restored + 1))
+            dest="$(snap_target "$f")"
+            mkdir -p "$(dirname "$dest")" 2>/dev/null || true
+            cp -p "$dir/$f" "$dest.restore-tmp" 2>/dev/null || continue
+            mv -f "$dest.restore-tmp" "$dest" 2>/dev/null && restored=$((restored + 1))
         fi
     done <<EOF
 $(snap_files)
