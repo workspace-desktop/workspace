@@ -381,12 +381,35 @@ function build(ctx) {
         const connections = await activeConnections();
         const saved = readSaved();
         const failures = [];
+
+        // READ EVERYTHING FIRST, then persist, and only then change anything.
+        //
+        // The order matters more than it looks. This used to overwrite each profile as
+        // it went and save the originals at the end, so a state directory that was
+        // unwritable or full meant the profiles had already been rewritten with no
+        // record of what they held. Disabling the resolver afterwards found no saved
+        // originals, fell back to "automatic", and a hand-configured DNS server was
+        // gone for good.
         for (const c of connections) {
             const before = await readDnsProps(c.uuid);
             if (destroyed) return { failures, connections };
             // Only record the FIRST time: enabling twice must not overwrite the
             // user's originals with our own values.
             if (before && !saved[c.uuid]) saved[c.uuid] = { name: c.name, props: before };
+        }
+        if (!writeSaved(saved)) {
+            return {
+                failures: [
+                    'could not record your current DNS settings, so nothing was changed. '
+                    + 'Check that ~/.local/state is writable and has free space.',
+                ],
+                connections: [],
+                aborted: true,
+            };
+        }
+
+        for (const c of connections) {
+            if (destroyed) return { failures, connections };
             const res = await applyDnsProps(c.uuid, {
                 'ipv4.dns': RESOLVER_ADDRESS,
                 'ipv4.ignore-auto-dns': 'yes',
@@ -395,9 +418,6 @@ function build(ctx) {
             });
             if (!res.ok) failures.push(`${c.name}: ${(res.stderr || '').trim().split('\n').pop()}`);
         }
-        // Persist BEFORE re-activating: if anything goes wrong from here on, the
-        // originals are already on disk to restore from.
-        writeSaved(saved);
         await reactivate(connections);
         return { failures, connections };
     };
@@ -409,7 +429,18 @@ function build(ctx) {
         const connections = await activeConnections();
         const saved = readSaved();
         const guessed = [];
-        for (const c of connections) {
+        // Everything we TOUCHED, not just what is connected right now. A profile that
+        // was redirected during takeover and has since disconnected is not in the
+        // active list, so it kept pointing at 127.0.0.60 — and once the resolver stops,
+        // reconnecting it means no DNS at all, with nothing listening there. nmcli
+        // edits a profile by uuid whether or not it is up.
+        const byUuid = new Map(connections.map((c) => [c.uuid, c]));
+        for (const [uuid, entry] of Object.entries(saved)) {
+            if (!byUuid.has(uuid)) {
+                byUuid.set(uuid, { uuid, name: entry?.name || uuid });
+            }
+        }
+        for (const c of byUuid.values()) {
             const entry = saved[c.uuid];
             if (entry?.props) {
                 await applyDnsProps(c.uuid, entry.props);
@@ -461,8 +492,15 @@ function build(ctx) {
             }
 
             say('Pointing this machine at it…');
-            const { failures } = await takeOverDns();
+            const { failures, aborted } = await takeOverDns();
             if (destroyed) return;
+            if (aborted) {
+                // Nothing was touched, so there is nothing to undo — say so plainly
+                // rather than running a restore that would have nothing to restore.
+                ctx.oops(`Not switching over: ${failures.join(' ')}`);
+                say('');
+                return;
+            }
 
             // 2. Verify through the REAL path, not the probe. If name
             //    resolution is broken now, put it back immediately — this is
