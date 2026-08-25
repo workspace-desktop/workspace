@@ -503,6 +503,13 @@ mod tests {
     /// tool holds the pointer while you use it.
     #[test]
     fn full_takes_an_optional_output() {
+        // `handle` resolves the destination path before it builds the command, so with
+        // XDG_RUNTIME_DIR unset every line returns ERR and the assertions below pass
+        // against an empty channel — a test that proves nothing. Provide one.
+        let dir = std::env::temp_dir().join(format!("stc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp runtime dir");
+        std::env::set_var("XDG_RUNTIME_DIR", &dir);
+
         let (tx, rx) = channel::<DbusCmd>();
         // The reply is "OK <path where the file will land>".
         assert!(handle("FULL shot-1", &tx, Channel::Screenshot).starts_with("OK "));
@@ -524,6 +531,9 @@ mod tests {
 
     #[test]
     fn full_rejects_an_output_that_is_not_a_bare_name() {
+        let dir = std::env::temp_dir().join(format!("stc-rej-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp runtime dir");
+        std::env::set_var("XDG_RUNTIME_DIR", &dir);
         let (tx, _rx) = channel::<DbusCmd>();
         assert!(handle("FULL ../etc shot", &tx, Channel::Screenshot).starts_with("ERR"));
         assert!(handle("FULL a/b shot", &tx, Channel::Screenshot).starts_with("ERR"));

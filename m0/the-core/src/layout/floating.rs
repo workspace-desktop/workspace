@@ -42,14 +42,23 @@ impl Layout for Floating {
         // not do for a window that already has a size.
         let size = window.geometry().size;
         let capped = super::fit_within(size, area.rect.size);
+        let toplevel = window.toplevel().cloned();
         if capped != size && capped.w > 0 && capped.h > 0 {
-            if let Some(toplevel) = window.toplevel() {
-                toplevel.with_pending_state(|state| {
+            if let Some(t) = &toplevel {
+                t.with_pending_state(|state| {
                     state.size = Some(capped);
                 });
             }
         }
         self.map_new(space, area, window);
+        // SENT, not just staged. map_new only writes pending state, which is enough for
+        // a brand-new toplevel because the initial xdg configure follows it. An adopted
+        // window is already mapped and configured, so nothing else is coming and the cap
+        // would sit in the pending state forever — the window stays its old size, which
+        // is the whole thing this was meant to prevent.
+        if let Some(t) = &toplevel {
+            t.send_pending_configure();
+        }
     }
 
     fn map_new(&mut self, space: &mut Space<Window>, area: LayoutArea, window: Window) {

@@ -694,10 +694,25 @@ impl XdgShellHandler for TheCore {
         // one client's leftover state execute another's (reliability-first). A grab we
         // still hold is ours to unwind; unwinding it also sends popup_done, which is the
         // correct outcome anyway: opening a menu closes the previous one.
+        // `PopupKind::parent()` is private in smithay 0.7; the xdg surface knows it.
+        let parent_of_new = match &kind {
+            PopupKind::Xdg(x) => x.get_parent_surface(),
+            _ => None,
+        };
         if self
             .popup_grab
             .as_ref()
-            .is_some_and(|g| !g.has_ended() && g.current_grab().as_ref() != Some(&root))
+            // Compared against the new popup's PARENT, not the tree's root.
+            // `current_grab()` is the topmost live popup, and it only reports the root
+            // once the grab has ended — so a submenu, which shares its parent menu's
+            // root but not its current grab, looked like an unrelated popup and got the
+            // parent dismissed out from under it before the nested grab could be made.
+            // Compared against the new popup's PARENT, not the tree's root.
+            // `current_grab()` is the topmost live popup and only reports the root once
+            // the grab has ended — so a submenu, which shares its parent menu's root but
+            // not its current grab, looked like an unrelated popup and got the parent
+            // dismissed out from under it before the nested grab could be made.
+            .is_some_and(|g| !g.has_ended() && g.current_grab() != parent_of_new)
         {
             self.dismiss_popup_grab();
         }

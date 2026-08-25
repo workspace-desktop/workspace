@@ -241,9 +241,6 @@ pub trait Layout {
     /// Floating reproduces today's `new_toplevel` exactly.
     fn map_new(&mut self, space: &mut Space<Window>, area: LayoutArea, window: Window);
 
-    /// Forget a window (closed / migrated). For tiling: remove the leaf, collapse a
-    /// now-single-child split into its parent, and renormalize sizes. (graft:
-    /// Design 2) The caller still owns `Space::unmap_elem`.
     /// Take over a window that is ALREADY open, arriving from another screen's layout.
     ///
     /// Distinct from [`Self::map_new`] because "should this float?" is a question about
@@ -265,6 +262,9 @@ pub trait Layout {
         self.map_new(space, area, window);
     }
 
+    /// Forget a window (closed / migrated). For tiling: remove the leaf, collapse a
+    /// now-single-child split into its parent, and renormalize sizes. (graft:
+    /// Design 2) The caller still owns `Space::unmap_elem`.
     fn forget(&mut self, window: &Window);
 
     /// Recompute geometry for `area` and apply it: `space.map_element(loc)` for

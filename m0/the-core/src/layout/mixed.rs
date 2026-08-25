@@ -210,7 +210,23 @@ impl Layout for Mixed {
                 // The decision travelled with the window; do not re-make it here.
                 self.auto_handled.insert(id);
             }
-            Self::map_floating(space, area, window);
+            // KEEP WHERE IT IS, clamped into the new screen. map_floating puts a
+            // window at the work-area origin, which is right for one appearing for the
+            // first time and wrong for one that is already somewhere: dragging a
+            // floating window across a monitor boundary would snap it to that screen's
+            // top-left corner, away from the pointer that just put it down.
+            let at = space.element_location(&window);
+            Self::map_floating(space, area, window.clone());
+            if let Some(loc) = at {
+                let size = window.geometry().size;
+                let max_x = area.rect.loc.x + (area.rect.size.w - size.w).max(0);
+                let max_y = area.rect.loc.y + (area.rect.size.h - size.h).max(0);
+                let clamped = Point::<i32, Logical>::from((
+                    loc.x.clamp(area.rect.loc.x, max_x.max(area.rect.loc.x)),
+                    loc.y.clamp(area.rect.loc.y, max_y.max(area.rect.loc.y)),
+                ));
+                space.map_element(window, clamped, false);
+            }
         } else {
             self.tiled.map_new(space, area, window);
         }

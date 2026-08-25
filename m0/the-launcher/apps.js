@@ -92,7 +92,16 @@ export function spawnOnCore(info, paths = []) {
     // real debugging time. This is the breadcrumb: bounded at one line per user action,
     // and it records the resolved command, so "did it even try, and with what?" is
     // answerable from session.log.
-    log(`spawnOnCore: ${info.get_id() || '?'} -> ${launchArgv.join(' ')}`);
+    //
+    // The executable and an ARGUMENT COUNT, not the arguments. %f/%F/%u/%U expand to the
+    // files and URIs the user is opening, and session.log is a long-lived file that gets
+    // read, pasted into bug reports and shipped around — "did it even try, and with what
+    // program" is what this has to answer, and it does not need the names of somebody's
+    // documents to answer it.
+    log(
+        `spawnOnCore: ${info.get_id() || '?'} -> ${launchArgv[0] || '?'}`
+        + ` (${Math.max(0, launchArgv.length - 1)} arg(s))`
+    );
     // Detach the app's stdio from ours (mirrors the-core's launch). Every shell
     // component writes to the session's single session.log, so an app that inherits
     // our stdout/stderr logs into it for its whole life — and under app.slice that

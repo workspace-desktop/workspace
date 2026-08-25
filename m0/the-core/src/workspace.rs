@@ -414,6 +414,13 @@ impl TheCore {
                     .map(|(n, _)| n.clone())
                     .unwrap_or_default()
             });
+            // Cleared before inserting, as the inactive branch below already does. An
+            // output that has gone since the last rebuild is not in `outputs`, so its
+            // layout would survive here and go on tracking windows — windows that
+            // partition_by_output has already handed to a screen that still exists. Two
+            // layouts claiming the same window is how one of them silently stops
+            // arranging it.
+            self.workspaces[idx].layouts.clear();
             for name in outputs {
                 let items = per_output.remove(&name).unwrap_or_default();
                 let out_area = self.work_area_for(&name);

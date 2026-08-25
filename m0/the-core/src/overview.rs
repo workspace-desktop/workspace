@@ -591,6 +591,7 @@ impl TheCore {
             drag.output = self
                 .space
                 .outputs()
+                .filter(|o| !self.displays.mirrors.contains_key(&o.name()))
                 .find(|o| self.space.output_geometry(o).is_some_and(|g| g == geo))
                 .map(|o| o.name())
                 .unwrap_or_default();
