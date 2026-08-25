@@ -42,6 +42,18 @@ pub struct FrameState {
 }
 
 impl GlobalDispatch<ZwlrScreencopyManagerV1, ()> for TheCore {
+    /// Who may even SEE this global. `zwlr_screencopy_v1` has no consent step: a client
+    /// that binds it reads the screen silently, indefinitely. So the global is hidden
+    /// from every client except the screencast portal, which is the thing that asks the
+    /// user. The decision was made from the connecting socket's peer credentials before
+    /// the client sent a single request (see `ClientState::for_stream`), so nothing the
+    /// client does can change it; a client with no state at all is denied.
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        client
+            .get_data::<crate::state::ClientState>()
+            .is_some_and(|d| d.screencast_allowed)
+    }
+
     fn bind(
         _state: &mut Self,
         _handle: &DisplayHandle,

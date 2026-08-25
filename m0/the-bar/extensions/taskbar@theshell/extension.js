@@ -282,6 +282,8 @@ export function enable(ctx) {
                             app_id: get('app_id') || '',
                             workspace: get('workspace'),
                             focused: get('focused') === true,
+                            // 0 on an older Core; execForPid handles that.
+                            pid: get('pid') || 0,
                         };
                     });
                 } catch (e) {
@@ -322,7 +324,34 @@ export function enable(ctx) {
     };
 
 
-    const pinApp = (appId) => {
+    // How to relaunch an app that has NO .desktop entry, resolved from the running
+    // process: an AppImage exports APPIMAGE=<the .AppImage path> (its /proc exe
+    // points into a temporary mount that will not exist next time), otherwise the
+    // executable itself. Returns null when nothing usable is found.
+    const execForPid = (pid) => {
+        if (!pid) return null;
+        try {
+            const [ok, bytes] = GLib.file_get_contents(`/proc/${pid}/environ`);
+            if (ok) {
+                for (const entry of new TextDecoder().decode(bytes).split('\0')) {
+                    if (entry.startsWith('APPIMAGE=')) {
+                        const p = entry.slice('APPIMAGE='.length);
+                        if (p && GLib.file_test(p, GLib.FileTest.IS_EXECUTABLE)) return p;
+                    }
+                }
+            }
+        } catch (e) { /* short-lived process, or a hardened /proc: fall through */ }
+        try {
+            const exe = GLib.file_read_link(`/proc/${pid}/exe`);
+            // "(deleted)" suffixes and temp-mount paths are useless next session.
+            if (exe && !exe.endsWith(' (deleted)') && GLib.file_test(exe, GLib.FileTest.IS_EXECUTABLE)) {
+                return exe;
+            }
+        } catch (e) { /* not readable */ }
+        return null;
+    };
+
+    const pinApp = (appId, exec) => {
         let pins = [];
         try {
             const [ok, bytes] = GLib.file_get_contents(pinsPath);
@@ -332,7 +361,10 @@ export function enable(ctx) {
         }
         if (!Array.isArray(pins)) pins = [];
         if (pins.some((p) => p && p.kind === 'app' && p.app === appId)) return;
-        pins.push({ kind: 'app', app: appId });
+        const entry = { kind: 'app', app: appId };
+        // Only for apps the desktop database can't launch on its own.
+        if (exec && !Gio.DesktopAppInfo.new(`${appId}.desktop`)) entry.exec = exec;
+        pins.push(entry);
         writePins(pins);
     };
 
@@ -411,6 +443,21 @@ export function enable(ctx) {
             // empty-area menu above — mixing them here buried "keep in dock"
             // in a wall of settings (user report).
             const entries = [];
+            if (w.app_id && ctx.extensionEnabled && ctx.extensionEnabled(PINS_UUID)) {
+                // Human name over raw reverse-DNS app_id where a .desktop provides one.
+                const info = Gio.DesktopAppInfo.new(`${w.app_id}.desktop`);
+                const name = (info && info.get_display_name()) || w.app_id;
+                entries.push({
+                    // The id is what survives a re-render while this menu is open. The
+                    // label alone nearly does — "Pin Firefox" names its app — but only
+                    // where a .desktop supplies a display name; without one it falls back
+                    // to the app_id, and two windows of the same unnamed app produce the
+                    // same string. The id is the app, always (see inbar.js).
+                    id: `pin:${idKey(w.app_id)}`,
+                    label: `Pin ${name}`,
+                    activate: () => pinApp(w.app_id, execForPid(w.pid ?? (w.wins && w.wins[0] && w.wins[0].pid))),
+                });
+            }
             if (w.app_id) {
                 const info = Gio.DesktopAppInfo.new(`${w.app_id}.desktop`);
                 if (info) {
@@ -421,21 +468,6 @@ export function enable(ctx) {
                                 ctx.logError(e, 'taskbar: New Window failed');
                             }
                         },
-                    });
-                }
-                if (dockActive()) {
-                    // PIN only. With the dock up, render() leaves pinned apps out of the
-                    // taskbar entirely — the dock's own pin carries them — so no icon
-                    // here can belong to a pinned app and an "Unpin" branch was
-                    // unreachable. Unpinning lives where the pin is visible: right-click
-                    // the item in the dock, which offers "Unpin <name>".
-                    //
-                    // The id is what lets the menu survive a re-render while it is open;
-                    // the label is the same string for every app (see inbar.js).
-                    entries.push({
-                        id: `pin:${idKey(w.app_id)}`,
-                        label: 'Pin to Dock',
-                        activate: () => pinApp(w.app_id),
                     });
                 }
                 // App Info: the software center's detail page (works for Flatpaks

@@ -20,8 +20,8 @@ use smithay::utils::{Logical, Point, Rectangle};
 
 use super::tiled::{Tiled, TilingStrategy};
 use super::{
-    set_placement, window_state, DropZone, Gutter, Layout, LayoutArea, LayoutSnapshot, Placement,
-    PointerAction, TabBar, WinId,
+    set_placement, window_state, DropZone, Gutter, Layout, LayoutArea, LayoutSnapshot, Orientation,
+    Placement, PointerAction, TabBar, WinId,
 };
 
 /// Float + tile coexistence: a [`Tiled`] tree for the tiled windows, plus the set of
@@ -141,7 +141,18 @@ impl Mixed {
                 .get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
             let c = cached.current();
             let fixed = |a: i32, b: i32| a > 0 && b > 0 && a == b;
-            fixed(c.min_size.w, c.max_size.w) && fixed(c.min_size.h, c.max_size.h)
+            let float = fixed(c.min_size.w, c.max_size.w) && fixed(c.min_size.h, c.max_size.h);
+            if float {
+                // Why a window ended up floating is otherwise invisible from a
+                // session log — and "this app tiled, that one didn't" is a
+                // recurring dogfooding question.
+                tracing::info!(
+                    min = ?c.min_size,
+                    max = ?c.max_size,
+                    "layout: auto-floating a fixed-size window"
+                );
+            }
+            float
         })
     }
 
@@ -304,6 +315,14 @@ impl Layout for Mixed {
     }
 
     // --- chrome + drag: delegate to the tiled subset (floating windows have none) ---
+
+    fn gutter_axis_at(&self, pos: Point<f64, Logical>, slop: i32) -> Option<Orientation> {
+        self.tiled.gutter_axis_at(pos, slop)
+    }
+
+    fn tracks(&self, win: WinId) -> bool {
+        self.floating.contains(&win) || self.tiled.tracks(win)
+    }
 
     fn gutters(&self) -> &[Gutter] {
         self.tiled.gutters()

@@ -30,11 +30,24 @@ mkdir -p "${XDG_STATE_HOME:-$HOME/.local/state}/workspace"
 install -m755 "$CORE_BIN" "$PREFIX/the-core"
 install -m755 "$HERE/session/lib/run-gjs.sh" "$PREFIX/run-gjs.sh"
 install -m755 "$HERE/session/lib/crash-marker.sh" "$PREFIX/crash-marker.sh"
-# The GJS component trees + shared config/theme.
+# The GJS component trees + shared config/theme. Staged then SWAPPED, never
+# rm -rf'd in place: a live bar watches its extension directory, so deleting the
+# tree under a running session made every extension vanish at once and left an
+# empty bar with no way to log out (dogfooding report). The swap is two renames
+# on the same filesystem, so the window where the payload is absent is a syscall
+# wide instead of a whole recursive copy, and a component that reloads mid-swap
+# still finds a complete tree.
 for d in the-bar the-wallpaper the-notifications the-launcher the-settings \
          the-grid the-shot the-prompt the-portal the-theme config; do
-    rm -rf "$PREFIX/$d"
-    cp -a "$HERE/$d" "$PREFIX/$d"
+    stage="$PREFIX/.$d.new"
+    old="$PREFIX/.$d.old"
+    rm -rf "$stage" "$old"
+    cp -a "$HERE/$d" "$stage"
+    if [ -e "$PREFIX/$d" ]; then
+        mv "$PREFIX/$d" "$old"
+    fi
+    mv "$stage" "$PREFIX/$d"
+    rm -rf "$old"
 done
 # The systemd path launches components with THESHELL_ROOT at the install prefix.
 cp -f "$HERE/RUNNING-AS-A-SESSION.md" "$DATA_DIR/" 2>/dev/null || true

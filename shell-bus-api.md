@@ -119,7 +119,7 @@ overview = ship a different process that claims `org.theshell.Overview`.
 
 > **M0 implementation status:** the full Registry1 handshake below is the endgame,
 > not what ships today. Today's predecessor: every **mutating** method
-> (`Core1.Quit`/`OpenScreenshotUI`, `Workspaces1.Activate`/`SetLayout`,
+> (`Core1.Quit`/`OpenScreenshotUI`/`ReloadInput`, `Workspaces1.Activate`/`SetLayout`,
 > `Overview1.*` mutators, `Windows1.Activate`/`Close`/`MoveToWorkspace`) verifies
 > the caller's process identity on each call: sender unique-name →
 > `GetConnectionUnixProcessId` → `/proc/<pid>`. The caller must be a real `gjs`
@@ -207,6 +207,8 @@ every call, something GNOME's in-process model cannot do at all.
 | `prop Version` | `s` (read) | Core build/contract version |
 | `prop Features` | `as` (read) | optional features this build supports |
 | `GetSnapshot` | `() → (a{sv})` | one-shot full state for late joiners |
+| `ReloadInput` | `() → ()` | re-read `config.json`'s `input` section and apply it to the pointing devices + key repeat. **Privileged.** No payload — the file is the single source of truth |
+| `GetInputState` | `() → (s)` | JSON: the pointer/keyboard settings the hardware is actually using, read back off libinput. Unprivileged (it reveals only the caller's own preferences) |
 | `signal Ready` | `()` | Core is up; safe to register & draw |
 
 ### 7.2 `org.theshell.Registry1`

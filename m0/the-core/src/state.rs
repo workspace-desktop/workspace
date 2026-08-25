@@ -69,6 +69,13 @@ pub struct TheCore {
     /// the supervisor reads as "end the session" rather than "restart the compositor".
     pub shutdown_requested: bool,
 
+    /// Set when the compositor has hit a state it cannot serve the user from — today
+    /// only "every connected monitor failed to light up". `run()` turns this into an
+    /// `Err`, so the process exits non-zero and the session supervisor RESTARTS the
+    /// compositor, instead of the exit-42 path that would end the session. Distinct
+    /// from [`Self::shutdown_requested`] for exactly that reason.
+    pub fatal: Option<String>,
+
     /// True once damage exists and a frame is owed; cleared at the top of the
     /// [`WinitEvent::Redraw`](crate::winit) handler. When false the winit backend
     /// idles (no busy-loop redraw). See [`Self::queue_redraw`].
@@ -84,6 +91,16 @@ pub struct TheCore {
     /// Lazily built embedded fallback-arrow buffer for named cursors on the udev path
     /// (cached so the texture uploads once, not per frame). See [`crate::cursor`].
     pub cursor_fallback: Option<smithay::backend::renderer::element::memory::MemoryRenderBuffer>,
+    /// Procedurally drawn resize cursors, built on first use (see [`crate::cursor`]).
+    /// At most four entries, so a linear scan beats hashing.
+    pub cursor_shapes: Vec<(
+        smithay::input::pointer::CursorIcon,
+        smithay::backend::renderer::element::memory::MemoryRenderBuffer,
+    )>,
+    /// The resize shape the COMPOSITOR is currently showing, or None when the cursor
+    /// is whatever the client (or the default) set. Tracked so a hint is only cleared
+    /// by whoever put it there.
+    pub resize_hint: Option<smithay::input::pointer::CursorIcon>,
     /// `zwp_linux_dmabuf_v1`: delegate state + the global (created by whichever backend
     /// initializes first, advertising its renderer's formats). Without the global,
     /// GPU-buffer clients (browsers, GTK4-GL, mpv, games) fall back to wl_shm.
@@ -132,6 +149,9 @@ pub struct TheCore {
     pub pending_super_space_release: bool,
     /// Same swallow-the-release dance for `Super+F` (toggle the focused window float).
     pub pending_super_f_release: bool,
+    /// Swallow the Delete release of the Ctrl+Alt+Super+Delete logout chord, so
+    /// the key-up can't reach a client mid-shutdown.
+    pub pending_logout_release: bool,
     /// Same, for `Super+M` (set Mixed) and `Super+G` (set Floating) — the mode-set keys.
     pub pending_super_m_release: bool,
     pub pending_super_g_release: bool,
@@ -396,6 +416,17 @@ pub struct TheCore {
     pub system_bell_state: smithay::wayland::xdg_system_bell::XdgSystemBellState,
     /// Monotonic gate so a bell storm (hold backspace) can't stack players.
     pub last_bell: std::cell::Cell<std::time::Duration>,
+    /// Every libinput device the TTY backend currently owns, so a settings
+    /// change can be re-applied to the hardware that's already plugged in (a
+    /// device that arrives later is configured on its `DeviceAdded`). Empty on
+    /// the nested winit backend, which has no libinput devices of its own.
+    pub input_devices: Vec<smithay::reexports::input::Device>,
+    /// The last `input` section that PARSED. Device hot-plug must not re-read
+    /// the file: a replug that races a settings write would see the half-written
+    /// document, get `None`, and — because an absent key now actively restores
+    /// the device default — reset the arriving device to factory settings
+    /// instead of applying the user's. Reads happen only on an explicit reload.
+    pub input_cfg: crate::inputcfg::InputCfg,
     pub viewporter_state: smithay::wayland::viewporter::ViewporterState,
     pub xdg_shell_state: XdgShellState,
     pub layer_shell_state: WlrLayerShellState,
@@ -525,10 +556,13 @@ impl TheCore {
             &dh,
             vec![smithay::reexports::wayland_server::protocol::wl_shm::Format::Abgr8888],
         );
-        // Do not advertise zwlr_screencopy globally: every Wayland client could otherwise
-        // bypass portal consent and repeatedly force synchronous full-scene readbacks on the
-        // compositor thread. Keep the implementation dormant until client authorization is
-        // tied to the portal's inherited capability.
+        // zwlr_screencopy IS advertised — but only to the screencast portal, via
+        // `GlobalDispatch::can_view` on the manager (see `crate::screencopy`). The
+        // protocol has no consent step, so every other client is denied even the sight
+        // of the global; the portal is what asks the user. This is what lets
+        // xdg-desktop-portal-wlr serve `org.freedesktop.impl.portal.ScreenCast`, which
+        // is how OBS and friends capture the screen.
+        dh.create_global::<Self, crate::screencopy::ScreencopyManager, _>(3, ());
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let mut seat_state = SeatState::new();
         let data_device_state = DataDeviceState::new::<Self>(&dh);
@@ -542,7 +576,13 @@ impl TheCore {
         // compositor at startup. Try the env-derived default, then fall back to an
         // explicit, always-compilable us layout. (Other code assumes a keyboard exists,
         // so we keep one rather than continuing keyboardless.)
-        if let Err(e) = seat.add_keyboard(Default::default(), 200, 25) {
+        // Key repeat comes from config.json's `input.keyboard` section (Settings ->
+        // Keyboard -> Repeat rate); an absent section — or an unreadable config,
+        // which is all we can do at startup — yields the Core's historical
+        // 200 ms / 25 Hz, so nothing changes for a user who never touched it.
+        let input_cfg_at_start = crate::inputcfg::read().unwrap_or_default();
+        let repeat = input_cfg_at_start.keyboard;
+        if let Err(e) = seat.add_keyboard(Default::default(), repeat.repeat_delay, repeat.repeat_rate) {
             tracing::warn!(
                 error = ?e,
                 "keyboard init failed with the default xkb config (bad XKB_DEFAULT_*?); \
@@ -555,7 +595,7 @@ impl TheCore {
                 variant: "",
                 options: None,
             };
-            seat.add_keyboard(fallback, 200, 25)
+            seat.add_keyboard(fallback, repeat.repeat_delay, repeat.repeat_rate)
                 .expect("keyboard init failed even with the us fallback xkb config");
         }
         seat.add_pointer();
@@ -630,16 +670,19 @@ impl TheCore {
         // compositor thread; the returned sender lets us request signal emits.
         let (bus_signal_tx, dbus_cmd_tx) = Self::init_shell_bus(event_loop, shared.clone());
 
-        Self {
+        let state = Self {
             start_time,
             display_handle: dh,
             space,
             loop_signal,
             shutdown_requested: false,
+            fatal: None,
             redraw_queued: false,
             needs_pointer_refresh: false,
             cursor_status: smithay::input::pointer::CursorImageStatus::default_named(),
             cursor_fallback: None,
+            cursor_shapes: Vec::new(),
+            resize_hint: None,
             dmabuf_state: smithay::wayland::dmabuf::DmabufState::new(),
             dmabuf_global: None,
             dmabuf_main_node: None,
@@ -655,6 +698,7 @@ impl TheCore {
             pending_super_t_release: false,
             pending_super_space_release: false,
             pending_super_f_release: false,
+            pending_logout_release: false,
             pending_super_m_release: false,
             pending_super_g_release: false,
             always_float_apps: std::collections::HashSet::new(),
@@ -720,6 +764,8 @@ impl TheCore {
             fractional_scale_state,
             system_bell_state,
             last_bell: std::cell::Cell::new(std::time::Duration::ZERO),
+            input_devices: Vec::new(),
+            input_cfg: input_cfg_at_start,
             viewporter_state,
             xdg_shell_state,
             layer_shell_state,
@@ -730,7 +776,14 @@ impl TheCore {
             popups,
             seat,
             udev: None,
-        }
+        };
+        // Publish an input state immediately, so `Core1.GetInputState` never
+        // answers with a bare `{}` a client would have to special-case. With no
+        // libinput devices yet (winit always; TTY until the first DeviceAdded)
+        // this reports both classes absent, plus the repeat info actually in
+        // force — which is a true answer, not a placeholder.
+        state.publish_input_state();
+        state
     }
 
     /// Spawn the Shell Bus on its own thread and insert its command channel into the
@@ -847,6 +900,7 @@ impl TheCore {
                         DbusCmd::MoveWindow { id, ws } => {
                             data.state.move_window_by_id(id, ws as usize)
                         }
+                        DbusCmd::ReloadInput => data.state.apply_input_config(),
                         DbusCmd::Quit => {
                             // Fade the scene to black first (a session shouldn't
                             // vanish mid-frame); the fade's completion — or its
@@ -972,10 +1026,9 @@ impl TheCore {
         // A helper for the accept path shared by both socket modes: accept and
         // register the client, logging (not panicking) on a per-client failure.
         let insert_client = move |stream: std::os::unix::net::UnixStream, data: &mut CalloopData| {
-            if let Err(err) = data
-                .display_handle
-                .insert_client(stream, Arc::new(ClientState::default()))
-            {
+            // Resolve the permission BEFORE the stream moves into insert_client.
+            let client_state = Arc::new(ClientState::for_stream(&stream));
+            if let Err(err) = data.display_handle.insert_client(stream, client_state) {
                 tracing::warn!(?err, "failed to insert a new wayland client");
             }
         };
@@ -1633,7 +1686,9 @@ impl TheCore {
     /// [`drop_target`](crate::layout::Layout::drop_target)) and request a repaint.
     /// Driven by [`DragTileGrab`](crate::grabs::DragTileGrab) on each motion.
     pub fn update_drag_preview(&mut self, pos: Point<f64, Logical>) {
-        let preview = self.with_layout(|layout, space, area| layout.drop_target(space, area, pos));
+        let out = self.output_name_at(pos);
+        let preview =
+            self.with_layout_on(&out, |layout, space, area| layout.drop_target(space, area, pos));
         if preview != self.drag_preview {
             // Restart the fade/scale-in only when the drop ZONE changes (not when the
             // pill merely follows the cursor within the same zone).
@@ -1670,37 +1725,240 @@ impl TheCore {
         &mut self,
         f: impl FnOnce(&mut dyn Layout, &mut Space<Window>, LayoutArea) -> R,
     ) -> R {
+        let output = self.layout_output_name();
+        let area = self.area();
+        self.with_layout_in(&output, area, f)
+    }
+
+    /// The outputs the tiling layout runs on, in a stable order: every non-mirror
+    /// output. A MIRROR shows its source's pixels, so laying out into it separately
+    /// would fight the source.
+    pub fn layout_outputs(&self) -> Vec<smithay::output::Output> {
+        self.space
+            .outputs()
+            .filter(|o| !self.displays.mirrors.contains_key(&o.name()))
+            .cloned()
+            .collect()
+    }
+
+    /// The output whose layout answers workspace-wide questions (mode name, whether a
+    /// window floats): the one the layout is "anchored" to. See `layout_output`.
+    pub fn layout_output_name(&self) -> String {
+        self.layout_output().map(|o| o.name()).unwrap_or_default()
+    }
+
+    /// The output `window` belongs to: the one containing the centre of its geometry.
+    /// A window straddling two screens has ONE owner, so it cannot be laid out twice.
+    pub fn output_name_for_window(&self, window: &Window) -> String {
+        let centre = self.space.element_location(window).map(|loc| {
+            let size = window.geometry().size;
+            loc + smithay::utils::Point::<i32, Logical>::from((size.w / 2, size.h / 2))
+        });
+        centre
+            .and_then(|c| {
+                self.space
+                    .outputs()
+                    .find(|o| {
+                        !self.displays.mirrors.contains_key(&o.name())
+                            && self.space.output_geometry(o).is_some_and(|g| g.contains(c))
+                    })
+                    .map(|o| o.name())
+            })
+            .unwrap_or_else(|| self.layout_output_name())
+    }
+
+    /// The output under `pos` (global logical), else the layout output.
+    pub fn output_name_at(&self, pos: Point<f64, Logical>) -> String {
+        let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
+        self.space
+            .outputs()
+            .find(|o| {
+                !self.displays.mirrors.contains_key(&o.name())
+                    && self.space.output_geometry(o).is_some_and(|g| g.contains(p))
+            })
+            .map(|o| o.name())
+            .unwrap_or_else(|| self.layout_output_name())
+    }
+
+    /// Run `f` against the active workspace's layout FOR ONE OUTPUT, with that
+    /// output's own work area. Every layout operation is scoped to a screen — which
+    /// is what lets a window tile, resize and reflow on the monitor it is actually on.
+    pub fn with_layout_on<R>(
+        &mut self,
+        output_name: &str,
+        f: impl FnOnce(&mut dyn Layout, &mut Space<Window>, LayoutArea) -> R,
+    ) -> R {
+        let area = self.work_area_for(output_name);
+        self.with_layout_in(output_name, area, f)
+    }
+
+    /// Arrange EVERY output's layout. Replaces the old single `arrange`, which laid
+    /// every window in the session out over one screen's rect.
+    pub fn arrange_all(&mut self) {
+        // Prune layouts for monitors that are gone first, or every connector name ever
+        // seen would keep a layout (and its per-window state) alive for the session.
+        let live: std::collections::HashSet<String> =
+            self.space.outputs().map(|o| o.name()).collect();
+        for ws in &mut self.workspaces {
+            ws.retain_outputs(&live);
+        }
+        for output in self.layout_outputs() {
+            let name = output.name();
+            self.with_layout_on(&name, |layout, space, area| layout.arrange(space, area));
+        }
+    }
+
+    /// The work area of the output named `output_name`, falling back to the layout
+    /// output's when that output is gone.
+    pub fn work_area_for(&self, output_name: &str) -> LayoutArea {
+        let rect = self
+            .space
+            .outputs()
+            .find(|o| o.name() == output_name)
+            .and_then(|o| self.work_area_of(o))
+            .unwrap_or_else(|| self.non_exclusive_geometry());
+        LayoutArea {
+            rect,
+            scroll: (0.0, 0.0).into(),
+        }
+    }
+
+    /// Drop `window` from EVERY output's layout in the active workspace. A window is
+    /// only ever tracked by one screen's layout, but which one is not always known at
+    /// the call site (it may already have been unmapped), and `forget` is idempotent.
+    pub fn forget_window_everywhere(&mut self, window: &Window) {
+        let idx = self.active_workspace;
+        for layout in self.workspaces[idx].layouts.values_mut() {
+            layout.forget(window);
+        }
+    }
+
+    /// Whether a STASHED window belongs to `output_name`. A stash entry carries a
+    /// global location and no output of its own, so ownership is decided the same way
+    /// as for live windows: the screen its centre lands on.
+    pub fn stash_belongs_to(
+        &self,
+        window: &Window,
+        loc: Point<i32, Logical>,
+        output_name: &str,
+    ) -> bool {
+        let size = window.geometry().size;
+        let centre = loc + Point::<i32, Logical>::from((size.w / 2, size.h / 2));
+        let owner = self
+            .space
+            .outputs()
+            .find(|o| {
+                !self.displays.mirrors.contains_key(&o.name())
+                    && self.space.output_geometry(o).is_some_and(|g| g.contains(centre))
+            })
+            .map(|o| o.name())
+            .unwrap_or_else(|| self.layout_output_name());
+        owner == output_name
+    }
+
+    /// Whether the screen `window` is on participates in workspace switching. With
+    /// `layout.workspacesOnlyOnPrimary` only the primary does, so a maximise on a
+    /// secondary screen must not conjure a workspace that screen never shows.
+    pub fn screen_has_workspaces(&self, window: &Window) -> bool {
+        if !layout_config().workspaces_only_on_primary {
+            return true;
+        }
+        self.output_name_for_window(window) == self.layout_output_name()
+    }
+
+    /// Every output's tab bars. Shell chrome is drawn for the whole desk, so it has to
+    /// come from every screen's layout, not just one.
+    pub fn all_tab_bars(&mut self) -> Vec<crate::layout::TabBar> {
+        let mut out = Vec::new();
+        for output in self.layout_outputs() {
+            let name = output.name();
+            out.extend(self.with_layout_on(&name, |layout, _, _| layout.tab_bars().to_vec()));
+        }
+        out
+    }
+
+    /// Every output's tile rects (see [`Self::all_tab_bars`]).
+    pub fn all_tiles(&mut self) -> Vec<(crate::layout::WinId, Rectangle<i32, Logical>)> {
+        let mut out = Vec::new();
+        for output in self.layout_outputs() {
+            let name = output.name();
+            out.extend(self.with_layout_on(&name, |layout, _, _| layout.tiles()));
+        }
+        out
+    }
+
+    /// Hand `window` to the layout of the output under `pos`, if it is not already
+    /// there. A drag that crosses monitors has to MOVE the window between layouts:
+    /// every other output forgets it and the target adopts it, because the target's
+    /// `drag_end` relocate only works on a window already in its tree. Returns true
+    /// when a handover happened, so the caller knows the drop point was consumed.
+    pub fn hand_window_to_output(&mut self, window: &Window, output_name: &str) -> bool {
+        let Some(id) = crate::layout::window_state(window).map(|s| s.id) else {
+            return false;
+        };
+        let idx = self.active_workspace;
+        if self.workspaces[idx]
+            .layout(output_name)
+            .is_some_and(|l| l.tracks(id))
+        {
+            return false; // already this screen's window
+        }
+        let others: Vec<String> = self.workspaces[idx]
+            .layouts
+            .keys()
+            .filter(|n| n.as_str() != output_name)
+            .cloned()
+            .collect();
+        for name in others {
+            if let Some(layout) = self.workspaces[idx].layouts.get_mut(&name) {
+                layout.forget(window);
+            }
+        }
+        let w = window.clone();
+        self.with_layout_on(output_name, |layout, space, area| {
+            layout.map_new(space, area, w)
+        });
+        true
+    }
+
+    /// Where a window the user is mapping RIGHT NOW should go: the name and work area
+    /// of the output under the pointer. A desktop puts a window you just opened on the
+    /// screen you are working on.
+    pub fn pointer_layout_target(&self) -> (String, LayoutArea) {
+        let rect = self.pointer_work_area();
+        let centre = smithay::utils::Point::<f64, Logical>::from((
+            (rect.loc.x + rect.size.w / 2) as f64,
+            (rect.loc.y + rect.size.h / 2) as f64,
+        ));
+        (
+            self.output_name_at(centre),
+            LayoutArea {
+                rect,
+                scroll: (0.0, 0.0).into(),
+            },
+        )
+    }
+
+    /// [`Self::with_layout_on`] against an explicit area. Used for placing a NEW
+    /// window, which goes on the output under the POINTER (see
+    /// [`Self::pointer_work_area`]).
+    pub fn with_layout_in<R>(
+        &mut self,
+        output_name: &str,
+        area: LayoutArea,
+        f: impl FnOnce(&mut dyn Layout, &mut Space<Window>, LayoutArea) -> R,
+    ) -> R {
         // The configurable tile gutter rides along on every layout pass — the
         // TTL-cached read keeps a Settings change (`layout.gap`) live within
         // seconds without a config-watch thread.
         crate::layout::tiled::set_gap(layout_config().gap);
-        let area = self.area();
         let idx = self.active_workspace;
-
-        // Disjoint field borrows: the guard owns the layout slot, `f` gets the space.
+        // Disjoint field borrows: `workspaces` and `space` are sibling fields, so both
+        // can be borrowed mutably at once. The layout is created on demand for an
+        // output that has not been laid out on yet.
         let space = &mut self.space;
-        let slot = &mut self.workspaces[idx].layout;
-
-        /// Restores the taken layout into its slot on drop (normal return or panic).
-        struct Restore<'a> {
-            slot: &'a mut Box<dyn Layout>,
-            layout: Option<Box<dyn Layout>>,
-        }
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                if let Some(layout) = self.layout.take() {
-                    *self.slot = layout;
-                }
-            }
-        }
-
-        let taken = std::mem::replace(slot, Box::new(crate::layout::floating::Floating));
-        let mut guard = Restore {
-            slot,
-            layout: Some(taken),
-        };
-        let layout = guard.layout.as_deref_mut().expect("layout taken above");
-        f(layout, space, area)
+        let layout = self.workspaces[idx].layout_mut(output_name);
+        f(layout.as_mut(), space, area)
     }
 
     /// Show/hide the app launcher (bound to `Super+Space`; see [`crate::input`]).
@@ -2413,6 +2671,76 @@ impl TheCore {
         }
     }
 
+    /// Re-read `config.json`'s `input` section and push it at the hardware:
+    /// every libinput device we own, plus the seat keyboard's repeat info.
+    /// Driven by `Core1.ReloadInput` right after the settings app writes the
+    /// file, so a slider drag moves the real pointer.
+    ///
+    /// Best-effort by design — a device that rejects a setting keeps its old
+    /// one and the rest still apply. Input tuning must never take the session
+    /// down with it.
+    pub fn apply_input_config(&mut self) {
+        // No usable answer (unreadable file, half-written JSON, malformed
+        // section) means change NOTHING — not "apply the defaults". A reload
+        // that races another writer must never yank the user's settings back.
+        let Some(cfg) = crate::inputcfg::read() else {
+            tracing::warn!("input: config unusable; leaving the current input settings in place");
+            return;
+        };
+        // Cache BEFORE applying: everything downstream (hot-plug, state
+        // publishing) reads this, never the file.
+        self.input_cfg = cfg;
+        let cfg = self.input_cfg.clone();
+        for device in &mut self.input_devices {
+            crate::inputcfg::apply_to_device(device, &cfg);
+        }
+        if let Some(kbd) = self.seat.get_keyboard() {
+            // NOTE the flipped argument order vs add_keyboard: (rate, delay).
+            kbd.change_repeat_info(cfg.keyboard.repeat_rate, cfg.keyboard.repeat_delay);
+        }
+        self.publish_input_state();
+        tracing::info!(
+            devices = self.input_devices.len(),
+            repeat_delay = cfg.keyboard.repeat_delay,
+            repeat_rate = cfg.keyboard.repeat_rate,
+            "input: re-applied the config.json input section"
+        );
+    }
+
+    /// Read the effective settings back off the hardware and publish them for
+    /// `Core1.GetInputState`. The settings app renders its switches from this,
+    /// so it never has to invent a "libinput default" that differs per device.
+    pub fn publish_input_state(&self) {
+        // The CACHED repeat info, which is what is actually in force on the
+        // seat — re-reading the file here would report values that were never
+        // applied (and do file I/O on a hot-plug path).
+        let state =
+            crate::inputcfg::state_of_devices(&self.input_devices, self.input_cfg.keyboard);
+        let json = serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string());
+        self.shared.set_input_state_json(json);
+    }
+
+    /// A libinput device appeared (TTY backend): configure it before its first
+    /// event and remember it for later reloads.
+    pub fn input_device_added(&mut self, mut device: smithay::reexports::input::Device) {
+        let cfg = self.input_cfg.clone();
+        crate::inputcfg::apply_to_device(&mut device, &cfg);
+        // Replug of a device we already track (libinput can re-add after a
+        // suspend/VT cycle): replace rather than accumulate duplicates.
+        if let Some(slot) = self.input_devices.iter_mut().find(|d| **d == device) {
+            *slot = device;
+        } else {
+            self.input_devices.push(device);
+        }
+        self.publish_input_state();
+    }
+
+    /// A libinput device went away: stop holding a reference to it.
+    pub fn input_device_removed(&mut self, device: &smithay::reexports::input::Device) {
+        self.input_devices.retain(|d| d != device);
+        self.publish_input_state();
+    }
+
     /// Ring the system bell: play the user's alert sound (`shell.alertSound`
     /// in config.json — same contract as the notification daemon; 'none'
     /// silences). Rate-limited so holding backspace can't stack players;
@@ -2438,14 +2766,7 @@ impl TheCore {
                 Some((at, v)) if at.elapsed() < Duration::from_secs(2) => v.clone(),
                 _ => {
                     let resolved = (|| {
-                        let path = std::env::var("THESHELL_CONFIG").unwrap_or_else(|_| {
-                            format!(
-                                "{}/.config/theshell/config.json",
-                                std::env::var("HOME").unwrap_or_default()
-                            )
-                        });
-                        let text = std::fs::read_to_string(path).ok()?;
-                        let cfg: serde_json::Value = serde_json::from_str(&text).ok()?;
+                        let cfg = crate::shellcfg::read_json()?;
                         match cfg.get("shell")?.get("alertSound")?.as_str()? {
                             "none" => Some(None), // explicit silence
                             p if std::path::Path::new(p).exists() => {
@@ -2524,6 +2845,23 @@ impl TheCore {
     pub(crate) fn finish_shutdown(&mut self) {
         if !self.shutdown_requested {
             self.shutdown_requested = true;
+            self.loop_signal.stop();
+        }
+    }
+
+    /// Give up: end the event loop with a failure `run()` reports as an `Err`. Use only
+    /// where continuing would leave the user with a session they can neither see nor
+    /// escape — a restart by the supervisor is strictly better than sitting there. The
+    /// FIRST reason wins, so the original cause survives any later cascade.
+    pub(crate) fn fail_fatally(&mut self, reason: impl Into<String>) {
+        // A logout already in flight WINS. Outputs legitimately go away during the exit
+        // fade, and turning that into a non-zero exit would make the supervisor relaunch
+        // the compositor the user just asked to close.
+        if self.shutdown_requested || self.shutdown_fade_started.is_some() {
+            return;
+        }
+        if self.fatal.is_none() {
+            self.fatal = Some(reason.into());
             self.loop_signal.stop();
         }
     }
@@ -2743,6 +3081,52 @@ pub const VT_PENDING_TTL: Duration = Duration::from_secs(60);
 #[derive(Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
+    /// May this client bind `zwlr_screencopy_v1`? Decided ONCE, from the connecting
+    /// socket's peer credentials, before the client has sent a single request — so the
+    /// answer cannot be influenced by anything the client does later. See
+    /// [`crate::authz::pid_is_screencast_portal`].
+    pub screencast_allowed: bool,
+}
+
+/// The pid on the other end of a connected AF_UNIX socket, or `None`.
+///
+/// `UnixStream::peer_cred` is still nightly-only, so this is the `SO_PEERCRED`
+/// getsockopt it wraps. The kernel fills the struct at CONNECT time, so it cannot be
+/// spoofed by the peer and stays valid even if the peer later execs or exits.
+fn peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` is a correctly sized, initialised `ucred` and `len` describes it;
+    // the fd is borrowed from a live `UnixStream` for the duration of the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::addr_of_mut!(cred).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    (rc == 0 && cred.pid > 0).then_some(cred.pid as u32)
+}
+
+impl ClientState {
+    /// Build the per-client state for a freshly accepted connection, resolving the
+    /// screencast permission from the socket's peer credentials while they are still
+    /// unambiguous (the peer is alive and has done nothing yet).
+    fn for_stream(stream: &std::os::unix::net::UnixStream) -> Self {
+        let screencast_allowed = peer_pid(stream)
+            .is_some_and(crate::authz::pid_is_screencast_portal);
+        Self {
+            compositor_state: CompositorClientState::default(),
+            screencast_allowed,
+        }
+    }
 }
 
 impl ClientData for ClientState {
@@ -2844,6 +3228,16 @@ mod tests {
 pub struct LayoutCfg {
     pub gap: i32,
     pub new_workspaces: crate::layout::LayoutKind,
+    /// `layout.workspacesOnlyOnPrimary` — switching workspace only changes the PRIMARY
+    /// screen; every other monitor keeps its windows, the way GNOME's
+    /// `workspaces-only-on-primary` behaves. Off by default: it changes what a
+    /// workspace switch does, which should be the user's explicit choice.
+    pub workspaces_only_on_primary: bool,
+    /// `layout.maximizeToNewWorkspace` — the maximise button gives a window a
+    /// workspace of its own (created on the fly, collapsing when it unmaximises),
+    /// instead of just filling the current screen. Only on screens that HAVE
+    /// workspaces: with `workspaces_only_on_primary` that is the primary alone.
+    pub maximize_to_new_workspace: bool,
 }
 
 pub fn layout_config() -> LayoutCfg {
@@ -2858,14 +3252,7 @@ pub fn layout_config() -> LayoutCfg {
         }
     }
     let cfg = (|| {
-        let path = std::env::var("THESHELL_CONFIG").unwrap_or_else(|_| {
-            format!(
-                "{}/.config/theshell/config.json",
-                std::env::var("HOME").unwrap_or_default()
-            )
-        });
-        let text = std::fs::read_to_string(path).ok()?;
-        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let v = crate::shellcfg::read_json()?;
         let l = v.get("layout")?;
         let gap = l.get("gap").and_then(|g| g.as_i64()).map(|g| g.clamp(0, 128) as i32);
         let mode = l
@@ -2876,11 +3263,21 @@ pub fn layout_config() -> LayoutCfg {
             gap: gap.unwrap_or(4),
             new_workspaces: mode
                 .unwrap_or(crate::layout::LayoutKind::Mixed(crate::layout::tiled::TilingStrategy::Bsp)),
+            workspaces_only_on_primary: l
+                .get("workspacesOnlyOnPrimary")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false),
+            maximize_to_new_workspace: l
+                .get("maximizeToNewWorkspace")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false),
         })
     })()
     .unwrap_or(LayoutCfg {
         gap: 4,
         new_workspaces: crate::layout::LayoutKind::Mixed(crate::layout::tiled::TilingStrategy::Bsp),
+        workspaces_only_on_primary: false,
+        maximize_to_new_workspace: false,
     });
     *guard = Some((Instant::now(), cfg));
     cfg

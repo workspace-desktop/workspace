@@ -668,6 +668,28 @@ impl DisplayState {
                 self.disabled.insert(connector.clone());
             }
         }
+        // An arrangement that switches off EVERY connected monitor leaves a session the
+        // user cannot see — including the settings page that would undo it. `Apply`
+        // already refuses it (see `validate_apply`), but a profile read off disk skips
+        // that check, so enforce the same floor here. Doing it in `rederive` rather than
+        // at one call site is what keeps `disabled`, `offline`, `mirrors`, `primary`,
+        // the Outputs1 snapshot and the udev reconcile agreeing on one set; an override
+        // applied during a single scan is silently undone by the next one.
+        if !self.connected.is_empty()
+            && self.connected.keys().all(|c| self.disabled.contains(c))
+        {
+            tracing::warn!(
+                "displays: the saved arrangement disables every connected monitor; \
+                 re-enabling them so the session stays usable"
+            );
+            let connected = &self.connected;
+            for (connector, cfg) in self.desired.iter_mut() {
+                if connected.contains_key(connector) {
+                    cfg.enabled = true;
+                }
+            }
+            self.disabled.retain(|c| !self.connected.contains_key(c));
+        }
         for (connector, cfg) in &self.desired {
             if !cfg.enabled {
                 continue;
@@ -1457,6 +1479,47 @@ mod tests {
             ]}"#,
         );
         assert!(validate_apply(&bad, &outputs).is_err());
+    }
+
+    /// A hand-edited displays.json can say what `Apply` may not. Disabling every
+    /// connected monitor produces a session with no output at all: nothing painted,
+    /// no settings page to undo it, and no way out from inside. The floor lives in
+    /// `rederive` so every consumer — the udev scan, the hotplug reconcile, the
+    /// Outputs1 snapshot — sees the same corrected set.
+    #[test]
+    fn rederive_refuses_to_disable_every_connected_monitor() {
+        let mut ds = DisplayState::default();
+        ds.connected.insert("DP-1".into(), id("A", "one", "1"));
+        ds.connected.insert("DP-2".into(), id("B", "two", "2"));
+        for c in ["DP-1", "DP-2"] {
+            ds.desired.insert(
+                c.into(),
+                MonitorConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+            );
+        }
+        ds.rederive();
+        assert!(ds.disabled.is_empty(), "every monitor was left disabled");
+        assert!(ds.desired.values().all(|c| c.enabled));
+
+        // Disabling SOME of them is a legitimate choice and must still be honoured.
+        ds.desired.get_mut("DP-2").unwrap().enabled = false;
+        ds.rederive();
+        assert_eq!(ds.disabled.iter().collect::<Vec<_>>(), vec!["DP-2"]);
+
+        // A disabled connector that is NOT plugged in does not trip the floor.
+        ds.desired.insert(
+            "HDMI-A-1".into(),
+            MonitorConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        ds.rederive();
+        assert!(ds.disabled.contains("HDMI-A-1"));
+        assert!(ds.disabled.contains("DP-2"));
     }
 
     #[test]

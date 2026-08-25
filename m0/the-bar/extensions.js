@@ -255,6 +255,10 @@ export class ExtensionHost {
         this._rootMonitors = [];
         for (const id of this._pendingRootAdds.values()) GLib.source_remove(id);
         this._pendingRootAdds.clear();
+        if (this._rootRecovery) {
+            for (const id of this._rootRecovery.values()) GLib.source_remove(id);
+            this._rootRecovery.clear();
+        }
         if (this._seedRetry) {
             GLib.source_remove(this._seedRetry);
             this._seedRetry = 0;
@@ -1148,9 +1152,49 @@ export class ExtensionHost {
                 this._scheduleRootAdd(dir);
             } else if (event === E.DELETED || event === E.MOVED_OUT) {
                 this._unloadByDir(dir);
+                // The ROOT itself can go (an installer replacing the payload
+                // tree). Its monitor dies with it, so nothing would ever notice
+                // the tree coming back — the bar just stayed empty, with the
+                // power menu it was hosting (dogfooding report: "the top bar is
+                // now empty so i don't know how to even log out"). Poll for the
+                // root's return and re-discover.
+                this._scheduleRootRecovery(root);
             }
         });
         this._rootMonitors.push(monitor);
+    }
+
+    /// Wait for a vanished extension root to reappear, then rediscover it and
+    /// re-arm its watcher. Bounded: gives up after ~60s so a permanently removed
+    /// root costs one minute of 2s polls, not a forever timer.
+    _scheduleRootRecovery(root) {
+        this._rootRecovery ??= new Map();
+        if (this._rootRecovery.has(root)) return;
+        if (GLib.file_test(root, GLib.FileTest.IS_DIR)) return; // still there
+        let tries = 0;
+        const id = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 2, () => {
+            if (this._disposed) {
+                this._rootRecovery.delete(root);
+                return GLib.SOURCE_REMOVE;
+            }
+            tries += 1;
+            if (GLib.file_test(root, GLib.FileTest.IS_DIR)) {
+                this._rootRecovery.delete(root);
+                log(`[bar/host] extension root came back: ${root}`);
+                this._discoverRoot(root)
+                    .then(() => {
+                        if (!this._disposed) this._watchRoot(root);
+                    })
+                    .catch((e) => logError(e, '[bar/host] root recovery failed'));
+                return GLib.SOURCE_REMOVE;
+            }
+            if (tries >= 30) {
+                this._rootRecovery.delete(root);
+                return GLib.SOURCE_REMOVE;
+            }
+            return GLib.SOURCE_CONTINUE;
+        });
+        this._rootRecovery.set(root, id);
     }
 
     _watchExtensionDir(dir, uuid) {

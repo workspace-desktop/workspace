@@ -183,13 +183,14 @@ function buildPanel(ctx) {
             w.present();
             identifyWins.push(w);
         }
-        if (identifyWins.length) {
-            identifyTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2500, () => {
-                identifyTimer = 0;
-                hideIdentify();
-                return GLib.SOURCE_REMOVE;
-            });
-        }
+    };
+
+    // Badges stay up for as long as the Displays page is open (the user asked to
+    // see which screen is which WHILE arranging them, not for a 2.5s flash).
+    // Re-shown whenever the state reloads so a hotplug/enable keeps them right.
+    const refreshIdentify = () => {
+        if (!canIdentify || destroyed) return;
+        showIdentify();
     };
 
     const modeRow = new Gtk.Box({ spacing: 6 });
@@ -200,7 +201,6 @@ function buildPanel(ctx) {
     } catch (e) {
         canIdentify = false;
     }
-    let identifiedOnce = false;
     const identifyBtn = new Gtk.Button({ label: 'Identify', visible: canIdentify });
     identifyBtn.connect('clicked', () => showIdentify());
     modeRow.append(identifyBtn);
@@ -635,10 +635,7 @@ function buildPanel(ctx) {
                 canvas.queue_draw();
                 // First state load: flash the badges so "which screen is
                 // which" is answered the moment the panel opens.
-                if (!identifiedOnce && canIdentify && working.length > 1) {
-                    identifiedOnce = true;
-                    showIdentify();
-                }
+                refreshIdentify();
             } catch (e) {
                 status.set_label(`Could not read display state: ${e.message}`);
             }

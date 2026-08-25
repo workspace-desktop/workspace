@@ -165,7 +165,25 @@ app.connect('activate', () => {
     }
     _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib });
 
-    const ctx = { getWindow: () => win, oops };
+    // Page teardown. `Gtk.Widget::destroy` is NOT usable for this in GJS: it is
+    // emitted from dispose, and the JS wrapper holds a reference, so it does not
+    // fire when the window closes — it fires whenever the GC gets around to it,
+    // if ever. Pages that poll or hold a bus subscription therefore register
+    // here instead, and the window drives teardown on close-request.
+    const teardowns = new Set();
+    const runTeardowns = () => {
+        for (const fn of teardowns) {
+            try { fn(); } catch (e) { logError(e, 'the-settings: a page teardown threw'); }
+        }
+        teardowns.clear();
+    };
+    win.connect('close-request', () => {
+        runTeardowns();
+        return false; // let the close proceed
+    });
+    app.connect('shutdown', runTeardowns);
+
+    const ctx = { getWindow: () => win, oops, onTeardown: (fn) => teardowns.add(fn) };
 
     // --- content stack (pages lazily built on first visit) ---
     const stack = new Gtk.Stack({

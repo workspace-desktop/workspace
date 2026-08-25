@@ -75,16 +75,22 @@ fi
 # logout — squatting GNOME's display socket until a reboot).
 # Exit after cleanup: on INT/TERM (the display manager ending the session) we
 # must NOT fall back into the supervision loop and relaunch the compositor.
+# Stop the session's units. With a non-empty first argument the display socket's
+# filesystem node is LEFT ALONE — used on the way INTO a session, where systemd is
+# about to bind it again and unlinking it would only risk stranding the new one
+# (systemd unlinks a stale AF_UNIX node itself before binding).
 cleanup_units() {
     systemctl --user stop workspace-session.target 2>/dev/null || true
     # Explicitly, not only via PartOf: a FAILED target start never propagates
     # stop to units that already started.
     systemctl --user stop workspace-wayland.socket workspace-compositor.service 2>/dev/null || true
+    [ -n "${1:-}" ] && return 0
     # RemoveOnStop=no keeps the FILESYSTEM node after the unit stops (by design,
-    # for compositor restarts). On the way OUT of the session, remove it — but
-    # only while no compositor holds it, so a teardown race can't unlink a live
-    # display (bot review).
-    if ! systemctl --user is-active --quiet workspace-compositor.service 2>/dev/null; then
+    # for compositor restarts). On the way OUT of the session, remove it — but only
+    # once BOTH the socket unit that OWNS the path and the compositor that may hold
+    # it are down, so a teardown race can't unlink a live display (bot review).
+    if ! systemctl --user is-active --quiet workspace-wayland.socket 2>/dev/null \
+        && ! systemctl --user is-active --quiet workspace-compositor.service 2>/dev/null; then
         rm -f "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/wayland-0" 2>/dev/null || true
     fi
 }
@@ -92,8 +98,40 @@ cleanup_units() {
 # failed-start exit 1 into success, so GDM believed a dead session started —
 # bot review). INT/TERM is the display manager's deliberate teardown: exit 0,
 # which then flows through the EXIT trap's cleanup with rc=0.
+#
+# HUP is NOT optional. logind creates session scopes with SendSIGHUP=yes, so at
+# logout it sends SIGTERM and then SIGHUP to every process in the scope. Without a
+# HUP trap bash dies on that second signal WITHOUT running the TERM trap or the
+# EXIT trap, so cleanup_units never ran — and because the units live in the user
+# manager (which lingers past the session scope), the compositor, the wayland
+# socket and every component survived the logout. The next login then found
+# workspace-session.target already active, started nothing, and adopted the old
+# VT-switched-away compositor: a desktop that could never draw again.
 trap 'rc=$?; cleanup_units; exit $rc' EXIT
-trap 'exit 0' INT TERM
+trap 'exit 0' INT TERM HUP
+
+# Never inherit a previous session. The trap above is the first line of defence,
+# but it cannot cover every way a session can end (SIGKILL, a crashed script, a
+# killed user manager), and the failure mode is the worst one we have: a login
+# that silently attaches to a dead compositor. Starting from a clean slate costs
+# nothing when there is nothing to clean.
+if systemctl --user is-active --quiet workspace-session.target 2>/dev/null \
+    || systemctl --user is-active --quiet workspace-compositor.service 2>/dev/null; then
+    echo "workspace: a previous session was still up; tearing it down first" >&2
+    cleanup_units keep-socket-node
+    # A teardown that did NOT converge means the units are wedged, and starting on
+    # top of them would silently re-adopt the previous session — the very failure
+    # this guard exists to prevent. A login the display manager reports as failed is
+    # the better outcome: the user lands back at the greeter with a message.
+    if systemctl --user is-active --quiet workspace-compositor.service 2>/dev/null; then
+        systemctl --user kill --signal=KILL workspace-compositor.service 2>/dev/null || true
+        sleep 1
+    fi
+    if systemctl --user is-active --quiet workspace-compositor.service 2>/dev/null; then
+        echo "workspace: could not tear down the previous session; refusing to start" >&2
+        exit 1
+    fi
+fi
 
 # Bring the session scaffolding up (socket, autostart target).
 systemctl --user start workspace-session.target || {
