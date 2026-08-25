@@ -3055,7 +3055,16 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
         // nothing; keeping it would also keep the port dark if the GPU came
         // back with a real monitor behind that name (review).
         for name in &backend.phantom_connectors {
-            state.displays.phantom.remove(name);
+            // Connector names are per GPU: two cards can both have a "DP-1". The
+            // verdict map is keyed by name, so only retire it when no surviving
+            // GPU holds the same verdict for the same name (Greptile).
+            let held_elsewhere = udev
+                .backends
+                .values()
+                .any(|b| b.phantom_connectors.contains(name));
+            if !held_elsewhere {
+                state.displays.phantom.remove(name);
+            }
         }
         for name in &backend.known_connectors {
             state.displays.connected.remove(name);
