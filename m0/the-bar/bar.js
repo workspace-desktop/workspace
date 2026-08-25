@@ -152,12 +152,17 @@ app.connect('activate', () => {
         // Which screen each bar goes on is homes.js's decision (pure, tested): the
         // primary, every screen, a pinned port — or, for a pinned port that is gone,
         // the biggest screen left, as an orphan listed first so it sits outermost.
-        const homes = resolveHomes(want, liveMonitors(), primaryConnector(), orphanChoices);
+        const monitors = liveMonitors();
+        const homes = resolveHomes(want, monitors, primaryConnector(), orphanChoices);
         const wantKeys = new Set(homes.map((h) => instanceKey(h.bar.id, h.connector)));
         for (const [key, inst] of [...bars]) {
             if (!wantKeys.has(key)) {
                 log(`the-bar: removing bar '${key}'`);
-                inst.destroy();
+                try {
+                    inst.destroy();
+                } catch (e) {
+                    logError(e, `the-bar: teardown of '${key}' failed (continuing)`);
+                }
                 bars.delete(key);
             }
         }
@@ -207,7 +212,7 @@ app.connect('activate', () => {
         for (const h of homes) if (h.orphanOf && h.connector) orphanLanding.set(h.orphanOf, h.connector);
         // Screens some enabled bar is still pinned to but that are not here: the
         // set an orphan can exist for, BEFORE the user's answer filters any out.
-        const live = liveMonitors().map((m) => m.connector);
+        const live = monitors.map((m) => m.connector);
         const pinnedAway = new Set(want
             .map((b) => b.output || 'primary')
             .filter((o) => o !== 'primary' && o !== 'all' && !live.includes(o)));
@@ -259,7 +264,9 @@ app.connect('activate', () => {
             if (orphanChoices.has(conn) || orphanGrace.has(conn) || orphanNotice.has(conn)) continue;
             orphanGrace.set(conn, GLib.timeout_add(GLib.PRIORITY_DEFAULT, ORPHAN_GRACE_MS, () => {
                 orphanGrace.delete(conn);
-                // Still gone? (A return in the meantime cleared us above.)
+                // Still gone, still pinned, still unanswered? (A return or a config
+                // edit in the meantime cleared us above; belt and braces here.)
+                if (orphanChoices.has(conn)) return GLib.SOURCE_REMOVE;
                 if (liveMonitors().some((m) => m.connector === conn)) return GLib.SOURCE_REMOVE;
                 const landing = orphanLanding.get(conn) ?? 'another screen';
                 orphanNotice.set(conn, 0);
@@ -280,12 +287,22 @@ app.connect('activate', () => {
                             + (key === 'both' ? 'both sets of bars' : key === 'this' ? `${landing}'s bars` : `${conn}'s bars`));
                         syncBars();
                     },
+                    // Closed without an answer (dismissed, expired): that IS an
+                    // answer — leave both — and the question is not asked again
+                    // for this unplug (review).
+                    onClose: () => {
+                        orphanNotice.delete(conn);
+                        if (!orphanChoices.has(conn)) orphanChoices.set(conn, 'both');
+                    },
                 }).then((id) => {
-                    // 0 = no daemon answered. Forget the attempt so the next rebuild
-                    // asks again rather than never (review); a daemon that is
-                    // absent for good simply means both sets of bars stay.
-                    if (id === 0) orphanNotice.delete(conn);
-                    else if (orphanNotice.has(conn)) orphanNotice.set(conn, id);
+                    // 0 = no daemon answered. Same as no answer: both sets stay,
+                    // and a session without a daemon is not asked on every rebuild.
+                    if (id === 0) {
+                        orphanNotice.delete(conn);
+                        orphanChoices.set(conn, 'both');
+                    } else if (orphanNotice.has(conn)) {
+                        orphanNotice.set(conn, id);
+                    }
                 });
                 return GLib.SOURCE_REMOVE;
             }));
@@ -888,6 +905,12 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
                 if (emptyRebuild) {
                     GLib.source_remove(emptyRebuild);
                     emptyRebuild = 0;
+                }
+                // A bar torn down mid-slide (an outputs rebuild, an orphan moving):
+                // the tick must not keep addressing a destroyed window (review).
+                if (_slideTick) {
+                    win.remove_tick_callback(_slideTick);
+                    _slideTick = 0;
                 }
                 host.dispose();
                 win.destroy();

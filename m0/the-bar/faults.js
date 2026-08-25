@@ -192,8 +192,9 @@ export class FaultLedger {
                             const lifted = r.quarantined && r.hard < QUARANTINE_HARD;
                             r.soft = 0;
                             if (lifted) {
+                                // `last` stays: `_decay` needs it for any hard strikes
+                                // left to keep ageing (review).
                                 r.quarantined = false;
-                                r.last = 0;
                                 log(`[bar/faults] lifting the quarantine of ${uuid}: it was `
                                     + `tripped by slow-callback strikes counted on the wall `
                                     + `clock (ledger v1), which blamed extensions for a busy `
