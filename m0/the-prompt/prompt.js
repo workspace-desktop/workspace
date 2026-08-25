@@ -20,6 +20,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import { installUserTheme } from '../the-theme/theme.js';
 
 const LayerShell = await import('gi://Gtk4LayerShell')
     .then((m) => m.default)
@@ -123,6 +124,13 @@ app.connect('activate', () => {
         return;
     }
     app.hold();
+    // The accent (`shell.accent`) and the user's theme.css, like every other shell
+    // surface. This was the one GTK component that never asked for them, so the
+    // confirm button stayed GTK's blue whatever accent the user had picked. The
+    // built-in look below is APPLICATION priority; the accent sits above it and the
+    // theme above that, as documented in THEMING.md. The modal role — the part that
+    // makes this dialog un-spoofable — is the compositor's grant, not the styling.
+    installUserTheme({ Gtk, Gdk, Gio, GLib });
     const ns = initControl();
     // A system-security dialog without the compositor-granted modal role is spoofable —
     // any app could cover or impersonate it. A missing control channel OR missing
