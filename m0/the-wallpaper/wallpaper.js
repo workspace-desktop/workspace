@@ -177,6 +177,7 @@ let _textures = new Map();
  * session — in the component whose entire purpose here was to stop doing that.
  */
 const MAX_TEXTURES = 6;
+/** Only for a deliberate reset; a rebuild no longer clears (see rebuildAll). */
 function clearTextureCache() {
     _textures = new Map();
 }
@@ -198,7 +199,17 @@ function decodeForScreen(path, mode, target) {
     // Rounded, because 1920/1080 and 2560/1440 are the same shape but not the same
     // float. Four places is finer than any real monitor's aspect and coarse enough
     // that arithmetic noise does not split a shape in two.
-    const key = `${path}|${mode}|${(w / h).toFixed(4)}`;
+    // The mtime is part of the key so the cache can OUTLIVE a rebuild. Everything that
+    // changes the pixels is in here: the file, its contents, the mode, and the shape.
+    let mtime = 0;
+    try {
+        mtime = Gio.File.new_for_path(path)
+            .query_info('time::modified', Gio.FileQueryInfoFlags.NONE, null)
+            .get_attribute_uint64('time::modified');
+    } catch (e) {
+        mtime = 0;   // unreadable: fall through and decode, the loader will complain
+    }
+    const key = `${path}|${mode}|${(w / h).toFixed(4)}|${mtime}`;
     const hit = _textures.get(key);
     if (hit) rememberTexture(key, hit);   // a hit is a use: keep it, drop something older
     // A cached texture is reusable when it is at least as big as this screen needs;
@@ -599,8 +610,18 @@ app.connect('activate', () => {
 // Restart=always would trip the start-limit when the user click-browses
 // wallpapers. Reloading in place has no such cliff, and no black flash.
 function rebuildAll() {
-    // The old textures belong to the old config; a new one may point somewhere else.
-    clearTextureCache();
+    // The texture cache DELIBERATELY SURVIVES a rebuild.
+    //
+    // Clearing it here meant every rebuild re-decoded the source for every monitor, and
+    // decoding is the expensive part twice over: a 5120x3200 JPEG costs real time, and
+    // GdkPixbuf's scaled JPEG path leaks about 4 MB per call — measured in isolation,
+    // with every reference dropped and a forced collection between rounds. Three
+    // monitors, and a rebuild is triggered by any config edit or monitor event.
+    //
+    // Keeping it is safe because the key already names everything that decides the
+    // pixels: the path, the file's mtime, the scaling mode and the screen's shape. A
+    // wallpaper that actually changed produces a different key and decodes; one that
+    // did not is reused. The LRU bound still caps what is held.
     closeDesktopPopovers(); // an open popover must not ride through the unparent
     for (const w of _windows.splice(0)) {
         try {
