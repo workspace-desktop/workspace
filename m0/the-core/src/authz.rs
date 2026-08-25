@@ -233,6 +233,52 @@ pub fn pid_allowed(pid: u32) -> bool {
         || extra_argv_allowed(&args, &cwd, al)
 }
 
+/// Executables permitted to bind `zwlr_screencopy_v1`.
+///
+/// The protocol has NO consent step of its own: any client that can bind it reads the
+/// screen silently, for as long as it likes, with no prompt and no indicator. The
+/// PORTAL is the consent step, so the global is offered to the screencast portal and to
+/// nothing else — exactly the condition `screencopy.rs` was written against ("once
+/// global filtering can bind it only to a portal-authorized client").
+///
+/// `THESHELL_SCREENCAST_PORTAL` adds a path, for a portal installed somewhere else or a
+/// development build. It is read from the COMPOSITOR's environment — never the
+/// client's, which the client controls.
+fn screencast_portals() -> &'static Vec<PathBuf> {
+    static PATHS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    PATHS.get_or_init(|| {
+        let mut v = Vec::new();
+        // The xdg-desktop-portal convention: /usr/lib/xdg-desktop-portal-<backend>.
+        for p in [
+            "/usr/lib/xdg-desktop-portal-wlr",
+            "/usr/libexec/xdg-desktop-portal-wlr",
+        ] {
+            if let Ok(real) = std::fs::canonicalize(p) {
+                v.push(real);
+            }
+        }
+        if let Some(extra) = std::env::var_os("THESHELL_SCREENCAST_PORTAL") {
+            if let Ok(real) = std::fs::canonicalize(extra) {
+                v.push(real);
+            }
+        }
+        v
+    })
+}
+
+/// Is `pid` the screencast portal? Fails CLOSED — a raced exit, an unreadable /proc, or
+/// no portal installed all deny.
+///
+/// Identity comes from canonicalizing the `/proc/<pid>/exe` LINK, which the kernel owns.
+/// Matching on a name or an argv element would let any client call itself
+/// `xdg-desktop-portal-wlr` and be believed.
+pub fn pid_is_screencast_portal(pid: u32) -> bool {
+    let Ok(exe) = std::fs::canonicalize(format!("/proc/{pid}/exe")) else {
+        return false;
+    };
+    screencast_portals().contains(&exe)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,50 +408,4 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
     }
-}
-
-/// Executables permitted to bind `zwlr_screencopy_v1`.
-///
-/// The protocol has NO consent step of its own: any client that can bind it reads the
-/// screen silently, for as long as it likes, with no prompt and no indicator. The
-/// PORTAL is the consent step, so the global is offered to the screencast portal and to
-/// nothing else — exactly the condition `screencopy.rs` was written against ("once
-/// global filtering can bind it only to a portal-authorized client").
-///
-/// `THESHELL_SCREENCAST_PORTAL` adds a path, for a portal installed somewhere else or a
-/// development build. It is read from the COMPOSITOR's environment — never the
-/// client's, which the client controls.
-fn screencast_portals() -> &'static Vec<PathBuf> {
-    static PATHS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
-    PATHS.get_or_init(|| {
-        let mut v = Vec::new();
-        // The xdg-desktop-portal convention: /usr/lib/xdg-desktop-portal-<backend>.
-        for p in [
-            "/usr/lib/xdg-desktop-portal-wlr",
-            "/usr/libexec/xdg-desktop-portal-wlr",
-        ] {
-            if let Ok(real) = std::fs::canonicalize(p) {
-                v.push(real);
-            }
-        }
-        if let Some(extra) = std::env::var_os("THESHELL_SCREENCAST_PORTAL") {
-            if let Ok(real) = std::fs::canonicalize(extra) {
-                v.push(real);
-            }
-        }
-        v
-    })
-}
-
-/// Is `pid` the screencast portal? Fails CLOSED — a raced exit, an unreadable /proc, or
-/// no portal installed all deny.
-///
-/// Identity comes from canonicalizing the `/proc/<pid>/exe` LINK, which the kernel owns.
-/// Matching on a name or an argv element would let any client call itself
-/// `xdg-desktop-portal-wlr` and be believed.
-pub fn pid_is_screencast_portal(pid: u32) -> bool {
-    let Ok(exe) = std::fs::canonicalize(format!("/proc/{pid}/exe")) else {
-        return false;
-    };
-    screencast_portals().iter().any(|p| *p == exe)
 }

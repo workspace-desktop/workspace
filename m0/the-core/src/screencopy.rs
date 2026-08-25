@@ -225,30 +225,21 @@ impl TheCore {
             if pixels.len() < w * h * 4 || last_row_end.is_none_or(|end| end > len) {
                 return Err("buffer too small");
             }
-            // The offscreen read-back is top-down for this path (verified with grim: full
-            // capture upright AND a `0,0` region maps to the visual top-left), so copy
-            // row-for-row and send NO y_invert.
-            // SAFETY: geometry validated non-negative and the last written byte is `<= len`.
-            unsafe {
-                for y in 0..h {
-                    let src = y * w * 4;
-                    let dst = offset + y * dstride;
-                    for x in 0..w {
-                        let s = src + x * 4;
-                        let d = ptr.add(dst + x * 4);
-                        *d.add(0) = pixels[s];
-                        *d.add(1) = pixels[s + 1];
-                        *d.add(2) = pixels[s + 2];
-                        *d.add(3) = 255; // post-composite alpha is meaningless; force opaque
-                    }
-                }
+            // SAFETY: shm handed us `ptr`/`len` for a live, writable mapping of this
+            // buffer, and it stays mapped for the duration of this closure. Taking the
+            // slice ONCE here replaces per-pixel pointer arithmetic with bounds-checked
+            // indexing in `blit_bottom_up`, which is also what makes it unit-testable.
+            let dst = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+            if !blit_bottom_up(&pixels, w, h, dst, offset, dstride) {
+                return Err("buffer too small");
             }
             Ok(())
         });
 
         match blit {
             Ok(Ok(())) => {
-                // Rows written top-down, so no y_invert.
+                // The blit above un-flipped the read-back, so the buffer really is
+                // top-down now and no y_invert is owed.
                 frame.flags(zwlr_screencopy_frame_v1::Flags::empty());
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -265,5 +256,117 @@ impl TheCore {
                 frame.failed();
             }
         }
+    }
+}
+
+/// Copy a BOTTOM-UP RGBA read-back into a TOP-DOWN client buffer, honouring the client's
+/// `offset`/`stride` and forcing opaque alpha.
+///
+/// The orientation is the whole point. `screenshot::capture_offscreen` renders through a
+/// `Transform::Flipped180` damage tracker and returns GL read-back order, i.e. row 0 is the
+/// BOTTOM of the screen — which is why the PNG path (`screenshot::write_png`) walks its rows
+/// in reverse. This path used to copy row-for-row while claiming the source was top-down;
+/// both comments could not be right, and on real hardware the screencast came out upside
+/// down while screenshots did not (user report: OBS on the DRM session).
+///
+/// Mirroring the source row here rather than sending `y_invert` is deliberate: the flag is a
+/// hint clients honour inconsistently, and this copy already touches every row, so reversing
+/// the index is free.
+///
+/// Returns false (rather than panicking or writing out of bounds) if either side is too
+/// small — this runs on the compositor thread, where a panic is a dead session.
+fn blit_bottom_up(
+    pixels: &[u8],
+    w: usize,
+    h: usize,
+    dst: &mut [u8],
+    offset: usize,
+    dstride: usize,
+) -> bool {
+    let row_bytes = match w.checked_mul(4) {
+        Some(n) => n,
+        None => return false,
+    };
+    for y in 0..h {
+        // Row y of the OUTPUT is row (h-1-y) of the bottom-up SOURCE.
+        let src = match (h - 1 - y).checked_mul(row_bytes) {
+            Some(n) => n,
+            None => return false,
+        };
+        let drow = match y.checked_mul(dstride).and_then(|n| n.checked_add(offset)) {
+            Some(n) => n,
+            None => return false,
+        };
+        let (Some(s), Some(d)) = (
+            pixels.get(src..src.saturating_add(row_bytes)),
+            dst.get_mut(drow..drow.saturating_add(row_bytes)),
+        ) else {
+            return false;
+        };
+        for (out, inp) in d.chunks_exact_mut(4).zip(s.chunks_exact(4)) {
+            out[0] = inp[0];
+            out[1] = inp[1];
+            out[2] = inp[2];
+            out[3] = 255; // post-composite alpha is meaningless; force opaque
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::blit_bottom_up;
+
+    /// One distinct byte per row, so a flip is unmistakable.
+    fn src_rows(w: usize, h: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(w * h * 4);
+        for row in 0..h {
+            for _ in 0..w {
+                v.extend_from_slice(&[row as u8, 0, 0, 0]);
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn bottom_up_source_lands_top_down() {
+        let (w, h) = (3usize, 4usize);
+        let pixels = src_rows(w, h); // source row 0 = BOTTOM of the screen
+        let mut dst = vec![0u8; w * h * 4];
+        assert!(blit_bottom_up(&pixels, w, h, &mut dst, 0, w * 4));
+        // Output row 0 must be the screen's TOP, i.e. source row h-1.
+        for y in 0..h {
+            let got = dst[y * w * 4];
+            assert_eq!(got, (h - 1 - y) as u8, "output row {y} came from the wrong source row");
+        }
+    }
+
+    #[test]
+    fn honours_stride_and_offset_and_forces_opaque() {
+        let (w, h) = (2usize, 2usize);
+        let pixels = src_rows(w, h);
+        let (offset, dstride) = (5usize, w * 4 + 3); // deliberately padded + misaligned
+        let mut dst = vec![7u8; offset + dstride * h + 8];
+        assert!(blit_bottom_up(&pixels, w, h, &mut dst, offset, dstride));
+        assert_eq!(dst[offset], (h - 1) as u8); // first output row = top of screen
+        assert_eq!(dst[offset + dstride], 0); // second = bottom
+        for y in 0..h {
+            for x in 0..w {
+                assert_eq!(dst[offset + y * dstride + x * 4 + 3], 255, "alpha not forced");
+            }
+        }
+        // Bytes outside every written row are untouched.
+        assert_eq!(dst[offset - 1], 7);
+        assert_eq!(*dst.last().unwrap(), 7);
+    }
+
+    #[test]
+    fn refuses_rather_than_panics_when_either_side_is_short() {
+        let (w, h) = (4usize, 4usize);
+        let pixels = src_rows(w, h);
+        let mut small = vec![0u8; 8];
+        assert!(!blit_bottom_up(&pixels, w, h, &mut small, 0, w * 4));
+        let mut dst = vec![0u8; w * h * 4];
+        assert!(!blit_bottom_up(&pixels[..16], w, h, &mut dst, 0, w * 4));
     }
 }

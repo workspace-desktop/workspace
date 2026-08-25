@@ -310,7 +310,16 @@ impl TheCore {
                                 return FilterResult::Intercept(());
                             }
                             state.pending_super_overview = is_super;
-                            if is_esc && state.overview_showing() {
+                            // `focused_layer.is_none()` is the load-bearing part. A
+                            // keyboard-interactive layer (the screenshot tool, the
+                            // launcher) owns Esc: without this guard the first Esc closed
+                            // the overview BEHIND the tool instead of the tool itself
+                            // (user report). That was previously worked around by
+                            // dismissing the overview when the-shot mapped — which is
+                            // what made the overview-only dock impossible to screenshot,
+                            // because dismissing it unmaps the dash a frame later. Guard
+                            // the key here and the workaround is unnecessary.
+                            if is_esc && state.overview_showing() && state.focused_layer.is_none() {
                                 state.pending_esc_release = true;
                                 state.set_overview(false, true);
                                 return FilterResult::Intercept(());
@@ -572,14 +581,52 @@ impl TheCore {
                                     gloc.y - drag.origin.y as f64,
                                 ));
                                 if drag.started {
-                                    // DROP: on a workspace thumbnail → move the window
-                                    // there (staying in the overview); anywhere else →
-                                    // the drag just cancels.
+                                    // A DROP answers two INDEPENDENT questions, and this
+                                    // handler used to resolve only one of them.
+                                    //
+                                    // WHICH SCREEN — the output under the cursor at
+                                    // release. The overview draws every monitor, so
+                                    // dragging onto another monitor's spread is the
+                                    // obvious gesture for "put it over there"; but the
+                                    // only action here was the `Thumb` arm below, and
+                                    // `hit()` has no notion of outputs, so such a drop
+                                    // came back `Tile` and did precisely nothing (user
+                                    // report: windows cannot be dragged to other screens
+                                    // from the overview). Hand the window over the same
+                                    // way a desktop tile-drag does — the source layout
+                                    // forgets it, the target adopts it — then let the
+                                    // target's arrange place it.
+                                    let target_out = self.output_name_at(gloc);
+                                    if target_out != self.output_name_for_window(&drag.window)
+                                        && self.hand_window_to_output(&drag.window, &target_out)
+                                    {
+                                        // Settle geometry BEFORE any workspace move: the
+                                        // stash records the window's current location, so
+                                        // stashing first would preserve the OLD screen's
+                                        // coordinates and undo the handover on restore.
+                                        self.arrange_all();
+                                        self.queue_redraw();
+                                    }
+                                    // WHICH WORKSPACE — unchanged: a drop on a workspace
+                                    // thumbnail moves it there. A same-workspace drop is
+                                    // still a no-op, which is now correct rather than
+                                    // load-bearing, because the screen half is handled.
+                                    // `size`/`loc` below are the DRAG's frame — the
+                                    // output the press happened on (drag.out_size /
+                                    // drag.origin). Counting workspaces from the release
+                                    // output would test one screen's coordinates against
+                                    // another screen's strip.
+                                    let drop_ws_count = self
+                                        .space
+                                        .outputs()
+                                        .find(|o| o.name() == drag.output)
+                                        .map(|o| self.workspaces_for_output(o))
+                                        .unwrap_or_else(|| self.workspaces.len());
                                     if let crate::overview::OverviewHit::Thumb(i) =
                                         crate::overview::hit(
                                             size,
                                             loc,
-                                            self.workspaces.len(),
+                                            drop_ws_count,
                                             self.active_workspace,
                                             self.overview_insets(),
                                             !self.overview.app_grid && !self.overview.exit_from_grid,
@@ -632,6 +679,12 @@ impl TheCore {
                         .is_none()
                 {
                     let gloc = pointer.current_location();
+                    // This press is consumed here and never reaches `pointer.button`,
+                    // so smithay's PopupPointerGrab — the ONLY thing that would have
+                    // dismissed an open menu on a click outside it — never runs. Do its
+                    // job explicitly, or clicking the overview behind an open popover
+                    // silently strands that popover on the seat's grab stack.
+                    self.dismiss_popup_grab();
                     self.pending_overview_releases.insert(button);
                     if button == BTN_LEFT && self.overview_showing() {
                         // The overview rects are in the pointer's OUTPUT-local
@@ -667,10 +720,16 @@ impl TheCore {
                             .unwrap_or(gloc);
                         let size = out_geo.map(|g| g.size);
                         if let Some(size) = size {
+                            // Ask the SAME question the renderer asked for this screen:
+                            // a strip that was not drawn must not be clickable.
+                            let ws_count = hit_output
+                                .as_ref()
+                                .map(|o| self.workspaces_for_output(o))
+                                .unwrap_or_else(|| self.workspaces.len());
                             let h = crate::overview::hit(
                                 size,
                                 loc,
-                                self.workspaces.len(),
+                                ws_count,
                                 self.active_workspace,
                                 self.overview_insets(),
                                 !self.overview.app_grid && !self.overview.exit_from_grid,
@@ -697,7 +756,7 @@ impl TheCore {
                                     t.send_close();
                                 }
                                 self.queue_redraw();
-                            } else if let Some(i) = self.overview_app_at(size, loc) {
+                            } else if let Some(i) = self.overview_app_at(size, loc, hit_output.as_ref()) {
                                 // App tiles draw ABOVE the spread: they win the
                                 // hit even when a large window sits underneath.
                                 let app = self.overview.search_apps[i].clone();
@@ -719,6 +778,12 @@ impl TheCore {
                                     pos: loc,
                                     origin,
                                     out_size,
+                                    // The output `press`/`pos` are local to — the same
+                                    // one the hit-test above resolved against.
+                                    output: hit_output
+                                        .as_ref()
+                                        .map(|o| o.name())
+                                        .unwrap_or_default(),
                                     started: false,
                                     hit: h,
                                 });

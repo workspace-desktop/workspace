@@ -22,16 +22,13 @@ pub const WORKSPACE_COUNT: usize = 4;
 /// trailing empty, empties collapse when left) or a fixed count.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "policy", rename_all = "lowercase")]
+#[derive(Default)]
 pub enum WorkspacePolicy {
+    #[default]
     Dynamic,
     Fixed { count: usize },
 }
 
-impl Default for WorkspacePolicy {
-    fn default() -> Self {
-        WorkspacePolicy::Dynamic
-    }
-}
 
 impl WorkspacePolicy {
     fn path() -> std::path::PathBuf {
@@ -78,6 +75,12 @@ pub struct WsSlide {
     /// +1 = moved to a higher index (new content enters from the right).
     pub dir: i32,
     pub since: std::time::Instant,
+    /// When set, only this output slides. Under `layout.workspacesOnlyOnPrimary` a
+    /// switch changes the primary's window set and nothing else, so animating the
+    /// other screens shows motion that corresponds to no change: their own windows
+    /// were yanked off-screen and glided back over a still wallpaper. `None` means
+    /// every output slides, which is right when every output changed.
+    pub only_output: Option<String>,
 }
 
 /// Slide duration. Matches the overview zoom's feel; long enough to read the
@@ -85,6 +88,35 @@ pub struct WsSlide {
 pub const WS_SLIDE_MS: u64 = 220;
 
 impl TheCore {
+    /// How many workspaces THIS output participates in, for the overview's strip.
+    ///
+    /// 0 means "no strip on this screen". Under `layout.workspacesOnlyOnPrimary` only
+    /// the primary follows workspace switches, so a switcher on the others is a control
+    /// that cannot do anything. Render and hit-testing must both ask this, or the strip
+    /// disappears while its click targets stay behind.
+    pub fn workspaces_for_output(&self, output: &smithay::output::Output) -> usize {
+        if crate::state::layout_config().workspaces_only_on_primary
+            && output.name() != self.layout_output_name()
+        {
+            return 0;
+        }
+        self.workspaces.len()
+    }
+
+    /// Should THIS output paint the workspace-switch slide right now?
+    ///
+    /// The slide is one piece of global state consumed by a per-output render loop, so
+    /// without asking per output every screen animates a change that happened on one.
+    pub fn ws_slide_active_for(&self, output: &smithay::output::Output) -> bool {
+        if !self.ws_slide_anim_active() {
+            return false;
+        }
+        match self.ws_slide.as_ref().and_then(|s| s.only_output.as_deref()) {
+            Some(name) => output.name() == name,
+            None => true,
+        }
+    }
+
     /// Raw slide progress in `[0, 1]`; 1.0 = settled (or no slide at all).
     pub fn ws_slide_progress(&self) -> f32 {
         self.ws_slide
@@ -122,6 +154,13 @@ impl TheCore {
         if target == self.active_workspace {
             return;
         }
+        // Which screens this switch actually changes. Under
+        // `layout.workspacesOnlyOnPrimary` only the primary swaps its windows; the
+        // other monitors keep exactly what they had. Both the animation and the
+        // layout hand-off below depend on this, so decide it once, up front.
+        let only_primary = crate::state::layout_config().workspaces_only_on_primary;
+        let primary = self.layout_output_name();
+
         // Arm the visual slide (desktop only: the overview recomposition has its
         // own presentation, and mixing the two scenes would double-animate).
         if !self.overview.showing && !self.shared.reduced_animations() {
@@ -129,6 +168,7 @@ impl TheCore {
                 from: self.active_workspace,
                 dir: if target > self.active_workspace { 1 } else { -1 },
                 since: std::time::Instant::now(),
+                only_output: only_primary.then(|| primary.clone()),
             });
         } else {
             self.ws_slide = None;
@@ -147,10 +187,44 @@ impl TheCore {
         // `layout.workspacesOnlyOnPrimary`: a workspace switch changes the PRIMARY
         // screen only, and every other monitor keeps what is on it — the reference
         // monitor stays put while you flip through workspaces on the main one. Windows
-        // on other screens are simply never stashed, so they stay mapped (and stay in
-        // their own output's layout, which is not touched).
-        let only_primary = crate::state::layout_config().workspaces_only_on_primary;
-        let primary = self.layout_output_name();
+        // on other screens are simply never stashed, so they stay mapped.
+        //
+        // Their LAYOUT has to travel with them. `Workspace.layouts` is keyed by
+        // workspace FIRST and output second, so leaving it behind stranded the side
+        // monitor's tree in the workspace we are leaving, while the workspace we enter
+        // minted a fresh empty one for that screen (layout_mut creates on demand). The
+        // windows were then owned by no live layout: they could not be gutter-resized
+        // or drag-retiled, the next window opened there tiled full-screen on top of
+        // them, and switching back re-tiled them from the old tree so they jumped.
+        // Hand the entry over so the tree follows the windows it describes.
+        if only_primary && target != self.active_workspace {
+            let moving: Vec<String> = self.workspaces[self.active_workspace]
+                .layouts
+                .keys()
+                .filter(|name| name.as_str() != primary)
+                .cloned()
+                .collect();
+            for name in moving {
+                if let Some(layout) = self.workspaces[self.active_workspace].layouts.remove(&name) {
+                    // The ACTIVE side layout is the authoritative one: it tracks the
+                    // windows currently mapped on that screen, which a switch never
+                    // moves. Anything the target already held for that output describes
+                    // windows that are not there, so it loses — but say so, because the
+                    // only way to get one is an out-of-band write (Workspaces1.SetLayout
+                    // against an inactive workspace) and silence would make that
+                    // impossible to explain.
+                    if self.workspaces[target].layouts.contains_key(&name) {
+                        tracing::debug!(
+                            output = %name,
+                            from = self.active_workspace,
+                            to = target,
+                            "workspaces-only-on-primary: replacing the target's stale side layout"
+                        );
+                    }
+                    self.workspaces[target].layouts.insert(name, layout);
+                }
+            }
+        }
         let windows: Vec<Window> = self
             .space
             .elements()
@@ -285,8 +359,12 @@ impl TheCore {
             tracing::warn!(idx, "SetLayout: workspace index out of range");
             return;
         }
-        self.workspaces[idx].kind = kind;
-
+        // NOT set yet. `Workspace::layout_mut` mints a missing layout on demand using
+        // the workspace's current kind, and the snapshot loop below calls it: setting the
+        // new kind first meant an output that had no layout got one built in the NEW kind
+        // and was then snapshotted empty, losing whatever was on that screen. Assign it
+        // after the rebuild, so a lazily created layout is minted in the OLD kind and its
+        // snapshot carries real windows.
         if idx == self.active_workspace {
             // Cancel any in-flight grab first: rebuilding + arranging the active
             // layout while a MoveSurfaceGrab is live would let the grab keep
@@ -295,14 +373,60 @@ impl TheCore {
             // Snapshot the live layout (reads self.space), then build + install +
             // arrange. with_layout takes the boxed layout out and restores it, so
             // we capture the snapshot inside it and swap the box afterwards.
-            // One rebuild PER OUTPUT, each from its own screen's snapshot.
-            for output in self.layout_outputs() {
-                let name = output.name();
-                let snap = self.with_layout_on(&name, |layout, space, _area| layout.snapshot(space));
+            // One rebuild per output, and the windows MUST be split between them.
+            //
+            // `Floating::snapshot` returns the whole compositor Space, and it cannot do
+            // otherwise: Floating has no model of its own (the Space is the model) and
+            // `Layout::snapshot` is handed `&mut self.space` whole. Feeding that list to
+            // every output built a tree containing every window on every screen, and the
+            // arrange that follows then map_element'd each window once per output, so
+            // they all ended up piled on whichever output happened to run last, each
+            // carrying two or three conflicting configures. Tiled and Mixed scope their
+            // own snapshots, so this only bit a workspace that was Floating at the time,
+            // which is the default mode and what Super+T switches away from.
+            //
+            // Partition by window centre, the same ownership rule used by
+            // `output_name_for_window` and by the inactive branch below, and de-duplicate
+            // so one window lands in exactly one tree.
+            let outputs: Vec<String> = self.layout_outputs().iter().map(|o| o.name()).collect();
+            let mut all: Vec<_> = Vec::new();
+            for name in &outputs {
+                let snap =
+                    self.with_layout_on(name, |layout, space, _area| layout.snapshot(space));
+                all.extend(snap.items);
+            }
+            let owners: Vec<(String, Rectangle<i32, Logical>)> = outputs
+                .iter()
+                .filter_map(|n| {
+                    self.space
+                        .outputs()
+                        .find(|o| o.name() == *n)
+                        .and_then(|o| self.space.output_geometry(o))
+                        .map(|g| (n.clone(), g))
+                })
+                .collect();
+            let mut per_output = layout::partition_by_output(all, &outputs, |centre| {
+                owners
+                    .iter()
+                    .find(|(_, g)| {
+                        g.contains((centre.x as i32, centre.y as i32))
+                    })
+                    .map(|(n, _)| n.clone())
+                    .unwrap_or_default()
+            });
+            // Cleared before inserting, as the inactive branch below already does. An
+            // output that has gone since the last rebuild is not in `outputs`, so its
+            // layout would survive here and go on tracking windows — windows that
+            // partition_by_output has already handed to a screen that still exists. Two
+            // layouts claiming the same window is how one of them silently stops
+            // arranging it.
+            self.workspaces[idx].layouts.clear();
+            for name in outputs {
+                let items = per_output.remove(&name).unwrap_or_default();
                 let out_area = self.work_area_for(&name);
                 self.workspaces[idx]
                     .layouts
-                    .insert(name, layout::build(kind, snap, out_area));
+                    .insert(name, layout::build(kind, LayoutSnapshot { items }, out_area));
             }
             self.arrange_all();
             self.queue_redraw();
@@ -347,6 +471,7 @@ impl TheCore {
             // No arrange now: activate_workspace arranges the target on entry.
         }
 
+        self.workspaces[idx].kind = kind;
         tracing::info!(idx, mode = ?self.workspaces[idx].kind, "layout set");
         self.publish_layouts();
     }
@@ -616,7 +741,10 @@ impl TheCore {
             self.space.map_element(window.clone(), loc, false);
             // map_new ADOPTS the window into the layout (a bare arrange only lays out
             // windows the layout already tracks — the moved one would float unmanaged).
-            let (out, at) = self.pointer_layout_target();
+            // Adopt by the location it was just mapped at, NOT by pointer or focus: this
+            // window already has a home and re-homing it would move it out from under
+            // the user.
+            let (out, at) = self.layout_target_at(window, loc);
             self.with_layout_in(&out, at, |layout, space, area| {
                 layout.map_new(space, area, window.clone())
             });
@@ -668,6 +796,15 @@ impl TheCore {
     /// focus. `get_pointer()` returns a cheap `Arc`-backed clone, so holding it
     /// across `unset_grab(self, ..)` doesn't conflict with the `&mut self` borrow.
     pub(crate) fn cancel_pointer_grab(&mut self) {
+        // A POPUP grab must be unwound, never merely dropped. smithay's
+        // `PopupPointerGrab::unset` tears down only the KEYBOARD grab, so unsetting the
+        // pointer grab underneath an open menu leaves that popup alive and still
+        // recorded as topmost on the seat-wide grab stack, with no pointer grab left
+        // that could ever dismiss it. The next `xdg_popup.grab` from ANY client whose
+        // parent is not that orphan is then killed with `not_the_topmost_popup` — which
+        // is how an open bar menu came to execute the wallpaper on right-click, three
+        // times in a row, each time to a freshly restarted process.
+        self.dismiss_popup_grab();
         if let Some(pointer) = self.seat.get_pointer() {
             if pointer.is_grabbed() {
                 let serial = SERIAL_COUNTER.next_serial();
@@ -675,6 +812,24 @@ impl TheCore {
                 pointer.unset_grab(self, serial, time);
             }
         }
+    }
+
+    /// Unwind the seat's popup grab, if one is installed.
+    ///
+    /// `ungrab` is the only call that BOTH sends `xdg_popup.popup_done` down the chain
+    /// and drains smithay's seat-wide `active_grabs`. Dropping the pointer grab does
+    /// neither. Safe to call unconditionally; an already-ended grab is dropped quietly.
+    pub(crate) fn dismiss_popup_grab(&mut self) {
+        let Some(mut grab) = self.popup_grab.take() else {
+            return;
+        };
+        if grab.has_ended() {
+            return;
+        }
+        // TAKEN from `self` before ungrabbing: `ungrab` re-enters the compositor (it
+        // sends popup_done and moves keyboard focus), and the field must already be
+        // empty if that re-entry reaches this function again.
+        let _ = grab.ungrab(smithay::desktop::PopupUngrabStrategy::All);
     }
 
     /// Re-evaluate what surface the pointer is over at its current location and
@@ -908,7 +1063,8 @@ impl TheCore {
     ) {
         if target == self.active_workspace {
             self.space.map_element(window.clone(), loc, false);
-            let (out, at) = self.pointer_layout_target();
+            // Adopted at its real location (see move_window_to_workspace).
+            let (out, at) = self.layout_target_at(&window, loc);
             self.with_layout_in(&out, at, |layout, space, area| {
                 layout.map_new(space, area, window.clone())
             });

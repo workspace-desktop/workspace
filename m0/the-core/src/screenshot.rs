@@ -94,7 +94,7 @@ pub fn capture_offscreen(
     let rendered = if state.overview_render_active() {
         let t = state.overview_t();
         let elements =
-            crate::overview::overview_elements::<GlesRenderer>(state, renderer, output, t);
+            crate::overview::overview_elements::<GlesRenderer>(state, renderer, output, t, true);
         tracker
             .render_output(renderer, &mut fb, 0, &elements, [0.1, 0.1, 0.1, 1.0])
             .map(|_| ())

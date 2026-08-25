@@ -347,14 +347,14 @@ pub fn init_udev(
     // drives the space's first output. Installed here (not in device_added) so they
     // keep working across GPU hotplug — each call re-resolves the backend.
     data.state.capture_hook = Some(std::rc::Rc::new(|state: &mut TheCore, region| {
-        capture_with(state, region, |state, renderer, output, local| {
+        capture_with(state, region, None, |state, renderer, output, local| {
             crate::screenshot::capture_offscreen(state, renderer, output, local)
         })
         .flatten()
     }));
     data.state.screenshot_hook = Some(std::rc::Rc::new(
-        |state: &mut TheCore, region, path: &std::path::Path| {
-            capture_with(state, region, |state, renderer, output, local| {
+        |state: &mut TheCore, region, path: &std::path::Path, want: Option<&str>| {
+            capture_with(state, region, want, |state, renderer, output, local| {
                 crate::screenshot::capture_to_png(state, renderer, output, local, path);
             });
         },
@@ -809,15 +809,42 @@ fn no_output_anywhere(state: &TheCore) -> bool {
 /// `device_added` that failed at the libseat open, DrmDevice, GBM, EGL or renderer step.
 /// Re-runs the whole enumeration on the same ladder, then gives up the same way.
 ///
-/// Only armed when udev listed at least one DRM device: a genuinely headless or virtual
-/// machine has nothing to wait for, and killing that session would be wrong.
+/// Only armed while some listed DRM device is still UNOPENED. A GPU that opened cleanly
+/// and reports no connected connector is a headless box, not a blind one, and there is
+/// nothing here to wait for.
 fn arm_device_open_retry(
     state: &mut TheCore,
     devices: Vec<(u64, PathBuf)>,
     primary_gpu: Option<PathBuf>,
     attempt: usize,
 ) {
-    if devices.is_empty() || !no_output_anywhere(state) {
+    // "udev listed nothing" was the old proxy for "headless", and it is the wrong test:
+    // smithay's `all_gpus` lists every card node on the seat whether or not a monitor is
+    // plugged into it. So a machine with a GPU and no display had a non-empty list, this
+    // ladder armed, burned all seven rungs doing nothing (the timer below only retries
+    // devices NOT already open), and then killed the session. Five relaunches later the
+    // user was back at the greeter, roughly eighty seconds after trying to log in.
+    //
+    // Test what this ladder can actually repair instead: a device that never made it
+    // into `backends`. That keeps the case it was written for (a `device_added` that
+    // failed at libseat, DrmDevice, GBM, EGL or the renderer) failing loudly, while a
+    // headless box simply idles and waits for a hotplug.
+    //
+    // The other blind case, a connector that IS connected but produces no scanout,
+    // belongs to `arm_scanout_retry` and is untouched: it keys off `known_connectors`,
+    // which is populated before surface creation, so it still fails fatally.
+    let unopened = devices.iter().any(|(device_id, _)| {
+        state
+            .udev
+            .as_ref()
+            .and_then(|udev| {
+                DrmNode::from_dev_id(*device_id)
+                    .ok()
+                    .map(|node| !udev.backends.contains_key(&node))
+            })
+            .unwrap_or(true)
+    });
+    if !unopened || !no_output_anywhere(state) {
         return;
     }
     // Someone else holds the seat; nothing can be opened for scanout until we are back.
@@ -994,6 +1021,10 @@ fn arm_scanout_retry(state: &mut TheCore, device_id: u64, node: DrmNode, attempt
     }
 }
 
+// Thirteen arguments, all of them distinct pieces of DRM device state that this
+// function needs and that no caller holds together in one place. A parameter struct
+// here would be assembled at the single call site and immediately destructured.
+#[allow(clippy::too_many_arguments)]
 fn create_connector_surface(
     space: &mut smithay::desktop::Space<smithay::desktop::Window>,
     display_handle: &smithay::reexports::wayland_server::DisplayHandle,
@@ -1178,10 +1209,7 @@ fn create_connector_surface(
         // Attempt 0 reuses the surface we already made; later attempts need a new
         // one because the failed DrmCompositor consumed it.
         let surface = if attempt == 0 {
-            match drm_surface.take() {
-                Some(s) => s,
-                None => return None,
-            }
+            drm_surface.take()?
         } else {
             match drm.create_surface(crtc, mode, &[conn_handle]) {
                 Ok(s) => s,
@@ -1272,6 +1300,7 @@ fn create_connector_surface(
 pub(crate) fn capture_with<T>(
     state: &mut TheCore,
     region: Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
+    want: Option<&str>,
     f: impl FnOnce(
         &mut TheCore,
         &mut GlesRenderer,
@@ -1318,9 +1347,18 @@ pub(crate) fn capture_with<T>(
         let primary = state
             .primary_output()
             .and_then(|po| outputs.iter().find(|(o, _)| o == &po));
-        let (output, geo) = match &region {
-            Some(r) => pick(*r)?,
-            None => pointer_output.or(primary).or_else(|| outputs.first())?,
+        // An explicitly NAMED screen wins over every heuristic. A caller that says
+        // DP-2 means DP-2, even when the pointer is elsewhere — which it always is,
+        // because the screenshot tool holds the pointer while you use it.
+        let named = want.and_then(|w| outputs.iter().find(|(o, _)| o.name() == w));
+        if want.is_some() && named.is_none() {
+            tracing::warn!(output = ?want, "capture: no such output; nothing captured");
+            return None;
+        }
+        let (output, geo) = match (named, &region) {
+            (Some(hit), _) => hit,
+            (None, Some(r)) => pick(*r)?,
+            (None, None) => pointer_output.or(primary).or_else(|| outputs.first())?,
         };
         let local = region.map(|mut r| {
             r.loc -= geo.loc;
@@ -1485,7 +1523,7 @@ fn paint_surface(
     .map(Into::into)
     .collect();
 
-    if state.overview_render_active() || { if state.ws_slide.is_some() && !state.ws_slide_anim_active() { state.ws_slide = None; /* ws_slide settled */ } state.ws_slide_anim_active() } {
+    if state.overview_render_active() || { if state.ws_slide.is_some() && !state.ws_slide_anim_active() { state.ws_slide = None; /* ws_slide settled */ } state.ws_slide_active_for(view_output) } {
         // Overview mode: the scene is recomposed (backdrop, the shrunken rounded tile,
         // the workspace strip, the bar on top) — same builder as the winit path. The
         // 1:1 overlays (drop pill, tab chrome) belong to the normal scene and are
@@ -1516,7 +1554,7 @@ fn paint_surface(
         }
         if state.overview_render_active() {
             elements.extend(
-                crate::overview::overview_elements::<GlesRenderer>(state, renderer, view_output, t)
+                crate::overview::overview_elements::<GlesRenderer>(state, renderer, view_output, t, false)
                     .into_iter()
                     .map(Into::into),
             );

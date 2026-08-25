@@ -305,7 +305,7 @@ impl XdgShellHandler for TheCore {
             win = id,
             "placing window in the non-exclusive zone"
         );
-        let (out, at) = self.pointer_layout_target();
+        let (out, at) = self.new_window_layout_target();
         self.with_layout_in(&out, at, |layout, space, area| layout.map_new(space, area, window));
         self.refresh_windows_snapshot(); // a window appeared (Windows1)
     }
@@ -687,6 +687,36 @@ impl XdgShellHandler for TheCore {
             return;
         }
 
+        // Retire our own stale grab BEFORE asking smithay for a new one. `grab_popup`
+        // posts a FATAL protocol error when the seat's current grab is not this popup's
+        // parent, and it posts it on the REQUESTING client — so a menu left behind by
+        // some other component would kill whoever opened a popup next. We must never let
+        // one client's leftover state execute another's (reliability-first). A grab we
+        // still hold is ours to unwind; unwinding it also sends popup_done, which is the
+        // correct outcome anyway: opening a menu closes the previous one.
+        // `PopupKind::parent()` is private in smithay 0.7; the xdg surface knows it.
+        let parent_of_new = match &kind {
+            PopupKind::Xdg(x) => x.get_parent_surface(),
+            _ => None,
+        };
+        if self
+            .popup_grab
+            .as_ref()
+            // Compared against the new popup's PARENT, not the tree's root.
+            // `current_grab()` is the topmost live popup, and it only reports the root
+            // once the grab has ended — so a submenu, which shares its parent menu's
+            // root but not its current grab, looked like an unrelated popup and got the
+            // parent dismissed out from under it before the nested grab could be made.
+            // Compared against the new popup's PARENT, not the tree's root.
+            // `current_grab()` is the topmost live popup and only reports the root once
+            // the grab has ended — so a submenu, which shares its parent menu's root but
+            // not its current grab, looked like an unrelated popup and got the parent
+            // dismissed out from under it before the nested grab could be made.
+            .is_some_and(|g| !g.has_ended() && g.current_grab() != parent_of_new)
+        {
+            self.dismiss_popup_grab();
+        }
+
         let grab = match self.popups.grab_popup(root, kind, &seat, serial) {
             Ok(grab) => grab,
             Err(_) => return,
@@ -708,6 +738,12 @@ impl XdgShellHandler for TheCore {
                 || p.has_grab(grab.previous_serial().unwrap_or_else(|| grab.serial()))
         });
         if !kbd_ok || !ptr_ok {
+            // `grab_popup` ALREADY pushed this popup onto the seat's grab stack, so a
+            // bare `return` here would strand it exactly as an external unset does:
+            // registered as topmost, with no grab installed to ever dismiss it. Unwind
+            // what we asked for before giving up.
+            let mut grab = grab;
+            let _ = grab.ungrab(smithay::desktop::PopupUngrabStrategy::All);
             return;
         }
 
@@ -718,6 +754,8 @@ impl XdgShellHandler for TheCore {
         if let Some(pointer) = pointer {
             pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
         }
+        // Both devices are installed: the grab is live and OURS to unwind later.
+        self.popup_grab = Some(grab);
     }
 }
 
@@ -971,22 +1009,20 @@ impl WlrLayerShellHandler for TheCore {
         // assembling: fade the boot splash out under it.
         self.dismiss_boot_splash();
         let mut map = layer_map_for_output(&output);
-        let mapped = match map.map_layer(&LayerSurface::new(surface, namespace.clone())) {
-            Ok(()) => true,
-            Err(err) => {
-                tracing::warn!(?err, "failed to map layer surface");
-                false
-            }
-        };
-        drop(map);
-        // The screenshot tool owns the screen ONCE IT ACTUALLY MAPPED: leave the
-        // overview so its keybindings (Esc-leaves, type-to-search) can't sit
-        // behind the tool eating input — the first Esc closed the hidden
-        // overview instead of the tool (user report). Ordered AFTER the map so a
-        // failed map doesn't close the overview for nothing (bot review).
-        if mapped && namespace == "theshell-shot" && self.overview.showing {
-            self.set_overview(false, true);
+        if let Err(err) = map.map_layer(&LayerSurface::new(surface, namespace.clone())) {
+            tracing::warn!(?err, "failed to map layer surface");
         }
+        drop(map);
+        // The screenshot tool used to CLOSE the overview here, so its keybindings
+        // (Esc-leaves, type-to-search) could not sit behind the tool eating input.
+        // That cure was worse than the disease: closing the overview immediately
+        // unmaps every `reveal: overview` dash (state::reconcile_dash_layers), so the
+        // frame the tool then froze had no dock in it — the overview-only dock could
+        // not be screenshotted at all, while OBS, which never maps a shot surface, saw
+        // it fine (user report). The input problem is now solved where it lives: every
+        // overview key path, Esc included, is gated on `focused_layer.is_none()`, and a
+        // keyboard-interactive layer holds that focus. So: map it and leave the scene
+        // exactly as the user is looking at it, which is what "freeze at open" means.
         // Now that the layer is IN the map, it can receive its output's
         // preferred fractional scale.
         self.update_preferred_scales();

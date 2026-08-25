@@ -132,10 +132,10 @@ fn resize_cursor_rgba(icon: CursorIcon) -> Vec<u8> {
 
 /// The cached buffer for a resize shape, drawn on first use. At most four entries,
 /// so a linear scan beats hashing.
-pub fn resize_buffer<'a>(
-    cache: &'a mut Vec<(CursorIcon, MemoryRenderBuffer)>,
+pub fn resize_buffer(
+    cache: &mut Vec<(CursorIcon, MemoryRenderBuffer)>,
     icon: CursorIcon,
-) -> &'a MemoryRenderBuffer {
+) -> &MemoryRenderBuffer {
     if let Some(i) = cache.iter().position(|(k, _)| *k == icon) {
         return &cache[i].1;
     }

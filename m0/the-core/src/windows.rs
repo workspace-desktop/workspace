@@ -27,6 +27,7 @@ fn record(
     workspace: u32,
     rect: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
     focused_surface: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
+    output: String,
 ) -> Option<WinRecord> {
     let id = layout::window_state(window)?.id as u32;
     let toplevel = window.toplevel()?;
@@ -61,6 +62,35 @@ fn record(
         focused: focused_surface == Some(surface),
         geometry: (rect.loc.x, rect.loc.y, rect.size.w, rect.size.h),
         pid,
+        output,
+        states: {
+            // What the shell can actually tell consumers today. Both fields used to be
+            // hardcoded — every window claimed to be on an output called "winit" (on a
+            // DRM session with DP-1/2/3) and to have no states at all, so the dock and
+            // the screenshot tool were reading fiction.
+            let mut out = Vec::new();
+            if layout::premaximize_geometry(window).is_some() {
+                out.push("maximized".to_string());
+            }
+            // Fullscreen is read off the toplevel's committed state, not inferred: a
+            // fullscreen window is neither maximised nor an ordinary tile, and reporting
+            // it as one left Windows1 consumers unable to tell the difference at all.
+            if toplevel
+                .current_state()
+                .states
+                .contains(smithay::reexports::wayland_protocols::xdg::shell::server::
+                    xdg_toplevel::State::Fullscreen)
+            {
+                out.push("fullscreen".to_string());
+            }
+            if let Some(s) = layout::window_state(window) {
+                out.push(match s.placement {
+                    layout::Placement::Floating => "floating".to_string(),
+                    layout::Placement::Tiled(_) => "tiled".to_string(),
+                });
+            }
+            out
+        },
     })
 }
 
@@ -82,7 +112,9 @@ impl TheCore {
                 self.space.element_location(w).unwrap_or_default(),
                 w.geometry().size,
             );
-            if let Some(r) = record(&dh, w, self.active_workspace as u32, rect, focused.as_ref()) {
+            let on = self.output_under_window(w).unwrap_or_default();
+            if let Some(r) = record(&dh, w, self.active_workspace as u32, rect, focused.as_ref(), on)
+            {
                 records.push(r);
             }
         }
@@ -93,7 +125,9 @@ impl TheCore {
             for (w, loc) in &ws.stashed {
                 if w.alive() {
                     let rect = smithay::utils::Rectangle::new(*loc, w.geometry().size);
-                    if let Some(r) = record(&dh, w, i as u32, rect, focused.as_ref()) {
+                    // A stashed window is on no screen; an output name would be a guess.
+                    if let Some(r) = record(&dh, w, i as u32, rect, focused.as_ref(), String::new())
+                    {
                         records.push(r);
                     }
                 }

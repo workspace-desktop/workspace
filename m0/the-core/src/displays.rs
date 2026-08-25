@@ -1607,7 +1607,7 @@ mod tests {
         let (reloaded, corrupt) = load(&path);
         assert!(!corrupt);
         let profile = reloaded
-            .matching_profile(&fingerprint(&[lg.clone()]))
+            .matching_profile(&fingerprint(std::slice::from_ref(&lg)))
             .expect("profile saved under the identity fingerprint");
         let cfg = profile
             .monitors

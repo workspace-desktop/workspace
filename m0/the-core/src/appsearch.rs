@@ -157,7 +157,7 @@ fn parse_entry(path: &Path, locales: &[String]) -> Option<AppEntry> {
     {
         return None;
     }
-    if not_show_in.as_deref().is_some_and(|v| listed(v)) {
+    if not_show_in.as_deref().is_some_and(listed) {
         return None;
     }
     if let Some(te) = try_exec.as_deref().filter(|t| !t.is_empty()) {
@@ -269,8 +269,9 @@ fn collect_desktop_file(
 fn all_entries() -> std::sync::Arc<Vec<(String, AppEntry)>> {
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
-    static CACHE: OnceLock<Mutex<Option<(Instant, Arc<Vec<(String, AppEntry)>>)>>> =
-        OnceLock::new();
+    /// Entries with their lowercased search key, and when the list was built.
+    type AppCache = Mutex<Option<(Instant, Arc<Vec<(String, AppEntry)>>)>>;
+    static CACHE: OnceLock<AppCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = cache.lock().unwrap();
     if let Some((at, list)) = guard.as_ref() {

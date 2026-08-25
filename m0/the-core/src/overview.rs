@@ -271,6 +271,13 @@ pub struct OverviewDrag {
     /// press stored output-local while motion wrote global before (bot review).
     pub origin: Point<i32, Logical>,
     pub out_size: Size<i32, Logical>,
+    /// Name of the output `origin`/`out_size` describe, i.e. the one the cursor is on.
+    /// `pos` is only meaningful there, so anything drawn FROM it — the ghost, the drop
+    /// ring — must be emitted for this output alone. Without it every output rendered
+    /// its own copy at the same output-LOCAL coordinates, so a three-monitor session
+    /// drew three ghosts moving in lockstep (user report: "duplicates of the tiny
+    /// thumbnail"). Re-based together with the geometry when the cursor crosses.
+    pub output: String,
     /// True once the slop threshold was crossed — before that a release is a CLICK
     /// (thumb switch / tile-or-backdrop close), after it a release is a DROP.
     pub started: bool,
@@ -578,6 +585,16 @@ impl TheCore {
             drag.press = local;
             drag.origin = geo.loc;
             drag.out_size = geo.size;
+            // Re-based frame => new owning output. Resolved by NAME, not by comparing
+            // origins: two outputs can share a global origin (a mirrored or overlapping
+            // layout) and would then both claim the drag.
+            drag.output = self
+                .space
+                .outputs()
+                .filter(|o| !self.displays.mirrors.contains_key(&o.name()))
+                .find(|o| self.space.output_geometry(o).is_some_and(|g| g == geo))
+                .map(|o| o.name())
+                .unwrap_or_default();
         }
         drag.pos = local;
         if !drag.started {
@@ -792,6 +809,12 @@ pub fn layout(
     workspaces: usize,
     insets: (i32, i32),
 ) -> OverviewLayout {
+    // `workspaces == 0` means THIS SCREEN has no workspace strip: under
+    // `layout.workspacesOnlyOnPrimary` a switch never changes the side monitors, so
+    // offering them a switcher (and thumbnails of workspaces they do not follow) shows
+    // a control that does nothing. The scene then gets the whole area the strip would
+    // have taken.
+    let no_strip = workspaces == 0;
     let workspaces = workspaces.max(1);
     // Chrome insets: the top bar overlays the strip band and the GNOME dash
     // overlays the bottom — the scene must fit BETWEEN them, like GNOME.
@@ -811,8 +834,15 @@ pub fn layout(
     // GNOME's workspace minimap is small — ~6% of the screen — so the scene
     // tile below stays the visual protagonist (live finding: 13% read as a
     // top-heavy, unbalanced overview).
-    let strip_h = ((full.h as f32) * 0.06).clamp(40.0, 88.0) as i32;
+    let strip_h = if no_strip {
+        0
+    } else {
+        ((full.h as f32) * 0.06).clamp(40.0, 88.0) as i32
+    };
     // GNOME order top-down: search field band, workspace strip, the scene.
+    // The search field is still drawn on a strip-less screen, so its band stays
+    // reserved. Only the STRIP goes away; zeroing this put the scene tile under the
+    // search pill.
     let search_band = SEARCH_PILL_H + MARGIN;
     let top = top_inset + MARGIN + search_band + strip_h + MARGIN;
     let avail_w = (full.w - 2 * MARGIN).max(1);
@@ -842,9 +872,13 @@ pub fn layout(
         top_inset + MARGIN + search_band + (strip_h - thh) / 2,
         t,
     );
-    let thumbs = (0..n)
-        .map(|i| Rectangle::new((x0 + i * (thw + THUMB_GAP), ty).into(), (thw, thh).into()))
-        .collect();
+    let thumbs: Vec<Rectangle<i32, Logical>> = if no_strip {
+        Vec::new()
+    } else {
+        (0..n)
+            .map(|i| Rectangle::new((x0 + i * (thw + THUMB_GAP), ty).into(), (thw, thh).into()))
+            .collect()
+    };
 
     OverviewLayout {
         tile: lerp_rect(Rectangle::new((0, 0).into(), full), tile_end, t),
@@ -958,7 +992,12 @@ pub fn spread_windows(
     t: f32,
     output: Option<&Output>,
 ) -> Vec<(Window, Rectangle<i32, Logical>)> {
-    let avail = layout(full, 1.0, state.workspaces.len(), state.overview_insets()).tile;
+    // Per-output workspace count, so this agrees with what the renderer drew on THIS
+    // screen. A strip-less screen reclaims the strip band, which moves the tile.
+    let ws_count = output
+        .map(|o| state.workspaces_for_output(o))
+        .unwrap_or_else(|| state.workspaces.len());
+    let avail = layout(full, 1.0, ws_count, state.overview_insets()).tile;
     // ONLY this output's windows. The overview is drawn once per output, so
     // spreading the whole space here put a miniature of every window on every
     // screen — one terminal became three, one per monitor (triple-head report).
@@ -1126,6 +1165,13 @@ pub fn peek_rects(
     count: usize,
 ) -> Vec<(usize, Rectangle<i32, Logical>)> {
     let mut out = Vec::new();
+    // A screen that follows no workspaces has no neighbours to peek at. Without this
+    // the LEFT peek still appeared for any active > 0 (only the right one is bounded by
+    // `count`), giving a strip-less screen an invisible click target that switched the
+    // primary's workspace. Guarded here because render and hit-testing share it.
+    if count == 0 {
+        return out;
+    }
     if active > 0 {
         out.push((
             active - 1,
@@ -1214,7 +1260,12 @@ pub fn window_at(
     if full.w <= 0 || full.h <= 0 {
         return None;
     }
-    let lay = layout(full, 1.0, state.workspaces.len(), state.overview_insets());
+    // Per-output workspace count, so this agrees with what the renderer drew on THIS
+    // screen. A strip-less screen reclaims the strip band, which moves the tile.
+    let ws_count = output
+        .map(|o| state.workspaces_for_output(o))
+        .unwrap_or_else(|| state.workspaces.len());
+    let lay = layout(full, 1.0, ws_count, state.overview_insets());
 
     // Thumbnails first (they sit above the spread in z, though they never overlap).
     for (i, th) in lay.thumbs.iter().enumerate() {
@@ -1401,6 +1452,10 @@ fn wrap_into<R>(
 /// [`wrap_into`], but the result renders as a re-identified THUMB copy (see
 /// [`ReId`]): the same surface may legally render in the tile / an edge peek and
 /// in its workspace thumbnail within one frame.
+// Eight arguments, and grouping them would only move the same values behind a struct
+// that exists for one call site. The renderer's frame (size, dest, scale) and the
+// re-identification key are genuinely independent inputs.
+#[allow(clippy::too_many_arguments)]
 fn wrap_into_reid<R>(
     elems: Vec<WaylandSurfaceRenderElement<R>>,
     full: Size<i32, Logical>,
@@ -1458,7 +1513,15 @@ pub fn app_row_rects(full: Size<i32, Logical>, row_top: i32, n: usize) -> Vec<Re
 impl TheCore {
     /// The app-results tile under `pos`, if the row is showing (same pure
     /// geometry as the renderer). Used by the pointer path for click-to-launch.
-    pub fn overview_app_at(&self, full: Size<i32, Logical>, pos: Point<f64, Logical>) -> Option<usize> {
+    /// `output` decides the workspace count, so the app row is hit-tested at the same
+    /// height the renderer drew it: a strip-less screen reclaims the strip band and
+    /// everything below shifts up with it.
+    pub fn overview_app_at(
+        &self,
+        full: Size<i32, Logical>,
+        pos: Point<f64, Logical>,
+        output: Option<&Output>,
+    ) -> Option<usize> {
         if self.overview.search.is_empty() || self.overview.search_apps.is_empty() {
             return None;
         }
@@ -1468,7 +1531,10 @@ impl TheCore {
             return None;
         }
         let insets = self.overview_insets();
-        let lay = layout(full, 1.0, self.workspaces.len(), insets);
+        let ws_count = output
+            .map(|o| self.workspaces_for_output(o))
+            .unwrap_or_else(|| self.workspaces.len());
+        let lay = layout(full, 1.0, ws_count, insets);
         let rects = app_row_rects(full, lay.tile.loc.y + 12, self.overview.search_apps.len());
         let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
         rects.iter().position(|r| r.contains(p))
@@ -1697,11 +1763,16 @@ where
     out
 }
 
+/// `for_capture` excludes the screenshot tool's own layer surface. It is a PARAMETER
+/// rather than a blanket filter because this same function renders the LIVE screen: a
+/// filter applied unconditionally would make the screenshot tool invisible to the user
+/// while the overview is up.
 pub fn overview_elements<R>(
     state: &mut TheCore,
     renderer: &mut R,
     output: &Output,
     t: f32,
+    for_capture: bool,
 ) -> Vec<OverviewElement<R>>
 where
     R: Renderer + ImportAll + ImportMem,
@@ -1713,7 +1784,11 @@ where
     let oscale = output.current_scale().fractional_scale();
     let own_name = output.name();
     let full = out_geo.size;
-    let lay = layout(full, t, state.workspaces.len(), state.overview_insets());
+    // How many workspaces THIS screen follows. Bound once so every consumer below
+    // (strip, peeks, drop hit-test) agrees; a strip drawn from one number and
+    // hit-tested with another leaves invisible click targets behind.
+    let ws_count = state.workspaces_for_output(output);
+    let lay = layout(full, t, ws_count, state.overview_insets());
     let alpha = t; // overview chrome fades in with the zoom
     let dark = state.overview.dark;
     let bg = if dark { BACKDROP_DARK } else { BACKDROP_LIGHT };
@@ -1725,7 +1800,9 @@ where
     // 0. The drag ghost, above everything: the dragged window's miniature following
     //    the cursor at thumbnail scale (translucent — it's a proposal, not a window).
     if let Some(drag) = state.overview.drag.clone() {
-        if drag.started && drag.window.alive() {
+        // `drag.pos` is output-LOCAL to `drag.output`; drawing it on any other output
+        // puts a second ghost at the same local coordinates on a different screen.
+        if drag.started && drag.window.alive() && drag.output == own_name {
             let gs = if full.w > 0 {
                 (lay.thumbs.first().map(|t| t.size.w).unwrap_or(160) as f64 / full.w as f64).max(0.05)
             } else {
@@ -1756,8 +1833,8 @@ where
         .overview
         .drag
         .as_ref()
-        .filter(|d| d.started)
-        .and_then(|d| match hit(full, d.pos, state.workspaces.len(), state.active_workspace, state.overview_insets(), !state.overview.app_grid && !state.overview.exit_from_grid) {
+        .filter(|d| d.started && d.output == own_name)
+        .and_then(|d| match hit(full, d.pos, ws_count, state.active_workspace, state.overview_insets(), !state.overview.app_grid && !state.overview.exit_from_grid) {
             OverviewHit::Thumb(i) => Some(i),
             _ => None,
         });
@@ -1768,7 +1845,13 @@ where
     {
         let map = layer_map_for_output(output);
         for kind in [WlrLayer::Overlay, WlrLayer::Top] {
-            for l in map.layers().rev().filter(|l| l.layer() == kind) {
+            // The screenshot tool is never part of the picture it is taking. It maps as
+            // an Overlay layer and its freeze is captured a few frames later, so now that
+            // mapping no longer closes the overview (handlers::layer_mapped) it would
+            // otherwise appear in its own capture. Live renders keep it, obviously.
+            for l in map.layers().rev().filter(|l| {
+                l.layer() == kind && !(for_capture && l.namespace() == "theshell-shot")
+            }) {
                 let Some(g) = map.layer_geometry(l) else {
                     continue;
                 };
@@ -2030,7 +2113,7 @@ where
     // Grow the per-workspace chrome buffer pools to the LIVE count (dynamic
     // workspaces append; stale extras are harmless — ids stay stable).
     {
-        let n = state.workspaces.len();
+        let n = ws_count;
         let chrome = &mut state.overview.chrome;
         while chrome.rings.len() < n {
             chrome.rings.push(SolidColorBuffer::new((0, 0), [0.0; 4]));
@@ -2039,7 +2122,7 @@ where
             chrome.fills.push(SolidColorBuffer::new((0, 0), [0.0; 4]));
         }
     }
-    for i in 0..state.workspaces.len() {
+    for i in 0..ws_count {
         if state.overview.app_grid || state.overview.exit_from_grid {
             break;
         }
@@ -2093,7 +2176,7 @@ where
             // rendering (retain live ones — a wholesale cap-clear would re-id
             // EVERY thumb each frame once exceeded, i.e. permanent full-strip
             // damage; bot review). `used` resets each frame via the take above.
-            if i + 1 == state.workspaces.len() {
+            if i + 1 == ws_count {
                 ids.retain(|k, _| used.contains(k));
                 used.clear();
             }
@@ -2139,7 +2222,7 @@ where
     //     the active tile stays the protagonist; skipped while the app grid
     //     owns the scene and until the zoom has mostly settled.
     if !state.overview.app_grid && !state.overview.exit_from_grid && t > 0.6 {
-        let peeks = peek_rects(lay.tile, state.active_workspace, state.workspaces.len());
+        let peeks = peek_rects(lay.tile, state.active_workspace, ws_count);
         for (idx, (i, dest)) in peeks.iter().enumerate() {
             let scene = stashed_scene(
                 renderer,
@@ -2357,6 +2440,33 @@ mod tests {
 
     fn size(w: i32, h: i32) -> Size<i32, Logical> {
         (w, h).into()
+    }
+
+    /// A screen that follows no workspaces gets no strip, and the scene claims the
+    /// space the strip would have taken. Both halves matter: `workspacesOnlyOnPrimary`
+    /// used to draw a switcher on the side monitors that could not switch anything.
+    #[test]
+    fn a_screen_without_workspaces_has_no_strip() {
+        let full = Size::<i32, Logical>::from((2560, 1440));
+        let with_strip = layout(full, 1.0, WORKSPACE_COUNT, (0, 0));
+        let none = layout(full, 1.0, 0, (0, 0));
+
+        assert!(!with_strip.thumbs.is_empty(), "control: a normal screen has thumbs");
+        assert!(none.thumbs.is_empty(), "no workspaces on this screen means no thumbnails");
+        // The reclaimed band makes the scene tile strictly bigger and higher up.
+        assert!(
+            none.tile.size.h > with_strip.tile.size.h,
+            "the scene should reclaim the strip band: {} vs {}",
+            none.tile.size.h,
+            with_strip.tile.size.h
+        );
+        assert!(none.tile.loc.y < with_strip.tile.loc.y);
+        // Still a true miniature of the screen, and still on-screen.
+        let ar = |r: Rectangle<i32, Logical>| r.size.w as f32 / r.size.h as f32;
+        assert!((ar(none.tile) - (full.w as f32 / full.h as f32)).abs() < 0.01);
+        assert!(none.tile.loc.x >= 0 && none.tile.loc.y >= 0);
+        assert!(none.tile.loc.x + none.tile.size.w <= full.w);
+        assert!(none.tile.loc.y + none.tile.size.h <= full.h);
     }
 
     #[test]

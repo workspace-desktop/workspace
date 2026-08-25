@@ -1250,6 +1250,44 @@ impl Layout for Tiled {
             .filter_map(|w| Some((window_state(w)?.id, w.clone())))
             .collect();
 
+        // In a tree with company, TILING WINS over maximise.
+        //
+        // A maximised window is skipped further down so an unrelated reflow cannot yank
+        // it to tile size behind the client's back. That is right for the only window on
+        // a screen and wrong the moment a second one arrives: the maximised one covers
+        // the whole screen while its neighbour gets half, and no amount of tiling will
+        // split them (report: "I know nautilus can be half my screen, why can't it be
+        // now"). With something to share with, drop the maximised state and let it take
+        // its tile like everything else.
+        //
+        // Done BEFORE diff(), over EVERY tile rather than the changed ones. `configured`
+        // records the tile a window would occupy even while it is skipped for being
+        // maximised, so by the second arrange its tile already counts as unchanged;
+        // deciding this after the filter would leave it maximised over its neighbour
+        // forever. Clearing `configured` is what makes the tile get sent: the window is
+        // leaving a geometry the layout never chose, so "unchanged since last arrange"
+        // is not true of what is on screen.
+        if computed.len() > 1 {
+            for (id, _) in &computed {
+                let Some(window) = by_id.get(id) else {
+                    continue;
+                };
+                if crate::layout::premaximize_geometry(window).is_none() {
+                    continue;
+                }
+                crate::layout::set_premaximize_geometry(window, None);
+                if let Some(toplevel) = window.toplevel() {
+                    toplevel.with_pending_state(|state| {
+                        state.states.unset(
+                            smithay::reexports::wayland_protocols::xdg::shell::server::
+                                xdg_toplevel::State::Maximized,
+                        );
+                    });
+                }
+                self.configured.remove(id);
+            }
+        }
+
         let changed = self.diff(&computed);
         if !changed.is_empty() {
             tracing::info!(
@@ -1274,6 +1312,17 @@ impl Layout for Tiled {
             let Some(window) = by_id.get(&id) else {
                 continue;
             };
+            // A MAXIMISED window alone on its screen keeps its own geometry: nothing
+            // is waiting for the space, and yanking it down to tile size while the
+            // client still believes it is maximised only produces a confused window.
+            // With other tiles present it has to yield — see `sharing` above.
+            // Still maximised at this point means it is ALONE on this screen (the pass
+            // above un-maximises anything that has to share): nothing is waiting for the
+            // space, so leave it filling the screen rather than yanking it to tile size
+            // while the client still believes it is maximised.
+            if crate::layout::premaximize_geometry(window).is_some() {
+                continue;
+            }
             space.map_element(window.clone(), geo.loc, false);
             if let Some(toplevel) = window.toplevel() {
                 toplevel.with_pending_state(|state| {

@@ -128,6 +128,8 @@ const app = new Gtk.Application({ application_id: 'org.theshell.Shot' });
 let win = null;
 let visible = false;
 let mode = 'screen'; // screen | window | region
+let screens = []; // the outputs we can capture, from Outputs1.GetState
+let pickedScreen = null; // connector name, or null for "the one under the pointer"
 let region = null; // {x, y, w, h} from the drag
 let windowsList = []; // Windows1 snapshot for the window picker
 let activeWs = 0; // only active-workspace windows are on screen to capture
@@ -261,6 +263,11 @@ function show() {
     } catch (e) {
         activeWs = 0;
     }
+    // Re-read the screens on every open: a monitor can arrive or leave while the tool
+    // is idle in the background, and a picker offering a screen that is gone would
+    // capture nothing at all.
+    loadScreens();
+    if (pickedScreen && !screens.some((o) => o.name === pickedScreen)) pickedScreen = null;
     refreshWindows(() => refreshUi());
     visible = true;
     // Present TRANSPARENT first: the freeze capture renders while our surface is
@@ -342,6 +349,21 @@ function copyToClipboard(path) {
 // Move the Core's private capture to ~/Pictures/Screenshots once it appears (the
 // call is fire-and-forget; poll briefly — failure means no file, reason in the
 // Core's log).
+/** A desktop notification, so a failure is visible without a terminal open. */
+function notify(summary, body) {
+    try {
+        Gio.DBus.session.call(
+            'org.freedesktop.Notifications', '/org/freedesktop/Notifications',
+            'org.freedesktop.Notifications', 'Notify',
+            new GLib.Variant('(susssasa{sv}i)', [
+                'Screenshot', 0, 'camera-photo-symbolic', summary, body, [], {}, 5000,
+            ]),
+            null, Gio.DBusCallFlags.NONE, -1, null,
+            (c, r) => { try { c.call_finish(r); } catch (e) { /* no daemon: the log stands */ } }
+        );
+    } catch (e) { /* never let feedback break the tool */ }
+}
+
 function collect(privatePath) {
     // Seconds + a monotonic suffix: two captures in the same calendar second must
     // not overwrite each other.
@@ -369,7 +391,18 @@ function collect(privatePath) {
             return GLib.SOURCE_REMOVE;
         }
         if (tries > 20) {
+            // Say so on screen, not only in a log nobody has open. Capture is
+            // fire-and-forget — the control channel answers with where the file WILL
+            // land, so a request that cannot be served (the named screen was unplugged
+            // between choosing it and pressing Capture) can only be noticed here, by the
+            // file never arriving. Closing silently leaves neither an image nor a reason.
             log('the-shot: capture never appeared (see the Core log)');
+            notify(
+                'Screenshot failed',
+                pickedScreen
+                    ? `Nothing was captured. ${pickedScreen} may have been disconnected.`
+                    : 'Nothing was captured. The Core log has the reason.'
+            );
             hide();
             return GLib.SOURCE_REMOVE;
         }
@@ -382,13 +415,40 @@ function collect(privatePath) {
 // compositor denies clipboard writes from a non-focused client. collect()
 // finishes the hide once the clipboard is set. The Core renders on demand, so
 // a short settle delay is enough.
+/**
+ * The screens that can be captured, in layout order.
+ *
+ * Read from the Core's own Outputs1.GetState, the same ungated read path the display
+ * settings page uses. Mirrored outputs are dropped: capturing one is capturing the
+ * screen it mirrors, under a name that is not on anybody's desk.
+ */
+function loadScreens() {
+    try {
+        const proxy = Gio.DBusProxy.new_for_bus_sync(
+            Gio.BusType.SESSION, Gio.DBusProxyFlags.NONE, null,
+            'org.theshell.Core', '/org/theshell/Outputs', 'org.theshell.Outputs1', null);
+        const reply = proxy.call_sync('GetState', null, Gio.DBusCallFlags.NONE, 3000, null);
+        const state = JSON.parse(reply.deep_unpack()[0]);
+        screens = (state.outputs || [])
+            .filter((o) => o && o.name && o.enabled !== false && !o.mirror_of)
+            .sort((a, b) => (a.x || 0) - (b.x || 0) || (a.y || 0) - (b.y || 0));
+    } catch (e) {
+        // No output list: fall back to the single unnamed capture, which is what this
+        // tool did before it could name a screen at all.
+        screens = [];
+    }
+}
+
 function capture(kind, arg) {
     ghost();
     GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
         const name = `shot-${GLib.get_monotonic_time()}`;
         const req =
             kind === 'screen'
-                ? `FULL ${name}`
+                ? // A NAMED screen when one is chosen. Without a name the Core picks the
+                  // screen under the pointer — and this tool holds the pointer while you
+                  // use it, so every other monitor was unreachable.
+                  (pickedScreen ? `FULL ${pickedScreen} ${name}` : `FULL ${name}`)
                 : kind === 'window'
                   ? `WINDOW ${arg} ${name}`
                   : `AREA ${arg.x} ${arg.y} ${arg.w} ${arg.h} ${name}`;
@@ -420,7 +480,7 @@ app.connect('activate', () => {
         // No control fd means the Core didn't spawn us (a stray manual launch), so we
         // can't capture. The window picker / UI still shows; captures just report the
         // missing channel.
-        log('the-shot: THESHELL_CONTROL_FD unset — captures unavailable');
+        log('the-shot: THESHELL_CONTROL_FD unset, so captures are unavailable.');
     }
     workspaces = WorkspacesProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Workspaces');
 
@@ -586,6 +646,23 @@ app.connect('activate', () => {
         }
         for (let c = windowRow.get_first_child(); c; c = windowRow.get_first_child())
             windowRow.remove(c);
+        if (mode === 'screen' && screens.length > 1) {
+            // A screen picker only when there is a choice to make. On one monitor the
+            // row would be a single button that changes nothing.
+            for (const o of screens) {
+                const make = [o.make, o.model].filter(Boolean).join(' ').trim();
+                const b = new Gtk.Button({ label: make || o.name });
+                b.set_tooltip_text(`${o.name}${o.primary ? ' (primary)' : ''}`);
+                if (pickedScreen === o.name) b.add_css_class('suggested-action');
+                b.connect('clicked', () => {
+                    // Clicking the chosen screen again clears it, which hands the choice
+                    // back to the Core (the screen under the pointer).
+                    pickedScreen = pickedScreen === o.name ? null : o.name;
+                    refreshUi();
+                });
+                windowRow.append(b);
+            }
+        }
         if (mode === 'window') {
             // Only active-workspace windows are on screen to capture (the Core
             // rejects stashed ids — no file would appear).
@@ -608,7 +685,11 @@ app.connect('activate', () => {
                     : 'Drag anywhere on the screen to select a region'
                 : mode === 'window'
                   ? 'Pick a window (active workspace only), then Capture'
-                  : 'Captures the whole screen'
+                  : screens.length > 1
+                    ? pickedScreen
+                        ? `Captures ${pickedScreen}`
+                        : 'Captures the screen under the pointer — or pick one'
+                    : 'Captures the whole screen'
         );
         snap.set_sensitive(
             mode === 'screen' ||

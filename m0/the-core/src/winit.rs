@@ -131,7 +131,14 @@ pub fn init_winit(
     let shot_backend = Rc::clone(&backend);
     let shot_output = output.clone();
     data.state.screenshot_hook = Some(Rc::new(
-        move |state: &mut TheCore, region, path: &std::path::Path| {
+        move |state: &mut TheCore, region, path: &std::path::Path, want: Option<&str>| {
+            // Nested: one window, one output. A request for any other screen has no
+            // answer here, and silently capturing the only one would hand back a
+            // picture of something the caller did not ask for.
+            if want.is_some_and(|w| w != shot_output.name()) {
+                tracing::warn!(output = ?want, "capture: the nested backend has one output");
+                return;
+            }
             let mut b = shot_backend.borrow_mut();
             crate::screenshot::capture_to_png(state, b.renderer(), &shot_output, region, path);
         },
@@ -228,7 +235,7 @@ pub fn init_winit(
                         }
                         Ok((renderer, mut framebuffer)) => {
                         bound_once = true;
-                        let res = if state.overview_render_active() || { if state.ws_slide.is_some() && !state.ws_slide_anim_active() { state.ws_slide = None; /* ws_slide settled */ } state.ws_slide_anim_active() } {
+                        let res = if state.overview_render_active() || { if state.ws_slide.is_some() && !state.ws_slide_anim_active() { state.ws_slide = None; /* ws_slide settled */ } state.ws_slide_active_for(&output) } {
                             // Overview mode: the scene is recomposed (backdrop, the
                             // shrunken rounded tile, the workspace strip, the bar on
                             // top) — hand the damage tracker the overview's element
@@ -238,7 +245,7 @@ pub fn init_winit(
                             let mut elements = if state.overview_render_active() {
                                 let t = state.overview_t();
                                 crate::overview::overview_elements::<GlesRenderer>(
-                                    state, renderer, &output, t,
+                                    state, renderer, &output, t, false,
                                 )
                             } else {
                                 // Workspace-switch slide: both workspaces glide over

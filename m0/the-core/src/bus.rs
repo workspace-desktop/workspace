@@ -115,7 +115,12 @@ pub enum DbusCmd {
     ThemeDetected(bool),
     /// `Core1.Screenshot(name)` — capture the scene into the shell's private
     /// screenshot directory (see src/screenshot.rs; the name is a sanitized basename).
-    Screenshot(String),
+    /// A whole screen. `output` names the connector to capture (DP-1, HDMI-A-1);
+    /// `None` keeps the old behaviour of choosing for the caller.
+    Screenshot {
+        name: String,
+        output: Option<String>,
+    },
     /// `Core1.ScreenshotArea(x, y, w, h, name)` — the same capture cropped to a
     /// LOGICAL region (the-shot's drag-rectangle).
     ScreenshotArea {
@@ -207,6 +212,11 @@ pub struct WinRecord {
     /// The client process's pid (0 = unknown). Lets the shell resolve a launch
     /// command for an app that has no `.desktop` entry.
     pub pid: u32,
+    /// The connector the window is on ("DP-1"). Empty for a window on an inactive
+    /// workspace, which is not on any screen to be on.
+    pub output: String,
+    /// "maximized" / "fullscreen" / "floating" / "tiled", as they apply.
+    pub states: Vec<String>,
 }
 
 /// Lock-free snapshot the compositor keeps current so the bus thread can serve
@@ -597,7 +607,10 @@ impl Core1 {
             ));
         };
         self.cmd_tx
-            .send(DbusCmd::Screenshot(name.to_string()))
+            .send(DbusCmd::Screenshot {
+                name: name.to_string(),
+                output: None,
+            })
             .map_err(to_fdo)?;
         Ok(path.display().to_string())
     }
@@ -903,8 +916,7 @@ struct Windows1 {
 #[zbus::interface(name = "org.theshell.Windows1")]
 impl Windows1 {
     /// `Windows: aa{sv}` — every toplevel across every workspace. Metadata only
-    /// (thumbnails are a Wayland-plane concern, per the spec). `output` and `states`
-    /// are emitted with today's constants (single output; no max/min tracking yet).
+    /// (thumbnails are a Wayland-plane concern, per the spec).
     /// Derived state: `EmitsChangedSignal=false`, live updates via `Changed`.
     #[zbus(property(emits_changed_signal = "false"))]
     fn windows(&self) -> Vec<HashMap<String, OwnedValue>> {
@@ -928,7 +940,7 @@ impl Windows1 {
                 );
                 m.insert(
                     "output".into(),
-                    OwnedValue::try_from(Value::from("winit")).ok()?,
+                    OwnedValue::try_from(Value::from(w.output)).ok()?,
                 );
                 m.insert(
                     "focused".into(),
@@ -936,7 +948,7 @@ impl Windows1 {
                 );
                 m.insert(
                     "states".into(),
-                    OwnedValue::try_from(Value::from(Vec::<String>::new())).ok()?,
+                    OwnedValue::try_from(Value::from(w.states)).ok()?,
                 );
                 m.insert(
                     "geometry".into(),
