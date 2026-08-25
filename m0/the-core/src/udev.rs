@@ -563,8 +563,7 @@ fn build_surfaces(
 ) {
     let mut surfaces = HashMap::new();
     let mut known: HashSet<String> = HashSet::new();
-    let mut phantoms: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
+    let mut phantoms: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let res = match drm.resource_handles() {
         Ok(r) => r,
         Err(e) => {
@@ -3011,6 +3010,7 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
             }
         }
     }
+    refresh_phantom_map(state.udev.as_ref(), &mut state.displays);
 }
 
 /// Drop the render backend for a removed GPU and unregister its vblank source. Its
@@ -3104,7 +3104,6 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     }
     // Surviving outputs may need repositioning (a re-matched profile for the
     // smaller set) and the desktop reflows over the reduced work area.
-    refresh_phantom_map(state.udev.as_ref(), &mut state.displays);
     sync_surfaces_to_desired(state);
     sync_mirror_positions(state);
     state.arrange_all();
