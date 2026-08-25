@@ -34,9 +34,12 @@ case "${1:-list}" in
         fi
         echo "Snapshots (newest last), in $SNAP_ROOT:"
         # shellcheck disable=SC2012  # names are ours and contain no newlines
-        for d in $(ls -1 "$SNAP_ROOT" | sort); do
+        while IFS= read -r d; do
+            [ -n "$d" ] || continue
             printf '  %-32s %s\n' "$d" "$(cat "$SNAP_ROOT/$d/.reason" 2>/dev/null || echo '?')"
-        done
+        done <<EOF
+$(ls -1 "$SNAP_ROOT" | sort)
+EOF
         echo
         echo "Restore one with:  $(basename "$0") <name>   (or 'good' for the newest working one)"
         ;;

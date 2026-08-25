@@ -620,7 +620,23 @@ function build(ctx) {
         // and never consults `outputs`. Rather than silently do nothing — or silently
         // switch the whole desktop to image mode to make it work — say so. (A
         // per-WORKSPACE override is different: it wins over folder mode by design.)
-        const folderMode = wp().source === 'folder';
+        // The same question the daemon asks, not just the explicit setting. `source`
+        // unset means "image if one is configured anywhere, otherwise the folder", so a
+        // fresh config with pictures in ~/Pictures/wallpaper IS running the slideshow
+        // while `source === 'folder'` is false. Checking only the explicit value let a
+        // per-monitor image through — and adding one flips the global resolver to image
+        // mode, stopping the slideshow on every screen and leaving the others on the
+        // solid fill. Mirrors resolveSource/anyConfiguredImage in the-wallpaper.
+        const resolvesToFolder = () => {
+            const w = wp();
+            if (w.source === 'folder') return true;
+            if (w.source === 'image') return false;
+            const themed = (v) => (typeof v === 'string' ? v : (v?.light || v?.dark || null));
+            if (themed(w.default)) return false;
+            const outs = w.outputs && typeof w.outputs === 'object' ? w.outputs : {};
+            return !Object.keys(outs).some((k) => themed(outs[k]));
+        };
+        const folderMode = resolvesToFolder();
         if (folderMode && pickScreen !== 0 && pickWorkspace === 0) {
             ctx.oops(
                 'Per-monitor wallpapers need image mode — the folder slideshow draws the '

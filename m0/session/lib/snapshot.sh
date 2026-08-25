@@ -20,9 +20,11 @@ SNAP_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/theshell"
 # using, and "restored" without touching the broken one.
 snap_target() {
     case "$1" in
-        config.json) printf '%s\n' "${THESHELL_CONFIG:-$SNAP_CONFIG_DIR/config.json}" ;;
-        theme.css)   printf '%s\n' "${THESHELL_THEME:-$SNAP_CONFIG_DIR/theme.css}" ;;
-        *)           printf '%s\n' "$SNAP_CONFIG_DIR/$1" ;;
+        config.json)     printf '%s\n' "${THESHELL_CONFIG:-$SNAP_CONFIG_DIR/config.json}" ;;
+        theme.css)       printf '%s\n' "${THESHELL_THEME:-$SNAP_CONFIG_DIR/theme.css}" ;;
+        displays.json)   printf '%s\n' "${THESHELL_DISPLAYS:-$SNAP_CONFIG_DIR/displays.json}" ;;
+        workspaces.json) printf '%s\n' "${THESHELL_WORKSPACES:-$SNAP_CONFIG_DIR/workspaces.json}" ;;
+        *)               printf '%s\n' "$SNAP_CONFIG_DIR/$1" ;;
     esac
 }
 SNAP_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/workspace/snapshots"
@@ -78,15 +80,26 @@ EOF
 
 # Drop the oldest beyond SNAP_KEEP. Names sort chronologically, so `ls` is the order.
 snapshot_prune() {
-    local old protect
+    local old protect n
     protect="${1:-}"
     [ -d "$SNAP_ROOT" ] || return 0
+    n=$(ls -1 "$SNAP_ROOT" 2>/dev/null | wc -l)
     # shellcheck disable=SC2012  # names are ours and contain no newlines
-    ls -1 "$SNAP_ROOT" 2>/dev/null | sort | head -n -"$SNAP_KEEP" | while IFS= read -r old; do
+    # Oldest first, until the count is within the limit, and never the protected one.
+    # Skipping it WITHOUT going on to the next candidate left the history one over the
+    # limit — and the next prune then deleted the second-oldest, losing a newer point to
+    # protect an older one. The loop runs in this shell (here-doc, not a pipe) so `n`
+    # actually counts down.
+    while IFS= read -r old; do
+        [ "$n" -le "$SNAP_KEEP" ] && break
         [ -n "$old" ] || continue
-        [ -n "$protect" ] && [ "$SNAP_ROOT/$old" = "$protect" ] && continue
-        rm -rf "$SNAP_ROOT/$old"
-    done
+        if [ -n "$protect" ] && [ "$SNAP_ROOT/$old" = "$protect" ]; then
+            continue
+        fi
+        rm -rf "$SNAP_ROOT/$old" && n=$((n - 1))
+    done <<EOF
+$(ls -1 "$SNAP_ROOT" 2>/dev/null | sort)
+EOF
     return 0
 }
 
@@ -96,13 +109,18 @@ snapshot_latest() {
     want="${1:-}"
     [ -d "$SNAP_ROOT" ] || return 0
     # shellcheck disable=SC2012
-    for d in $(ls -1 "$SNAP_ROOT" 2>/dev/null | sort -r); do
+    # Read line-wise, not `for d in $(ls)`: that splits on whitespace in bash and not
+    # in zsh, where the whole listing arrives as a single word and nothing is ever found.
+    while IFS= read -r d; do
+        [ -n "$d" ] || continue
         [ -d "$SNAP_ROOT/$d" ] || continue
         if [ -z "$want" ] || [ "$(cat "$SNAP_ROOT/$d/.reason" 2>/dev/null)" = "$want" ]; then
             printf '%s\n' "$SNAP_ROOT/$d"
             return 0
         fi
-    done
+    done <<EOF
+$(ls -1 "$SNAP_ROOT" 2>/dev/null | sort -r)
+EOF
     return 0
 }
 
