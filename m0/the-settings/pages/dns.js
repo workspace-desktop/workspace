@@ -344,6 +344,32 @@ function build(ctx) {
         }
     };
 
+    /**
+     * Split one `nmcli -t` line at its field separator, which is the first colon that is
+     * not backslash-escaped.
+     *
+     * Terse output escapes the separator inside values, so an IPv6 server comes back as
+     * `ipv6.dns:2001\:4860\:4860\:\:8888`. Splitting on the first colon of all still
+     * finds the right one here — the keys we ask for contain no colons — but scanning for
+     * an UNESCAPED one is what makes that a property of the parser rather than a
+     * coincidence of the field list.
+     */
+    const splitTerse = (line) => {
+        for (let i = 0; i < line.length; i++) {
+            if (line[i] === '\\') { i += 1; continue; }
+            if (line[i] === ':') return [line.slice(0, i), line.slice(i + 1)];
+        }
+        return null;
+    };
+
+    /**
+     * Undo that escaping. Without this the saved copy of an IPv6 server keeps its
+     * backslashes, and handing `2001\:4860\:4860\:\:8888` back to
+     * `nmcli connection modify` writes it literally — NetworkManager rejects it, and the
+     * profile's original IPv6 servers can never be restored. It stays redirected instead.
+     */
+    const unescapeTerse = (v) => v.replace(/\\(.)/g, '$1');
+
     // Read the four properties off one connection.
     const readDnsProps = async (uuid) => {
         const res = await runCmd(['nmcli', '-t', '-f', DNS_PROPS.join(','),
@@ -351,10 +377,10 @@ function build(ctx) {
         if (!res.ok) return null;
         const out = {};
         for (const line of res.stdout.split('\n')) {
-            const at = line.indexOf(':');
-            if (at < 0) continue;
-            const key = line.slice(0, at);
-            if (DNS_PROPS.includes(key)) out[key] = line.slice(at + 1);
+            const parts = splitTerse(line);
+            if (!parts) continue;
+            const [key, value] = parts;
+            if (DNS_PROPS.includes(key)) out[key] = unescapeTerse(value);
         }
         return out;
     };
@@ -537,9 +563,17 @@ function build(ctx) {
                 // Leaving it up would show as "active" in the UI while nothing points at
                 // it, and switching that off later would run a restore with no saved
                 // record and replace hand-configured DNS with automatic. Put it back.
-                await ctl('disable');
+                const undone = await ctl('disable');
                 if (destroyed) return;
-                ctx.oops(`Not switching over: ${failures.join(' ')}`);
+                // Say what actually happened. Reporting "nothing was changed" while the
+                // resolver is still running would be a lie, and the one thing that could
+                // put it right — a later disable — has no backup to restore from.
+                ctx.oops(undone.ok
+                    ? `Not switching over: ${failures.join(' ')}`
+                    : `Not switching over: ${failures.join(' ')} The resolver could not be `
+                      + `stopped again either (${(undone.stderr || 'authorization was refused').trim().split('\n').pop()}), `
+                      + 'so it is still running. Your DNS was never repointed at it, so nothing '
+                      + 'is broken — stop it from here once that is sorted.');
                 say('');
                 return;
             }
