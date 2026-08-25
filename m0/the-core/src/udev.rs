@@ -552,6 +552,14 @@ fn build_surfaces(
         crate::edid::MonitorIdentity,
         Vec<crate::displays::ModeSnapshot>,
     )> = Vec::new();
+    // Ports judged empty, kept aside until it is known they are not the only ones.
+    let mut held_back: Vec<(
+        connector::Handle,
+        String,
+        crate::edid::MonitorIdentity,
+        Vec<crate::displays::ModeSnapshot>,
+        &'static str,
+    )> = Vec::new();
     for conn_handle in res.connectors().to_vec() {
         let info = match drm.get_connector(conn_handle, false) {
             Ok(i) => i,
@@ -562,20 +570,11 @@ fn build_surfaces(
             state.displays.phantom.remove(&name);
             continue;
         }
-        let identity = read_identity(drm, conn_handle, &name);
+        let (identity, read) = read_identity(drm, conn_handle, &name);
         // Same verdict as the hotplug reconcile: a DisplayPort link with nothing
         // behind it is an empty port at boot too (the dock was already there).
         let mm = info.size().unwrap_or((0, 0));
-        let has_edid = !identity.is_fallback_for(&name);
-        if let Some(reason) = phantom_reason(has_edid, false, false, info.interface(), mm) {
-            tracing::info!(
-                connector = %name,
-                reason,
-                "udev: port reports connected but no monitor; leaving it dark"
-            );
-            state.displays.phantom.insert(name, reason.to_string());
-            continue;
-        }
+        let verdict = phantom_reason(edid_evidence(read), false, false, info.interface(), mm);
         let modes = info
             .modes()
             .iter()
@@ -589,7 +588,31 @@ fn build_surfaces(
                 }
             })
             .collect();
-        conns.push((conn_handle, name, identity, modes));
+        match verdict {
+            Some(reason) => held_back.push((conn_handle, name, identity, modes, reason)),
+            None => conns.push((conn_handle, name, identity, modes)),
+        }
+    }
+    for (conn_handle, name, identity, modes, reason) in held_back {
+        if conns.is_empty() {
+            // Every connected port looks empty. The verdict is a heuristic and a
+            // blind session is the one outcome it must never produce: light them
+            // all, and say so.
+            tracing::warn!(
+                connector = %name,
+                reason,
+                "udev: port looks empty, but it is all there is; using it anyway"
+            );
+            state.displays.phantom.remove(&name);
+            conns.push((conn_handle, name, identity, modes));
+        } else {
+            tracing::info!(
+                connector = %name,
+                reason,
+                "udev: port reports connected but no monitor; leaving it dark"
+            );
+            state.displays.phantom.insert(name, reason.to_string());
+        }
     }
 
     for (_, name, identity, _) in &conns {
@@ -715,17 +738,35 @@ fn connector_name(info: &smithay::reexports::drm::control::connector::Info) -> S
     format!("{}-{}", info.interface().as_str(), info.interface_id())
 }
 
-/// Read and parse the connector's EDID blob for a stable monitor identity.
-/// Any failure (no EDID property, unreadable blob, garbage content) falls back
-/// to a connector-name identity — settings then persist per-port for that
+/// What asking the kernel for a connector's EDID came back with. The
+/// distinction matters for the empty-port verdict: a blob id of 0 is the
+/// kernel SAYING there is no EDID, while a failed property or blob read says
+/// nothing about the monitor at all — an i2c hiccup on a working panel must
+/// not be mistaken for an unplug (review).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EdidRead {
+    /// A blob was read and parsed.
+    Present,
+    /// The kernel reports no EDID for this connector (blob id 0, or no EDID
+    /// property at all), or the blob is not an EDID.
+    Absent,
+    /// The properties or the blob could not be read; the monitor may well be there.
+    Unreadable,
+}
+
+/// Read and parse the connector's EDID blob for a stable monitor identity,
+/// and say how the read went. Anything but a parsed blob falls back to a
+/// connector-name identity — settings then persist per-port for that
 /// monitor instead of per-panel, which is the best that can be done.
 fn read_identity(
     drm: &DrmDevice,
     conn_handle: connector::Handle,
     name: &str,
-) -> crate::edid::MonitorIdentity {
-    let edid = (|| {
-        let props = drm.get_properties(conn_handle).ok()?;
+) -> (crate::edid::MonitorIdentity, EdidRead) {
+    let (edid, read) = (|| {
+        let Ok(props) = drm.get_properties(conn_handle) else {
+            return (None, EdidRead::Unreadable);
+        };
         for (prop, value) in props.iter() {
             let Ok(info) = drm.get_property(*prop) else {
                 continue;
@@ -735,21 +776,31 @@ fn read_identity(
             }
             // The raw value of a blob property is the blob id; 0 = no EDID.
             if *value == 0 {
-                return None;
+                return (None, EdidRead::Absent);
             }
-            return drm.get_property_blob(*value).ok();
+            return match drm.get_property_blob(*value) {
+                Ok(blob) => (Some(blob), EdidRead::Present),
+                Err(_) => (None, EdidRead::Unreadable),
+            };
         }
-        None
+        (None, EdidRead::Absent)
     })();
-    edid.as_deref()
-        .and_then(crate::edid::parse)
-        .unwrap_or_else(|| {
+    match edid.as_deref().and_then(crate::edid::parse) {
+        Some(identity) => (identity, EdidRead::Present),
+        None => {
             tracing::debug!(
                 connector = name,
+                ?read,
                 "udev: no usable EDID; using connector identity"
             );
-            crate::edid::MonitorIdentity::from_connector(name)
-        })
+            let read = if read == EdidRead::Present {
+                EdidRead::Absent // a blob that is not an EDID is no EDID
+            } else {
+                read
+            };
+            (crate::edid::MonitorIdentity::from_connector(name), read)
+        }
+    }
 }
 
 /// Build the scanout stack for ONE connected connector: pick a mode + free CRTC, map a
@@ -2185,6 +2236,14 @@ fn device_changed(state: &mut TheCore, device_id: u64) {
     state.queue_redraw();
 }
 
+/// What a read result says to the empty-port verdict: only the kernel's own
+/// "there is no EDID" counts as evidence of an empty port. A failed read is
+/// treated like a present EDID — benefit of the doubt — because tearing down a
+/// working monitor over an i2c error is the worse mistake.
+fn edid_evidence(read: EdidRead) -> bool {
+    read != EdidRead::Absent
+}
+
 /// Why a connector the kernel reports as connected should be treated as an EMPTY
 /// port, or `None` when a monitor is really there.
 ///
@@ -2238,24 +2297,70 @@ fn rehome_stranded(
     dead_geo: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
     target_geo: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
 ) {
+    // `Space::element_bbox`, not `Window::bbox`: the window's own bbox is in ITS
+    // coordinates (a bounding box "over this window and its children"), so testing
+    // it against output geometry only ever matched on a screen at the origin. For a
+    // main monitor at (1080, 1080) that meant nothing was ever stranded, and nothing
+    // was ever moved — the report this fixes (found by review).
     let stranded: Vec<smithay::desktop::Window> = space
         .elements()
         .filter(|w| {
-            let b = w.bbox();
-            let center = b.loc
-                + smithay::utils::Point::<i32, smithay::utils::Logical>::from((
-                    b.size.w / 2,
-                    b.size.h / 2,
-                ));
-            dead_geo.contains(center)
+            space
+                .element_bbox(w)
+                .is_some_and(|b| dead_geo.contains(rect_center(b)))
         })
         .cloned()
         .collect();
     for window in stranded {
         let loc = space.element_location(&window).unwrap_or_default();
-        let new_loc = loc - dead_geo.loc + target_geo.loc;
+        let size = window.bbox().size;
+        let new_loc = shifted_into(loc, size, dead_geo, target_geo);
         space.map_element(window, new_loc, false);
     }
+}
+
+fn rect_center(
+    r: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+) -> smithay::utils::Point<i32, smithay::utils::Logical> {
+    r.loc
+        + smithay::utils::Point::<i32, smithay::utils::Logical>::from((r.size.w / 2, r.size.h / 2))
+}
+
+/// Where a window at `loc` (of `size`) on `dead` goes on `target`: the same offset
+/// from the top-left corner, then pulled back so its top-left stays on the target
+/// screen. A window that sat in the far corner of a big monitor would otherwise
+/// land past the edge of a smaller one, off every screen again (review).
+fn shifted_into(
+    loc: smithay::utils::Point<i32, smithay::utils::Logical>,
+    size: smithay::utils::Size<i32, smithay::utils::Logical>,
+    dead: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+    target: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+) -> smithay::utils::Point<i32, smithay::utils::Logical> {
+    let shifted = loc - dead.loc + target.loc;
+    let max_x = target.loc.x + (target.size.w - size.w).max(0);
+    let max_y = target.loc.y + (target.size.h - size.h).max(0);
+    (
+        shifted.x.clamp(target.loc.x, max_x.max(target.loc.x)),
+        shifted.y.clamp(target.loc.y, max_y.max(target.loc.y)),
+    )
+        .into()
+}
+
+/// The screen that takes over for a dying one: the biggest output that is not
+/// itself going away and is not a mirror (a mirror draws its source's picture at
+/// its source's position; handing it windows would double them up on the source).
+fn rehome_target(
+    space: &smithay::desktop::Space<smithay::desktop::Window>,
+    mirrors: &std::collections::HashMap<String, String>,
+    dying: &HashSet<String>,
+) -> Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>> {
+    largest_output_geometry(
+        space
+            .outputs()
+            .filter(|o| !dying.contains(&o.name()))
+            .filter(|o| !mirrors.contains_key(&o.name()))
+            .filter_map(|o| space.output_geometry(o)),
+    )
 }
 
 /// The same shift for windows that are NOT mapped right now: every inactive
@@ -2270,14 +2375,12 @@ fn rehome_stashed(
 ) {
     for ws in workspaces {
         for (window, loc) in &mut ws.stashed {
+            // Same rule as the mapped windows: the stashed point is where the
+            // element goes back, the window's own bbox is relative to it.
             let b = window.bbox();
-            let center = *loc
-                + smithay::utils::Point::<i32, smithay::utils::Logical>::from((
-                    b.size.w / 2,
-                    b.size.h / 2,
-                ));
-            if dead_geo.contains(center) {
-                *loc = *loc - dead_geo.loc + target_geo.loc;
+            let global = smithay::utils::Rectangle::new(*loc + b.loc, b.size);
+            if dead_geo.contains(rect_center(global)) {
+                *loc = shifted_into(*loc, b.size, dead_geo, target_geo);
             }
         }
     }
@@ -2544,6 +2647,13 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
         crate::edid::MonitorIdentity,
         Vec<crate::displays::ModeSnapshot>,
     )> = Vec::new();
+    let mut held_back: Vec<(
+        connector::Handle,
+        String,
+        crate::edid::MonitorIdentity,
+        Vec<crate::displays::ModeSnapshot>,
+        &'static str,
+    )> = Vec::new();
     for h in res.connectors() {
         let Ok(info) = backend.drm.get_connector(*h, false) else {
             continue;
@@ -2553,44 +2663,30 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
             state.displays.phantom.remove(&name);
             continue;
         }
-        let identity = read_identity(&backend.drm, *h, &name);
+        let (mut identity, read) = read_identity(&backend.drm, *h, &name);
+        let known = state.displays.connected.get(&name);
+        let had_edid = known.is_some_and(|known| !known.is_fallback_for(&name));
+        // A read that FAILED on a monitor this session already identified is a
+        // hiccup, not a change: keep the identity it had, so the surface is neither
+        // torn down as a phantom nor rebuilt as stale under a new name (review).
+        if read == EdidRead::Unreadable && had_edid {
+            tracing::debug!(connector = %name, "udev: EDID unreadable; keeping the known identity");
+            identity = known.cloned().unwrap_or(identity);
+        }
         // "Connected" is the kernel's word for the link, not for a monitor. A dock,
         // hub or KVM keeps the DisplayPort link up with nothing behind it: the
         // connector stays connected, the EDID goes away, the physical size reads
         // 0x0. Before this check that rebuilt the port as a screen nobody could
         // see, and the windows on it stayed there (user report: "windows get
         // stuck on a screen that doesn't exist"). Treat it as unplugged.
-        let has_edid = !identity.is_fallback_for(&name);
-        let had_edid = state
-            .displays
-            .connected
-            .get(&name)
-            .is_some_and(|known| !known.is_fallback_for(&name));
         let mm = info.size().unwrap_or((0, 0));
-        match phantom_reason(
-            has_edid,
+        let verdict = phantom_reason(
+            edid_evidence(read),
             had_edid,
             state.displays.phantom.contains_key(&name),
             info.interface(),
             mm,
-        ) {
-            Some(reason) => {
-                if !state.displays.phantom.contains_key(&name) {
-                    tracing::info!(
-                        connector = %name,
-                        reason,
-                        "udev: port reports connected but no monitor; treating it as unplugged"
-                    );
-                }
-                state.displays.phantom.insert(name, reason.to_string());
-                continue;
-            }
-            None => {
-                if state.displays.phantom.remove(&name).is_some() {
-                    tracing::info!(connector = %name, "udev: monitor is back behind the port");
-                }
-            }
-        }
+        );
         let modes = info
             .modes()
             .iter()
@@ -2604,7 +2700,36 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
                 }
             })
             .collect();
-        current.push((*h, name, identity, modes));
+        match verdict {
+            Some(reason) => held_back.push((*h, name, identity, modes, reason)),
+            None => {
+                if state.displays.phantom.remove(&name).is_some() {
+                    tracing::info!(connector = %name, "udev: monitor is back behind the port");
+                }
+                current.push((*h, name, identity, modes));
+            }
+        }
+    }
+    for (h, name, identity, modes, reason) in held_back {
+        if current.is_empty() {
+            // See `build_surfaces`: never let the heuristic black out the session.
+            tracing::warn!(
+                connector = %name,
+                reason,
+                "udev: port looks empty, but it is all there is; using it anyway"
+            );
+            state.displays.phantom.remove(&name);
+            current.push((h, name, identity, modes));
+        } else {
+            if !state.displays.phantom.contains_key(&name) {
+                tracing::info!(
+                    connector = %name,
+                    reason,
+                    "udev: port reports connected but no monitor; treating it as unplugged"
+                );
+            }
+            state.displays.phantom.insert(name, reason.to_string());
+        }
     }
     let connected: HashSet<connector::Handle> = current.iter().map(|c| c.0).collect();
     let current_names: HashSet<String> = current.iter().map(|c| c.1.clone()).collect();
@@ -2691,10 +2816,13 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
         connector::Handle,
         smithay::utils::Rectangle<i32, smithay::utils::Logical>,
     > = std::collections::HashMap::new();
+    let mut stale_names: std::collections::HashMap<connector::Handle, String> =
+        std::collections::HashMap::new();
     for crtc in &stale {
         if let Some(surface) = backend.surfaces.get(crtc) {
             if let Some(geo) = state.space.output_geometry(&surface.output) {
                 stale_locations.insert(surface.connector, geo);
+                stale_names.insert(surface.connector, surface.output.name());
             }
         }
     }
@@ -2721,20 +2849,17 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
                 state.loop_handle.remove(token);
             }
             let is_mode_rebuild = stale_locations.contains_key(&surface.connector);
+            // A mirror shows its source's picture at its source's position: its
+            // windows ARE the source's, and they are not going anywhere (review).
+            let is_mirror = state.displays.mirrors.contains_key(&surface.output.name());
             // Rehome windows stranded on a DISCONNECTED output BEFORE unmapping:
             // unmap_output doesn't relocate elements, so a window wholly on the dead
             // monitor would sit outside every remaining output, inaccessible. (A
             // mode-rebuild output comes right back at the same spot — its windows
             // stay put.)
-            if !is_mode_rebuild {
+            if !is_mode_rebuild && !is_mirror {
                 let dead_geo = state.space.output_geometry(&surface.output);
-                let target_geo = largest_output_geometry(
-                    state
-                        .space
-                        .outputs()
-                        .filter(|o| !dead_names.contains(&o.name()))
-                        .filter_map(|o| state.space.output_geometry(o)),
-                );
+                let target_geo = rehome_target(&state.space, &state.displays.mirrors, &dead_names);
                 if let (Some(dead_geo), Some(target_geo)) = (dead_geo, target_geo) {
                     rehome_stranded(&mut state.space, dead_geo, target_geo);
                     rehome_stashed(&mut state.workspaces, dead_geo, target_geo);
@@ -2807,15 +2932,17 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
     let failed: Vec<smithay::utils::Rectangle<i32, smithay::utils::Logical>> = stale_locations
         .iter()
         .filter(|(conn, _)| !backend.surfaces.values().any(|s| &s.connector == *conn))
+        // A failed MIRROR rebuild leaves its source drawing the same windows; see
+        // `is_mirror` above.
+        .filter(|(conn, _)| {
+            !stale_names
+                .get(*conn)
+                .is_some_and(|name| state.displays.mirrors.contains_key(name))
+        })
         .map(|(_, geo)| *geo)
         .collect();
     if !failed.is_empty() {
-        let target_geo = largest_output_geometry(
-            state
-                .space
-                .outputs()
-                .filter_map(|o| state.space.output_geometry(o)),
-        );
+        let target_geo = rehome_target(&state.space, &state.displays.mirrors, &HashSet::new());
         if let Some(target_geo) = target_geo {
             for dead_geo in failed {
                 tracing::warn!(
@@ -2866,13 +2993,11 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
             // disconnect path): a window wholly on this GPU's output would
             // otherwise sit outside every remaining output, inaccessible.
             let dead_geo = state.space.output_geometry(&surface.output);
-            let target_geo = state
-                .space
-                .outputs()
-                .filter(|o| !dying.contains(&o.name()))
-                .find_map(|o| state.space.output_geometry(o));
-            if let (Some(dead_geo), Some(target_geo)) = (dead_geo, target_geo) {
+            let target_geo = rehome_target(&state.space, &state.displays.mirrors, &dying);
+            let is_mirror = state.displays.mirrors.contains_key(&surface.output.name());
+            if let (Some(dead_geo), Some(target_geo), false) = (dead_geo, target_geo, is_mirror) {
                 rehome_stranded(&mut state.space, dead_geo, target_geo);
+                rehome_stashed(&mut state.workspaces, dead_geo, target_geo);
             }
             state_unmap(&mut state.space, &surface.output);
             state
@@ -2884,6 +3009,10 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
         // monitors are gone with it) and re-resolve for whatever remains.
         for name in &backend.known_connectors {
             state.displays.connected.remove(name);
+            // A verdict about a port on a GPU that is gone is a verdict about
+            // nothing; keeping it would also keep the port dark if the GPU came
+            // back with a real monitor behind that name (review).
+            state.displays.phantom.remove(name);
             state.displays.offline.remove(name);
         }
         state.displays.resolve_from_profiles();
@@ -2947,6 +3076,18 @@ mod tests {
     const LG: (u32, u32) = (600, 340);
 
     #[test]
+    fn only_the_kernels_own_no_edid_counts_as_evidence() {
+        use super::{edid_evidence, EdidRead};
+        assert!(edid_evidence(EdidRead::Present));
+        assert!(!edid_evidence(EdidRead::Absent));
+        // An i2c hiccup on a working panel: benefit of the doubt.
+        assert!(edid_evidence(EdidRead::Unreadable));
+        let dp = Interface::DisplayPort;
+        let doubt = edid_evidence(EdidRead::Unreadable);
+        assert_eq!(phantom_reason(doubt, true, false, dp, NONE), None);
+    }
+
+    #[test]
     fn a_monitor_with_an_edid_is_never_a_phantom() {
         for iface in [DP, HDMI, Interface::Virtual] {
             assert_eq!(phantom_reason(true, true, true, iface, NONE), None);
@@ -2982,6 +3123,22 @@ mod tests {
         let vm = Interface::Virtual;
         assert_eq!(phantom_reason(false, false, false, vm, NONE), None);
         assert_eq!(phantom_reason(false, false, false, HDMI, NONE), None);
+    }
+
+    #[test]
+    fn a_rehomed_window_keeps_its_offset_but_stays_on_the_new_screen() {
+        use super::shifted_into;
+        let dead = Rectangle::new((1080, 1080).into(), (2560, 1440).into());
+        let target = Rectangle::new((0, 800).into(), (1080, 1920).into());
+        // Near the top-left: same offset on the new screen.
+        let p = shifted_into((1180, 1180).into(), (400, 300).into(), dead, target);
+        assert_eq!(p, (100, 900).into());
+        // Far corner of the big screen: pulled back so it is still on the small one.
+        let p = shifted_into((3400, 2300).into(), (400, 300).into(), dead, target);
+        assert_eq!(p, (680, 2020).into());
+        // Bigger than the target: pinned to its corner rather than pushed off it.
+        let p = shifted_into((1180, 1180).into(), (2000, 3000).into(), dead, target);
+        assert_eq!(p, (0, 800).into());
     }
 
     #[test]

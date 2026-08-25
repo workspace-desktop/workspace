@@ -1857,9 +1857,12 @@ impl TheCore {
         for (window, output) in orphans {
             self.hand_window_to_output(&window, &output);
         }
-        for ws in &mut self.workspaces {
-            ws.retain_outputs(&live);
-        }
+        // Prune the ACTIVE workspace only. An inactive workspace's windows are
+        // stashed, not mapped, so they cannot be handed over here; its dead layout
+        // stays until that workspace is activated, when the step above finds the
+        // windows still tracked by a layout no live output owns and adopts them
+        // (review). Bounded: a workspace is pruned the first time it is arranged.
+        self.workspaces[idx].retain_outputs(&live);
         // Before laying anything out: make sure each window belongs to the screen it
         // is on. Arranging first would just re-confirm a stray window's old tile.
         self.reconcile_window_outputs();
