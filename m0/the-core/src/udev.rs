@@ -2708,11 +2708,16 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
         Vec<crate::displays::ModeSnapshot>,
         &'static str,
     )> = Vec::new();
+    // Connectors this pass actually READ. A port whose `get_connector` failed is
+    // not in here, and keeps whatever verdict it had: a transient read failure on
+    // an empty KVM port must not forget that it is empty (Greptile).
+    let mut read_this_pass: HashSet<String> = HashSet::new();
     for h in res.connectors() {
         let Ok(info) = backend.drm.get_connector(*h, false) else {
             continue;
         };
         let name = connector_name(&info);
+        read_this_pass.insert(name.clone());
         if info.state() != connector::State::Connected {
             continue;
         }
@@ -2785,6 +2790,11 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
                 );
             }
             phantoms.insert(name, reason.to_string());
+        }
+    }
+    for (name, reason) in &backend.phantom_connectors {
+        if !read_this_pass.contains(name) {
+            phantoms.insert(name.clone(), reason.clone());
         }
     }
     backend.phantom_connectors = phantoms;
