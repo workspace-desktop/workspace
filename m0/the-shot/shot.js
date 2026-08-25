@@ -349,6 +349,21 @@ function copyToClipboard(path) {
 // Move the Core's private capture to ~/Pictures/Screenshots once it appears (the
 // call is fire-and-forget; poll briefly — failure means no file, reason in the
 // Core's log).
+/** A desktop notification, so a failure is visible without a terminal open. */
+function notify(summary, body) {
+    try {
+        Gio.DBus.session.call(
+            'org.freedesktop.Notifications', '/org/freedesktop/Notifications',
+            'org.freedesktop.Notifications', 'Notify',
+            new GLib.Variant('(susssasa{sv}i)', [
+                'Screenshot', 0, 'camera-photo-symbolic', summary, body, [], {}, 5000,
+            ]),
+            null, Gio.DBusCallFlags.NONE, -1, null,
+            (c, r) => { try { c.call_finish(r); } catch (e) { /* no daemon: the log stands */ } }
+        );
+    } catch (e) { /* never let feedback break the tool */ }
+}
+
 function collect(privatePath) {
     // Seconds + a monotonic suffix: two captures in the same calendar second must
     // not overwrite each other.
@@ -376,7 +391,18 @@ function collect(privatePath) {
             return GLib.SOURCE_REMOVE;
         }
         if (tries > 20) {
+            // Say so on screen, not only in a log nobody has open. Capture is
+            // fire-and-forget — the control channel answers with where the file WILL
+            // land, so a request that cannot be served (the named screen was unplugged
+            // between choosing it and pressing Capture) can only be noticed here, by the
+            // file never arriving. Closing silently leaves neither an image nor a reason.
             log('the-shot: capture never appeared (see the Core log)');
+            notify(
+                'Screenshot failed',
+                pickedScreen
+                    ? `Nothing was captured. ${pickedScreen} may have been disconnected.`
+                    : 'Nothing was captured. The Core log has the reason.'
+            );
             hide();
             return GLib.SOURCE_REMOVE;
         }

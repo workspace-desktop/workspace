@@ -72,6 +72,17 @@ fn record(
             if layout::premaximize_geometry(window).is_some() {
                 out.push("maximized".to_string());
             }
+            // Fullscreen is read off the toplevel's committed state, not inferred: a
+            // fullscreen window is neither maximised nor an ordinary tile, and reporting
+            // it as one left Windows1 consumers unable to tell the difference at all.
+            if toplevel
+                .current_state()
+                .states
+                .contains(smithay::reexports::wayland_protocols::xdg::shell::server::
+                    xdg_toplevel::State::Fullscreen)
+            {
+                out.push("fullscreen".to_string());
+            }
             if let Some(s) = layout::window_state(window) {
                 out.push(match s.placement {
                     layout::Placement::Floating => "floating".to_string(),
