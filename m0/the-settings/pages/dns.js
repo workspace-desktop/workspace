@@ -393,11 +393,22 @@ function build(ctx) {
 
     // Re-activating is what makes a change take effect now rather than at the
     // next reconnect.
-    /** True when NetworkManager still knows this uuid at all. */
+    /**
+     * Does NetworkManager still know this uuid? `true` / `false` / `null` for "could not
+     * find out".
+     *
+     * The distinction is the point. Deciding a profile is DELETED lets us drop its saved
+     * original, and a plain command-failed check cannot tell "no such connection" from
+     * "nmcli timed out" — so one transient hiccup would discard the only copy of
+     * somebody's DNS settings and let the resolver stop on top of it. Asked by listing
+     * the uuids: if the list itself fails we know nothing, and knowing nothing must not
+     * look like proof.
+     */
     const connectionExists = async (uuid) => {
-        const res = await runCmd(['nmcli', '-t', '-f', 'connection.uuid', 'connection', 'show', uuid],
+        const res = await runCmd(['nmcli', '-t', '-f', 'uuid', 'connection', 'show'],
             { timeoutMs: READ_TIMEOUT_MS });
-        return res.ok;
+        if (!res.ok) return null;
+        return res.stdout.split('\n').some((line) => line.trim() === uuid);
     };
 
     /** Bring connections back up, returning the names that would not come. */
@@ -465,8 +476,14 @@ function build(ctx) {
             if (res.ok) changed.push(c);
             else failures.push(`${c.name}: ${(res.stderr || '').trim().split('\n').pop()}`);
         }
-        // Only the ones we actually changed need bouncing.
-        await reactivate(changed);
+        // Only the ones we actually changed need bouncing — and one that will not come
+        // back up is not a success. Its LIVE DNS is still whatever it was, so the
+        // machine-wide getent check that follows can pass on the strength of another
+        // connection while this one quietly never went through the resolver at all.
+        const stuck = await reactivate(changed);
+        for (const name of stuck) {
+            failures.push(`${name}: changed, but the connection would not come back up`);
+        }
         return { failures, connections: changed };
     };
 
@@ -498,9 +515,18 @@ function build(ctx) {
             if (byUuid.has(c.uuid)) continue;
             const now = await readDnsProps(c.uuid);
             if (destroyed) return { guessed, failed: [] };
-            if (now && String(now['ipv4.dns'] || '').includes(RESOLVER_ADDRESS)) {
-                byUuid.set(c.uuid, c);
-            }
+            // The EXACT shape takeover writes, not merely "mentions our address". A
+            // profile that lists 127.0.0.60 among its own hand-configured servers is
+            // not ours, and adopting it sends it through the no-record fallback that
+            // replaces its IPv4 and IPv6 servers with automatic — destroying precisely
+            // the settings this code exists to protect.
+            const ours =
+                now &&
+                now['ipv4.dns'] === RESOLVER_ADDRESS &&
+                now['ipv4.ignore-auto-dns'] === 'yes' &&
+                !now['ipv6.dns'] &&
+                now['ipv6.ignore-auto-dns'] === 'yes';
+            if (ours) byUuid.set(c.uuid, c);
         }
         const failed = [];
         for (const c of byUuid.values()) {
@@ -522,12 +548,13 @@ function build(ctx) {
             // means the next attempt, or the next session, can still put it right.
             if (res?.ok) {
                 delete saved[c.uuid];
-            } else if (!(await connectionExists(c.uuid))) {
-                // The profile is GONE, not unwritable. There is nothing left to restore
-                // and never will be, so the record goes too — keeping it would fail the
-                // same way at every disable and leave the resolver impossible to turn
-                // off, which is a worse end state than the one this record protects
-                // against.
+            } else if ((await connectionExists(c.uuid)) === false) {
+                // The profile is GONE — definitely, not "we could not ask". There is
+                // nothing left to restore and never will be, so the record goes with it:
+                // keeping it would fail the same way at every disable and leave the
+                // resolver impossible to turn off, which is a worse end state than the
+                // one this record protects against. A `null` answer means we could not
+                // find out, and falls through to the failure list where it belongs.
                 delete saved[c.uuid];
             } else {
                 failed.push(c.name);
