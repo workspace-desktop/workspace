@@ -181,7 +181,8 @@ export class FaultLedger {
                 const parsed = JSON.parse(new TextDecoder().decode(bytes));
                 if (parsed && typeof parsed === 'object') {
                     const ext = sanitizeExt(parsed.ext);
-                    const fromV1 = Number(parsed.version) < 2;
+                    // No version at all is v1 too (a hand-edited or pre-version file).
+                    const fromV1 = !('version' in parsed) || Number(parsed.version) < 2;
                     if (fromV1) {
                         for (const uuid of Object.keys(ext)) {
                             const r = ext[uuid];

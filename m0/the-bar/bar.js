@@ -123,8 +123,10 @@ app.connect('activate', () => {
     const orphanGrace = new Map();
     /** Notification ids per unplugged screen, so a second ask replaces the first. */
     const orphanNotice = new Map();
+    /** Where each unplugged screen's bars landed, from the last resolution. */
+    const orphanLanding = new Map();
     /**
-     * Consecutive empty-bar self-heals per bar id. The heal REPLACES the instance, and
+     * Consecutive empty-bar self-heals per bar INSTANCE (bar id + screen). The heal REPLACES the instance, and
      * its once-per-instance guard is reset by that replacement — so a persistent fault
      * (every extension failing to mount, a quarantined set, a bad config) heals, comes
      * back empty, heals again, forever at the 1.5s check cadence. Counting across
@@ -181,8 +183,11 @@ app.connect('activate', () => {
                     inst.rebuildQueued = true;
                     log(`the-bar: rebuilding bar '${key}' (length layout changed)`);
                     GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                        // Only OUR instance: an outputs rebuild in between may have
+                        // put a fresh one under this key, which must not be torn
+                        // down again for a change it was built with (review).
                         const cur = bars.get(key);
-                        if (cur) {
+                        if (cur === inst) {
                             cur.destroy();
                             bars.delete(key);
                         }
@@ -198,6 +203,8 @@ app.connect('activate', () => {
                 bars.set(key, buildBar(cfg, home, key));
             }
         }
+        orphanLanding.clear();
+        for (const h of homes) if (h.orphanOf && h.connector) orphanLanding.set(h.orphanOf, h.connector);
         askAboutOrphans(orphanedScreens(homes), liveMonitors().map((m) => m.connector));
     }
     /** The Gdk monitors as homes.js wants them: connector + logical size. */
@@ -241,8 +248,7 @@ app.connect('activate', () => {
                 orphanGrace.delete(conn);
                 // Still gone? (A return in the meantime cleared us above.)
                 if (liveMonitors().some((m) => m.connector === conn)) return GLib.SOURCE_REMOVE;
-                const landing = [...bars.values()].find((b) => b.orphanOf === conn)?.connector
-                    ?? 'another screen';
+                const landing = orphanLanding.get(conn) ?? 'another screen';
                 orphanNotice.set(conn, 0);
                 sendNotification({
                     summary: `Screen ${conn} was unplugged`,
@@ -803,14 +809,14 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
                     if (!healGaveUp.has(key)) {
                         healGaveUp.add(key);
                         log(
-                            `the-bar: '${barCfg.id}' still empty after ${heals} rebuilds; ` +
+                            `the-bar: '${key}' still empty after ${heals} rebuilds; ` +
                                 `leaving it alone (check the extension fault ledger)`
                         );
                     }
                     return GLib.SOURCE_REMOVE;
                 }
                 healAttempts.set(key, heals + 1);
-                log(`the-bar: '${barCfg.id}' lost all its items; rebuilding `
+                log(`the-bar: '${key}' lost all its items; rebuilding `
                     + `(attempt ${heals + 1}/${MAX_HEALS})`);
                 emptyRebuild = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
                     emptyRebuild = 0;

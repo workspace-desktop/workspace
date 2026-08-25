@@ -159,7 +159,9 @@ function threadRunqueueWaitNs() {
         if (!ok) return -1;
         // A JS number is exact below 2^53 ns, which is 104 days of waiting for
         // ONE thread; the bar's main thread does not get there in a session.
-        const n = Number(new TextDecoder().decode(bytes).split(' ')[1]);
+        const fields = new TextDecoder().decode(bytes).trim().split(/\s+/);
+        if (fields.length < 3) return -1;
+        const n = Number(fields[1]);
         return Number.isFinite(n) ? n : -1;
     } catch (e) {
         return -1;
