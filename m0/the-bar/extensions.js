@@ -1155,6 +1155,66 @@ export class ExtensionHost {
             }
         });
         this._rootMonitors.push(monitor);
+
+        // The root's own disappearance is watched from its PARENT.
+        //
+        // A directory monitor reports what happens to a directory's CHILDREN. Whether it
+        // also reports the directory itself being deleted or moved away is up to the
+        // backend, so relying on it is relying on a promise GIO does not make — and the
+        // failure is the loud kind: the extension root is replaced during an install,
+        // no event arrives, nothing rediscovers, and the bar hosting the power menu
+        // stays empty ("the top bar is now empty so i don't know how to even log out").
+        //
+        // Watching the parent for the root's own basename answers that directly, and
+        // catches the replacement arriving as well as the original leaving. The polling
+        // recovery below stays: it is what covers a root that goes with a whole ancestor
+        // tree, which no parent watch can see either.
+        const parent = GLib.path_get_dirname(root);
+        const base = GLib.path_get_basename(root);
+        if (!parent || parent === root) return;
+        let parentMonitor;
+        try {
+            parentMonitor = Gio.File.new_for_path(parent).monitor_directory(
+                Gio.FileMonitorFlags.WATCH_MOVES,
+                null
+            );
+        } catch (e) {
+            return; // no parent to watch (or unreadable): the poll still covers us
+        }
+        parentMonitor.connect('changed', (_m, file, other, event) => {
+            const E = Gio.FileMonitorEvent;
+            const hit = [file, other].some(
+                (f) => f && GLib.path_get_basename(f.get_path() || '') === base
+            );
+            if (!hit) return;
+            if (event === E.DELETED || event === E.MOVED_OUT) {
+                this._scheduleRootRecovery(root);
+            } else if (event === E.CREATED || event === E.MOVED_IN) {
+                // The tree is back. Rediscover the ROOT — not _scheduleRootAdd, which
+                // takes a single extension directory — and re-arm its watcher, then
+                // stand the poll down.
+                this._rediscoverRoot(root);
+            }
+        });
+        this._rootMonitors.push(parentMonitor);
+    }
+
+    /// Reload everything under `root` and watch it again. Used both when the poll
+    /// below notices the tree is back and when the parent monitor sees it arrive.
+    _rediscoverRoot(root) {
+        if (this._disposed || !GLib.file_test(root, GLib.FileTest.IS_DIR)) return;
+        const pending = this._rootRecovery?.get(root);
+        if (pending) {
+            // It came back on its own; the poll has nothing left to wait for.
+            GLib.source_remove(pending);
+            this._rootRecovery.delete(root);
+        }
+        log(`[bar/host] extension root came back: ${root}`);
+        this._discoverRoot(root)
+            .then(() => {
+                if (!this._disposed) this._watchRoot(root);
+            })
+            .catch((e) => logError(e, '[bar/host] root recovery failed'));
     }
 
     /// Wait for a vanished extension root to reappear, then rediscover it and
@@ -1173,12 +1233,7 @@ export class ExtensionHost {
             tries += 1;
             if (GLib.file_test(root, GLib.FileTest.IS_DIR)) {
                 this._rootRecovery.delete(root);
-                log(`[bar/host] extension root came back: ${root}`);
-                this._discoverRoot(root)
-                    .then(() => {
-                        if (!this._disposed) this._watchRoot(root);
-                    })
-                    .catch((e) => logError(e, '[bar/host] root recovery failed'));
+                this._rediscoverRoot(root);
                 return GLib.SOURCE_REMOVE;
             }
             if (tries >= 30) {

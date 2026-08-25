@@ -150,6 +150,10 @@ function buildPanel(ctx) {
     // --- identify badges: a numbered square on every live monitor ------------
     let identifyWins = [];
     let identifyTimer = 0;
+    // Whether badges BELONG on screen, as distinct from whether they are on screen
+    // right now. Leaving the Displays page takes them down without changing the
+    // answer, so coming back puts them up again.
+    let identifyWanted = false;
     const hideIdentify = () => {
         if (identifyTimer) { GLib.source_remove(identifyTimer); identifyTimer = 0; }
         for (const w of identifyWins.splice(0)) {
@@ -157,6 +161,7 @@ function buildPanel(ctx) {
         }
     };
     const showIdentify = () => {
+        identifyWanted = true;
         hideIdentify();
         if (!LayerShell || !LayerShell.is_supported() || !working) return;
         const mons = Gdk.Display.get_default()?.get_monitors?.();
@@ -669,8 +674,22 @@ function buildPanel(ctx) {
     scroller.set_child(box);
     // Page teardown: stop the countdown and detach the hotplug handler so no
     // callback touches disposed widgets.
+    // The settings stack keeps every page MOUNTED and just swaps which is visible, so
+    // `destroy` does not fire on navigation — and the badges are separate layer-shell
+    // windows, so they stayed lit on every monitor while the user was three pages away
+    // reading about sound. Take them down on the way out and put them back on the way
+    // in, without forgetting whether they were asked for.
+    scroller.connect('unmap', () => {
+        const wanted = identifyWanted;
+        hideIdentify();
+        identifyWanted = wanted;
+    });
+    scroller.connect('map', () => {
+        if (identifyWanted && !destroyed) showIdentify();
+    });
     scroller.connect('destroy', () => {
         destroyed = true;
+        identifyWanted = false;
         stopRevertTimer();
         hideIdentify(); // badges are separate windows; don't let them outlive the page
         if (proxy && signalId) proxy.disconnect(signalId);

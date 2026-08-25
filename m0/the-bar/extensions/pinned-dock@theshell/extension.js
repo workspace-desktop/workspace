@@ -154,6 +154,19 @@ export function enable(ctx) {
         if (id) GLib.source_remove(id);
         launching.delete(key);
     };
+    // Every pending "still launching" timer goes when the extension does. These are raw
+    // GLib timers, so nothing else stops them: a dock unloaded or hot-reloaded while an
+    // app was still starting left a callback that fired later and called render() on a
+    // widget tree that no longer existed. The hover timers next to it are already
+    // handled this way; these were not.
+    if (ctx.onCleanup) {
+        ctx.onCleanup(() => {
+            for (const id of launching.values()) {
+                if (id) GLib.source_remove(id);
+            }
+            launching.clear();
+        });
+    }
 
     const notify = (summary, body) => {
         try {
