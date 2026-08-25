@@ -185,7 +185,7 @@ export class FaultLedger {
                     // hand-edited or pre-version file): a ledger that cannot say it
                     // is v2 keeps no v1 strikes (review).
                     const version = Number(parsed.version);
-                    const fromV1 = !Number.isFinite(version) || version < 2;
+                    const fromV1 = !Number.isInteger(version) || version < 2;
                     if (fromV1) {
                         for (const uuid of Object.keys(ext)) {
                             const r = ext[uuid];
