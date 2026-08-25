@@ -173,7 +173,11 @@ function applyProfile(profile) {
             // the caller's profile object too.
             const wp = { ...incoming };
             applied.wallpaper = wp;
-            const IMAGE_KEYS = ['default', 'outputs', 'workspaces', 'source'];
+            // `folder` counts as an image: choosing a wallpaper FOLDER is choosing a
+            // wallpaper, and it is often the only key set — a folder slideshow has no
+            // `default`. Leaving it out classified that choice as profile-owned and threw
+            // it away, dropping the daemon back to its default directory.
+            const IMAGE_KEYS = ['default', 'outputs', 'workspaces', 'folder', 'source'];
             const hasImage = (w) =>
                 !!w && IMAGE_KEYS.some((k) => k !== 'source' && w[k] !== undefined);
             const currentWp = current.wallpaper;

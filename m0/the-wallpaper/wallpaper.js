@@ -164,8 +164,32 @@ const CONTENT_FIT = {
  * Cleared on every rebuild, so it never outlives the config that produced it.
  */
 let _textures = new Map();
+/**
+ * How many decoded wallpapers to keep.
+ *
+ * The cache exists to let screens of the same shape share one texture, which only ever
+ * happens WITHIN a single build pass — and a pass touches at most one image per monitor.
+ * Six covers a generous monitor count and bounds the thing absolutely.
+ *
+ * The bound is the point. Keyed by image path, an unbounded cache grows by one
+ * screen-sized texture per image ever shown: a folder slideshow advancing every few
+ * minutes, or per-workspace wallpapers, would accumulate them for the life of the
+ * session — in the component whose entire purpose here was to stop doing that.
+ */
+const MAX_TEXTURES = 6;
 function clearTextureCache() {
     _textures = new Map();
+}
+function rememberTexture(key, texture) {
+    // Re-inserting moves a key to the end, so Map iteration order is least-recent-first
+    // and the oldest entry is the one to drop.
+    _textures.delete(key);
+    _textures.set(key, texture);
+    while (_textures.size > MAX_TEXTURES) {
+        const oldest = _textures.keys().next().value;
+        if (oldest === undefined) break;
+        _textures.delete(oldest);
+    }
 }
 
 function decodeForScreen(path, mode, target) {
@@ -176,6 +200,7 @@ function decodeForScreen(path, mode, target) {
     // that arithmetic noise does not split a shape in two.
     const key = `${path}|${mode}|${(w / h).toFixed(4)}`;
     const hit = _textures.get(key);
+    if (hit) rememberTexture(key, hit);   // a hit is a use: keep it, drop something older
     // A cached texture is reusable when it is at least as big as this screen needs;
     // anything smaller would be upscaled, so decode again and let the bigger one serve
     // both. Only for modes where the texture IS the screen's shape.
@@ -217,7 +242,7 @@ function decodeForScreen(path, mode, target) {
             );
         }
         const texture = Gdk.Texture.new_for_pixbuf(pb);
-        if (shareable) _textures.set(key, texture);
+        if (shareable) rememberTexture(key, texture);
         return texture;
     } catch (e) {
         logError(e, `the-wallpaper: could not decode ${path} for ${w}x${h}`);
