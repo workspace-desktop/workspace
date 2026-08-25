@@ -256,7 +256,11 @@ app.connect('activate', () => {
                         syncBars();
                     },
                 }).then((id) => {
-                    if (orphanNotice.has(conn)) orphanNotice.set(conn, id);
+                    // 0 = no daemon answered. Forget the attempt so the next rebuild
+                    // asks again rather than never (review); a daemon that is
+                    // absent for good simply means both sets of bars stay.
+                    if (id === 0) orphanNotice.delete(conn);
+                    else if (orphanNotice.has(conn)) orphanNotice.set(conn, id);
                 });
                 return GLib.SOURCE_REMOVE;
             }));

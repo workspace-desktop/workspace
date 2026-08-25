@@ -44,14 +44,23 @@ export function sendNotification({ summary, body, actions = [], onAction, icon =
                 }
                 // One answer, then stop listening; also stop when the daemon closes
                 // it (dismissed, expired) so a late signal for a REUSED id can't fire
-                // a stale handler.
+                // a stale handler. And stop after a day regardless: a daemon that
+                // crashed never sends NotificationClosed, and a subscription with
+                // nothing to hear must not outlive the process's interest (review).
                 let subA = 0;
                 let subC = 0;
+                let lease = 0;
                 const done = () => {
                     if (subA) Gio.DBus.session.signal_unsubscribe(subA);
                     if (subC) Gio.DBus.session.signal_unsubscribe(subC);
-                    subA = subC = 0;
+                    if (lease) GLib.source_remove(lease);
+                    subA = subC = lease = 0;
                 };
+                lease = GLib.timeout_add_seconds(GLib.PRIORITY_LOW, 24 * 3600, () => {
+                    lease = 0;
+                    done();
+                    return GLib.SOURCE_REMOVE;
+                });
                 subA = Gio.DBus.session.signal_subscribe(
                     null, BUS, 'ActionInvoked', PATH, null, Gio.DBusSignalFlags.NONE,
                     (_c, _s, _p, _i, _sig, params) => {

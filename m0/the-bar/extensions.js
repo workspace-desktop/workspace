@@ -153,6 +153,8 @@ function threadCpuNs() {
     try {
         const [ok, bytes] = GLib.file_get_contents('/proc/thread-self/schedstat');
         if (!ok) return -1;
+        // A JS number is exact below 2^53 ns, which is 104 days of CPU time for
+        // ONE thread; the bar's main thread does not get there in a session.
         const n = Number(new TextDecoder().decode(bytes).split(' ')[0]);
         return Number.isFinite(n) ? n : -1;
     } catch (e) {
