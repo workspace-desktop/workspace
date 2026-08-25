@@ -640,13 +640,24 @@ impl TheCore {
                         // Keep the OUTPUT, not just its geometry: the overview spreads
                         // only that output's windows, so the hit-tests need it too or a
                         // click would be matched against a different screen's spread.
+                        // Mirrors are skipped, exactly as the renderer skips them. A
+                        // mirror and its source cover the SAME global region, so a plain
+                        // "which output contains this point" answers with whichever the
+                        // iteration reached first. When that was the mirror, the click
+                        // was matched against a spread computed for a different output
+                        // than the one on screen, and clicks and close buttons landed on
+                        // the wrong window or on nothing.
+                        let usable = |o: &&smithay::output::Output| {
+                            !self.displays.mirrors.contains_key(&o.name())
+                        };
                         let hit_output = self
                             .space
                             .outputs()
+                            .filter(usable)
                             .find(|o| {
                                 self.space.output_geometry(o).is_some_and(|g| g.contains(gp))
                             })
-                            .or_else(|| self.space.outputs().next())
+                            .or_else(|| self.space.outputs().find(usable))
                             .cloned();
                         let out_geo = hit_output
                             .as_ref()
