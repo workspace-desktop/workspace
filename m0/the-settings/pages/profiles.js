@@ -25,14 +25,16 @@ const CONFIG_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell']
  * snapshot a file the session is not using and "restore" without touching the broken
  * one — reporting success either way. Mirrors snap_target in session/lib/snapshot.sh.
  */
+const SNAP_ENV = {
+    'config.json': 'THESHELL_CONFIG',
+    'theme.css': 'THESHELL_THEME',
+    'displays.json': 'THESHELL_DISPLAYS',
+    'workspaces.json': 'THESHELL_WORKSPACES',
+};
 const snapTarget = (f) => {
-    if (f === 'config.json') {
-        return GLib.getenv('THESHELL_CONFIG') || GLib.build_filenamev([CONFIG_DIR, f]);
-    }
-    if (f === 'theme.css') {
-        return GLib.getenv('THESHELL_THEME') || GLib.build_filenamev([CONFIG_DIR, f]);
-    }
-    return GLib.build_filenamev([CONFIG_DIR, f]);
+    const env = SNAP_ENV[f];
+    const override = env ? GLib.getenv(env) : null;
+    return override || GLib.build_filenamev([CONFIG_DIR, f]);
 };
 const SNAP_ROOT = GLib.build_filenamev([
     GLib.get_user_state_dir(), 'workspace', 'snapshots',
