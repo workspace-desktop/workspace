@@ -19,22 +19,65 @@ export const readFile = (path) => {
 // Run a command asynchronously; resolves { ok, stdout, stderr }. Never
 // rejects — a missing binary resolves { ok: false } so pages degrade to
 // their fallback instead of breaking.
-export const runCmd = (argv) => new Promise((resolve) => {
+//
+// ALWAYS runs in the C locale. Every caller parses machine output —
+// nmcli's `activated`, bluetoothctl's `Powered: yes`, localectl's
+// `X11 Layout:` — and all of those are translated strings. Under a German
+// session an active VPN read as not-connected, so its button offered to
+// connect an already-connected profile.
+//
+// `timeoutMs` (0 = wait forever) force-kills the child and resolves
+// { ok: false, timedOut: true }. Not optional for anything mutating:
+// `bluetoothctl connect` on a device that is merely off never returns on its
+// own, and a page that gates a `busy` flag on the result wedges permanently.
+// Deadlines for the two kinds of command a settings page runs. READ is for
+// status queries, which should be instant and are safe to abandon. MUTATE is for
+// anything that changes the system and may legitimately take a while (a Wi-Fi
+// association, a VPN handshake).
+export const READ_TIMEOUT_MS = 8_000;
+export const MUTATE_TIMEOUT_MS = 30_000;
+// A polkit-gated command blocks until a HUMAN answers the authorization prompt.
+// Anything shorter than this would kill a legitimate password entry mid-typing.
+export const PRIVILEGED_TIMEOUT_MS = 180_000;
+
+export const runCmd = (argv, { timeoutMs = 0 } = {}) => new Promise((resolve) => {
+    let done = false;
+    let timer = 0;
+    const finish = (result) => {
+        if (done) return;
+        done = true;
+        if (timer) GLib.source_remove(timer);
+        timer = 0;
+        resolve(result);
+    };
     try {
-        const proc = Gio.Subprocess.new(
-            argv,
-            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
-        );
+        const launcher = new Gio.SubprocessLauncher({
+            flags: Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
+        });
+        launcher.setenv('LC_ALL', 'C', true);
+        launcher.setenv('LANGUAGE', 'C', true); // GNU gettext consults this FIRST
+        const proc = launcher.spawnv(argv);
+        if (timeoutMs > 0) {
+            timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, timeoutMs, () => {
+                timer = 0;
+                // SIGKILL, not SIGTERM: the point is a hard deadline, and a
+                // child ignoring TERM is exactly the case being defended
+                // against. communicate_utf8_finish then fails and is ignored.
+                try { proc.force_exit(); } catch (e) { /* already gone */ }
+                finish({ ok: false, stdout: '', stderr: 'timed out', timedOut: true });
+                return GLib.SOURCE_REMOVE;
+            });
+        }
         proc.communicate_utf8_async(null, null, (p, res) => {
             try {
                 const [, stdout, stderr] = p.communicate_utf8_finish(res);
-                resolve({ ok: p.get_successful(), stdout: stdout || '', stderr: stderr || '' });
+                finish({ ok: p.get_successful(), stdout: stdout || '', stderr: stderr || '' });
             } catch (e) {
-                resolve({ ok: false, stdout: '', stderr: `${e.message}` });
+                finish({ ok: false, stdout: '', stderr: `${e.message}` });
             }
         });
     } catch (e) {
-        resolve({ ok: false, stdout: '', stderr: `${e.message}` });
+        finish({ ok: false, stdout: '', stderr: `${e.message}` });
     }
 });
 
@@ -119,9 +162,11 @@ export function row(title, subtitle = null, control = null) {
     const h = new Gtk.Box({ spacing: 12 });
     h.add_css_class('settings-row');
     const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, hexpand: true, valign: Gtk.Align.CENTER });
-    v.append(new Gtk.Label({ label: title, xalign: 0, wrap: true }));
+    const t = new Gtk.Label({ label: title, xalign: 0, wrap: true });
+    v.append(t);
+    let s = null;
     if (subtitle) {
-        const s = new Gtk.Label({ label: subtitle, xalign: 0, wrap: true });
+        s = new Gtk.Label({ label: subtitle, xalign: 0, wrap: true });
         s.add_css_class('dim-label');
         s.add_css_class('settings-row-subtitle');
         v.append(s);
@@ -131,6 +176,10 @@ export function row(title, subtitle = null, control = null) {
         control.valign = Gtk.Align.CENTER;
         h.append(control);
     }
+    // Handles so a page can retitle a row in place instead of walking the
+    // widget tree (which breaks the moment this layout changes).
+    h._title = t;
+    h._subtitle = s;
     return h;
 }
 
@@ -198,7 +247,10 @@ export function plannedBadge(text = 'Planned') {
     return l;
 }
 
-// A full placeholder section: honest about what's coming, styled, not sad.
+// A full "this isn't available here" section: styled, not sad. Used for STATES
+// — no battery, no Bluetooth adapter, no notification service — so it carries
+// no "Planned" badge. Nothing is coming; the hardware or service simply isn't
+// there. (`plannedRow` is the one that badges a roadmap item.)
 export function placeholder(iconName, title, body) {
     const box = new Gtk.Box({
         orientation: Gtk.Orientation.VERTICAL,
@@ -217,9 +269,6 @@ export function placeholder(iconName, title, body) {
     const b = new Gtk.Label({ label: body, wrap: true, justify: Gtk.Justification.CENTER, max_width_chars: 54 });
     b.add_css_class('dim-label');
     box.append(b);
-    box.append(plannedBadge());
-    const badge = box.get_last_child();
-    badge.halign = Gtk.Align.CENTER;
     return box;
 }
 
@@ -258,7 +307,12 @@ export function readConfig() {
     }
 }
 
-function defaultConfig() {
+// The document the bar would load when the user has no config.json yet: the
+// system-wide file, else the in-tree default. Exported because a settings page
+// that asks "what is on the bar right now" and only reads the (absent) user
+// config gets a WRONG answer — the bar is running the defaults, which do place
+// a clock.
+export function defaultConfig() {
     for (const p of [
         '/etc/xdg/theshell/config.json',
         GLib.build_filenamev([ROOT, 'config', 'config.default.json']),
@@ -285,44 +339,172 @@ const configMtime = () => {
 };
 
 // REPLACE the whole config document (profile apply): unlike writeConfigPatch,
-// keys absent from `doc` are gone afterwards — a profile IS the complete
-// arrangement. Deliberately no merge and no corrupt-guard: the caller has
-// user confirmation for a destructive replace.
-export function replaceConfig(doc) {
-    try {
-        GLib.mkdir_with_parents(GLib.path_get_dirname(CONFIG_TARGET), 0o755);
-        GLib.file_set_contents(CONFIG_TARGET, `${JSON.stringify(doc, null, 2)}\n`);
-        return true;
-    } catch (e) {
-        logError(e, 'the-settings: could not replace config.json');
-        return false;
-    }
+// keys absent from the new document are gone afterwards — a profile IS the
+// complete arrangement.
+//
+// `build(current)` is called INSIDE the same race guard mutateConfig uses and
+// returns the document to write, so a replace that needs to carry anything over
+// from the current config (the personal keys) reads it under the guard rather
+// than before it. Refuses on a corrupt file and on a detected concurrent write,
+// exactly like every other writer.
+export function replaceConfig(build) {
+    let next = null;
+    const ok = mutateConfig((current) => {
+        next = build(current);
+        return next !== false && next !== null && next !== undefined;
+    }, { replaceWith: () => next });
+    return ok;
 }
 
-// Shallow top-level merge, atomic write. Returns false (without writing) when
-// the existing file is corrupt — never clobber the user's config — or when
-// ANOTHER writer (the bar's in-place editor, a second settings instance) got
-// in between our read and write: the mtime is captured before reading and
-// checked just before writing, shrinking the read-modify-write race from
-// "whole edit" to microseconds. On a detected race nothing is written; the
-// caller reports and the user simply retries against fresh state.
-export function writeConfigPatch(patch) {
+// Read-modify-write config.json under a race guard, atomically. `mutate` is
+// handed the parsed document and edits it in place; returning false from it
+// aborts without writing.
+//
+// Returns false (without writing) when the existing file is corrupt — never
+// clobber the user's config — or when ANOTHER writer (the bar's in-place
+// editor, a second settings instance) got in between our read and write: the
+// mtime is captured before reading and checked just before writing. On a
+// detected race nothing is written; the caller reports and the user retries
+// against fresh state.
+//
+// EVERY caller that needs "read some of the config, then write it back" must go
+// through here rather than reading first and calling a write helper afterwards.
+// A read taken outside this window is unguarded, and the merge would silently
+// drop whatever landed in between — which for a whole-subtree write like
+// `bars` or `input` means losing an unrelated edit entirely.
+export function mutateConfig(mutate, { replaceWith = null } = {}) {
     try {
         const before = configMtime();
         const existing = GLib.file_test(CONFIG_TARGET, GLib.FileTest.EXISTS)
             ? readConfig()
             : defaultConfig();
         if (existing === 'corrupt') return false;
-        Object.assign(existing, patch);
+        if (mutate(existing) === false) return false;
         if (configMtime() !== before) {
             log('the-settings: config.json changed under us; not overwriting — retry');
             return false;
         }
+        const doc = replaceWith ? replaceWith() : existing;
         GLib.mkdir_with_parents(GLib.path_get_dirname(CONFIG_TARGET), 0o755);
-        GLib.file_set_contents(CONFIG_TARGET, `${JSON.stringify(existing, null, 2)}\n`);
+        GLib.file_set_contents(CONFIG_TARGET, `${JSON.stringify(doc, null, 2)}\n`);
         return true;
     } catch (e) {
         logError(e, 'the-settings: could not write config.json');
         return false;
+    }
+}
+
+// Shallow top-level merge. For a patch whose value is a whole subtree built
+// from a PREVIOUS read, use mutateConfig instead — see the note above.
+export function writeConfigPatch(patch) {
+    return mutateConfig((existing) => {
+        Object.assign(existing, patch);
+    });
+}
+
+// --- input settings (config.json `input`) -----------------------------------------------
+
+// Normalize a raw `input` value into the three device classes, so callers can
+// read `.touchpad.tapToClick` without guarding every level.
+function normalizeInput(raw) {
+    const input = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
+    const cls = (name) => (input[name] && typeof input[name] === 'object' && !Array.isArray(input[name])
+        ? { ...input[name] } : {});
+    return { mouse: cls('mouse'), touchpad: cls('touchpad'), keyboard: cls('keyboard') };
+}
+
+// The `input` section as it currently stands on disk. A corrupt file reads as
+// empty (the caller's write will refuse anyway).
+export function inputConfig() {
+    const cfg = readConfig();
+    return normalizeInput(cfg === 'corrupt' ? {} : cfg.input);
+}
+
+// Set one key of one device class and tell the Core. The read and the write
+// happen INSIDE mutateConfig's race guard: `input` is written as a whole
+// subtree, so a stale read would drop a setting another page (or another
+// settings window) saved a moment earlier.
+export function setInputOption(cls, key, value) {
+    const ok = mutateConfig((cfg) => {
+        const input = normalizeInput(cfg.input);
+        input[cls] = { ...input[cls], [key]: value };
+        cfg.input = pruneInput(input);
+    });
+    if (ok) reloadInput();
+    return ok;
+}
+
+// Forget every key of the named device classes, keeping the others ("Reset to
+// hardware defaults", which must not touch key repeat). The Core reads an
+// absent key as "restore this device's own default", so removing the keys is
+// what actually resets the hardware.
+export function clearInputOptions(classes) {
+    const ok = mutateConfig((cfg) => {
+        const input = normalizeInput(cfg.input);
+        for (const cls of classes) input[cls] = {};
+        cfg.input = pruneInput(input);
+    });
+    if (ok) reloadInput();
+    return ok;
+}
+
+// Don't persist empty device classes: an unset key means "this device's own
+// default", so `"touchpad": {}` is pure noise in a file people hand-edit.
+function pruneInput(input) {
+    for (const name of Object.keys(input)) {
+        if (!Object.keys(input[name]).length) delete input[name];
+    }
+    return Object.keys(input).length ? input : undefined;
+}
+
+// The settings the hardware is ACTUALLY using, straight from the compositor —
+// which reads them back off libinput, so they reflect each device's real
+// defaults rather than a guess. Resolves null when the Core isn't reachable
+// (a nested dev session, or a Core older than this method).
+export function inputState() {
+    return new Promise((resolve) => {
+        try {
+            Gio.DBus.session.call(
+                'org.theshell.Core', '/org/theshell/Core', 'org.theshell.Core1',
+                'GetInputState', null, new GLib.VariantType('(s)'),
+                Gio.DBusCallFlags.NONE, 2000, null,
+                (bus, res) => {
+                    try {
+                        const [json] = bus.call_finish(res).deep_unpack();
+                        const parsed = JSON.parse(json);
+                        // Resolve null unless BOTH device classes are present in
+                        // the payload: callers read `state.mouse.present`, and a
+                        // partial answer (an older Core, a state published before
+                        // the first device) would fault there instead of falling
+                        // back cleanly.
+                        const usable = parsed && typeof parsed === 'object'
+                            && parsed.mouse && typeof parsed.mouse === 'object'
+                            && parsed.touchpad && typeof parsed.touchpad === 'object';
+                        resolve(usable ? parsed : null);
+                    } catch (e) {
+                        resolve(null);
+                    }
+                });
+        } catch (e) {
+            resolve(null);
+        }
+    });
+}
+
+// Ask the compositor to re-read and re-apply the input section. Fire-and-forget:
+// the file on disk is the source of truth, so a Core that isn't up yet (or a
+// nested dev session) just picks the settings up at its next start.
+export function reloadInput() {
+    try {
+        Gio.DBus.session.call(
+            'org.theshell.Core', '/org/theshell/Core', 'org.theshell.Core1',
+            'ReloadInput', null, null, Gio.DBusCallFlags.NONE, 2000, null,
+            (bus, res) => {
+                try { bus.call_finish(res); } catch (e) {
+                    log(`the-settings: Core1.ReloadInput failed (${e.message}); settings apply at next start`);
+                }
+            });
+    } catch (e) {
+        logError(e, 'the-settings: could not reach the compositor to reload input settings');
     }
 }

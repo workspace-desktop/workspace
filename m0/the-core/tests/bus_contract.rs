@@ -30,6 +30,10 @@ struct Driver {
     count: u32,
     shared: Arc<SharedState>,
     conn: Connection,
+    /// Flipped when `Core1.ReloadInput` reaches the compositor side. The real
+    /// Core re-reads config.json here; the contract under test is only that the
+    /// privileged method marshals across the bridge at all.
+    reload_input_seen: Arc<AtomicBool>,
 }
 
 impl Driver {
@@ -74,13 +78,19 @@ fn shell_bus_contract_roundtrip() {
     let running_thread = running.clone();
     let shared_drv = shared.clone();
     let conn_drv = conn.clone();
+    let reload_seen = Arc::new(AtomicBool::new(false));
+    let reload_seen_drv = reload_seen.clone();
     let driver = std::thread::spawn(move || {
         let mut event_loop: EventLoop<Driver> = EventLoop::try_new().unwrap();
         event_loop
             .handle()
             .insert_source(cmd_channel, |event, _, st: &mut Driver| {
-                if let Event::Msg(DbusCmd::Activate(id)) = event {
-                    st.activate(id);
+                match event {
+                    Event::Msg(DbusCmd::Activate(id)) => st.activate(id),
+                    Event::Msg(DbusCmd::ReloadInput) => {
+                        st.reload_input_seen.store(true, Ordering::SeqCst)
+                    }
+                    _ => {}
                 }
             })
             .unwrap();
@@ -88,6 +98,7 @@ fn shell_bus_contract_roundtrip() {
             count,
             shared: shared_drv,
             conn: conn_drv,
+            reload_input_seen: reload_seen_drv,
         };
         while running_thread.load(Ordering::SeqCst) {
             event_loop
@@ -162,6 +173,18 @@ fn shell_bus_contract_roundtrip() {
     let msg = signals.next().expect("ActiveChanged signal (wrap)");
     let sig_id: u32 = msg.body().deserialize().unwrap();
     assert_eq!(sig_id, 0, "wrap-around to 0");
+
+    // Core1.ReloadInput: the settings app's "apply the input section now" verb.
+    // Fire-and-forget on the bus, so poll for the compositor side to observe it.
+    core.call::<_, _, ()>("ReloadInput", &()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !reload_seen.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < deadline,
+            "ReloadInput never reached the compositor side"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     // Teardown.
     running.store(false, Ordering::SeqCst);

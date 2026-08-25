@@ -74,7 +74,7 @@ function build(_ctx) {
         infoRow('Theming', 'THEMING.md. One CSS file restyles everything'),
         infoRow('Bar extensions', 'the-bar/EXTENSIONS.md. Every bar item is a hot-reloadable extension'),
     ]));
-    box.append(dim('Right-click any bar to edit it in place. Settings pages marked "Planned" are designed and awaiting their shell plumbing.'));
+    box.append(dim('Right-click any bar to edit it in place. Controls still marked "Planned" are designed and waiting on shell plumbing they can\'t fake — screen blanking and the lock screen, per-app camera and location permissions, custom shortcuts, active screen edges, and changing your password.'));
     return widget;
 }
 

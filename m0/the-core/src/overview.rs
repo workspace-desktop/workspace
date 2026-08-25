@@ -379,14 +379,20 @@ impl TheCore {
         if !self.overview.showing {
             return self.overview.insets.get();
         }
-        let Some(output) = self.space.outputs().next() else {
+        // The geometry and the work area MUST come from the SAME output. Both used to
+        // be "the first output"; once the layout moved to the configured PRIMARY,
+        // reading `geo` from the first output while `work` came from the primary made
+        // `top` the primary's GLOBAL y offset — a ~300px empty band above the overview
+        // on a desk whose primary monitor does not sit at y=0 (user report: "too much
+        // space above the overview").
+        let Some(output) = self.layout_output() else {
             return (0, 0);
         };
-        let geo = self.space.output_geometry(output).unwrap_or_default();
-        let work = self.non_exclusive_geometry();
+        let geo = self.space.output_geometry(&output).unwrap_or_default();
+        let work = self.work_area_of(&output).unwrap_or(geo);
         let mut top = (work.loc.y - geo.loc.y).max(0);
         let mut bottom = 0;
-        let map = smithay::desktop::layer_map_for_output(output);
+        let map = smithay::desktop::layer_map_for_output(&output);
         for g in map
             .layers()
             .filter(|l| l.namespace().starts_with("theshell-dash:"))
@@ -950,11 +956,28 @@ pub fn spread_windows(
     full: Size<i32, Logical>,
     origin: Point<i32, Logical>,
     t: f32,
+    output: Option<&Output>,
 ) -> Vec<(Window, Rectangle<i32, Logical>)> {
     let avail = layout(full, 1.0, state.workspaces.len(), state.overview_insets()).tile;
-    let windows: Vec<(Window, Rectangle<i32, Logical>)> = state
-        .space
-        .elements()
+    // ONLY this output's windows. The overview is drawn once per output, so
+    // spreading the whole space here put a miniature of every window on every
+    // screen — one terminal became three, one per monitor (triple-head report).
+    let on_output: Vec<&Window> = match output {
+        // OWNERSHIP, not overlap. `elements_for_output` returns every window that
+        // TOUCHES the output, which is right for compositing (a window straddling two
+        // screens must be drawn on both) and wrong here: with edge-adjacent monitors a
+        // window that pokes a pixel over the boundary appeared as a second copy of
+        // itself in the neighbour's overview (user report: windows from the top screen
+        // cloned onto the main one). One window, one owner: the screen its centre is on.
+        Some(o) => state
+            .space
+            .elements()
+            .filter(|w| state.output_name_for_window(w) == o.name())
+            .collect(),
+        None => state.space.elements().collect(),
+    };
+    let windows: Vec<(Window, Rectangle<i32, Logical>)> = on_output
+        .into_iter()
         .filter(|w| w.alive())
         .filter_map(|w| {
             // OUTPUT-LOCAL scene rect: element locations are global, the morph
@@ -1067,12 +1090,15 @@ pub fn close_button_at(
     origin: Point<i32, Logical>,
     pos: Point<f64, Logical>,
     t: f32,
+    output: Option<&Output>,
 ) -> Option<Window> {
     if full.w <= 0 || full.h <= 0 || state.overview.app_grid {
         return None;
     }
     let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
-    spread_windows(state, full, origin, t)
+    // `t` from the caller, not 1.0: the button you can SEE is the button you hit.
+    // `output` so the spread is this screen's, not the whole session's.
+    spread_windows(state, full, origin, t, output)
         .into_iter()
         .find(|(_, dest)| close_button_rect(*dest).is_some_and(|r| r.contains(p)))
         .map(|(w, _)| w)
@@ -1183,6 +1209,7 @@ pub fn window_at(
     full: Size<i32, Logical>,
     origin: Point<i32, Logical>,
     pos: Point<f64, Logical>,
+    output: Option<&Output>,
 ) -> Option<(Window, usize)> {
     if full.w <= 0 || full.h <= 0 {
         return None;
@@ -1198,9 +1225,16 @@ pub fn window_at(
             return None;
         }
         // Stash order is back-to-front (it mirrors Space order): scan topmost-first.
+        // Only this screen's stashed windows: the thumbnail draws the same subset, so
+        // testing the rest would put invisible click targets over it.
         for (w, loc) in state.workspaces[i].stashed.iter().rev() {
             if !w.alive() {
                 continue;
+            }
+            if let Some(o) = output {
+                if !state.stash_belongs_to(w, *loc, &o.name()) {
+                    continue;
+                }
             }
             // Same output-local frame the thumbnail RENDERS in (stash locs are
             // global) — or clicks land on the wrong window off-origin outputs.
@@ -1215,7 +1249,7 @@ pub fn window_at(
 
     // Spread cells never overlap; scan front-to-back anyway for determinism.
     let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
-    spread_windows(state, full, origin, 1.0)
+    spread_windows(state, full, origin, 1.0, output)
         .into_iter()
         .rev()
         .find(|(_, r)| r.contains(p))
@@ -1286,19 +1320,23 @@ fn window_elements<R>(
 /// reversed. Stashed surfaces are alive and keep their last-committed buffer; they
 /// receive no frame callbacks while stashed, so the thumbnail shows the workspace as
 /// it was left — exactly right for a preview.
+/// `own` decides which stashed windows belong to the screen being drawn — stash
+/// entries carry a GLOBAL location and no output, so without it every inactive
+/// workspace thumbnail drew every stashed window on every monitor.
 fn stashed_scene<R>(
     renderer: &mut R,
     stashed: &[(Window, Point<i32, Logical>)],
     origin: Point<i32, Logical>,
     alpha: f32,
     oscale: f64,
+    own: &dyn Fn(&Window, Point<i32, Logical>) -> bool,
 ) -> Vec<WaylandSurfaceRenderElement<R>>
 where
     R: Renderer + ImportAll,
     R::TextureId: Clone + 'static,
 {
     let mut v = Vec::new();
-    for (w, loc) in stashed.iter().rev() {
+    for (w, loc) in stashed.iter().rev().filter(|(w, loc)| own(w, *loc)) {
         if w.alive() {
             // Stash locations are global Space coordinates; every consumer
             // (slide, thumbs, peeks) composes in an output-local frame.
@@ -1631,7 +1669,15 @@ where
     //    workspace list can SHRINK mid-slide (dynamic workspaces) — skip rather
     //    than index out of bounds.
     if from_valid {
-        let elems = stashed_scene(renderer, &state.workspaces[from].stashed, origin, 1.0, oscale);
+        let own_name = output.name();
+        let elems = stashed_scene(
+            renderer,
+            &state.workspaces[from].stashed,
+            origin,
+            1.0,
+            oscale,
+            &|w, loc| state.stash_belongs_to(w, loc, &own_name),
+        );
         wrap_into(
             elems,
             full,
@@ -1665,6 +1711,7 @@ where
         return Vec::new();
     };
     let oscale = output.current_scale().fractional_scale();
+    let own_name = output.name();
     let full = out_geo.size;
     let lay = layout(full, t, state.workspaces.len(), state.overview_insets());
     let alpha = t; // overview chrome fades in with the zoom
@@ -2010,9 +2057,15 @@ where
             let mut ids = std::mem::take(&mut state.overview.thumb_ids);
             let mut used = std::mem::take(&mut state.overview.thumb_ids_used);
             if i == state.active_workspace {
-                let windows: Vec<(Window, Point<i32, Logical>)> = state
+                // This output's windows only — see spread_windows for why this is
+                // ownership by centre rather than `elements_for_output`'s overlap.
+                let owned: Vec<&Window> = state
                     .space
                     .elements()
+                    .filter(|w| state.output_name_for_window(w) == output.name())
+                    .collect();
+                let windows: Vec<(Window, Point<i32, Logical>)> = owned
+                    .into_iter()
                     .rev()
                     .map(|w| {
                         let loc =
@@ -2026,7 +2079,14 @@ where
                 }
                 wrap_into_reid(elems, full, dest, oscale, i, &mut ids, &mut used, &mut out);
             } else {
-                let scene = stashed_scene(renderer, &state.workspaces[i].stashed, out_geo.loc, alpha, oscale);
+                let scene = stashed_scene(
+                    renderer,
+                    &state.workspaces[i].stashed,
+                    out_geo.loc,
+                    alpha,
+                    oscale,
+                    &|w, loc| state.stash_belongs_to(w, loc, &own_name),
+                );
                 wrap_into_reid(scene, full, dest, oscale, i, &mut ids, &mut used, &mut out);
             }
             // Last workspace of the frame: prune ids whose surfaces stopped
@@ -2081,7 +2141,14 @@ where
     if !state.overview.app_grid && !state.overview.exit_from_grid && t > 0.6 {
         let peeks = peek_rects(lay.tile, state.active_workspace, state.workspaces.len());
         for (idx, (i, dest)) in peeks.iter().enumerate() {
-            let scene = stashed_scene(renderer, &state.workspaces[*i].stashed, out_geo.loc, alpha * 0.75, oscale);
+            let scene = stashed_scene(
+                renderer,
+                &state.workspaces[*i].stashed,
+                out_geo.loc,
+                alpha * 0.75,
+                oscale,
+                &|w, loc| state.stash_belongs_to(w, loc, &own_name),
+            );
             wrap_into(scene, full, *dest, oscale, &mut out);
             let fbuf = ensure_scrim(&mut state.overview.chrome.peek_fills, idx);
             fbuf.update(dest.size, if dark { FILL_DARK } else { FILL_LIGHT });
@@ -2150,7 +2217,7 @@ where
     if !state.overview.app_grid {
         let query = state.overview.search.to_lowercase();
         let searching = !query.is_empty();
-        let spread = spread_windows(state, full, out_geo.loc, t);
+        let spread = spread_windows(state, full, out_geo.loc, t, Some(output));
         // Matches in reading order (spread == row-major window order). The selected
         // one is ringed in accent; the rest are dimmed by a scrim.
         let matches: Vec<usize> = spread

@@ -29,6 +29,7 @@ use std::time::Duration;
 
 use smithay::{
     backend::{
+        input::InputEvent,
         allocator::{
             gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
             format::FormatSet,
@@ -325,6 +326,18 @@ pub fn init_udev(
     // relative `PointerMotion` branch (input.rs) that libinput mice use.
     handle
         .insert_source(libinput_backend, |event, _, data| {
+            // Device lifecycle first: a new device gets the user's `input`
+            // settings (config.json) applied BEFORE anything routes through it,
+            // so a replugged mouse never spends a frame at libinput's defaults.
+            match &event {
+                InputEvent::DeviceAdded { device } => {
+                    data.state.input_device_added(device.clone())
+                }
+                InputEvent::DeviceRemoved { device } => {
+                    data.state.input_device_removed(device)
+                }
+                _ => {}
+            }
             data.state.process_input_event(event);
         })
         .map_err(|e| format!("udev: failed to insert the libinput source: {e}"))?;
@@ -1463,6 +1476,7 @@ fn paint_surface(
         renderer,
         &state.cursor_status,
         &mut state.cursor_fallback,
+        &mut state.cursor_shapes,
         pointer_location,
         output_geo,
         view_scale,
@@ -2114,7 +2128,7 @@ fn device_changed(state: &mut TheCore, device_id: u64) {
     sync_mirror_positions(state);
     // The output set changed: reflow the active layout over the new work area
     // (rehomed floating windows keep their shifted positions; tiled windows re-tile).
-    state.with_layout(|layout, space, area| layout.arrange(space, area));
+    state.arrange_all();
     state.refresh_outputs_snapshot();
     state.queue_redraw();
 }
@@ -2312,7 +2326,7 @@ pub(crate) fn realize_output_config(state: &mut TheCore) {
     for output in outputs {
         layer_map_for_output(&output).arrange();
     }
-    state.with_layout(|layout, space, area| layout.arrange(space, area));
+    state.arrange_all();
     state.queue_redraw();
     // New scales must reach fractional-scale clients without a remap.
     state.update_preferred_scales();
@@ -2743,7 +2757,7 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     // smaller set) and the desktop reflows over the reduced work area.
     sync_surfaces_to_desired(state);
     sync_mirror_positions(state);
-    state.with_layout(|layout, space, area| layout.arrange(space, area));
+    state.arrange_all();
     state.refresh_outputs_snapshot();
     state.queue_redraw();
 }

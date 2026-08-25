@@ -305,7 +305,8 @@ impl XdgShellHandler for TheCore {
             win = id,
             "placing window in the non-exclusive zone"
         );
-        self.with_layout(|layout, space, area| layout.map_new(space, area, window));
+        let (out, at) = self.pointer_layout_target();
+        self.with_layout_in(&out, at, |layout, space, area| layout.map_new(space, area, window));
         self.refresh_windows_snapshot(); // a window appeared (Windows1)
     }
 
@@ -416,6 +417,120 @@ impl XdgShellHandler for TheCore {
         // output (its stash location already is the origin when it moved).
         if !moved {
             self.space.map_element(window.clone(), out_geo.loc, true);
+        }
+        self.queue_redraw();
+        self.refresh_windows_snapshot();
+    }
+
+    /// The maximise button. Two behaviours, because a tiling desktop and a floating
+    /// one want different things from it:
+    ///
+    /// - `layout.maximizeToNewWorkspace` ON: the window gets a workspace of ITS OWN,
+    ///   created on the fly and collapsing again when it unmaximises — the same
+    ///   machinery fullscreen already uses, so nothing else can tile alongside it.
+    ///   Only on screens that HAVE workspaces: with `workspacesOnlyOnPrimary` a
+    ///   secondary screen never shows a workspace switch, so conjuring one there
+    ///   would move the window somewhere the user cannot follow it to.
+    /// - otherwise: the ordinary thing — fill the current screen's work area.
+    ///
+    /// Either way the window is left MAXIMIZED (not fullscreen): it keeps the bar,
+    /// which is what a maximise button means, and what the client asked for.
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
+        let Some(window) = self
+            .space
+            .elements()
+            .find(|w| {
+                w.toplevel()
+                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
+            })
+            .cloned()
+        else {
+            // Stashed on an inactive workspace: record the state in place and let it
+            // take effect when that workspace is next activated, rather than yanking
+            // the user across (mirrors fullscreen_request).
+            let size = self.non_exclusive_geometry().size;
+            surface.with_pending_state(|st| {
+                st.states.set(XdgState::Maximized);
+                st.size = Some(size);
+            });
+            surface.send_configure();
+            return;
+        };
+        // Remember where it was, but only the FIRST time — a re-request while
+        // maximised must not overwrite the original with the maximised geometry.
+        if crate::layout::premaximize_geometry(&window).is_none() {
+            let prev = Rectangle::new(
+                self.space.element_location(&window).unwrap_or_default(),
+                window.geometry().size,
+            );
+            crate::layout::set_premaximize_geometry(&window, Some(prev));
+        }
+
+        let own_workspace = crate::state::layout_config().maximize_to_new_workspace
+            && self.screen_has_workspaces(&window);
+        if own_workspace {
+            // Records the origin workspace and collapses the home on the way back.
+            self.fullscreen_to_new_workspace(&window);
+        }
+
+        // The work area of the screen it is ON — maximise fills the screen minus the
+        // bar, and after a move that screen is the one it landed on.
+        let area = self.work_area_for(&self.output_name_for_window(&window)).rect;
+        surface.with_pending_state(|st| {
+            st.states.set(XdgState::Maximized);
+            st.size = Some(area.size);
+        });
+        surface.send_configure();
+        if self.space.elements().any(|w| w == &window) {
+            self.space.map_element(window.clone(), area.loc, true);
+        }
+        self.arrange_all();
+        self.queue_redraw();
+        self.refresh_windows_snapshot();
+    }
+
+    /// Restore a maximised window: back to its remembered geometry, and back to the
+    /// workspace it came from if maximising gave it one of its own (which then
+    /// collapses, exactly as an unfullscreen does).
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
+        let window = self
+            .space
+            .elements()
+            .find(|w| {
+                w.toplevel()
+                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
+            })
+            .cloned()
+            .or_else(|| {
+                self.workspaces.iter().find_map(|ws| {
+                    ws.stashed
+                        .iter()
+                        .map(|(w, _)| w)
+                        .find(|w| {
+                            w.toplevel()
+                                .is_some_and(|t| t.wl_surface() == surface.wl_surface())
+                        })
+                        .cloned()
+                })
+            });
+        let prev = window.as_ref().and_then(crate::layout::premaximize_geometry);
+        surface.with_pending_state(|st| {
+            st.states.unset(XdgState::Maximized);
+            st.size = prev.map(|r| r.size);
+        });
+        surface.send_configure();
+        if let Some(window) = window {
+            crate::layout::set_premaximize_geometry(&window, None);
+            // No-op unless maximising actually moved it.
+            self.return_from_fullscreen_workspace(&window);
+            if let Some(prev) = prev {
+                if self.space.elements().any(|w| w == &window) {
+                    self.space.map_element(window.clone(), prev.loc, true);
+                }
+            }
+            self.arrange_all();
         }
         self.queue_redraw();
         self.refresh_windows_snapshot();
@@ -716,16 +831,30 @@ impl TheCore {
         }
     }
 
-    /// The (first) output's area not covered by exclusive layer surfaces, in
-    /// global logical coordinates. Falls back to a default if there is no output.
-    /// MIRROR outputs are skipped — a mirror occupies its source's region (and
-    /// may be smaller, e.g. a projector); using it as the work area would
-    /// shrink the tiling grid to the projector's size.
-    pub(crate) fn non_exclusive_geometry(&self) -> Rectangle<i32, Logical> {
-        self.space
-            .outputs()
-            .find(|o| !self.displays.mirrors.contains_key(&o.name()))
-            .or_else(|| self.space.outputs().next())
+    /// The output the tiling layout lives on: the user's configured PRIMARY, else the
+    /// first non-mirror output. It used to be unconditionally the FIRST output, which
+    /// ignored the primary the user had actually chosen — on a three-head desk whose
+    /// primary is the middle screen, every window was laid out on the far-LEFT one
+    /// ("new apps all end on the left screen").
+    ///
+    /// MIRROR outputs are skipped — a mirror occupies its source's region (and may be
+    /// smaller, e.g. a projector); using it as the work area would shrink the tiling
+    /// grid to the projector's size.
+    pub(crate) fn layout_output(&self) -> Option<smithay::output::Output> {
+        let usable = |o: &smithay::output::Output| !self.displays.mirrors.contains_key(&o.name());
+        self.primary_output()
+            .filter(usable)
+            .or_else(|| self.space.outputs().find(|o| usable(o)).cloned())
+            .or_else(|| self.space.outputs().next().cloned())
+    }
+
+    /// `output`'s area not covered by exclusive layer surfaces, in global logical
+    /// coordinates.
+    pub(crate) fn work_area_of(
+        &self,
+        output: &smithay::output::Output,
+    ) -> Option<Rectangle<i32, Logical>> {
+        Some(output)
             .and_then(|o| {
                 let geo = self.space.output_geometry(o)?;
                 let zone = layer_map_for_output(o).non_exclusive_zone();
@@ -746,7 +875,39 @@ impl TheCore {
                 let size = smithay::utils::Size::<i32, Logical>::from((w, h));
                 Some(Rectangle::new(geo.loc + loc, size))
             })
+    }
+
+    /// The layout's work area (see [`Self::layout_output`]). Falls back to a default
+    /// rect when there is no output at all.
+    pub(crate) fn non_exclusive_geometry(&self) -> Rectangle<i32, Logical> {
+        self.layout_output()
+            .and_then(|o| self.work_area_of(&o))
             .unwrap_or_else(|| Rectangle::from_size((800, 600).into()))
+    }
+
+    /// Where a window the user is opening RIGHT NOW should land: the work area of the
+    /// output under the pointer. A desktop puts a new window on the screen you are
+    /// working on, not on whichever one the compositor enumerated first. Falls back to
+    /// the layout output when the pointer is off every output.
+    ///
+    /// Only [`Layout::map_new`] uses this: `Floating::arrange` is a no-op, so a floating
+    /// window STAYS where it is mapped. A tiled window is still pulled back into the
+    /// layout output by the next `arrange` — tiling is single-output until per-output
+    /// layouts land, and placing it elsewhere would only make it jump.
+    pub(crate) fn pointer_work_area(&self) -> Rectangle<i32, Logical> {
+        let under = self.seat.get_pointer().map(|p| p.current_location()).and_then(|loc| {
+            let p = smithay::utils::Point::<i32, Logical>::from((loc.x as i32, loc.y as i32));
+            self.space
+                .outputs()
+                .find(|o| {
+                    !self.displays.mirrors.contains_key(&o.name())
+                        && self.space.output_geometry(o).is_some_and(|g| g.contains(p))
+                })
+                .cloned()
+        });
+        under
+            .and_then(|o| self.work_area_of(&o))
+            .unwrap_or_else(|| self.non_exclusive_geometry())
     }
 }
 
@@ -875,10 +1036,16 @@ delegate_layer_shell!(TheCore);
 impl TheCore {
     /// Whether `window` floats in the active layout (per-window in Mixed).
     fn window_floats(&self, window: &Window) -> bool {
-        let layout = &self.workspaces[self.active_workspace].layout;
-        crate::layout::window_state(window)
-            .map(|s| layout.floats(s.id))
-            .unwrap_or_else(|| layout.allows_floating())
+        // The layout of the screen the window is ON — each output has its own.
+        let output = self.output_name_for_window(window);
+        let ws = &self.workspaces[self.active_workspace];
+        match ws.layout(&output) {
+            Some(layout) => crate::layout::window_state(window)
+                .map(|s| layout.floats(s.id))
+                .unwrap_or_else(|| layout.allows_floating()),
+            // Nothing laid out on that screen yet: the workspace's MODE decides.
+            None => matches!(ws.kind, crate::layout::LayoutKind::Floating),
+        }
     }
 
     /// Start a pointer-driven move of `window`. A TILED window is engine-authoritative
@@ -970,20 +1137,23 @@ impl TheCore {
         // set (app_id may only arrive a commit or two after mapping), so the autofloat
         // check below sees it — but NOT once the window's placement was already decided
         // (auto or a manual Super+F), or the re-sync would fight that decision.
+        let output = self.output_name_for_window(&window);
         let decided = crate::layout::window_state(&window).is_some_and(|s| {
             self.workspaces[self.active_workspace]
-                .layout
-                .is_user_decided(s.id)
+                .layout(&output)
+                .is_some_and(|l| l.is_user_decided(s.id))
         });
         if !decided {
             let force = crate::layout::app_id_of(&window)
                 .is_some_and(|id| self.always_float_apps.contains(&id));
             crate::layout::set_force_float(&window, force);
         }
-        let floated =
-            self.with_layout(|layout, space, area| layout.autofloat_dialog(space, area, &window));
+        let out = self.output_name_for_window(&window);
+        let floated = self.with_layout_on(&out, |layout, space, area| {
+            layout.autofloat_dialog(space, area, &window)
+        });
         if floated {
-            self.with_layout(|layout, space, area| layout.arrange(space, area));
+            self.arrange_all();
             self.space.raise_element(&window, true);
             self.queue_redraw();
             // Auto-floating moved the window out from under the cursor; without this a
@@ -999,7 +1169,9 @@ impl TheCore {
         let grabbed = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
         if !grabbed {
             let recentered = self
-                .with_layout(|layout, space, area| layout.settle_recenter(space, area, &window));
+                .with_layout_on(&out, |layout, space, area| {
+                    layout.settle_recenter(space, area, &window)
+                });
             if recentered {
                 self.queue_redraw();
                 // The centre can move the dialog out from under the cursor.
@@ -1098,7 +1270,7 @@ impl TheCore {
         // otherwise already-tiled windows keep their old geometry and overlap or leave a
         // gap under the bar until the next unrelated window event.
         if zones_changed {
-            self.with_layout(|layout, space, area| layout.arrange(space, area));
+            self.arrange_all();
             self.queue_redraw();
         }
 

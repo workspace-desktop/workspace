@@ -455,7 +455,7 @@ pub fn chrome_elements(
         oscale,
         progress,
     );
-    let tab_bars = state.with_layout(|layout, _, _| layout.tab_bars().to_vec());
+    let tab_bars = state.all_tab_bars();
 
     // Snapshot each window's title + app_id for the tab labels/icons (built below,
     // once the renderer is bound) — only when there's a stack to label.
@@ -488,7 +488,7 @@ pub fn chrome_elements(
 
     // Tiles whose window can't satisfy its min/max size (it overflows the tile, or
     // can't fill it) — flagged with an amber indicator.
-    let tile_rects = state.with_layout(|layout, _, _| layout.tiles());
+    let tile_rects = state.all_tiles();
     let constrained: Vec<_> = tile_rects
         .into_iter()
         .filter(|&(win, tile)| {

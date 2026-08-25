@@ -20,8 +20,8 @@ use smithay::utils::{Logical, Point, Rectangle};
 
 use super::tiled::{Tiled, TilingStrategy};
 use super::{
-    set_placement, window_state, DropZone, Gutter, Layout, LayoutArea, LayoutSnapshot, Placement,
-    PointerAction, TabBar, WinId,
+    set_placement, window_state, DropZone, Gutter, Layout, LayoutArea, LayoutSnapshot, Orientation,
+    Placement, PointerAction, TabBar, WinId,
 };
 
 /// Float + tile coexistence: a [`Tiled`] tree for the tiled windows, plus the set of
@@ -315,6 +315,14 @@ impl Layout for Mixed {
     }
 
     // --- chrome + drag: delegate to the tiled subset (floating windows have none) ---
+
+    fn gutter_axis_at(&self, pos: Point<f64, Logical>, slop: i32) -> Option<Orientation> {
+        self.tiled.gutter_axis_at(pos, slop)
+    }
+
+    fn tracks(&self, win: WinId) -> bool {
+        self.floating.contains(&win) || self.tiled.tracks(win)
+    }
 
     fn gutters(&self) -> &[Gutter] {
         self.tiled.gutters()

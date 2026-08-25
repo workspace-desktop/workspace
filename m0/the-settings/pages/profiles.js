@@ -77,6 +77,13 @@ function listProfiles() {
     return out;
 }
 
+// Top-level config keys a profile must NOT carry. `input` is pointer, touchpad
+// and key-repeat tuning: that belongs to the person using the machine, not to
+// the desktop arrangement, and it is often hardware-specific — a profile moved
+// to another machine must not impose the old machine's touchpad settings.
+// Same reasoning that keeps display layouts out of profiles entirely.
+const PERSONAL_KEYS = ['input'];
+
 function saveProfile(name) {
     const config = readConfig();
     if (config === 'corrupt') return 'config.json is not valid JSON. Fix it before saving a profile.';
@@ -86,11 +93,13 @@ function saveProfile(name) {
         if (GLib.file_test(path, GLib.FileTest.EXISTS)) {
             return `A profile named "${name}" already exists. Delete it first or pick another name.`;
         }
+        const arrangement = { ...config };
+        for (const key of PERSONAL_KEYS) delete arrangement[key];
         const snapshot = {
             version: 1,
             name,
             saved_at: GLib.DateTime.new_now_local().format_iso8601(),
-            config,
+            config: arrangement,
             theme_css: readFile(THEME_TARGET) ?? '',
         };
         GLib.file_set_contents(path, `${JSON.stringify(snapshot, null, 2)}\n`);
@@ -123,12 +132,27 @@ function applyProfile(profile) {
     }
     // Whole-document REPLACE, not a merge: a top-level key the profile doesn't
     // carry must not survive from the current config (e.g. a wallpaper set
-    // after the snapshot was taken).
-    if (!replaceConfig(cfg)) {
+    // after the snapshot was taken) — EXCEPT the personal keys, which are
+    // carried across so switching arrangement doesn't reset the user's pointer
+    // and keyboard tuning. A profile that still carries one (saved by an older
+    // build, or hand-written) is ignored on that key for the same reason.
+    //
+    // The carry-over reads `current` INSIDE replaceConfig's race guard. Reading
+    // it out here would mean a `setInputOption` from the Mouse page — in this
+    // same window — could land in between and be discarded by the very code
+    // trying to preserve it.
+    if (!replaceConfig((current) => {
+        const applied = { ...cfg };
+        for (const key of PERSONAL_KEYS) {
+            delete applied[key];
+            if (current[key] !== undefined) applied[key] = current[key];
+        }
+        return applied;
+    })) {
         if (hasTheme && previousTheme !== null) {
             try { GLib.file_set_contents(THEME_TARGET, previousTheme); } catch (e) { /* best effort */ }
         }
-        return 'Writing config.json failed. Check permissions and disk space.';
+        return 'Writing config.json failed — it is unwritable, unparseable, or changed under us.';
     }
     return null;
 }
@@ -242,7 +266,7 @@ function build(ctx) {
         }
     });
 
-    box.append(dim('Profiles are plain JSON in ~/.config/theshell/profiles/ and move between machines. Display layouts stay separate, per monitor set, on the Displays page.'));
+    box.append(dim('Profiles are plain JSON in ~/.config/theshell/profiles/ and move between machines. Display layouts stay separate, per monitor set, on the Displays page; pointer, touchpad and keyboard tuning stays with the machine too.'));
     return widget;
 }
 

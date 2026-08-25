@@ -7,7 +7,10 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import { page, group, row, dim, readFile, readConfig, writeConfigPatch, runCmd, addRow, ROOT } from '../lib/widgets.js';
+import {
+    page, group, row, dim, readFile, readConfig, writeConfigPatch, runCmd, addRow, ROOT,
+    READ_TIMEOUT_MS, MUTATE_TIMEOUT_MS,
+} from '../lib/widgets.js';
 
 const USER_DIR = GLib.build_filenamev([GLib.get_user_data_dir(), 'theshell', 'bar', 'extensions']);
 const BUILTIN_DIR = GLib.build_filenamev([ROOT, 'the-bar', 'extensions']);
@@ -162,8 +165,8 @@ async function installZip(zipPath) {
     // ZIP-SLIP guard: entry paths come from the (untrusted) archive — refuse
     // absolute paths and any '..' segment BEFORE extraction, or an entry like
     // ../../.config/autostart/evil.desktop would land outside staging.
-    let listing = await runCmd(['bsdtar', '-tf', zipPath]);
-    if (!listing.ok) listing = await runCmd(['unzip', '-Z1', zipPath]);
+    let listing = await runCmd(['bsdtar', '-tf', zipPath], { timeoutMs: READ_TIMEOUT_MS });
+    if (!listing.ok) listing = await runCmd(['unzip', '-Z1', zipPath], { timeoutMs: READ_TIMEOUT_MS });
     if (!listing.ok) {
         throw new Error('Could not read the archive (neither bsdtar nor unzip is available).');
     }
@@ -177,8 +180,8 @@ async function installZip(zipPath) {
     const staging = GLib.build_filenamev([GLib.get_tmp_dir(), `theshell-ext-install-${GLib.uuid_string_random()}`]);
     GLib.mkdir_with_parents(staging, 0o700);
     try {
-        let res = await runCmd(['bsdtar', '-xf', zipPath, '-C', staging]);
-        if (!res.ok) res = await runCmd(['unzip', '-o', zipPath, '-d', staging]);
+        let res = await runCmd(['bsdtar', '-xf', zipPath, '-C', staging], { timeoutMs: MUTATE_TIMEOUT_MS });
+        if (!res.ok) res = await runCmd(['unzip', '-o', zipPath, '-d', staging], { timeoutMs: MUTATE_TIMEOUT_MS });
         if (!res.ok) {
             throw new Error('Could not extract the archive (neither bsdtar nor unzip is available).');
         }
@@ -214,7 +217,7 @@ async function placeInUserDir(srcRoot, uuid) {
         }
         // The bar's trust gate refuses group/world-writable files; a silently
         // failed chmod would install an extension the bar then won't load.
-        const chmod = await runCmd(['chmod', '-R', 'go-w', staging]);
+        const chmod = await runCmd(['chmod', '-R', 'go-w', staging], { timeoutMs: MUTATE_TIMEOUT_MS });
         if (!chmod.ok) throw new Error('Could not normalize permissions on the staged copy.');
         const dest = GLib.build_filenamev([USER_DIR, uuid]);
         if (GLib.file_test(dest, GLib.FileTest.IS_SYMLINK)) {
