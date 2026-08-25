@@ -290,8 +290,13 @@ app.connect('activate', () => {
                     // Closed without an answer (dismissed, expired): that IS an
                     // answer — leave both — and the question is not asked again
                     // for this unplug (review).
-                    onClose: () => {
+                    onClose: (reason) => {
                         orphanNotice.delete(conn);
+                        // Reason 3 = closed by a CloseNotification call — that is US,
+                        // taking the notice down because the screen came back. Not an
+                        // answer: recording 'both' for a screen that is present would
+                        // skip the grace and the ask on its NEXT unplug (Greptile).
+                        if (reason === 3) return;
                         if (!orphanChoices.has(conn)) orphanChoices.set(conn, 'both');
                     },
                 }).then((id) => {
