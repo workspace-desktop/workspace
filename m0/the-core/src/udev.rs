@@ -557,11 +557,25 @@ fn build_surfaces(
             Ok(i) => i,
             Err(_) => continue,
         };
+        let name = connector_name(&info);
         if info.state() != connector::State::Connected {
+            state.displays.phantom.remove(&name);
             continue;
         }
-        let name = connector_name(&info);
         let identity = read_identity(drm, conn_handle, &name);
+        // Same verdict as the hotplug reconcile: a DisplayPort link with nothing
+        // behind it is an empty port at boot too (the dock was already there).
+        let mm = info.size().unwrap_or((0, 0));
+        let has_edid = !identity.is_fallback_for(&name);
+        if let Some(reason) = phantom_reason(has_edid, false, false, info.interface(), mm) {
+            tracing::info!(
+                connector = %name,
+                reason,
+                "udev: port reports connected but no monitor; leaving it dark"
+            );
+            state.displays.phantom.insert(name, reason.to_string());
+            continue;
+        }
         let modes = info
             .modes()
             .iter()
@@ -2171,6 +2185,51 @@ fn device_changed(state: &mut TheCore, device_id: u64) {
     state.queue_redraw();
 }
 
+/// Why a connector the kernel reports as connected should be treated as an EMPTY
+/// port, or `None` when a monitor is really there.
+///
+/// - An EDID settles it: a monitor answered.
+/// - A port that HAD an EDID and lost it while staying "connected" is a dock,
+///   hub or KVM keeping the link up after the monitor left. Any connector type.
+/// - A port already judged empty stays empty until an EDID shows up, so the
+///   verdict cannot flip between two hotplug events that see the same nothing.
+/// - A DisplayPort link with no EDID and no physical size, seen for the first
+///   time, is the same dock at boot. Only DisplayPort: virtual machines present
+///   EDID-less `Virtual-N` outputs that are entirely real, and an ancient VGA
+///   monitor with no EDID is at least the size it reports. eDP is a laptop
+///   panel, which is never an empty port.
+fn phantom_reason(
+    has_edid: bool,
+    had_edid: bool,
+    already_phantom: bool,
+    interface: connector::Interface,
+    mm: (u32, u32),
+) -> Option<&'static str> {
+    if has_edid {
+        return None;
+    }
+    if had_edid {
+        return Some("the EDID went away while the link stayed connected");
+    }
+    if already_phantom {
+        return Some("still no EDID");
+    }
+    if interface == connector::Interface::DisplayPort && mm == (0, 0) {
+        return Some("DisplayPort link with no EDID and no physical size");
+    }
+    None
+}
+
+/// The biggest of `geos` by area — where windows from an unplugged screen go.
+/// "Next biggest" is what a person expects when a monitor disappears: the
+/// console that filled a vertical screen fits best where there is the most room,
+/// not on whichever output the space happens to list first.
+fn largest_output_geometry(
+    geos: impl Iterator<Item = smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
+) -> Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>> {
+    geos.max_by_key(|g| i64::from(g.size.w) * i64::from(g.size.h))
+}
+
 /// Move every window whose bbox center sits inside `dead_geo` to the same relative
 /// spot within `target_geo` — the disconnect/failed-rebuild path, where those windows
 /// would otherwise sit outside every remaining output, inaccessible.
@@ -2196,6 +2255,31 @@ fn rehome_stranded(
         let loc = space.element_location(&window).unwrap_or_default();
         let new_loc = loc - dead_geo.loc + target_geo.loc;
         space.map_element(window, new_loc, false);
+    }
+}
+
+/// The same shift for windows that are NOT mapped right now: every inactive
+/// workspace keeps its windows in `stashed` with the position they will be put
+/// back at. Left alone, those positions still pointed into the dead screen, and
+/// switching to such a workspace after an unplug brought its windows back where
+/// nothing is displayed.
+fn rehome_stashed(
+    workspaces: &mut [crate::layout::Workspace],
+    dead_geo: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+    target_geo: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+) {
+    for ws in workspaces {
+        for (window, loc) in &mut ws.stashed {
+            let b = window.bbox();
+            let center = *loc
+                + smithay::utils::Point::<i32, smithay::utils::Logical>::from((
+                    b.size.w / 2,
+                    b.size.h / 2,
+                ));
+            if dead_geo.contains(center) {
+                *loc = *loc - dead_geo.loc + target_geo.loc;
+            }
+        }
     }
 }
 
@@ -2464,11 +2548,49 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
         let Ok(info) = backend.drm.get_connector(*h, false) else {
             continue;
         };
+        let name = connector_name(&info);
         if info.state() != connector::State::Connected {
+            state.displays.phantom.remove(&name);
             continue;
         }
-        let name = connector_name(&info);
         let identity = read_identity(&backend.drm, *h, &name);
+        // "Connected" is the kernel's word for the link, not for a monitor. A dock,
+        // hub or KVM keeps the DisplayPort link up with nothing behind it: the
+        // connector stays connected, the EDID goes away, the physical size reads
+        // 0x0. Before this check that rebuilt the port as a screen nobody could
+        // see, and the windows on it stayed there (user report: "windows get
+        // stuck on a screen that doesn't exist"). Treat it as unplugged.
+        let has_edid = !identity.is_fallback_for(&name);
+        let had_edid = state
+            .displays
+            .connected
+            .get(&name)
+            .is_some_and(|known| !known.is_fallback_for(&name));
+        let mm = info.size().unwrap_or((0, 0));
+        match phantom_reason(
+            has_edid,
+            had_edid,
+            state.displays.phantom.contains_key(&name),
+            info.interface(),
+            mm,
+        ) {
+            Some(reason) => {
+                if !state.displays.phantom.contains_key(&name) {
+                    tracing::info!(
+                        connector = %name,
+                        reason,
+                        "udev: port reports connected but no monitor; treating it as unplugged"
+                    );
+                }
+                state.displays.phantom.insert(name, reason.to_string());
+                continue;
+            }
+            None => {
+                if state.displays.phantom.remove(&name).is_some() {
+                    tracing::info!(connector = %name, "udev: monitor is back behind the port");
+                }
+            }
+        }
         let modes = info
             .modes()
             .iter()
@@ -2606,13 +2728,16 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
             // stay put.)
             if !is_mode_rebuild {
                 let dead_geo = state.space.output_geometry(&surface.output);
-                let target_geo = state
-                    .space
-                    .outputs()
-                    .filter(|o| !dead_names.contains(&o.name()))
-                    .find_map(|o| state.space.output_geometry(o));
+                let target_geo = largest_output_geometry(
+                    state
+                        .space
+                        .outputs()
+                        .filter(|o| !dead_names.contains(&o.name()))
+                        .filter_map(|o| state.space.output_geometry(o)),
+                );
                 if let (Some(dead_geo), Some(target_geo)) = (dead_geo, target_geo) {
                     rehome_stranded(&mut state.space, dead_geo, target_geo);
+                    rehome_stashed(&mut state.workspaces, dead_geo, target_geo);
                 }
             }
             state.space.unmap_output(&surface.output);
@@ -2685,10 +2810,12 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
         .map(|(_, geo)| *geo)
         .collect();
     if !failed.is_empty() {
-        let target_geo = state
-            .space
-            .outputs()
-            .find_map(|o| state.space.output_geometry(o));
+        let target_geo = largest_output_geometry(
+            state
+                .space
+                .outputs()
+                .filter_map(|o| state.space.output_geometry(o)),
+        );
         if let Some(target_geo) = target_geo {
             for dead_geo in failed {
                 tracing::warn!(
@@ -2809,7 +2936,63 @@ fn state_unmap(space: &mut smithay::desktop::Space<smithay::desktop::Window>, ou
 mod tests {
     use super::rightmost_output_edge;
     use super::SCANOUT_RETRY_BACKOFF;
+    use super::{largest_output_geometry, phantom_reason};
+    use smithay::reexports::drm::control::connector::Interface;
+    use smithay::utils::Rectangle;
     use std::time::Duration;
+
+    const DP: Interface = Interface::DisplayPort;
+    const HDMI: Interface = Interface::HDMIA;
+    const NONE: (u32, u32) = (0, 0);
+    const LG: (u32, u32) = (600, 340);
+
+    #[test]
+    fn a_monitor_with_an_edid_is_never_a_phantom() {
+        for iface in [DP, HDMI, Interface::Virtual] {
+            assert_eq!(phantom_reason(true, true, true, iface, NONE), None);
+            assert_eq!(phantom_reason(true, false, false, iface, LG), None);
+        }
+    }
+
+    /// The user's dock: DP-3 carried an LG with an EDID, then the same connector
+    /// came back "connected" with no EDID and 0x0 mm ninety milliseconds later.
+    #[test]
+    fn losing_the_edid_on_a_connected_link_is_an_unplug() {
+        assert!(phantom_reason(false, true, false, DP, NONE).is_some());
+        // Any connector type: an HDMI KVM does the same thing.
+        assert!(phantom_reason(false, true, false, HDMI, NONE).is_some());
+    }
+
+    #[test]
+    fn a_phantom_stays_a_phantom_until_an_edid_appears() {
+        // Second hotplug event, port still empty: `connected` no longer knows the
+        // old identity, so only the remembered verdict keeps the port dark.
+        assert!(phantom_reason(false, false, true, HDMI, NONE).is_some());
+        assert_eq!(phantom_reason(true, false, true, HDMI, NONE), None);
+    }
+
+    #[test]
+    fn an_edidless_displayport_link_of_no_size_is_empty_at_boot_too() {
+        assert!(phantom_reason(false, false, false, DP, NONE).is_some());
+        // A size means something answered; a laptop panel is never an empty port;
+        // and a VM's virtual output has no EDID by design.
+        assert_eq!(phantom_reason(false, false, false, DP, LG), None);
+        let edp = Interface::EmbeddedDisplayPort;
+        assert_eq!(phantom_reason(false, false, false, edp, NONE), None);
+        let vm = Interface::Virtual;
+        assert_eq!(phantom_reason(false, false, false, vm, NONE), None);
+        assert_eq!(phantom_reason(false, false, false, HDMI, NONE), None);
+    }
+
+    #[test]
+    fn stranded_windows_go_to_the_biggest_remaining_screen() {
+        let small = Rectangle::new((0, 800).into(), (1080, 1920).into());
+        let big = Rectangle::new((1080, 1080).into(), (2560, 1440).into());
+        let mid = Rectangle::new((1380, 0).into(), (1920, 1080).into());
+        let all = [small, big, mid].into_iter();
+        assert_eq!(largest_output_geometry(all), Some(big));
+        assert_eq!(largest_output_geometry(std::iter::empty()), None);
+    }
 
     #[test]
     fn output_layout_starts_after_the_rightmost_edge() {

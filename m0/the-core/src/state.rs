@@ -1833,6 +1833,30 @@ impl TheCore {
         // seen would keep a layout (and its per-window state) alive for the session.
         let live: std::collections::HashSet<String> =
             self.space.outputs().map(|o| o.name()).collect();
+        // A window the dead screen's layout still tracks has already been moved onto
+        // a surviving screen (udev rehomes by geometry before the output goes). Hand
+        // it to THAT screen's layout while the old tree still knows it was tiled or
+        // floating: pruning first would leave it tracked by nothing, and a window no
+        // layout owns is exactly what ends up the wrong size in the wrong corner.
+        let idx = self.active_workspace;
+        let orphans: Vec<(Window, String)> = self
+            .space
+            .elements()
+            .filter_map(|w| {
+                let id = crate::layout::window_state(w).map(|s| s.id)?;
+                let tracked_by_dead = self.workspaces[idx]
+                    .layouts
+                    .iter()
+                    .any(|(name, l)| !live.contains(name) && l.tracks(id));
+                if !tracked_by_dead {
+                    return None;
+                }
+                Some((w.clone(), self.output_under_window(w)?))
+            })
+            .collect();
+        for (window, output) in orphans {
+            self.hand_window_to_output(&window, &output);
+        }
         for ws in &mut self.workspaces {
             ws.retain_outputs(&live);
         }
