@@ -301,10 +301,20 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
                     // Re-resolve at click time: the extension may have hot-reloaded or
                     // been torn down while the menu sat open — the captured activate
                     // would run a RETIRED instance against its disposed ctx and leak
-                    // every resource it acquires. Same-label same-position → current
-                    // instance's entry; anything else → the click quietly does nothing.
+                    // every resource it acquires.
+                    //
+                    // Matched on the entry's own id when it has one, because a label is
+                    // not an identity. Every app's entry in the taskbar is called "Pin
+                    // to Dock", so if the icons re-rendered while the menu sat open —
+                    // a window opening is enough — position i at the same coordinates
+                    // could be a DIFFERENT app whose entry passes a label check, and
+                    // the click pinned an app the user never picked.
                     const fresh = host.contextMenuFor(hit.uuid, lx, ly)[i];
-                    if (!fresh || fresh.label !== item.label) return;
+                    if (!fresh) return;
+                    const sameEntry = item.id || fresh.id
+                        ? fresh.id === item.id
+                        : fresh.label === item.label;
+                    if (!sameEntry) return;
                     try {
                         fresh.activate();
                     } catch (err) {

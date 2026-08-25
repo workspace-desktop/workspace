@@ -300,24 +300,27 @@ export function enable(ctx) {
 
     // --- pin support (shared pins.json in the pinned dock's dataDir) -----------------
 
-    const unpinApp = (appId) => {
-        let pins = [];
+    /// Write the pin list without a window where the file is half-written. The dock
+    /// reads this file on every change, and GLib.file_set_contents writes in place: a
+    /// crash or a full disk mid-write leaves truncated JSON, which the dock reads as
+    /// "no pins" and shows an empty dock.
+    ///
+    /// This does NOT make the file safe against two writers. The dock keeps its own
+    /// in-memory list and writes it whole, so a reorder there can still land on top of
+    /// a pin added here. Fixing that properly needs one owner for the file rather than
+    /// two extensions editing it in parallel.
+    const writePins = (list) => {
+        const tmp = `${pinsPath}.tmp-${Date.now()}`;
         try {
-            const [ok, bytes] = GLib.file_get_contents(pinsPath);
-            if (ok) pins = JSON.parse(new TextDecoder().decode(bytes));
-        } catch (e) {
-            return; // nothing to unpin
-        }
-        if (!Array.isArray(pins)) return;
-        const key = idKey(appId);
-        const next = pins.filter((p) => !(p && p.kind === 'app' && idKey(p.app) === key));
-        if (next.length === pins.length) return;
-        try {
-            GLib.file_set_contents(pinsPath, `${JSON.stringify(next, null, 2)}\n`);
+            GLib.mkdir_with_parents(pinsDir, 0o755);
+            if (!GLib.file_set_contents(tmp, `${JSON.stringify(list, null, 2)}\n`)) return;
+            if (GLib.rename(tmp, pinsPath) !== 0) GLib.unlink(tmp);
         } catch (e) {
             ctx.logError(e, 'taskbar: could not write pins.json');
+            try { GLib.unlink(tmp); } catch (e2) { /* nothing to clean up */ }
         }
     };
+
 
     const pinApp = (appId) => {
         let pins = [];
@@ -330,12 +333,7 @@ export function enable(ctx) {
         if (!Array.isArray(pins)) pins = [];
         if (pins.some((p) => p && p.kind === 'app' && p.app === appId)) return;
         pins.push({ kind: 'app', app: appId });
-        try {
-            GLib.mkdir_with_parents(pinsDir, 0o755);
-            GLib.file_set_contents(pinsPath, `${JSON.stringify(pins, null, 2)}\n`);
-        } catch (e) {
-            ctx.logError(e, 'taskbar: could not write pins.json');
-        }
+        writePins(pins);
     };
 
     // Which window icon sits at the click (extension-local coords from the bar's
@@ -426,10 +424,19 @@ export function enable(ctx) {
                     });
                 }
                 if (dockActive()) {
-                    const pinned = pinnedIds.has(idKey(w.app_id));
-                    entries.push(pinned
-                        ? { label: 'Unpin from Dock', activate: () => unpinApp(w.app_id) }
-                        : { label: 'Pin to Dock', activate: () => pinApp(w.app_id) });
+                    // PIN only. With the dock up, render() leaves pinned apps out of the
+                    // taskbar entirely — the dock's own pin carries them — so no icon
+                    // here can belong to a pinned app and an "Unpin" branch was
+                    // unreachable. Unpinning lives where the pin is visible: right-click
+                    // the item in the dock, which offers "Unpin <name>".
+                    //
+                    // The id is what lets the menu survive a re-render while it is open;
+                    // the label is the same string for every app (see inbar.js).
+                    entries.push({
+                        id: `pin:${idKey(w.app_id)}`,
+                        label: 'Pin to Dock',
+                        activate: () => pinApp(w.app_id),
+                    });
                 }
                 // App Info: the software center's detail page (works for Flatpaks
                 // and repo apps alike). Only offered when a store exists to open it.
