@@ -301,10 +301,20 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
                     // Re-resolve at click time: the extension may have hot-reloaded or
                     // been torn down while the menu sat open — the captured activate
                     // would run a RETIRED instance against its disposed ctx and leak
-                    // every resource it acquires. Same-label same-position → current
-                    // instance's entry; anything else → the click quietly does nothing.
+                    // every resource it acquires.
+                    //
+                    // Matched on the entry's own id when it has one, because a label is
+                    // not an identity. Every app's entry in the taskbar is called "Pin
+                    // to Dock", so if the icons re-rendered while the menu sat open —
+                    // a window opening is enough — position i at the same coordinates
+                    // could be a DIFFERENT app whose entry passes a label check, and
+                    // the click pinned an app the user never picked.
                     const fresh = host.contextMenuFor(hit.uuid, lx, ly)[i];
-                    if (!fresh || fresh.label !== item.label) return;
+                    if (!fresh) return;
+                    const sameEntry = item.id || fresh.id
+                        ? fresh.id === item.id
+                        : fresh.label === item.label;
+                    if (!sameEntry) return;
                     try {
                         fresh.activate();
                     } catch (err) {
@@ -313,7 +323,8 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
                 });
                 box.append(b);
             });
-            box.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL }));
+            // No trailing separator here: appendSystemEntries and the edit
+            // chrome each bring their own, and an app-only menu ends clean.
         }
 
         // Placement chrome (slot / nudge / add / remove) is EDIT-MODE ONLY: the
@@ -321,9 +332,16 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         // (user feedback — the full editing surface on every right-click felt
         // bloated).
         if (!inEditMode()) {
-            appendSystemEntries(box, close);
+            // System entries only where the extension contributed nothing of its
+            // own: an app icon's menu is an APP menu — global launchers on it
+            // read as clutter (user report). The bar-background menu still
+            // carries them everywhere.
+            if (!custom.length) appendSystemEntries(box, close);
             return true;
         }
+        // Edit mode: placement chrome below — keep the visual break from the
+        // extension's own entries.
+        if (custom.length) box.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL }));
         box.append(
             makeChoiceRow([['Start', 'start'], ['Center', 'center'], ['End', 'end']], e.currentSlot, (slot) => {
                 const cat = host.listExtensions();

@@ -302,6 +302,28 @@ export function enable(ctx) {
 
     // --- pin support (shared pins.json in the pinned dock's dataDir) -----------------
 
+    /// Write the pin list without a window where the file is half-written. The dock
+    /// reads this file on every change, and GLib.file_set_contents writes in place: a
+    /// crash or a full disk mid-write leaves truncated JSON, which the dock reads as
+    /// "no pins" and shows an empty dock.
+    ///
+    /// This does NOT make the file safe against two writers. The dock keeps its own
+    /// in-memory list and writes it whole, so a reorder there can still land on top of
+    /// a pin added here. Fixing that properly needs one owner for the file rather than
+    /// two extensions editing it in parallel.
+    const writePins = (list) => {
+        const tmp = `${pinsPath}.tmp-${Date.now()}`;
+        try {
+            GLib.mkdir_with_parents(pinsDir, 0o755);
+            if (!GLib.file_set_contents(tmp, `${JSON.stringify(list, null, 2)}\n`)) return;
+            if (GLib.rename(tmp, pinsPath) !== 0) GLib.unlink(tmp);
+        } catch (e) {
+            ctx.logError(e, 'taskbar: could not write pins.json');
+            try { GLib.unlink(tmp); } catch (e2) { /* nothing to clean up */ }
+        }
+    };
+
+
     // How to relaunch an app that has NO .desktop entry, resolved from the running
     // process: an AppImage exports APPIMAGE=<the .AppImage path> (its /proc exe
     // points into a temporary mount that will not exist next time), otherwise the
@@ -343,12 +365,7 @@ export function enable(ctx) {
         // Only for apps the desktop database can't launch on its own.
         if (exec && !Gio.DesktopAppInfo.new(`${appId}.desktop`)) entry.exec = exec;
         pins.push(entry);
-        try {
-            GLib.mkdir_with_parents(pinsDir, 0o755);
-            GLib.file_set_contents(pinsPath, `${JSON.stringify(pins, null, 2)}\n`);
-        } catch (e) {
-            ctx.logError(e, 'taskbar: could not write pins.json');
-        }
+        writePins(pins);
     };
 
     // Which window icon sits at the click (extension-local coords from the bar's
@@ -421,12 +438,22 @@ export function enable(ctx) {
         contextMenu: (x, y) => {
             const w = windowAt(typeof x === 'number' ? x : -1, typeof y === 'number' ? y : -1);
             if (!w) return [directionEntry(), groupEntry(), ...indicatorEntries()];
+            // ICON menus are APP menus only (GNOME dash shape): New Window, pin
+            // toggle, details, quit. The taskbar's own knobs live on the
+            // empty-area menu above — mixing them here buried "keep in dock"
+            // in a wall of settings (user report).
             const entries = [];
             if (w.app_id && ctx.extensionEnabled && ctx.extensionEnabled(PINS_UUID)) {
                 // Human name over raw reverse-DNS app_id where a .desktop provides one.
                 const info = Gio.DesktopAppInfo.new(`${w.app_id}.desktop`);
                 const name = (info && info.get_display_name()) || w.app_id;
                 entries.push({
+                    // The id is what survives a re-render while this menu is open. The
+                    // label alone nearly does — "Pin Firefox" names its app — but only
+                    // where a .desktop supplies a display name; without one it falls back
+                    // to the app_id, and two windows of the same unnamed app produce the
+                    // same string. The id is the app, always (see inbar.js).
+                    id: `pin:${idKey(w.app_id)}`,
                     label: `Pin ${name}`,
                     activate: () => pinApp(w.app_id, execForPid(w.pid ?? (w.wins && w.wins[0] && w.wins[0].pid))),
                 });
@@ -476,9 +503,6 @@ export function enable(ctx) {
                     }
                 },
             });
-            entries.push(directionEntry());
-            entries.push(groupEntry());
-            entries.push(...indicatorEntries());
             return entries;
         },
     };

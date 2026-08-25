@@ -817,7 +817,14 @@ export class ExtensionHost {
                 .filter(
                     (it) => it && typeof it.label === 'string' && typeof it.activate === 'function'
                 )
-                .map((it) => ({ label: it.label, activate: it.activate.bind(it) }));
+                .map((it) => ({
+                    label: it.label,
+                    // Optional stable identity, for callers that re-resolve an entry
+                    // later. A label is not an identity: every app's entry is called
+                    // "Pin to Dock".
+                    id: typeof it.id === 'string' ? it.id : null,
+                    activate: it.activate.bind(it),
+                }));
         } catch (err) {
             logError(err, `[bar/ext ${uuid}] contextMenu() threw`);
             return [];
