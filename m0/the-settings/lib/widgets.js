@@ -40,7 +40,7 @@ export const MUTATE_TIMEOUT_MS = 30_000;
 // Anything shorter than this would kill a legitimate password entry mid-typing.
 export const PRIVILEGED_TIMEOUT_MS = 180_000;
 
-export const runCmd = (argv, { timeoutMs = 0 } = {}) => new Promise((resolve) => {
+export const runCmd = (argv, { timeoutMs = 0, env = null } = {}) => new Promise((resolve) => {
     let done = false;
     let timer = 0;
     const finish = (result) => {
@@ -56,6 +56,9 @@ export const runCmd = (argv, { timeoutMs = 0 } = {}) => new Promise((resolve) =>
         });
         launcher.setenv('LC_ALL', 'C', true);
         launcher.setenv('LANGUAGE', 'C', true); // GNU gettext consults this FIRST
+        // Per-call environment, for tools whose input is an env var rather than
+        // an argument (the-resolver reads $THESHELL_RESOLVER_CONFIG).
+        for (const [key, value] of Object.entries(env || {})) launcher.setenv(key, value, true);
         const proc = launcher.spawnv(argv);
         if (timeoutMs > 0) {
             timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, timeoutMs, () => {
@@ -80,6 +83,54 @@ export const runCmd = (argv, { timeoutMs = 0 } = {}) => new Promise((resolve) =>
         finish({ ok: false, stdout: '', stderr: `${e.message}` });
     }
 });
+
+// `runCmd` with a body written to the child's stdin.
+//
+// Separate from runCmd because it needs STDIN_PIPE, and because the only caller
+// is handing a privileged helper a config: passing it through the pipe rather
+// than a temp file means the bytes never exist anywhere another local process
+// could read or swap them between our write and the helper's read.
+export const runCmdWithInput = (argv, input, { timeoutMs = 0, env = null } = {}) =>
+    new Promise((resolve) => {
+        let done = false;
+        let timer = 0;
+        const finish = (result) => {
+            if (done) return;
+            done = true;
+            if (timer) GLib.source_remove(timer);
+            timer = 0;
+            resolve(result);
+        };
+        try {
+            const launcher = new Gio.SubprocessLauncher({
+                flags: Gio.SubprocessFlags.STDIN_PIPE
+                    | Gio.SubprocessFlags.STDOUT_PIPE
+                    | Gio.SubprocessFlags.STDERR_PIPE,
+            });
+            launcher.setenv('LC_ALL', 'C', true);
+            launcher.setenv('LANGUAGE', 'C', true);
+            for (const [key, value] of Object.entries(env || {})) launcher.setenv(key, value, true);
+            const proc = launcher.spawnv(argv);
+            if (timeoutMs > 0) {
+                timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, timeoutMs, () => {
+                    timer = 0;
+                    try { proc.force_exit(); } catch (e) { /* already gone */ }
+                    finish({ ok: false, stdout: '', stderr: 'timed out', timedOut: true });
+                    return GLib.SOURCE_REMOVE;
+                });
+            }
+            proc.communicate_utf8_async(input, null, (p, res) => {
+                try {
+                    const [, stdout, stderr] = p.communicate_utf8_finish(res);
+                    finish({ ok: p.get_successful(), stdout: stdout || '', stderr: stderr || '' });
+                } catch (e) {
+                    finish({ ok: false, stdout: '', stderr: `${e.message}` });
+                }
+            });
+        } catch (e) {
+            finish({ ok: false, stdout: '', stderr: `${e.message}` });
+        }
+    });
 
 // --- page scaffolding -------------------------------------------------------------------
 

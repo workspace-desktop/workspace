@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Workspace</vendor>
+  <vendor_url>https://github.com/SilasVogt/Workspace</vendor_url>
+
+  <action id="org.theshell.resolver.manage">
+    <description>Manage the Workspace DNS resolver</description>
+    <message>Authentication is required to change how this computer resolves domain names</message>
+    <!--
+      auth_admin_keep, not `yes`: changing where every DNS query goes is a
+      security-relevant decision for the whole machine, so it is worth a
+      password even from an active local session. `_keep` means adjusting a few
+      settings in one sitting doesn't re-prompt each time.
+
+      Deliberately NOT allow_active=yes. A desktop user can already be
+      persuaded to click a toggle; the prompt is what makes redirecting the
+      machine's name resolution a decision rather than an accident.
+    -->
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/workspace/the-resolver-ctl</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+</policyconfig>
