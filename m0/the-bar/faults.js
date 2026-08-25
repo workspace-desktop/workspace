@@ -186,9 +186,13 @@ export class FaultLedger {
                     if (fromV1) {
                         for (const uuid of Object.keys(ext)) {
                             const r = ext[uuid];
-                            if (r.quarantined && r.hard < QUARANTINE_HARD) {
+                            // Every v1 soft strike was measured with the wrong ruler, not
+                            // only the ones that tripped: eleven of them left behind would
+                            // make the first genuinely slow v2 callback a quarantine.
+                            const lifted = r.quarantined && r.hard < QUARANTINE_HARD;
+                            r.soft = 0;
+                            if (lifted) {
                                 r.quarantined = false;
-                                r.soft = 0;
                                 r.last = 0;
                                 log(`[bar/faults] lifting the quarantine of ${uuid}: it was `
                                     + `tripped by slow-callback strikes counted on the wall `

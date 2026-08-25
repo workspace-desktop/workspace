@@ -51,15 +51,13 @@ export function resolveHomes(bars, monitors, primary, choices = new Map()) {
     for (const bar of bars) {
         const want = bar.output || 'primary';
         if (want === 'all') {
-            // One per NAMED monitor, plus one default instance if there are none or
-            // if Gdk left any monitor unnamed (connector names are nullable): the
-            // compositor puts that one on its primary, so the bar is never simply
-            // absent (review).
+            // One per monitor (the caller gives every monitor an identity, opaque
+            // ones for the unnamed — see bar.js liveMonitors), plus one default
+            // instance if there are none at all: the compositor puts that on its
+            // primary, so the bar is never simply absent (review).
             const named = monitors.filter((m) => m.connector);
             for (const m of named) natives.push({ bar, connector: m.connector, orphanOf: null });
-            if (named.length < monitors.length || monitors.length === 0) {
-                natives.push({ bar, connector: null, orphanOf: null });
-            }
+            if (named.length === 0) natives.push({ bar, connector: null, orphanOf: null });
         } else if (want === 'primary') {
             const connector = primary && present.has(primary) ? primary : null;
             natives.push({ bar, connector, orphanOf: null });

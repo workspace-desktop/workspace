@@ -34,9 +34,12 @@ const dash = { id: 'garden-dash', output: 'primary' };
     // no monitors at all: one instance, compositor default
     assert.deepEqual(resolveHomes([{ id: 'b', output: 'all' }], [], null),
         [{ bar: { id: 'b', output: 'all' }, connector: null, orphanOf: null }]);
-    // an unnamed monitor still gets a bar (the default instance), never none
-    const anon = resolveHomes([{ id: 'b', output: 'all' }], [DP1, { connector: null, width: 1, height: 1 }], null);
-    assert.deepEqual(anon.map((h) => h.connector), ['DP-1', null]);
+    // monitors Gdk left unnamed arrive with opaque ids from the caller, one bar each
+    const anon = resolveHomes([{ id: 'b', output: 'all' }], [DP1, { connector: 'anon:1', width: 1, height: 1 }], null);
+    assert.deepEqual(anon.map((h) => h.connector), ['DP-1', 'anon:1']);
+    // a monitor with NO identity at all (caller bug) still yields the default bar
+    assert.deepEqual(resolveHomes([{ id: 'b', output: 'all' }], [{ connector: null, width: 1, height: 1 }], null)
+        .map((h) => h.connector), [null]);
 }
 {
     // pinned to a present port

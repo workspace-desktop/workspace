@@ -205,9 +205,19 @@ app.connect('activate', () => {
         }
         orphanLanding.clear();
         for (const h of homes) if (h.orphanOf && h.connector) orphanLanding.set(h.orphanOf, h.connector);
-        askAboutOrphans(orphanedScreens(homes), liveMonitors().map((m) => m.connector));
+        // Screens some enabled bar is still pinned to but that are not here: the
+        // set an orphan can exist for, BEFORE the user's answer filters any out.
+        const live = liveMonitors().map((m) => m.connector);
+        const pinnedAway = new Set(want
+            .map((b) => b.output || 'primary')
+            .filter((o) => o !== 'primary' && o !== 'all' && !live.includes(o)));
+        askAboutOrphans(orphanedScreens(homes), (conn) => !live.includes(conn) && pinnedAway.has(conn));
     }
-    /** The Gdk monitors as homes.js wants them: connector + logical size. */
+    /** The Gdk monitors as homes.js wants them: an identity + logical size. Gdk may
+     *  leave a connector name null; such a monitor gets an opaque per-position id
+     *  (`anon:<index>`) so it still counts as a screen of its own — for `output: all`
+     *  and as a possible landing for orphans — rather than collapsing into one
+     *  nameless default (review). `monitorByConnector` resolves it back. */
     function liveMonitors() {
         const out = [];
         const mons = Gdk.Display.get_default()?.get_monitors?.();
@@ -215,7 +225,8 @@ app.connect('activate', () => {
         for (let i = 0; i < mons.get_n_items(); i++) {
             const m = mons.get_item(i);
             const g = m.get_geometry();
-            out.push({ connector: m.get_connector?.() ?? null, width: g.width, height: g.height });
+            const c = m.get_connector?.() || `anon:${i}`;
+            out.push({ connector: c, width: g.width, height: g.height });
         }
         return out;
     }
@@ -226,14 +237,16 @@ app.connect('activate', () => {
     // is still gone, ask which set to keep. No answer means both stay. The answer
     // lasts until the screen returns, when every screen gets its own bars back.
     const ORPHAN_GRACE_MS = 20 * 1000;
-    function askAboutOrphans(orphaned, live) {
-        // Screens that came BACK — judged by the live monitor set, not by the homes:
-        // after "keep this screen's bars" the orphans are filtered out of the homes
-        // while the screen is still gone, and that must not read as a return
-        // (review). Forget the timer, the answer, and close the notice, which is
-        // sticky and would otherwise keep claiming a connected screen is unplugged.
+    function askAboutOrphans(orphaned, stillOrphanable) {
+        // State ends when the screen came BACK, or when no enabled bar is pinned to
+        // it any more (deleted, disabled, re-homed while it was unplugged) — judged
+        // by the live monitor set and the config, not by the homes: after "keep this
+        // screen's bars" the orphans are filtered out of the homes while the screen
+        // is still gone, and that must not read as a return (review). Forget the
+        // timer and the answer, and close the notice, which is sticky and would
+        // otherwise keep claiming a screen is unplugged.
         for (const conn of new Set([...orphanGrace.keys(), ...orphanChoices.keys(), ...orphanNotice.keys()])) {
-            if (!live.includes(conn)) continue;
+            if (stillOrphanable(conn)) continue;
             const t = orphanGrace.get(conn);
             if (t) GLib.source_remove(t);
             const nid = orphanNotice.get(conn);
@@ -397,6 +410,12 @@ function monitorByConnector(connector) {
     if (!connector) return null;
     const mons = Gdk.Display.get_default()?.get_monitors?.();
     if (!mons) return null;
+    // `anon:<i>` is liveMonitors' name for a monitor Gdk left unnamed.
+    const anon = /^anon:(\d+)$/.exec(connector);
+    if (anon) {
+        const i = Number(anon[1]);
+        return i < mons.get_n_items() ? mons.get_item(i) : null;
+    }
     for (let i = 0; i < mons.get_n_items(); i++) {
         const m = mons.get_item(i);
         if (m.get_connector?.() === connector) return m;
