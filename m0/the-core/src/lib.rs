@@ -148,6 +148,14 @@ pub fn run() -> Result<bool, Box<dyn std::error::Error>> {
                 );
                 if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
                     tracing::error!("too many consecutive dispatch errors; ending session");
+                    // Recorded as FATAL, not just broken out of. Falling through to the
+                    // bottom of this function returns Ok(false), which the session
+                    // contract reads as "the user logged out" — so a compositor that had
+                    // stopped being able to dispatch at all would end the session quietly
+                    // instead of being restarted, which is the one case where a restart
+                    // is certainly the right answer.
+                    data.state
+                        .fail_fatally(format!("{consecutive_errors} consecutive dispatch errors"));
                     break;
                 }
             }

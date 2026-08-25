@@ -618,7 +618,13 @@ impl TheCore {
                             // overlay owns all pointer input, so no drags arm here.
                             let btn_origin = out_geo.map(|g| g.loc).unwrap_or_default();
                             if let Some(w) =
-                                crate::overview::close_button_at(self, size, btn_origin, loc)
+                                crate::overview::close_button_at(
+                                    self,
+                                    size,
+                                    btn_origin,
+                                    loc,
+                                    self.overview_t(),
+                                )
                             {
                                 // Close button beats everything under it: no drag
                                 // arms, the overview stays open, the window closes.

@@ -769,13 +769,18 @@ impl WlrLayerShellHandler for TheCore {
     // changes would sit half off-screen forever.
     fn new_popup(&mut self, _parent: WlrLayerSurface, popup: PopupSurface) {
         self.unconstrain_popup(&popup);
-        // TRACK it too: a layer popup only learns its parent here (the xdg
-        // new_popup above fires before the layer parent is set, so tracking
-        // there fails). Without a tracked popup, XdgShellHandler::grab can't
-        // build a popup grab — the pointer grab that dismisses a popover on a
-        // click outside it. That is why the quick-settings panel stayed open
-        // when clicking away from it (user report).
-        let _ = self.popups.track_popup(PopupKind::Xdg(popup));
+        // PROMOTE it, do not track it again. `XdgShellHandler::new_popup` already
+        // called track_popup for this surface; a layer popup has no parent yet at that
+        // point, so it went to Smithay's unmapped list rather than the tree. Tracking a
+        // second time here — now that the layer parent IS set — puts it in the tree
+        // while the unmapped entry survives, and the next commit promotes that one too,
+        // so `popups_for_surface` returns the popup twice and it renders twice.
+        //
+        // Committing promotes the entry that already exists, which is all that was ever
+        // wanted: a popup in the tree, so XdgShellHandler::grab can build the pointer
+        // grab that dismisses a popover on a click outside it. Without one the
+        // quick-settings panel stayed open when you clicked away (user report).
+        self.popups.commit(popup.wl_surface());
     }
 
     fn new_layer_surface(
