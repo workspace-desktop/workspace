@@ -281,6 +281,10 @@ app.connect('activate', () => {
                     ],
                     onAction: (key) => {
                         if (!['this', 'unplugged', 'both'].includes(key)) return;
+                        // A button on a notice that outlived its screen's absence (the
+                        // screen returned, or its bar was reconfigured, before the
+                        // notice could be taken down): not an answer to anything.
+                        if (!orphanNotice.has(conn)) return;
                         orphanNotice.delete(conn);
                         orphanChoices.set(conn, key);
                         log(`the-bar: ${conn} stays unplugged; keeping `
@@ -303,10 +307,16 @@ app.connect('activate', () => {
                     // 0 = no daemon answered. Same as no answer: both sets stay,
                     // and a session without a daemon is not asked on every rebuild.
                     if (id === 0) {
+                        if (orphanNotice.has(conn)) orphanChoices.set(conn, 'both');
                         orphanNotice.delete(conn);
-                        orphanChoices.set(conn, 'both');
                     } else if (orphanNotice.has(conn)) {
                         orphanNotice.set(conn, id);
+                    } else {
+                        // Cleanup ran while Notify was in flight (the screen came back,
+                        // or its bar was reconfigured): the id it could not close then
+                        // is closed now, so a sticky notice does not outlive its
+                        // reason (Greptile).
+                        closeNotification(id);
                     }
                 });
                 return GLib.SOURCE_REMOVE;
