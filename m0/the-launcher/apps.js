@@ -86,6 +86,13 @@ export function spawnOnCore(info, paths = []) {
     // scope so the app lives OUTSIDE the compositor's control-group and a
     // compositor crash+restart can't SIGKILL it (mirrors the-core's launch).
     const launchArgv = appSliceArgv(argv);
+    // One line per launch. The app's OWN output is detached to /dev/null (an inherited
+    // fd on the shared session.log is what let OBS write 5 GB into it), which means a
+    // launch that starts and immediately dies leaves no trace at all — today that cost
+    // real debugging time. This is the breadcrumb: bounded at one line per user action,
+    // and it records the resolved command, so "did it even try, and with what?" is
+    // answerable from session.log.
+    log(`spawnOnCore: ${info.get_id() || '?'} -> ${launchArgv.join(' ')}`);
     // Detach the app's stdio from ours (mirrors the-core's launch). Every shell
     // component writes to the session's single session.log, so an app that inherits
     // our stdout/stderr logs into it for its whole life — and under app.slice that
