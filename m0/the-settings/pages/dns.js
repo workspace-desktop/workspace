@@ -440,22 +440,30 @@ function build(ctx) {
                 byUuid.set(uuid, { uuid, name: entry?.name || uuid });
             }
         }
+        const failed = [];
         for (const c of byUuid.values()) {
             const entry = saved[c.uuid];
+            let res;
             if (entry?.props) {
-                await applyDnsProps(c.uuid, entry.props);
+                res = await applyDnsProps(c.uuid, entry.props);
             } else {
                 guessed.push(c.name);
-                await applyDnsProps(c.uuid, {
+                res = await applyDnsProps(c.uuid, {
                     'ipv4.dns': '', 'ipv4.ignore-auto-dns': 'no',
                     'ipv6.dns': '', 'ipv6.ignore-auto-dns': 'no',
                 });
             }
-            delete saved[c.uuid];
+            // The record is dropped only when the profile really went back. If
+            // NetworkManager refused or timed out, forgetting the original would leave
+            // the profile pointed at 127.0.0.60 with nothing listening AND no copy of
+            // what it used to say — the one state there is no way back from. Keeping it
+            // means the next attempt, or the next session, can still put it right.
+            if (res?.ok) delete saved[c.uuid];
+            else failed.push(c.name);
         }
         writeSaved(saved);
         await reactivate(connections);
-        return guessed;
+        return { guessed, failed };
     };
 
     const enableResolver = async () => {
@@ -495,8 +503,13 @@ function build(ctx) {
             const { failures, aborted } = await takeOverDns();
             if (destroyed) return;
             if (aborted) {
-                // Nothing was touched, so there is nothing to undo — say so plainly
-                // rather than running a restore that would have nothing to restore.
+                // No NetworkManager profile was touched, so there is nothing to restore
+                // — but the resolver service IS running by now, started a few lines up.
+                // Leaving it up would show as "active" in the UI while nothing points at
+                // it, and switching that off later would run a restore with no saved
+                // record and replace hand-configured DNS with automatic. Put it back.
+                await ctl('disable');
+                if (destroyed) return;
                 ctx.oops(`Not switching over: ${failures.join(' ')}`);
                 say('');
                 return;
@@ -513,7 +526,19 @@ function build(ctx) {
             if (destroyed) return;
             if (!check.ok) {
                 say('That did not work — putting your DNS back…');
-                await restoreDns();
+                const back = await restoreDns();
+                if (destroyed) return;
+                if (back.failed.length) {
+                    // Same rule as the disable path: a profile still pointing at the
+                    // resolver must not be stranded by stopping it. Leave it up.
+                    ctx.oops(
+                        'The resolver started but the machine could not resolve through '
+                        + `it, and DNS could not be handed back for ${back.failed.join(', ')}. `
+                        + 'The resolver is still running so those connections keep working; '
+                        + 'their previous settings are still saved.'
+                    );
+                    return;
+                }
                 await ctl('disable');
                 ctx.oops('The resolver started but the machine could not resolve through it, so your previous DNS settings were restored.');
             } else if (failures.length) {
@@ -531,10 +556,22 @@ function build(ctx) {
             say('Restoring your connection’s DNS…');
             // Order matters: hand DNS back BEFORE stopping the resolver, so
             // there is never a moment pointing at something that isn't running.
-            const guessed = await restoreDns();
+            const { guessed, failed } = await restoreDns();
             if (destroyed) return;
             if (guessed.length) {
                 ctx.oops(`No record of the previous DNS settings for ${guessed.join(', ')}, so ${guessed.length === 1 ? 'it was' : 'they were'} set back to automatic. Check them if you had servers configured by hand.`);
+            }
+            if (failed.length) {
+                // Those profiles still point at the resolver, so stopping it now would
+                // take their DNS away entirely. Better a working resolver nobody asked
+                // for than a machine that cannot resolve: leave it running and say so.
+                // Their originals are still recorded, so trying again can finish the job.
+                ctx.oops(
+                    `Could not hand DNS back for ${failed.join(', ')}, so the resolver is `
+                    + 'still running — turning it off now would leave those connections '
+                    + 'with no DNS at all. Their previous settings are still saved; try again.'
+                );
+                return;
             }
             const stopped = await ctl('disable');
             if (destroyed) return;
