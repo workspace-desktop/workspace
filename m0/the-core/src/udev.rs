@@ -175,10 +175,28 @@ pub struct DeviceBackend {
     /// `displays.connected`, so hotplug/removal can retire exactly its own
     /// entries from the global identity map.
     pub known_connectors: HashSet<String>,
-    /// Connector names on this GPU judged to be empty ports (see
-    /// `phantom_reason`). They are NOT in `known_connectors`, so GPU removal
-    /// needs its own list to retire their verdicts (review).
-    pub phantom_connectors: HashSet<String>,
+    /// Connector names on this GPU judged to be empty ports, with the reason
+    /// (see `phantom_reason`). This is the TRUTH for "already judged empty";
+    /// `DisplayState::phantom` is the union over every GPU, rebuilt by
+    /// [`refresh_phantom_map`] whenever a backend's set changes. Connector
+    /// names are per GPU — two cards can both have a DP-1 — so a name-keyed
+    /// global map can neither be cleared nor consulted per port (Greptile).
+    pub phantom_connectors: std::collections::HashMap<String, String>,
+}
+
+/// `DisplayState::phantom` = the union of every backend's verdicts. The
+/// informational map is derived, never edited in place, so one GPU's port
+/// returning or one GPU going away cannot touch another GPU's verdict.
+fn refresh_phantom_map(udev: Option<&UdevData>, displays: &mut crate::displays::DisplayState) {
+    displays.phantom.clear();
+    let Some(udev) = udev else {
+        return;
+    };
+    for backend in udev.backends.values() {
+        for (name, reason) in &backend.phantom_connectors {
+            displays.phantom.insert(name.clone(), reason.clone());
+        }
+    }
 }
 
 /// One scanout output: its DRM compositor, the smithay [`Output`] (mapped into the
@@ -512,6 +530,7 @@ fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu:
             phantom_connectors,
         },
     );
+    refresh_phantom_map(state.udev.as_ref(), &mut state.displays);
     tracing::info!(path = %path.display(), outputs = count, "udev: GPU opened + scanout ready");
 
     // A restored profile may reposition outputs that were built before this GPU
@@ -540,11 +559,12 @@ fn build_surfaces(
 ) -> (
     HashMap<crtc::Handle, SurfaceData>,
     HashSet<String>,
-    HashSet<String>,
+    std::collections::HashMap<String, String>,
 ) {
     let mut surfaces = HashMap::new();
     let mut known: HashSet<String> = HashSet::new();
-    let mut phantoms: HashSet<String> = HashSet::new();
+    let mut phantoms: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     let res = match drm.resource_handles() {
         Ok(r) => r,
         Err(e) => {
@@ -577,7 +597,6 @@ fn build_surfaces(
         };
         let name = connector_name(&info);
         if info.state() != connector::State::Connected {
-            state.displays.phantom.remove(&name);
             continue;
         }
         let (identity, read) = read_identity(drm, conn_handle, &name);
@@ -619,7 +638,6 @@ fn build_surfaces(
                 reason,
                 "udev: port looks empty, but it is all there is; using it anyway"
             );
-            state.displays.phantom.remove(&name);
             conns.push((conn_handle, name, identity, modes));
         } else {
             tracing::info!(
@@ -627,8 +645,7 @@ fn build_surfaces(
                 reason,
                 "udev: port reports connected but no monitor; leaving it dark"
             );
-            phantoms.insert(name.clone());
-            state.displays.phantom.insert(name, reason.to_string());
+            phantoms.insert(name, reason.to_string());
         }
     }
 
@@ -2698,7 +2715,6 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
         };
         let name = connector_name(&info);
         if info.state() != connector::State::Connected {
-            state.displays.phantom.remove(&name);
             continue;
         }
         let (mut identity, read) = read_identity(&backend.drm, *h, &name);
@@ -2721,7 +2737,7 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
         let verdict = phantom_reason(
             edid_evidence(read, had_edid),
             had_edid,
-            state.displays.phantom.contains_key(&name),
+            backend.phantom_connectors.contains_key(&name),
             info.interface(),
             mm,
         );
@@ -2741,7 +2757,7 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
         match verdict {
             Some(reason) => held_back.push((*h, name, identity, modes, reason)),
             None => {
-                if state.displays.phantom.remove(&name).is_some() {
+                if backend.phantom_connectors.contains_key(&name) {
                     tracing::info!(connector = %name, "udev: monitor is back behind the port");
                 }
                 current.push((*h, name, identity, modes));
@@ -2751,7 +2767,7 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
     // See `build_surfaces`: decided once, and never a blind session. The outputs
     // of OTHER GPUs count; this GPU's own are the ones being reconsidered.
     let light_all = current.is_empty() && outputs_elsewhere == 0;
-    let mut phantoms: HashSet<String> = HashSet::new();
+    let mut phantoms: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for (h, name, identity, modes, reason) in held_back {
         if light_all {
             // See `build_surfaces`: never let the heuristic black out the session.
@@ -2760,18 +2776,16 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
                 reason,
                 "udev: port looks empty, but it is all there is; using it anyway"
             );
-            state.displays.phantom.remove(&name);
             current.push((h, name, identity, modes));
         } else {
-            if !state.displays.phantom.contains_key(&name) {
+            if !backend.phantom_connectors.contains_key(&name) {
                 tracing::info!(
                     connector = %name,
                     reason,
                     "udev: port reports connected but no monitor; treating it as unplugged"
                 );
             }
-            phantoms.insert(name.clone());
-            state.displays.phantom.insert(name, reason.to_string());
+            phantoms.insert(name, reason.to_string());
         }
     }
     backend.phantom_connectors = phantoms;
@@ -3051,25 +3065,11 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
         }
         // Retire this GPU's connectors from the display-identity map (its
         // monitors are gone with it) and re-resolve for whatever remains.
-        // A verdict about a port on a GPU that is gone is a verdict about
-        // nothing; keeping it would also keep the port dark if the GPU came
-        // back with a real monitor behind that name (review).
-        for name in &backend.phantom_connectors {
-            // Connector names are per GPU: two cards can both have a "DP-1". The
-            // verdict map is keyed by name, so only retire it when no surviving
-            // GPU holds the same verdict for the same name (Greptile).
-            let held_elsewhere = udev
-                .backends
-                .values()
-                .any(|b| b.phantom_connectors.contains(name));
-            if !held_elsewhere {
-                state.displays.phantom.remove(name);
-            }
-        }
         for name in &backend.known_connectors {
             state.displays.connected.remove(name);
             state.displays.offline.remove(name);
         }
+        refresh_phantom_map(Some(&*udev), &mut state.displays);
         state.displays.resolve_from_profiles();
         if udev.primary_gpu == Some(node) {
             udev.primary_gpu = None;
@@ -3104,6 +3104,7 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     }
     // Surviving outputs may need repositioning (a re-matched profile for the
     // smaller set) and the desktop reflows over the reduced work area.
+    refresh_phantom_map(state.udev.as_ref(), &mut state.displays);
     sync_surfaces_to_desired(state);
     sync_mirror_positions(state);
     state.arrange_all();
