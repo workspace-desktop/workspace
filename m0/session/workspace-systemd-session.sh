@@ -213,14 +213,30 @@ unset _marker _setup
 #   - any crash → relaunch it. The session target, the wayland socket, and every
 #     app.slice scope stay alive across the relaunch, so apps and unsaved work
 #     survive the compositor going down.
+# Configuration snapshots, and the way back to one. Sourced rather than run so the
+# crash loop below can take and restore them directly.
+# shellcheck source=lib/snapshot.sh
+if [ -r "$HOME/.local/lib/workspace/snapshot.sh" ]; then
+    . "$HOME/.local/lib/workspace/snapshot.sh"
+fi
+
 crashes=0
+_snapped=0
 while true; do
     systemctl --user reset-failed workspace-compositor.service 2>/dev/null || true
     _started=$(date +%s)
     systemctl --user start --wait workspace-compositor.service || true
+    _ran=$(( $(date +%s) - _started ))
     # A compositor that ran a good while before dying isn't part of a crash
     # storm — reset the counter so crashes hours apart don't accumulate.
-    [ "$(( $(date +%s) - _started ))" -ge 30 ] && crashes=0
+    [ "$_ran" -ge 30 ] && crashes=0
+    # A session that stayed up for two minutes is a working configuration, and this is
+    # the only moment anything knows that. Snapshot it once per session: this is what
+    # the rollback below has to go back TO.
+    if [ "$_ran" -ge 120 ] && [ "$_snapped" = 0 ] && command -v snapshot_take >/dev/null 2>&1; then
+        _snapped=1
+        snapshot_take good >/dev/null 2>&1 || true
+    fi
     result="$(systemctl --user show -p Result --value workspace-compositor.service 2>/dev/null)"
     status="$(systemctl --user show -p ExecMainStatus --value workspace-compositor.service 2>/dev/null)"
     if [ "$result" = success ] || [ "$status" = 42 ]; then
@@ -236,9 +252,33 @@ status=%s
 when=%s
 '             "$result" "$status" "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"             > "$_sd/last-crash" 2>/dev/null || true
     }
+    crashes=$((crashes + 1))
+
+    # THE WAY OUT. Three crashes in a row is not bad luck, and by far the likeliest
+    # cause is the configuration: a bar arrangement that will not build, a theme that
+    # will not parse, a display profile that leaves nothing to draw on. The session
+    # cannot be fixed from inside itself once it will not start — the settings app and
+    # the power menu are both on the desktop that is failing — so try the last
+    # configuration that DID stay up before giving up on the user's behalf.
+    #
+    # Once per session. If rolling back does not help, the cause is not the config and
+    # repeating it would only destroy the arrangement for nothing.
+    if [ "$crashes" = 3 ] && [ "${_rolled_back:-0}" = 0 ] \
+        && command -v snapshot_latest >/dev/null 2>&1; then
+        _rolled_back=1
+        _good="$(snapshot_latest good 2>/dev/null)"
+        if [ -n "$_good" ] && snapshot_restore "$_good" >/dev/null 2>&1; then
+            echo "workspace: crashed $crashes times; restored the configuration from $(basename "$_good")" >&2
+            printf 'restored=%s\nwhen=%s\n' "$(basename "$_good")" \
+                "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" \
+                > "$_sd/last-restore" 2>/dev/null || true
+        else
+            echo "workspace: crashed $crashes times and have no known-good configuration to restore" >&2
+        fi
+    fi
+
     # Bound the restart storm: too many crashes in a row → give up so the
     # user lands back at the greeter instead of an invisible flapping session.
-    crashes=$((crashes + 1))
     if [ "$crashes" -ge 5 ]; then
         echo "workspace: compositor crashed $crashes times; ending the session" >&2
         break
