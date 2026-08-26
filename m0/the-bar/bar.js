@@ -19,6 +19,8 @@ import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import { installUserTheme } from '../the-theme/theme.js';
+import { instanceKey, orphanedScreens, resolveHomes } from './homes.js';
+import { closeNotification, sendNotification } from './notify.js';
 
 let _themeMonitor = null; // keeps the theme file watch alive
 import LayerShell from 'gi://Gtk4LayerShell';
@@ -109,10 +111,22 @@ app.connect('activate', () => {
     const ws = WorkspacesProxy(Gio.DBus.session, BUS_NAME, WS_PATH);
     const writeTarget = ensureUserConfig(SELF_DIR);
 
-    /** Live bar instances by config id. */
+    /** Live bar instances by `instanceKey(barId, connector)` — a bar on every screen
+     *  (`output: all`) or an orphan sharing a screen with its native is several
+     *  instances of one config id. */
     const bars = new Map();
+    /** The user's answer per unplugged screen: 'this' | 'unplugged' | 'both'. Kept for
+     *  the session only — a cable swap must not rewrite the config — and forgotten the
+     *  moment the screen comes back, so each screen gets its own bars again. */
+    const orphanChoices = new Map();
+    /** Grace timers per unplugged screen (see `askAboutOrphans`). */
+    const orphanGrace = new Map();
+    /** Notification ids per unplugged screen, so a second ask replaces the first. */
+    const orphanNotice = new Map();
+    /** Where each unplugged screen's bars landed, from the last resolution. */
+    const orphanLanding = new Map();
     /**
-     * Consecutive empty-bar self-heals per bar id. The heal REPLACES the instance, and
+     * Consecutive empty-bar self-heals per bar INSTANCE (bar id + screen). The heal REPLACES the instance, and
      * its once-per-instance guard is reset by that replacement — so a persistent fault
      * (every extension failing to mount, a quarantined set, a bad config) heals, comes
      * back empty, heals again, forever at the 1.5s check cadence. Counting across
@@ -135,20 +149,33 @@ app.connect('activate', () => {
         const want = config.bars.filter((b) => b.enabled);
         log(`the-bar: config has ${config.bars.length} bar(s), ${want.length} enabled`);
 
-        for (const [id, inst] of [...bars]) {
-            if (!want.some((b) => b.id === id)) {
-                log(`the-bar: removing bar '${id}'`);
-                inst.destroy();
-                bars.delete(id);
+        // Which screen each bar goes on is homes.js's decision (pure, tested): the
+        // primary, every screen, a pinned port — or, for a pinned port that is gone,
+        // the biggest screen left, as an orphan listed first so it sits outermost.
+        const monitors = liveMonitors();
+        const homes = resolveHomes(want, monitors, primaryConnector(), orphanChoices);
+        const wantKeys = new Set(homes.map((h) => instanceKey(h.bar.id, h.connector)));
+        for (const [key, inst] of [...bars]) {
+            if (!wantKeys.has(key)) {
+                log(`the-bar: removing bar '${key}'`);
+                try {
+                    inst.destroy();
+                } catch (e) {
+                    logError(e, `the-bar: teardown of '${key}' failed (continuing)`);
+                }
+                bars.delete(key);
             }
         }
-        for (const cfg of want) {
-            const inst = bars.get(cfg.id);
+        for (const home of homes) {
+            const cfg = home.bar;
+            const key = instanceKey(cfg.id, home.connector);
+            const inst = bars.get(key);
             // The container type is fixed at build (CenterBox for `fill`, plain Box
             // otherwise — see buildBar); a live edit crossing that boundary rebuilds.
             // Output is applied at BUILD (set_monitor before map): an edit that
             // changes it needs a rebuild, same as crossing the fill boundary.
-            const sameHome = inst && inst.outputCfg === (cfg.output || 'primary');
+            const sameHome = inst && inst.outputCfg === (cfg.output || 'primary')
+                && inst.orphanOf === home.orphanOf;
             if (inst && sameHome && inst.fillLayout === (cfg.length === 'fill')) inst.reconcile(cfg);
             else if (inst) {
                 // DEFER the rebuild: syncBars is called synchronously from the
@@ -159,21 +186,141 @@ app.connect('activate', () => {
                 // that moment (another edit may have landed meanwhile).
                 if (!inst.rebuildQueued) {
                     inst.rebuildQueued = true;
-                    log(`the-bar: rebuilding bar '${cfg.id}' (length layout changed)`);
+                    log(`the-bar: rebuilding bar '${key}' (length layout changed)`);
                     GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-                        const cur = bars.get(cfg.id);
-                        if (cur) {
+                        // Only OUR instance: an outputs rebuild in between may have
+                        // put a fresh one under this key, which must not be torn
+                        // down again for a change it was built with (review).
+                        const cur = bars.get(key);
+                        if (cur === inst) {
                             cur.destroy();
-                            bars.delete(cfg.id);
+                            bars.delete(key);
                         }
                         syncBars();
                         return GLib.SOURCE_REMOVE;
                     });
                 }
             } else {
-                log(`the-bar: building '${cfg.id}' (mode=${cfg.mode}, edge=${cfg.edge}, length=${cfg.length})`);
-                bars.set(cfg.id, buildBar(cfg));
+                const where = home.connector
+                    ? ` on ${home.connector}${home.orphanOf ? ` (its own screen ${home.orphanOf} is gone)` : ''}`
+                    : '';
+                log(`the-bar: building '${cfg.id}'${where} (mode=${cfg.mode}, edge=${cfg.edge}, length=${cfg.length})`);
+                bars.set(key, buildBar(cfg, home, key));
             }
+        }
+        orphanLanding.clear();
+        for (const h of homes) if (h.orphanOf && h.connector) orphanLanding.set(h.orphanOf, h.connector);
+        // Screens some enabled bar is still pinned to but that are not here: the
+        // set an orphan can exist for, BEFORE the user's answer filters any out.
+        const live = monitors.map((m) => m.connector);
+        const pinnedAway = new Set(want
+            .map((b) => b.output || 'primary')
+            .filter((o) => o !== 'primary' && o !== 'all' && !live.includes(o)));
+        askAboutOrphans(orphanedScreens(homes), (conn) => !live.includes(conn) && pinnedAway.has(conn));
+    }
+    /** The Gdk monitors as homes.js wants them: an identity + logical size. Gdk may
+     *  leave a connector name null; such a monitor gets an opaque per-position id
+     *  (`anon:<index>`) so it still counts as a screen of its own — for `output: all`
+     *  and as a possible landing for orphans — rather than collapsing into one
+     *  nameless default (review). `monitorByConnector` resolves it back. */
+    function liveMonitors() {
+        const out = [];
+        const mons = Gdk.Display.get_default()?.get_monitors?.();
+        if (!mons) return out;
+        for (let i = 0; i < mons.get_n_items(); i++) {
+            const m = mons.get_item(i);
+            const g = m.get_geometry();
+            const c = m.get_connector?.() || `anon:${i}`;
+            out.push({ connector: c, width: g.width, height: g.height });
+        }
+        return out;
+    }
+    // A screen with bars on it was unplugged. Its bars are already up on the biggest
+    // screen left, outermost, next to that screen's own — so nothing has stopped
+    // working. Wait out a cable swap first (ORPHAN_GRACE_MS: long enough to move a
+    // plug, short enough that a real change is asked about promptly); if the screen
+    // is still gone, ask which set to keep. No answer means both stay. The answer
+    // lasts until the screen returns, when every screen gets its own bars back.
+    const ORPHAN_GRACE_MS = 20 * 1000;
+    function askAboutOrphans(orphaned, stillOrphanable) {
+        // State ends when the screen came BACK, or when no enabled bar is pinned to
+        // it any more (deleted, disabled, re-homed while it was unplugged) — judged
+        // by the live monitor set and the config, not by the homes: after "keep this
+        // screen's bars" the orphans are filtered out of the homes while the screen
+        // is still gone, and that must not read as a return (review). Forget the
+        // timer and the answer, and close the notice, which is sticky and would
+        // otherwise keep claiming a screen is unplugged.
+        for (const conn of new Set([...orphanGrace.keys(), ...orphanChoices.keys(), ...orphanNotice.keys()])) {
+            if (stillOrphanable(conn)) continue;
+            const t = orphanGrace.get(conn);
+            if (t) GLib.source_remove(t);
+            const nid = orphanNotice.get(conn);
+            if (nid) closeNotification(nid);  // to the current owner: the notice is ours either way
+            orphanGrace.delete(conn);
+            orphanChoices.delete(conn);
+            orphanNotice.delete(conn);
+        }
+        for (const conn of orphaned) {
+            if (orphanChoices.has(conn) || orphanGrace.has(conn) || orphanNotice.has(conn)) continue;
+            orphanGrace.set(conn, GLib.timeout_add(GLib.PRIORITY_DEFAULT, ORPHAN_GRACE_MS, () => {
+                orphanGrace.delete(conn);
+                // Still gone, still pinned, still unanswered? (A return or a config
+                // edit in the meantime cleared us above; belt and braces here.)
+                if (orphanChoices.has(conn)) return GLib.SOURCE_REMOVE;
+                if (liveMonitors().some((m) => m.connector === conn)) return GLib.SOURCE_REMOVE;
+                const landing = orphanLanding.get(conn) ?? 'another screen';
+                orphanNotice.set(conn, 0);
+                sendNotification({
+                    summary: `Screen ${conn} was unplugged`,
+                    body: `Its bars are now on ${landing}, outside that screen's own. Keep which?`,
+                    timeoutMs: 0,
+                    actions: [
+                        { key: 'this', label: `${landing}'s bars` },
+                        { key: 'unplugged', label: `${conn}'s bars` },
+                        { key: 'both', label: 'Both' },
+                    ],
+                    onAction: (key) => {
+                        if (!['this', 'unplugged', 'both'].includes(key)) return;
+                        // A button on a notice that outlived its screen's absence (the
+                        // screen returned, or its bar was reconfigured, before the
+                        // notice could be taken down): not an answer to anything.
+                        if (!orphanNotice.has(conn)) return;
+                        orphanNotice.delete(conn);
+                        orphanChoices.set(conn, key);
+                        log(`the-bar: ${conn} stays unplugged; keeping `
+                            + (key === 'both' ? 'both sets of bars' : key === 'this' ? `${landing}'s bars` : `${conn}'s bars`));
+                        syncBars();
+                    },
+                    // Closed without an answer (dismissed, expired): that IS an
+                    // answer — leave both — and the question is not asked again
+                    // for this unplug (review).
+                    onClose: (reason) => {
+                        orphanNotice.delete(conn);
+                        // Reason 3 = closed by a CloseNotification call — that is US,
+                        // taking the notice down because the screen came back. Not an
+                        // answer: recording 'both' for a screen that is present would
+                        // skip the grace and the ask on its NEXT unplug (Greptile).
+                        if (reason === 3) return;
+                        if (!orphanChoices.has(conn)) orphanChoices.set(conn, 'both');
+                    },
+                }).then((id) => {
+                    // 0 = no daemon answered. Same as no answer: both sets stay,
+                    // and a session without a daemon is not asked on every rebuild.
+                    if (id === 0) {
+                        if (orphanNotice.has(conn)) orphanChoices.set(conn, 'both');
+                        orphanNotice.delete(conn);
+                    } else if (orphanNotice.has(conn)) {
+                        orphanNotice.set(conn, id);
+                    } else {
+                        // Cleanup ran while Notify was in flight (the screen came back,
+                        // or its bar was reconfigured): the id it could not close then
+                        // is closed now, so a sticky notice does not outlive its
+                        // reason (Greptile).
+                        closeNotification(id);
+                    }
+                });
+                return GLib.SOURCE_REMOVE;
+            }));
         }
     }
 
@@ -288,23 +435,27 @@ function primaryConnector() {
     }
 }
 
-// The Gdk monitor a bar belongs on: its config `output` connector, with
-// 'primary' resolved through the Core. null → leave the layer surface's output
-// unset (the compositor defaults it to the primary output).
-function monitorForBar(cfg) {
-    let want = cfg.output || 'primary';
-    if (want === 'primary') want = primaryConnector();
-    if (!want) return null;
+// The Gdk monitor for a connector name, or null (unknown to Gdk yet, or no
+// name): the layer surface's output is then left unset and the compositor
+// puts it on the primary. WHICH connector a bar wants is homes.js's business.
+function monitorByConnector(connector) {
+    if (!connector) return null;
     const mons = Gdk.Display.get_default()?.get_monitors?.();
     if (!mons) return null;
+    // `anon:<i>` is liveMonitors' name for a monitor Gdk left unnamed.
+    const anon = /^anon:(\d+)$/.exec(connector);
+    if (anon) {
+        const i = Number(anon[1]);
+        return i < mons.get_n_items() ? mons.get_item(i) : null;
+    }
     for (let i = 0; i < mons.get_n_items(); i++) {
         const m = mons.get_item(i);
-        if (m.get_connector?.() === want) return m;
+        if (m.get_connector?.() === connector) return m;
     }
     return null;
 }
 
-function buildBar(cfg0) {
+function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.id) {
         let barCfg = cfg0;
 
         const win = new Gtk.ApplicationWindow({ application: app });
@@ -317,7 +468,7 @@ function buildBar(cfg0) {
         // Home the bar on its configured output (default: the primary/"main"
         // screen). Must land before the window is mapped, like the rest of the
         // layer-shell setup.
-        const mon = monitorForBar(barCfg);
+        const mon = monitorByConnector(home.connector);
         if (mon) LayerShell.set_monitor(win, mon);
         // Track the live namespace so a reveal edit (always <-> overview) re-applies it —
         // the Core gates dash layers by namespace, and set_namespace remaps the window
@@ -691,14 +842,14 @@ function buildBar(cfg0) {
                 if (!wanted.length) return GLib.SOURCE_REMOVE;
                 if (!slotsEmpty()) {
                     // Healthy: retries are back, for this instance and for the id.
-                    healAttempts.delete(barCfg.id);
-                    healGaveUp.delete(barCfg.id);
+                    healAttempts.delete(key);
+                    healGaveUp.delete(key);
                     return GLib.SOURCE_REMOVE;
                 }
                 // Bounded ACROSS instances, or a fault that survives the rebuild just
                 // heals into another empty bar forever. An empty bar is bad; an empty
                 // bar rebuilding twice a second is worse, and hides the cause.
-                const heals = healAttempts.get(barCfg.id) || 0;
+                const heals = healAttempts.get(key) || 0;
                 if (heals >= MAX_HEALS) {
                     // Giving up on rebuilding is not giving up on WATCHING: the bar can
                     // still recover in place — its missing extension gets installed and
@@ -706,17 +857,17 @@ function buildBar(cfg0) {
                     // notice that and clear the counter above. That is why the gate at
                     // the top of scheduleEmptyCheck excludes only a DESTROYED instance.
                     // Log once per id so a wedged bar cannot spam every content change.
-                    if (!healGaveUp.has(barCfg.id)) {
-                        healGaveUp.add(barCfg.id);
+                    if (!healGaveUp.has(key)) {
+                        healGaveUp.add(key);
                         log(
-                            `the-bar: '${barCfg.id}' still empty after ${heals} rebuilds; ` +
+                            `the-bar: '${key}' still empty after ${heals} rebuilds; ` +
                                 `leaving it alone (check the extension fault ledger)`
                         );
                     }
                     return GLib.SOURCE_REMOVE;
                 }
-                healAttempts.set(barCfg.id, heals + 1);
-                log(`the-bar: '${barCfg.id}' lost all its items; rebuilding `
+                healAttempts.set(key, heals + 1);
+                log(`the-bar: '${key}' lost all its items; rebuilding `
                     + `(attempt ${heals + 1}/${MAX_HEALS})`);
                 emptyRebuild = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
                     emptyRebuild = 0;
@@ -724,9 +875,9 @@ function buildBar(cfg0) {
                     // Only ever replace OURSELVES. Between scheduling and running, a
                     // rebuild may have put a different, healthy instance under this id;
                     // destroying that one is what turned a self-heal into a loop.
-                    if (bars.get(barCfg.id) !== instance) return GLib.SOURCE_REMOVE;
+                    if (bars.get(key) !== instance) return GLib.SOURCE_REMOVE;
                     instance.destroy();
-                    bars.delete(barCfg.id);
+                    bars.delete(key);
                     syncBars();
                     return GLib.SOURCE_REMOVE;
                 });
@@ -770,12 +921,21 @@ function buildBar(cfg0) {
                     GLib.source_remove(emptyRebuild);
                     emptyRebuild = 0;
                 }
+                // A bar torn down mid-slide (an outputs rebuild, an orphan moving):
+                // the tick must not keep addressing a destroyed window (review).
+                if (_slideTick) {
+                    win.remove_tick_callback(_slideTick);
+                    _slideTick = 0;
+                }
                 host.dispose();
                 win.destroy();
             },
             /// Which container this bar was built with (syncBars rebuilds on change).
             fillLayout: isFill,
             outputCfg: barCfg.output || 'primary',
+            /// The screen this instance is on and, for an orphan, the screen it is FOR.
+            connector: home.connector,
+            orphanOf: home.orphanOf,
         };
         return instance;
     }
