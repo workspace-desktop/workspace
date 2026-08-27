@@ -595,8 +595,10 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
         // reflow during the slide — the bar just glides into its reserved band.
         // (Layer-shell margins may be negative: that's what puts it offscreen.)
         let _slideTick = 0; // live while the login slide runs; a config edit cancels it
-        if (!_slidIn.has(barCfg.id) && !REDUCED_ANIMS) {
-            _slidIn.add(barCfg.id);
+        // Per INSTANCE: a bar on every screen, or an orphan next to a native of
+        // the same id, are several instances that must each slide (review).
+        if (!_slidIn.has(key) && !REDUCED_ANIMS) {
+            _slidIn.add(key);
             const EDGE = {
                 top: LayerShell.Edge.TOP,
                 bottom: LayerShell.Edge.BOTTOM,

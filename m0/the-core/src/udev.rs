@@ -490,6 +490,9 @@ fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu:
         }
     }
 
+    // Screens already up before this GPU: then whatever it brings is a hotplug
+    // (an eGPU, a USB dock), not the boot enumeration, and earns the pulse (review).
+    let screens_before = state.space.outputs().next().is_some();
     // Build a scanout surface per connected output.
     let (surfaces, known_connectors, phantom_connectors) =
         build_surfaces(state, &mut drm, &gbm, &mut renderer, render_node, &path);
@@ -531,6 +534,9 @@ fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu:
         },
     );
     refresh_phantom_map(state.udev.as_ref(), &mut state.displays);
+    if screens_before && count > 0 {
+        state.start_hotplug_pulse();
+    }
     tracing::info!(path = %path.display(), outputs = count, "udev: GPU opened + scanout ready");
 
     // A restored profile may reposition outputs that were built before this GPU
@@ -1782,9 +1788,17 @@ fn paint_surface(
                 .map(MirrorFrameElements::Direct)
                 .collect()
         } else {
+            // The cursor is drawn where the pointer IS. A mirror scales it with
+            // the scene (the whole source is a picture there); the pulse alone
+            // leaves it unscaled, so the cursor never drifts from the pointer and
+            // a click lands under the cursor the user sees (review).
+            let cursor_stays = mirror_src.is_none();
             elements
                 .into_iter()
                 .map(|e| {
+                    if cursor_stays && matches!(e, UdevOutputElements::Cursor(_)) {
+                        return MirrorFrameElements::Direct(e);
+                    }
                     let scaled =
                         smithay::backend::renderer::element::utils::RescaleRenderElement::from_element(
                             e,
