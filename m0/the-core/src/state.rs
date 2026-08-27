@@ -384,6 +384,10 @@ pub struct TheCore {
     /// Session-exit fade: set (to the start instant, as start_time elapsed) by
     /// `Core1.Quit`; the scene fades to black over ~320ms, THEN the loop stops.
     pub shutdown_fade_started: Option<std::time::Duration>,
+    /// A monitor was plugged in or unplugged: every screen's frame shrinks around
+    /// its centre, holds while the bars re-home, and grows back. `Some(t)` is when
+    /// it started (relative to `start_time`); see [`Self::hotplug_pulse_scale`].
+    pub hotplug_pulse_started: Option<std::time::Duration>,
     /// The full-desktop black rect the fade renders (resized to the outputs bbox).
     pub shutdown_fade_buffer: SolidColorBuffer,
     /// Virtual-GPU damage forcer: a fully TRANSPARENT full-screen solid whose
@@ -784,6 +788,7 @@ impl TheCore {
             displays: crate::displays::DisplayState::new(),
             display_revert_timer: None,
             shutdown_fade_started: None,
+            hotplug_pulse_started: None,
             shutdown_fade_buffer: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 1.0]),
             damage_all_buffer: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 0.0]),
             boot_splash_dismissed: None,
@@ -3109,6 +3114,34 @@ impl TheCore {
 
     /// The current exit-fade alpha (0..1), or `None` when no fade is running.
     /// Reaching 1.0 finishes the shutdown (the last black frame is on screen).
+    /// Begin (or, mid-pulse, re-open) the hotplug pulse. A second change while one
+    /// is running — an unplug followed by the replug — lands at the start of the
+    /// hold rather than snapping back to full size and zooming out again.
+    pub fn start_hotplug_pulse(&mut self) {
+        // The same switch that quiets the drop pill and the bar's slides.
+        if self.reduced_animations {
+            return;
+        }
+        let now = self.start_time.elapsed();
+        self.hotplug_pulse_started = match self.hotplug_pulse_started {
+            Some(started) if pulse_scale_at(now.saturating_sub(started)).is_some() => {
+                Some(now.saturating_sub(hotplug_pulse::OUT))
+            }
+            _ => Some(now),
+        };
+        self.queue_redraw();
+    }
+    /// The scale every screen's frame is drawn at right now, `None` when no pulse
+    /// is running (the common case: no wrapper, no cost).
+    pub fn hotplug_pulse_scale(&self) -> Option<f64> {
+        let started = self.hotplug_pulse_started?;
+        pulse_scale_at(self.start_time.elapsed().saturating_sub(started))
+    }
+    /// True while the pulse still needs frames (drives the bounded keep-painting
+    /// burst, like the overview zoom and the shutdown fade).
+    pub fn hotplug_pulse_active(&self) -> bool {
+        self.hotplug_pulse_scale().is_some()
+    }
     pub fn shutdown_fade_alpha(&mut self) -> Option<f32> {
         let started = self.shutdown_fade_started?;
         let t = (self.start_time.elapsed().saturating_sub(started)).as_secs_f32()
@@ -3715,5 +3748,82 @@ mod maximize_mode_tests {
         // nothing said: auto; garbage: auto
         assert_eq!(m(r#"{}"#), MaximizeMode::Auto);
         assert_eq!(m(r#"{"maximize":"sideways"}"#), MaximizeMode::Auto);
+    }
+}
+
+/// The hotplug pulse: out, hold, in. The hold is long enough for the bar process
+/// to notice the new monitor set (a 250 ms debounce), rebuild its bars and slide
+/// them in (380 ms) — so the bars arrive while the screens are still small and
+/// the zoom back is the reveal.
+pub mod hotplug_pulse {
+    use std::time::Duration;
+    /// Shrinking: 1.0 → [`MIN_SCALE`].
+    pub const OUT: Duration = Duration::from_millis(220);
+    /// Held small while the bars re-home.
+    pub const HOLD: Duration = Duration::from_millis(700);
+    /// Growing back: [`MIN_SCALE`] → 1.0.
+    pub const IN: Duration = Duration::from_millis(260);
+    /// How small the screens get. Visibly a step back, not a flinch.
+    pub const MIN_SCALE: f64 = 0.86;
+}
+
+/// The frame scale `elapsed` into a pulse: `None` once it is over. Ease-in-out
+/// on both slopes so neither end snaps.
+pub fn pulse_scale_at(elapsed: std::time::Duration) -> Option<f64> {
+    use hotplug_pulse::{HOLD, IN, MIN_SCALE, OUT};
+    let ease = |t: f64| {
+        if t < 0.5 {
+            4.0 * t * t * t
+        } else {
+            1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+        }
+    };
+    let e = elapsed.as_secs_f64();
+    let (out, hold, inn) = (OUT.as_secs_f64(), HOLD.as_secs_f64(), IN.as_secs_f64());
+    if e < out {
+        Some(1.0 - (1.0 - MIN_SCALE) * ease(e / out))
+    } else if e < out + hold {
+        Some(MIN_SCALE)
+    } else if e < out + hold + inn {
+        Some(MIN_SCALE + (1.0 - MIN_SCALE) * ease((e - out - hold) / inn))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod hotplug_pulse_tests {
+    use super::hotplug_pulse::{HOLD, IN, MIN_SCALE, OUT};
+    use super::pulse_scale_at;
+    use std::time::Duration;
+
+    #[test]
+    fn the_pulse_goes_out_holds_and_comes_back() {
+        assert_eq!(pulse_scale_at(Duration::ZERO), Some(1.0));
+        let mid_out = pulse_scale_at(OUT / 2).unwrap();
+        assert!(mid_out < 1.0 && mid_out > MIN_SCALE, "{mid_out}");
+        assert_eq!(pulse_scale_at(OUT), Some(MIN_SCALE));
+        assert_eq!(pulse_scale_at(OUT + HOLD / 2), Some(MIN_SCALE));
+        let mid_in = pulse_scale_at(OUT + HOLD + IN / 2).unwrap();
+        assert!(mid_in > MIN_SCALE && mid_in < 1.0, "{mid_in}");
+        assert_eq!(pulse_scale_at(OUT + HOLD + IN), None, "over: no wrapper");
+    }
+
+    #[test]
+    fn the_out_slope_never_grows_and_never_snaps() {
+        let mut last = 1.0;
+        for ms in 0..=OUT.as_millis() as u64 {
+            let s = pulse_scale_at(Duration::from_millis(ms)).unwrap();
+            assert!(s <= last + 1e-9, "grew at {ms}ms");
+            assert!(last - s < 0.02, "snapped at {ms}ms: {last} -> {s}");
+            last = s;
+        }
+    }
+
+    #[test]
+    fn the_hold_outlasts_the_bars_rebuild_and_slide() {
+        // the-bar: 250 ms debounce after the monitor set changes, then a 380 ms
+        // slide-in. Those must land while the screens are still small.
+        assert!(HOLD >= Duration::from_millis(250 + 380));
     }
 }

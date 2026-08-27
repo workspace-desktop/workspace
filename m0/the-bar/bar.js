@@ -952,6 +952,12 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
         outputsRebuild = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
             outputsRebuild = 0;
             log(`the-bar: rebuilding bars (${reason})`);
+            // A screen came or went: the Core has every screen zoomed out for the
+            // moment, and the bars — the ones that stay and the ones arriving from
+            // the screen that is gone — slide in from their edges while it holds,
+            // then the zoom back is the reveal. Same slide as login, so it plays
+            // again for every bar this rebuild makes (and respects reduced motion).
+            _slidIn.clear();
             for (const [id, inst] of [...bars]) {
                 try {
                     inst.destroy();
