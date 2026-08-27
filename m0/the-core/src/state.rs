@@ -2939,6 +2939,9 @@ impl TheCore {
         self.input_devices.retain(|d| d != device);
         self.touchpad_ids
             .remove(&smithay::backend::input::Device::id(device));
+        // A release we were waiting to swallow will never come from a device that
+        // is gone; a stale entry would swallow a real click of that code later.
+        self.swallowed_buttons.clear();
         self.publish_input_state();
     }
 

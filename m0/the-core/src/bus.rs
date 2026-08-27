@@ -1036,12 +1036,14 @@ impl Windows1 {
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> zbus::fdo::Result<()> {
-        authorize_component(&header, conn).await?;
+        // The state names are public; checking them first costs an unauthorised
+        // caller nothing and lets the contract test cover both answers.
         if !matches!(state, "minimized" | "maximized" | "fullscreen") {
             return Err(zbus::fdo::Error::InvalidArgs(format!(
                 "unknown window state {state:?}; one of minimized|maximized|fullscreen"
             )));
         }
+        authorize_component(&header, conn).await?;
         self.cmd_tx
             .send(DbusCmd::SetWindowState {
                 id,
