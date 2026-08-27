@@ -959,7 +959,10 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             // the screen that is gone — slide in from their edges while it holds,
             // then the zoom back is the reveal. Same slide as login, so it plays
             // again for every bar this rebuild makes (and respects reduced motion).
-            _slidIn.clear();
+            // Only for a change to the SET of monitors (Gdk's items-changed): the
+            // Core's Outputs1.Changed also fires for a mode, scale or primary edit,
+            // which rebuilds the bars but starts no pulse (review).
+            if (reason === 'monitor set changed') _slidIn.clear();
             for (const [id, inst] of [...bars]) {
                 try {
                     inst.destroy();

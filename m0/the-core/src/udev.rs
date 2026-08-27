@@ -312,7 +312,7 @@ pub fn init_udev(
         deferred_device_open: None,
     });
     for (device_id, path) in initial.clone() {
-        device_added(&mut data.state, device_id, path, &primary_gpu_path);
+        device_added(&mut data.state, device_id, path, &primary_gpu_path, false);
     }
     // `device_added` bails out early on every step that can fail before a surface
     // exists — opening the node through libseat, DrmDevice, GBM, EGL, the renderer —
@@ -336,7 +336,7 @@ pub fn init_udev(
     handle
         .insert_source(udev_backend, move |event, _, data| match event {
             UdevEvent::Added { device_id, path } => {
-                device_added(&mut data.state, device_id, path, &hotplug_primary)
+                device_added(&mut data.state, device_id, path, &hotplug_primary, true)
             }
             UdevEvent::Changed { device_id } => device_changed(&mut data.state, device_id),
             UdevEvent::Removed { device_id } => device_removed(&mut data.state, device_id),
@@ -388,7 +388,16 @@ pub fn init_udev(
 
 /// Open one GPU, build its render stack, and create a scanout surface per connected
 /// output. Any failure logs and returns — a bad GPU/output must not kill the session.
-fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu: &Option<PathBuf>) {
+/// `hotplug`: true when udev reported the device while the session was already
+/// running (an eGPU, a USB dock); false for the boot enumeration and its deferred
+/// retries, which must not pulse however many GPUs they bring up (review).
+fn device_added(
+    state: &mut TheCore,
+    device_id: u64,
+    path: PathBuf,
+    primary_gpu: &Option<PathBuf>,
+    hotplug: bool,
+) {
     let node = match DrmNode::from_dev_id(device_id) {
         Ok(n) => n,
         Err(e) => {
@@ -490,9 +499,6 @@ fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu:
         }
     }
 
-    // Screens already up before this GPU: then whatever it brings is a hotplug
-    // (an eGPU, a USB dock), not the boot enumeration, and earns the pulse (review).
-    let screens_before = state.space.outputs().next().is_some();
     // Build a scanout surface per connected output.
     let (surfaces, known_connectors, phantom_connectors) =
         build_surfaces(state, &mut drm, &gbm, &mut renderer, render_node, &path);
@@ -534,7 +540,7 @@ fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu:
         },
     );
     refresh_phantom_map(state.udev.as_ref(), &mut state.displays);
-    if screens_before && count > 0 {
+    if hotplug && count > 0 {
         state.start_hotplug_pulse();
     }
     tracing::info!(path = %path.display(), outputs = count, "udev: GPU opened + scanout ready");
@@ -1002,7 +1008,7 @@ fn arm_device_open_retry(
                     .and_then(|u| DrmNode::from_dev_id(device_id).ok().map(|n| u.backends.contains_key(&n)))
                     != Some(true)
                 {
-                    device_added(&mut data.state, device_id, path, &primary_gpu);
+                    device_added(&mut data.state, device_id, path, &primary_gpu, false);
                 }
             }
             arm_device_open_retry(
@@ -1788,17 +1794,16 @@ fn paint_surface(
                 .map(MirrorFrameElements::Direct)
                 .collect()
         } else {
-            // The cursor is drawn where the pointer IS. A mirror scales it with
-            // the scene (the whole source is a picture there); the pulse alone
-            // leaves it unscaled, so the cursor never drifts from the pointer and
-            // a click lands under the cursor the user sees (review).
-            let cursor_stays = mirror_src.is_none();
+            // The cursor scales WITH the scene, pulse and mirror alike. Hit testing
+            // stays in unscaled logical space, so what is under the physical pointer
+            // is the same surface the drawn cursor sits on when both are scaled
+            // together; an unscaled cursor would drift off it for the length of the
+            // pulse and a click would land beside what it showed (review). The cost
+            // is cosmetic: the cursor image shifts toward the centre by up to 14% of
+            // the screen for 1.2 s, and comes back.
             elements
                 .into_iter()
                 .map(|e| {
-                    if cursor_stays && matches!(e, UdevOutputElements::Cursor(_)) {
-                        return MirrorFrameElements::Direct(e);
-                    }
                     let scaled =
                         smithay::backend::renderer::element::utils::RescaleRenderElement::from_element(
                             e,

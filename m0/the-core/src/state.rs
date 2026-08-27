@@ -2860,6 +2860,9 @@ impl TheCore {
     /// timer also stops it ~2× later, so a session with no repainting output
     /// still exits.
     pub fn start_shutdown_fade(&mut self) {
+        // A pulse mid-flight would scale the black fade too and leave the clear
+        // colour showing around it on the last frame (review).
+        self.hotplug_pulse_started = None;
         if self.shutdown_fade_started.is_some() {
             return;
         }
