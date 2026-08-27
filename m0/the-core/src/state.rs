@@ -299,6 +299,20 @@ pub struct TheCore {
     /// Where a macOS-style fullscreened window returns to: window id → the
     /// ORIGIN workspace's stable id (indexes shift; identities don't).
     pub fullscreen_origins: std::collections::HashMap<crate::layout::WinId, u64>,
+    /// Windows the user minimised (see [`crate::layout::Minimized`]). The taskbar
+    /// lists them from the Windows1 snapshot with state `minimized`; `Activate`
+    /// or `SetState(id, "minimized", false)` puts one back.
+    pub minimized: Vec<crate::layout::Minimized>,
+    /// Sysnames of the libinput devices that are touchpads, so a scroll or button
+    /// event is charged to the right class's settings (mouse vs touchpad).
+    pub touchpad_ids: std::collections::HashSet<String>,
+    /// Extra-button presses an action consumed; the matching release is swallowed
+    /// too so no client ever sees a bare mouse-up.
+    pub swallowed_buttons: std::collections::HashSet<(String, u32)>,
+    /// Fractional v120 scroll left over after scaling, per (device, axis): the
+    /// wire carries whole units, and dropping the fraction on every event would
+    /// under-scroll a high-resolution wheel forever (review).
+    pub scroll_v120_carry: std::collections::HashMap<(String, u8), f64>,
     /// Re-entrancy guard for [`TheCore::ensure_workspace_invariant`].
     pub workspace_invariant_running: bool,
     /// The fixed set of workspaces. Each owns its placement [`Layout`] and, while
@@ -748,6 +762,10 @@ impl TheCore {
             active_workspace: 0,
             workspace_policy,
             fullscreen_origins: std::collections::HashMap::new(),
+            minimized: Vec::new(),
+            touchpad_ids: std::collections::HashSet::new(),
+            swallowed_buttons: std::collections::HashSet::new(),
+            scroll_v120_carry: std::collections::HashMap::new(),
             workspace_invariant_running: false,
             workspaces,
             win_ids: WinIdAllocator::default(),
@@ -911,6 +929,9 @@ impl TheCore {
                         }
                         DbusCmd::FocusWindow(id) => data.state.focus_window_by_id(id),
                         DbusCmd::CloseWindow(id) => data.state.close_window_by_id(id),
+                        DbusCmd::SetWindowState { id, state, value } => {
+                            data.state.set_window_state_by_id(id, &state, value)
+                        }
                         DbusCmd::MoveWindow { id, ws } => {
                             data.state.move_window_by_id(id, ws as usize)
                         }
@@ -2919,7 +2940,7 @@ impl TheCore {
         // seat — re-reading the file here would report values that were never
         // applied (and do file I/O on a hot-plug path).
         let state =
-            crate::inputcfg::state_of_devices(&self.input_devices, self.input_cfg.keyboard);
+            crate::inputcfg::state_of_devices(&self.input_devices, &self.input_cfg);
         let json = serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string());
         self.shared.set_input_state_json(json);
     }
@@ -2929,6 +2950,12 @@ impl TheCore {
     pub fn input_device_added(&mut self, mut device: smithay::reexports::input::Device) {
         let cfg = self.input_cfg.clone();
         crate::inputcfg::apply_to_device(&mut device, &cfg);
+        let id = smithay::backend::input::Device::id(&device);
+        if crate::inputcfg::is_touchpad(&device) {
+            self.touchpad_ids.insert(id);
+        } else {
+            self.touchpad_ids.remove(&id);
+        }
         // Replug of a device we already track (libinput can re-add after a
         // suspend/VT cycle): replace rather than accumulate duplicates.
         if let Some(slot) = self.input_devices.iter_mut().find(|d| **d == device) {
@@ -2942,6 +2969,13 @@ impl TheCore {
     /// A libinput device went away: stop holding a reference to it.
     pub fn input_device_removed(&mut self, device: &smithay::reexports::input::Device) {
         self.input_devices.retain(|d| d != device);
+        self.touchpad_ids
+            .remove(&smithay::backend::input::Device::id(device));
+        // A release we were waiting to swallow will never come from a device that
+        // is gone; a stale entry would swallow a real click of that code later.
+        let gone = smithay::backend::input::Device::id(device);
+        self.swallowed_buttons.retain(|(dev, _)| *dev != gone);
+        self.scroll_v120_carry.retain(|(dev, _), _| *dev != gone);
         self.publish_input_state();
     }
 
@@ -3440,11 +3474,45 @@ pub struct LayoutCfg {
     /// `workspaces-only-on-primary` behaves. Off by default: it changes what a
     /// workspace switch does, which should be the user's explicit choice.
     pub workspaces_only_on_primary: bool,
-    /// `layout.maximizeToNewWorkspace` — the maximise button gives a window a
-    /// workspace of its own (created on the fly, collapsing when it unmaximises),
-    /// instead of just filling the current screen. Only on screens that HAVE
-    /// workspaces: with `workspaces_only_on_primary` that is the primary alone.
-    pub maximize_to_new_workspace: bool,
+    /// `layout.maximize` — what the maximise button does; see [`MaximizeMode`].
+    /// Only ever a workspace of its own on screens that HAVE workspaces: with
+    /// `workspaces_only_on_primary` that is the primary alone.
+    pub maximize: MaximizeMode,
+}
+
+/// What maximising a window does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaximizeMode {
+    /// Fill the screen's work area where the window is. In a tiled layout with
+    /// neighbours this is the tile it already has — the tiling wins.
+    InPlace,
+    /// A workspace of its own, created on the fly and collapsed when the window is
+    /// restored (`layout.maximizeToNewWorkspace: true` in older configs).
+    OwnWorkspace,
+    /// Own workspace when the window is TILED WITH NEIGHBOURS — where filling the
+    /// screen in place would mean un-tiling everyone else — and in place when it
+    /// floats or is alone. The default.
+    Auto,
+}
+
+impl MaximizeMode {
+    /// `layout.maximize` ("inPlace" / "ownWorkspace" / "auto"), falling back to the
+    /// older boolean `layout.maximizeToNewWorkspace`, then to `Auto`.
+    pub fn from_layout(l: &serde_json::Value) -> Self {
+        match l.get("maximize").and_then(|m| m.as_str()) {
+            Some("inPlace") | Some("in-place") | Some("inplace") => return Self::InPlace,
+            Some("ownWorkspace") | Some("own-workspace") | Some("workspace") => {
+                return Self::OwnWorkspace
+            }
+            Some("auto") => return Self::Auto,
+            _ => {}
+        }
+        match l.get("maximizeToNewWorkspace").and_then(|b| b.as_bool()) {
+            Some(true) => Self::OwnWorkspace,
+            Some(false) => Self::InPlace,
+            None => Self::Auto,
+        }
+    }
 }
 
 pub fn layout_config() -> LayoutCfg {
@@ -3474,17 +3542,14 @@ pub fn layout_config() -> LayoutCfg {
                 .get("workspacesOnlyOnPrimary")
                 .and_then(|b| b.as_bool())
                 .unwrap_or(false),
-            maximize_to_new_workspace: l
-                .get("maximizeToNewWorkspace")
-                .and_then(|b| b.as_bool())
-                .unwrap_or(false),
+            maximize: MaximizeMode::from_layout(l),
         })
     })()
     .unwrap_or(LayoutCfg {
         gap: 4,
         new_workspaces: crate::layout::LayoutKind::Mixed(crate::layout::tiled::TilingStrategy::Bsp),
         workspaces_only_on_primary: false,
-        maximize_to_new_workspace: false,
+        maximize: MaximizeMode::Auto,
     });
     *guard = Some((Instant::now(), cfg));
     cfg
@@ -3626,5 +3691,29 @@ fn fd_is_listening_unix_socket(fd: i32) -> bool {
             return false;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod maximize_mode_tests {
+    use super::MaximizeMode;
+    #[test]
+    fn maximize_mode_reads_the_new_key_then_the_old_bool_then_auto() {
+        let v = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        let m = |s: &str| MaximizeMode::from_layout(&v(s));
+        assert_eq!(m(r#"{"maximize":"inPlace"}"#), MaximizeMode::InPlace);
+        let own = MaximizeMode::OwnWorkspace;
+        assert_eq!(m(r#"{"maximize":"ownWorkspace"}"#), own);
+        assert_eq!(m(r#"{"maximize":"auto"}"#), MaximizeMode::Auto);
+        // the new key wins over the old bool
+        let both = r#"{"maximize":"inPlace","maximizeToNewWorkspace":true}"#;
+        assert_eq!(m(both), MaximizeMode::InPlace);
+        // the old bool still means what it meant
+        assert_eq!(m(r#"{"maximizeToNewWorkspace":true}"#), own);
+        let in_place = MaximizeMode::InPlace;
+        assert_eq!(m(r#"{"maximizeToNewWorkspace":false}"#), in_place);
+        // nothing said: auto; garbage: auto
+        assert_eq!(m(r#"{}"#), MaximizeMode::Auto);
+        assert_eq!(m(r#"{"maximize":"sideways"}"#), MaximizeMode::Auto);
     }
 }
