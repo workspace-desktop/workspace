@@ -894,6 +894,14 @@ impl TheCore {
             self.arrange_all();
             self.queue_redraw();
         }
+        // A minimised window is in neither the Space nor a stash; every caller of
+        // this reaper must drop its record too, or closes would grow the list
+        // forever (CodeRabbit). toplevel_destroyed also clears its fullscreen origin.
+        self.minimized.retain(|m| {
+            !m.window
+                .toplevel()
+                .is_some_and(|t| t.wl_surface() == surface)
+        });
         // Reap from every inactive workspace's stash too (Space::refresh only reaps
         // the active space — M0.6 stashed-window reaping). Each reaped window is
         // forgotten by ITS workspace's layout first, so a non-floating layout

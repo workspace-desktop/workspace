@@ -218,7 +218,10 @@ function build(ctx) {
             ...EXTRA_BUTTONS.map(([name, label]) => {
                 const cur = BUTTON_ACTIONS.findIndex(([a]) => a === (bound[name] || 'none'));
                 return comboRow(label, null, BUTTON_ACTIONS.map(([, l]) => l), Math.max(0, cur), (i) => {
-                    const next = { ...bound };
+                    // From the file as it is NOW, not the render-time snapshot: two
+                    // picks before the idle rebuild must not undo each other.
+                    const latest = inputConfig().mouse.buttons;
+                    const next = { ...(latest && typeof latest === 'object' ? latest : {}) };
                     if (BUTTON_ACTIONS[i][0] === 'none') delete next[name];
                     else next[name] = BUTTON_ACTIONS[i][0];
                     set('mouse', 'buttons', next);
