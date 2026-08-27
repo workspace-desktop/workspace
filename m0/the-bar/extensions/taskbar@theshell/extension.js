@@ -250,7 +250,10 @@ export function enable(ctx) {
             );
             btn.connect('clicked', () => {
                 // Grouped: focus the group; repeat clicks cycle its windows.
-                let target = w.wins[0];
+                // A visible member first: in a mixed group the snapshot may list a
+                // minimised window before a shown one, and a click should not pull
+                // the hidden one back (CodeRabbit). A fully minimised group restores.
+                let target = w.wins.find((x) => !x.minimized) || w.wins[0];
                 if (w.wins.length > 1 && w.focused) {
                     const cur = w.wins.findIndex((x) => x.focused);
                     target = w.wins[(cur + 1) % w.wins.length];
