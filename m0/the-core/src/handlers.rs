@@ -330,7 +330,22 @@ impl XdgShellHandler for TheCore {
         self.minimize_window(&window);
     }
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        // A minimised window that closes must not stay restorable as a ghost.
+        // A minimised window that closes must not stay restorable as a ghost —
+        // nor keep pinning the workspace it went fullscreen from (review): the
+        // origin cleanup below only looks in the Space and the stashes.
+        let dead_minimised: Vec<crate::layout::WinId> = self
+            .minimized
+            .iter()
+            .filter(|m| {
+                m.window
+                    .toplevel()
+                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
+            })
+            .filter_map(|m| crate::layout::window_state(&m.window).map(|s| s.id))
+            .collect();
+        for id in &dead_minimised {
+            self.fullscreen_origins.remove(id);
+        }
         self.minimized.retain(|m| {
             m.window
                 .toplevel()

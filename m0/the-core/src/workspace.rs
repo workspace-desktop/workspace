@@ -689,6 +689,13 @@ impl TheCore {
         }
 
         // Where does it live now? (One pass: workspace + stash index together.)
+        // A minimised window is on no workspace's stash; moving it is re-pointing
+        // where it will be restored (review). Nothing to map or unmap.
+        if let Some(m) = self.minimized.iter_mut().find(|m| &m.window == window) {
+            m.workspace_id = self.workspaces[target].stable_id;
+            self.refresh_windows_snapshot();
+            return;
+        }
         let in_active = self.space.elements().any(|w| w == window);
         let stash_pos = if in_active {
             None
@@ -949,6 +956,14 @@ impl TheCore {
                 }
                 while self.workspaces.len() > count {
                     let ws = self.workspaces.pop().expect("len > count >= 1");
+                    // Its minimised windows fold like its stashed ones: they restore
+                    // into the last workspace kept, not whichever is active by then.
+                    let keep = self.workspaces[count - 1].stable_id;
+                    for m in &mut self.minimized {
+                        if m.workspace_id == ws.stable_id {
+                            m.workspace_id = keep;
+                        }
+                    }
                     // Fold the removed workspace's windows into the last kept
                     // one (GNOME's static-workspace behaviour on shrink).
                     for (w, loc) in ws.stashed {

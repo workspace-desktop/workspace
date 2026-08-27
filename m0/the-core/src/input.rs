@@ -87,6 +87,12 @@ impl TheCore {
         if matches!(button, 0x110..=0x112) {
             return false;
         }
+        // A trusted modal owns every input event; a shell action running
+        // underneath it would be exactly the bypass the modal role exists to
+        // prevent (review). The press goes on to the modal like any other.
+        if self.modal.as_ref().is_some_and(|s| s.alive()) {
+            return false;
+        }
         let cfg = if self.touchpad_ids.contains(device_id) {
             &self.input_cfg.touchpad
         } else {

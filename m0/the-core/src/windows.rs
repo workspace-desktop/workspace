@@ -263,12 +263,36 @@ impl TheCore {
                 self.activate_workspace(ws as u32);
             }
         }
-        self.space.map_element(m.window.clone(), m.loc, true);
-        // The screen it is on now (the one it was on may have gone); its layout
-        // adopts it the way a cross-screen hand-off does.
-        let on = self
-            .output_under_window(&m.window)
-            .unwrap_or_else(|| m.output.clone());
+        // The screen it was on may have gone since. Then it lands on the layout
+        // screen — mapped INSIDE that screen, clamped to fit — rather than at
+        // coordinates nothing displays, where a layout minted for a dead
+        // connector would be pruned by the next arrange and the window tracked
+        // by nothing (review).
+        let live = self.space.outputs().any(|o| o.name() == m.output);
+        let mut loc = m.loc;
+        let mut on = m.output.clone();
+        if !live {
+            on = self.layout_output_name();
+            if let Some(target) = self
+                .space
+                .outputs()
+                .find(|o| o.name() == on)
+                .and_then(|o| self.space.output_geometry(o))
+            {
+                let size = m.window.geometry().size;
+                let max_x = target.loc.x + (target.size.w - size.w).max(0);
+                let max_y = target.loc.y + (target.size.h - size.h).max(0);
+                loc = (
+                    loc.x.clamp(target.loc.x, max_x.max(target.loc.x)),
+                    loc.y.clamp(target.loc.y, max_y.max(target.loc.y)),
+                )
+                    .into();
+            }
+        }
+        self.space.map_element(m.window.clone(), loc, true);
+        // The screen it is on now; its layout adopts it the way a cross-screen
+        // hand-off does.
+        let on = self.output_under_window(&m.window).unwrap_or(on);
         let w = m.window.clone();
         let floating = m.floating;
         self.with_layout_on(&on, |layout, space, area| {
@@ -281,6 +305,45 @@ impl TheCore {
         self.refresh_windows_snapshot();
         true
     }
+    /// Minimise a window that is STASHED on an inactive workspace — without
+    /// activating that workspace (review): it leaves the stash and is recorded
+    /// against that workspace's stable id, so it restores there.
+    fn minimize_stashed(&mut self, window: &Window) -> bool {
+        let Some((ws, pos)) = self.workspaces.iter().enumerate().find_map(|(i, ws)| {
+            ws.stashed
+                .iter()
+                .position(|(w, _)| w == window)
+                .map(|j| (i, j))
+        }) else {
+            return false;
+        };
+        let Some(st) = layout::window_state(window) else {
+            return false;
+        };
+        let (w, loc) = self.workspaces[ws].stashed.remove(pos);
+        let size = w.geometry().size;
+        let center = smithay::utils::Point::<f64, smithay::utils::Logical>::from((
+            (loc.x + size.w / 2) as f64,
+            (loc.y + size.h / 2) as f64,
+        ));
+        let output = self.output_name_at(center);
+        let floating = self.workspaces[ws]
+            .layout(&output)
+            .is_none_or(|l| !l.tracks(st.id) || l.floats(st.id));
+        for layout in self.workspaces[ws].layouts.values_mut() {
+            layout.forget(&w);
+        }
+        self.minimized.push(layout::Minimized {
+            window: w,
+            loc,
+            workspace_id: self.workspaces[ws].stable_id,
+            output,
+            floating,
+        });
+        tracing::info!(win = st.id, workspace = ws, "stashed window minimised");
+        self.refresh_windows_snapshot();
+        true
+    }
     /// `Windows1.SetState`: the named state on or off, through the same paths the
     /// window's own request would take.
     pub fn set_window_state_by_id(&mut self, id: u32, state: &str, value: bool) {
@@ -289,7 +352,9 @@ impl TheCore {
             ("minimized", true) => {
                 if self.minimized_index(id).is_none() {
                     if let Some((w, _)) = self.window_by_id(id) {
-                        self.minimize_window(&w);
+                        if !self.minimize_window(&w) {
+                            self.minimize_stashed(&w);
+                        }
                     }
                 }
             }
