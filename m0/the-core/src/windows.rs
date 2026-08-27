@@ -223,16 +223,18 @@ impl TheCore {
         });
         self.arrange_all();
         if had_focus {
-            // The window on top, if any, takes over; otherwise nothing has focus.
-            let next = self.space.elements().last().cloned();
-            match next {
-                Some(w) => self.focus_new_window(&w),
-                None => {
-                    if let Some(k) = self.seat.get_keyboard() {
-                        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-                        k.set_focus(self, None, serial);
-                    }
-                }
+            // Focus must not stay on a surface that is no longer mapped. Clear it
+            // FIRST: `focus_new_window` refuses under a modal and only queues the
+            // hand-over while the overview or a keyboard layer is up, either of
+            // which would otherwise leave the keyboard pointed at nothing (review).
+            if let Some(k) = self.seat.get_keyboard() {
+                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                k.set_focus(self, None, serial);
+            }
+            // Then the window on top, if any, takes over — now, or once whatever
+            // is in front steps aside.
+            if let Some(w) = self.space.elements().last().cloned() {
+                self.focus_new_window(&w);
             }
         }
         tracing::info!(win = id, "window minimised");
