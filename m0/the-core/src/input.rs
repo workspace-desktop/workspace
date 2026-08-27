@@ -94,13 +94,28 @@ impl TheCore {
     /// event was consumed (the press ran the action; the release is swallowed so
     /// the client never sees half a click). The main three buttons are never
     /// consumed, whatever the config says.
-    fn consume_extra_button(&mut self, button: u32, state: ButtonState, device_id: &str) -> bool {
+    fn consume_extra_button(
+        &mut self,
+        button: u32,
+        state: ButtonState,
+        device_id: &str,
+        pointer_grabbed: bool,
+    ) -> bool {
+        // A release whose press was consumed is swallowed whatever else is going
+        // on — the client must never see half a click.
         if state == ButtonState::Released {
             return self
                 .swallowed_buttons
                 .remove(&(device_id.to_string(), button));
         }
         if matches!(button, 0x110..=0x112) {
+            return false;
+        }
+        // Mid-drag (a move, a resize, a gutter or tile drag) the grab owns the
+        // pointer: switching workspace or minimising the window underneath it
+        // would leave the grab's release working on a layout that is gone
+        // (Greptile). The press goes to the grab like any other button.
+        if pointer_grabbed {
             return false;
         }
         // A trusted modal owns every input event; a shell action running
@@ -635,10 +650,12 @@ impl TheCore {
 
                 // An extra button bound to an action (input.mouse.buttons) is the
                 // shell's, press and release; anything else goes on to the client.
+                let grabbed = pointer.is_grabbed();
                 if self.consume_extra_button(
                     button,
                     button_state,
                     &smithay::backend::input::Device::id(&event.device()),
+                    grabbed,
                 ) {
                     return;
                 }
