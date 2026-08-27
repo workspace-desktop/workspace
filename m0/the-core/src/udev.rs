@@ -1845,7 +1845,10 @@ fn paint_surface(
             // Virtual GPUs: no plane offloads — vmwgfx's cursor/overlay planes
             // are unreliable (black-square cursor artifacts); GL-compose
             // everything into the primary framebuffer instead.
-            if state_virtual_gpu {
+            // ...and during the hotplug pulse: a scaled cursor element would ask
+            // the hardware cursor plane to scale, which many drivers refuse, and
+            // the fallback to GL every frame jitters (review). Compose it all.
+            if state_virtual_gpu || pulse.is_some() {
                 FrameFlags::empty()
             } else {
                 FrameFlags::DEFAULT
@@ -2869,6 +2872,9 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
         })
         .map(|(crtc, _)| *crtc)
         .collect();
+    // A different monitor answering on a port it had before: rebuilt in place
+    // below, but for the person at the desk a monitor DID come and go (review).
+    let mut identity_swapped = false;
     let stale: Vec<crtc::Handle> = backend
         .surfaces
         .iter()
@@ -2887,6 +2893,7 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
                 .map(|m| &m.identity);
             if let (Some(live), Some(meta)) = (live_identity, meta_identity) {
                 if live != meta {
+                    identity_swapped = true;
                     return true;
                 }
             }
@@ -2931,7 +2938,7 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
     // disconnect+mode-change event.
     // Did the SET of screens change (a monitor came or went), as opposed to one
     // being rebuilt in place? Only a real change earns the pulse.
-    let mut topology_changed = false;
+    let mut topology_changed = identity_swapped;
     let dead_names: HashSet<String> = dead
         .iter()
         .filter(|crtc| !stale.contains(crtc))
