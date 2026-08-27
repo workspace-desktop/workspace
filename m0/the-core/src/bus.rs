@@ -140,6 +140,9 @@ pub enum DbusCmd {
     CloseWindow(u32),
     /// `Windows1.MoveToWorkspace(id, ws)` — relocate a window (`ws` pre-validated).
     MoveWindow { id: u32, ws: u32 },
+    /// `Windows1.SetState(id, state, value)` — `minimized` / `maximized` /
+    /// `fullscreen` on or off, as if the window had asked for it itself.
+    SetWindowState { id: u32, state: String, value: bool },
     /// `Outputs1.Apply(config_json)` — reconfigure the outputs (mode / position /
     /// orientation / enabled / mirror / primary). The compositor validates and applies
     /// on its thread; `reply` carries `"ok"` or `"error: <reason>"` back to the
@@ -1021,12 +1024,32 @@ impl Windows1 {
         Ok(())
     }
 
-    /// `SetState(u id, s state, b value)` — spec-reserved; the Core tracks no
-    /// maximize/minimize/fullscreen per-window state yet.
-    async fn set_state(&self, _id: u32, _state: &str, _value: bool) -> zbus::fdo::Result<()> {
-        Err(zbus::fdo::Error::NotSupported(
-            "per-window states are not implemented yet".into(),
-        ))
+    /// `SetState(u id, s state, b value)` — `minimized`, `maximized` or
+    /// `fullscreen`, on or off, applied as if the window had asked for it itself
+    /// (so the same layout rules apply). Any other state name is refused.
+    /// PRIVILEGED: shell components only.
+    async fn set_state(
+        &self,
+        id: u32,
+        state: &str,
+        value: bool,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
+        if !matches!(state, "minimized" | "maximized" | "fullscreen") {
+            return Err(zbus::fdo::Error::InvalidArgs(format!(
+                "unknown window state {state:?}; one of minimized|maximized|fullscreen"
+            )));
+        }
+        self.cmd_tx
+            .send(DbusCmd::SetWindowState {
+                id,
+                state: state.to_string(),
+                value,
+            })
+            .map_err(to_fdo)?;
+        Ok(())
     }
 
     /// `Changed()` — the window list (or any window's metadata) changed; re-read

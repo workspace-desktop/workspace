@@ -133,6 +133,23 @@ impl TheCore {
                 }
             }
         }
+        // Minimised windows are listed too — that is how the taskbar offers them
+        // back — with the workspace they belong to and the state that says why they
+        // are not on screen.
+        for m in &self.minimized {
+            if !m.window.alive() {
+                continue;
+            }
+            let ws = self
+                .workspace_index_by_id(m.workspace_id)
+                .unwrap_or(self.active_workspace);
+            let rect = smithay::utils::Rectangle::new(m.loc, m.window.geometry().size);
+            let out = m.output.clone();
+            if let Some(mut r) = record(&dh, &m.window, ws as u32, rect, focused.as_ref(), out) {
+                r.states.push("minimized".to_string());
+                records.push(r);
+            }
+        }
         records.sort_by_key(|r| r.id); // stable order for the diff + consumers
 
         let focused_id = records
@@ -157,6 +174,170 @@ impl TheCore {
 
     /// Find a window by bus id: in the Space (active workspace) or any stash.
     /// Returns the window and the workspace it lives on.
+    /// The index of the workspace with this stable id, if it still exists.
+    pub fn workspace_index_by_id(&self, stable_id: u64) -> Option<usize> {
+        self.workspaces
+            .iter()
+            .position(|ws| ws.stable_id == stable_id)
+    }
+    /// The minimised entry for a bus id.
+    fn minimized_index(&self, id: u32) -> Option<usize> {
+        self.minimized.iter().position(|m| {
+            m.window.alive() && layout::window_state(&m.window).is_some_and(|s| s.id as u32 == id)
+        })
+    }
+    /// Hide `window` until it is restored: out of the Space and every layout, into
+    /// `minimized` with what restoring needs. Focus moves to whatever is on top.
+    pub fn minimize_window(&mut self, window: &Window) -> bool {
+        if !self.space.elements().any(|w| w == window) {
+            return false;
+        }
+        let Some(st) = layout::window_state(window) else {
+            return false;
+        };
+        let id = st.id;
+        let output = self.output_under_window(window).unwrap_or_default();
+        let idx = self.active_workspace;
+        let floating = self.workspaces[idx]
+            .layout(&output)
+            .is_none_or(|l| !l.tracks(id) || l.floats(id));
+        let loc = self.space.element_location(window).unwrap_or_default();
+        let had_focus = self
+            .seat
+            .get_keyboard()
+            .and_then(|k| k.current_focus())
+            .is_some_and(|f| window.toplevel().is_some_and(|t| *t.wl_surface() == f));
+        self.cancel_pointer_grab();
+        self.forget_window_everywhere(window);
+        self.space.unmap_elem(window);
+        window.set_activated(false);
+        if let Some(t) = window.toplevel() {
+            t.send_pending_configure();
+        }
+        self.minimized.push(layout::Minimized {
+            window: window.clone(),
+            loc,
+            workspace_id: self.workspaces[idx].stable_id,
+            output,
+            floating,
+        });
+        self.arrange_all();
+        if had_focus {
+            // The window on top, if any, takes over; otherwise nothing has focus.
+            let next = self.space.elements().last().cloned();
+            match next {
+                Some(w) => self.focus_new_window(&w),
+                None => {
+                    if let Some(k) = self.seat.get_keyboard() {
+                        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                        k.set_focus(self, None, serial);
+                    }
+                }
+            }
+        }
+        tracing::info!(win = id, "window minimised");
+        self.queue_redraw();
+        self.refresh_pointer_focus();
+        self.refresh_windows_snapshot();
+        true
+    }
+    /// Put a minimised window back where it was, on the workspace it came from,
+    /// adopted by that screen's layout as tiled or floating as it was, and focus it.
+    pub fn restore_window_by_id(&mut self, id: u32) -> bool {
+        let Some(i) = self.minimized_index(id) else {
+            return false;
+        };
+        if self.modal.as_ref().is_some_and(|s| s.alive()) {
+            tracing::info!(id, "restore refused: a system modal is active");
+            return false;
+        }
+        let m = self.minimized.remove(i);
+        if !m.window.alive() {
+            return false;
+        }
+        if self.overview_showing() {
+            self.set_overview(false, true);
+        }
+        if let Some(ws) = self.workspace_index_by_id(m.workspace_id) {
+            if ws != self.active_workspace {
+                self.activate_workspace(ws as u32);
+            }
+        }
+        self.space.map_element(m.window.clone(), m.loc, true);
+        // The screen it is on now (the one it was on may have gone); its layout
+        // adopts it the way a cross-screen hand-off does.
+        let on = self
+            .output_under_window(&m.window)
+            .unwrap_or_else(|| m.output.clone());
+        let w = m.window.clone();
+        let floating = m.floating;
+        self.with_layout_on(&on, |layout, space, area| {
+            layout.adopt(space, area, w, floating)
+        });
+        self.arrange_all();
+        self.focus_new_window(&m.window);
+        tracing::info!(id, "window restored");
+        self.queue_redraw();
+        self.refresh_windows_snapshot();
+        true
+    }
+    /// `Windows1.SetState`: the named state on or off, through the same paths the
+    /// window's own request would take.
+    pub fn set_window_state_by_id(&mut self, id: u32, state: &str, value: bool) {
+        use smithay::wayland::shell::xdg::XdgShellHandler;
+        match (state, value) {
+            ("minimized", true) => {
+                if self.minimized_index(id).is_none() {
+                    if let Some((w, _)) = self.window_by_id(id) {
+                        self.minimize_window(&w);
+                    }
+                }
+            }
+            ("minimized", false) => {
+                self.restore_window_by_id(id);
+            }
+            (other, value) => {
+                // Maximise / fullscreen need the window on screen first.
+                if self.minimized_index(id).is_some() && !self.restore_window_by_id(id) {
+                    return;
+                }
+                let Some((w, _)) = self.window_by_id(id) else {
+                    return;
+                };
+                let Some(t) = w.toplevel().cloned() else {
+                    return;
+                };
+                match (other, value) {
+                    ("maximized", true) => self.maximize_request(t),
+                    ("maximized", false) => self.unmaximize_request(t),
+                    ("fullscreen", true) => self.fullscreen_request(t, None),
+                    ("fullscreen", false) => self.unfullscreen_request(t),
+                    _ => tracing::warn!(state = other, "SetState: unknown window state"),
+                }
+            }
+        }
+    }
+    /// Is `window` a tile with at least one other tile on its screen?
+    pub fn tiled_with_neighbours(&self, window: &Window) -> bool {
+        let Some(st) = layout::window_state(window) else {
+            return false;
+        };
+        let Some(on) = self.output_under_window(window) else {
+            return false;
+        };
+        let idx = self.active_workspace;
+        let Some(layout) = self.workspaces[idx].layout(&on) else {
+            return false;
+        };
+        if !layout.tracks(st.id) || layout.floats(st.id) {
+            return false;
+        }
+        self.space.elements().any(|w| {
+            w != window
+                && layout::window_state(w)
+                    .is_some_and(|o| layout.tracks(o.id) && !layout.floats(o.id))
+        })
+    }
     fn window_by_id(&self, id: u32) -> Option<(Window, usize)> {
         if let Some(w) = self
             .space
@@ -172,6 +353,13 @@ impl TheCore {
                 }
             }
         }
+        if let Some(i) = self.minimized_index(id) {
+            let m = &self.minimized[i];
+            let ws = self
+                .workspace_index_by_id(m.workspace_id)
+                .unwrap_or(self.active_workspace);
+            return Some((m.window.clone(), ws));
+        }
         None
     }
 
@@ -179,6 +367,11 @@ impl TheCore {
     /// lives on another one (the taskbar's click behaviour). Leaves the overview if
     /// it's open — activating a concrete window is a "take me there" action.
     pub fn focus_window_by_id(&mut self, id: u32) {
+        // Activating a minimised window is how it comes back (the taskbar's click).
+        if self.minimized_index(id).is_some() {
+            self.restore_window_by_id(id);
+            return;
+        }
         // A live system modal (the-prompt) holds ALL input exclusively (S2): a
         // focus switch must never take the keyboard out from under it — that would
         // keylog the password/consent prompt. Same guard refresh_layer_keyboard_focus

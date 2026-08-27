@@ -315,7 +315,27 @@ impl XdgShellHandler for TheCore {
         let _ = self.popups.track_popup(PopupKind::Xdg(surface));
     }
 
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        let Some(window) = self
+            .space
+            .elements()
+            .find(|w| {
+                w.toplevel()
+                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
+            })
+            .cloned()
+        else {
+            return; // not mapped (or already minimised): nothing to hide
+        };
+        self.minimize_window(&window);
+    }
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        // A minimised window that closes must not stay restorable as a ghost.
+        self.minimized.retain(|m| {
+            m.window
+                .toplevel()
+                .is_some_and(|t| t.wl_surface() != surface.wl_surface())
+        });
         // A window that dies while macOS-fullscreened must not leak its origin
         // record; its dedicated workspace collapses via the invariant.
         let dead = self
@@ -467,8 +487,18 @@ impl XdgShellHandler for TheCore {
             crate::layout::set_premaximize_geometry(&window, Some(prev));
         }
 
-        let own_workspace = crate::state::layout_config().maximize_to_new_workspace
-            && self.screen_has_workspaces(&window);
+        // `layout.maximize`: in place, a workspace of its own, or automatic — own
+        // workspace exactly when the window is tiled with neighbours, where filling
+        // the screen in place would either un-tile everyone else or (as tiled.rs
+        // does) be undone by the next arrange, which is the "maximise does nothing"
+        // the user reported.
+        let mode = crate::state::layout_config().maximize;
+        let own_workspace = self.screen_has_workspaces(&window)
+            && match mode {
+                crate::state::MaximizeMode::OwnWorkspace => true,
+                crate::state::MaximizeMode::InPlace => false,
+                crate::state::MaximizeMode::Auto => self.tiled_with_neighbours(&window),
+            };
         if own_workspace {
             // Records the origin workspace and collapses the home on the way back.
             self.fullscreen_to_new_workspace(&window);

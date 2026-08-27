@@ -1045,10 +1045,17 @@ impl TheCore {
 
     /// Whether workspace `idx` holds any window (live windows only).
     fn workspace_occupied(&self, idx: usize) -> bool {
+        // A minimised window still belongs to its workspace; collapsing that
+        // workspace would leave it nowhere to be restored to.
+        let stable = self.workspaces[idx].stable_id;
+        let minimised_here = self
+            .minimized
+            .iter()
+            .any(|m| m.workspace_id == stable && m.window.alive());
         if idx == self.active_workspace {
-            self.space.elements().next().is_some()
+            self.space.elements().next().is_some() || minimised_here
         } else {
-            self.workspaces[idx].stashed.iter().any(|(w, _)| w.alive())
+            self.workspaces[idx].stashed.iter().any(|(w, _)| w.alive()) || minimised_here
         }
     }
 

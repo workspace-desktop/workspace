@@ -67,6 +67,94 @@ impl TheCore {
         self.queue_redraw();
     }
 
+    /// The scroll multiplier for the device class `device_id` (a libinput sysname)
+    /// belongs to: touchpads and mice have their own.
+    fn scroll_multiplier_for(&self, device_id: &str) -> f64 {
+        if self.touchpad_ids.contains(device_id) {
+            self.input_cfg.touchpad.scroll_multiplier()
+        } else {
+            self.input_cfg.mouse.scroll_multiplier()
+        }
+    }
+    /// Handle an extra mouse button bound to an action. Returns true when the
+    /// event was consumed (the press ran the action; the release is swallowed so
+    /// the client never sees half a click). The main three buttons are never
+    /// consumed, whatever the config says.
+    fn consume_extra_button(&mut self, button: u32, state: ButtonState, device_id: &str) -> bool {
+        if state == ButtonState::Released {
+            return self.swallowed_buttons.remove(&button);
+        }
+        if matches!(button, 0x110..=0x112) {
+            return false;
+        }
+        let cfg = if self.touchpad_ids.contains(device_id) {
+            &self.input_cfg.touchpad
+        } else {
+            &self.input_cfg.mouse
+        };
+        let Some(action) = cfg.button_action(button) else {
+            return false;
+        };
+        if action == crate::inputcfg::ButtonAction::Passthrough {
+            return false;
+        }
+        self.swallowed_buttons.insert(button);
+        self.run_button_action(action);
+        true
+    }
+    fn run_button_action(&mut self, action: crate::inputcfg::ButtonAction) {
+        use crate::inputcfg::ButtonAction as A;
+        use smithay::wayland::shell::xdg::XdgShellHandler;
+        match action {
+            A::Passthrough => {}
+            A::Overview => self.toggle_overview(),
+            A::Launcher => self.toggle_launcher(),
+            A::WorkspacePrev | A::WorkspaceNext => {
+                let step: i32 = if action == A::WorkspacePrev { -1 } else { 1 };
+                let last = self.workspaces.len() as i32 - 1;
+                if last >= 0 {
+                    let next = (self.active_workspace as i32 + step).clamp(0, last);
+                    if next as usize != self.active_workspace {
+                        self.activate_workspace(next as u32);
+                        self.queue_redraw();
+                    }
+                }
+            }
+            A::Minimize | A::Maximize | A::CloseWindow => {
+                let Some(window) = self.focused_window() else {
+                    return;
+                };
+                match action {
+                    A::Minimize => {
+                        self.minimize_window(&window);
+                    }
+                    A::Maximize => {
+                        if let Some(t) = window.toplevel().cloned() {
+                            if crate::layout::premaximize_geometry(&window).is_some() {
+                                self.unmaximize_request(t);
+                            } else {
+                                self.maximize_request(t);
+                            }
+                        }
+                    }
+                    A::CloseWindow => {
+                        if let Some(t) = window.toplevel() {
+                            t.send_close();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    /// The window that has keyboard focus, if it is a mapped toplevel.
+    fn focused_window(&self) -> Option<smithay::desktop::Window> {
+        let focus = self.seat.get_keyboard()?.current_focus()?;
+        self.space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| *t.wl_surface() == focus))
+            .cloned()
+    }
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         match event {
             InputEvent::Keyboard { event, .. } => {
@@ -519,6 +607,16 @@ impl TheCore {
                 // BTN_LEFT / BTN_RIGHT from linux/input-event-codes.h.
                 const BTN_LEFT: u32 = 0x110;
                 const BTN_RIGHT: u32 = 0x111;
+
+                // An extra button bound to an action (input.mouse.buttons) is the
+                // shell's, press and release; anything else goes on to the client.
+                if self.consume_extra_button(
+                    button,
+                    button_state,
+                    &smithay::backend::input::Device::id(&event.device()),
+                ) {
+                    return;
+                }
 
                 // Swallow the left-release that matches a press we consumed as a tab /
                 // detach-button click, so the client never sees a bare mouse-up.
@@ -1002,6 +1100,13 @@ impl TheCore {
                 let vertical_amount = event.amount(Axis::Vertical).unwrap_or_else(|| {
                     event.amount_v120(Axis::Vertical).unwrap_or(0.0) * 15.0 / 120.
                 });
+                // Scroll speed: libinput has no such knob, so the compositor scales the
+                // deltas — per class of device, because a wheel notch and a finger
+                // swipe want different distances (input.mouse/touchpad.scrollSpeed).
+                let scroll_mult = self
+                    .scroll_multiplier_for(&smithay::backend::input::Device::id(&event.device()));
+                let horizontal_amount = horizontal_amount * scroll_mult;
+                let vertical_amount = vertical_amount * scroll_mult;
 
                 // GNOME: while the overview picker owns the screen, the wheel
                 // walks workspaces instead of scrolling any client. One step per
@@ -1076,8 +1181,10 @@ impl TheCore {
                 // session: sub-threshold residue must not combine with a LATER
                 // chord/overview gesture into a surprise switch (bot review).
                 self.overview_scroll_accum = 0.0;
-                let horizontal_amount_discrete = event.amount_v120(Axis::Horizontal);
-                let vertical_amount_discrete = event.amount_v120(Axis::Vertical);
+                let horizontal_amount_discrete =
+                    event.amount_v120(Axis::Horizontal).map(|v| v * scroll_mult);
+                let vertical_amount_discrete =
+                    event.amount_v120(Axis::Vertical).map(|v| v * scroll_mult);
 
                 let mut frame = AxisFrame::new(event.time_msec()).source(source);
                 if horizontal_amount != 0.0 {
