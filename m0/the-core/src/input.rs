@@ -76,13 +76,29 @@ impl TheCore {
             self.input_cfg.mouse.scroll_multiplier()
         }
     }
+    /// A scaled v120 delta as the whole number the wire carries, keeping the
+    /// fraction for the next event on the same device and axis (0 = horizontal,
+    /// 1 = vertical). A high-resolution wheel scaled by 0.5 is a stream of 30s that
+    /// would otherwise all truncate to 0.
+    fn v120_whole(&mut self, device_id: &str, axis: u8, scaled: f64) -> i32 {
+        let carry = self
+            .scroll_v120_carry
+            .entry((device_id.to_string(), axis))
+            .or_insert(0.0);
+        let total = *carry + scaled;
+        let whole = total.trunc();
+        *carry = total - whole;
+        whole as i32
+    }
     /// Handle an extra mouse button bound to an action. Returns true when the
     /// event was consumed (the press ran the action; the release is swallowed so
     /// the client never sees half a click). The main three buttons are never
     /// consumed, whatever the config says.
     fn consume_extra_button(&mut self, button: u32, state: ButtonState, device_id: &str) -> bool {
         if state == ButtonState::Released {
-            return self.swallowed_buttons.remove(&button);
+            return self
+                .swallowed_buttons
+                .remove(&(device_id.to_string(), button));
         }
         if matches!(button, 0x110..=0x112) {
             return false;
@@ -104,7 +120,10 @@ impl TheCore {
         if action == crate::inputcfg::ButtonAction::Passthrough {
             return false;
         }
-        self.swallowed_buttons.insert(button);
+        // Keyed by device too: two mice pressing the same code must each keep
+        // their own release to swallow (review).
+        self.swallowed_buttons
+            .insert((device_id.to_string(), button));
         self.run_button_action(action);
         true
     }
@@ -1109,8 +1128,8 @@ impl TheCore {
                 // Scroll speed: libinput has no such knob, so the compositor scales the
                 // deltas — per class of device, because a wheel notch and a finger
                 // swipe want different distances (input.mouse/touchpad.scrollSpeed).
-                let scroll_mult = self
-                    .scroll_multiplier_for(&smithay::backend::input::Device::id(&event.device()));
+                let dev_id = smithay::backend::input::Device::id(&event.device());
+                let scroll_mult = self.scroll_multiplier_for(&dev_id);
                 let horizontal_amount = horizontal_amount * scroll_mult;
                 let vertical_amount = vertical_amount * scroll_mult;
 
@@ -1196,13 +1215,15 @@ impl TheCore {
                 if horizontal_amount != 0.0 {
                     frame = frame.value(Axis::Horizontal, horizontal_amount);
                     if let Some(discrete) = horizontal_amount_discrete {
-                        frame = frame.v120(Axis::Horizontal, discrete as i32);
+                        let whole = self.v120_whole(&dev_id, 0, discrete);
+                        frame = frame.v120(Axis::Horizontal, whole);
                     }
                 }
                 if vertical_amount != 0.0 {
                     frame = frame.value(Axis::Vertical, vertical_amount);
                     if let Some(discrete) = vertical_amount_discrete {
-                        frame = frame.v120(Axis::Vertical, discrete as i32);
+                        let whole = self.v120_whole(&dev_id, 1, discrete);
+                        frame = frame.v120(Axis::Vertical, whole);
                     }
                 }
 

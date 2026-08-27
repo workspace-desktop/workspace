@@ -308,7 +308,7 @@ impl TheCore {
     /// Minimise a window that is STASHED on an inactive workspace — without
     /// activating that workspace (review): it leaves the stash and is recorded
     /// against that workspace's stable id, so it restores there.
-    fn minimize_stashed(&mut self, window: &Window) -> bool {
+    pub(crate) fn minimize_stashed(&mut self, window: &Window) -> bool {
         let Some((ws, pos)) = self.workspaces.iter().enumerate().find_map(|(i, ws)| {
             ws.stashed
                 .iter()
@@ -366,9 +366,16 @@ impl TheCore {
                 if self.minimized_index(id).is_some() && !self.restore_window_by_id(id) {
                     return;
                 }
-                let Some((w, _)) = self.window_by_id(id) else {
+                let Some((w, ws)) = self.window_by_id(id) else {
                     return;
                 };
+                // The request paths only do their full work on a window in the
+                // Space (a stashed one gets a bare configure and no marker, so the
+                // snapshot would keep calling it unmaximised — review). Bring its
+                // workspace up, as Activate would.
+                if ws != self.active_workspace {
+                    self.activate_workspace(ws as u32);
+                }
                 let Some(t) = w.toplevel().cloned() else {
                     return;
                 };

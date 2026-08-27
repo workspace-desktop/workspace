@@ -308,7 +308,11 @@ pub struct TheCore {
     pub touchpad_ids: std::collections::HashSet<String>,
     /// Extra-button presses an action consumed; the matching release is swallowed
     /// too so no client ever sees a bare mouse-up.
-    pub swallowed_buttons: std::collections::HashSet<u32>,
+    pub swallowed_buttons: std::collections::HashSet<(String, u32)>,
+    /// Fractional v120 scroll left over after scaling, per (device, axis): the
+    /// wire carries whole units, and dropping the fraction on every event would
+    /// under-scroll a high-resolution wheel forever (review).
+    pub scroll_v120_carry: std::collections::HashMap<(String, u8), f64>,
     /// Re-entrancy guard for [`TheCore::ensure_workspace_invariant`].
     pub workspace_invariant_running: bool,
     /// The fixed set of workspaces. Each owns its placement [`Layout`] and, while
@@ -761,6 +765,7 @@ impl TheCore {
             minimized: Vec::new(),
             touchpad_ids: std::collections::HashSet::new(),
             swallowed_buttons: std::collections::HashSet::new(),
+            scroll_v120_carry: std::collections::HashMap::new(),
             workspace_invariant_running: false,
             workspaces,
             win_ids: WinIdAllocator::default(),
@@ -2941,7 +2946,9 @@ impl TheCore {
             .remove(&smithay::backend::input::Device::id(device));
         // A release we were waiting to swallow will never come from a device that
         // is gone; a stale entry would swallow a real click of that code later.
-        self.swallowed_buttons.clear();
+        let gone = smithay::backend::input::Device::id(device);
+        self.swallowed_buttons.retain(|(dev, _)| *dev != gone);
+        self.scroll_v120_carry.retain(|(dev, _), _| *dev != gone);
         self.publish_input_state();
     }
 

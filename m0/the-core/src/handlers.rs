@@ -325,7 +325,22 @@ impl XdgShellHandler for TheCore {
             })
             .cloned()
         else {
-            return; // not mapped (or already minimised): nothing to hide
+            // Not in the Space: on an inactive workspace (stashed), or already
+            // minimised. A stashed window's request is honoured in place (review).
+            let stashed = self.workspaces.iter().find_map(|ws| {
+                ws.stashed
+                    .iter()
+                    .map(|(w, _)| w)
+                    .find(|w| {
+                        w.toplevel()
+                            .is_some_and(|t| t.wl_surface() == surface.wl_surface())
+                    })
+                    .cloned()
+            });
+            if let Some(w) = stashed {
+                self.minimize_stashed(&w);
+            }
+            return;
         };
         self.minimize_window(&window);
     }
