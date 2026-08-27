@@ -139,6 +139,9 @@ impl TheCore {
         // their own release to swallow (review).
         self.swallowed_buttons
             .insert((device_id.to_string(), button));
+        // A bound button IS the gesture; a Super held meanwhile must not fire the
+        // bare-Super overview on its release as well (CodeRabbit).
+        self.pending_super_overview = false;
         self.run_button_action(action);
         true
     }
