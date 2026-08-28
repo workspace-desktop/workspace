@@ -1384,27 +1384,36 @@ impl TheCore {
 
         let keyboard = self.seat.get_keyboard().unwrap();
 
-        // An on-demand grant ends with its layer: hand the keyboard back to the
-        // window it came from, unless the user clicked elsewhere meanwhile. Under a
-        // modal owner there is nothing to hand back to — the owner saved its own
-        // restore target when it took over.
+        // The on-demand grant, if one is live: `on_demand_layer` holds the keyboard
+        // non-modally, `focus_before_on_demand` is the window to hand it back to.
+        // What has become of it is decided here, BEFORE the exclusive owner, and
+        // every outcome is explicit:
+        //  - a window holds the keyboard (a click took it back) → the grant is over;
+        //  - the layer is gone → the keyboard goes back to the saved window, unless
+        //    an exclusive owner is taking over (it inherits the saved window below);
+        //  - nothing alive holds the keyboard (a modal just closed, the focused
+        //    surface went away) → back to the layer, which held it when that
+        //    happened. A live surface that is neither (a popup grab) is left alone.
         if let Some(layer) = self.on_demand_layer.clone() {
-            if !on_demand_mapped.contains(&layer) {
+            let current = keyboard.current_focus();
+            let current_is_window = current.as_ref().is_some_and(|s| self.is_mapped_toplevel(s));
+            let nothing_holds = current.as_ref().is_none_or(|s| !s.alive());
+            if current_is_window {
                 self.on_demand_layer = None;
-                let current = keyboard.current_focus();
-                if target.is_none() && (current.is_none() || current.as_ref() == Some(&layer)) {
-                    let restore = self.focus_before_on_demand.take().filter(|s| {
-                        s.alive()
-                            && self
-                                .space
-                                .elements()
-                                .any(|w| w.toplevel().is_some_and(|t| t.wl_surface() == s))
-                    });
+                self.focus_before_on_demand = None;
+            } else if !on_demand_mapped.contains(&layer) {
+                self.on_demand_layer = None;
+                if target.is_none() {
+                    let restore = self
+                        .focus_before_on_demand
+                        .take()
+                        .filter(|s| self.is_mapped_toplevel(s));
                     self.set_window_activation(restore.as_ref());
                     keyboard.set_focus(self, restore, SERIAL_COUNTER.next_serial());
-                } else {
-                    self.focus_before_on_demand = None;
                 }
+            } else if target.is_none() && nothing_holds {
+                self.set_window_activation(None);
+                keyboard.set_focus(self, Some(layer), SERIAL_COUNTER.next_serial());
             }
         }
 
@@ -1419,18 +1428,17 @@ impl TheCore {
         match target {
             Some(layer) => {
                 if prev.is_none() {
-                    // window -> layer: remember the window to return to. If an
-                    // on-demand layer STILL holds the keyboard, the window is the
-                    // one it took it from; if a window click has since taken the
-                    // keyboard back, that window is the one — the on-demand
-                    // bookkeeping is stale then, and is dropped either way.
+                    // window -> layer: remember the window to return to. A live
+                    // on-demand grant hands over the window IT took the keyboard
+                    // from (the block above has already forgotten a grant a window
+                    // click ended); otherwise it is whatever holds the keyboard now.
                     let current = keyboard.current_focus();
-                    let on_demand_holds = self
-                        .on_demand_layer
-                        .take()
-                        .is_some_and(|l| current.as_ref() == Some(&l));
+                    self.on_demand_layer = None;
                     let saved = self.focus_before_on_demand.take();
-                    self.focus_before_layer = if on_demand_holds { saved } else { current };
+                    self.focus_before_layer = match saved {
+                        Some(w) if self.is_mapped_toplevel(&w) => Some(w),
+                        _ => current,
+                    };
                 }
                 // A keyboard-interactive layer (the launcher) owns focus: it is modal,
                 // so deactivate every window (none should still render as active) and
@@ -1520,14 +1528,26 @@ impl TheCore {
     /// when the layer unmaps. Never called while an exclusive layer owns the keyboard.
     pub(crate) fn focus_on_demand_layer(&mut self, layer: WlSurface, serial: Serial) {
         let keyboard = self.seat.get_keyboard().unwrap();
-        // The window to return to is whatever holds the keyboard now — unless that
-        // is this layer already (a second click), in which case keep the earlier one.
-        if keyboard.current_focus().as_ref() != Some(&layer) {
-            self.focus_before_on_demand = keyboard.current_focus();
+        // The window to return to is the one holding the keyboard now. A second
+        // click on the layer, or a click on ANOTHER on-demand layer while this one
+        // holds it, keeps the saved window — a layer is not a place to return to.
+        let current = keyboard.current_focus();
+        if current.as_ref().is_some_and(|s| self.is_mapped_toplevel(s)) {
+            self.focus_before_on_demand = current;
         }
         self.on_demand_layer = Some(layer.clone());
         self.set_window_activation(None);
         keyboard.set_focus(self, Some(layer), serial);
+    }
+
+    /// Is `surface` the toplevel of a window mapped in the Space right now — a place
+    /// keyboard focus can be handed back to?
+    fn is_mapped_toplevel(&self, surface: &WlSurface) -> bool {
+        surface.alive()
+            && self
+                .space
+                .elements()
+                .any(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
     }
 
     /// Set `xdg_toplevel.activated` on every mapped window: `true` only for the one
