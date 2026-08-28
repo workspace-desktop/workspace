@@ -820,10 +820,22 @@ impl TheCore {
                 {
                     let loc = pointer.current_location();
 
+                    // An ON-DEMAND layer under the pointer (a bar set to keyboard:
+                    // on-demand, the wallpaper's edit HUD) takes the press — checked
+                    // FIRST, before Super-drag, a stack tab or a gutter under it could
+                    // act on the window beneath. It gets the keyboard non-modally: the
+                    // next window click takes it back.
+                    let on_demand = self.on_demand_layer_under(loc);
+                    if let Some(layer) = on_demand.clone() {
+                        self.focus_on_demand_layer(layer, serial);
+                    }
+
                     // Super+drag a window from anywhere on it: LEFT moves (free-move if
                     // floating, re-tile grab if tiled), RIGHT resizes a floating window
                     // from the nearest corner. Beats aiming at a titlebar / CSD edge.
-                    if keyboard.modifier_state().logo && (button == BTN_LEFT || button == BTN_RIGHT)
+                    if on_demand.is_none()
+                        && keyboard.modifier_state().logo
+                        && (button == BTN_LEFT || button == BTN_RIGHT)
                     {
                         if let Some((window, _)) =
                             self.space.element_under(loc).map(|(w, l)| (w.clone(), l))
@@ -876,7 +888,7 @@ impl TheCore {
                     // out of the stack, otherwise the tab switches the active window.
                     // Both return the window to focus, so the block below is shared.
                     // Detach is checked first (its button sits inside the tab).
-                    let tab_win = if button == BTN_LEFT {
+                    let tab_win = if on_demand.is_none() && button == BTN_LEFT {
                         let out = self.output_name_at(loc);
                         self.with_layout_on(&out, |layout, _, _| {
                             layout.tab_detach(loc).or_else(|| layout.click_tab(loc))
@@ -922,7 +934,7 @@ impl TheCore {
                     // instead of focusing a window. (The grab only lives while left is
                     // held, so don't start it for other buttons.) Floating returns Move
                     // (ignored here), so only ResizeGutter diverts.
-                    let action = if button == BTN_LEFT {
+                    let action = if on_demand.is_none() && button == BTN_LEFT {
                         // The gutter under the cursor belongs to the layout of the
                         // screen the cursor is on — a single-output lookup could only
                         // ever find gutters on one monitor, so a tiled window was not
@@ -934,11 +946,9 @@ impl TheCore {
                     } else {
                         PointerAction::None
                     };
-                    if let Some(layer) = self.on_demand_layer_under(loc) {
-                        // A click on an ON-DEMAND layer (a bar set to keyboard:
-                        // on-demand, the wallpaper's edit HUD) hands it the keyboard
-                        // — non-modally: the next window click takes it back.
-                        self.focus_on_demand_layer(layer, serial);
+                    if on_demand.is_some() {
+                        // Handled above: the layer has the keyboard; the press itself
+                        // still goes to the client through pointer.button below.
                     } else if let PointerAction::ResizeGutter { gutter } = action {
                         let start_data = PointerGrabStartData {
                             focus: None,

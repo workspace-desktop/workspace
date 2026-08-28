@@ -269,6 +269,11 @@ pub struct TheCore {
     /// hook (see `CompositorHandler::new_surface`) consults this set and legalizes
     /// the reset state instead of letting the client die.
     pub dead_layer_surfaces: std::collections::HashSet<crate::handlers::SurfaceId>,
+    /// True when the backend sets the OUTPUT transform to `Flipped180` as its own
+    /// scanout arrangement (winit renders into a window whose rows are already
+    /// GL-oriented) rather than as a rotation the user asked for. Captures must
+    /// not treat it as one: see [`TheCore::visible_transform`].
+    pub nested_output_flip: bool,
     /// The keyboard-interactive layer surface we currently treat as the keyboard-focus
     /// owner (e.g. the launcher), if any. Tracked so focus is only (re)assigned when
     /// the *owning layer* changes, never re-grabbed out from under a focus the user
@@ -356,6 +361,11 @@ pub struct TheCore {
     /// confirm on `self.modal` alone races two back-to-back spawns — gate on the PROCESS,
     /// which is alive for the whole in-flight+visible window.
     pub prompt_child: Option<std::process::Child>,
+    /// Prompts killed by a cancel or the deadline, waiting to be reaped off the
+    /// dispatch path (see `kill_prompt_reap_later`). Out of `prompt_child` at
+    /// once, so a confirm arriving within the reap window is not refused as
+    /// "already active", nor reaped with a blocking wait.
+    pub dying_prompts: Vec<std::process::Child>,
 
     /// The resident the-portal process (consent portal / polkit-agent host), spawned once at
     /// startup with a `Channel::Portal` control fd. Killed on Drop.
@@ -749,6 +759,7 @@ impl TheCore {
             pending_vt_release: std::collections::HashMap::new(),
             ws_slide: None,
             dead_layer_surfaces: std::collections::HashSet::new(),
+            nested_output_flip: false,
             focused_layer: None,
             focus_before_layer: None,
             on_demand_layer: None,
@@ -770,6 +781,7 @@ impl TheCore {
             pending_confirm: None,
             modal_ns: None,
             prompt_child: None,
+            dying_prompts: Vec::new(),
             modal_claimed: false,
             portal_child: None,
             portal_guard: RespawnGuard::default(),
@@ -1795,6 +1807,18 @@ impl TheCore {
     }
 
     /// The output under `pos` (global logical), else the layout output.
+    /// The rotation the user sees on `output` — its transform, except under the
+    /// nested backend, whose `Flipped180` is a scanout arrangement, not a rotation
+    /// (see `nested_output_flip`). What the capture paths map regions and choose
+    /// their render transform by.
+    pub fn visible_transform(&self, output: &Output) -> smithay::utils::Transform {
+        if self.nested_output_flip {
+            smithay::utils::Transform::Normal
+        } else {
+            output.current_transform()
+        }
+    }
+
     pub fn output_name_at(&self, pos: Point<f64, Logical>) -> String {
         let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
         self.space
@@ -2298,6 +2322,11 @@ impl TheCore {
     /// non-zero exit. Drives both the post-spawn timer and the next-spawn backstop
     /// in [`Self::spawn_launcher`]; keeps `launcher_children` (and zombies) bounded.
     pub fn reap_launchers(&mut self) {
+        // Prompts killed by a cancel or the deadline: reap the ones that are waitable,
+        // keep trying the rest on later passes. Their modal state was cleared when
+        // they were killed.
+        self.dying_prompts
+            .retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_))));
         // The-prompt: reap it when it exits, and drop any modal role it never claimed so a
         // prompt that died before mapping its surface can't wedge every future confirm.
         if let Some(child) = self.prompt_child.as_mut() {
@@ -2636,13 +2665,16 @@ impl TheCore {
 
     /// Kill the-prompt and arm the reap timer — never `wait()` on this thread.
     /// `Child::wait()` on the compositor dispatch thread blocks if the child is
-    /// not immediately waitable, freezing input and render; the child stays in
-    /// `prompt_child` and [`Self::reap_launchers`] drains it 100 ms later (a
-    /// SIGKILLed child is waitable almost at once). Shared by the deadline path
-    /// and [`Self::cancel_prompt`].
+    /// not immediately waitable, freezing input and render. The child moves to
+    /// `dying_prompts` — out of the active slot, so the next confirm is neither
+    /// refused as "already active" nor made to reap it synchronously — and
+    /// [`Self::reap_launchers`] drains it 100 ms later (a SIGKILLed child is
+    /// waitable almost at once). Shared by the deadline path and
+    /// [`Self::cancel_prompt`].
     fn kill_prompt_reap_later(&mut self) {
-        if let Some(child) = self.prompt_child.as_mut() {
+        if let Some(mut child) = self.prompt_child.take() {
             let _ = child.kill();
+            self.dying_prompts.push(child);
         }
         let reap = Timer::from_duration(Duration::from_millis(100));
         if self

@@ -1420,13 +1420,17 @@ impl TheCore {
             Some(layer) => {
                 if prev.is_none() {
                     // window -> layer: remember the window to return to. If an
-                    // on-demand layer held the keyboard, the window is the one IT
-                    // took it from; the on-demand grant is over either way.
-                    self.focus_before_layer = if self.on_demand_layer.take().is_some() {
-                        self.focus_before_on_demand.take()
-                    } else {
-                        keyboard.current_focus()
-                    };
+                    // on-demand layer STILL holds the keyboard, the window is the
+                    // one it took it from; if a window click has since taken the
+                    // keyboard back, that window is the one — the on-demand
+                    // bookkeeping is stale then, and is dropped either way.
+                    let current = keyboard.current_focus();
+                    let on_demand_holds = self
+                        .on_demand_layer
+                        .take()
+                        .is_some_and(|l| current.as_ref() == Some(&l));
+                    let saved = self.focus_before_on_demand.take();
+                    self.focus_before_layer = if on_demand_holds { saved } else { current };
                 }
                 // A keyboard-interactive layer (the launcher) owns focus: it is modal,
                 // so deactivate every window (none should still render as active) and
@@ -1475,13 +1479,18 @@ impl TheCore {
     /// location — by its toplevel surface. `None` when it is not stashed anywhere
     /// (or its location is on no live screen).
     fn stashed_output(&self, surface: &WlSurface) -> Option<smithay::output::Output> {
-        let loc = self
+        let (window, loc) = self
             .workspaces
             .iter()
             .flat_map(|ws| ws.stashed.iter())
             .find(|(w, _)| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
-            .map(|(_, loc)| *loc)?;
-        let name = self.output_name_at(loc.to_f64());
+            .map(|(w, loc)| (w.clone(), *loc))?;
+        // By its CENTRE, as `output_name_for_window` and the stash bookkeeping
+        // decide ownership — a window straddling two screens must resolve to the
+        // same one everywhere.
+        let size = window.geometry().size;
+        let centre = Point::<i32, Logical>::from((loc.x + size.w / 2, loc.y + size.h / 2));
+        let name = self.output_name_at(centre.to_f64());
         self.space.outputs().find(|o| o.name() == name).cloned()
     }
 

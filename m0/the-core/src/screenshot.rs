@@ -45,15 +45,18 @@ pub fn path_for(name: &str) -> Option<PathBuf> {
     shots_dir().map(|d| d.join(file))
 }
 
-/// The tracker transform that makes an offscreen render read back as the live screen
-/// shows it. The GLES frame projection is `flip · transform⁻¹` (the flip is for the
-/// scanout orientation), and a texture read back through `copy_framebuffer` comes out
-/// with its rows bottom-up — so the offscreen tracker has to fold one more vertical
-/// flip in. Derived from smithay's own matrices rather than typed as a table: the
-/// transform `t` for which `flip · t⁻¹ == output_transform⁻¹`. `Normal` gives
-/// `Flipped180`, the value this path always used; a rotated output gets its rotation
-/// composed in, which is what made 90°/270° captures come out wrong before.
-pub fn capture_transform(output_transform: Transform) -> Transform {
+/// The tracker transform that makes an offscreen render read back as the screen
+/// shows it, for a USER-VISIBLE rotation `rotation` (`TheCore::visible_transform` —
+/// never the nested backend's own `Flipped180` scanout arrangement, which is not a
+/// rotation and would flip every nested capture). The GLES frame projection is
+/// `flip · transform⁻¹` (the flip is for the scanout orientation), and a texture read
+/// back through `copy_framebuffer` comes out with its rows bottom-up — so the
+/// offscreen tracker has to fold one more vertical flip in. Derived from smithay's own
+/// matrices rather than typed as a table: the transform `t` for which
+/// `flip · t⁻¹ == rotation⁻¹`. `Normal` gives `Flipped180`, the value this path always
+/// used; a rotated output gets its rotation composed in, which is what made 90°/270°
+/// captures come out wrong before.
+pub fn capture_transform(rotation: Transform) -> Transform {
     const ALL: [Transform; 8] = [
         Transform::Normal,
         Transform::_90,
@@ -65,7 +68,7 @@ pub fn capture_transform(output_transform: Transform) -> Transform {
         Transform::Flipped270,
     ];
     let flip = Transform::Flipped180.matrix();
-    let want = output_transform.invert().matrix();
+    let want = rotation.invert().matrix();
     ALL.into_iter()
         .find(|t| flip * t.invert().matrix() == want)
         // The eight transforms are closed under this product, so one always
@@ -76,7 +79,8 @@ pub fn capture_transform(output_transform: Transform) -> Transform {
 /// Where an output-local LOGICAL `region` lands in the output's buffer, in the
 /// orientation the screen shows it (top-down rows): scaled by the output's fractional
 /// scale, clamped to the output's LOGICAL extent (the rotated one), then mapped through
-/// the output transform. `None` when the region misses the output entirely.
+/// `rotation` — the user-visible one (`TheCore::visible_transform`), not the nested
+/// backend's scanout flip. `None` when the region misses the output entirely.
 ///
 /// Both capture paths go through this — screencopy to advertise the frame size, the
 /// offscreen render to crop — so the buffer a client submits always matches the crop.
@@ -85,11 +89,12 @@ pub fn capture_transform(output_transform: Transform) -> Transform {
 /// than 1, and on any rotated one.
 pub fn region_to_buffer_rect(
     output: &Output,
+    rotation: Transform,
     region: Rectangle<i32, Logical>,
 ) -> Option<Rectangle<i32, BufferCoord>> {
     let mode = output.current_mode()?;
     let scale = output.current_scale().fractional_scale();
-    let transform = output.current_transform();
+    let transform = rotation;
     let panel: Size<i32, Physical> = mode.size;
     // The output's logical extent in physical pixels: a rotated output is as wide as
     // its panel is tall.
@@ -164,10 +169,11 @@ pub fn capture_offscreen(
     // `capture_transform`): a 90°/270° output otherwise renders unrotated into a
     // panel-shaped buffer and the capture comes out clipped and misplaced.
     let oscale = output.current_scale().fractional_scale();
+    let rotation = state.visible_transform(output);
     let mut tracker = OutputDamageTracker::new(
         (mode.size.w, mode.size.h),
         oscale,
-        capture_transform(output.current_transform()),
+        capture_transform(rotation),
     );
     let rendered = if state.overview_render_active() {
         let t = state.overview_t();
@@ -217,7 +223,7 @@ pub fn capture_offscreen(
     // mirrored for an on-screen-top region to come out top.
     let copy_rect = match region {
         Some(r) => {
-            let Some(clamped) = region_to_buffer_rect(output, r) else {
+            let Some(clamped) = region_to_buffer_rect(output, rotation, r) else {
                 tracing::warn!(?r, "screenshot: region outside the output");
                 return None;
             };
@@ -357,7 +363,7 @@ mod tests {
     use super::*;
     use smithay::output::{Mode, PhysicalProperties, Scale, Subpixel};
 
-    fn output(w: i32, h: i32, transform: Transform, scale: f64) -> Output {
+    fn output(w: i32, h: i32, scale: f64) -> Output {
         let o = Output::new(
             "test".into(),
             PhysicalProperties {
@@ -372,7 +378,7 @@ mod tests {
                 size: (w, h).into(),
                 refresh: 60_000,
             }),
-            Some(transform),
+            None,
             Some(Scale::Fractional(scale)),
             None,
         );
@@ -417,34 +423,50 @@ mod tests {
 
     #[test]
     fn region_scales_with_the_output() {
-        let o = output(1920, 1080, Transform::Normal, 2.0);
-        let r = region_to_buffer_rect(&o, Rectangle::new((10, 10).into(), (100, 50).into()));
+        let o = output(1920, 1080, 2.0);
+        let n = Transform::Normal;
+        let r = region_to_buffer_rect(&o, n, Rectangle::new((10, 10).into(), (100, 50).into()));
         assert_eq!(r.map(tuple), Some((20, 20, 200, 100)));
         // The whole logical screen at scale 2 is the whole panel.
-        let full = region_to_buffer_rect(&o, Rectangle::new((0, 0).into(), (960, 540).into()));
+        let full = region_to_buffer_rect(&o, n, Rectangle::new((0, 0).into(), (960, 540).into()));
         assert_eq!(full.map(tuple), Some((0, 0, 1920, 1080)));
     }
 
     #[test]
     fn region_is_clamped_to_the_output_and_none_when_outside() {
-        let o = output(1920, 1080, Transform::Normal, 1.0);
-        let r = region_to_buffer_rect(&o, Rectangle::new((1900, 1000).into(), (100, 100).into()));
+        let o = output(1920, 1080, 1.0);
+        let n = Transform::Normal;
+        let r = region_to_buffer_rect(&o, n, Rectangle::new((1900, 1000).into(), (100, 100).into()));
         assert_eq!(r.map(tuple), Some((1900, 1000, 20, 80)));
-        assert!(region_to_buffer_rect(&o, Rectangle::new((2000, 0).into(), (10, 10).into())).is_none());
+        assert!(region_to_buffer_rect(&o, n, Rectangle::new((2000, 0).into(), (10, 10).into())).is_none());
     }
 
     #[test]
     fn rotated_region_maps_onto_the_panel() {
         // A 1920x1080 panel turned 90°: logically 1080 wide and 1920 tall, and the
         // logical top-left corner is the panel's bottom-left.
-        let o = output(1920, 1080, Transform::_90, 1.0);
-        let r = region_to_buffer_rect(&o, Rectangle::new((0, 0).into(), (100, 50).into()));
+        let o = output(1920, 1080, 1.0);
+        let t = Transform::_90;
+        let r = region_to_buffer_rect(&o, t, Rectangle::new((0, 0).into(), (100, 50).into()));
         assert_eq!(r.map(tuple), Some((0, 980, 50, 100)));
-        let full = region_to_buffer_rect(&o, Rectangle::new((0, 0).into(), (1080, 1920).into()));
+        let full = region_to_buffer_rect(&o, t, Rectangle::new((0, 0).into(), (1080, 1920).into()));
         assert_eq!(full.map(tuple), Some((0, 0, 1920, 1080)));
         // Clamping happens in the rotated space: a region wider than 1080 is cut
         // there, not at the panel's 1920.
-        let wide = region_to_buffer_rect(&o, Rectangle::new((0, 0).into(), (1500, 10).into()));
+        let wide = region_to_buffer_rect(&o, t, Rectangle::new((0, 0).into(), (1500, 10).into()));
         assert_eq!(wide.map(tuple), Some((0, 0, 10, 1080)));
+    }
+
+    #[test]
+    fn the_nested_backends_scanout_flip_is_not_a_rotation() {
+        // winit sets the output transform to Flipped180 for its own scanout; the
+        // capture paths are handed the VISIBLE rotation (Normal) instead, so a
+        // nested capture keeps the transform the unrotated path always used and a
+        // region is not mirrored. (Handing them the raw output transform would
+        // give Normal here — one flip too few — and mirror every nested shot.)
+        assert_eq!(capture_transform(Transform::Normal), Transform::Flipped180);
+        let o = output(1920, 1080, 1.0);
+        let r = region_to_buffer_rect(&o, Transform::Normal, Rectangle::new((0, 0).into(), (100, 50).into()));
+        assert_eq!(r.map(tuple), Some((0, 0, 100, 50)));
     }
 }

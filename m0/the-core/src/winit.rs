@@ -105,6 +105,10 @@ pub fn init_winit(
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|s| (0.5..=3.0).contains(s))
         .unwrap_or(1.0);
+    // Flipped180 here is the nested backend's scanout arrangement (the window's
+    // rows are GL-oriented already), not a rotation: captures must not fold it in
+    // (`TheCore::visible_transform`).
+    state.nested_output_flip = true;
     output.change_current_state(
         Some(mode),
         Some(Transform::Flipped180),

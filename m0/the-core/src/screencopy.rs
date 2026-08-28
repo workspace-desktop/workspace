@@ -171,8 +171,10 @@ impl TheCore {
         let mode = out.current_mode()?;
         match region {
             None => Some((mode.size.w, mode.size.h)),
-            Some(r) => crate::screenshot::region_to_buffer_rect(&out, r)
-                .map(|c| (c.size.w, c.size.h)),
+            Some(r) => {
+                crate::screenshot::region_to_buffer_rect(&out, self.visible_transform(&out), r)
+                    .map(|c| (c.size.w, c.size.h))
+            }
         }
     }
 
