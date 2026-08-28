@@ -19,7 +19,10 @@ if [ "$DO_BUILD" = 1 ]; then
     echo "==> Building the-core (release)"
     ( cd "$HERE/the-core" && cargo build --release )
 fi
-CORE_BIN="${CARGO_TARGET_DIR:-$HERE/the-core/target}/release/the-core"
+# cargo resolves a RELATIVE CARGO_TARGET_DIR against its own cwd — the-core/ here.
+TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/the-core/target}"
+case "$TARGET_DIR" in /*) ;; *) TARGET_DIR="$HERE/the-core/$TARGET_DIR" ;; esac
+CORE_BIN="$TARGET_DIR/release/the-core"
 [ -x "$CORE_BIN" ] || { echo "the-core release binary missing: $CORE_BIN"; exit 1; }
 
 # ONE installer at a time. Two runs share $PREFIX, and with fixed staging names they
@@ -28,7 +31,9 @@ CORE_BIN="${CARGO_TARGET_DIR:-$HERE/the-core/target}/release/the-core"
 # which point workspace-bar.service restarts with no ExecStart script to run. The lock
 # is released when this shell exits, however it exits.
 mkdir -p "$PREFIX"
-if command -v flock >/dev/null 2>&1; then
+# workspace-update holds this same lock across its change detection + this install,
+# and says so; taking it again here (a new open file description) would deadlock.
+if [ "${WORKSPACE_INSTALL_LOCK_HELD:-}" != 1 ] && command -v flock >/dev/null 2>&1; then
     exec 9>"$PREFIX/.install.lock"
     if ! flock -w 120 9; then
         echo "another install is running (waited 120s); giving up" >&2
@@ -115,7 +120,9 @@ systemctl --user daemon-reload 2>/dev/null || true  # non-fatal: units load at n
 install -m755 "$HERE/session/workspace-update.sh" "$PREFIX/workspace-update"
 mkdir -p "$HOME/.local/bin"
 ln -sfn "$PREFIX/workspace-update" "$HOME/.local/bin/workspace-update"
-printf '%s\n' "$(cd "$HERE/.." && pwd)" > "$DATA_DIR/source-tree"
+# Whole-or-not: a reader between truncate and write would see an empty record.
+printf '%s\n' "$(cd "$HERE/.." && pwd)" > "$DATA_DIR/.source-tree.$$" \
+    && mv -f "$DATA_DIR/.source-tree.$$" "$DATA_DIR/source-tree"
 
 echo "==> Root-owned files (session entry, portal routing)"
 # Only touched when they differ from what is installed: a routine update of the

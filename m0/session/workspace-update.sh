@@ -96,8 +96,11 @@ elif [ "$PULL" = 1 ]; then
 fi
 
 # ---- 1. build ---------------------------------------------------------------
-# Same rule as the installer: cargo's target dir, wherever the environment put it.
-CORE_BIN="${CARGO_TARGET_DIR:-$M0/the-core/target}/release/the-core"
+# Same rule as the installer: cargo's target dir, wherever the environment put it;
+# a relative CARGO_TARGET_DIR is relative to cargo's cwd, which is the-core/.
+TARGET_DIR="${CARGO_TARGET_DIR:-$M0/the-core/target}"
+case "$TARGET_DIR" in /*) ;; *) TARGET_DIR="$M0/the-core/$TARGET_DIR" ;; esac
+CORE_BIN="$TARGET_DIR/release/the-core"
 if [ "$BUILD" = 1 ]; then
     say "Building the-core (release, niced)"
     t0=$(date +%s)
@@ -107,6 +110,21 @@ if [ "$BUILD" = 1 ]; then
     echo "    built in $(( $(date +%s) - t0 ))s"
 fi
 [ -x "$CORE_BIN" ] || { echo "workspace-update: no release binary at $CORE_BIN (drop --no-build)" >&2; exit 1; }
+
+# ---- one update at a time ---------------------------------------------------
+# The installer's own lock, taken here and held to the end, so the change snapshot,
+# the install and the record below are one transaction: two updates from
+# different checkouts can no longer interleave their trees. The installer is told
+# the lock is held (re-taking it would block on ourselves).
+mkdir -p "$PREFIX" "$DATA_DIR"
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$PREFIX/.install.lock"
+    if ! flock -w 120 9; then
+        echo "workspace-update: another install is running (waited 120s); giving up" >&2
+        exit 1
+    fi
+    export WORKSPACE_INSTALL_LOCK_HELD=1
+fi
 
 # ---- what will change -------------------------------------------------------
 # Decided BEFORE the install swaps the trees, so the restart set is exact.
@@ -138,7 +156,7 @@ done
 say "Installing"
 bash "$M0/session/install-systemd-session.sh" --no-build
 # Written whole-or-not (a torn record would send the next update at a half path).
-printf '%s\n' "$ROOT" > "$SOURCE_RECORD.tmp" && mv -f "$SOURCE_RECORD.tmp" "$SOURCE_RECORD"
+printf '%s\n' "$ROOT" > "$SOURCE_RECORD.$$" && mv -f "$SOURCE_RECORD.$$" "$SOURCE_RECORD"
 
 # ---- 4. restart what changed ------------------------------------------------
 session_up=0
