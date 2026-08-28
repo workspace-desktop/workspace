@@ -19,7 +19,7 @@ if [ "$DO_BUILD" = 1 ]; then
     echo "==> Building the-core (release)"
     ( cd "$HERE/the-core" && cargo build --release )
 fi
-CORE_BIN="$HERE/the-core/target/release/the-core"
+CORE_BIN="${CARGO_TARGET_DIR:-$HERE/the-core/target}/release/the-core"
 [ -x "$CORE_BIN" ] || { echo "the-core release binary missing: $CORE_BIN"; exit 1; }
 
 # ONE installer at a time. Two runs share $PREFIX, and with fixed staging names they
@@ -130,20 +130,24 @@ ROOT_FILES=(
     "$HERE/the-portal/workspace-portals.conf|/usr/share/xdg-desktop-portal/workspace-portals.conf|644"
 )
 PENDING="$DATA_DIR/pending-root-step.sh"
-root_cmds=()
+root_todo=()   # the specs that differ
+root_cmds=()   # the same, as shell-quoted command lines (shown, and written to $PENDING)
 for spec in "${ROOT_FILES[@]}"; do
     src="${spec%%|*}"; rest="${spec#*|}"; dest="${rest%%|*}"; mode="${rest#*|}"
-    if ! cmp -s "$src" "$dest"; then
+    # Content AND mode: a session script that lost its x bit is as broken as a stale one.
+    if ! cmp -s "$src" "$dest" || [ "$(stat -c %a "$dest" 2>/dev/null)" != "$mode" ]; then
+        root_todo+=("$spec")
         root_cmds+=("sudo install -Dm$mode $(printf '%q' "$src") $(printf '%q' "$dest")")
     fi
 done
-if [ "${#root_cmds[@]}" = 0 ]; then
+if [ "${#root_todo[@]}" = 0 ]; then
     echo "    up to date; no sudo needed"
     rm -f "$PENDING"
 elif [ -t 0 ] || sudo -n true 2>/dev/null; then
-    for cmd in "${root_cmds[@]}"; do
-        echo "    $cmd"
-        eval "$cmd"
+    for spec in "${root_todo[@]}"; do
+        src="${spec%%|*}"; rest="${spec#*|}"; dest="${rest%%|*}"; mode="${rest#*|}"
+        echo "    sudo install -Dm$mode $src $dest"
+        sudo install -D -m "$mode" "$src" "$dest"
     done
     rm -f "$PENDING"
 else

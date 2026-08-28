@@ -96,7 +96,8 @@ elif [ "$PULL" = 1 ]; then
 fi
 
 # ---- 1. build ---------------------------------------------------------------
-CORE_BIN="$M0/the-core/target/release/the-core"
+# Same rule as the installer: cargo's target dir, wherever the environment put it.
+CORE_BIN="${CARGO_TARGET_DIR:-$M0/the-core/target}/release/the-core"
 if [ "$BUILD" = 1 ]; then
     say "Building the-core (release, niced)"
     t0=$(date +%s)
@@ -136,37 +137,45 @@ done
 # ---- 2 + 3. install ---------------------------------------------------------
 say "Installing"
 bash "$M0/session/install-systemd-session.sh" --no-build
-printf '%s\n' "$ROOT" > "$SOURCE_RECORD"
+# Written whole-or-not (a torn record would send the next update at a half path).
+printf '%s\n' "$ROOT" > "$SOURCE_RECORD.tmp" && mv -f "$SOURCE_RECORD.tmp" "$SOURCE_RECORD"
 
 # ---- 4. restart what changed ------------------------------------------------
 session_up=0
 systemctl --user is-active --quiet workspace-session.target 2>/dev/null && session_up=1
 restarted=()
-if [ "$RESTART" = 1 ] && [ "$session_up" = 1 ] && [ "${#changed[@]}" -gt 0 ]; then
-    say "Restarting changed components"
-    for c in "${changed[@]}"; do
-        unit="workspace-${c#the-}.service"
-        if systemctl --user is-active --quiet "$unit" 2>/dev/null; then
-            if systemctl --user restart "$unit"; then
+skipped=()   # changed but not restarted, each with its reason
+if [ "${#changed[@]}" -gt 0 ]; then
+    if [ "$RESTART" = 0 ]; then
+        for c in "${changed[@]}"; do skipped+=("${c#the-} (--no-restart)"); done
+    elif [ "$session_up" = 0 ]; then
+        for c in "${changed[@]}"; do skipped+=("${c#the-} (no Workspace session running; starts with the next one)"); done
+    else
+        say "Restarting changed components"
+        for c in "${changed[@]}"; do
+            unit="workspace-${c#the-}.service"
+            if ! systemctl --user is-active --quiet "$unit" 2>/dev/null; then
+                skipped+=("${c#the-} (unit not active)")
+            elif systemctl --user restart "$unit"; then
                 restarted+=("${c#the-}")
             else
-                echo "    $unit failed to restart: journalctl --user -u $unit" >&2
+                skipped+=("${c#the-} (restart FAILED: journalctl --user -u $unit)")
             fi
-        fi
-    done
+        done
+    fi
 fi
 
 # ---- 5. summary -------------------------------------------------------------
 say "Done"
-if [ "${#restarted[@]}" -gt 0 ]; then
-    echo "    restarted: ${restarted[*]}"
-elif [ "${#changed[@]}" -gt 0 ] && [ "$RESTART" = 1 ] && [ "$session_up" = 0 ]; then
-    echo "    changed: ${changed[*]} (no Workspace session running; they start with the next one)"
-elif [ "${#changed[@]}" -gt 0 ]; then
-    echo "    changed but not restarted (--no-restart): ${changed[*]}"
-else
+if [ "${#changed[@]}" = 0 ]; then
     echo "    bar, wallpaper, notifications: unchanged"
 fi
+if [ "${#restarted[@]}" -gt 0 ]; then
+    echo "    restarted: ${restarted[*]}"
+fi
+for s in "${skipped[@]}"; do
+    echo "    not restarted: $s"
+done
 if [ "$core_before" != "$core_after" ]; then
     if [ "$session_up" = 1 ]; then
         echo "    the-core changed: the running compositor is still the old one."
