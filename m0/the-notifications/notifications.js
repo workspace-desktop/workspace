@@ -118,6 +118,31 @@ function maybeDropToastWindow() {
     }
 }
 
+// An image-path hint (or an absolute app_icon) is any caller's file. The header
+// says what a decode would cost before one is started: new_from_file_at_size
+// scales JPEG while decoding, but PNG, WebP, BMP and GIF are decoded at full
+// size first and scaled after — a 16k×16k PNG is a gigabyte of transient for a
+// 32 px icon. Bigger than a 4K screenshot, or bigger than this on disk, is not
+// an icon.
+const MAX_ICON_FILE_DIM = 4096;
+const MAX_ICON_FILE_BYTES = 32 * 1024 * 1024;
+function iconFileAcceptable(path) {
+    // Regular files only: a hostile path hint naming a FIFO or device node
+    // would hang or crash the loader in C.
+    if (!GLib.file_test(path, GLib.FileTest.IS_REGULAR)) return false;
+    try {
+        const size = Gio.File.new_for_path(path)
+            .query_info('standard::size', Gio.FileQueryInfoFlags.NONE, null)
+            .get_size();
+        if (size > MAX_ICON_FILE_BYTES) return false;
+        // Header only — no pixels are decoded for this.
+        const [format, w, h] = GdkPixbuf.Pixbuf.get_file_info(path);
+        return !!format && w > 0 && h > 0 && w <= MAX_ICON_FILE_DIM && h <= MAX_ICON_FILE_DIM;
+    } catch (e) {
+        return false;
+    }
+}
+
 function iconWidget(n) {
     const img = new Gtk.Image({ pixel_size: 32 });
     if (n.pixbuf) {
@@ -127,9 +152,7 @@ function iconWidget(n) {
     if (n.iconName) {
         if (n.iconName.startsWith('/')) {
             try {
-                // Regular files only: a hostile path hint naming a FIFO or
-                // device node would hang or crash the loader in C.
-                if (GLib.file_test(n.iconName, GLib.FileTest.IS_REGULAR)) {
+                if (iconFileAcceptable(n.iconName)) {
                     img.set_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_size(n.iconName, 32, 32));
                     return img;
                 }
