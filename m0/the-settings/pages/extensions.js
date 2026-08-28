@@ -43,24 +43,28 @@ function copyRecursive(srcPath, destPath) {
     }
 }
 
-// Does anything under `path` (itself included) turn out to be a symlink? Walked
-// NOFOLLOW so a link to a huge tree is a link, not a tree.
-function containsSymlink(path) {
+// What landed under `path` (itself included): whether anything is a symlink, and
+// the bytes on disk. Walked NOFOLLOW so a link to a huge tree is a link, not a
+// tree. The bytes are what was actually written — the listing's sizes are
+// metadata the archive's author chose, so the cap is enforced against both.
+function inspectTree(path, acc = { symlink: false, bytes: 0 }) {
     const f = Gio.File.new_for_path(path);
-    const info = f.query_info('standard::type', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
-    if (info.get_file_type() === Gio.FileType.SYMBOLIC_LINK) return true;
-    if (info.get_file_type() !== Gio.FileType.DIRECTORY) return false;
+    const info = f.query_info('standard::type,standard::size', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+    const type = info.get_file_type();
+    if (type === Gio.FileType.SYMBOLIC_LINK) { acc.symlink = true; return acc; }
+    if (type !== Gio.FileType.DIRECTORY) { acc.bytes += info.get_size(); return acc; }
     let en = null;
     try {
         en = f.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
         let child;
         while ((child = en.next_file(null))) {
-            if (containsSymlink(GLib.build_filenamev([path, child.get_name()]))) return true;
+            inspectTree(GLib.build_filenamev([path, child.get_name()]), acc);
+            if (acc.symlink) return acc;
         }
     } finally {
         try { en?.close(null); } catch (e) { /* closed */ }
     }
-    return false;
+    return acc;
 }
 
 function deleteRecursive(path) {
@@ -259,9 +263,14 @@ async function installZip(zipPath) {
         if (!res.ok) {
             throw new Error('Could not extract the archive (neither bsdtar nor unzip is available).');
         }
-        // Whatever the listing said, nothing that landed may be a link.
-        if (containsSymlink(staging)) {
+        // Whatever the listing said: nothing that landed may be a link, and what
+        // landed must fit the cap — the listing's sizes came from the archive.
+        const landed = inspectTree(staging);
+        if (landed.symlink) {
             throw new Error('Archive rejected: extracting it produced a symbolic link.');
+        }
+        if (landed.bytes > MAX_UNPACKED_BYTES) {
+            throw new Error(`Archive rejected: it unpacked to ${Math.round(landed.bytes / 1048576)} MB (limit ${MAX_UNPACKED_BYTES / 1048576} MB).`);
         }
         let extRoot = staging;
         if (!readManifest(extRoot)) {

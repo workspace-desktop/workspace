@@ -11,6 +11,17 @@
 // helper to hand the question to.
 //
 // Fails CLOSED: any read error (the caller exited, /proc unavailable) denies.
+//
+// What this is NOT: a defence against a same-user, unsandboxed process. Such a
+// process can run bar.js itself (with LD_PRELOAD, or after editing the user-
+// owned install), ptrace the real bar, or alias its own script's path to bar.js
+// after gjs has loaded it — the path is what identifies the script here, read at
+// call time, since the kernel does not say which file an interpreter read. That
+// is the Core's threat model too (authz.rs: a same-user process "could
+// ptrace/LD_PRELOAD anything anyway"). What this DOES stop is every caller that
+// cannot do those things: a Flatpak or other sandbox granted the fd.o name, and
+// any app that simply asks — which is the whole population the history was
+// exposed to.
 
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
