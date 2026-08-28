@@ -52,6 +52,24 @@ export function reap(pid) {
 // desktop icons; the launcher itself always launches bare). `uris` (optional) are
 // non-file URIs for %u/%U, for a scheme handler (a browser for https:).
 export function spawnOnCore(info, paths = [], uris = []) {
+    // Terminal=true (btop, vim, a game's console launcher): the entry wants a
+    // terminal around its command, and only GIO knows the user's terminal and how
+    // to wrap for it. Launch through GIO then — with the layer-shell preload
+    // stripped through the launch context, which is what the direct spawn does.
+    // Terminal entries are never DBus-activated (GIO spawns the terminal itself),
+    // so the host-display half does not apply; app.slice is the one thing this
+    // path forgoes.
+    if (typeof info.get_boolean === 'function' && info.get_boolean('Terminal')) {
+        const ctx = new Gio.AppLaunchContext();
+        const preload = childEnv().find((e) => e.startsWith('LD_PRELOAD='));
+        if (preload) ctx.setenv('LD_PRELOAD', preload.slice('LD_PRELOAD='.length));
+        else ctx.unsetenv('LD_PRELOAD');
+        const files = paths.map((p) => Gio.File.new_for_path(p));
+        log(`spawnOnCore: ${info.get_id() || '?'} -> a terminal (Terminal=true)`);
+        const ok = uris.length ? info.launch_uris(uris, ctx) : info.launch(files, ctx);
+        if (!ok) throw new Error(`launch failed for ${info.get_id()}`);
+        return;
+    }
     const cmd = info.get_commandline();
     // DBusActivatable entries may legitimately omit Exec — fall back to launch()
     // (may open on the host, but launching beats refusing).

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # recover-components.sh against a fake systemctl: only the unit sitting in
-# start-limit-hit is reset and started; a failed-for-another-reason unit and a
-# healthy one are left alone.
+# start-limit-hit is reset and started; a failed-for-another-reason unit, a
+# healthy one, and a start-limited unit whose command cannot run (exit 127 —
+# the optional Xwayland bridge on a machine without it) are left alone.
 #
 #   bash m0/session/tests/recover-components.test.sh
 set -eu
@@ -15,10 +16,13 @@ cat > "$T/bin/systemctl" <<'FAKE'
 echo "$*" >> "$CALLS"
 if [ "$1" = --user ] && [ "$2" = show ]; then
     unit="${@: -1}"
-    case "$unit" in
-        workspace-bar.service) echo start-limit-hit ;;
-        workspace-wallpaper.service) echo exit-code ;;
-        *) echo success ;;
+    case "$4:$unit" in
+        Result:workspace-bar.service) echo start-limit-hit ;;
+        Result:workspace-wallpaper.service) echo exit-code ;;
+        Result:workspace-xwayland.service) echo start-limit-hit ;;
+        Result:*) echo success ;;
+        ExecMainStatus:workspace-xwayland.service) echo 127 ;;
+        ExecMainStatus:*) echo 1 ;;
     esac
 fi
 exit 0
@@ -36,5 +40,6 @@ check   "and it is said"                      "workspace-bar.service hit its sta
 nocheck "a unit failed for another reason is left alone" "start workspace-wallpaper.service" "$CALLS"
 nocheck "a healthy unit is left alone"        "start workspace-notifications.service" "$CALLS"
 nocheck "reset-failed only for the limited one" "reset-failed workspace-wallpaper" "$CALLS"
+nocheck "a command that cannot run is not retried" "start workspace-xwayland.service" "$CALLS"
 [ "$fail" = 0 ] && echo "recover-components.test.sh: all passed"
 exit $fail
