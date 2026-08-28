@@ -13,6 +13,8 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import system from 'system';
 
+import { fileMtime } from './mtime.js';
+
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
 // [display label, config value] pairs.
 const THEMES = [['Automatic', 'auto'], ['Dark', 'dark'], ['Light', 'light']];
@@ -82,12 +84,19 @@ function update(mutator) {
         return;
     }
     try {
+        const before = fileMtime(target);
         const [ok, bytes] = GLib.file_get_contents(target);
         const raw = ok ? JSON.parse(new TextDecoder().decode(bytes)) : {};
         if (typeof raw !== 'object' || raw === null) return;
         const wp = typeof raw.wallpaper === 'object' && raw.wallpaper !== null ? raw.wallpaper : {};
         mutator(wp);
         raw.wallpaper = wp;
+        // Another writer got in between our read and this write: nothing is
+        // written, or their change would be gone (see mtime.js).
+        if (fileMtime(target) !== before) {
+            log('wallpaper-settings: config.json changed under us; not overwriting');
+            return;
+        }
         GLib.file_set_contents(target, `${JSON.stringify(raw, null, 2)}\n`);
     } catch (e) {
         logError(e, 'wallpaper-settings: write failed');
