@@ -2437,6 +2437,23 @@ pub(crate) fn verify_realized(state: &TheCore) -> Option<String> {
 }
 
 fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: DrmNode) {
+    let mut lost_output = false;
+    reconcile_connectors_inner(state, renderer, node, &mut lost_output);
+    // A pointer grab in flight (a gutter drag, a window move or resize) must not
+    // outlive the screen it started on: its next motion would resolve against
+    // whatever screen is left and move or resize something there. Cancelled HERE,
+    // once the inner pass has let go of the backend borrow it holds throughout.
+    if lost_output {
+        state.cancel_pointer_grab();
+    }
+}
+
+fn reconcile_connectors_inner(
+    state: &mut TheCore,
+    renderer: &mut GlesRenderer,
+    node: DrmNode,
+    lost_output: &mut bool,
+) {
     let Some(udev) = state.udev.as_mut() else {
         return;
     };
@@ -2605,6 +2622,7 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
             // mode-rebuild output comes right back at the same spot — its windows
             // stay put.)
             if !is_mode_rebuild {
+                *lost_output = true; // the grab cancel happens after the borrow ends
                 let dead_geo = state.space.output_geometry(&surface.output);
                 let target_geo = state
                     .space
@@ -2708,6 +2726,16 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
         Ok(n) => n,
         Err(_) => return,
     };
+    // Same as the connector-disconnect path: no pointer grab outlives its screen.
+    // Decided before the `udev` borrow below, which the grab cancel would conflict with.
+    let had_outputs = state
+        .udev
+        .as_ref()
+        .and_then(|u| u.backends.get(&node))
+        .is_some_and(|b| !b.surfaces.is_empty());
+    if had_outputs {
+        state.cancel_pointer_grab();
+    }
     let loop_handle = state.loop_handle.clone();
     let Some(udev) = state.udev.as_mut() else {
         return;

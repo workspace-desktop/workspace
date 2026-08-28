@@ -277,6 +277,14 @@ pub struct TheCore {
     /// Keyboard focus to restore (the window that had it) once the last interactive
     /// layer surface goes away. See [`TheCore::refresh_layer_keyboard_focus`].
     pub focus_before_layer: Option<WlSurface>,
+    /// The ON-DEMAND layer surface holding the keyboard non-modally, if any: a bar
+    /// set to `keyboard: on-demand`, the wallpaper's edit HUD. It got the keyboard
+    /// by being clicked, and a window click takes it back. Never a modal owner —
+    /// only [`Self::focused_layer`] is. See [`TheCore::focus_on_demand_layer`].
+    pub on_demand_layer: Option<WlSurface>,
+    /// Keyboard focus to restore when the on-demand layer goes away, unless the
+    /// user moved focus elsewhere meanwhile.
+    pub focus_before_on_demand: Option<WlSurface>,
     /// Handle used to arm the one-shot redraw [`Timer`] from `commit()` (and the
     /// other damage sources) without re-entering the winit event source.
     pub loop_handle: LoopHandle<'static, CalloopData>,
@@ -743,6 +751,8 @@ impl TheCore {
             dead_layer_surfaces: std::collections::HashSet::new(),
             focused_layer: None,
             focus_before_layer: None,
+            on_demand_layer: None,
+            focus_before_on_demand: None,
             loop_handle,
             winit_redraw: None,
             active_workspace: 0,
@@ -1485,29 +1495,12 @@ impl TheCore {
         if let Some((reply, _)) = self.pending_confirm.take() {
             let _ = reply.try_send("cancel".to_string());
         }
-        // Kill but DO NOT wait() here — Child::wait() on the compositor dispatch
-        // thread can block if the child isn't immediately waitable, freezing
-        // input/render. Leave it in `prompt_child`; the reap timer below drains
-        // it non-blockingly (a SIGKILLed child is waitable almost at once).
-        if let Some(child) = self.prompt_child.as_mut() {
-            let _ = child.kill();
-        }
+        // Kill but DO NOT wait() here (see `kill_prompt_reap_later`).
+        self.kill_prompt_reap_later();
         self.clear_modal_state();
         self.modal = None;
         self.modal_claimed = false;
         self.queue_redraw();
-        // Reap the killed child off the dispatch path.
-        let reap = Timer::from_duration(Duration::from_millis(100));
-        if self
-            .loop_handle
-            .insert_source(reap, |_, _, data| {
-                data.state.reap_launchers();
-                TimeoutAction::Drop
-            })
-            .is_err()
-        {
-            tracing::warn!("could not arm prompt-reap timer; relying on the next reap pass");
-        }
     }
 
     /// Route the-prompt's reported decision (`RESULT <choice> <ns>`) to the awaiting caller.
@@ -2633,11 +2626,35 @@ impl TheCore {
         if let Some((reply, _)) = self.pending_confirm.take() {
             let _ = reply.try_send("cancel".to_string());
         }
-        if let Some(mut child) = self.prompt_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        // Kill, never wait: this runs on the compositor thread (polkit's
+        // CancelAuthentication reaches it through the portal's control fd), and
+        // a `Child::wait()` here stalls input and frames on a child that is not
+        // immediately waitable. The reap timer drains it off the dispatch path.
+        self.kill_prompt_reap_later();
         self.clear_modal_state();
+    }
+
+    /// Kill the-prompt and arm the reap timer — never `wait()` on this thread.
+    /// `Child::wait()` on the compositor dispatch thread blocks if the child is
+    /// not immediately waitable, freezing input and render; the child stays in
+    /// `prompt_child` and [`Self::reap_launchers`] drains it 100 ms later (a
+    /// SIGKILLed child is waitable almost at once). Shared by the deadline path
+    /// and [`Self::cancel_prompt`].
+    fn kill_prompt_reap_later(&mut self) {
+        if let Some(child) = self.prompt_child.as_mut() {
+            let _ = child.kill();
+        }
+        let reap = Timer::from_duration(Duration::from_millis(100));
+        if self
+            .loop_handle
+            .insert_source(reap, |_, _, data| {
+                data.state.reap_launchers();
+                TimeoutAction::Drop
+            })
+            .is_err()
+        {
+            tracing::warn!("could not arm prompt-reap timer; relying on the next reap pass");
+        }
     }
 
     pub fn spawn_shot_ui(&mut self) {

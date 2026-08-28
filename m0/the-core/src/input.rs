@@ -934,15 +934,21 @@ impl TheCore {
                     } else {
                         PointerAction::None
                     };
-                    if let PointerAction::ResizeGutter { gutter } = action {
+                    if let Some(layer) = self.on_demand_layer_under(loc) {
+                        // A click on an ON-DEMAND layer (a bar set to keyboard:
+                        // on-demand, the wallpaper's edit HUD) hands it the keyboard
+                        // — non-modally: the next window click takes it back.
+                        self.focus_on_demand_layer(layer, serial);
+                    } else if let PointerAction::ResizeGutter { gutter } = action {
                         let start_data = PointerGrabStartData {
                             focus: None,
                             button,
                             location: loc,
                         };
+                        let output = self.output_name_at(loc);
                         pointer.set_grab(
                             self,
-                            GutterResizeGrab::new(start_data, gutter, loc),
+                            GutterResizeGrab::new(start_data, gutter, output, loc),
                             serial,
                             Focus::Clear,
                         );

@@ -466,7 +466,12 @@ app.connect('activate', () => {
         for (const e of ['TOP', 'BOTTOM', 'LEFT', 'RIGHT']) {
             LayerShell.set_anchor(win, LayerShell.Edge[e], true);
         }
-        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND);
+        // EXCLUSIVE, not ON_DEMAND: this is a modal overlay (typing goes to it,
+        // Esc closes it), and the compositor treats only exclusive layers as
+        // modal owners of the keyboard. An on-demand layer gets the keyboard when
+        // it maps or is clicked and gives it back when a window is clicked — right
+        // for a bar or the wallpaper's edit HUD, wrong for a full-screen overlay.
+        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE);
         LayerShell.set_exclusive_zone(win, -1);
     }
 

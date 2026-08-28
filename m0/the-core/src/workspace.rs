@@ -618,15 +618,22 @@ impl TheCore {
     ///
     /// [`GutterResizeGrab`]: crate::grabs::GutterResizeGrab
     /// [`Layout::resize_gutter`]: crate::layout::Layout::resize_gutter
-    pub fn resize_active_gutter(&mut self, gutter: &layout::Gutter, delta_fraction: f32) {
-        // The gutter belongs to one screen's layout — resolve it from the gutter's
-        // own rect rather than assuming the primary output.
-        let centre = smithay::utils::Point::<f64, smithay::utils::Logical>::from((
-            (gutter.rect.loc.x + gutter.rect.size.w / 2) as f64,
-            (gutter.rect.loc.y + gutter.rect.size.h / 2) as f64,
-        ));
-        let out = self.output_name_at(centre);
-        self.with_layout_on(&out, |layout, _space, _area| {
+    pub fn resize_active_gutter(
+        &mut self,
+        gutter: &layout::Gutter,
+        output: &str,
+        delta_fraction: f32,
+    ) {
+        // The gutter belongs to one screen's layout: the one the drag STARTED on,
+        // carried by the grab. Resolving it from the gutter's rect on every motion
+        // fell back to the primary screen once the drag's screen was unplugged, and
+        // node ids are per tree — the delta then resized an unrelated split there.
+        // Teardown cancels the grab too; this is the guard for the motion that
+        // races it.
+        if !self.space.outputs().any(|o| o.name() == output) {
+            return;
+        }
+        self.with_layout_on(output, |layout, _space, _area| {
             layout.resize_gutter(gutter, delta_fraction)
         });
         self.arrange_all();
@@ -1113,6 +1120,22 @@ impl TheCore {
         let Some(st) = layout::window_state(window) else {
             return false;
         };
+        // The screen the home fills. With no output at all — the last monitor
+        // unplugged with windows still mapped; the session idles blind until one
+        // returns — there is nothing for a home to fill: stay put, and the
+        // caller fullscreens the window where it is. (This used to be an
+        // `.expect`, and a client asking for fullscreen in that state took the
+        // compositor down.)
+        let Some(home_output) = self
+            .space
+            .outputs_for_element(window)
+            .first()
+            .cloned()
+            .or_else(|| self.space.outputs().next().cloned())
+        else {
+            tracing::warn!("fullscreen: no output to build a home on; staying in place");
+            return false;
+        };
         // Even a LONE window moves to a dedicated home: staying in a Mixed/
         // Tiled layout would let the next launched window re-tile the
         // "fullscreen" one. (Its old workspace empties and collapses.)
@@ -1125,15 +1148,7 @@ impl TheCore {
         home.fullscreen_home = true;
         let home_loc = self
             .space
-            .output_geometry(
-                &self
-                    .space
-                    .outputs_for_element(window)
-                    .first()
-                    .cloned()
-                    .or_else(|| self.space.outputs().next().cloned())
-                    .expect("an output exists while windows are mapped"),
-            )
+            .output_geometry(&home_output)
             .map(|g| g.loc)
             .unwrap_or_default();
 

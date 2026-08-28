@@ -40,8 +40,8 @@ use smithay::{
         },
         shell::{
             wlr_layer::{
-                Layer, LayerSurface as WlrLayerSurface, LayerSurfaceData, WlrLayerShellHandler,
-                WlrLayerShellState,
+                KeyboardInteractivity, Layer, LayerSurface as WlrLayerSurface, LayerSurfaceData,
+                WlrLayerShellHandler, WlrLayerShellState,
             },
             xdg::{
                 PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
@@ -368,13 +368,14 @@ impl XdgShellHandler for TheCore {
             .cloned()
         else {
             // Stashed on an inactive workspace (or not mapped yet): fullscreen
-            // in place — state + output size — without yanking the user there.
-            // It shows fullscreen when its workspace is next activated.
+            // in place — state + the size of the screen it is stashed ON (not
+            // the first output's: a window parked on a portrait side screen was
+            // configured to the primary's size) — without yanking the user
+            // there. It shows fullscreen when its workspace is next activated.
             let size = self
-                .space
-                .outputs()
-                .next()
-                .and_then(|o| self.space.output_geometry(o))
+                .stashed_output(surface.wl_surface())
+                .or_else(|| self.space.outputs().next().cloned())
+                .and_then(|o| self.space.output_geometry(&o))
                 .map(|g| g.size);
             surface.with_pending_state(|st| {
                 st.states.set(XdgState::Fullscreen);
@@ -448,8 +449,12 @@ impl XdgShellHandler for TheCore {
         else {
             // Stashed on an inactive workspace: record the state in place and let it
             // take effect when that workspace is next activated, rather than yanking
-            // the user across (mirrors fullscreen_request).
-            let size = self.non_exclusive_geometry().size;
+            // the user across (mirrors fullscreen_request). Sized for the work area
+            // of the screen it is stashed on, not the primary's.
+            let size = match self.stashed_output(surface.wl_surface()) {
+                Some(out) => self.work_area_for(&out.name()).rect.size,
+                None => self.non_exclusive_geometry().size,
+            };
             surface.with_pending_state(|st| {
                 st.states.set(XdgState::Maximized);
                 st.size = Some(size);
@@ -1342,22 +1347,67 @@ impl TheCore {
         if self.modal.as_ref().is_some_and(|s| s.alive()) {
             return;
         }
-        let target = self.space.outputs().find_map(|output| {
+        // The modal owner is the topmost EXCLUSIVE layer with a buffer — the launcher,
+        // the app grid, the screenshot tool — on any output, the pointer's screen
+        // first when several qualify. ON-DEMAND layers (a bar set to `keyboard:
+        // on-demand`, the wallpaper's edit HUD) are NOT owners: counting them made
+        // the first on-demand panel on the first output modal for the whole session,
+        // with no window click able to take the keyboard back. They get the keyboard
+        // by being clicked (`focus_on_demand_layer`) and give it up on unmap, below.
+        let pointer_output = self
+            .seat
+            .get_pointer()
+            .map(|p| self.output_name_at(p.current_location()));
+        let mut outputs: Vec<_> = self.space.outputs().cloned().collect();
+        outputs.sort_by_key(|o| Some(o.name()) != pointer_output);
+        let mut target: Option<WlSurface> = None;
+        let mut on_demand_mapped: Vec<WlSurface> = Vec::new();
+        for output in &outputs {
             let map = layer_map_for_output(output);
-            // `layers()` is bottom-to-top, so `rfind` gives the topmost match. Bind
-            // the result so the borrowing iterator drops before `map`.
-            let topmost = map
-                .layers()
-                .rfind(|l| {
-                    l.can_receive_keyboard_focus()
-                        && with_renderer_surface_state(l.wl_surface(), |s| s.buffer().is_some())
-                            .unwrap_or(false)
-                })
-                .map(|l| l.wl_surface().clone());
-            topmost
-        });
+            // `layers()` is bottom-to-top; walk it top-down.
+            for l in map.layers().rev() {
+                let has_buffer =
+                    with_renderer_surface_state(l.wl_surface(), |s| s.buffer().is_some())
+                        .unwrap_or(false);
+                if !has_buffer {
+                    continue;
+                }
+                match layer_keyboard_interactivity(l) {
+                    KeyboardInteractivity::Exclusive => {
+                        target.get_or_insert_with(|| l.wl_surface().clone());
+                    }
+                    KeyboardInteractivity::OnDemand => on_demand_mapped.push(l.wl_surface().clone()),
+                    KeyboardInteractivity::None => {}
+                }
+            }
+        }
 
         let keyboard = self.seat.get_keyboard().unwrap();
+
+        // An on-demand grant ends with its layer: hand the keyboard back to the
+        // window it came from, unless the user clicked elsewhere meanwhile. Under a
+        // modal owner there is nothing to hand back to — the owner saved its own
+        // restore target when it took over.
+        if let Some(layer) = self.on_demand_layer.clone() {
+            if !on_demand_mapped.contains(&layer) {
+                self.on_demand_layer = None;
+                let current = keyboard.current_focus();
+                if target.is_none() && (current.is_none() || current.as_ref() == Some(&layer)) {
+                    let restore = self.focus_before_on_demand.take().filter(|s| {
+                        s.alive()
+                            && self
+                                .space
+                                .elements()
+                                .any(|w| w.toplevel().is_some_and(|t| t.wl_surface() == s))
+                    });
+                    self.set_window_activation(restore.as_ref());
+                    keyboard.set_focus(self, restore, SERIAL_COUNTER.next_serial());
+                } else {
+                    self.focus_before_on_demand = None;
+                }
+            }
+        }
+
         if target == self.focused_layer && keyboard.current_focus() == target {
             // Owner unchanged and it still holds keyboard focus: nothing to do.
             return;
@@ -1369,8 +1419,14 @@ impl TheCore {
         match target {
             Some(layer) => {
                 if prev.is_none() {
-                    // window -> layer: remember the window to return to.
-                    self.focus_before_layer = keyboard.current_focus();
+                    // window -> layer: remember the window to return to. If an
+                    // on-demand layer held the keyboard, the window is the one IT
+                    // took it from; the on-demand grant is over either way.
+                    self.focus_before_layer = if self.on_demand_layer.take().is_some() {
+                        self.focus_before_on_demand.take()
+                    } else {
+                        keyboard.current_focus()
+                    };
                 }
                 // A keyboard-interactive layer (the launcher) owns focus: it is modal,
                 // so deactivate every window (none should still render as active) and
@@ -1415,11 +1471,61 @@ impl TheCore {
         }
     }
 
+    /// The screen a window stashed on an inactive workspace sits on, from its saved
+    /// location — by its toplevel surface. `None` when it is not stashed anywhere
+    /// (or its location is on no live screen).
+    fn stashed_output(&self, surface: &WlSurface) -> Option<smithay::output::Output> {
+        let loc = self
+            .workspaces
+            .iter()
+            .flat_map(|ws| ws.stashed.iter())
+            .find(|(w, _)| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+            .map(|(_, loc)| *loc)?;
+        let name = self.output_name_at(loc.to_f64());
+        self.space.outputs().find(|o| o.name() == name).cloned()
+    }
+
+    /// The topmost ON-DEMAND layer surface under `pos` on the Overlay or Top layer
+    /// (where bars and HUDs live; windows sit above Bottom/Background), if any.
+    pub(crate) fn on_demand_layer_under(&self, pos: Point<f64, Logical>) -> Option<WlSurface> {
+        let output = self.space.outputs().find(|o| {
+            self.space
+                .output_geometry(o)
+                .is_some_and(|geo| geo.contains(pos.to_i32_round()))
+        })?;
+        let local = pos - self.space.output_geometry(output)?.loc.to_f64();
+        let map = layer_map_for_output(output);
+        let found = [Layer::Overlay, Layer::Top]
+            .into_iter()
+            .find_map(|layer| map.layer_under(layer, local))
+            .filter(|l| {
+                matches!(layer_keyboard_interactivity(l), KeyboardInteractivity::OnDemand)
+            })
+            .map(|l| l.wl_surface().clone());
+        found
+    }
+
+    /// A click on an ON-DEMAND layer hands it the keyboard — non-modally: the next
+    /// window click takes it back (the window path in `input.rs` is not gated on
+    /// this), and `refresh_layer_keyboard_focus` restores the window it came from
+    /// when the layer unmaps. Never called while an exclusive layer owns the keyboard.
+    pub(crate) fn focus_on_demand_layer(&mut self, layer: WlSurface, serial: Serial) {
+        let keyboard = self.seat.get_keyboard().unwrap();
+        // The window to return to is whatever holds the keyboard now — unless that
+        // is this layer already (a second click), in which case keep the earlier one.
+        if keyboard.current_focus().as_ref() != Some(&layer) {
+            self.focus_before_on_demand = keyboard.current_focus();
+        }
+        self.on_demand_layer = Some(layer.clone());
+        self.set_window_activation(None);
+        keyboard.set_focus(self, Some(layer), serial);
+    }
+
     /// Set `xdg_toplevel.activated` on every mapped window: `true` only for the one
     /// whose surface is `active` (or none if `None`), and push the configure. Keeps
     /// activation in step with keyboard focus when it moves to/from a layer surface,
     /// matching the window-focus paths in `input.rs` / `workspace.rs`.
-    fn set_window_activation(&mut self, active: Option<&WlSurface>) {
+    pub(crate) fn set_window_activation(&mut self, active: Option<&WlSurface>) {
         for window in self.space.elements() {
             let is_active = window
                 .toplevel()
@@ -1430,6 +1536,19 @@ impl TheCore {
             }
         }
     }
+}
+
+/// How a layer surface asked for the keyboard: exclusive (a modal owner), on demand
+/// (keyboard on click, given back on a window click), or not at all.
+fn layer_keyboard_interactivity(layer: &LayerSurface) -> KeyboardInteractivity {
+    use smithay::wayland::shell::wlr_layer::LayerSurfaceCachedState;
+    with_states(layer.wl_surface(), |states| {
+        states
+            .cached_state
+            .get::<LayerSurfaceCachedState>()
+            .current()
+            .keyboard_interactivity
+    })
 }
 
 /// Send initial configures on commit, for both toplevels and popups.
