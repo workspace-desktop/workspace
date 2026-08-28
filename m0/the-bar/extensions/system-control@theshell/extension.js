@@ -21,10 +21,32 @@ const PANEL_WIDTH = 360;
 
 // --- small async helpers --------------------------------------------------------
 
+// A probe that has not answered in this long is hung (nmcli waiting on a wedged
+// NetworkManager, bluetoothctl on a dead adapter): killed, so the next tick's
+// spawn does not stack another one behind it.
+const PROBE_TIMEOUT_MS = 5000;
+
 // Spawn argv, capture stdout, call back (ok, stdout). Never throws to the caller, never
 // blocks. `life` gates the completion (a cancelled/disposed instance is a no-op) and its
 // Cancellable aborts the in-flight op on reload. Returns the Subprocess (or null).
+//
+// ONE in flight per command: the 10 s poll spawned every probe on every tick
+// whether or not the previous one had returned, so a hung nmcli accumulated a
+// child per tick; and a reload cancelled the read but never the child. A tick
+// whose probe is still running skips it; a probe past PROBE_TIMEOUT_MS is
+// killed; a reload kills every probe still running.
 function spawn(ctx, life, argv, onDone) {
+    if (!life.inflight) {
+        life.inflight = new Map(); // command line -> Subprocess
+        life.onCleanup(() => {
+            for (const p of life.inflight.values()) {
+                try { p.force_exit(); } catch (e) { /* already gone */ }
+            }
+            life.inflight.clear();
+        });
+    }
+    const key = argv.join('\0');
+    if (life.inflight.has(key)) return null; // still running: this tick skips it
     let proc;
     try {
         proc = ctx.Gio.Subprocess.new(
@@ -35,7 +57,15 @@ function spawn(ctx, life, argv, onDone) {
         if (onDone && life.alive()) onDone(false, '');
         return null;
     }
+    life.inflight.set(key, proc);
+    ctx.timeoutAdd(PROBE_TIMEOUT_MS, () => {
+        if (life.inflight.get(key) === proc) {
+            try { proc.force_exit(); } catch (e) { /* already gone */ }
+        }
+        return ctx.GLib.SOURCE_REMOVE;
+    });
     proc.communicate_utf8_async(null, life.cancel, (p, res) => {
+        if (life.inflight.get(key) === p) life.inflight.delete(key);
         if (!life.alive()) return;
         try {
             const [, out] = p.communicate_utf8_finish(res);
