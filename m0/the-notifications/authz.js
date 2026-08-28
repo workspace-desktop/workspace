@@ -62,11 +62,35 @@ const sameFile = (a, b) => !!a && !!b && a[0] === b[0] && a[1] === b[1];
 // under a running session; the bar and the settings app keep executing the old
 // inode, which no path on disk names any more, but /proc/self/exe still does
 // (the shell's components are all started with the same gjs).
-function interpreterIdentities() {
-    const paths = new Set(['/proc/self/exe', '/usr/bin/gjs', '/usr/local/bin/gjs', '/bin/gjs']);
+const INTERPRETER_PATHS = ['/usr/bin/gjs', '/usr/local/bin/gjs', '/bin/gjs'];
+function interpreterPaths() {
+    const paths = new Set(INTERPRETER_PATHS);
     const onPath = GLib.find_program_in_path('gjs');
     if (onPath) paths.add(onPath);
-    return [...paths].map(fileIdentity).filter(Boolean);
+    return [...paths];
+}
+function interpreterIdentities() {
+    return ['/proc/self/exe', ...interpreterPaths()].map(fileIdentity).filter(Boolean);
+}
+
+// The one case the identities above miss: a gjs upgrade happened, the bar still
+// runs the OLD inode, and this daemon has since restarted onto the new one — so
+// no path on disk and not /proc/self/exe names the bar's interpreter any more.
+// The kernel still records where it was exec'd from (/proc/<pid>/exe reads
+// "/usr/bin/gjs (deleted)"), and the retired inode is still there to stat: a
+// known gjs path, root-owned and write-protected, is a gjs a package manager
+// installed — something a same-user process cannot produce.
+function isRetiredInterpreter(pid) {
+    try {
+        const target = GLib.file_read_link(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, '');
+        if (!interpreterPaths().includes(target)) return false;
+        const info = Gio.File.new_for_path(`/proc/${pid}/exe`)
+            .query_info('unix::uid,unix::mode', Gio.FileQueryInfoFlags.NONE, null);
+        return info.get_attribute_uint32('unix::uid') === 0
+            && (info.get_attribute_uint32('unix::mode') & 0o022) === 0;
+    } catch (e) {
+        return false;
+    }
 }
 
 // A D-Bus sender (unique name) → its host PID, from the daemon.
@@ -112,7 +136,10 @@ export function isShellCaller(sender) {
     // Caller-INDEPENDENT identity first: only a process already known to be a
     // real gjs earns the argv resolution below, which stats a path it chose.
     const exe = fileIdentity(`/proc/${pid}/exe`);
-    if (!exe || !interpreterIdentities().some((id) => sameFile(id, exe))) return false;
+    if (!exe) return false;
+    if (!interpreterIdentities().some((id) => sameFile(id, exe)) && !isRetiredInterpreter(pid)) {
+        return false;
+    }
     const argv = cmdline(pid);
     if (!argv) return false;
     const script = scriptIdentity(pid, argv);
