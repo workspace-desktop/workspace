@@ -220,9 +220,11 @@ pub enum ConfigError {
 /// The most cached answers a config may ask for. hickory's cache does not
 /// preallocate, so a huge value is not an immediate cost — it is the absence of
 /// a bound: a system service whose memory grows with every distinct name looked
-/// up until TTLs expire. A million entries is far beyond any desktop's working
-/// set and still tens of megabytes at most.
-pub const MAX_CACHE_SIZE: u64 = 1_000_000;
+/// up until TTLs expire. It caches whole responses (a few hundred bytes each,
+/// TXT and DNSSEC answers far more), so the bound has to fit under the unit's
+/// MemoryMax with room to spare: a hundred thousand is a hundred times any
+/// desktop's working set and stays in the tens of megabytes.
+pub const MAX_CACHE_SIZE: u64 = 100_000;
 
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

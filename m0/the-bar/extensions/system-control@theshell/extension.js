@@ -74,6 +74,9 @@ function spawn(ctx, life, argv, onDone, { probe = false } = {}) {
         ctx.timeoutAdd(PROBE_TIMEOUT_MS, () => {
             if (life.inflight.get(key) === entry) {
                 try { proc.force_exit(); } catch (e) { /* already gone */ }
+                // Free the slot here as well: the next tick must be able to probe
+                // again even if the read of the killed child never completes.
+                life.inflight.delete(key);
             }
             return ctx.GLib.SOURCE_REMOVE;
         });
