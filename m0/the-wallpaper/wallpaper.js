@@ -302,6 +302,12 @@ function makeImageWidget(path, mode, target) {
         if (!texture) return null;
         picture.set_paintable(texture);
     } else {
+        // GTK decodes this at full size too: the same header check applies.
+        try {
+            if (!imageSizeSane(path)) return null;
+        } catch (e) {
+            return null;
+        }
         picture.set_filename(path);
     }
     return picture;
@@ -347,16 +353,19 @@ function decodeTile(path, target) {
     }
 }
 
-// Before any decode: the header's dimensions. A file claiming more than this is
-// not a wallpaper, and decoding it would allocate its whole area in RAM before
-// anything could scale it down.
-const MAX_IMAGE_DIM = 16384;
+// Before any decode: the header's dimensions, as an AREA. What a decode
+// allocates is width × height × 4 bytes before anything can scale it down, so
+// the bound is on pixels, not on either edge: a 20000×2000 panorama for five
+// screens is 40 Mpx and fine, a 16384×16384 square is 268 Mpx (a gigabyte) and
+// is not a wallpaper. 100 Mpx is well above any spanning image and caps the
+// transient at 400 MB.
+const MAX_IMAGE_PIXELS = 100_000_000;
 function imageSizeSane(path) {
     const info = GdkPixbuf.Pixbuf.get_file_info(path);
     if (!info || !info[0]) return true; // unknown format: let the loader decide
     const [, iw, ih] = info;
-    if (iw > MAX_IMAGE_DIM || ih > MAX_IMAGE_DIM) {
-        log(`the-wallpaper: ${path} is ${iw}x${ih}; refusing to decode anything above ${MAX_IMAGE_DIM}`);
+    if (iw * ih > MAX_IMAGE_PIXELS) {
+        log(`the-wallpaper: ${path} is ${iw}x${ih}; refusing to decode more than ${MAX_IMAGE_PIXELS / 1e6} Mpx`);
         return false;
     }
     return true;
