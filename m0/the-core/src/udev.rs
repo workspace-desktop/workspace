@@ -238,6 +238,7 @@ pub fn init_udev(
     data: &mut CalloopData,
 ) -> Result<(), Box<dyn std::error::Error>> {
     data.state.perf.backend = "drm";
+    data.state.shared.set_stats_json(data.state.perf.stats_json());
     data.state.arm_hud_timer();
     // Virtual-GPU policy is decided in TheCore::new (before the bus name is
     // acquired — clients read ReducedAnimations exactly once at startup, so
@@ -1797,6 +1798,9 @@ fn paint_surface(
             return;
         }
         state.perf.record_frame(frame_started.elapsed());
+        if let Some(json) = state.perf.stats_json_if_stale() {
+            state.shared.set_stats_json(json);
+        }
         // Lost-vblank watchdog: if the flip-complete event never arrives (driver bug,
         // wedged CRTC — seen on VirtualBox), `pending` would stay set and freeze this
         // surface forever. Re-arm per queued flip (frame_gen): the timer only acts if
