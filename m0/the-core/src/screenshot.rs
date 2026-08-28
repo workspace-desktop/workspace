@@ -20,7 +20,7 @@ use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
 use smithay::desktop::space::render_output;
 use smithay::output::Output;
-use smithay::utils::{Buffer as BufferCoord, Rectangle, Size, Transform};
+use smithay::utils::{Buffer as BufferCoord, Logical, Physical, Rectangle, Size, Transform};
 
 use crate::state::TheCore;
 
@@ -43,6 +43,78 @@ pub fn path_for(name: &str) -> Option<PathBuf> {
         format!("{name}.png")
     };
     shots_dir().map(|d| d.join(file))
+}
+
+/// The tracker transform that makes an offscreen render read back as the live screen
+/// shows it. The GLES frame projection is `flip · transform⁻¹` (the flip is for the
+/// scanout orientation), and a texture read back through `copy_framebuffer` comes out
+/// with its rows bottom-up — so the offscreen tracker has to fold one more vertical
+/// flip in. Derived from smithay's own matrices rather than typed as a table: the
+/// transform `t` for which `flip · t⁻¹ == output_transform⁻¹`. `Normal` gives
+/// `Flipped180`, the value this path always used; a rotated output gets its rotation
+/// composed in, which is what made 90°/270° captures come out wrong before.
+pub fn capture_transform(output_transform: Transform) -> Transform {
+    const ALL: [Transform; 8] = [
+        Transform::Normal,
+        Transform::_90,
+        Transform::_180,
+        Transform::_270,
+        Transform::Flipped,
+        Transform::Flipped90,
+        Transform::Flipped180,
+        Transform::Flipped270,
+    ];
+    let flip = Transform::Flipped180.matrix();
+    let want = output_transform.invert().matrix();
+    ALL.into_iter()
+        .find(|t| flip * t.invert().matrix() == want)
+        // The eight transforms are closed under this product, so one always
+        // matches; the fallback only keeps the signature total.
+        .unwrap_or(Transform::Flipped180)
+}
+
+/// Where an output-local LOGICAL `region` lands in the output's buffer, in the
+/// orientation the screen shows it (top-down rows): scaled by the output's fractional
+/// scale, clamped to the output's LOGICAL extent (the rotated one), then mapped through
+/// the output transform. `None` when the region misses the output entirely.
+///
+/// Both capture paths go through this — screencopy to advertise the frame size, the
+/// offscreen render to crop — so the buffer a client submits always matches the crop.
+/// Clamping a logical region against the unrotated mode in physical pixels, as the
+/// screencopy path used to, made region captures fail on any output at a scale other
+/// than 1, and on any rotated one.
+pub fn region_to_buffer_rect(
+    output: &Output,
+    region: Rectangle<i32, Logical>,
+) -> Option<Rectangle<i32, BufferCoord>> {
+    let mode = output.current_mode()?;
+    let scale = output.current_scale().fractional_scale();
+    let transform = output.current_transform();
+    let panel: Size<i32, Physical> = mode.size;
+    // The output's logical extent in physical pixels: a rotated output is as wide as
+    // its panel is tall.
+    let extent = transform.transform_size(panel);
+    let scaled: Rectangle<i32, Physical> = Rectangle::new(
+        (
+            (region.loc.x as f64 * scale).round() as i32,
+            (region.loc.y as f64 * scale).round() as i32,
+        )
+            .into(),
+        (
+            (region.size.w as f64 * scale).round() as i32,
+            (region.size.h as f64 * scale).round() as i32,
+        )
+            .into(),
+    );
+    let clamped = scaled.intersection(Rectangle::from_size(extent))?;
+    // Output transforms are given as the surface's rotation; the inverse maps the
+    // rotated (logical) space onto the panel — the step smithay's damage tracker
+    // takes before rendering.
+    let r = transform.invert().transform_rect_in(clamped, &extent);
+    Some(Rectangle::new(
+        (r.loc.x, r.loc.y).into(),
+        (r.size.w, r.size.h).into(),
+    ))
 }
 
 /// Render the scene offscreen and return the RAW read-back pixels (`Abgr8888`, one extra
@@ -88,9 +160,15 @@ pub fn capture_offscreen(
     // Tracker at the OUTPUT's scale: element geometry resolves in physical
     // pixels, matching the mode-sized buffer (a 150% output otherwise renders
     // logical-sized elements into a physical-sized buffer — misaligned).
+    // And at the output's ROTATION, folded together with the read-back flip (see
+    // `capture_transform`): a 90°/270° output otherwise renders unrotated into a
+    // panel-shaped buffer and the capture comes out clipped and misplaced.
     let oscale = output.current_scale().fractional_scale();
-    let mut tracker =
-        OutputDamageTracker::new((mode.size.w, mode.size.h), oscale, Transform::Flipped180);
+    let mut tracker = OutputDamageTracker::new(
+        (mode.size.w, mode.size.h),
+        oscale,
+        capture_transform(output.current_transform()),
+    );
     let rendered = if state.overview_render_active() {
         let t = state.overview_t();
         let elements =
@@ -131,27 +209,15 @@ pub fn capture_offscreen(
         return None;
     }
 
-    // Crop AFTER rendering the full scene. The region arrives LOGICAL; the
-    // buffer is physical (mode-sized), so scale by the output factor before
-    // intersecting. Framebuffer rows are stored bottom-up (Flipped180
-    // tracker), so the copy rect's Y must be mirrored for an on-screen-top
-    // region to come out top.
+    // Crop AFTER rendering the full scene. The region arrives LOGICAL and
+    // output-local; `region_to_buffer_rect` scales it, maps it through the
+    // output's rotation and clamps it — the same mapping screencopy advertised
+    // its frame size from, so the two cannot disagree. Framebuffer rows are
+    // stored bottom-up (see `capture_transform`), so the copy rect's Y is
+    // mirrored for an on-screen-top region to come out top.
     let copy_rect = match region {
         Some(r) => {
-            let full = Rectangle::new((0, 0).into(), Size::from((size.w, size.h)));
-            let want = Rectangle::new(
-                (
-                    (r.loc.x as f64 * oscale).round() as i32,
-                    (r.loc.y as f64 * oscale).round() as i32,
-                )
-                    .into(),
-                (
-                    (r.size.w as f64 * oscale).round() as i32,
-                    (r.size.h as f64 * oscale).round() as i32,
-                )
-                    .into(),
-            );
-            let Some(clamped) = want.intersection(full) else {
+            let Some(clamped) = region_to_buffer_rect(output, r) else {
                 tracing::warn!(?r, "screenshot: region outside the output");
                 return None;
             };
@@ -283,5 +349,102 @@ fn write_png(bytes: &[u8], size: Size<i32, BufferCoord>, path: &Path) {
             ?path,
             "screenshot: writer queue full/closed; request dropped"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::output::{Mode, PhysicalProperties, Scale, Subpixel};
+
+    fn output(w: i32, h: i32, transform: Transform, scale: f64) -> Output {
+        let o = Output::new(
+            "test".into(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "test".into(),
+                model: "test".into(),
+            },
+        );
+        o.change_current_state(
+            Some(Mode {
+                size: (w, h).into(),
+                refresh: 60_000,
+            }),
+            Some(transform),
+            Some(Scale::Fractional(scale)),
+            None,
+        );
+        o
+    }
+
+    fn tuple(r: Rectangle<i32, BufferCoord>) -> (i32, i32, i32, i32) {
+        (r.loc.x, r.loc.y, r.size.w, r.size.h)
+    }
+
+    const ALL: [Transform; 8] = [
+        Transform::Normal,
+        Transform::_90,
+        Transform::_180,
+        Transform::_270,
+        Transform::Flipped,
+        Transform::Flipped90,
+        Transform::Flipped180,
+        Transform::Flipped270,
+    ];
+
+    #[test]
+    fn unrotated_capture_is_the_plain_read_back_flip() {
+        // The value the offscreen path always used for an unrotated output.
+        assert_eq!(capture_transform(Transform::Normal), Transform::Flipped180);
+    }
+
+    #[test]
+    fn every_rotation_has_a_capture_transform_that_reads_back_like_the_screen() {
+        for t in ALL {
+            let c = capture_transform(t);
+            assert_eq!(
+                Transform::Flipped180.matrix() * c.invert().matrix(),
+                t.invert().matrix(),
+                "{t:?} -> {c:?}"
+            );
+        }
+        // Rotations do change it: the old constant was wrong for them.
+        assert_ne!(capture_transform(Transform::_90), Transform::Flipped180);
+        assert_ne!(capture_transform(Transform::_270), Transform::Flipped180);
+    }
+
+    #[test]
+    fn region_scales_with_the_output() {
+        let o = output(1920, 1080, Transform::Normal, 2.0);
+        let r = region_to_buffer_rect(&o, Rectangle::new((10, 10).into(), (100, 50).into()));
+        assert_eq!(r.map(tuple), Some((20, 20, 200, 100)));
+        // The whole logical screen at scale 2 is the whole panel.
+        let full = region_to_buffer_rect(&o, Rectangle::new((0, 0).into(), (960, 540).into()));
+        assert_eq!(full.map(tuple), Some((0, 0, 1920, 1080)));
+    }
+
+    #[test]
+    fn region_is_clamped_to_the_output_and_none_when_outside() {
+        let o = output(1920, 1080, Transform::Normal, 1.0);
+        let r = region_to_buffer_rect(&o, Rectangle::new((1900, 1000).into(), (100, 100).into()));
+        assert_eq!(r.map(tuple), Some((1900, 1000, 20, 80)));
+        assert!(region_to_buffer_rect(&o, Rectangle::new((2000, 0).into(), (10, 10).into())).is_none());
+    }
+
+    #[test]
+    fn rotated_region_maps_onto_the_panel() {
+        // A 1920x1080 panel turned 90°: logically 1080 wide and 1920 tall, and the
+        // logical top-left corner is the panel's bottom-left.
+        let o = output(1920, 1080, Transform::_90, 1.0);
+        let r = region_to_buffer_rect(&o, Rectangle::new((0, 0).into(), (100, 50).into()));
+        assert_eq!(r.map(tuple), Some((0, 980, 50, 100)));
+        let full = region_to_buffer_rect(&o, Rectangle::new((0, 0).into(), (1080, 1920).into()));
+        assert_eq!(full.map(tuple), Some((0, 0, 1920, 1080)));
+        // Clamping happens in the rotated space: a region wider than 1080 is cut
+        // there, not at the panel's 1920.
+        let wide = region_to_buffer_rect(&o, Rectangle::new((0, 0).into(), (1500, 10).into()));
+        assert_eq!(wide.map(tuple), Some((0, 0, 10, 1080)));
     }
 }

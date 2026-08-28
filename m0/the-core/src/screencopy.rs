@@ -152,8 +152,14 @@ impl TheCore {
         }
     }
 
-    /// The output's full logical size, or the region clamped to it. `None` if the output has
-    /// no mode / the region misses it entirely.
+    /// The BUFFER size this frame will fill: the output's panel size, or the region's
+    /// footprint on the panel — the region arrives in output-local LOGICAL coordinates
+    /// (the protocol's contract), so it is scaled, rotated and clamped by the same
+    /// mapping the capture will crop with ([`crate::screenshot::region_to_buffer_rect`]).
+    /// Clamping the logical region against the physical mode, as this used to, made
+    /// every region capture fail at any scale but 1: the advertised size and the
+    /// rendered size disagreed and the copy was refused. `None` if the output has no
+    /// mode / the region misses it entirely.
     fn screencopy_frame_size(
         &self,
         output: &smithay::reexports::wayland_server::protocol::wl_output::WlOutput,
@@ -163,10 +169,10 @@ impl TheCore {
         // another output's pixels if the resource no longer resolves.
         let out = Output::from_resource(output)?;
         let mode = out.current_mode()?;
-        let full = Rectangle::new((0, 0).into(), (mode.size.w, mode.size.h).into());
         match region {
             None => Some((mode.size.w, mode.size.h)),
-            Some(r) => r.intersection(full).map(|c| (c.size.w, c.size.h)),
+            Some(r) => crate::screenshot::region_to_buffer_rect(&out, r)
+                .map(|c| (c.size.w, c.size.h)),
         }
     }
 
