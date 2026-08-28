@@ -110,15 +110,53 @@ CONF
 done
 systemctl --user daemon-reload 2>/dev/null || true  # non-fatal: units load at next login
 
-echo "==> Installing the session entry (needs sudo for /usr/local)"
-sudo install -m755 "$HERE/session/workspace-systemd-session.sh" /usr/local/bin/workspace-systemd-session
-sudo install -m644 "$HERE/session/workspace-systemd.desktop" /usr/share/wayland-sessions/workspace-systemd.desktop
-# Portal backend + routing, so screenshots / settings portals resolve (without
-# these, external apps' portal requests time out).
-sudo install -Dm644 "$HERE/the-portal/theshell.portal" \
-    /usr/share/xdg-desktop-portal/portals/theshell.portal
-sudo install -Dm644 "$HERE/the-portal/workspace-portals.conf" \
-    /usr/share/xdg-desktop-portal/workspace-portals.conf
+# The one-command updater: `workspace-update` rebuilds and reinstalls from the
+# checkout recorded here, so the next update needs no path and no thinking.
+install -m755 "$HERE/session/workspace-update.sh" "$PREFIX/workspace-update"
+mkdir -p "$HOME/.local/bin"
+ln -sfn "$PREFIX/workspace-update" "$HOME/.local/bin/workspace-update"
+printf '%s\n' "$(cd "$HERE/.." && pwd)" > "$DATA_DIR/source-tree"
+
+echo "==> Root-owned files (session entry, portal routing)"
+# Only touched when they differ from what is installed: a routine update of the
+# shell payload must not ask for a password. When they DO differ and there is no
+# terminal to ask on, the commands are left in a script to run later instead of
+# aborting the whole install half-way (that happened, silently, behind a pipe).
+#   src|dest|mode
+ROOT_FILES=(
+    "$HERE/session/workspace-systemd-session.sh|/usr/local/bin/workspace-systemd-session|755"
+    "$HERE/session/workspace-systemd.desktop|/usr/share/wayland-sessions/workspace-systemd.desktop|644"
+    "$HERE/the-portal/theshell.portal|/usr/share/xdg-desktop-portal/portals/theshell.portal|644"
+    "$HERE/the-portal/workspace-portals.conf|/usr/share/xdg-desktop-portal/workspace-portals.conf|644"
+)
+PENDING="$DATA_DIR/pending-root-step.sh"
+root_cmds=()
+for spec in "${ROOT_FILES[@]}"; do
+    src="${spec%%|*}"; rest="${spec#*|}"; dest="${rest%%|*}"; mode="${rest#*|}"
+    if ! cmp -s "$src" "$dest"; then
+        root_cmds+=("sudo install -Dm$mode $(printf '%q' "$src") $(printf '%q' "$dest")")
+    fi
+done
+if [ "${#root_cmds[@]}" = 0 ]; then
+    echo "    up to date; no sudo needed"
+    rm -f "$PENDING"
+elif [ -t 0 ] || sudo -n true 2>/dev/null; then
+    for cmd in "${root_cmds[@]}"; do
+        echo "    $cmd"
+        eval "$cmd"
+    done
+    rm -f "$PENDING"
+else
+    {
+        echo '#!/usr/bin/env bash'
+        echo '# Root-owned files the last Workspace install could not update (no terminal'
+        echo '# for sudo). Run: bash '"$PENDING"
+        echo 'set -e'
+        printf '%s\n' "${root_cmds[@]}"
+    } > "$PENDING"
+    echo "    NO TERMINAL FOR SUDO; the commands are in $PENDING — run it when you can:"
+    printf '        %s\n' "${root_cmds[@]}"
+fi
 
 # The screencast output picker. xdpw's default chooser is slurp — a bare crosshair with
 # no indication that a choice is being asked for; this points it at the shell's own
