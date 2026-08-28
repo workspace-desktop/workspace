@@ -164,9 +164,12 @@ impl CompositorHandler for TheCore {
         // on commit and float it if it now qualifies (no-op for other layouts).
         self.maybe_autofloat(surface);
 
-        // Title/app_id changes arrive as commits: refresh the Windows1 snapshot
-        // (diff-guarded — no bus traffic unless something actually changed).
-        if toplevel_committed {
+        // Title/app_id/state/size changes arrive as commits: refresh the Windows1
+        // snapshot — but only when THIS window's record changed. The refresh is
+        // diff-guarded on the bus side, yet building it walks every window and every
+        // surface tree (preferred scales); at a video player's frame rate that was
+        // the compositor's busiest path for nothing.
+        if toplevel_committed && self.toplevel_snapshot_changed(surface) {
             self.refresh_windows_snapshot();
         }
 

@@ -362,6 +362,9 @@ pub fn init_winit(
                         let now = state.start_time.elapsed();
                         let throttle = Some(Duration::from_millis(16));
                         state.space.elements().for_each(|window| {
+                            if crate::layout::is_covered(window) {
+                                return; // under a stack's active tab: nothing to draw for
+                            }
                             window.send_frame(&output, now, throttle, |_, _| Some(output.clone()))
                         });
                         for layer in smithay::desktop::layer_map_for_output(&output).layers() {

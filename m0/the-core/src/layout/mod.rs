@@ -742,6 +742,41 @@ pub fn prefullscreen_geometry(window: &Window) -> Option<Rectangle<i32, Logical>
     })
 }
 
+/// Whether the window is a stack member fully covered by the stack's active tab.
+/// Set by the tiled arrange, cleared by `arrange_all` before every arrange (so a
+/// layout switch cannot leave it stuck). The render loops skip frame callbacks
+/// for a covered window: it stays mapped (so the tab strip and `retain_leaves`
+/// still see it) but its client stops being told "now is a good time to draw",
+/// and so stops drawing at full rate for a surface nobody can see. The next
+/// arrange that uncovers it resumes the callbacks.
+struct Covered(RefCell<bool>);
+
+pub fn set_covered(window: &Window, covered: bool) {
+    let Some(toplevel) = window.toplevel() else {
+        return;
+    };
+    with_states(toplevel.wl_surface(), |states| {
+        states
+            .data_map
+            .insert_if_missing(|| Covered(RefCell::new(false)));
+        if let Some(cell) = states.data_map.get::<Covered>() {
+            *cell.0.borrow_mut() = covered;
+        }
+    });
+}
+
+pub fn is_covered(window: &Window) -> bool {
+    let Some(toplevel) = window.toplevel() else {
+        return false;
+    };
+    with_states(toplevel.wl_surface(), |states| {
+        states
+            .data_map
+            .get::<Covered>()
+            .is_some_and(|cell| *cell.0.borrow())
+    })
+}
+
 /// The window's location+size before `maximize_request`, cleared on the way back.
 /// Separate from [`PreFullscreen`] because xdg lets a window be maximized AND
 /// fullscreen at once — sharing one slot would make whichever came back first

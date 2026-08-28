@@ -1756,6 +1756,9 @@ fn paint_surface(
         // GTK4's frame clock stays frozen until an input event. A `wl_surface.frame` callback
         // means "now is a good time to draw", NOT "your pixels changed".
         for window in space.elements() {
+            if crate::layout::is_covered(window) {
+                continue; // under a stack's active tab: nothing to draw for
+            }
             window.send_frame(output, now, throttle, |_, _| Some(output.clone()));
         }
         for layer in layer_map_for_output(output).layers() {
@@ -1925,6 +1928,9 @@ fn paint_surface(
         // Damaged frame: answer clients after the flip is queued, so a damaged frame
         // sends exactly one callback (no double-send).
         for window in space.elements() {
+            if crate::layout::is_covered(window) {
+                continue; // under a stack's active tab: nothing to draw for
+            }
             window.send_frame(output, now, throttle, |_, _| Some(output.clone()));
         }
         for layer in layer_map_for_output(output).layers() {

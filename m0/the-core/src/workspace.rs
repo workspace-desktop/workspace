@@ -8,6 +8,7 @@
 
 use smithay::desktop::Window;
 use smithay::input::pointer::MotionEvent;
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER};
 
@@ -626,8 +627,37 @@ impl TheCore {
             (gutter.rect.loc.y + gutter.rect.size.h / 2) as f64,
         ));
         let out = self.output_name_at(centre);
-        self.with_layout_on(&out, |layout, _space, _area| {
-            layout.resize_gutter(gutter, delta_fraction)
+        // Coalesced: the motion accumulates and one arrange runs per frame (a 16 ms
+        // timer), instead of an arrange_all — every screen, every tile — per pointer
+        // event. One grab at a time, so a pending entry is always this gutter's.
+        match self.gutter_pending.as_mut() {
+            Some((_, _, pending)) => *pending += delta_fraction,
+            None => self.gutter_pending = Some((*gutter, out, delta_fraction)),
+        }
+        if !self.gutter_flush_armed {
+            let flush = Timer::from_duration(std::time::Duration::from_millis(16));
+            match self.loop_handle.insert_source(flush, |_, _, data| {
+                data.state.flush_gutter_resize();
+                TimeoutAction::Drop
+            }) {
+                Ok(_) => self.gutter_flush_armed = true,
+                Err(_) => self.flush_gutter_resize(), // no timer: apply now, as before
+            }
+        }
+    }
+
+    /// Apply the gutter motion accumulated since the last frame (see
+    /// [`Self::resize_active_gutter`]). A screen that went away meanwhile drops it.
+    pub fn flush_gutter_resize(&mut self) {
+        self.gutter_flush_armed = false;
+        let Some((gutter, output, delta)) = self.gutter_pending.take() else {
+            return;
+        };
+        if delta == 0.0 || !self.space.outputs().any(|o| o.name() == output) {
+            return;
+        }
+        self.with_layout_on(&output, |layout, _space, _area| {
+            layout.resize_gutter(&gutter, delta)
         });
         self.arrange_all();
         self.queue_redraw();

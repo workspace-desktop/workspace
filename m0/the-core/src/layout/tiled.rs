@@ -1250,6 +1250,30 @@ impl Layout for Tiled {
             .filter_map(|w| Some((window_state(w)?.id, w.clone())))
             .collect();
 
+        // Stack members under the active tab are fully covered by it (same rect,
+        // mapped below): mark them so the render loops stop sending them frame
+        // callbacks — a hidden tab otherwise keeps rendering at full rate. Every
+        // window on this screen is set explicitly, true or false, each arrange.
+        let covered: HashSet<WinId> = self
+            .tree
+            .nodes
+            .values()
+            .filter_map(|node| match node {
+                Node::Stack { wins, active } => Some(
+                    wins.iter()
+                        .enumerate()
+                        .filter(|(i, _)| i != active)
+                        .map(|(_, w)| *w)
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        for (id, window) in &by_id {
+            crate::layout::set_covered(window, covered.contains(id));
+        }
+
         // In a tree with company, TILING WINS over maximise.
         //
         // A maximised window is skipped further down so an unrelated reflow cannot yank
@@ -1290,7 +1314,10 @@ impl Layout for Tiled {
 
         let changed = self.diff(&computed);
         if !changed.is_empty() {
-            tracing::info!(
+            // debug, not info: a gutter drag arranges once per frame, and the
+            // default subscriber (no RUST_LOG) prints INFO — this was a line with
+            // a Debug-formatted Vec of rects at pointer rate.
+            tracing::debug!(
                 tiles = computed.len(),
                 reconfigured = changed.len(),
                 rects = ?changed,

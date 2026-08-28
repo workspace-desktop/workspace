@@ -94,7 +94,62 @@ fn record(
     })
 }
 
+/// What a commit can change in a window's Windows1 record — title, app_id, the
+/// fullscreen state, the window geometry's size — as last seen by
+/// [`TheCore::toplevel_snapshot_changed`]. Kept on the surface so a commit that
+/// changed none of it (every frame of a video, a cursor blink) does not rebuild
+/// and diff the whole snapshot and walk every surface tree for scales.
+struct SnapshotSeen(std::cell::RefCell<Option<(String, String, bool, (i32, i32))>>);
+
 impl TheCore {
+    /// Did this toplevel's commit change anything the Windows1 snapshot shows?
+    /// True for a surface with no mapped window (conservative: let the refresh
+    /// decide) and the first time a window is seen.
+    pub fn toplevel_snapshot_changed(
+        &self,
+        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    ) -> bool {
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+        let Some(window) = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+        else {
+            return true;
+        };
+        let Some(toplevel) = window.toplevel() else {
+            return true;
+        };
+        let fullscreen = toplevel.current_state().states.contains(State::Fullscreen);
+        let size = window.geometry().size;
+        smithay::wayland::compositor::with_states(surface, |states| {
+            let (title, app_id) = states
+                .data_map
+                .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                .map(|d| {
+                    let g = d.lock().unwrap();
+                    (
+                        g.title.clone().unwrap_or_default(),
+                        g.app_id.clone().unwrap_or_default(),
+                    )
+                })
+                .unwrap_or_default();
+            let now = (title, app_id, fullscreen, (size.w, size.h));
+            states
+                .data_map
+                .insert_if_missing(|| SnapshotSeen(std::cell::RefCell::new(None)));
+            let Some(seen) = states.data_map.get::<SnapshotSeen>() else {
+                return true;
+            };
+            let mut last = seen.0.borrow_mut();
+            if last.as_ref() == Some(&now) {
+                return false;
+            }
+            *last = Some(now);
+            true
+        })
+    }
+
     /// Rebuild the Windows1 snapshot and, when it actually changed, publish it and
     /// queue the `Changed` / `FocusChanged` signals. Idempotent and cheap — safe to
     /// call from every coarse "something about windows moved" site.

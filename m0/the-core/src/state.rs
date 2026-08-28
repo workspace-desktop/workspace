@@ -277,6 +277,13 @@ pub struct TheCore {
     /// Keyboard focus to restore (the window that had it) once the last interactive
     /// layer surface goes away. See [`TheCore::refresh_layer_keyboard_focus`].
     pub focus_before_layer: Option<WlSurface>,
+    /// A gutter drag's motion, accumulated between frames: (the gutter, the screen
+    /// it is on, the fraction of the split still to apply). Applied by
+    /// [`TheCore::flush_gutter_resize`] on a 16 ms timer, so a drag arranges the
+    /// screen once per frame instead of once per pointer event.
+    pub gutter_pending: Option<(crate::layout::Gutter, String, f32)>,
+    /// True while the flush timer for `gutter_pending` is armed.
+    pub gutter_flush_armed: bool,
     /// Handle used to arm the one-shot redraw [`Timer`] from `commit()` (and the
     /// other damage sources) without re-entering the winit event source.
     pub loop_handle: LoopHandle<'static, CalloopData>,
@@ -743,6 +750,8 @@ impl TheCore {
             dead_layer_surfaces: std::collections::HashSet::new(),
             focused_layer: None,
             focus_before_layer: None,
+            gutter_pending: None,
+            gutter_flush_armed: false,
             loop_handle,
             winit_redraw: None,
             active_workspace: 0,
@@ -1839,10 +1848,19 @@ impl TheCore {
         // Before laying anything out: make sure each window belongs to the screen it
         // is on. Arranging first would just re-confirm a stray window's old tile.
         self.reconcile_window_outputs();
+        // Every arrange decides afresh which windows a stack covers; a layout that
+        // has no stacks (floating) must not inherit a stale flag from one that did.
+        for window in self.space.elements() {
+            crate::layout::set_covered(window, false);
+        }
         for output in self.layout_outputs() {
             let name = output.name();
             self.with_layout_on(&name, |layout, space, area| layout.arrange(space, area));
         }
+        // Windows move screens through arranges (tiling, drags, rehomes): this is
+        // where their preferred fractional scale has to follow, now that the
+        // per-commit snapshot refresh no longer walks every surface each frame.
+        self.update_preferred_scales();
     }
 
     /// The work area of the output named `output_name`, falling back to the layout
