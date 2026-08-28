@@ -161,7 +161,8 @@ const CONTENT_FIT = {
  * everyone sharp, against 22.0MB for one texture per aspect. Same memory, much more
  * machinery, and no plain Gtk.Picture.
  *
- * Cleared on every rebuild, so it never outlives the config that produced it.
+ * Survives a rebuild on purpose (see rebuildAll): the key names everything that
+ * decides the pixels, so a changed wallpaper decodes and an unchanged one is reused.
  */
 let _textures = new Map();
 /**
@@ -218,6 +219,7 @@ function decodeForScreen(path, mode, target) {
     const shareable = mode === 'cover' || mode === 'fill';
     if (shareable && hit && hit.get_width() >= w && hit.get_height() >= h) return hit;
     try {
+        if (!imageSizeSane(path)) return null;
         const info = GdkPixbuf.Pixbuf.get_file_info(path);
         const iw = info ? info[1] : 0;
         const ih = info ? info[2] : 0;
@@ -275,13 +277,8 @@ function decodeForScreen(path, mode, target) {
 // image can't be loaded (caller falls back to the solid color).
 function makeImageWidget(path, mode, target) {
     if (mode === 'tile') {
-        let pixbuf;
-        try {
-            pixbuf = GdkPixbuf.Pixbuf.new_from_file(path);
-        } catch (e) {
-            logError(e, `the-wallpaper: could not load ${path} for tiling`);
-            return null;
-        }
+        const pixbuf = decodeTile(path, target);
+        if (!pixbuf) return null;
         const area = new Gtk.DrawingArea({ hexpand: true, vexpand: true });
         area.set_draw_func((_a, cr, w, h) => {
             // Paint the pixbuf as a REPEAT pattern over the whole output → a tiled wall.
@@ -295,12 +292,74 @@ function makeImageWidget(path, mode, target) {
         return area;
     }
     const picture = new Gtk.Picture({ content_fit: CONTENT_FIT[mode] || Gtk.ContentFit.COVER, can_shrink: true });
-    // Decoded at the screen's size when we know it. set_filename is the fallback for
-    // callers with no monitor in hand; it decodes the file at its full size.
-    const texture = decodeForScreen(path, mode, target);
-    if (texture) picture.set_paintable(texture);
-    else picture.set_filename(path);
+    // Decoded at the screen's size when we know it. A decode that FAILS with a
+    // screen in hand is a failed image — return null so a folder skips it
+    // (firstDecodable exists for exactly that, and used to be handed a Picture
+    // whatever happened). set_filename is only for callers with no monitor in
+    // hand; it decodes the file at its full size.
+    if (target) {
+        const texture = decodeForScreen(path, mode, target);
+        if (!texture) return null;
+        picture.set_paintable(texture);
+    } else {
+        picture.set_filename(path);
+    }
     return picture;
+}
+
+// The pixbuf a tiled wallpaper repeats: decoded once per file+screen (the same
+// LRU as the textures, keyed the same way) and never larger than the screen —
+// a tile drawn from (0, 0) with REPEAT only ever shows its top-left screen's
+// worth, so anything beyond that is pixels held for nothing. It used to be the
+// whole file, every rebuild, per monitor. `null` when the file does not decode.
+function decodeTile(path, target) {
+    const w = target && target.w > 0 ? target.w : 0;
+    const h = target && target.h > 0 ? target.h : 0;
+    let mtime = 0;
+    try {
+        mtime = Gio.File.new_for_path(path)
+            .query_info('time::modified', Gio.FileQueryInfoFlags.NONE, null)
+            .get_attribute_uint64('time::modified');
+    } catch (e) {
+        mtime = 0;
+    }
+    const key = `${path}|tile|${w}x${h}|${mtime}`;
+    const hit = _textures.get(key);
+    if (hit) {
+        rememberTexture(key, hit);
+        return hit;
+    }
+    try {
+        if (!imageSizeSane(path)) return null;
+        let pb = GdkPixbuf.Pixbuf.new_from_file(path);
+        if (w > 0 && h > 0 && (pb.get_width() > w || pb.get_height() > h)) {
+            const cw = Math.min(w, pb.get_width());
+            const ch = Math.min(h, pb.get_height());
+            const cropped = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, pb.get_has_alpha(), 8, cw, ch);
+            pb.copy_area(0, 0, cw, ch, cropped, 0, 0); // a fresh buffer, not a view
+            pb = cropped;
+        }
+        rememberTexture(key, pb);
+        return pb;
+    } catch (e) {
+        logError(e, `the-wallpaper: could not load ${path} for tiling`);
+        return null;
+    }
+}
+
+// Before any decode: the header's dimensions. A file claiming more than this is
+// not a wallpaper, and decoding it would allocate its whole area in RAM before
+// anything could scale it down.
+const MAX_IMAGE_DIM = 16384;
+function imageSizeSane(path) {
+    const info = GdkPixbuf.Pixbuf.get_file_info(path);
+    if (!info || !info[0]) return true; // unknown format: let the loader decide
+    const [, iw, ih] = info;
+    if (iw > MAX_IMAGE_DIM || ih > MAX_IMAGE_DIM) {
+        log(`the-wallpaper: ${path} is ${iw}x${ih}; refusing to decode anything above ${MAX_IMAGE_DIM}`);
+        return false;
+    }
+    return true;
 }
 
 // ---- Folder source (slideshow / random / static from a directory of images) ------------
@@ -630,17 +689,6 @@ function rebuildAll() {
             logError(e, 'the-wallpaper: teardown failed (continuing rebuild)');
         }
     }
-    // KNOWN LEAK, measured and not yet explained: every rebuild leaves a full set of
-    // screen-sized textures resident. On a live three-monitor session, forcing four
-    // rebuilds took the process from 137 MB to 480 MB — one distinct ~67 MB anonymous
-    // mapping per rebuild — while the JS heap stayed at 5 MB.
-    //
-    // A forced collection here does NOT recover it, which was tried and measured. That
-    // rules out the obvious explanation (large C-side allocations invisible to
-    // SpiderMonkey's heap pressure, so nothing makes it collect) and points instead at
-    // something still holding a hard reference to each rebuild's widgets after
-    // teardown. Finding the holder is the fix; a gc() call is not, and leaving one here
-    // would read as a solved problem.
     buildAll();
 }
 
