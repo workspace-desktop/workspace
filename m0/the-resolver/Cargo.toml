@@ -42,6 +42,8 @@ serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 async-trait = "0.1.92"
+# geteuid for the control helper's "root runs the installed copy only" check.
+libc = "0.2"
 
 [profile.release]
 # Same posture as the-core: a resolver is on the hot path of every connection.
