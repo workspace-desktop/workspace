@@ -77,6 +77,28 @@ fi
 
 say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
 
+# ---- one update at a time ---------------------------------------------------
+# The installer's own lock, taken before anything is pulled or built and held to
+# the end, so pull → build → change snapshot → install → record is one
+# transaction. Two checkouts sharing an absolute CARGO_TARGET_DIR (vm-bootstrap
+# sets one) would otherwise overwrite each other's release binary between the
+# build and the install, and one could ship the other's compositor under its own
+# UI payload. The installer is told the lock is held (re-taking it on a new file
+# description would block on ourselves). A build can take minutes, so a second
+# update waits for it rather than giving up.
+mkdir -p "$PREFIX" "$DATA_DIR"
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$PREFIX/.install.lock"
+    if ! flock -n 9; then
+        echo "workspace-update: another update is running; waiting for it (up to an hour)"
+        if ! flock -w 3600 9; then
+            echo "workspace-update: still locked after an hour; giving up" >&2
+            exit 1
+        fi
+    fi
+    export WORKSPACE_INSTALL_LOCK_HELD=1
+fi
+
 say "Checkout: $ROOT"
 if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     branch="$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')"
@@ -110,21 +132,6 @@ if [ "$BUILD" = 1 ]; then
     echo "    built in $(( $(date +%s) - t0 ))s"
 fi
 [ -x "$CORE_BIN" ] || { echo "workspace-update: no release binary at $CORE_BIN (drop --no-build)" >&2; exit 1; }
-
-# ---- one update at a time ---------------------------------------------------
-# The installer's own lock, taken here and held to the end, so the change snapshot,
-# the install and the record below are one transaction: two updates from
-# different checkouts can no longer interleave their trees. The installer is told
-# the lock is held (re-taking it would block on ourselves).
-mkdir -p "$PREFIX" "$DATA_DIR"
-if command -v flock >/dev/null 2>&1; then
-    exec 9>"$PREFIX/.install.lock"
-    if ! flock -w 120 9; then
-        echo "workspace-update: another install is running (waited 120s); giving up" >&2
-        exit 1
-    fi
-    export WORKSPACE_INSTALL_LOCK_HELD=1
-fi
 
 # ---- what will change -------------------------------------------------------
 # Decided BEFORE the install swaps the trees, so the restart set is exact.
