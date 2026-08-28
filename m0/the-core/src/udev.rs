@@ -1752,6 +1752,11 @@ fn paint_surface(
 
     if frame_is_empty {
         state.perf.record_skip();
+        // A skip changes the published stats too (winit publishes after either
+        // outcome); a screen that stays damage-free would otherwise never report its skips.
+        if let Some(json) = state.perf.stats_json_if_stale() {
+            state.shared.set_stats_json(json);
+        }
         // Damage-less commit: no flip to queue, but STILL answer committed clients — else a
         // live bar anchor edit (an anchor change that doesn't repaint) never re-commits and
         // GTK4's frame clock stays frozen until an input event. A `wl_surface.frame` callback

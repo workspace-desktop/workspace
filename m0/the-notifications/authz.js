@@ -46,9 +46,13 @@ function fileIdentity(path) {
 const sameFile = (a, b) => !!a && !!b && a[0] === b[0] && a[1] === b[1];
 
 // The gjs binaries a shell component could be running under: PATH plus the
-// standard dirs, so a thin PATH in this daemon's unit still finds /usr/bin/gjs.
+// standard dirs, so a thin PATH in this daemon's unit still finds /usr/bin/gjs
+// — and this daemon's OWN interpreter. A package upgrade replaces /usr/bin/gjs
+// under a running session; the bar and the settings app keep executing the old
+// inode, which no path on disk names any more, but /proc/self/exe still does
+// (the shell's components are all started with the same gjs).
 function interpreterIdentities() {
-    const paths = new Set(['/usr/bin/gjs', '/usr/local/bin/gjs', '/bin/gjs']);
+    const paths = new Set(['/proc/self/exe', '/usr/bin/gjs', '/usr/local/bin/gjs', '/bin/gjs']);
     const onPath = GLib.find_program_in_path('gjs');
     if (onPath) paths.add(onPath);
     return [...paths].map(fileIdentity).filter(Boolean);
