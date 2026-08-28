@@ -1271,7 +1271,11 @@ impl Layout for Tiled {
             .flatten()
             .collect();
         for (id, window) in &by_id {
-            crate::layout::set_covered(window, covered.contains(id));
+            // Only THIS tree's windows: by_id holds every mapped window, and an
+            // arrange of one screen must not uncover another screen's stacks.
+            if self.tree.leaves.contains_key(id) {
+                crate::layout::set_covered(window, covered.contains(id));
+            }
         }
 
         // In a tree with company, TILING WINS over maximise.

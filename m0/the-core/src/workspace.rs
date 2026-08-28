@@ -630,6 +630,15 @@ impl TheCore {
         // Coalesced: the motion accumulates and one arrange runs per frame (a 16 ms
         // timer), instead of an arrange_all — every screen, every tile — per pointer
         // event. One grab at a time, so a pending entry is always this gutter's.
+        // (A new drag starting inside the previous one's flush window applies the
+        // old delta first rather than crediting it to the new gutter.)
+        if self
+            .gutter_pending
+            .as_ref()
+            .is_some_and(|(g, _, _)| g.node != gutter.node || g.boundary != gutter.boundary)
+        {
+            self.flush_gutter_resize();
+        }
         match self.gutter_pending.as_mut() {
             Some((_, _, pending)) => *pending += delta_fraction,
             None => self.gutter_pending = Some((*gutter, out, delta_fraction)),
