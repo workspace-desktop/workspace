@@ -15,8 +15,8 @@ DATA_DIR="$HOME/.local/share/workspace"
 DO_BUILD=1
 [ "${1:-}" = "--no-build" ] && DO_BUILD=0
 
-echo "==> Building the-core (release)"
 if [ "$DO_BUILD" = 1 ]; then
+    echo "==> Building the-core (release)"
     ( cd "$HERE/the-core" && cargo build --release )
 fi
 CORE_BIN="$HERE/the-core/target/release/the-core"

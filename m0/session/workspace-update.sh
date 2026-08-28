@@ -112,11 +112,25 @@ fi
 sum() { [ -f "$1" ] && sha256sum "$1" | cut -c1-64 || echo none; }
 core_before="$(sum "$PREFIX/the-core")"
 core_after="$(sum "$CORE_BIN")"
+tree_differs() { [ ! -d "$PREFIX/$1" ] || ! diff -rq "$M0/$1" "$PREFIX/$1" >/dev/null 2>&1; }
+# A component runs code from the sibling trees it imports (every one imports
+# the-theme; the wallpaper also the-launcher). Those are read once at start-up,
+# so a change there is a change to the component: derive the set from the
+# imports rather than keep a list that goes stale.
+deps_of() {
+    grep -rhoE "from ['\"]\.\./[A-Za-z0-9_-]+/" "$M0/$1" --include='*.js' 2>/dev/null \
+        | sed -E "s|.*\.\./([A-Za-z0-9_-]+)/|\1|" | sort -u || true
+}
 changed=()
 for c in the-bar the-wallpaper the-notifications; do
-    if [ ! -d "$PREFIX/$c" ] || ! diff -rq "$M0/$c" "$PREFIX/$c" >/dev/null 2>&1; then
-        changed+=("$c")
+    hit=""
+    tree_differs "$c" && hit="$c"
+    if [ -z "$hit" ]; then
+        for d in $(deps_of "$c"); do
+            if tree_differs "$d"; then hit="$c (via $d)"; break; fi
+        done
     fi
+    [ -n "$hit" ] && changed+=("$c") && echo "    changed: $hit"
 done
 
 # ---- 2 + 3. install ---------------------------------------------------------
