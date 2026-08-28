@@ -54,7 +54,8 @@ echo "[bootstrap] building the-core into $CARGO_TARGET_DIR (a few minutes the fi
 # --locked: build against the committed Cargo.lock, don't silently update deps.
 ( cd "$HERE/the-core" && cargo build --release --locked )
 
-BIN="$CARGO_TARGET_DIR/debug/the-core"
+BIN="$CARGO_TARGET_DIR/release/the-core"
+[ -x "$BIN" ] || { echo "[bootstrap] the build produced no $BIN" >&2; exit 1; }
 echo
 echo "[bootstrap] done. Binary: $BIN"
 echo "  TTY backend (from a VT login, Ctrl+Alt+F3 — NOT ssh):  $BIN --tty"
