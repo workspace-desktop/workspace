@@ -26,27 +26,38 @@ const PANEL_WIDTH = 360;
 // spawn does not stack another one behind it.
 const PROBE_TIMEOUT_MS = 5000;
 
+// The polled status probes go through here (see spawn's `probe`).
+const probeSpawn = (ctx, life, argv, onDone) => spawn(ctx, life, argv, onDone, { probe: true });
+
 // Spawn argv, capture stdout, call back (ok, stdout). Never throws to the caller, never
 // blocks. `life` gates the completion (a cancelled/disposed instance is a no-op) and its
 // Cancellable aborts the in-flight op on reload. Returns the Subprocess (or null).
 //
-// ONE in flight per command: the 10 s poll spawned every probe on every tick
-// whether or not the previous one had returned, so a hung nmcli accumulated a
-// child per tick; and a reload cancelled the read but never the child. A tick
-// whose probe is still running skips it; a probe past PROBE_TIMEOUT_MS is
-// killed; a reload kills every probe still running.
-function spawn(ctx, life, argv, onDone) {
+// `{ probe: true }` is for the polled status commands, and ONLY those: the 10 s poll
+// spawned every probe on every tick whether or not the previous one had returned,
+// so a hung nmcli accumulated a child per tick; and a reload cancelled the read but
+// never the child. A probe that is still running is not spawned again — the new
+// caller's callback is queued on the running one, so its generation still gets
+// the answer — a probe past PROBE_TIMEOUT_MS is killed, and a reload kills every
+// probe still running. A user action (`nmcli connection up`, `bluetoothctl
+// connect`, `ddcutil setvcp`) legitimately takes longer than that and is never
+// coalesced or killed.
+function spawn(ctx, life, argv, onDone, { probe = false } = {}) {
     if (!life.inflight) {
-        life.inflight = new Map(); // command line -> Subprocess
+        life.inflight = new Map(); // command line -> { proc, callbacks }
         life.onCleanup(() => {
-            for (const p of life.inflight.values()) {
-                try { p.force_exit(); } catch (e) { /* already gone */ }
+            for (const { proc } of life.inflight.values()) {
+                try { proc.force_exit(); } catch (e) { /* already gone */ }
             }
             life.inflight.clear();
         });
     }
-    const key = argv.join('\0');
-    if (life.inflight.has(key)) return null; // still running: this tick skips it
+    const key = probe ? argv.join('\0') : null;
+    if (key !== null && life.inflight.has(key)) {
+        // Still running: share its result rather than start another.
+        if (onDone) life.inflight.get(key).callbacks.push(onDone);
+        return life.inflight.get(key).proc;
+    }
     let proc;
     try {
         proc = ctx.Gio.Subprocess.new(
@@ -57,22 +68,28 @@ function spawn(ctx, life, argv, onDone) {
         if (onDone && life.alive()) onDone(false, '');
         return null;
     }
-    life.inflight.set(key, proc);
-    ctx.timeoutAdd(PROBE_TIMEOUT_MS, () => {
-        if (life.inflight.get(key) === proc) {
-            try { proc.force_exit(); } catch (e) { /* already gone */ }
-        }
-        return ctx.GLib.SOURCE_REMOVE;
-    });
+    const entry = { proc, callbacks: onDone ? [onDone] : [] };
+    if (key !== null) {
+        life.inflight.set(key, entry);
+        ctx.timeoutAdd(PROBE_TIMEOUT_MS, () => {
+            if (life.inflight.get(key) === entry) {
+                try { proc.force_exit(); } catch (e) { /* already gone */ }
+            }
+            return ctx.GLib.SOURCE_REMOVE;
+        });
+    }
     proc.communicate_utf8_async(null, life.cancel, (p, res) => {
-        if (life.inflight.get(key) === p) life.inflight.delete(key);
+        if (key !== null && life.inflight.get(key) === entry) life.inflight.delete(key);
         if (!life.alive()) return;
+        let ok = false;
+        let out = '';
         try {
-            const [, out] = p.communicate_utf8_finish(res);
-            if (onDone) onDone(p.get_exit_status() === 0, out || '');
+            [, out] = p.communicate_utf8_finish(res);
+            ok = p.get_exit_status() === 0;
         } catch (e) {
-            if (onDone) onDone(false, '');
+            ok = false;
         }
+        for (const cb of entry.callbacks) cb(ok, out || '');
     });
     return proc;
 }
@@ -1394,7 +1411,7 @@ export function enable(ctx) {
         let netGen = 0;
         const refreshNet = () => {
             const g = ++netGen;
-            spawn(ctx, life, ['env', 'LC_ALL=C', 'nmcli', '-t', '-f', 'TYPE,STATE', 'device'], (ok, out) => {
+            probeSpawn(ctx, life, ['env', 'LC_ALL=C', 'nmcli', '-t', '-f', 'TYPE,STATE', 'device'], (ok, out) => {
                 if (g !== netGen) return; // a newer probe owns the icon now
                 if (!ok) {
                     // NM gone (or restarting): stale "connected" would lie.
@@ -1409,7 +1426,7 @@ export function enable(ctx) {
                 netIcon.set_visible(true);
                 if (wifiUp) {
                     // Active AP strength for the true GNOME look.
-                    spawn(ctx, life, ['env', 'LC_ALL=C', 'nmcli', '-t', '-f', 'IN-USE,SIGNAL', 'dev', 'wifi'], (ok2, out2) => {
+                    probeSpawn(ctx, life, ['env', 'LC_ALL=C', 'nmcli', '-t', '-f', 'IN-USE,SIGNAL', 'dev', 'wifi'], (ok2, out2) => {
                         if (g !== netGen) return;
                         let signal = null;
                         if (ok2) {
@@ -1440,7 +1457,7 @@ export function enable(ctx) {
         let btGen = 0;
         const refreshBt = () => {
             const g = ++btGen;
-            spawn(ctx, life, ['env', 'LC_ALL=C', 'bluetoothctl', 'devices', 'Connected'], (ok, out) => {
+            probeSpawn(ctx, life, ['env', 'LC_ALL=C', 'bluetoothctl', 'devices', 'Connected'], (ok, out) => {
                 if (g !== btGen) return;
                 // GNOME-style conditional: shown only while something is
                 // connected. Count only real device lines (MAC-shaped).
@@ -1456,7 +1473,7 @@ export function enable(ctx) {
         let volGen = 0;
         const refreshVol = () => {
             const g = ++volGen;
-            spawn(ctx, life, ['env', 'LC_ALL=C', 'wpctl', 'get-volume', '@DEFAULT_AUDIO_SINK@'], (ok, out) => {
+            probeSpawn(ctx, life, ['env', 'LC_ALL=C', 'wpctl', 'get-volume', '@DEFAULT_AUDIO_SINK@'], (ok, out) => {
                 if (g !== volGen) return;
                 // Comma accepted as defense-in-depth should LC_ALL not stick.
                 const m = ok && out.match(/Volume:\s*([0-9]+[.,]?[0-9]*)(\s*\[MUTED\])?/);
@@ -1482,7 +1499,7 @@ export function enable(ctx) {
         let privGen = 0;
         const refreshPrivacy = () => {
             const g = ++privGen;
-            spawn(ctx, life, ['env', 'LC_ALL=C', 'pw-cli', 'ls', 'Node'], (ok, out) => {
+            probeSpawn(ctx, life, ['env', 'LC_ALL=C', 'pw-cli', 'ls', 'Node'], (ok, out) => {
                 if (g !== privGen) return;
                 const mic = ok && out.includes('Stream/Input/Audio');
                 const cam = ok && out.includes('Stream/Input/Video');

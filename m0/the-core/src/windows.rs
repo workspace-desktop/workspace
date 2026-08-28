@@ -94,12 +94,16 @@ fn record(
     })
 }
 
-/// What a commit can change in a window's Windows1 record — title, app_id, the
-/// fullscreen state, the window geometry's size — as last seen by
-/// [`TheCore::toplevel_snapshot_changed`]. Kept on the surface so a commit that
-/// changed none of it (every frame of a video, a cursor blink) does not rebuild
-/// and diff the whole snapshot and walk every surface tree for scales.
-struct SnapshotSeen(std::cell::RefCell<Option<(String, String, bool, (i32, i32))>>);
+/// A window's Windows1 record as its last commit saw it — title, app_id, the
+/// fullscreen state, geometry, whether it holds the keyboard, the screen it is
+/// on — kept on the surface by [`TheCore::toplevel_snapshot_changed`]. Focus and
+/// placement are in here because commits are how they become visible: a click
+/// sets focus and sends a configure, and it is the client's acknowledging commit
+/// that used to publish FocusChanged. A commit that changed none of it (every
+/// frame of a video, a cursor blink) does not rebuild and diff the whole
+/// snapshot and walk every surface tree for scales.
+struct SnapshotSeen(std::cell::RefCell<Option<SnapshotKey>>);
+type SnapshotKey = (String, String, bool, (i32, i32, i32, i32), bool, String);
 
 impl TheCore {
     /// Did this toplevel's commit change anything the Windows1 snapshot shows?
@@ -121,7 +125,14 @@ impl TheCore {
             return true;
         };
         let fullscreen = toplevel.current_state().states.contains(State::Fullscreen);
+        let loc = self.space.element_location(window).unwrap_or_default();
         let size = window.geometry().size;
+        let focused = self
+            .seat
+            .get_keyboard()
+            .and_then(|k| k.current_focus())
+            .is_some_and(|f| &f == surface);
+        let output = self.output_under_window(window).unwrap_or_default();
         smithay::wayland::compositor::with_states(surface, |states| {
             let (title, app_id) = states
                 .data_map
@@ -134,7 +145,14 @@ impl TheCore {
                     )
                 })
                 .unwrap_or_default();
-            let now = (title, app_id, fullscreen, (size.w, size.h));
+            let now: SnapshotKey = (
+                title,
+                app_id,
+                fullscreen,
+                (loc.x, loc.y, size.w, size.h),
+                focused,
+                output,
+            );
             states
                 .data_map
                 .insert_if_missing(|| SnapshotSeen(std::cell::RefCell::new(None)));

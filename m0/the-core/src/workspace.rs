@@ -835,6 +835,10 @@ impl TheCore {
     /// focus. `get_pointer()` returns a cheap `Arc`-backed clone, so holding it
     /// across `unset_grab(self, ..)` doesn't conflict with the `&mut self` borrow.
     pub(crate) fn cancel_pointer_grab(&mut self) {
+        // A gutter drag's motion still waiting for its frame goes with the grab:
+        // applied after a workspace switch or a layout replacement, it would land
+        // on the NEW active layout, where its per-tree node id names some other split.
+        self.gutter_pending = None;
         // A POPUP grab must be unwound, never merely dropped. smithay's
         // `PopupPointerGrab::unset` tears down only the KEYBOARD grab, so unsetting the
         // pointer grab underneath an open menu leaves that popup alive and still
