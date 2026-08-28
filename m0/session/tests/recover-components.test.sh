@@ -14,6 +14,9 @@ cat > "$T/bin/systemctl" <<'FAKE'
 #!/usr/bin/env bash
 # `show -p Result --value <unit>` answers from RESULTS; everything else is recorded.
 echo "$*" >> "$CALLS"
+if [ "$1" = --user ] && [ "$2" = is-active ]; then
+    exit 0 # the compositor is up
+fi
 if [ "$1" = --user ] && [ "$2" = show ]; then
     unit="${@: -1}"
     case "$4:$unit" in

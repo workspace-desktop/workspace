@@ -75,13 +75,20 @@ function loadWallpaper() {
     }
 }
 
+// The page's status line ("Changes apply immediately."), once built: where a
+// refused write is reported, so a control that kept its new value does not lie.
+let _status = null;
+const STATUS_OK = 'Changes apply immediately.';
+
 // Apply a mutation to the wallpaper section + write it back atomically. The mutator edits
 // the wallpaper object in place. Merges into the existing section (keeps per-output config).
+// Returns whether the change was written.
 function update(mutator) {
     const target = ensureUserConfig();
     if (!target) {
         log('wallpaper-settings: no writable config; change not saved');
-        return;
+        _status?.set_label('No writable config; this change was not saved.');
+        return false;
     }
     try {
         const before = fileMtime(target);
@@ -95,11 +102,16 @@ function update(mutator) {
         // written, or their change would be gone (see mtime.js).
         if (fileMtime(target) !== before) {
             log('wallpaper-settings: config.json changed under us; not overwriting');
-            return;
+            _status?.set_label('Another program changed the config just now; this change was not saved. Try it again.');
+            return false;
         }
         GLib.file_set_contents(target, `${JSON.stringify(raw, null, 2)}\n`);
+        _status?.set_label(STATUS_OK);
+        return true;
     } catch (e) {
         logError(e, 'wallpaper-settings: write failed');
+        _status?.set_label(`This change was not saved: ${e.message}`);
+        return false;
     }
 }
 
@@ -215,9 +227,10 @@ app.connect('activate', () => {
     box.append(makeDropdownRow('Scaling', MODES, curMode,
         (value) => update((w) => { w.mode = value; })));
 
-    const note = new Gtk.Label({ label: 'Changes apply immediately.', xalign: 0 });
+    const note = new Gtk.Label({ label: STATUS_OK, xalign: 0 });
     note.add_css_class('dim-label');
     box.append(note);
+    _status = note;
 
     // Show only the active source's section.
     function toggleSections(source) {

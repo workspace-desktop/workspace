@@ -8,7 +8,7 @@
 #   ./m0/vm-bootstrap.sh
 #
 # Then, from a real TTY login (Ctrl+Alt+F3, NOT ssh — libseat needs a logind session):
-#   ./m0/the-core/target/debug/the-core --tty
+#   ./m0/the-core/target/release/the-core --tty
 # or nested in the VM's desktop:
 #   THESHELL_WAYLAND_DISPLAY=wayland-1 ./m0/dev-supervisor.sh
 

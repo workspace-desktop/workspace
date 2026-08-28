@@ -107,14 +107,23 @@ export function spawnOnCore(info, paths = [], uris = []) {
         .trim();
     const [ok, argv] = GLib.shell_parse_argv(stripped);
     if (!ok || argv.length === 0) throw new Error(`unparseable Exec: ${cmd}`);
-    spawnArgvOnCore(argv, info.get_id() || '?');
+    // An Exec with no file/URL field code still gets what it was asked to open,
+    // appended — GIO's rule (`Exec=gedit` opens the file handed to it). URIs as
+    // given when there are any, else the paths.
+    if (!/%[fFuU]/.test(cmd.replace(/%%/g, '')) && (paths.length || uris.length)) {
+        argv.push(...(uris.length ? [...paths.map((p) => Gio.File.new_for_path(p).get_uri()), ...uris] : paths));
+    }
+    // Path= is the directory the entry asked to start in (GIO honoured it too).
+    const workDir = typeof info.get_string === 'function' ? info.get_string('Path') : null;
+    spawnArgvOnCore(argv, info.get_id() || '?', workDir || null);
 }
 
 // Spawn an argv the way spawnOnCore does — the layer-shell preload stripped, into
 // app.slice under a systemd session, stdio detached, one log line — for a caller
 // that has a command rather than a .desktop entry (a pinned AppImage, a script
-// widget's action). `label` names the launch in the log line.
-export function spawnArgvOnCore(argv, label = argv[0] || '?') {
+// widget's action). `label` names the launch in the log line; `workDir` is the
+// working directory (a .desktop entry's Path=), or null for ours.
+export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null) {
     // APP SURVIVAL: under a systemd session, launch into a transient app.slice
     // scope so the app lives OUTSIDE the compositor's control-group and a
     // compositor crash+restart can't SIGKILL it (mirrors the-core's launch).
@@ -141,7 +150,7 @@ export function spawnArgvOnCore(argv, label = argv[0] || '?') {
     // outlives the compositor. One chatty app can fill the disk (OBS wrote 5.0 GB of
     // v4l2 errors there in an evening), and a full disk is a session that won't start.
     GLib.spawn_async(
-        null,
+        workDir,
         launchArgv,
         childEnv(),
         GLib.SpawnFlags.SEARCH_PATH
@@ -161,8 +170,15 @@ export function openUriOnCore(uri) {
     const file = Gio.File.new_for_uri(uri);
     if (file.get_path() !== null) {
         const path = file.get_path();
-        const info = file.query_info('standard::content-type', Gio.FileQueryInfoFlags.NONE, null);
-        const handler = Gio.AppInfo.get_default_for_type(info.get_content_type(), false);
+        // A file that is gone or unreadable (a stale recent, a deleted pin) has no
+        // content type to ask for; the GIO fallback below gets to say so.
+        let handler = null;
+        try {
+            const info = file.query_info('standard::content-type', Gio.FileQueryInfoFlags.NONE, null);
+            handler = Gio.AppInfo.get_default_for_type(info.get_content_type(), false);
+        } catch (e) {
+            handler = null;
+        }
         if (handler) {
             spawnOnCore(handler, [path]);
             return;

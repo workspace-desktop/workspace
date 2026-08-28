@@ -10,6 +10,10 @@
 # started once more. Flapping stays bounded — by this cadence, and by the
 # components' own guards (the bar's ledger converges on the culprit extension).
 set -u
+# Nothing to recover while the compositor is down (logout, a relaunch in
+# progress): starting a component then would pull the compositor up through
+# its Requires= from the wrong place.
+systemctl --user is-active --quiet workspace-compositor.service 2>/dev/null || exit 0
 for u in workspace-bar.service workspace-wallpaper.service \
          workspace-notifications.service workspace-xwayland.service; do
     result="$(systemctl --user show -p Result --value "$u" 2>/dev/null)"
