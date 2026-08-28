@@ -1,0 +1,109 @@
+// Who may read notification history and flip Do Not Disturb.
+//
+// org.freedesktop.Notifications is a PUBLIC name: any app that can post a
+// notification can call every method on it, and Flatpak grants
+// `--talk-name=org.freedesktop.Notifications` to a large share of apps. The
+// shell's own interface (history with message previews and 2FA codes, DND,
+// clear-all) is therefore served on a separate name AND checks who is asking:
+// the caller must be a real gjs interpreter running one of the shell's own
+// scripts — the rule the Core applies to privileged bus calls
+// (the-core/src/authz.rs), restated here because this daemon has no Core-side
+// helper to hand the question to.
+//
+// Fails CLOSED: any read error (the caller exited, /proc unavailable) denies.
+
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+
+const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
+// The shell tree this daemon is part of: the installed prefix under a session
+// (the unit exports THESHELL_ROOT), the checkout under the dev supervisor. The
+// bar and the settings app live in the same tree.
+const ROOT = GLib.getenv('THESHELL_ROOT') || GLib.build_filenamev([SELF_DIR, '..']);
+const SHELL_SCRIPTS = [
+    GLib.build_filenamev([ROOT, 'the-bar', 'bar.js']),
+    GLib.build_filenamev([ROOT, 'the-settings', 'settings.js']),
+];
+
+// How much of a caller's command line is worth reading. Real components use a
+// few hundred bytes; an unknown peer must not make this daemon buffer ARG_MAX.
+const MAX_CMDLINE_BYTES = 64 * 1024;
+
+// [device, inode] of a file — an identity a renamed copy cannot fake. Read at
+// CHECK time, never cached: the installer replaces the shell tree by rename, so
+// a bar restarted onto a freshly installed bar.js must match without this
+// daemon restarting too.
+function fileIdentity(path) {
+    try {
+        const info = Gio.File.new_for_path(path)
+            .query_info('unix::device,unix::inode', Gio.FileQueryInfoFlags.NONE, null);
+        return [info.get_attribute_uint32('unix::device'), info.get_attribute_uint64('unix::inode')];
+    } catch (e) {
+        return null;
+    }
+}
+
+const sameFile = (a, b) => !!a && !!b && a[0] === b[0] && a[1] === b[1];
+
+// The gjs binaries a shell component could be running under: PATH plus the
+// standard dirs, so a thin PATH in this daemon's unit still finds /usr/bin/gjs.
+function interpreterIdentities() {
+    const paths = new Set(['/usr/bin/gjs', '/usr/local/bin/gjs', '/bin/gjs']);
+    const onPath = GLib.find_program_in_path('gjs');
+    if (onPath) paths.add(onPath);
+    return [...paths].map(fileIdentity).filter(Boolean);
+}
+
+// A D-Bus sender (unique name) → its host PID, from the daemon.
+function senderPid(sender) {
+    try {
+        const reply = Gio.DBus.session.call_sync(
+            'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+            'GetConnectionUnixProcessID', new GLib.Variant('(s)', [sender]), null,
+            Gio.DBusCallFlags.NONE, -1, null);
+        return reply.deep_unpack()[0];
+    } catch (e) {
+        return null;
+    }
+}
+
+function cmdline(pid) {
+    try {
+        const [ok, bytes] = GLib.file_get_contents(`/proc/${pid}/cmdline`);
+        if (!ok || bytes.length > MAX_CMDLINE_BYTES) return null;
+        return new TextDecoder().decode(bytes).split('\0').filter((a) => a.length > 0);
+    } catch (e) {
+        return null;
+    }
+}
+
+// The script of a `gjs -m <script> [args...]` invocation. STRICT shape, as in
+// the Core: `-m` must be argv[1] and the script argv[2]. gjs runs the FIRST
+// positional argument, so accepting `-m` anywhere later would bless a dummy
+// path while a different script actually executes (`gjs evil.js -m bar.js`).
+function scriptIdentity(pid, argv) {
+    if (argv.length < 3 || argv[1] !== '-m') return null;
+    const script = argv[2];
+    // A relative script resolves against the CALLER's cwd, through the magic
+    // link the kernel keeps for it.
+    const path = GLib.path_is_absolute(script) ? script : `/proc/${pid}/cwd/${script}`;
+    return fileIdentity(path);
+}
+
+// Is the sender one of the shell's own components?
+export function isShellCaller(sender) {
+    const pid = senderPid(sender);
+    if (!pid) return false;
+    // Caller-INDEPENDENT identity first: only a process already known to be a
+    // real gjs earns the argv resolution below, which stats a path it chose.
+    const exe = fileIdentity(`/proc/${pid}/exe`);
+    if (!exe || !interpreterIdentities().some((id) => sameFile(id, exe))) return false;
+    const argv = cmdline(pid);
+    if (!argv) return false;
+    const script = scriptIdentity(pid, argv);
+    if (!script) return false;
+    return SHELL_SCRIPTS.some((p) => sameFile(fileIdentity(p), script));
+}
+
+// For tests and the log line: the paths this daemon would accept.
+export const shellScripts = () => [...SHELL_SCRIPTS];

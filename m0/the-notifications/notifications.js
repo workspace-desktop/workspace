@@ -14,7 +14,11 @@
 //    widget, the settings page) over org.theshell.Notifications1: History()
 //    (JSON), Dismiss(id), ClearHistory(), DND get/set, signal Changed.
 //    DND suppresses toasts (critical breaks through); everything still lands
-//    in history.
+//    in history. That interface is on its OWN bus name and path
+//    (org.theshell.Notifications, /org/theshell/Notifications) and refuses
+//    callers that are not shell components (authz.js): the fd.o name is
+//    public by design — any app that can post a notification can call every
+//    method on it — and the history is not.
 //
 // Layer-surface lifecycle: the toast window is CREATED when the first toast
 // appears and DESTROYED when the last one goes — a mapped wlr-layer surface
@@ -28,6 +32,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import LayerShell from 'gi://Gtk4LayerShell';
 import { installUserTheme } from '../the-theme/theme.js';
+import { isShellCaller } from './authz.js';
 
 const FDO_XML = `
 <node>
@@ -68,6 +73,14 @@ const SHELL_XML = `
     <signal name="Changed"/>
   </interface>
 </node>`;
+
+// The shell interface's own name: a sandbox granted
+// `--talk-name=org.freedesktop.Notifications` gets every interface on that
+// name, so the shell's must not share it. This is the daemon's application id,
+// which GApplication owns on the session bus for as long as the daemon runs —
+// nothing more to claim, only an interface to export at the app's object path.
+const SHELL_NAME = 'org.theshell.Notifications';
+const SHELL_PATH = '/org/theshell/Notifications';
 
 const MAX_TOASTS = 3;
 // GNOME-style fixed toast width. Without a cap, a WRAPPING GtkLabel reports
@@ -387,33 +400,65 @@ const fdoService = {
     },
 };
 
+// Every method that reads the history or changes what the user sees is
+// gated on the caller being a shell component. The *Async form is what gives
+// a handler its invocation (and so its sender); a refusal is the standard
+// AccessDenied, which the bar already treats like an absent daemon.
+let _lastRefusalLog = 0;
+function guard(invocation, method) {
+    const sender = invocation.get_sender();
+    if (isShellCaller(sender)) return true;
+    // One log line per second at most: a peer hammering the interface must
+    // not be able to fill the journal from here.
+    const now = GLib.get_monotonic_time();
+    if (now - _lastRefusalLog > 1_000_000) {
+        _lastRefusalLog = now;
+        log(`the-notifications: ${method} refused for ${sender} (not a shell component)`);
+    }
+    invocation.return_dbus_error('org.freedesktop.DBus.Error.AccessDenied',
+        `${method} is for the shell's own components`);
+    return false;
+}
+
 const shellService = {
-    History() {
-        return JSON.stringify({ dnd, notifications: history });
+    HistoryAsync(params, invocation) {
+        if (!guard(invocation, 'History')) return;
+        invocation.return_value(new GLib.Variant('(s)', [JSON.stringify({ dnd, notifications: history })]));
     },
-    Dismiss(id) {
+    DismissAsync(params, invocation) {
+        if (!guard(invocation, 'Dismiss')) return;
+        const [id] = params;
         const idx = history.findIndex((e) => e.id === id);
         if (idx >= 0) history.splice(idx, 1);
         closeToast(id, 2);
         emitChanged();
+        invocation.return_value(null);
     },
-    MarkRead() {
+    MarkReadAsync(params, invocation) {
+        if (!guard(invocation, 'MarkRead')) return;
         // The center was opened: everything currently in history is read.
         let dirty = false;
         for (const e of history) {
             if (e.unread) { e.unread = false; dirty = true; }
         }
         if (dirty) emitChanged();
+        invocation.return_value(null);
     },
-    ClearHistory() {
+    ClearHistoryAsync(params, invocation) {
+        if (!guard(invocation, 'ClearHistory')) return;
         history.length = 0;
         for (const id of [...liveToasts.keys()]) closeToast(id, 2);
         emitChanged();
+        invocation.return_value(null);
     },
-    SetDnd(enabled) {
+    SetDndAsync(params, invocation) {
+        if (!guard(invocation, 'SetDnd')) return;
+        const [enabled] = params;
         dnd = !!enabled;
         emitChanged();
+        invocation.return_value(null);
     },
+    // Open: one boolean, and the settings page uses it as its liveness probe.
     GetDnd() {
         return dnd;
     },
@@ -422,7 +467,7 @@ const shellService = {
 // ---- app scaffolding -------------------------------------------------------------------
 
 const app = new Gtk.Application({
-    application_id: 'org.theshell.Notifications',
+    application_id: SHELL_NAME,
     flags: Gio.ApplicationFlags.IS_SERVICE,
 });
 let _themeMonitor = null;
@@ -450,13 +495,27 @@ app.connect('startup', () => {
         (conn) => {
             try {
                 fdoImpl.export(conn, '/org/freedesktop/Notifications');
-                shellImpl.export(conn, '/org/freedesktop/Notifications');
                 log('the-notifications: serving org.freedesktop.Notifications');
             } catch (e) {
                 logError(e, 'the-notifications: export failed');
             }
         },
-        null,
+        (conn) => {
+            // The fd.o name is ours: only now offer the shell interface, on the
+            // daemon's own name (see SHELL_NAME — already owned by GApplication
+            // on this same connection). Exporting it earlier would advertise a
+            // history nobody serves for the moment a host daemon turns out to
+            // hold the fd.o name and this process stands down.
+            try {
+                if (app.get_dbus_object_path() !== SHELL_PATH) {
+                    log(`the-notifications: app object path is ${app.get_dbus_object_path()}, expected ${SHELL_PATH}`);
+                }
+                shellImpl.export(conn, SHELL_PATH);
+                log(`the-notifications: serving ${SHELL_NAME}`);
+            } catch (e) {
+                logError(e, 'the-notifications: shell export failed');
+            }
+        },
         () => {
             // Another daemon owns the name (nested under a host desktop):
             // nothing to do here — exit quietly rather than fight for it.
