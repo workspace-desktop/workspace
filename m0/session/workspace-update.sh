@@ -97,6 +97,10 @@ if command -v flock >/dev/null 2>&1; then
         fi
     fi
     export WORKSPACE_INSTALL_LOCK_HELD=1
+else
+    # Without the lock the guarantee above is gone; say so rather than pretend.
+    echo "workspace-update: flock (util-linux) is required to serialise updates" >&2
+    exit 1
 fi
 
 say "Checkout: $ROOT"
