@@ -215,7 +215,12 @@ unset _marker _setup
 #     survive the compositor going down.
 crashes=0
 while true; do
-    systemctl --user reset-failed workspace-compositor.service 2>/dev/null || true
+    # The components too: one that hit its start limit during the crash storm
+    # (PartOf restarts them with the compositor) would otherwise stay failed —
+    # `start` refuses a unit in start-limit-hit until reset-failed clears it.
+    systemctl --user reset-failed workspace-compositor.service \
+        workspace-bar.service workspace-wallpaper.service \
+        workspace-notifications.service workspace-xwayland.service 2>/dev/null || true
     _started=$(date +%s)
     systemctl --user start --wait workspace-compositor.service || true
     # A compositor that ran a good while before dying isn't part of a crash

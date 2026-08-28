@@ -44,6 +44,7 @@ mkdir -p "${XDG_STATE_HOME:-$HOME/.local/state}/workspace"
 install -m755 "$CORE_BIN" "$PREFIX/the-core"
 install -m755 "$HERE/session/lib/run-gjs.sh" "$PREFIX/run-gjs.sh"
 install -m755 "$HERE/session/lib/crash-marker.sh" "$PREFIX/crash-marker.sh"
+install -m755 "$HERE/session/lib/recover-components.sh" "$PREFIX/recover-components.sh"
 # The GJS component trees + shared config/theme. Staged then SWAPPED, never
 # rm -rf'd in place: a live bar watches its extension directory, so deleting the
 # tree under a running session made every extension vanish at once and left an
@@ -92,6 +93,7 @@ echo "==> Installing systemd user units to $UNIT_DIR"
 for u in workspace-wayland.socket workspace-compositor.service \
          workspace-bar.service workspace-wallpaper.service \
          workspace-notifications.service workspace-xwayland.service \
+         workspace-recover.service workspace-recover.timer \
          workspace-session.target; do
     install -m644 "$HERE/session/systemd/$u" "$UNIT_DIR/$u"
 done
