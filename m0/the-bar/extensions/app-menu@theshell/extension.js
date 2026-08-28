@@ -200,7 +200,7 @@ export function enable(ctx) {
         ctx.connect(cell, 'clicked', () => {
             pop.popdown();
             try {
-                a.info.launch([], null);
+                ctx.launchApp(a.info); // on the Core, in app.slice — see ctx.launchApp
             } catch (e) {
                 ctx.logError(e, `app-menu: launch failed for ${a.name}`);
             }
@@ -245,7 +245,7 @@ export function enable(ctx) {
         if (list.length) {
             pop.popdown();
             try {
-                list[0].info.launch([], null);
+                ctx.launchApp(list[0].info);
             } catch (e) {
                 ctx.logError(e, 'app-menu: launch failed');
             }

@@ -25,6 +25,8 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GObject from 'gi://GObject';
 import { FaultLedger, crumbMark, crumbClear, crumbReadStale, SLOW_CALLBACK_MS } from './faults.js';
+// Apps launched by extensions go through the launcher's helpers (see ctx.launchApp).
+import { openUriOnCore, spawnArgvOnCore, spawnOnCore } from '../the-launcher/apps.js';
 
 const BAR_API_VERSION = 1;
 const POSITIONS = ['start', 'center', 'end'];
@@ -1056,10 +1058,23 @@ export class ExtensionHost {
                 timeouts.add(id);
                 return id;
             },
+            // Launching. Every app an extension starts goes through these, never
+            // Gio.AppInfo.launch() / launch_default_for_uri(): the bar runs with
+            // gtk4-layer-shell preloaded (fatal to GTK2/3 apps that inherit it), a
+            // DBus-activated launch can land on the HOST display when nested, and
+            // under a systemd session apps belong in app.slice so a compositor
+            // restart cannot take them down. All three throw on failure.
+            launchApp: (info, paths = []) => spawnOnCore(info, paths),
+            openUri: (uri) => openUriOnCore(uri),
+            spawnDetached: (argv, label) => spawnArgvOnCore(argv, label),
             timeoutAddSeconds: (s, cb) => {
                 let id = 0;
                 const g = guard(uuid, cb);
-                id = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, s, (...a) => {
+                // Never below a second (a zero interval is a busy loop on this
+                // process's main loop, for every extension at once) and never
+                // above what the guint argument holds.
+                const secs = Math.min(86_400, Math.max(1, Math.trunc(Number(s)) || 1));
+                id = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, secs, (...a) => {
                     const r = g(...a);
                     if (!r) timeouts.delete(id); // prune iff falsy — see timeoutAdd
                     return r;
