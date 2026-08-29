@@ -337,3 +337,19 @@ Nobody edits this file by hand in the normal flow. The **Displays** panel in
 `Apply` / `Changed`, see `../shell-bus-api.md` §7.4); a successful `Apply` persists the
 profile. The Core never overwrites an unparseable file (same never-clobber rule as the
 config writer), and a hand-edited file is picked up at the next boot/hotplug.
+
+## `extensions`
+
+```jsonc
+"extensions": {
+  "registries": [
+    "https://example-distro.org/workspace/index.json",
+    "https://raw.githubusercontent.com/SilasVogt/workspace-extensions/main/index.json"
+  ]
+}
+```
+
+- `registries`: the extension index URLs the Settings page and `workspace-ext`
+  consult, in priority order (the first registry to offer a uuid wins). Unset →
+  the project registry. `$THESHELL_EXTENSION_INDEX` prepends a dev override.
+  The index format is docs/extension-registry.md.

@@ -12,8 +12,13 @@ over HTTPS**, so it can be served three ways with the same client:
    same index endpoint, plus download counting, search, ratings, moderation,
    and a web UI. The `downloads` field lights up in the client automatically.
 
-The client reads `$THESHELL_EXTENSION_INDEX` (URL), defaulting to the
-project's registry repo.
+The client consults a LIST of indexes, in priority order:
+`$THESHELL_EXTENSION_INDEX` first when set (a dev override), then every URL in
+`extensions.registries` from config.json — how a distribution or a team points
+the shell at THEIR extension set alongside (or instead of) the project's —
+falling back to the project registry. The first registry to offer a uuid wins;
+one unreachable registry hides nothing from the others. The same list drives
+the Settings page and `workspace-ext` (tools/workspace-ext).
 
 ## index.json
 

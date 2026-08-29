@@ -15,6 +15,17 @@ import {
 const USER_DIR = GLib.build_filenamev([GLib.get_user_data_dir(), 'theshell', 'bar', 'extensions']);
 const BUILTIN_DIR = GLib.build_filenamev([ROOT, 'the-bar', 'extensions']);
 const TEMPLATE_DIR = GLib.build_filenamev([ROOT, 'the-bar', 'extension-template']);
+// The other roots the bar loads from (the-bar/extensions.js is the authority on
+// these until the shared-library extraction): where a DISTRIBUTION ships
+// extensions, and extra per-session roots. Shown read-only here.
+const SYSTEM_DIRS = [
+    '/usr/local/share/workspace/extensions',
+    '/usr/share/workspace/extensions',
+];
+const EXTRA_ROOTS = (GLib.getenv('THESHELL_EXTENSION_ROOTS') || '')
+    .split(':')
+    .map((p) => p.trim())
+    .filter((p) => p && GLib.path_is_absolute(p));
 
 // --- fs helpers (small, throwing; callers catch and surface) ----------------------------
 
@@ -274,16 +285,54 @@ async function installFolder(srcPath) {
 
 // --- registry client (see docs/extension-registry.md) -----------------------------------
 
-const INDEX_URL = GLib.getenv('THESHELL_EXTENSION_INDEX') ||
+const DEFAULT_INDEX =
     'https://raw.githubusercontent.com/SilasVogt/workspace-extensions/main/index.json';
 
+// The index URLs consulted, in order: `$THESHELL_EXTENSION_INDEX` first when set
+// (a dev override), then `extensions.registries` from config.json — how a distro
+// or a team points the shell at THEIR extension set alongside (or instead of)
+// the project's — falling back to the project registry. First registry to offer
+// a uuid wins, so the order is a priority.
+export function registryUrls() {
+    const urls = [];
+    const env = GLib.getenv('THESHELL_EXTENSION_INDEX');
+    if (env) urls.push(env);
+    const cfg = readConfig();
+    const list = cfg && typeof cfg === 'object' ? cfg.extensions?.registries : null;
+    if (Array.isArray(list)) {
+        for (const u of list) if (typeof u === 'string' && u) urls.push(u);
+    }
+    if (!urls.length) urls.push(DEFAULT_INDEX);
+    return [...new Set(urls)];
+}
+
 export async function fetchIndex() {
-    // curl over GVfs http: universally present, HTTPS handled by the system.
-    const res = await runCmd(['curl', '-fsSL', '--max-time', '15', INDEX_URL]);
-    if (!res.ok) throw new Error('The extension registry is unreachable.');
-    const idx = JSON.parse(res.stdout);
-    if (!idx || !Array.isArray(idx.extensions)) throw new Error('Malformed registry index.');
-    return idx.extensions;
+    // curl over each index: universally present, HTTPS handled by the system.
+    // One unreachable registry must not hide the others; ALL unreachable is an
+    // error worth showing.
+    const entries = [];
+    const seen = new Set();
+    const errors = [];
+    for (const url of registryUrls()) {
+        try {
+            const res = await runCmd(['curl', '-fsSL', '--max-time', '15', url]);
+            if (!res.ok) throw new Error('unreachable');
+            const idx = JSON.parse(res.stdout);
+            if (!idx || !Array.isArray(idx.extensions)) throw new Error('malformed index');
+            for (const e of idx.extensions) {
+                if (!e || typeof e !== 'object' || typeof e.uuid !== 'string') continue;
+                if (seen.has(e.uuid)) continue; // the earlier registry wins
+                seen.add(e.uuid);
+                entries.push({ ...e, registry: url });
+            }
+        } catch (e) {
+            errors.push(`${url}: ${e.message}`);
+        }
+    }
+    if (!entries.length && errors.length) {
+        throw new Error(`No extension registry was reachable.\n${errors.join('\n')}`);
+    }
+    return entries;
 }
 
 export async function installFromRegistry(entry) {
@@ -332,6 +381,10 @@ function build(ctx) {
         }
         const user = scanRoot(USER_DIR, 'user');
         const builtin = scanRoot(BUILTIN_DIR, 'built-in');
+        const system = [
+            ...SYSTEM_DIRS.flatMap((r) => scanRoot(r, 'system')),
+            ...EXTRA_ROOTS.flatMap((r) => scanRoot(r, 'extra')),
+        ];
         const userUuids = new Set(user.map((e) => e.uuid));
         const placed = placements();
 
@@ -376,7 +429,8 @@ function build(ctx) {
             const where = placed.get(e.uuid);
             const bits = [e.version ? `v${e.version}` : null,
                 where?.length ? `on ${where.join(', ')}` : null,
-                e.origin === 'built-in' && userUuids.has(e.uuid) ? 'overridden by your copy' : null]
+                e.origin !== 'user' && userUuids.has(e.uuid) ? 'overridden by your copy' : null,
+                e.origin === 'system' || e.origin === 'extra' ? `${e.origin}: ${GLib.path_get_dirname(e.path)}` : null]
                 .filter(Boolean).join(' · ');
             const subtitle = `${e.description}${bits ? `\n${bits}` : ''}`;
             const r = row(e.name, subtitle, controls);
@@ -388,6 +442,12 @@ function build(ctx) {
             const g = group('Your Extensions', []);
             for (const e of user.sort((a, b) => a.name.localeCompare(b.name))) addRow(g._card, entryRow(e));
             listHolder.append(g);
+        }
+        if (system.length) {
+            // What the distribution (or an extra root) ships: read-only here.
+            const g3 = group('System-wide', []);
+            for (const e of system.sort((a, b) => a.name.localeCompare(b.name))) addRow(g3._card, entryRow(e));
+            listHolder.append(g3);
         }
         const g2 = group('Built-in', []);
         for (const e of builtin.sort((a, b) => a.name.localeCompare(b.name))) addRow(g2._card, entryRow(e));
@@ -521,6 +581,8 @@ function build(ctx) {
                     ? 'Installing runs the extension inside your bar. Only install from authors you trust.'
                     : 'The registry is empty.');
                 const installed = new Set(scanRoot(USER_DIR, 'user').map((e) => e.uuid));
+                // Say which registry an entry came from once there are several.
+                const multiRegistry = new Set(entries.map((e) => e.registry)).size > 1;
                 for (const entry of entries) {
                     // A malformed (null/primitive) entry must not abort the loop
                     // and hide every valid extension after it.
@@ -547,6 +609,8 @@ function build(ctx) {
                     const bits = [entry.version ? `v${entry.version}` : null,
                         Number.isFinite(entry.downloads) ? `${entry.downloads.toLocaleString()} downloads` : null,
                         entry.author || null,
+                        multiRegistry && entry.registry
+                            ? entry.registry.replace(/^https?:\/\//, '').split('/')[0] : null,
                         compatible ? null : 'needs a newer shell']
                         .filter(Boolean).join(' · ');
                     const r = row(entry.name || entry.uuid,
@@ -591,3 +655,8 @@ export default {
     ],
     build,
 };
+
+// For the workspace-ext CLI (tools/workspace-ext), which manages the same user
+// root with the same guards. The shared-library home for all of this comes with
+// the monorepo restructure; until then the page is the library.
+export { installZip, readManifest, deleteRecursive };
