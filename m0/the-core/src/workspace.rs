@@ -677,10 +677,11 @@ impl TheCore {
         // centre may still lie on the screen it came from. `arrange_all`'s
         // `reconcile_window_outputs` would read that stale centre and hand the window
         // straight back (review: a 2560-wide browser dropped on a 1080-wide portrait
-        // screen bounced to the primary). The drop decided; exempt it this once.
-        self.reconcile_exempt = layout::window_state(window).map(|s| s.id);
+        // screen bounced to the primary). The drop decided; exempt it until the
+        // client commits a new size (see `reconcile_exempt`).
+        self.reconcile_exempt =
+            layout::window_state(window).map(|s| (s.id, window.geometry().size));
         self.arrange_all();
-        self.reconcile_exempt = None;
         self.queue_redraw();
         // Tiles moved under a possibly-stationary cursor, but we're inside the grab's
         // pointer dispatch — defer the focus refresh to after it returns.
@@ -936,6 +937,10 @@ impl TheCore {
         self.workspace_invariant_running = true;
         let before = self.workspaces.len();
         let index_before = self.active_workspace;
+        // Composition, not just count: the Dynamic branch can drop the emptied
+        // active workspace AND append a fresh spare in one pass — same length,
+        // different workspaces — and the published layout list must follow (review).
+        let ids_before: Vec<u64> = self.workspaces.iter().map(|w| w.stable_id).collect();
         // An ACTIVE but emptied fullscreen home (its window died) must not
         // linger as a ghost: step off it first so compaction can take it.
         if self.workspaces[self.active_workspace].fullscreen_home
@@ -1041,6 +1046,8 @@ impl TheCore {
             .unwrap_or_else(|| self.active_workspace.min(self.workspaces.len() - 1));
 
         let now = self.workspaces.len();
+        let composition_changed =
+            now != before || self.workspaces.iter().map(|w| w.stable_id).ne(ids_before.iter().copied());
         self.shared.set_active(self.active_workspace as u32);
         if self.active_workspace != index_before {
             // Compaction renumbered the active workspace: the bar tracks its
@@ -1051,7 +1058,7 @@ impl TheCore {
                 ));
             }
         }
-        if now != before {
+        if composition_changed {
             self.shared.set_workspace_count(now as u32);
             if let Some(tx) = &self.bus_signal_tx {
                 let _ = tx.send(crate::bus::BusSignal::WorkspacesChanged(now as u32));
@@ -1064,7 +1071,7 @@ impl TheCore {
         // re-entrant paths (the guard makes them no-ops, but activate paths
         // still publish snapshots). One fresh publish after settling; the
         // nested invariant call it triggers finds nothing to do.
-        if now != before || self.active_workspace != index_before {
+        if composition_changed || self.active_workspace != index_before {
             self.refresh_windows_snapshot();
         }
     }

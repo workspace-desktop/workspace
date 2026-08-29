@@ -275,12 +275,16 @@ pub struct TheCore {
     /// GL-oriented) rather than as a rotation the user asked for. Captures must
     /// not treat it as one: see [`TheCore::visible_transform`].
     pub nested_output_flip: bool,
-    /// A window `reconcile_window_outputs` must leave alone for the arrange in
-    /// progress: the one a drop just handed to the screen under the pointer, whose
+    /// A window `reconcile_window_outputs` must leave alone, with its committed size
+    /// at the time: the one a drop just handed to the screen under the pointer, whose
     /// COMMITTED size is still the pre-drop one (a drag-restored maximised window is
     /// waiting on the client to shed it), so its centre may lie on the screen it
     /// came from — reconcile would read that stale centre and undo the hand-over.
-    pub reconcile_exempt: Option<crate::layout::WinId>,
+    /// Ends when a commit changes that size (the client caught up; its centre is the
+    /// truth again), or when a new drag or hand-over of the window supersedes it —
+    /// not after one arrange: a second arrange in the window (a work-area change,
+    /// an output update) bounced it just the same (review).
+    pub reconcile_exempt: Option<(crate::layout::WinId, smithay::utils::Size<i32, Logical>)>,
     /// The keyboard-interactive layer surface we currently treat as the keyboard-focus
     /// owner (e.g. the launcher), if any. Tracked so focus is only (re)assigned when
     /// the *owning layer* changes, never re-grabbed out from under a focus the user
@@ -1984,6 +1988,9 @@ impl TheCore {
         {
             return false; // already this screen's window
         }
+        if self.reconcile_exempt.is_some_and(|(x, _)| x == id) {
+            self.reconcile_exempt = None; // a new hand-over supersedes the drop's
+        }
         let others: Vec<String> = self.workspaces[idx]
             .layouts
             .keys()
@@ -2107,7 +2114,7 @@ impl TheCore {
             .elements()
             .filter_map(|w| {
                 let id = crate::layout::window_state(w).map(|s| s.id)?;
-                if self.reconcile_exempt == Some(id) {
+                if self.reconcile_exempt.is_some_and(|(x, _)| x == id) {
                     return None; // the drop decided; its committed size is not yet the truth
                 }
                 // A window whose centre is over NO output is mid-move, off to the side,

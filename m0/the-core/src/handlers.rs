@@ -133,6 +133,15 @@ impl CompositorHandler for TheCore {
                 .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
             {
                 window.on_commit();
+                // The drop's reconcile exemption ends once the client has shed the
+                // pre-drop size: from here its centre is the truth again.
+                if let Some((id, size)) = self.reconcile_exempt {
+                    if crate::layout::window_state(&window).is_some_and(|s| s.id == id)
+                        && window.geometry().size != size
+                    {
+                        self.reconcile_exempt = None;
+                    }
+                }
                 toplevel_committed = true;
                 // First buffer = the window just became visible: hand it the
                 // keyboard (GNOME's new-window focus; see FocusOnMap).
@@ -1126,6 +1135,13 @@ impl TheCore {
         // the left screen anymore"). The maximise bookkeeping goes with it: an
         // origin workspace pinned for its return would otherwise keep an empty
         // workspace alive.
+        // A fresh drag of the window supersedes a drop's reconcile exemption for it.
+        if self
+            .reconcile_exempt
+            .is_some_and(|(id, _)| crate::layout::window_state(&window).is_some_and(|s| s.id == id))
+        {
+            self.reconcile_exempt = None;
+        }
         if let Some(prev) = crate::layout::premaximize_geometry(&window) {
             use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
             let cur = Rectangle::new(initial_window_location, window.geometry().size);
