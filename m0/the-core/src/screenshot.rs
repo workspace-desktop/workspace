@@ -202,7 +202,18 @@ pub fn capture_offscreen(
         tracing::warn!("screenshot: output has no mode");
         return None;
     };
-    let size: Size<i32, BufferCoord> = (mode.size.w, mode.size.h).into();
+    // The buffer's shape is decided HERE, before it is allocated (review): the panel
+    // for screencopy; for an upright capture the output's logical extent (a 90°
+    // panel's height becomes the width), rendered with no rotation at all — only
+    // the read-back flip remains.
+    let visible = state.visible_transform(output);
+    let rotation = if scene.upright { Transform::Normal } else { visible };
+    let size: Size<i32, BufferCoord> = if scene.upright {
+        let e = visible.transform_size(mode.size);
+        (e.w, e.h).into()
+    } else {
+        (mode.size.w, mode.size.h).into()
+    };
     if size.w <= 0 || size.h <= 0 {
         tracing::warn!(?size, "screenshot: degenerate output size");
         return None;
@@ -234,16 +245,6 @@ pub fn capture_offscreen(
     // `capture_transform`): a 90°/270° output otherwise renders unrotated into a
     // panel-shaped buffer and the capture comes out clipped and misplaced.
     let oscale = output.current_scale().fractional_scale();
-    let visible = state.visible_transform(output);
-    // Upright: the buffer is the logical extent (a 90° panel's height becomes the
-    // width) and nothing rotates — only the read-back flip remains.
-    let rotation = if scene.upright { Transform::Normal } else { visible };
-    let size: Size<i32, BufferCoord> = if scene.upright {
-        let e = visible.transform_size(mode.size);
-        (e.w, e.h).into()
-    } else {
-        size
-    };
     let mut tracker = OutputDamageTracker::new(
         (size.w, size.h),
         oscale,

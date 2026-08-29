@@ -132,6 +132,7 @@ let screens = []; // the outputs we can capture, from Outputs1.GetState
 let pickedScreen = null; // connector name, or null for "the screen this tool is on"
 let surfaceScreen = null; // connector our surface is on (wl_surface.enter), or null
 let freezeWanted = false; // show() asked for a freeze; armed once the screen is known
+let showGen = 0; // bumps per show(): a previous opening's fallback timer must stay inert
 let region = null; // {x, y, w, h} from the drag
 let windowsList = []; // Windows1 snapshot for the window picker
 let activeWs = 0; // only active-workspace windows are on screen to capture
@@ -285,8 +286,12 @@ function show() {
         freezeWanted = false;
         armFreeze();
     } else {
+        // Per-show generation: a hide + reshow inside these 300ms must not let THIS
+        // opening's timer arm the next opening's freeze early — unnamed, and so of
+        // the pointer's screen again (review).
+        const gen = ++showGen;
         GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => {
-            if (freezeWanted && visible) {
+            if (gen === showGen && freezeWanted && visible) {
                 freezeWanted = false;
                 armFreeze();
             }
