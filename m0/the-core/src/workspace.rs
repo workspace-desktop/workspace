@@ -674,13 +674,11 @@ impl TheCore {
         }
         // The window's COMMITTED size is still the pre-drop one — for a drag-restored
         // maximised window, the maximised size the client has not shed yet — so its
-        // centre may still lie on the screen it came from. `arrange_all`'s
+        // centre may still lie on the screen it came from, and `arrange_all`'s
         // `reconcile_window_outputs` would read that stale centre and hand the window
         // straight back (review: a 2560-wide browser dropped on a 1080-wide portrait
-        // screen bounced to the primary). The drop decided; exempt it until the
-        // client commits a new size (see `reconcile_exempt`).
-        self.reconcile_exempt =
-            layout::window_state(window).map(|s| (s.id, window.geometry().size));
+        // screen bounced to the primary). The hand-over above set `reconcile_exempt`
+        // for exactly this; a same-screen drop needs none.
         self.arrange_all();
         self.queue_redraw();
         // Tiles moved under a possibly-stationary cursor, but we're inside the grab's

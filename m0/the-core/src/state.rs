@@ -276,14 +276,15 @@ pub struct TheCore {
     /// not treat it as one: see [`TheCore::visible_transform`].
     pub nested_output_flip: bool,
     /// A window `reconcile_window_outputs` must leave alone, with its committed size
-    /// at the time: the one a drop just handed to the screen under the pointer, whose
-    /// COMMITTED size is still the pre-drop one (a drag-restored maximised window is
-    /// waiting on the client to shed it), so its centre may lie on the screen it
-    /// came from — reconcile would read that stale centre and undo the hand-over.
-    /// Ends when a commit changes that size (the client caught up; its centre is the
-    /// truth again), or when a new drag or hand-over of the window supersedes it —
-    /// not after one arrange: a second arrange in the window (a work-area change,
-    /// an output update) bounced it just the same (review).
+    /// at the time: the one `hand_window_to_output` just moved to another screen (a
+    /// tile drop, an overview drop), whose COMMITTED size is still the old one (a
+    /// drag-restored maximised window is waiting on the client to shed it), so its
+    /// centre may lie on the screen it came from — reconcile would read that stale
+    /// centre and undo the hand-over. Ends when a commit changes that size (the
+    /// client caught up; its centre is the truth again), or when a new drag or
+    /// hand-over of the window supersedes it — not after one arrange: a second
+    /// arrange in the window (a work-area change, an output update) bounced it just
+    /// the same (review).
     pub reconcile_exempt: Option<(crate::layout::WinId, smithay::utils::Size<i32, Logical>)>,
     /// The keyboard-interactive layer surface we currently treat as the keyboard-focus
     /// owner (e.g. the launcher), if any. Tracked so focus is only (re)assigned when
@@ -1988,9 +1989,6 @@ impl TheCore {
         {
             return false; // already this screen's window
         }
-        if self.reconcile_exempt.is_some_and(|(x, _)| x == id) {
-            self.reconcile_exempt = None; // a new hand-over supersedes the drop's
-        }
         let others: Vec<String> = self.workspaces[idx]
             .layouts
             .keys()
@@ -2014,6 +2012,11 @@ impl TheCore {
         self.with_layout_on(output_name, |layout, space, area| {
             layout.adopt(space, area, w, was_floating)
         });
+        // The hand-over decides where the window lives until the client has committed
+        // its new size; reconcile must not re-file it by the stale centre meanwhile.
+        // Set HERE so every hand-over + arrange_all path is covered — a tile drop, an
+        // overview drop across screens — not just the one that was reported (review).
+        self.reconcile_exempt = Some((id, window.geometry().size));
         true
     }
 
