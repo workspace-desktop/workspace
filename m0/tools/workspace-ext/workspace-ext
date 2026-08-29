@@ -1,0 +1,174 @@
+#!/usr/bin/env -S gjs -m
+// workspace-ext — manage Workspace bar extensions from a terminal, a script, or
+// an agent. The same trust gates, archive guards and registry client the
+// Settings app uses (imported from it — the shared library home comes with the
+// monorepo restructure), with `--json` on every read command so automation
+// never scrapes human output.
+//
+//   workspace-ext list [--json]            what is installed, from every root
+//   workspace-ext available [--json]       what the registries offer
+//   workspace-ext info <uuid> [--json]     one extension, installed or offered
+//   workspace-ext install <uuid|zip>       from a registry by uuid, or a local zip
+//   workspace-ext remove <uuid>            uninstall from the user root
+//   workspace-ext roots [--json]           the extension roots, in precedence order
+//   workspace-ext registries [--json]      the index URLs consulted, in order
+//
+// Exit codes: 0 done, 1 failed, 2 usage.
+
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+
+import {
+    fetchIndex, installFromRegistry, installZip, readManifest, deleteRecursive, registryUrls,
+} from '../../the-settings/pages/extensions.js';
+
+const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
+// tools/workspace-ext → the shell tree root is two levels up.
+const SHELL_ROOT = GLib.getenv('THESHELL_ROOT') || GLib.build_filenamev([SELF_DIR, '..', '..']);
+const USER_DIR = GLib.build_filenamev([GLib.get_user_data_dir(), 'theshell', 'bar', 'extensions']);
+// Kept in step with the-bar/extensions.js (the authority) until the shared
+// library extraction; the bar is what actually loads these.
+const ROOTS = [
+    { path: GLib.build_filenamev([SHELL_ROOT, 'the-bar', 'extensions']), kind: 'built-in' },
+    { path: '/usr/local/share/workspace/extensions', kind: 'system' },
+    { path: '/usr/share/workspace/extensions', kind: 'system' },
+    ...(GLib.getenv('THESHELL_EXTENSION_ROOTS') || '')
+        .split(':')
+        .map((p) => p.trim())
+        .filter((p) => p && GLib.path_is_absolute(p))
+        .map((p) => ({ path: p, kind: 'extra' })),
+    { path: USER_DIR, kind: 'user' },
+];
+
+function scan() {
+    // Lowest precedence first; later roots override on uuid collision, exactly
+    // as the bar resolves them. Shadowed copies are kept for display.
+    const byUuid = new Map();
+    for (const root of ROOTS) {
+        let en = null;
+        try {
+            en = Gio.File.new_for_path(root.path)
+                .enumerate_children('standard::name,standard::type', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+            let info;
+            while ((info = en.next_file(null))) {
+                if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
+                const path = GLib.build_filenamev([root.path, info.get_name()]);
+                const manifest = readManifest(path);
+                if (!manifest) continue;
+                const prev = byUuid.get(manifest.uuid);
+                byUuid.set(manifest.uuid, {
+                    uuid: manifest.uuid,
+                    name: manifest.name || manifest.uuid,
+                    version: `${manifest.version ?? ''}`,
+                    description: manifest.description || '',
+                    root: root.kind,
+                    path,
+                    shadows: prev ? { root: prev.root, path: prev.path } : prev?.shadows ?? null,
+                });
+            }
+        } catch (e) { /* absent root */ } finally {
+            try { en?.close(null); } catch (e) { /* closed */ }
+        }
+    }
+    return [...byUuid.values()].sort((a, b) => a.uuid.localeCompare(b.uuid));
+}
+
+const argv = [...ARGV];
+const json = argv.includes('--json');
+const args = argv.filter((a) => a !== '--json');
+const cmd = args[0] || 'help';
+
+const out = (value, human) => print(json ? JSON.stringify(value, null, 2) : human);
+const fail = (message) => { printerr(`workspace-ext: ${message}`); imports.system.exit(1); };
+const table = (rows) => rows.map((r) => r.join('  ')).join('\n');
+
+async function main() {
+    switch (cmd) {
+        case 'list': {
+            const installed = scan();
+            out(installed, table(installed.map((e) => [e.uuid.padEnd(30), `v${e.version}`.padEnd(6), e.root.padEnd(8), e.name])) || '(no extensions)');
+            return 0;
+        }
+        case 'roots': {
+            const rows = ROOTS.map((r) => ({ ...r, exists: GLib.file_test(r.path, GLib.FileTest.IS_DIR) }));
+            out(rows, table(rows.map((r) => [r.kind.padEnd(8), r.exists ? 'present' : 'absent ', r.path])));
+            return 0;
+        }
+        case 'registries': {
+            const urls = registryUrls();
+            out(urls, urls.join('\n'));
+            return 0;
+        }
+        case 'available': {
+            const installed = new Map(scan().map((e) => [e.uuid, e]));
+            const entries = (await fetchIndex()).map((e) => ({
+                uuid: e.uuid,
+                name: e.name || e.uuid,
+                version: `${e.version ?? ''}`,
+                registry: e.registry,
+                installed: installed.get(e.uuid)?.version ?? null,
+            }));
+            out(entries, table(entries.map((e) => [e.uuid.padEnd(30), `v${e.version}`.padEnd(6), e.installed ? `installed v${e.installed}` : '', e.name])) || '(empty index)');
+            return 0;
+        }
+        case 'info': {
+            const uuid = args[1] || fail('info needs a uuid');
+            const installed = scan().find((e) => e.uuid === uuid) || null;
+            let offered = null;
+            try { offered = (await fetchIndex()).find((e) => e.uuid === uuid) || null; } catch (e) { /* offline is fine for info */ }
+            if (!installed && !offered) fail(`${uuid} is neither installed nor in any registry`);
+            out({ installed, offered },
+                [installed ? `installed  v${installed.version} (${installed.root}) ${installed.path}` : 'installed  no',
+                 offered ? `registry   v${offered.version} ${offered.registry}` : 'registry   no'].join('\n'));
+            return 0;
+        }
+        case 'install': {
+            const what = args[1] || fail('install needs a uuid or a .zip path');
+            let manifest;
+            if (GLib.file_test(what, GLib.FileTest.IS_REGULAR)) {
+                manifest = await installZip(what);
+            } else {
+                const entry = (await fetchIndex()).find((e) => e.uuid === what);
+                if (!entry) fail(`${what} is not a file and no registry offers it`);
+                manifest = await installFromRegistry(entry);
+            }
+            out({ ok: true, uuid: manifest.uuid }, `installed ${manifest.uuid} — a running bar picks it up live`);
+            return 0;
+        }
+        case 'remove': {
+            const uuid = args[1] || fail('remove needs a uuid');
+            const target = GLib.build_filenamev([USER_DIR, uuid]);
+            if (!GLib.file_test(target, GLib.FileTest.IS_DIR)) {
+                const elsewhere = scan().find((e) => e.uuid === uuid);
+                fail(elsewhere
+                    ? `${uuid} is a ${elsewhere.root} extension (${elsewhere.path}); only user-root extensions can be removed here`
+                    : `${uuid} is not installed`);
+            }
+            if (GLib.file_test(target, GLib.FileTest.IS_SYMLINK)) fail(`refusing to remove a symlinked dir: ${target}`);
+            deleteRecursive(target);
+            out({ ok: true, uuid }, `removed ${uuid}`);
+            return 0;
+        }
+        case 'help': case '--help': case '-h':
+            print(['workspace-ext — manage Workspace bar extensions',
+                '',
+                '  list [--json]            what is installed, from every root',
+                '  available [--json]       what the registries offer',
+                '  info <uuid> [--json]     one extension, installed or offered',
+                '  install <uuid|zip>       from a registry by uuid, or a local zip',
+                '  remove <uuid>            uninstall from the user root',
+                '  roots [--json]           the extension roots, in precedence order',
+                '  registries [--json]      the index URLs consulted, in order'].join('\n'));
+            return 0;
+        default:
+            printerr(`workspace-ext: unknown command '${cmd}' (see workspace-ext help)`);
+            return 2;
+    }
+}
+
+const loop = new GLib.MainLoop(null, false);
+let code = 1;
+main().then((c) => { code = c; loop.quit(); })
+    .catch((e) => { printerr(`workspace-ext: ${e.message}`); code = 1; loop.quit(); });
+loop.run();
+imports.system.exit(code);

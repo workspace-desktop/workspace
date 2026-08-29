@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# workspace-ext end to end, against a throwaway XDG_DATA_HOME, an extra root and
+# a loopback registry (the client allows plain http for 127.0.0.1 only):
+# install from a zip, list from every root, install by uuid from the registry,
+# remove — with --json output parsed, which is what agents will do.
+#
+#   bash m0/tools/workspace-ext/tests/cli.test.sh
+set -eu
+HERE="$(cd "$(dirname "$0")" && pwd)"
+CLI="$HERE/../workspace-ext"
+T="$(mktemp -d)"
+SRV=""
+trap '[ -n "$SRV" ] && kill "$SRV" 2>/dev/null; rm -rf "$T"' EXIT
+export XDG_DATA_HOME="$T/data"
+
+# A clean extension zip.
+mkdir -p "$T/src"
+printf '{ "uuid": "cli-test@theshell", "name": "CLI test", "version": "2", "position": "end", "api-version": 1 }' > "$T/src/metadata.json"
+echo "export function enable() {}" > "$T/src/extension.js"
+bsdtar -cf "$T/cli-test.zip" --format zip -C "$T/src" .
+
+# An extension in an EXTRA root (a distro overlay, a dev checkout).
+mkdir -p "$T/extra/from-extra@theshell"
+printf '{ "uuid": "from-extra@theshell", "name": "From extra", "version": "1", "position": "end", "api-version": 1 }' > "$T/extra/from-extra@theshell/metadata.json"
+echo "export function enable() {}" > "$T/extra/from-extra@theshell/extension.js"
+export THESHELL_EXTENSION_ROOTS="$T/extra"
+
+# A loopback registry offering the same zip under another uuid.
+mkdir -p "$T/www"
+cp "$T/src/metadata.json" "$T/reg-meta.json"
+mkdir -p "$T/regsrc"
+printf '{ "uuid": "from-registry@theshell", "name": "From registry", "version": "3", "position": "end", "api-version": 1 }' > "$T/regsrc/metadata.json"
+echo "export function enable() {}" > "$T/regsrc/extension.js"
+bsdtar -cf "$T/www/from-registry@theshell-3.zip" --format zip -C "$T/regsrc" .
+SUM="$(sha256sum "$T/www/from-registry@theshell-3.zip" | cut -d' ' -f1)"
+PORT=8931
+cat > "$T/www/index.json" <<JSON
+{ "version": 1, "extensions": [ { "uuid": "from-registry@theshell", "name": "From registry",
+  "version": "3", "api-version": 1,
+  "url": "http://127.0.0.1:$PORT/from-registry@theshell-3.zip", "sha256": "$SUM" } ] }
+JSON
+( cd "$T/www" && exec python3 -m http.server "$PORT" --bind 127.0.0.1 ) >/dev/null 2>&1 &
+SRV=$!
+export THESHELL_EXTENSION_INDEX="http://127.0.0.1:$PORT/index.json"
+for _ in $(seq 1 20); do curl -fs "http://127.0.0.1:$PORT/index.json" >/dev/null 2>&1 && break; sleep 0.2; done
+
+fail=0
+check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected [$2] got [$3]"; fail=1; fi; }
+
+gjs -m "$CLI" install "$T/cli-test.zip" >/dev/null
+check "zip install lands in the user root" cli-test@theshell \
+    "$(gjs -m "$CLI" list --json | python3 -c 'import json,sys; print(next(e["uuid"] for e in json.load(sys.stdin) if e["root"]=="user"))')"
+check "the extra root is listed" from-extra@theshell \
+    "$(gjs -m "$CLI" list --json | python3 -c 'import json,sys; print(next(e["uuid"] for e in json.load(sys.stdin) if e["root"]=="extra"))')"
+check "roots include the extra root" "$T/extra" \
+    "$(gjs -m "$CLI" roots --json | python3 -c 'import json,sys; print(next(r["path"] for r in json.load(sys.stdin) if r["kind"]=="extra"))')"
+check "registries prints the loopback index" "$THESHELL_EXTENSION_INDEX" "$(gjs -m "$CLI" registries)"
+check "the registry offer is listed" from-registry@theshell \
+    "$(gjs -m "$CLI" available --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["uuid"])')"
+gjs -m "$CLI" install from-registry@theshell >/dev/null
+check "registry install verifies and lands" 3 \
+    "$(gjs -m "$CLI" list --json | python3 -c 'import json,sys; print(next(e["version"] for e in json.load(sys.stdin) if e["uuid"]=="from-registry@theshell"))')"
+gjs -m "$CLI" remove cli-test@theshell >/dev/null
+check "remove empties the user copy" 0 \
+    "$(gjs -m "$CLI" list --json | python3 -c 'import json,sys; print(sum(1 for e in json.load(sys.stdin) if e["uuid"]=="cli-test@theshell"))')"
+if gjs -m "$CLI" remove from-extra@theshell >/dev/null 2>&1; then echo "FAIL removing an extra-root extension must refuse"; fail=1; else echo "ok   removing an extra-root extension refuses"; fi
+[ "$fail" = 0 ] && echo "cli.test.sh: all passed"
+exit $fail
