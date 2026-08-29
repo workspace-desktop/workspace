@@ -977,10 +977,18 @@ impl TheCore {
                 let occupied: Vec<bool> = (0..self.workspaces.len())
                     .map(|i| self.workspace_occupied(i))
                     .collect();
+                // The spare — the one empty workspace kept to the right — exists so
+                // there is always somewhere to put the next window. When the
+                // workspace being LOOKED AT is itself empty it already is that
+                // somewhere: no second empty beside it (report: "keep one empty to
+                // the right, but not when the one you are looking at is empty").
+                // A fullscreen home is never the spare, empty or not.
+                let active_empty = !occupied[self.active_workspace]
+                    && !self.workspaces[self.active_workspace].fullscreen_home;
                 let mut keep: Vec<bool> = Vec::with_capacity(self.workspaces.len());
                 for (i, ws) in self.workspaces.iter().enumerate() {
                     let is_active = ws.stable_id == active_id;
-                    let is_last = i == occupied.len() - 1;
+                    let is_last = i == occupied.len() - 1 && !active_empty;
                     // An orphaned fullscreen home is ALWAYS collapsible — it
                     // exists solely for its (now gone) window.
                     let orphan_home = ws.fullscreen_home && !occupied[i] && !is_active;
@@ -1006,9 +1014,12 @@ impl TheCore {
                     .position(|w| w.stable_id == active_id)
                     .unwrap_or_else(|| self.active_workspace.min(self.workspaces.len() - 1));
                 // Exactly one trailing empty: append when the tail is occupied
-                // (or is a fullscreen home, which must not double as "the empty").
+                // (or is a fullscreen home, which must not double as "the empty") —
+                // unless the active workspace is empty and so already the spare.
                 let last = self.workspaces.len() - 1;
-                if self.workspace_occupied(last) || self.workspaces[last].fullscreen_home {
+                if !active_empty
+                    && (self.workspace_occupied(last) || self.workspaces[last].fullscreen_home)
+                {
                     self.workspaces.push(crate::layout::Workspace::new_of(crate::state::layout_config().new_workspaces));
                 }
             }
