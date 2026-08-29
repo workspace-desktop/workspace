@@ -1321,6 +1321,24 @@ impl Layout for Tiled {
             // space, so leave it filling the screen rather than yanking it to tile size
             // while the client still believes it is maximised.
             if crate::layout::premaximize_geometry(window).is_some() {
+                // …but maximised for THIS screen. A maximised window dragged from a
+                // larger monitor arrives still sized for the one it left and overflows
+                // (report: Zen would not shrink onto the smaller top screen); re-issue
+                // the maximise for this work area rather than leave it be.
+                let want = area.rect;
+                let have = Rectangle::new(
+                    space.element_location(window).unwrap_or_default(),
+                    window.geometry().size,
+                );
+                if have != want {
+                    space.map_element(window.clone(), want.loc, false);
+                    if let Some(toplevel) = window.toplevel() {
+                        toplevel.with_pending_state(|state| {
+                            state.size = Some(want.size);
+                        });
+                        toplevel.send_pending_configure();
+                    }
+                }
                 continue;
             }
             space.map_element(window.clone(), geo.loc, false);

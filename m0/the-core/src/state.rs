@@ -184,6 +184,7 @@ pub struct TheCore {
             dyn Fn(
                 &mut TheCore,
                 Option<Rectangle<i32, Logical>>,
+                bool, // overlay the cursor (screencopy's `overlay_cursor`)
             ) -> Option<(Vec<u8>, smithay::utils::Size<i32, smithay::utils::Buffer>)>,
         >,
     >,
@@ -1856,6 +1857,7 @@ impl TheCore {
         // Before laying anything out: make sure each window belongs to the screen it
         // is on. Arranging first would just re-confirm a stray window's old tile.
         self.reconcile_window_outputs();
+        self.reclaim_side_screen_stashes();
         for output in self.layout_outputs() {
             let name = output.name();
             self.with_layout_on(&name, |layout, space, area| layout.arrange(space, area));
@@ -1981,6 +1983,57 @@ impl TheCore {
             layout.adopt(space, area, w, was_floating)
         });
         true
+    }
+
+    /// `layout.workspacesOnlyOnPrimary`: a screen other than the primary shows one
+    /// set of windows, always — so a window stashed on an INACTIVE workspace while it
+    /// sat on such a screen (stashed under the old rule, before the option was
+    /// switched on) has nowhere to come back from: that screen never activates a
+    /// workspace again, and the window is simply gone (report: "the window is just
+    /// gone and hidden"). Bring every such window back onto its screen, into the
+    /// active layout there. Cheap when there is nothing to do; idempotent.
+    fn reclaim_side_screen_stashes(&mut self) {
+        if !layout_config().workspaces_only_on_primary {
+            return;
+        }
+        let primary = self.layout_output_name();
+        let active = self.active_workspace;
+        let mut back: Vec<(Window, Point<i32, Logical>)> = Vec::new();
+        for i in 0..self.workspaces.len() {
+            if i == active {
+                continue;
+            }
+            let mut keep = Vec::new();
+            for (w, loc) in std::mem::take(&mut self.workspaces[i].stashed) {
+                if w.alive() && !self.stash_belongs_to(&w, loc, &primary) {
+                    back.push((w, loc));
+                } else {
+                    keep.push((w, loc));
+                }
+            }
+            self.workspaces[i].stashed = keep;
+        }
+        if back.is_empty() {
+            return;
+        }
+        for (w, loc) in back {
+            // Whatever an inactive workspace's side layout remembered about it is
+            // stale by construction (side layouts travel with the active workspace
+            // and replace what the target held): forget it everywhere first.
+            for ws in &mut self.workspaces {
+                for layout in ws.layouts.values_mut() {
+                    layout.forget(&w);
+                }
+            }
+            self.space.map_element(w.clone(), loc, false);
+            let name = self.output_name_for_window(&w);
+            self.hand_window_to_output(&w, &name);
+            tracing::info!(
+                output = %name,
+                "workspaces-only-on-primary: reclaimed a window stashed on a side screen"
+            );
+        }
+        self.queue_redraw();
     }
 
     /// Put every window in the layout of the screen it is actually ON.

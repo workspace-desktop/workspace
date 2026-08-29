@@ -1126,10 +1126,14 @@ impl TheCore {
         // caller fullscreens the window where it is. (This used to be an
         // `.expect`, and a client asking for fullscreen in that state took the
         // compositor down.)
+        // By the window's CENTRE (`output_name_for_window`), not "any output its
+        // bbox overlaps": a client-side shadow reaching onto the next monitor made
+        // the home — and the fullscreen — land there.
+        let home_name = self.output_name_for_window(window);
         let Some(home_output) = self
             .space
-            .outputs_for_element(window)
-            .first()
+            .outputs()
+            .find(|o| o.name() == home_name)
             .cloned()
             .or_else(|| self.space.outputs().next().cloned())
         else {

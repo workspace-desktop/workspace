@@ -401,14 +401,19 @@ impl XdgShellHandler for TheCore {
         // of its own (no-op under Fixed or when it is already alone).
         let moved = self.fullscreen_to_new_workspace(&window);
 
-        let out_geo = self
-            .space
-            .outputs_for_element(&window)
-            .first()
-            .cloned()
-            .or_else(|| self.space.outputs().next().cloned())
-            .and_then(|o| self.space.output_geometry(&o))
-            .unwrap_or(prev);
+        // The screen it is ON, by its CENTRE — the ownership rule maximise and the
+        // layouts use. `outputs_for_element().first()` was "any screen the window's
+        // bbox overlaps", and a window at the main screen's left edge overlaps the
+        // side monitor by a client-side shadow — whose entry came first, so a video
+        // went fullscreen on the wrong screen (report).
+        let out_geo = {
+            let name = self.output_name_for_window(&window);
+            self.space
+                .outputs()
+                .find(|o| o.name() == name)
+                .and_then(|o| self.space.output_geometry(o))
+                .unwrap_or(prev)
+        };
         surface.with_pending_state(|st| {
             st.states.set(XdgState::Fullscreen);
             st.size = Some(out_geo.size);
@@ -1100,9 +1105,46 @@ impl TheCore {
         serial: Serial,
     ) -> bool {
         let pointer = self.seat.get_pointer().unwrap();
-        let Some(initial_window_location) = self.space.element_location(&window) else {
+        let Some(mut initial_window_location) = self.space.element_location(&window) else {
             return false;
         };
+        // GNOME: dragging a MAXIMISED window restores it first, at its pre-maximise
+        // size under the pointer. Dragged at the maximised size, its centre could
+        // never cross into a screen narrower than the window — a 2560-wide browser
+        // could be dragged UP onto the 1920-wide top screen (whose span already
+        // contained its centre) but never LEFT onto the 1080-wide portrait one
+        // ("sometimes dragging to the upper screen works, but I can't drag it to
+        // the left screen anymore"). The maximise bookkeeping goes with it: an
+        // origin workspace pinned for its return would otherwise keep an empty
+        // workspace alive.
+        if let Some(prev) = crate::layout::premaximize_geometry(&window) {
+            use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
+            let cur = Rectangle::new(initial_window_location, window.geometry().size);
+            let p = pointer.current_location();
+            // Keep the pointer at the same relative position across the restore.
+            let frac = if cur.size.w > 0 {
+                ((p.x - cur.loc.x as f64) / cur.size.w as f64).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let loc = Point::<i32, Logical>::from((
+                (p.x - frac * prev.size.w as f64).round() as i32,
+                cur.loc.y,
+            ));
+            crate::layout::set_premaximize_geometry(&window, None);
+            if let Some(id) = crate::layout::window_state(&window).map(|s| s.id) {
+                self.fullscreen_origins.remove(&id);
+            }
+            if let Some(t) = window.toplevel() {
+                t.with_pending_state(|st| {
+                    st.states.unset(XdgState::Maximized);
+                    st.size = Some(prev.size);
+                });
+                t.send_pending_configure();
+            }
+            self.space.map_element(window.clone(), loc, true);
+            initial_window_location = loc;
+        }
         if self.window_floats(&window) {
             let grab = MoveSurfaceGrab {
                 start_data,

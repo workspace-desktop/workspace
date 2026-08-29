@@ -633,6 +633,13 @@ impl TheCore {
                                         )
                                     {
                                         self.move_window_to_workspace(&drag.window, i);
+                                        // The dynamic invariant — an emptied workspace
+                                        // collapses, exactly one trailing empty stays —
+                                        // ran on workspace switches and on leaving the
+                                        // overview, not here: a workspace emptied by
+                                        // this very drop lingered in the strip until
+                                        // the overview was closed (report).
+                                        self.ensure_workspace_invariant();
                                     }
                                 } else {
                                     // A CLICK on a window miniature (never crossed the
