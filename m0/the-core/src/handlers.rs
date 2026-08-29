@@ -397,22 +397,23 @@ impl XdgShellHandler for TheCore {
             crate::layout::set_prefullscreen_geometry(&window, Some(prev));
         }
 
+        // The screen it is ON, by its centre (`home_output_for`) — resolved ONCE,
+        // before the move below remaps the window with its old size. With no
+        // output at all: fullscreen in place, at its own size.
+        let home = self.home_output_for(&window);
+        let out_geo = home
+            .as_ref()
+            .and_then(|o| self.space.output_geometry(o))
+            .unwrap_or(prev);
+
         // macOS behavior under the dynamic policy: the window gets a workspace
         // of its own (no-op under Fixed or when it is already alone).
-        let moved = self.fullscreen_to_new_workspace(&window);
-
-        // The screen it is ON, by its CENTRE — the ownership rule maximise and the
-        // layouts use. `outputs_for_element().first()` was "any screen the window's
-        // bbox overlaps", and a window at the main screen's left edge overlaps the
-        // side monitor by a client-side shadow — whose entry came first, so a video
-        // went fullscreen on the wrong screen (report).
-        let out_geo = {
-            let name = self.output_name_for_window(&window);
-            self.space
-                .outputs()
-                .find(|o| o.name() == name)
-                .and_then(|o| self.space.output_geometry(o))
-                .unwrap_or(prev)
+        let moved = match &home {
+            Some(home) => self.fullscreen_to_new_workspace(&window, home),
+            None => {
+                tracing::warn!("fullscreen: no output to build a home on; staying in place");
+                false
+            }
         };
         surface.with_pending_state(|st| {
             st.states.set(XdgState::Fullscreen);
@@ -477,16 +478,24 @@ impl XdgShellHandler for TheCore {
             crate::layout::set_premaximize_geometry(&window, Some(prev));
         }
 
+        // The screen it is ON, by its centre — resolved BEFORE the move below, which
+        // remaps the window at the home's origin with its old size (see
+        // `home_output_for`); the home and the maximised size must agree on it.
+        let home = self.home_output_for(&window);
+        let home_name = home
+            .as_ref()
+            .map(|o| o.name())
+            .unwrap_or_else(|| self.output_name_for_window(&window));
         let own_workspace = crate::state::layout_config().maximize_to_new_workspace
             && self.screen_has_workspaces(&window);
-        if own_workspace {
+        if let (true, Some(home)) = (own_workspace, &home) {
             // Records the origin workspace and collapses the home on the way back.
-            self.fullscreen_to_new_workspace(&window);
+            self.fullscreen_to_new_workspace(&window, home);
         }
 
         // The work area of the screen it is ON — maximise fills the screen minus the
-        // bar, and after a move that screen is the one it landed on.
-        let area = self.work_area_for(&self.output_name_for_window(&window)).rect;
+        // bar; the home workspace (if any) was built on that same screen.
+        let area = self.work_area_for(&home_name).rect;
         surface.with_pending_state(|st| {
             st.states.set(XdgState::Maximized);
             st.size = Some(area.size);

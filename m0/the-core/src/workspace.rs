@@ -672,7 +672,15 @@ impl TheCore {
                 layout.drag_end(space, area, window, pos)
             });
         }
+        // The window's COMMITTED size is still the pre-drop one — for a drag-restored
+        // maximised window, the maximised size the client has not shed yet — so its
+        // centre may still lie on the screen it came from. `arrange_all`'s
+        // `reconcile_window_outputs` would read that stale centre and hand the window
+        // straight back (review: a 2560-wide browser dropped on a 1080-wide portrait
+        // screen bounced to the primary). The drop decided; exempt it this once.
+        self.reconcile_exempt = layout::window_state(window).map(|s| s.id);
         self.arrange_all();
+        self.reconcile_exempt = None;
         self.queue_redraw();
         // Tiles moved under a possibly-stationary cursor, but we're inside the grab's
         // pointer dispatch — defer the focus refresh to after it returns.
@@ -1118,7 +1126,11 @@ impl TheCore {
     /// (inserted right after the active one) and switch to it. Dynamic policy
     /// only — under Fixed the caller fullscreens in place. Returns whether the
     /// window moved.
-    pub fn fullscreen_to_new_workspace(&mut self, window: &Window) -> bool {
+    pub fn fullscreen_to_new_workspace(
+        &mut self,
+        window: &Window,
+        home_output: &smithay::output::Output,
+    ) -> bool {
         if !matches!(
             self.workspace_policy,
             crate::workspace::WorkspacePolicy::Dynamic
@@ -1131,26 +1143,13 @@ impl TheCore {
         let Some(st) = layout::window_state(window) else {
             return false;
         };
-        // The screen the home fills. With no output at all — the last monitor
-        // unplugged with windows still mapped; the session idles blind until one
-        // returns — there is nothing for a home to fill: stay put, and the
-        // caller fullscreens the window where it is. (This used to be an
-        // `.expect`, and a client asking for fullscreen in that state took the
-        // compositor down.)
-        // By the window's CENTRE (`output_name_for_window`), not "any output its
-        // bbox overlaps": a client-side shadow reaching onto the next monitor made
-        // the home — and the fullscreen — land there.
-        let home_name = self.output_name_for_window(window);
-        let Some(home_output) = self
-            .space
-            .outputs()
-            .find(|o| o.name() == home_name)
-            .cloned()
-            .or_else(|| self.space.outputs().next().cloned())
-        else {
-            tracing::warn!("fullscreen: no output to build a home on; staying in place");
-            return false;
-        };
+        // `home_output`: the screen the home fills — the CALLER resolves it from the
+        // window's centre (`TheCore::home_output_for`) BEFORE this move, since the
+        // remap below leaves the window at the home's origin with its old size and
+        // a re-query afterwards could answer a neighbouring screen. With no output
+        // at all the caller does not get here: the session idles blind and the
+        // window fullscreens where it is. (This used to be an `.expect`, and a
+        // client asking for fullscreen in that state took the compositor down.)
         // Even a LONE window moves to a dedicated home: staying in a Mixed/
         // Tiled layout would let the next launched window re-tile the
         // "fullscreen" one. (Its old workspace empties and collapses.)
@@ -1163,7 +1162,7 @@ impl TheCore {
         home.fullscreen_home = true;
         let home_loc = self
             .space
-            .output_geometry(&home_output)
+            .output_geometry(home_output)
             .map(|g| g.loc)
             .unwrap_or_default();
 

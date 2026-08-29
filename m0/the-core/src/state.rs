@@ -275,6 +275,12 @@ pub struct TheCore {
     /// GL-oriented) rather than as a rotation the user asked for. Captures must
     /// not treat it as one: see [`TheCore::visible_transform`].
     pub nested_output_flip: bool,
+    /// A window `reconcile_window_outputs` must leave alone for the arrange in
+    /// progress: the one a drop just handed to the screen under the pointer, whose
+    /// COMMITTED size is still the pre-drop one (a drag-restored maximised window is
+    /// waiting on the client to shed it), so its centre may lie on the screen it
+    /// came from — reconcile would read that stale centre and undo the hand-over.
+    pub reconcile_exempt: Option<crate::layout::WinId>,
     /// The keyboard-interactive layer surface we currently treat as the keyboard-focus
     /// owner (e.g. the launcher), if any. Tracked so focus is only (re)assigned when
     /// the *owning layer* changes, never re-grabbed out from under a focus the user
@@ -761,6 +767,7 @@ impl TheCore {
             ws_slide: None,
             dead_layer_surfaces: std::collections::HashSet::new(),
             nested_output_flip: false,
+            reconcile_exempt: None,
             focused_layer: None,
             focus_before_layer: None,
             on_demand_layer: None,
@@ -1807,6 +1814,24 @@ impl TheCore {
             .map(|o| o.name())
     }
 
+    /// The screen a window fullscreens or maximises ONTO: the one under its centre
+    /// (`output_name_for_window` — the ownership rule the layouts use, not "any
+    /// screen its bbox overlaps": a client-side shadow reaching onto the next monitor
+    /// sent a video fullscreen there), else the first live output. `None` only with
+    /// no output at all. Resolve it ONCE, before a `fullscreen_to_new_workspace`
+    /// move: the move remaps the window at the home's origin while it still has its
+    /// old size, and a window wider than twice a portrait side screen then has its
+    /// centre on the neighbouring primary — re-asking afterwards sized the
+    /// fullscreen for the wrong monitor (review).
+    pub fn home_output_for(&self, window: &Window) -> Option<Output> {
+        let name = self.output_name_for_window(window);
+        self.space
+            .outputs()
+            .find(|o| o.name() == name)
+            .or_else(|| self.space.outputs().next())
+            .cloned()
+    }
+
     /// The output under `pos` (global logical), else the layout output.
     /// The rotation the user sees on `output` — its transform, except under the
     /// nested backend, whose `Flipped180` is a scanout arrangement, not a rotation
@@ -2016,6 +2041,11 @@ impl TheCore {
         if back.is_empty() {
             return;
         }
+        // The top of the stack before any reclaim: `map_element` restacks each
+        // reclaimed window to the top, and activate_workspace's focus pass takes the
+        // topmost — a reclaimed side-screen window would take the keyboard from the
+        // window the user is typing in (review).
+        let top = self.space.elements().last().cloned();
         for (w, loc) in back {
             let id = crate::layout::window_state(&w).map(|s| s.id);
             // What it was doing where it came from — read BEFORE any layout forgets
@@ -2045,6 +2075,15 @@ impl TheCore {
                 "workspaces-only-on-primary: reclaimed a window stashed on a side screen"
             );
         }
+        if let Some(top) = top {
+            self.space.raise_element(&top, false);
+        }
+        // `Tiled::map_new` maps with activate=true, and smithay's insert_elem then
+        // pending-clears Activated on every OTHER mapped window — the focused one
+        // would draw unfocused at its next configure. Re-assert the seat's focus
+        // (an unchanged state sends no configure).
+        let focus = self.seat.get_keyboard().and_then(|k| k.current_focus());
+        self.set_window_activation(focus.as_ref());
         self.queue_redraw();
     }
 
@@ -2068,6 +2107,9 @@ impl TheCore {
             .elements()
             .filter_map(|w| {
                 let id = crate::layout::window_state(w).map(|s| s.id)?;
+                if self.reconcile_exempt == Some(id) {
+                    return None; // the drop decided; its committed size is not yet the truth
+                }
                 // A window whose centre is over NO output is mid-move, off to the side,
                 // or on a screen that just went away. `output_name_for_window` answers
                 // "the primary" for those, and acting on that answer would drag windows
