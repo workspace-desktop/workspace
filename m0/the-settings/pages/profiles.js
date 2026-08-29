@@ -114,21 +114,35 @@ function saveProfile(name) {
 // out in applyProfile. Pure, so tests/profile-apply.test.js can exercise it.
 export function arrangementToApply(current, cfg, profileName) {
     const applied = { ...cfg };
-    // What the profile does not carry is not its to take away (rule 1 in
-    // applyProfile): carry every such top-level key over from the current config.
+    // Rule 1: what the profile does not carry is not its to take away — carry every
+    // such top-level key over from the current config. `wallpaper` is NOT copied
+    // wholesale here: part of it is the profile's and part the user's (rule 3), and
+    // a wholesale copy would let a previous profile's picture through.
     for (const [key, value] of Object.entries(current)) {
+        if (key === 'wallpaper') continue;
         if (applied[key] === undefined && value !== undefined) applied[key] = value;
     }
+    // Rule 2: the personal keys are never taken from a profile.
     for (const key of PERSONAL_KEYS) {
         delete applied[key];
         if (current[key] !== undefined) applied[key] = current[key];
     }
-    const incoming = applied.wallpaper;
-    if (incoming && typeof incoming === 'object' && !Array.isArray(incoming)) {
-        // Cloned: `applied` is a shallow copy, so mutating this in place would edit
-        // the caller's profile object too.
-        const wp = { ...incoming };
-        applied.wallpaper = wp;
+    // Rule 3: the wallpaper. Which PICTURE shows follows ownership (below). How it
+    // shows (`mode`, `theme`) is the profile's when it says so. Everything else under
+    // `wallpaper` that the profile does not mention — the desktop-icon settings
+    // Appearance keeps at `wallpaper.desktop`, slideshow tuning — is the user's and
+    // stays, exactly like a top-level key (review: every preset defines `wallpaper`,
+    // so the top-level carry alone still wiped the icons). This runs even when the
+    // profile has no `wallpaper` at all: a user-owned picture survives that too, a
+    // profile-owned one does not — the profile that put it there is being replaced
+    // by one with nothing to offer, and the daemon falls back to its default.
+    const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+    const currentWp = isObj(current.wallpaper) ? current.wallpaper : undefined;
+    const incoming = isObj(cfg.wallpaper) ? cfg.wallpaper : undefined;
+    if (currentWp || incoming) {
+        // Cloned: `applied` is a shallow copy, so mutating in place would edit the
+        // caller's profile object too.
+        const wp = { ...(incoming ?? {}) };
         // `folder` counts as an image: choosing a wallpaper FOLDER is choosing a
         // wallpaper, and it is often the only key set — a folder slideshow has no
         // `default`. Leaving it out classified that choice as profile-owned and threw
@@ -136,13 +150,13 @@ export function arrangementToApply(current, cfg, profileName) {
         const IMAGE_KEYS = ['default', 'outputs', 'workspaces', 'folder', 'source'];
         const hasImage = (w) =>
             !!w && IMAGE_KEYS.some((k) => k !== 'source' && w[k] !== undefined);
-        const currentWp = current.wallpaper;
-        const userOwns =
-            currentWp &&
-            typeof currentWp === 'object' &&
-            !Array.isArray(currentWp) &&
-            hasImage(currentWp) &&
-            currentWp.from_profile === undefined;
+        if (currentWp) {
+            for (const [k, v] of Object.entries(currentWp)) {
+                if (IMAGE_KEYS.includes(k) || k === 'from_profile') continue;
+                if (wp[k] === undefined && v !== undefined) wp[k] = v;
+            }
+        }
+        const userOwns = !!currentWp && hasImage(currentWp) && currentWp.from_profile === undefined;
         if (userOwns) {
             for (const k of IMAGE_KEYS) {
                 delete wp[k];
@@ -151,7 +165,10 @@ export function arrangementToApply(current, cfg, profileName) {
             delete wp.from_profile;
         } else if (hasImage(wp)) {
             wp.from_profile = profileName ?? true;
+        } else {
+            delete wp.from_profile; // no picture: a stale marker must not travel
         }
+        applied.wallpaper = wp;
     }
     return applied;
 }
@@ -211,6 +228,8 @@ function applyProfile(profile) {
     // `source` travels with the image keys: alone it selects between images that would no
     // longer exist. `mode` and `theme` still come from the profile — those are how the
     // picture is shown, not which picture it is.
+    // Everything else under `wallpaper` the profile does not mention (the desktop-icon
+    // settings at `wallpaper.desktop`, slideshow tuning) stays, like a top-level key.
     //
     // Both reads happen INSIDE replaceConfig's race guard. Reading them out here would mean
     // a `setInputOption` from the Mouse page — in this same window — could land in between
