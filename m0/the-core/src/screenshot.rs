@@ -17,8 +17,13 @@ use std::path::{Path, PathBuf};
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
-use smithay::desktop::space::render_output;
+use smithay::backend::renderer::element::{
+    render_elements,
+    surface::WaylandSurfaceRenderElement,
+    utils::{Relocate, RelocateRenderElement},
+};
+use smithay::backend::renderer::{Bind, ExportMem, ImportAll, ImportMem, Offscreen};
+use smithay::desktop::space::{space_render_elements, SpaceRenderElements};
 use smithay::output::Output;
 use smithay::utils::{Buffer as BufferCoord, Logical, Physical, Rectangle, Size, Transform};
 
@@ -127,11 +132,35 @@ pub fn region_to_buffer_rect(
 /// tracker) — consumers flip as needed (`write_png` and the screencopy blit both do). This
 /// is the shared capture the PNG screenshot ([`capture_to_png`]) and `zwlr_screencopy`
 /// (see [`crate::screencopy`]) both build on. Returns `None` (logged) on any failure.
+/// What a capture composes beyond the scene itself.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CaptureScene {
+    /// Draw the software cursor into the frame — screencopy's `overlay_cursor`
+    /// (OBS's "show mouse cursor"). Screenshots never do.
+    pub cursor: bool,
+}
+
+render_elements! {
+    /// The scene a capture renders — the same union the live paths compose, in the
+    /// same order: the software cursor (front-most, when asked for), then either
+    /// the overview's or the workspace slide's recomposed scene, or the shell
+    /// chrome (tab strips, drop tints, the pill) over the 1:1 space composition. A
+    /// recording that showed the desktop background where the tab strip is, and
+    /// no slide, no drop tints and no cursor, was rendering a different scene than
+    /// the screen (report).
+    pub CaptureElements<R, E> where R: ImportAll + ImportMem;
+    Space=SpaceRenderElements<R, E>,
+    Cursor=crate::cursor::CursorElements<R>,
+    Chrome=RelocateRenderElement<crate::overlay::OverlayElement<R>>,
+    Overview=crate::overview::OverviewElement<R>,
+}
+
 pub fn capture_offscreen(
     state: &mut TheCore,
     renderer: &mut GlesRenderer,
     output: &Output,
     region: Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
+    scene: CaptureScene,
 ) -> Option<(Vec<u8>, Size<i32, BufferCoord>)> {
     let Some(mode) = output.current_mode() else {
         tracing::warn!("screenshot: output has no mode");
@@ -175,41 +204,71 @@ pub fn capture_offscreen(
         oscale,
         capture_transform(rotation),
     );
-    let rendered = if state.overview_render_active() {
-        let t = state.overview_t();
-        let elements =
-            crate::overview::overview_elements::<GlesRenderer>(state, renderer, output, t, true);
-        tracker
-            .render_output(renderer, &mut fb, 0, &elements, [0.1, 0.1, 0.1, 1.0])
-            .map(|_| ())
-            .map_err(|e| format!("{e:?}"))
-    } else {
-        // Shell chrome (drop pill, tab strips, boot splash, exit fade) is
-        // frame-transient and normally excluded from captures. The debug env
-        // includes it — for verifying/documenting the chrome itself.
-        let overlays = if std::env::var_os("THESHELL_CAPTURE_CHROME").is_some() {
-            crate::overlay::chrome_elements(
-                state,
+    // The same elements, in the same order, as the live render of this output
+    // (udev's paint_surface / the winit loop) — so a recording shows what the
+    // screen shows: cursor first when asked for, then the overview or the slide,
+    // else the chrome over the 1:1 space.
+    let output_geo = state.space.output_geometry(output).unwrap_or_default();
+    let mut elements: Vec<CaptureElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>> =
+        Vec::new();
+    if scene.cursor {
+        let pointer_location = state
+            .seat
+            .get_pointer()
+            .map(|p| p.current_location())
+            .unwrap_or_default();
+        elements.extend(
+            crate::cursor::cursor_elements(
                 renderer,
-                output.current_scale().fractional_scale(),
+                &state.cursor_status,
+                &mut state.cursor_fallback,
+                &mut state.cursor_shapes,
+                pointer_location,
+                output_geo,
+                oscale,
             )
-        } else {
-            Vec::new()
-        };
-        render_output::<_, crate::overlay::OverlayElement<GlesRenderer>, _, _>(
-            output,
-            renderer,
-            &mut fb,
-            1.0,
-            0,
-            [&state.space],
-            &overlays,
-            &mut tracker,
-            [0.1, 0.1, 0.1, 1.0],
-        )
+            .into_iter()
+            .map(Into::into),
+        );
+    }
+    if state.overview_render_active() {
+        let t = state.overview_t();
+        elements.extend(
+            crate::overview::overview_elements::<GlesRenderer>(state, renderer, output, t, true)
+                .into_iter()
+                .map(Into::into),
+        );
+    } else if state.ws_slide_active_for(output) {
+        elements.extend(
+            crate::overview::slide_elements::<GlesRenderer>(state, renderer, output)
+                .into_iter()
+                .map(Into::into),
+        );
+    } else {
+        // Chrome comes in GLOBAL coordinates; relocate it into this output's frame
+        // (physical offsets, like the live path).
+        let shift = (
+            (-output_geo.loc.x as f64 * oscale).round() as i32,
+            (-output_geo.loc.y as f64 * oscale).round() as i32,
+        );
+        elements.extend(
+            crate::overlay::chrome_elements(state, renderer, oscale)
+                .into_iter()
+                .map(|e| RelocateRenderElement::from_element(e, shift, Relocate::Relative))
+                .map(Into::into),
+        );
+        match space_render_elements(renderer, [&state.space], output, 1.0) {
+            Ok(e) => elements.extend(e.into_iter().map(Into::into)),
+            Err(e) => {
+                tracing::warn!(error = ?e, "screenshot: gathering render elements failed");
+                return None;
+            }
+        }
+    }
+    let rendered = tracker
+        .render_output(renderer, &mut fb, 0, &elements, [0.1, 0.1, 0.1, 1.0])
         .map(|_| ())
-        .map_err(|e| format!("{e:?}"))
-    };
+        .map_err(|e| format!("{e:?}"));
     if let Err(e) = rendered {
         tracing::warn!(error = %e, "screenshot: offscreen render failed");
         return None;
@@ -261,7 +320,7 @@ pub fn capture_to_png(
     region: Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
     path: &Path,
 ) {
-    if let Some((bytes, size)) = capture_offscreen(state, renderer, output, region) {
+    if let Some((bytes, size)) = capture_offscreen(state, renderer, output, region, CaptureScene::default()) {
         write_png(&bytes, size, path);
     }
 }

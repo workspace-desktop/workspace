@@ -39,6 +39,9 @@ pub struct FrameState {
     /// coordinates (it resolves the containing output and translates back) — this is
     /// what lets a full-output capture land on the right monitor on multi-output.
     pub output_geo: Option<Rectangle<i32, Logical>>,
+    /// The client asked for the cursor to be composited into the frame (OBS's
+    /// "show mouse cursor"); the capture draws the software cursor when set.
+    pub overlay_cursor: bool,
 }
 
 impl GlobalDispatch<ZwlrScreencopyManagerV1, ()> for TheCore {
@@ -80,14 +83,14 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for TheCore {
         match request {
             Request::CaptureOutput {
                 frame,
-                overlay_cursor: _,
+                overlay_cursor,
                 output,
             } => {
-                state.init_screencopy_frame(frame, &output, None, data_init);
+                state.init_screencopy_frame(frame, &output, None, overlay_cursor != 0, data_init);
             }
             Request::CaptureOutputRegion {
                 frame,
-                overlay_cursor: _,
+                overlay_cursor,
                 output,
                 x,
                 y,
@@ -95,7 +98,7 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for TheCore {
                 height,
             } => {
                 let region = Rectangle::new((x, y).into(), (width.max(0), height.max(0)).into());
-                state.init_screencopy_frame(frame, &output, Some(region), data_init);
+                state.init_screencopy_frame(frame, &output, Some(region), overlay_cursor != 0, data_init);
             }
             Request::Destroy => {}
             _ => {}
@@ -133,13 +136,14 @@ impl TheCore {
         frame: New<ZwlrScreencopyFrameV1>,
         output: &smithay::reexports::wayland_server::protocol::wl_output::WlOutput,
         region: Option<Rectangle<i32, Logical>>,
+        overlay_cursor: bool,
         data_init: &mut DataInit<'_, Self>,
     ) {
         // Resolve the output's space geometry up front, so the later copy can route
         // the capture to THIS output (not whatever the hook would default to).
         let output_geo =
             Output::from_resource(output).and_then(|out| self.space.output_geometry(&out));
-        let f = data_init.init(frame, FrameState { region, output_geo });
+        let f = data_init.init(frame, FrameState { region, output_geo, overlay_cursor });
         let Some(size) = self.screencopy_frame_size(output, region) else {
             f.failed();
             return;
@@ -199,7 +203,7 @@ impl TheCore {
             (Some(geo), None) => Some(geo),
             (None, r) => r, // output already gone; the hook will fail the frame
         };
-        let Some((pixels, size)) = capture(self, global_region) else {
+        let Some((pixels, size)) = capture(self, global_region, data.overlay_cursor) else {
             frame.failed();
             return;
         };

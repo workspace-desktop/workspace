@@ -346,9 +346,15 @@ pub fn init_udev(
     // renderer-generic offscreen path the winit backend uses, borrowing whichever GPU
     // drives the space's first output. Installed here (not in device_added) so they
     // keep working across GPU hotplug — each call re-resolves the backend.
-    data.state.capture_hook = Some(std::rc::Rc::new(|state: &mut TheCore, region| {
+    data.state.capture_hook = Some(std::rc::Rc::new(|state: &mut TheCore, region, cursor| {
         capture_with(state, region, None, |state, renderer, output, local| {
-            crate::screenshot::capture_offscreen(state, renderer, output, local)
+            crate::screenshot::capture_offscreen(
+                state,
+                renderer,
+                output,
+                local,
+                crate::screenshot::CaptureScene { cursor },
+            )
         })
         .flatten()
     }));

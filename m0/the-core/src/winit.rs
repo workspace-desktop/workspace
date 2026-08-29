@@ -151,9 +151,15 @@ pub fn init_winit(
     // read-back for the compositor to blit into a client's shm buffer.
     let cap_backend = Rc::clone(&backend);
     let cap_output = output.clone();
-    data.state.capture_hook = Some(Rc::new(move |state: &mut TheCore, region| {
+    data.state.capture_hook = Some(Rc::new(move |state: &mut TheCore, region, cursor| {
         let mut b = cap_backend.borrow_mut();
-        crate::screenshot::capture_offscreen(state, b.renderer(), &cap_output, region)
+        crate::screenshot::capture_offscreen(
+            state,
+            b.renderer(),
+            &cap_output,
+            region,
+            crate::screenshot::CaptureScene { cursor },
+        )
     }));
 
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
