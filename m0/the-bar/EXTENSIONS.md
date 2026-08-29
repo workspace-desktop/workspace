@@ -160,3 +160,21 @@ against *throws*, and only loads from the trusted roots (owned by you, not
 world-writable). But a synchronous infinite loop or a native abort in your code **will
 freeze or kill the bar**. `try/catch` can't interrupt a sync spin. Use async/idle
 patterns. True isolation needs out-of-process applets (a future direction).
+
+## Where extensions live
+
+Four kinds of root, lowest precedence first — on a uuid collision the later
+root wins (your copy beats everything):
+
+1. **Built-in** — `the-bar/extensions/`, shipped with the shell.
+2. **System** — `/usr/local/share/workspace/extensions` and
+   `/usr/share/workspace/extensions`: where a distribution or an administrator
+   ships extensions. Files there must be root-owned (like the rest of /usr) and
+   not group/other-writable.
+3. **Extra** — `$THESHELL_EXTENSION_ROOTS`, colon-separated absolute paths (a
+   dev checkout, a spin's overlay under /opt), owned by you.
+4. **User** — `~/.local/share/theshell/bar/extensions`: what you install from
+   the Settings page, the registry, or `workspace-ext`.
+
+All four go through the same manifest and trust gate before any code is
+imported. `workspace-ext roots` prints the effective list.

@@ -104,6 +104,34 @@ const USER_DIR = GLib.build_filenamev([
     'bar',
     'extensions',
 ]);
+// Where a DISTRIBUTION or an administrator ships extensions: root-owned, so a
+// spin can add its own set without touching the shell tree or the user's home.
+const SYSTEM_DIRS = [
+    '/usr/local/share/workspace/extensions',
+    '/usr/share/workspace/extensions',
+];
+// Extra roots for a session (colon-separated): a dev checkout, a distro spin's
+// overlay under /opt — trusted like the user dir (owned by the user).
+const EXTRA_ROOTS = (GLib.getenv('THESHELL_EXTENSION_ROOTS') || '')
+    .split(':')
+    .map((p) => p.trim())
+    .filter((p) => p && GLib.path_is_absolute(p));
+
+// Every root, LOWEST precedence first: on a uuid collision the later root wins.
+// That preserves the old rule (the user's copy overrides the built-in) and slots
+// the system and extra roots between: built-in < system < extra < user.
+const ROOTS = [BUILTIN_DIR, ...SYSTEM_DIRS, ...EXTRA_ROOTS, USER_DIR];
+
+// The precedence rank of the root claiming `dir` (highest match wins so nested
+// roots resolve to the more specific one), or -1 for a path under no root.
+function rootRank(dir) {
+    for (let i = ROOTS.length - 1; i >= 0; i--) {
+        if (dir === ROOTS[i] || dir.startsWith(ROOTS[i] + '/')) return i;
+    }
+    return -1;
+}
+const rootOf = (dir) => ROOTS[rootRank(dir)] ?? null;
+const isSystemDir = (dir) => SYSTEM_DIRS.some((r) => dir === r || dir.startsWith(r + '/'));
 
 // Wrap an extension callback so a THROW is logged and contained instead of escaping
 // into the GTK main loop. For GLib sources, returning SOURCE_REMOVE on throw kills only
@@ -232,9 +260,18 @@ export class ExtensionHost {
 
     async _discoverAll() {
         if (this._disposed) return; // the bar was destroyed while discovery was queued
-        for (const root of [BUILTIN_DIR, USER_DIR]) await this._discoverRoot(root);
+        // Lowest-precedence root first, so an override resolves deterministically
+        // against what it overrides (the skip in _loadExtensionInner keys on rank).
+        for (const root of ROOTS) await this._discoverRoot(root);
         if (this._disposed) return;
-        for (const root of [BUILTIN_DIR, USER_DIR]) this._watchRoot(root);
+        // Watch the roots that exist. A system root created after the bar started
+        // is picked up at the next reload — not worth a poll on every distro that
+        // ships no extensions.
+        for (const root of ROOTS) {
+            if (GLib.file_test(root, GLib.FileTest.IS_DIR) || root === USER_DIR) {
+                this._watchRoot(root);
+            }
+        }
     }
 
     // Tear the WHOLE host down — its bar is being destroyed (multi-bar reconcile).
@@ -368,18 +405,20 @@ export class ExtensionHost {
         const manifest = GLib.build_filenamev([dir, 'metadata.json']);
         for (const p of [dir, manifest, jsPath]) {
             const canon = GLib.canonicalize_filename(p, null);
-            const underRoot = [BUILTIN_DIR, USER_DIR].some(
-                (r) => canon === r || canon.startsWith(r + '/')
-            );
-            if (!underRoot) throw new Error(`refusing path outside trusted roots: ${canon}`);
+            if (rootRank(canon) < 0) throw new Error(`refusing path outside trusted roots: ${canon}`);
             const info = Gio.File.new_for_path(p).query_info(
                 'unix::mode,owner::user',
                 Gio.FileQueryInfoFlags.NONE,
                 null
             );
-            // GJS has no GLib.get_user_id(); compare the owner USERNAME instead.
-            if (info.get_attribute_string('owner::user') !== GLib.get_user_name())
-                throw new Error(`not owned by you: ${p}`);
+            // A SYSTEM root is the distribution's: its files are root's, like the
+            // rest of /usr — a user-owned file THERE would be the anomaly. Every
+            // other root is the user's own. (GJS has no GLib.get_user_id();
+            // compare the owner USERNAME instead.)
+            const owner = info.get_attribute_string('owner::user');
+            const wanted = isSystemDir(canon) ? 'root' : GLib.get_user_name();
+            if (owner !== wanted)
+                throw new Error(`owned by ${owner}, expected ${wanted}: ${p}`);
             if (info.get_attribute_uint32('unix::mode') & 0o022)
                 throw new Error(`group/other-writable, refusing: ${p}`);
         }
@@ -424,10 +463,11 @@ export class ExtensionHost {
         const manifest = this._readManifest(dir); // throws on bad/incompatible manifest
         const uuid = manifest.uuid;
 
-        // USER overrides BUILTIN: if this uuid is already live from a higher-priority
-        // root, don't let the lower one clobber it during discovery.
+        // Root precedence (built-in < system < extra < user): if this uuid is
+        // already live from a higher-precedence root, don't let the lower one
+        // clobber it during discovery.
         const existing = this._exts.get(uuid);
-        if (existing && existing.dir !== dir && existing.root === USER_DIR && dir.startsWith(BUILTIN_DIR)) {
+        if (existing && existing.dir !== dir && rootRank(existing.dir) > rootRank(dir)) {
             return;
         }
 
@@ -437,11 +477,11 @@ export class ExtensionHost {
         const jsPath = GLib.build_filenamev([dir, 'extension.js']);
         this._assertTrusted(dir, jsPath);
 
-        // Remember the winning dir (USER > BUILTIN) for this uuid — even when hidden/unloaded — so
-        // the editor palette can offer it and re-enable resolves the right dir.
-        const isBuiltin = dir.startsWith(BUILTIN_DIR);
+        // Remember the winning dir (highest root rank) for this uuid — even when
+        // hidden/unloaded — so the editor palette can offer it and re-enable
+        // resolves the right dir.
         const prevKnown = this._knownDirs.get(uuid);
-        if (!(isBuiltin && prevKnown && prevKnown.startsWith(USER_DIR))) {
+        if (!(prevKnown && prevKnown !== dir && rootRank(prevKnown) > rootRank(dir))) {
             this._knownDirs.set(uuid, dir);
             this._names.set(uuid, manifest.name); // survives teardown for the palette
         }
@@ -555,7 +595,7 @@ export class ExtensionHost {
         const monitor = sameDir ? existing.monitor : this._watchExtensionDir(dir, uuid);
         this._exts.set(uuid, {
             dir,
-            root: dir.startsWith(USER_DIR) ? USER_DIR : BUILTIN_DIR,
+            root: rootOf(dir) ?? BUILTIN_DIR,
             manifest,
             mod,
             ctx,
