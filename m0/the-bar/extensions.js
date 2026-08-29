@@ -1225,13 +1225,19 @@ export class ExtensionHost {
         const parent = GLib.path_get_dirname(root);
         const base = GLib.path_get_basename(root);
         if (!parent || parent === root) return;
-        // ONCE per parent. `_watchRoot` runs again every time a vanished root comes
-        // back, and unlike the root's own monitor the parent's survives that — the
-        // parent never went anywhere. Re-arming would stack a second live monitor on
-        // each recovery, so a root that came and went a few times would rediscover
-        // itself several times over for one event.
-        this._parentMonitors ??= new Set();
-        if (this._parentMonitors.has(parent)) return;
+        // ONE monitor per parent, DISPATCHING per basename. `_watchRoot` runs again
+        // every time a vanished root comes back, and unlike the root's own monitor
+        // the parent's survives that — the parent never went anywhere; re-arming
+        // would stack a second live monitor per recovery. And two roots can share a
+        // parent (THESHELL_EXTENSION_ROOTS=/opt/a:/opt/b): the one monitor answers
+        // for every root registered under it, or the second root's replacement
+        // would go unseen entirely.
+        this._parentWatch ??= new Map(); // parent -> Map(basename -> root)
+        const entries = this._parentWatch.get(parent);
+        if (entries) {
+            entries.set(base, root);
+            return;
+        }
         let parentMonitor;
         try {
             parentMonitor = Gio.File.new_for_path(parent).monitor_directory(
@@ -1241,25 +1247,28 @@ export class ExtensionHost {
         } catch (e) {
             return; // no parent to watch (or unreadable): the poll still covers us
         }
+        const registered = new Map([[base, root]]);
+        this._parentWatch.set(parent, registered);
         parentMonitor.connect('changed', (_m, file, other, event) => {
             const E = Gio.FileMonitorEvent;
-            const hit = [file, other].some(
-                (f) => f && GLib.path_get_basename(f.get_path() || '') === base
-            );
-            if (!hit) return;
-            if (event === E.DELETED || event === E.MOVED_OUT) {
-                // The whole tree went, so every extension in it went with it. No
-                // per-directory event will arrive to say so.
-                this._unloadUnderRoot(root);
-                this._scheduleRootRecovery(root);
-            } else if (event === E.CREATED || event === E.MOVED_IN) {
-                // The tree is back. Rediscover the ROOT — not _scheduleRootAdd, which
-                // takes a single extension directory — and re-arm its watcher, then
-                // stand the poll down.
-                this._rediscoverRoot(root);
+            for (const f of [file, other]) {
+                const name = f && GLib.path_get_basename(f.get_path() || '');
+                const hitRoot = name && registered.get(name);
+                if (!hitRoot) continue;
+                if (event === E.DELETED || event === E.MOVED_OUT) {
+                    // The whole tree went, so every extension in it went with it. No
+                    // per-directory event will arrive to say so.
+                    this._unloadUnderRoot(hitRoot);
+                    this._scheduleRootRecovery(hitRoot);
+                } else if (event === E.CREATED || event === E.MOVED_IN) {
+                    // The tree is back. Rediscover the ROOT — not _scheduleRootAdd,
+                    // which takes a single extension directory — and re-arm its
+                    // watcher, then stand the poll down.
+                    this._rediscoverRoot(hitRoot);
+                }
+                return;
             }
         });
-        this._parentMonitors.add(parent);
         this._rootMonitors.push(parentMonitor);
     }
 
@@ -1423,15 +1432,20 @@ export class ExtensionHost {
     // remaining root that still ships it — whichever pair of roots the override
     // and the shadowed copy live in — so deleting an override never needs a
     // restart to get the shadowed copy back.
-    _restoreBuiltin(uuid, removedDir) {
+    async _restoreBuiltin(uuid, removedDir) {
         if (rootRank(removedDir) < 0 || this._exts.has(uuid)) return;
+        if (uuid.includes('/') || uuid.includes('..')) return; // a uuid is a name, not a path
         for (let i = ROOTS.length - 1; i >= 0; i--) {
             const candidate = this._candidateDirFor(uuid, ROOTS[i]);
             if (!candidate || candidate === removedDir) continue;
-            this._loadExtension(candidate).catch((err) =>
-                logError(err, `[bar/host] failed to restore ${uuid} from ${candidate}`)
-            );
-            return;
+            try {
+                await this._loadExtension(candidate);
+                return;
+            } catch (err) {
+                // This root's copy would not load (trust, manifest, syntax): the
+                // NEXT root down may still ship a good one.
+                logError(err, `[bar/host] restore of ${uuid} from ${candidate} failed; trying the next root`);
+            }
         }
     }
 
@@ -1439,22 +1453,30 @@ export class ExtensionHost {
     // first (extension dirs are named by their uuid), then a manifest scan for
     // the exceptions. Only walked on a live removal — rare.
     _candidateDirFor(uuid, root) {
-        const direct = GLib.build_filenamev([root, uuid]);
-        if (Gio.File.new_for_path(GLib.build_filenamev([direct, 'extension.js'])).query_exists(null)) {
-            return direct;
-        }
+        // A candidate counts only when it stays under its root AND its manifest
+        // really names this uuid — a directory's name is convention, not identity,
+        // and restoring uuid A from a folder whose manifest says B would both load
+        // the wrong thing and end the search early.
+        const check = (dir) => {
+            try {
+                const canon = GLib.canonicalize_filename(dir, null);
+                if (!(canon === root || canon.startsWith(root + '/'))) return null;
+                return this._readManifest(canon).uuid === uuid ? canon : null;
+            } catch (e) {
+                return null;
+            }
+        };
+        const direct = check(GLib.build_filenamev([root, uuid]));
+        if (direct) return direct;
         let en = null;
         try {
             en = Gio.File.new_for_path(root).enumerate_children(
-                'standard::name,standard::type', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+                'standard::name,standard::type', Gio.FileQueryInfoFlags.NONE, null);
             let info;
             while ((info = en.next_file(null))) {
                 if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
-                const dir = GLib.build_filenamev([root, info.get_name()]);
-                try {
-                    const m = this._readManifest(dir);
-                    if (m.uuid === uuid) return dir;
-                } catch (e) { /* not this one */ }
+                const hit = check(GLib.build_filenamev([root, info.get_name()]));
+                if (hit) return hit;
             }
         } catch (e) { /* absent root */ } finally {
             try { en?.close(null); } catch (e) { /* closed */ }

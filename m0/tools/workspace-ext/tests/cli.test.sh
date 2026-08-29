@@ -67,5 +67,13 @@ if gjs -m "$CLI" remove from-extra@theshell >/dev/null 2>&1; then echo "FAIL rem
 if gjs -m "$CLI" remove . >/dev/null 2>&1; then echo "FAIL remove . must refuse"; fail=1; else echo "ok   remove . refuses (and the user root survives)"; fi
 [ -d "$XDG_DATA_HOME/theshell/bar/extensions" ] && echo "ok   the user root still exists" || { echo "FAIL user root deleted"; fail=1; }
 if THESHELL_EXTENSION_INDEX="http://registry.example/index.json" gjs -m "$CLI" available >/dev/null 2>&1; then echo "FAIL a plain-http registry must be rejected"; fail=1; else echo "ok   a plain-http registry is rejected"; fi
+rc=0; gjs -m "$CLI" remove >/dev/null 2>&1 || rc=$?
+check "a missing operand exits 2 (usage)" 2 "$rc"
+# A non-canonical XDG_DATA_HOME must not refuse legitimate removes.
+mkdir -p "$T/x"
+XDG_DATA_HOME="$T/x/../data" gjs -m "$CLI" install "$T/cli-test.zip" >/dev/null
+XDG_DATA_HOME="$T/x/../data" gjs -m "$CLI" remove cli-test@theshell >/dev/null
+check "remove works under a non-canonical XDG_DATA_HOME" 0 \
+    "$(gjs -m "$CLI" list --json | python3 -c 'import json,sys; print(sum(1 for e in json.load(sys.stdin) if e["uuid"]=="cli-test@theshell"))')"
 [ "$fail" = 0 ] && echo "cli.test.sh: all passed"
 exit $fail

@@ -339,6 +339,10 @@ export async function fetchIndex() {
             reachable += 1;
             for (const e of idx.extensions) {
                 if (!e || typeof e !== 'object' || typeof e.uuid !== 'string') continue;
+                // Only an INSTALLABLE entry may claim a uuid: one without a url
+                // and checksum can never install, and letting it occupy the slot
+                // would hide a later registry's complete offer of the same uuid.
+                if (typeof e.url !== 'string' || typeof e.sha256 !== 'string') continue;
                 if (seen.has(e.uuid)) continue; // the earlier registry wins
                 seen.add(e.uuid);
                 entries.push({ ...e, registry: url });

@@ -48,8 +48,10 @@ function scan() {
     for (const root of ROOTS) {
         let en = null;
         try {
+            // Follow directory symlinks, as the bar's discovery does — a user dir
+            // that symlinks a checkout is loaded there and must be listed here.
             en = Gio.File.new_for_path(root.path)
-                .enumerate_children('standard::name,standard::type', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+                .enumerate_children('standard::name,standard::type', Gio.FileQueryInfoFlags.NONE, null);
             let info;
             while ((info = en.next_file(null))) {
                 if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
@@ -91,7 +93,8 @@ const args = argv.filter((a) => a !== '--json');
 const cmd = args[0] || 'help';
 
 const out = (value, human) => print(json ? JSON.stringify(value, null, 2) : human);
-const fail = (message) => { printerr(`workspace-ext: ${message}`); imports.system.exit(1); };
+// Exit 1 = the operation failed; 2 = the invocation was wrong (see the header).
+const fail = (message, code = 1) => { printerr(`workspace-ext: ${message}`); imports.system.exit(code); };
 const table = (rows) => rows.map((r) => r.join('  ')).join('\n');
 
 async function main() {
@@ -127,7 +130,7 @@ async function main() {
             return 0;
         }
         case 'info': {
-            const uuid = args[1] || fail('info needs a uuid');
+            const uuid = args[1] || fail('info needs a uuid', 2);
             assertSafeUuid(uuid);
             const installed = scan().find((e) => e.uuid === uuid && e.active) || null;
             let offered = null;
@@ -139,7 +142,7 @@ async function main() {
             return 0;
         }
         case 'install': {
-            const what = args[1] || fail('install needs a uuid or a .zip path');
+            const what = args[1] || fail('install needs a uuid or a .zip path', 2);
             let manifest;
             if (GLib.file_test(what, GLib.FileTest.IS_REGULAR)) {
                 manifest = await installZip(what);
@@ -152,13 +155,15 @@ async function main() {
             return 0;
         }
         case 'remove': {
-            const uuid = args[1] || fail('remove needs a uuid');
+            const uuid = args[1] || fail('remove needs a uuid', 2);
             assertSafeUuid(uuid);
-            const target = GLib.build_filenamev([USER_DIR, uuid]);
-            // Belt and braces on top of the uuid shape check.
-            const canon = GLib.canonicalize_filename(target, null);
-            if (canon !== target || !canon.startsWith(USER_DIR + '/')) {
-                fail(`refusing a path outside the user root: ${canon}`);
+            // Belt and braces on top of the uuid shape check — against the
+            // CANONICAL user root: $XDG_DATA_HOME is taken as given, and a value
+            // spelled with a `..` would otherwise refuse every legitimate remove.
+            const userRoot = GLib.canonicalize_filename(USER_DIR, null);
+            const target = GLib.build_filenamev([userRoot, uuid]);
+            if (GLib.canonicalize_filename(target, null) !== target) {
+                fail(`refusing a path outside the user root: ${target}`);
             }
             if (!GLib.file_test(target, GLib.FileTest.IS_DIR)) {
                 const elsewhere = scan().find((e) => e.uuid === uuid && e.active);
