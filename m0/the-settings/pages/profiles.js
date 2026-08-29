@@ -109,6 +109,53 @@ function saveProfile(name) {
     }
 }
 
+// The document applyProfile writes: the profile's arrangement over the current
+// config, with what belongs to the USER carried over — the three rules are spelled
+// out in applyProfile. Pure, so tests/profile-apply.test.js can exercise it.
+export function arrangementToApply(current, cfg, profileName) {
+    const applied = { ...cfg };
+    // What the profile does not carry is not its to take away (rule 1 in
+    // applyProfile): carry every such top-level key over from the current config.
+    for (const [key, value] of Object.entries(current)) {
+        if (applied[key] === undefined && value !== undefined) applied[key] = value;
+    }
+    for (const key of PERSONAL_KEYS) {
+        delete applied[key];
+        if (current[key] !== undefined) applied[key] = current[key];
+    }
+    const incoming = applied.wallpaper;
+    if (incoming && typeof incoming === 'object' && !Array.isArray(incoming)) {
+        // Cloned: `applied` is a shallow copy, so mutating this in place would edit
+        // the caller's profile object too.
+        const wp = { ...incoming };
+        applied.wallpaper = wp;
+        // `folder` counts as an image: choosing a wallpaper FOLDER is choosing a
+        // wallpaper, and it is often the only key set — a folder slideshow has no
+        // `default`. Leaving it out classified that choice as profile-owned and threw
+        // it away, dropping the daemon back to its default directory.
+        const IMAGE_KEYS = ['default', 'outputs', 'workspaces', 'folder', 'source'];
+        const hasImage = (w) =>
+            !!w && IMAGE_KEYS.some((k) => k !== 'source' && w[k] !== undefined);
+        const currentWp = current.wallpaper;
+        const userOwns =
+            currentWp &&
+            typeof currentWp === 'object' &&
+            !Array.isArray(currentWp) &&
+            hasImage(currentWp) &&
+            currentWp.from_profile === undefined;
+        if (userOwns) {
+            for (const k of IMAGE_KEYS) {
+                delete wp[k];
+                if (currentWp[k] !== undefined) wp[k] = currentWp[k];
+            }
+            delete wp.from_profile;
+        } else if (hasImage(wp)) {
+            wp.from_profile = profileName ?? true;
+        }
+    }
+    return applied;
+}
+
 function applyProfile(profile) {
     // Validate BEFORE touching any file: a hand-edited profile must not be
     // able to corrupt config.json or wipe the theme.
@@ -130,13 +177,20 @@ function applyProfile(profile) {
             return `Could not write the theme: ${e.message}`;
         }
     }
-    // Whole-document REPLACE, not a merge: a top-level key the profile doesn't
-    // carry must not survive from the current config (e.g. a wallpaper set
-    // after the snapshot was taken) — EXCEPT what belongs to the USER rather than to the
-    // arrangement. Two things do.
+    // The document written is the profile's arrangement over the current config
+    // (arrangementToApply), under three rules.
+    //
+    // A top-level key the profile does NOT carry is not part of its arrangement: it
+    // is a setting the user made — the accent colour under `shell`, `layout`'s
+    // workspace rules, desktop icons — and it stays. The shipped presets carry `bars`
+    // and `wallpaper` only, and the wholesale replace this used to be threw everything
+    // else away on every switch (report: "it doesn't remember the accent colour or
+    // workspaces-only-on-the-main-screen between logins"). A key the profile DOES
+    // carry is its own, whole: no deep merge — a profile's `layout` is the layout it
+    // was saved with.
     //
     // The personal keys (pointer speed and friends) travel with the person, so switching
-    // arrangement does not reset them.
+    // arrangement does not reset them — even against a profile that carries them.
     //
     // And a wallpaper the user chose is theirs. The image lives in `default` / `outputs`
     // / `workspaces` (Settings writes those and deliberately leaves `source` unset — see
@@ -161,44 +215,7 @@ function applyProfile(profile) {
     // Both reads happen INSIDE replaceConfig's race guard. Reading them out here would mean
     // a `setInputOption` from the Mouse page — in this same window — could land in between
     // and be discarded by the very code trying to preserve it.
-    if (!replaceConfig((current) => {
-        const applied = { ...cfg };
-        for (const key of PERSONAL_KEYS) {
-            delete applied[key];
-            if (current[key] !== undefined) applied[key] = current[key];
-        }
-        const incoming = applied.wallpaper;
-        if (incoming && typeof incoming === 'object' && !Array.isArray(incoming)) {
-            // Cloned: `applied` is a shallow copy, so mutating this in place would edit
-            // the caller's profile object too.
-            const wp = { ...incoming };
-            applied.wallpaper = wp;
-            // `folder` counts as an image: choosing a wallpaper FOLDER is choosing a
-            // wallpaper, and it is often the only key set — a folder slideshow has no
-            // `default`. Leaving it out classified that choice as profile-owned and threw
-            // it away, dropping the daemon back to its default directory.
-            const IMAGE_KEYS = ['default', 'outputs', 'workspaces', 'folder', 'source'];
-            const hasImage = (w) =>
-                !!w && IMAGE_KEYS.some((k) => k !== 'source' && w[k] !== undefined);
-            const currentWp = current.wallpaper;
-            const userOwns =
-                currentWp &&
-                typeof currentWp === 'object' &&
-                !Array.isArray(currentWp) &&
-                hasImage(currentWp) &&
-                currentWp.from_profile === undefined;
-            if (userOwns) {
-                for (const k of IMAGE_KEYS) {
-                    delete wp[k];
-                    if (currentWp[k] !== undefined) wp[k] = currentWp[k];
-                }
-                delete wp.from_profile;
-            } else if (hasImage(wp)) {
-                wp.from_profile = profile.name ?? true;
-            }
-        }
-        return applied;
-    })) {
+    if (!replaceConfig((current) => arrangementToApply(current, cfg, profile.name))) {
         if (hasTheme && previousTheme !== null) {
             try { GLib.file_set_contents(THEME_TARGET, previousTheme); } catch (e) { /* best effort */ }
         }
@@ -209,7 +226,7 @@ function applyProfile(profile) {
 
 function build(ctx) {
     const { widget, box } = page('Shell Profiles',
-        'A profile is your whole arrangement: every bar, its widgets and their settings, the wallpaper, and the theme. Applying one reshapes the desktop live \u2014 except a wallpaper you chose yourself, which is always kept.');
+        'A profile is your whole arrangement: every bar, its widgets and their settings, the wallpaper, and the theme. Applying one reshapes the desktop live \u2014 except a wallpaper you chose yourself, which is always kept, and settings a profile does not carry (accent colour, workspace rules, pointer tuning), which stay yours.');
 
     const saveBox = new Gtk.Box({ spacing: 8 });
     const nameEntry = new Gtk.Entry({ placeholder_text: 'Profile name (e.g. "Work", "Streaming")', hexpand: true });
