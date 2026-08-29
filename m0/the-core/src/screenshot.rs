@@ -231,6 +231,29 @@ pub fn capture_offscreen(
             .map(Into::into),
         );
     }
+    // The exit fade rides on chrome_elements on the normal path; the overview and
+    // the slide carry it themselves (as both live renderers do), so a recording of
+    // a logout mid-slide fades like the screen.
+    let over_recomposed = state.overview_render_active() || state.ws_slide_active_for(output);
+    if over_recomposed {
+        if let Some(alpha) = state.shutdown_fade_alpha() {
+            state
+                .shutdown_fade_buffer
+                .update(output_geo.size, [0.0, 0.0, 0.0, alpha]);
+            elements.push(
+                crate::overview::OverviewElement::Chrome(
+                    smithay::backend::renderer::element::solid::SolidColorRenderElement::from_buffer(
+                        &state.shutdown_fade_buffer,
+                        (0, 0),
+                        oscale,
+                        1.0,
+                        smithay::backend::renderer::element::Kind::Unspecified,
+                    ),
+                )
+                .into(),
+            );
+        }
+    }
     if state.overview_render_active() {
         let t = state.overview_t();
         elements.extend(

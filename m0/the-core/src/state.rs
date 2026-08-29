@@ -2017,6 +2017,15 @@ impl TheCore {
             return;
         }
         for (w, loc) in back {
+            let id = crate::layout::window_state(&w).map(|s| s.id);
+            // What it was doing where it came from — read BEFORE any layout forgets
+            // it: the inactive workspace's side layout is the only one that knows,
+            // and a floating window adopted as tiled would join the tree.
+            let was_floating = id.is_some_and(|id| {
+                self.workspaces
+                    .iter()
+                    .any(|ws| ws.layouts.values().any(|l| l.tracks(id) && l.floats(id)))
+            });
             // Whatever an inactive workspace's side layout remembered about it is
             // stale by construction (side layouts travel with the active workspace
             // and replace what the target held): forget it everywhere first.
@@ -2027,7 +2036,10 @@ impl TheCore {
             }
             self.space.map_element(w.clone(), loc, false);
             let name = self.output_name_for_window(&w);
-            self.hand_window_to_output(&w, &name);
+            let adopted = w.clone();
+            self.with_layout_on(&name, |layout, space, area| {
+                layout.adopt(space, area, adopted, was_floating)
+            });
             tracing::info!(
                 output = %name,
                 "workspaces-only-on-primary: reclaimed a window stashed on a side screen"

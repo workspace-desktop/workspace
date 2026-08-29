@@ -1121,19 +1121,34 @@ impl TheCore {
             use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
             let cur = Rectangle::new(initial_window_location, window.geometry().size);
             let p = pointer.current_location();
-            // Keep the pointer at the same relative position across the restore.
-            let frac = if cur.size.w > 0 {
-                ((p.x - cur.loc.x as f64) / cur.size.w as f64).clamp(0.0, 1.0)
-            } else {
-                0.5
+            // Keep the pointer at the same relative position across the restore, on
+            // both axes: a Super+drag that started low in a tall maximised window
+            // would otherwise leave the restored window hanging above the pointer.
+            let frac = |along: f64, from: i32, span: i32| {
+                if span > 0 {
+                    ((along - from as f64) / span as f64).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                }
             };
+            let fx = frac(p.x, cur.loc.x, cur.size.w);
+            let fy = frac(p.y, cur.loc.y, cur.size.h);
             let loc = Point::<i32, Logical>::from((
-                (p.x - frac * prev.size.w as f64).round() as i32,
-                cur.loc.y,
+                (p.x - fx * prev.size.w as f64).round() as i32,
+                (p.y - fy * prev.size.h as f64).round() as i32,
             ));
             crate::layout::set_premaximize_geometry(&window, None);
             if let Some(id) = crate::layout::window_state(&window).map(|s| s.id) {
-                self.fullscreen_origins.remove(&id);
+                // A maximise that gave the window a workspace of its own pinned the
+                // origin for the return leg. The drag keeps the window where the user
+                // is dragging it — returning it (return_from_fullscreen_workspace)
+                // would switch workspaces under the drag — so the pin goes, and the
+                // home stops being a temporary one: it is an ordinary workspace now,
+                // collapsing when it empties like any other.
+                if self.fullscreen_origins.remove(&id).is_some() {
+                    let idx = self.active_workspace;
+                    self.workspaces[idx].fullscreen_home = false;
+                }
             }
             if let Some(t) = window.toplevel() {
                 t.with_pending_state(|st| {
