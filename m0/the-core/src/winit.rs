@@ -158,7 +158,7 @@ pub fn init_winit(
             b.renderer(),
             &cap_output,
             region,
-            crate::screenshot::CaptureScene { cursor },
+            crate::screenshot::CaptureScene { cursor, upright: false },
         )
     }));
 

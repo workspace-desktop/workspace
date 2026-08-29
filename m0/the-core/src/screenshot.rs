@@ -127,6 +127,35 @@ pub fn region_to_buffer_rect(
     ))
 }
 
+/// The upright counterpart of [`region_to_buffer_rect`]: the buffer IS the output's
+/// logical extent (scaled), so a region maps by scale alone — no rotation step.
+pub fn region_to_upright_rect(
+    output: &Output,
+    visible: Transform,
+    region: Rectangle<i32, Logical>,
+) -> Option<Rectangle<i32, BufferCoord>> {
+    let mode = output.current_mode()?;
+    let scale = output.current_scale().fractional_scale();
+    let extent = visible.transform_size(mode.size);
+    let scaled: Rectangle<i32, Physical> = Rectangle::new(
+        (
+            (region.loc.x as f64 * scale).round() as i32,
+            (region.loc.y as f64 * scale).round() as i32,
+        )
+            .into(),
+        (
+            (region.size.w as f64 * scale).round() as i32,
+            (region.size.h as f64 * scale).round() as i32,
+        )
+            .into(),
+    );
+    let r = scaled.intersection(Rectangle::from_size(extent))?;
+    Some(Rectangle::new(
+        (r.loc.x, r.loc.y).into(),
+        (r.size.w, r.size.h).into(),
+    ))
+}
+
 /// Render the scene offscreen and return the RAW read-back pixels (`Abgr8888`, one extra
 /// full render) plus their size. Rows are BOTTOM-UP (GL read-back + the `Flipped180`
 /// tracker) — consumers flip as needed (`write_png` and the screencopy blit both do). This
@@ -138,6 +167,13 @@ pub struct CaptureScene {
     /// Draw the software cursor into the frame — screencopy's `overlay_cursor`
     /// (OBS's "show mouse cursor"). Screenshots never do.
     pub cursor: bool,
+    /// Render the output the way the user SEES it — its logical extent, unrotated —
+    /// rather than the panel-shaped scanout buffer. A PNG of a 90° portrait monitor
+    /// otherwise comes out as a 1920×1080 image lying on its side (report: "a weird
+    /// shift, just a part of the wallpaper"). Screencopy stays in panel orientation:
+    /// that is the buffer wlroots hands out too, and the capturing client applies
+    /// `wl_output.transform` itself.
+    pub upright: bool,
 }
 
 render_elements! {
@@ -198,9 +234,18 @@ pub fn capture_offscreen(
     // `capture_transform`): a 90°/270° output otherwise renders unrotated into a
     // panel-shaped buffer and the capture comes out clipped and misplaced.
     let oscale = output.current_scale().fractional_scale();
-    let rotation = state.visible_transform(output);
+    let visible = state.visible_transform(output);
+    // Upright: the buffer is the logical extent (a 90° panel's height becomes the
+    // width) and nothing rotates — only the read-back flip remains.
+    let rotation = if scene.upright { Transform::Normal } else { visible };
+    let size: Size<i32, BufferCoord> = if scene.upright {
+        let e = visible.transform_size(mode.size);
+        (e.w, e.h).into()
+    } else {
+        size
+    };
     let mut tracker = OutputDamageTracker::new(
-        (mode.size.w, mode.size.h),
+        (size.w, size.h),
         oscale,
         capture_transform(rotation),
     );
@@ -305,7 +350,12 @@ pub fn capture_offscreen(
     // mirrored for an on-screen-top region to come out top.
     let copy_rect = match region {
         Some(r) => {
-            let Some(clamped) = region_to_buffer_rect(output, rotation, r) else {
+            let mapped = if scene.upright {
+                region_to_upright_rect(output, visible, r)
+            } else {
+                region_to_buffer_rect(output, rotation, r)
+            };
+            let Some(clamped) = mapped else {
                 tracing::warn!(?r, "screenshot: region outside the output");
                 return None;
             };
@@ -343,7 +393,10 @@ pub fn capture_to_png(
     region: Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
     path: &Path,
 ) {
-    if let Some((bytes, size)) = capture_offscreen(state, renderer, output, region, CaptureScene::default()) {
+    // A screenshot is a picture for a person: upright, never the panel-shaped
+    // scanout of a rotated monitor.
+    let scene = CaptureScene { cursor: false, upright: true };
+    if let Some((bytes, size)) = capture_offscreen(state, renderer, output, region, scene) {
         write_png(&bytes, size, path);
     }
 }
@@ -551,4 +604,21 @@ mod tests {
         let r = region_to_buffer_rect(&o, Transform::Normal, Rectangle::new((0, 0).into(), (100, 50).into()));
         assert_eq!(r.map(tuple), Some((0, 0, 100, 50)));
     }
+    #[test]
+    fn upright_region_uses_the_logical_extent() {
+        // A 1920x1080 panel turned 90° is 1080 wide and 1920 tall to the user; an
+        // upright capture is that extent, and a region maps into it by scale alone.
+        let o = output(1920, 1080, 1.0);
+        let r = region_to_upright_rect(&o, Transform::_90, Rectangle::new((10, 10).into(), (100, 50).into()));
+        assert_eq!(r.map(tuple), Some((10, 10, 100, 50)));
+        let full = region_to_upright_rect(&o, Transform::_90, Rectangle::new((0, 0).into(), (1080, 1920).into()));
+        assert_eq!(full.map(tuple), Some((0, 0, 1080, 1920)));
+        // Past the LOGICAL width (the panel is wider, but that is not what is shown).
+        assert!(region_to_upright_rect(&o, Transform::_90, Rectangle::new((1500, 0).into(), (100, 100).into())).is_none());
+        // Scale applies as everywhere else.
+        let o2 = output(1920, 1080, 2.0);
+        let r2 = region_to_upright_rect(&o2, Transform::_90, Rectangle::new((10, 10).into(), (100, 50).into()));
+        assert_eq!(r2.map(tuple), Some((20, 20, 200, 100)));
+    }
+
 }

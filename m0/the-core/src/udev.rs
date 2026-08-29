@@ -353,7 +353,7 @@ pub fn init_udev(
                 renderer,
                 output,
                 local,
-                crate::screenshot::CaptureScene { cursor },
+                crate::screenshot::CaptureScene { cursor, upright: false },
             )
         })
         .flatten()
