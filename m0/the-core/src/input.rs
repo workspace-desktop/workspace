@@ -1149,6 +1149,12 @@ impl TheCore {
             }
             InputEvent::PointerAxis { event, .. } => {
                 let source = event.source();
+                // A wheel notch (or a swipe) while Super is down makes it a chord —
+                // Super+scroll walks workspaces below — not a tap: releasing Super
+                // afterwards must not open the overview on top of the switch
+                // (report: "holding Super and scrolling, letting go opens the
+                // overview"). Same rule as pointer buttons and other keys.
+                self.pending_super_overview = false;
 
                 let horizontal_amount = event.amount(Axis::Horizontal).unwrap_or_else(|| {
                     event.amount_v120(Axis::Horizontal).unwrap_or(0.0) * 15.0 / 120.
