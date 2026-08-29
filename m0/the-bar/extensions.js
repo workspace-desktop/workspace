@@ -115,7 +115,13 @@ const SYSTEM_DIRS = [
 const EXTRA_ROOTS = (GLib.getenv('THESHELL_EXTENSION_ROOTS') || '')
     .split(':')
     .map((p) => p.trim())
-    .filter((p) => p && GLib.path_is_absolute(p));
+    .filter((p) => p && GLib.path_is_absolute(p))
+    // Canonicalized: a root spelled with a trailing slash or a `..` would rank
+    // its own (normalized) children as outside itself and the bar would refuse
+    // extensions the Settings page happily lists. Duplicates of the fixed roots
+    // are dropped so every root keeps exactly one rank.
+    .map((p) => GLib.canonicalize_filename(p, null))
+    .filter((p) => p !== BUILTIN_DIR && p !== USER_DIR && !SYSTEM_DIRS.includes(p));
 
 // Every root, LOWEST precedence first: on a uuid collision the later root wins.
 // That preserves the old rule (the user's copy overrides the built-in) and slots
@@ -179,7 +185,6 @@ export class ExtensionHost {
 
         this._exts = new Map(); // uuid -> entry
         this._byDir = new Map(); // dir  -> uuid
-        this._builtinDirs = new Map(); // uuid -> built-in dir (even when shadowed)
         this._pendingRootAdds = new Map(); // dir  -> debounce source id
         this._loadSeq = 0; // monotonic, guarantees a unique import URL per (re)load
         _hosts.add(this); // for process-wide runtime-quarantine teardown
@@ -509,10 +514,6 @@ export class ExtensionHost {
             log(`[bar/ext] skipping quarantined extension ${uuid}: ${ledger().reason(uuid)}`);
             return;
         }
-
-        // Remember a built-in's dir even if a USER copy shadows it, so deleting the
-        // override can restore the built-in without a restart.
-        if (dir.startsWith(BUILTIN_DIR)) this._builtinDirs.set(uuid, dir);
 
         // STAGING: import the new module, then build the new instance, all BEFORE
         // retiring the old one. If the import throws (syntax error mid-edit) OR enable()
@@ -1418,15 +1419,46 @@ export class ExtensionHost {
         }
     }
 
-    // When a USER override is removed, fall back to the built-in it was shadowing (so
-    // deleting an override doesn't require a restart to get the built-in back).
+    // When the WINNING copy of a uuid is removed live, fall back to the highest
+    // remaining root that still ships it — whichever pair of roots the override
+    // and the shadowed copy live in — so deleting an override never needs a
+    // restart to get the shadowed copy back.
     _restoreBuiltin(uuid, removedDir) {
-        if (!removedDir.startsWith(USER_DIR)) return;
-        const builtinDir = this._builtinDirs.get(uuid);
-        if (builtinDir && !this._exts.has(uuid)) {
-            this._loadExtension(builtinDir).catch((err) =>
-                logError(err, `[bar/host] failed to restore built-in ${uuid}`)
+        if (rootRank(removedDir) < 0 || this._exts.has(uuid)) return;
+        for (let i = ROOTS.length - 1; i >= 0; i--) {
+            const candidate = this._candidateDirFor(uuid, ROOTS[i]);
+            if (!candidate || candidate === removedDir) continue;
+            this._loadExtension(candidate).catch((err) =>
+                logError(err, `[bar/host] failed to restore ${uuid} from ${candidate}`)
             );
+            return;
         }
+    }
+
+    // The directory under `root` shipping `uuid`, if any: the conventional name
+    // first (extension dirs are named by their uuid), then a manifest scan for
+    // the exceptions. Only walked on a live removal — rare.
+    _candidateDirFor(uuid, root) {
+        const direct = GLib.build_filenamev([root, uuid]);
+        if (Gio.File.new_for_path(GLib.build_filenamev([direct, 'extension.js'])).query_exists(null)) {
+            return direct;
+        }
+        let en = null;
+        try {
+            en = Gio.File.new_for_path(root).enumerate_children(
+                'standard::name,standard::type', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+            let info;
+            while ((info = en.next_file(null))) {
+                if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
+                const dir = GLib.build_filenamev([root, info.get_name()]);
+                try {
+                    const m = this._readManifest(dir);
+                    if (m.uuid === uuid) return dir;
+                } catch (e) { /* not this one */ }
+            }
+        } catch (e) { /* absent root */ } finally {
+            try { en?.close(null); } catch (e) { /* closed */ }
+        }
+        return null;
     }
 }

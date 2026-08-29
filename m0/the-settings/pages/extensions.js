@@ -8,7 +8,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 import {
-    page, group, row, dim, readFile, readConfig, writeConfigPatch, runCmd, addRow, ROOT,
+    page, group, row, dim, readFile, readConfig, defaultConfig, writeConfigPatch, runCmd, addRow, ROOT,
     READ_TIMEOUT_MS, MUTATE_TIMEOUT_MS,
 } from '../lib/widgets.js';
 
@@ -297,8 +297,16 @@ export function registryUrls() {
     const urls = [];
     const env = GLib.getenv('THESHELL_EXTENSION_INDEX');
     if (env) urls.push(env);
-    const cfg = readConfig();
-    const list = cfg && typeof cfg === 'object' ? cfg.extensions?.registries : null;
+    // The user's config first; a machine with none (or none saying `extensions`)
+    // falls back to the EFFECTIVE document the shell itself would run on — the
+    // system-wide /etc/xdg file, then the in-tree default — so a distro's
+    // registries apply before the user ever writes a config of their own.
+    const user = readConfig();
+    let list = user && typeof user === 'object' ? user.extensions?.registries : null;
+    if (!Array.isArray(list)) {
+        const sys = defaultConfig();
+        list = sys && typeof sys === 'object' ? sys.extensions?.registries : null;
+    }
     if (Array.isArray(list)) {
         for (const u of list) if (typeof u === 'string' && u) urls.push(u);
     }
@@ -313,12 +321,22 @@ export async function fetchIndex() {
     const entries = [];
     const seen = new Set();
     const errors = [];
+    let reachable = 0;
     for (const url of registryUrls()) {
+        // The INDEX must be as trustworthy as the downloads it points at: it
+        // carries the url AND the checksum, so a plain-http index hands both to
+        // whoever owns the network. Same rule as installFromRegistry — https,
+        // with the loopback exception for a local dev registry.
+        if (!/^https:\/\//.test(url) && !/^http:\/\/127\.0\.0\.1[:/]/.test(url)) {
+            errors.push(`${url}: registry indexes must be https`);
+            continue;
+        }
         try {
             const res = await runCmd(['curl', '-fsSL', '--max-time', '15', url]);
             if (!res.ok) throw new Error('unreachable');
             const idx = JSON.parse(res.stdout);
             if (!idx || !Array.isArray(idx.extensions)) throw new Error('malformed index');
+            reachable += 1;
             for (const e of idx.extensions) {
                 if (!e || typeof e !== 'object' || typeof e.uuid !== 'string') continue;
                 if (seen.has(e.uuid)) continue; // the earlier registry wins
@@ -329,7 +347,9 @@ export async function fetchIndex() {
             errors.push(`${url}: ${e.message}`);
         }
     }
-    if (!entries.length && errors.length) {
+    // An empty-but-reachable registry is a valid answer; NO reachable registry is
+    // the error (with every reason).
+    if (!reachable && errors.length) {
         throw new Error(`No extension registry was reachable.\n${errors.join('\n')}`);
     }
     return entries;
@@ -621,7 +641,7 @@ function build(ctx) {
                     listBox.append(card);
                 }
             } catch (e) {
-                note.set_label(`${e.message} (registry: ${INDEX_URL})`);
+                note.set_label(e.message);
             }
         })();
     });

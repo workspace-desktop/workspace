@@ -41,9 +41,10 @@ const ROOTS = [
 ];
 
 function scan() {
-    // Lowest precedence first; later roots override on uuid collision, exactly
-    // as the bar resolves them. Shadowed copies are kept for display.
-    const byUuid = new Map();
+    // ONE record per installed copy, every root — losing a shadowed copy would
+    // defeat "list from every root". Roots are scanned lowest precedence first,
+    // so the last copy of a uuid is the one the bar actually loads: `active`.
+    const copies = [];
     for (const root of ROOTS) {
         let en = null;
         try {
@@ -55,22 +56,33 @@ function scan() {
                 const path = GLib.build_filenamev([root.path, info.get_name()]);
                 const manifest = readManifest(path);
                 if (!manifest) continue;
-                const prev = byUuid.get(manifest.uuid);
-                byUuid.set(manifest.uuid, {
+                copies.push({
                     uuid: manifest.uuid,
                     name: manifest.name || manifest.uuid,
                     version: `${manifest.version ?? ''}`,
                     description: manifest.description || '',
                     root: root.kind,
                     path,
-                    shadows: prev ? { root: prev.root, path: prev.path } : prev?.shadows ?? null,
                 });
             }
         } catch (e) { /* absent root */ } finally {
             try { en?.close(null); } catch (e) { /* closed */ }
         }
     }
-    return [...byUuid.values()].sort((a, b) => a.uuid.localeCompare(b.uuid));
+    const winner = new Map();
+    for (const c of copies) winner.set(c.uuid, c);
+    for (const c of copies) c.active = winner.get(c.uuid) === c;
+    return copies.sort((a, b) => a.uuid.localeCompare(b.uuid) || (a.active ? 1 : -1));
+}
+
+// A uuid is a directory NAME and nothing more: one path segment, no traversal.
+// `remove .` would otherwise resolve to the user root itself and delete every
+// installed extension in one call.
+const SAFE_UUID = /^[A-Za-z0-9][A-Za-z0-9._@-]*$/;
+function assertSafeUuid(uuid) {
+    if (!SAFE_UUID.test(uuid) || uuid.includes('..')) {
+        fail(`'${uuid}' is not a valid extension uuid`);
+    }
 }
 
 const argv = [...ARGV];
@@ -86,7 +98,10 @@ async function main() {
     switch (cmd) {
         case 'list': {
             const installed = scan();
-            out(installed, table(installed.map((e) => [e.uuid.padEnd(30), `v${e.version}`.padEnd(6), e.root.padEnd(8), e.name])) || '(no extensions)');
+            out(installed, table(installed.map((e) => [
+                e.uuid.padEnd(30), `v${e.version}`.padEnd(6), e.root.padEnd(8),
+                e.active ? e.name : `${e.name} (shadowed)`,
+            ])) || '(no extensions)');
             return 0;
         }
         case 'roots': {
@@ -100,7 +115,7 @@ async function main() {
             return 0;
         }
         case 'available': {
-            const installed = new Map(scan().map((e) => [e.uuid, e]));
+            const installed = new Map(scan().filter((e) => e.active).map((e) => [e.uuid, e]));
             const entries = (await fetchIndex()).map((e) => ({
                 uuid: e.uuid,
                 name: e.name || e.uuid,
@@ -113,7 +128,8 @@ async function main() {
         }
         case 'info': {
             const uuid = args[1] || fail('info needs a uuid');
-            const installed = scan().find((e) => e.uuid === uuid) || null;
+            assertSafeUuid(uuid);
+            const installed = scan().find((e) => e.uuid === uuid && e.active) || null;
             let offered = null;
             try { offered = (await fetchIndex()).find((e) => e.uuid === uuid) || null; } catch (e) { /* offline is fine for info */ }
             if (!installed && !offered) fail(`${uuid} is neither installed nor in any registry`);
@@ -137,9 +153,15 @@ async function main() {
         }
         case 'remove': {
             const uuid = args[1] || fail('remove needs a uuid');
+            assertSafeUuid(uuid);
             const target = GLib.build_filenamev([USER_DIR, uuid]);
+            // Belt and braces on top of the uuid shape check.
+            const canon = GLib.canonicalize_filename(target, null);
+            if (canon !== target || !canon.startsWith(USER_DIR + '/')) {
+                fail(`refusing a path outside the user root: ${canon}`);
+            }
             if (!GLib.file_test(target, GLib.FileTest.IS_DIR)) {
-                const elsewhere = scan().find((e) => e.uuid === uuid);
+                const elsewhere = scan().find((e) => e.uuid === uuid && e.active);
                 fail(elsewhere
                     ? `${uuid} is a ${elsewhere.root} extension (${elsewhere.path}); only user-root extensions can be removed here`
                     : `${uuid} is not installed`);
