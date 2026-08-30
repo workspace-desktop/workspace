@@ -350,16 +350,17 @@ impl TheCore {
 
         match blit {
             Ok(Ok(())) => {
-                if with_damage
-                    && smithay::reexports::wayland_server::Resource::version(frame) >= 2
-                {
-                    // copy_with_damage owes this right before ready; whole-buffer,
-                    // conservatively (we do not track per-frame damage).
-                    frame.damage(0, 0, sw as u32, sh as u32);
-                }
                 // The blit above un-flipped the read-back, so the buffer really is
                 // top-down now and no y_invert is owed.
                 frame.flags(zwlr_screencopy_frame_v1::Flags::empty());
+                if with_damage
+                    && smithay::reexports::wayland_server::Resource::version(frame) >= 2
+                {
+                    // copy_with_damage owes this IMMEDIATELY before ready — after
+                    // flags, which strict clients require first (review). Whole-
+                    // buffer, conservatively: we do not track per-frame damage.
+                    frame.damage(0, 0, sw as u32, sh as u32);
+                }
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default();
