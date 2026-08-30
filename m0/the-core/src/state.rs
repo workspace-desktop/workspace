@@ -274,6 +274,20 @@ pub struct TheCore {
     /// the *owning layer* changes, never re-grabbed out from under a focus the user
     /// moved elsewhere. See [`TheCore::refresh_layer_keyboard_focus`].
     pub focused_layer: Option<WlSurface>,
+    /// The screen of the user's LAST interaction: a pointer motion or press stamps
+    /// the screen under the cursor, a key press the screen of whatever holds the
+    /// keyboard. A BRAND-NEW window opens here (`new_window_layout_target`).
+    ///
+    /// Neither simpler rule survived contact with a real desk. The pointer alone
+    /// routed keyboard launches to whatever monitor the cursor was RESTING on
+    /// ("typed in the overview on the primary, the app opened tiled into the side
+    /// monitor's portrait area"). The focused window's screen alone routed every
+    /// launch to wherever an editor held the keyboard — clicking the launcher on
+    /// the main screen still opened on the side monitor, because the launcher had
+    /// closed and focus had returned to the editor by the time the app mapped
+    /// ("new windows now all open on the left screen"). The last thing the user
+    /// actually touched is the screen they mean.
+    pub attention_output: Option<String>,
     /// Keyboard focus to restore (the window that had it) once the last interactive
     /// layer surface goes away. See [`TheCore::refresh_layer_keyboard_focus`].
     pub focus_before_layer: Option<WlSurface>,
@@ -760,6 +774,7 @@ impl TheCore {
             ws_slide: None,
             dead_layer_surfaces: std::collections::HashSet::new(),
             focused_layer: None,
+            attention_output: None,
             focus_before_layer: None,
             loop_handle,
             winit_redraw: None,
@@ -1827,6 +1842,55 @@ impl TheCore {
             .map(|o| o.name())
     }
 
+    /// Record where the user's attention is (see `attention_output`): the output
+    /// under `pos`, when there is one. A position in the dead zone between
+    /// monitors stamps nothing rather than guessing.
+    pub fn note_attention_at(&mut self, pos: Point<f64, Logical>) {
+        let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
+        let name = self
+            .space
+            .outputs()
+            .find(|o| {
+                !self.displays.mirrors.contains_key(&o.name())
+                    && self.space.output_geometry(o).is_some_and(|g| g.contains(p))
+            })
+            .map(|o| o.name());
+        if name.is_some() {
+            self.attention_output = name;
+        }
+    }
+
+    /// The keyboard half of [`Self::note_attention_at`]: the screen of whatever
+    /// holds the keyboard — a window's screen, or the output whose layer map holds
+    /// the focused layer surface (the launcher, a panel).
+    pub fn note_attention_keyboard(&mut self) {
+        let Some(focus) = self.seat.get_keyboard().and_then(|k| k.current_focus()) else {
+            return;
+        };
+        if let Some(window) = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| *t.wl_surface() == focus))
+            .cloned()
+        {
+            if let Some(name) = self.output_under_window(&window) {
+                self.attention_output = Some(name);
+            }
+            return;
+        }
+        let mut owner = None;
+        for output in self.space.outputs() {
+            let map = smithay::desktop::layer_map_for_output(output);
+            if map.layers().any(|l| *l.wl_surface() == focus) {
+                owner = Some(output.name());
+                break;
+            }
+        }
+        if owner.is_some() {
+            self.attention_output = owner;
+        }
+    }
+
     /// The output under `pos` (global logical), else the layout output.
     pub fn output_name_at(&self, pos: Point<f64, Logical>) -> String {
         let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
@@ -2114,16 +2178,21 @@ impl TheCore {
 
     /// The layout target for a BRAND-NEW window.
     ///
-    /// The focused window's screen wins; the pointer is the fallback. Routing purely by
-    /// pointer meant a keyboard-only launch — typing in the overview, a keybinding, a
-    /// D-Bus activation — put the window on whatever monitor the cursor happened to be
-    /// resting on, which on a desk with differently shaped screens also decides how it
-    /// is tiled. Observed: an app launched by typing on the primary opened tiled into
-    /// the side monitor's portrait area.
+    /// The screen of the user's LAST interaction wins (`attention_output` — see the
+    /// field for why neither the pointer alone nor the focused window's screen alone
+    /// was right); the focused window's screen and then the pointer are the fallbacks
+    /// for a session nothing has touched yet.
     ///
     /// Only NEW windows use this. An existing window being re-homed goes through
     /// [`Self::layout_target_at`], which keeps the location it already has.
     pub fn new_window_layout_target(&self) -> (String, LayoutArea) {
+        if let Some(name) = self.attention_output.clone() {
+            if self.space.outputs().any(|o| o.name() == name)
+                && !self.displays.mirrors.contains_key(&name)
+            {
+                return self.layout_target_named(name);
+            }
+        }
         if let Some(focused) = self
             .seat
             .get_keyboard()

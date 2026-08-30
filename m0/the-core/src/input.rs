@@ -229,6 +229,10 @@ impl TheCore {
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = Event::time_msec(&event);
                 let pressed = event.state() == KeyState::Pressed;
+                if pressed {
+                    // Attention follows typing: keys land where the keyboard is.
+                    self.note_attention_keyboard();
+                }
                 // Physical identity of THIS key event, for exact VT-chord
                 // release matching (device ids may be recycled, but not within
                 // the seconds a chord lives).
@@ -587,6 +591,7 @@ impl TheCore {
 
                 let pos = self.clamp_to_outputs(pointer.current_location() + event.delta());
                 self.check_hot_corner(pos);
+                self.note_attention_at(pos);
                 // The overview drag must follow RELATIVE motion too (libinput mice
                 // on the TTY backend) — it only tracked the absolute path before,
                 // so on real hardware the ghost froze and the slop never crossed.
@@ -634,6 +639,7 @@ impl TheCore {
                 // pointers need nothing — their cursor is scaled with the scene.
                 let pos = self.unpulse(pos);
                 self.check_hot_corner(pos);
+                self.note_attention_at(pos);
 
                 // An armed overview drag follows the cursor; past the slop threshold it
                 // becomes a real drag (the renderer draws the ghost + drop feedback).
@@ -677,6 +683,11 @@ impl TheCore {
                 let serial = SERIAL_COUNTER.next_serial();
                 let button = event.button_code();
                 let button_state = event.state();
+                if ButtonState::Pressed == button_state {
+                    // Attention follows clicks — including one that only closes a
+                    // popover or presses a launcher button on another screen.
+                    self.note_attention_at(pointer.current_location());
+                }
                 // BTN_LEFT / BTN_RIGHT from linux/input-event-codes.h.
                 const BTN_LEFT: u32 = 0x110;
                 const BTN_RIGHT: u32 = 0x111;
@@ -1168,6 +1179,12 @@ impl TheCore {
             }
             InputEvent::PointerAxis { event, .. } => {
                 let source = event.source();
+                // A wheel notch (or a swipe) while Super is down makes it a chord —
+                // Super+scroll walks workspaces below — not a tap: releasing Super
+                // afterwards must not open the overview on top of the switch
+                // (report: "holding Super and scrolling, letting go opens the
+                // overview"). Same rule as pointer buttons and other keys.
+                self.pending_super_overview = false;
 
                 let horizontal_amount = event.amount(Axis::Horizontal).unwrap_or_else(|| {
                     event.amount_v120(Axis::Horizontal).unwrap_or(0.0) * 15.0 / 120.
