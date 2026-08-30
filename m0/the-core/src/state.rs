@@ -3086,19 +3086,26 @@ impl TheCore {
             // sub-cgroups (delegated trees) are never mistaken for units.
             const STOP_APPS: &str = r#"d=/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/app.slice
 [ -d "$d" ] || exit 3
-list() { find "$d" -mindepth 1 -type d \( -name '*.service' -o -name '*.scope' \) -prune -printf '%f\n' 2>/dev/null | grep -E '\.scope$|^dbus-:.*\.service$|^workspace-(bar|wallpaper|notifications)\.service$|@autostart\.service$|-autostart\.service$|^xdg-desktop-portal.*\.service$' || true; }
-units=$(list); [ -z "$units" ] && exit 0
-timeout 8 systemctl --user stop -- $units
+list() { find "$d" -mindepth 1 -type d \( -name '*.service' -o -name '*.scope' \) -prune -printf '%f\n' 2>/dev/null | grep -E '\.scope$|^app-.*\.service$|^dbus-:.*\.service$|^workspace-(bar|wallpaper|notifications)\.service$|^xdg-desktop-portal.*\.service$' || true; }
+i=0
+while [ $i -lt 3 ]; do
+  units=$(list); [ -z "$units" ] && exit 0
+  timeout 8 systemctl --user stop -- $units
+  i=$((i+1))
+done
 rest=$(list); [ -z "$rest" ] && exit 0
 systemctl --user stop --no-block -- $rest 2>/dev/null || true
 systemctl --user kill --signal=SIGKILL -- $rest 2>/dev/null || true
 exit 0"#;
             // Members are SELECTED, not everything: every .scope (interactive
             // launches, Flatpak's app-*.scope — the coredump sources), bus-activated
-            // dbus-:*.service units (session-bound GUI apps), the shell's own
-            // three components, xdg-autostart units (an autostarted browser is the
-            // original multi-GB coredump source) and the portal frontend/backends
-            // (display clients). NAMED user services are spared: this user lingers,
+            // every app-*.service — the XDG prefix that MARKS a unit as a desktop
+            // application, covering autostarts (an autostarted browser is the
+            // original multi-GB coredump source) and static DBus-activated apps
+            // like Ghostty's — dbus-:*.service units, the shell's own three
+            // components, and the portal frontend/backends (display clients). The
+            // stop loop re-enumerates up to three times so activations racing the
+            // snapshot are caught. NAMED user services are spared: this user lingers,
             // and a lingering daemon is supposed to outlive logout — stopping it
             // here would be a permanent stop, the opposite of what linger asks
             // (review). The script: stop the selection; whatever survives the 8 s

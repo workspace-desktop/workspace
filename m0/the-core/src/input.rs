@@ -767,7 +767,11 @@ impl TheCore {
                                 // App tiles draw ABOVE the spread: they win the
                                 // hit even when a large window sits underneath.
                                 let app = self.overview.search_apps[i].clone();
-                                crate::appsearch::launch(&app, self.socket_name.as_os_str());
+                                // Not during a logout: the teardown's snapshot is
+                                // final, and a launch now would outlive the display.
+                                if self.shutdown_fade_started.is_none() {
+                                    crate::appsearch::launch(&app, self.socket_name.as_os_str());
+                                }
                                 self.set_overview(false, true);
                             } else if let Some((window, _ws)) = (!self.overview.app_grid)
                                 .then(|| {
