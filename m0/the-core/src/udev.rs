@@ -368,9 +368,15 @@ pub fn init_udev(
     // renderer-generic offscreen path the winit backend uses, borrowing whichever GPU
     // drives the space's first output. Installed here (not in device_added) so they
     // keep working across GPU hotplug — each call re-resolves the backend.
-    data.state.capture_hook = Some(std::rc::Rc::new(|state: &mut TheCore, region| {
+    data.state.capture_hook = Some(std::rc::Rc::new(|state: &mut TheCore, region, cursor| {
         capture_with(state, region, None, |state, renderer, output, local| {
-            crate::screenshot::capture_offscreen(state, renderer, output, local)
+            crate::screenshot::capture_offscreen(
+                state,
+                renderer,
+                output,
+                local,
+                crate::screenshot::CaptureScene { cursor, upright: false },
+            )
         })
         .flatten()
     }));
@@ -2704,6 +2710,24 @@ pub(crate) fn verify_realized(state: &TheCore) -> Option<String> {
 /// Returns true when the SET of screens changed (a monitor came or went) — the
 /// caller starts the hotplug pulse once its borrows are released.
 fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: DrmNode) -> bool {
+    let mut lost_output = false;
+    let topology_changed = reconcile_connectors_inner(state, renderer, node, &mut lost_output);
+    // A pointer grab in flight (a gutter drag, a window move or resize) must not
+    // outlive the screen it started on: its next motion would resolve against
+    // whatever screen is left and move or resize something there. Cancelled HERE,
+    // once the inner pass has let go of the backend borrow it holds throughout.
+    if lost_output {
+        state.cancel_pointer_grab();
+    }
+    topology_changed
+}
+
+fn reconcile_connectors_inner(
+    state: &mut TheCore,
+    renderer: &mut GlesRenderer,
+    node: DrmNode,
+    lost_output: &mut bool,
+) -> bool {
     let Some(udev) = state.udev.as_mut() else {
         return false;
     };
@@ -2965,6 +2989,7 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
             // stay put.)
             if !is_mode_rebuild {
                 topology_changed = true;
+                *lost_output = true; // the grab cancel happens after the borrow ends
             }
             if !is_mode_rebuild && !is_mirror {
                 let dead_geo = state.space.output_geometry(&surface.output);
@@ -3077,6 +3102,16 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
         Ok(n) => n,
         Err(_) => return,
     };
+    // Same as the connector-disconnect path: no pointer grab outlives its screen.
+    // Decided before the `udev` borrow below, which the grab cancel would conflict with.
+    let had_outputs = state
+        .udev
+        .as_ref()
+        .and_then(|u| u.backends.get(&node))
+        .is_some_and(|b| !b.surfaces.is_empty());
+    if had_outputs {
+        state.cancel_pointer_grab();
+    }
     let loop_handle = state.loop_handle.clone();
     let Some(udev) = state.udev.as_mut() else {
         return;

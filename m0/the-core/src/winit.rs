@@ -105,6 +105,10 @@ pub fn init_winit(
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|s| (0.5..=3.0).contains(s))
         .unwrap_or(1.0);
+    // Flipped180 here is the nested backend's scanout arrangement (the window's
+    // rows are GL-oriented already), not a rotation: captures must not fold it in
+    // (`TheCore::visible_transform`).
+    state.nested_output_flip = true;
     output.change_current_state(
         Some(mode),
         Some(Transform::Flipped180),
@@ -147,9 +151,15 @@ pub fn init_winit(
     // read-back for the compositor to blit into a client's shm buffer.
     let cap_backend = Rc::clone(&backend);
     let cap_output = output.clone();
-    data.state.capture_hook = Some(Rc::new(move |state: &mut TheCore, region| {
+    data.state.capture_hook = Some(Rc::new(move |state: &mut TheCore, region, cursor| {
         let mut b = cap_backend.borrow_mut();
-        crate::screenshot::capture_offscreen(state, b.renderer(), &cap_output, region)
+        crate::screenshot::capture_offscreen(
+            state,
+            b.renderer(),
+            &cap_output,
+            region,
+            crate::screenshot::CaptureScene { cursor, upright: false },
+        )
     }));
 
     let mut damage_tracker = OutputDamageTracker::from_output(&output);

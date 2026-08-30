@@ -59,6 +59,38 @@ pub enum Orientation {
     Vertical,
 }
 
+/// The four `xdg_toplevel` tiled states: set on every tile configure, cleared on
+/// every float. Not decoration — size ownership. GTK4 applies a configure size that
+/// comes with none of maximised/fullscreen/tiled exactly ONCE and then forgets it
+/// (`gdk_wayland_toplevel_compute_size` zeroes `configured_width/height` unless
+/// `size_is_fixed`), so at first map it recomputed from its own remembered default:
+/// a lone Nautilus configured to the full 2552×1400 work area came up at last
+/// night's 1274×1400 half tile (report). With the tiled states the size is fixed.
+pub fn set_tiled_states(state: &mut smithay::wayland::shell::xdg::ToplevelState, tiled: bool) {
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+    for s in [State::TiledLeft, State::TiledRight, State::TiledTop, State::TiledBottom] {
+        if tiled {
+            state.states.set(s);
+        } else {
+            state.states.unset(s);
+        }
+    }
+}
+
+/// Clear the tiled states on a window that floats, and SEND it — a no-op configure
+/// when they were already clear (smithay only sends a changed pending state). The
+/// floating layouts sweep their windows with this on every arrange: a window can
+/// become a float without passing a map path — Super+F, a workspace whose layout
+/// switched to floating, a stashed tile unstashed into a floating workspace, the
+/// maximise home — and a float that still wears Tiled* is size-fixed to GTK
+/// (review).
+pub fn shed_tiled_states(window: &Window) {
+    if let Some(toplevel) = window.toplevel() {
+        toplevel.with_pending_state(|state| set_tiled_states(state, false));
+        toplevel.send_pending_configure();
+    }
+}
+
 /// How a window is currently placed by its workspace's layout.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Placement {

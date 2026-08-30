@@ -817,6 +817,13 @@ impl TheCore {
                                         )
                                     {
                                         self.move_window_to_workspace(&drag.window, i);
+                                        // The dynamic invariant — an emptied workspace
+                                        // collapses, exactly one trailing empty stays —
+                                        // ran on workspace switches and on leaving the
+                                        // overview, not here: a workspace emptied by
+                                        // this very drop lingered in the strip until
+                                        // the overview was closed (report).
+                                        self.ensure_workspace_invariant();
                                     }
                                 } else {
                                     // A CLICK on a window miniature (never crossed the
@@ -944,7 +951,11 @@ impl TheCore {
                                 // App tiles draw ABOVE the spread: they win the
                                 // hit even when a large window sits underneath.
                                 let app = self.overview.search_apps[i].clone();
-                                crate::appsearch::launch(&app, self.socket_name.as_os_str());
+                                // Not during a logout: the teardown's snapshot is
+                                // final, and a launch now would outlive the display.
+                                if self.shutdown_fade_started.is_none() {
+                                    crate::appsearch::launch(&app, self.socket_name.as_os_str());
+                                }
                                 self.set_overview(false, true);
                             } else if let Some((window, _ws)) = (!self.overview.app_grid)
                                 .then(|| {
@@ -1004,10 +1015,22 @@ impl TheCore {
                 {
                     let loc = pointer.current_location();
 
+                    // An ON-DEMAND layer under the pointer (a bar set to keyboard:
+                    // on-demand, the wallpaper's edit HUD) takes the press — checked
+                    // FIRST, before Super-drag, a stack tab or a gutter under it could
+                    // act on the window beneath. It gets the keyboard non-modally: the
+                    // next window click takes it back.
+                    let on_demand = self.on_demand_layer_under(loc);
+                    if let Some(layer) = on_demand.clone() {
+                        self.focus_on_demand_layer(layer, serial);
+                    }
+
                     // Super+drag a window from anywhere on it: LEFT moves (free-move if
                     // floating, re-tile grab if tiled), RIGHT resizes a floating window
                     // from the nearest corner. Beats aiming at a titlebar / CSD edge.
-                    if keyboard.modifier_state().logo && (button == BTN_LEFT || button == BTN_RIGHT)
+                    if on_demand.is_none()
+                        && keyboard.modifier_state().logo
+                        && (button == BTN_LEFT || button == BTN_RIGHT)
                     {
                         if let Some((window, _)) =
                             self.space.element_under(loc).map(|(w, l)| (w.clone(), l))
@@ -1060,7 +1083,7 @@ impl TheCore {
                     // out of the stack, otherwise the tab switches the active window.
                     // Both return the window to focus, so the block below is shared.
                     // Detach is checked first (its button sits inside the tab).
-                    let tab_win = if button == BTN_LEFT {
+                    let tab_win = if on_demand.is_none() && button == BTN_LEFT {
                         let out = self.output_name_at(loc);
                         self.with_layout_on(&out, |layout, _, _| {
                             layout.tab_detach(loc).or_else(|| layout.click_tab(loc))
@@ -1106,7 +1129,7 @@ impl TheCore {
                     // instead of focusing a window. (The grab only lives while left is
                     // held, so don't start it for other buttons.) Floating returns Move
                     // (ignored here), so only ResizeGutter diverts.
-                    let action = if button == BTN_LEFT {
+                    let action = if on_demand.is_none() && button == BTN_LEFT {
                         // The gutter under the cursor belongs to the layout of the
                         // screen the cursor is on — a single-output lookup could only
                         // ever find gutters on one monitor, so a tiled window was not
@@ -1118,15 +1141,19 @@ impl TheCore {
                     } else {
                         PointerAction::None
                     };
-                    if let PointerAction::ResizeGutter { gutter } = action {
+                    if on_demand.is_some() {
+                        // Handled above: the layer has the keyboard; the press itself
+                        // still goes to the client through pointer.button below.
+                    } else if let PointerAction::ResizeGutter { gutter } = action {
                         let start_data = PointerGrabStartData {
                             focus: None,
                             button,
                             location: loc,
                         };
+                        let output = self.output_name_at(loc);
                         pointer.set_grab(
                             self,
-                            GutterResizeGrab::new(start_data, gutter, loc),
+                            GutterResizeGrab::new(start_data, gutter, output, loc),
                             serial,
                             Focus::Clear,
                         );

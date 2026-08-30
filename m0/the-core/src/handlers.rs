@@ -40,8 +40,8 @@ use smithay::{
         },
         shell::{
             wlr_layer::{
-                Layer, LayerSurface as WlrLayerSurface, LayerSurfaceData, WlrLayerShellHandler,
-                WlrLayerShellState,
+                KeyboardInteractivity, Layer, LayerSurface as WlrLayerSurface, LayerSurfaceData,
+                WlrLayerShellHandler, WlrLayerShellState,
             },
             xdg::{
                 PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
@@ -133,6 +133,15 @@ impl CompositorHandler for TheCore {
                 .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
             {
                 window.on_commit();
+                // The drop's reconcile exemption ends once the client has shed the
+                // pre-drop size: from here its centre is the truth again.
+                if let Some((id, size)) = self.reconcile_exempt {
+                    if crate::layout::window_state(&window).is_some_and(|s| s.id == id)
+                        && window.geometry().size != size
+                    {
+                        self.reconcile_exempt = None;
+                    }
+                }
                 toplevel_committed = true;
                 // First buffer = the window just became visible: hand it the
                 // keyboard (GNOME's new-window focus; see FocusOnMap).
@@ -147,13 +156,31 @@ impl CompositorHandler for TheCore {
                 {
                     newly_mapped = Some(window.clone());
                 }
-            } else if self.workspaces.iter().any(|ws| {
+            } else if let Some(stashed) = self.workspaces.iter().find_map(|ws| {
                 ws.stashed
                     .iter()
-                    .any(|(w, _)| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+                    .map(|(w, _)| w)
+                    .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+                    .cloned()
             }) {
                 // A STASHED window can still commit (title changes while off-screen).
                 toplevel_committed = true;
+                // Its FIRST BUFFER may arrive here too — the user switched away between
+                // new_toplevel and the client's first frame. The startup marker is
+                // consumed all the same, so a later maximise there is the user's, not
+                // the app restoring its state (review). Focus is not touched: the
+                // window is off-screen.
+                if let Some(f) = stashed.user_data().get::<FocusOnMap>() {
+                    if f.0.get()
+                        && smithay::backend::renderer::utils::with_renderer_surface_state(
+                            &root,
+                            |s| s.buffer().is_some(),
+                        )
+                        .unwrap_or(false)
+                    {
+                        f.0.set(false);
+                    }
+                }
             }
         }
 
@@ -418,14 +445,22 @@ impl XdgShellHandler for TheCore {
             .cloned()
         else {
             // Stashed on an inactive workspace (or not mapped yet): fullscreen
-            // in place — state + output size — without yanking the user there.
-            // It shows fullscreen when its workspace is next activated.
+            // in place — state + the size of the screen it is stashed ON (not
+            // the first output's: a window parked on a portrait side screen was
+            // configured to the primary's size) — without yanking the user
+            // there. It shows fullscreen when its workspace is next activated.
             let size = self
-                .space
-                .outputs()
-                .next()
-                .and_then(|o| self.space.output_geometry(o))
+                .stashed_output(surface.wl_surface())
+                .or_else(|| self.space.outputs().next().cloned())
+                .and_then(|o| self.space.output_geometry(&o))
                 .map(|g| g.size);
+            // As for maximise: remember the parked geometry for the return leg.
+            if let Some((w, loc)) = self.stashed_entry(surface.wl_surface()) {
+                if crate::layout::prefullscreen_geometry(&w).is_none() {
+                    let rect = Rectangle::new(loc, w.geometry().size);
+                    crate::layout::set_prefullscreen_geometry(&w, Some(rect));
+                }
+            }
             surface.with_pending_state(|st| {
                 st.states.set(XdgState::Fullscreen);
                 if let Some(size) = size {
@@ -446,18 +481,24 @@ impl XdgShellHandler for TheCore {
             crate::layout::set_prefullscreen_geometry(&window, Some(prev));
         }
 
+        // The screen it is ON, by its centre (`home_output_for`) — resolved ONCE,
+        // before the move below remaps the window with its old size. With no
+        // output at all: fullscreen in place, at its own size.
+        let home = self.home_output_for(&window);
+        let out_geo = home
+            .as_ref()
+            .and_then(|o| self.space.output_geometry(o))
+            .unwrap_or(prev);
+
         // macOS behavior under the dynamic policy: the window gets a workspace
         // of its own (no-op under Fixed or when it is already alone).
-        let moved = self.fullscreen_to_new_workspace(&window);
-
-        let out_geo = self
-            .space
-            .outputs_for_element(&window)
-            .first()
-            .cloned()
-            .or_else(|| self.space.outputs().next().cloned())
-            .and_then(|o| self.space.output_geometry(&o))
-            .unwrap_or(prev);
+        let moved = match &home {
+            Some(home) => self.fullscreen_to_new_workspace(&window, home),
+            None => {
+                tracing::warn!("fullscreen: no output to build a home on; staying in place");
+                false
+            }
+        };
         surface.with_pending_state(|st| {
             st.states.set(XdgState::Fullscreen);
             st.size = Some(out_geo.size);
@@ -498,8 +539,20 @@ impl XdgShellHandler for TheCore {
         else {
             // Stashed on an inactive workspace: record the state in place and let it
             // take effect when that workspace is next activated, rather than yanking
-            // the user across (mirrors fullscreen_request).
-            let size = self.non_exclusive_geometry().size;
+            // the user across (mirrors fullscreen_request). Sized for the work area
+            // of the screen it is stashed on, not the primary's.
+            let size = match self.stashed_output(surface.wl_surface()) {
+                Some(out) => self.work_area_for(&out.name()).rect.size,
+                None => self.non_exclusive_geometry().size,
+            };
+            // Remember where it was parked, as the mapped branch does below: a genuine
+            // unmaximise later needs a size to give back (review).
+            if let Some((w, loc)) = self.stashed_entry(surface.wl_surface()) {
+                if crate::layout::premaximize_geometry(&w).is_none() {
+                    let rect = Rectangle::new(loc, w.geometry().size);
+                    crate::layout::set_premaximize_geometry(&w, Some(rect));
+                }
+            }
             surface.with_pending_state(|st| {
                 st.states.set(XdgState::Maximized);
                 st.size = Some(size);
@@ -517,26 +570,45 @@ impl XdgShellHandler for TheCore {
             crate::layout::set_premaximize_geometry(&window, Some(prev));
         }
 
+        // The screen it is ON, by its centre — resolved BEFORE the move below, which
+        // remaps the window at the home's origin with its old size (see
+        // `home_output_for`); the home and the maximised size must agree on it.
+        let home = self.home_output_for(&window);
+        let home_name = home
+            .as_ref()
+            .map(|o| o.name())
+            .unwrap_or_else(|| self.output_name_for_window(&window));
+        // A maximise request BEFORE the first buffer is the app restoring its
+        // remembered window state at startup (GNOME Console, every GTK app that saves
+        // it), not the user asking: it must not carry the window off to a workspace
+        // of its own (report: "Console opened on a second workspace I didn't want").
+        // Maximise in place — a tile with neighbours is un-maximised by the arrange
+        // that follows, a lone tile fills the work area either way.
+        let startup = window
+            .user_data()
+            .get::<FocusOnMap>()
+            .is_some_and(|f| f.0.get());
         // `layout.maximize`: in place, a workspace of its own, or automatic — own
         // workspace exactly when the window is tiled with neighbours, where filling
         // the screen in place would either un-tile everyone else or (as tiled.rs
         // does) be undone by the next arrange, which is the "maximise does nothing"
         // the user reported.
         let mode = crate::state::layout_config().maximize;
-        let own_workspace = self.screen_has_workspaces(&window)
+        let own_workspace = !startup
+            && self.screen_has_workspaces(&window)
             && match mode {
                 crate::state::MaximizeMode::OwnWorkspace => true,
                 crate::state::MaximizeMode::InPlace => false,
                 crate::state::MaximizeMode::Auto => self.tiled_with_neighbours(&window),
             };
-        if own_workspace {
+        if let (true, Some(home)) = (own_workspace, &home) {
             // Records the origin workspace and collapses the home on the way back.
-            self.fullscreen_to_new_workspace(&window);
+            self.fullscreen_to_new_workspace(&window, home);
         }
 
         // The work area of the screen it is ON — maximise fills the screen minus the
-        // bar, and after a move that screen is the one it landed on.
-        let area = self.work_area_for(&self.output_name_for_window(&window)).rect;
+        // bar; the home workspace (if any) was built on that same screen.
+        let area = self.work_area_for(&home_name).rect;
         surface.with_pending_state(|st| {
             st.states.set(XdgState::Maximized);
             st.size = Some(area.size);
@@ -576,8 +648,24 @@ impl XdgShellHandler for TheCore {
                 })
             });
         let prev = window.as_ref().and_then(crate::layout::premaximize_geometry);
+        // Nothing to unmaximise: a client restoring its remembered "not maximised"
+        // state at startup (Nautilus, and every GNOME app that saves its window)
+        // sends this for a window that never was. Answering with a size-less
+        // configure — 0×0, "choose your own size" — made it choose LAST TIME's size
+        // over the tile it had just been given: a lone Nautilus came up at the
+        // 1274×1400 half tile it was closed at, and stayed there until some later
+        // arrange changed its rect (report: "opens half the screen"). A no-op
+        // request gets no configure at all; a real one without a remembered
+        // geometry keeps the size it has.
+        let maximized = surface.with_pending_state(|st| st.states.contains(XdgState::Maximized));
+        if prev.is_none() && !maximized {
+            return;
+        }
         surface.with_pending_state(|st| {
             st.states.unset(XdgState::Maximized);
+            // The remembered size — or, with none recorded, 0×0: "choose your own
+            // size", the xdg meaning, right for a float; a tile is re-laid by the
+            // arrange that follows (review).
             st.size = prev.map(|r| r.size);
         });
         surface.send_configure();
@@ -621,9 +709,15 @@ impl XdgShellHandler for TheCore {
         let prev = window
             .as_ref()
             .and_then(crate::layout::prefullscreen_geometry);
+        // Same rule as unmaximize_request: no size-less configure for a window that
+        // is not fullscreen, and no size change without a remembered geometry.
+        let fullscreen = surface.with_pending_state(|st| st.states.contains(XdgState::Fullscreen));
+        if prev.is_none() && !fullscreen {
+            return;
+        }
         surface.with_pending_state(|st| {
             st.states.unset(XdgState::Fullscreen);
-            st.size = prev.map(|r| r.size);
+            st.size = prev.map(|r| r.size); // none recorded: the client chooses
         });
         surface.send_configure();
         if let Some(window) = window {
@@ -1155,9 +1249,68 @@ impl TheCore {
         serial: Serial,
     ) -> bool {
         let pointer = self.seat.get_pointer().unwrap();
-        let Some(initial_window_location) = self.space.element_location(&window) else {
+        let Some(mut initial_window_location) = self.space.element_location(&window) else {
             return false;
         };
+        // GNOME: dragging a MAXIMISED window restores it first, at its pre-maximise
+        // size under the pointer. Dragged at the maximised size, its centre could
+        // never cross into a screen narrower than the window — a 2560-wide browser
+        // could be dragged UP onto the 1920-wide top screen (whose span already
+        // contained its centre) but never LEFT onto the 1080-wide portrait one
+        // ("sometimes dragging to the upper screen works, but I can't drag it to
+        // the left screen anymore"). The maximise bookkeeping goes with it: an
+        // origin workspace pinned for its return would otherwise keep an empty
+        // workspace alive.
+        // A fresh drag of the window supersedes a drop's reconcile exemption for it.
+        if self
+            .reconcile_exempt
+            .is_some_and(|(id, _)| crate::layout::window_state(&window).is_some_and(|s| s.id == id))
+        {
+            self.reconcile_exempt = None;
+        }
+        if let Some(prev) = crate::layout::premaximize_geometry(&window) {
+            use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
+            let cur = Rectangle::new(initial_window_location, window.geometry().size);
+            let p = pointer.current_location();
+            // Keep the pointer at the same relative position across the restore, on
+            // both axes: a Super+drag that started low in a tall maximised window
+            // would otherwise leave the restored window hanging above the pointer.
+            let frac = |along: f64, from: i32, span: i32| {
+                if span > 0 {
+                    ((along - from as f64) / span as f64).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                }
+            };
+            let fx = frac(p.x, cur.loc.x, cur.size.w);
+            let fy = frac(p.y, cur.loc.y, cur.size.h);
+            let loc = Point::<i32, Logical>::from((
+                (p.x - fx * prev.size.w as f64).round() as i32,
+                (p.y - fy * prev.size.h as f64).round() as i32,
+            ));
+            crate::layout::set_premaximize_geometry(&window, None);
+            if let Some(id) = crate::layout::window_state(&window).map(|s| s.id) {
+                // A maximise that gave the window a workspace of its own pinned the
+                // origin for the return leg. The drag keeps the window where the user
+                // is dragging it — returning it (return_from_fullscreen_workspace)
+                // would switch workspaces under the drag — so the pin goes, and the
+                // home stops being a temporary one: it is an ordinary workspace now,
+                // collapsing when it empties like any other.
+                if self.fullscreen_origins.remove(&id).is_some() {
+                    let idx = self.active_workspace;
+                    self.workspaces[idx].fullscreen_home = false;
+                }
+            }
+            if let Some(t) = window.toplevel() {
+                t.with_pending_state(|st| {
+                    st.states.unset(XdgState::Maximized);
+                    st.size = Some(prev.size);
+                });
+                t.send_pending_configure();
+            }
+            self.space.map_element(window.clone(), loc, true);
+            initial_window_location = loc;
+        }
         if self.window_floats(&window) {
             let grab = MoveSurfaceGrab {
                 start_data,
@@ -1402,22 +1555,76 @@ impl TheCore {
         if self.modal.as_ref().is_some_and(|s| s.alive()) {
             return;
         }
-        let target = self.space.outputs().find_map(|output| {
+        // The modal owner is the topmost EXCLUSIVE layer with a buffer — the launcher,
+        // the app grid, the screenshot tool — on any output, the pointer's screen
+        // first when several qualify. ON-DEMAND layers (a bar set to `keyboard:
+        // on-demand`, the wallpaper's edit HUD) are NOT owners: counting them made
+        // the first on-demand panel on the first output modal for the whole session,
+        // with no window click able to take the keyboard back. They get the keyboard
+        // by being clicked (`focus_on_demand_layer`) and give it up on unmap, below.
+        let pointer_output = self
+            .seat
+            .get_pointer()
+            .map(|p| self.output_name_at(p.current_location()));
+        let mut outputs: Vec<_> = self.space.outputs().cloned().collect();
+        outputs.sort_by_key(|o| Some(o.name()) != pointer_output);
+        let mut target: Option<WlSurface> = None;
+        let mut on_demand_mapped: Vec<WlSurface> = Vec::new();
+        for output in &outputs {
             let map = layer_map_for_output(output);
-            // `layers()` is bottom-to-top, so `rfind` gives the topmost match. Bind
-            // the result so the borrowing iterator drops before `map`.
-            let topmost = map
-                .layers()
-                .rfind(|l| {
-                    l.can_receive_keyboard_focus()
-                        && with_renderer_surface_state(l.wl_surface(), |s| s.buffer().is_some())
-                            .unwrap_or(false)
-                })
-                .map(|l| l.wl_surface().clone());
-            topmost
-        });
+            // `layers()` is bottom-to-top; walk it top-down.
+            for l in map.layers().rev() {
+                let has_buffer =
+                    with_renderer_surface_state(l.wl_surface(), |s| s.buffer().is_some())
+                        .unwrap_or(false);
+                if !has_buffer {
+                    continue;
+                }
+                match layer_keyboard_interactivity(l) {
+                    KeyboardInteractivity::Exclusive => {
+                        target.get_or_insert_with(|| l.wl_surface().clone());
+                    }
+                    KeyboardInteractivity::OnDemand => on_demand_mapped.push(l.wl_surface().clone()),
+                    KeyboardInteractivity::None => {}
+                }
+            }
+        }
 
         let keyboard = self.seat.get_keyboard().unwrap();
+
+        // The on-demand grant, if one is live: `on_demand_layer` holds the keyboard
+        // non-modally, `focus_before_on_demand` is the window to hand it back to.
+        // What has become of it is decided here, BEFORE the exclusive owner, and
+        // every outcome is explicit:
+        //  - a window holds the keyboard (a click took it back) → the grant is over;
+        //  - the layer is gone → the keyboard goes back to the saved window, unless
+        //    an exclusive owner is taking over (it inherits the saved window below);
+        //  - nothing alive holds the keyboard (a modal just closed, the focused
+        //    surface went away) → back to the layer, which held it when that
+        //    happened. A live surface that is neither (a popup grab) is left alone.
+        if let Some(layer) = self.on_demand_layer.clone() {
+            let current = keyboard.current_focus();
+            let current_is_window = current.as_ref().is_some_and(|s| self.is_mapped_toplevel(s));
+            let nothing_holds = current.as_ref().is_none_or(|s| !s.alive());
+            if current_is_window {
+                self.on_demand_layer = None;
+                self.focus_before_on_demand = None;
+            } else if !on_demand_mapped.contains(&layer) {
+                self.on_demand_layer = None;
+                if target.is_none() {
+                    let restore = self
+                        .focus_before_on_demand
+                        .take()
+                        .filter(|s| self.is_mapped_toplevel(s));
+                    self.set_window_activation(restore.as_ref());
+                    keyboard.set_focus(self, restore, SERIAL_COUNTER.next_serial());
+                }
+            } else if target.is_none() && nothing_holds {
+                self.set_window_activation(None);
+                keyboard.set_focus(self, Some(layer), SERIAL_COUNTER.next_serial());
+            }
+        }
+
         if target == self.focused_layer && keyboard.current_focus() == target {
             // Owner unchanged and it still holds keyboard focus: nothing to do.
             return;
@@ -1429,8 +1636,17 @@ impl TheCore {
         match target {
             Some(layer) => {
                 if prev.is_none() {
-                    // window -> layer: remember the window to return to.
-                    self.focus_before_layer = keyboard.current_focus();
+                    // window -> layer: remember the window to return to. A live
+                    // on-demand grant hands over the window IT took the keyboard
+                    // from (the block above has already forgotten a grant a window
+                    // click ended); otherwise it is whatever holds the keyboard now.
+                    let current = keyboard.current_focus();
+                    self.on_demand_layer = None;
+                    let saved = self.focus_before_on_demand.take();
+                    self.focus_before_layer = match saved {
+                        Some(w) if self.is_mapped_toplevel(&w) => Some(w),
+                        _ => current,
+                    };
                 }
                 // A keyboard-interactive layer (the launcher) owns focus: it is modal,
                 // so deactivate every window (none should still render as active) and
@@ -1475,11 +1691,78 @@ impl TheCore {
         }
     }
 
+    /// The screen a window stashed on an inactive workspace sits on, from its saved
+    /// location — by its toplevel surface. `None` when it is not stashed anywhere
+    /// (or its location is on no live screen).
+    fn stashed_output(&self, surface: &WlSurface) -> Option<smithay::output::Output> {
+        let (window, loc) = self
+            .workspaces
+            .iter()
+            .flat_map(|ws| ws.stashed.iter())
+            .find(|(w, _)| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+            .map(|(w, loc)| (w.clone(), *loc))?;
+        // By its CENTRE, as `output_name_for_window` and the stash bookkeeping
+        // decide ownership — a window straddling two screens must resolve to the
+        // same one everywhere.
+        let size = window.geometry().size;
+        let centre = Point::<i32, Logical>::from((loc.x + size.w / 2, loc.y + size.h / 2));
+        let name = self.output_name_at(centre.to_f64());
+        self.space.outputs().find(|o| o.name() == name).cloned()
+    }
+
+    /// The topmost ON-DEMAND layer surface under `pos` on the Overlay or Top layer
+    /// (where bars and HUDs live; windows sit above Bottom/Background), if any.
+    pub(crate) fn on_demand_layer_under(&self, pos: Point<f64, Logical>) -> Option<WlSurface> {
+        let output = self.space.outputs().find(|o| {
+            self.space
+                .output_geometry(o)
+                .is_some_and(|geo| geo.contains(pos.to_i32_round()))
+        })?;
+        let local = pos - self.space.output_geometry(output)?.loc.to_f64();
+        let map = layer_map_for_output(output);
+        let found = [Layer::Overlay, Layer::Top]
+            .into_iter()
+            .find_map(|layer| map.layer_under(layer, local))
+            .filter(|l| {
+                matches!(layer_keyboard_interactivity(l), KeyboardInteractivity::OnDemand)
+            })
+            .map(|l| l.wl_surface().clone());
+        found
+    }
+
+    /// A click on an ON-DEMAND layer hands it the keyboard — non-modally: the next
+    /// window click takes it back (the window path in `input.rs` is not gated on
+    /// this), and `refresh_layer_keyboard_focus` restores the window it came from
+    /// when the layer unmaps. Never called while an exclusive layer owns the keyboard.
+    pub(crate) fn focus_on_demand_layer(&mut self, layer: WlSurface, serial: Serial) {
+        let keyboard = self.seat.get_keyboard().unwrap();
+        // The window to return to is the one holding the keyboard now. A second
+        // click on the layer, or a click on ANOTHER on-demand layer while this one
+        // holds it, keeps the saved window — a layer is not a place to return to.
+        let current = keyboard.current_focus();
+        if current.as_ref().is_some_and(|s| self.is_mapped_toplevel(s)) {
+            self.focus_before_on_demand = current;
+        }
+        self.on_demand_layer = Some(layer.clone());
+        self.set_window_activation(None);
+        keyboard.set_focus(self, Some(layer), serial);
+    }
+
+    /// Is `surface` the toplevel of a window mapped in the Space right now — a place
+    /// keyboard focus can be handed back to?
+    fn is_mapped_toplevel(&self, surface: &WlSurface) -> bool {
+        surface.alive()
+            && self
+                .space
+                .elements()
+                .any(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+    }
+
     /// Set `xdg_toplevel.activated` on every mapped window: `true` only for the one
     /// whose surface is `active` (or none if `None`), and push the configure. Keeps
     /// activation in step with keyboard focus when it moves to/from a layer surface,
     /// matching the window-focus paths in `input.rs` / `workspace.rs`.
-    fn set_window_activation(&mut self, active: Option<&WlSurface>) {
+    pub(crate) fn set_window_activation(&mut self, active: Option<&WlSurface>) {
         for window in self.space.elements() {
             let is_active = window
                 .toplevel()
@@ -1490,6 +1773,19 @@ impl TheCore {
             }
         }
     }
+}
+
+/// How a layer surface asked for the keyboard: exclusive (a modal owner), on demand
+/// (keyboard on click, given back on a window click), or not at all.
+fn layer_keyboard_interactivity(layer: &LayerSurface) -> KeyboardInteractivity {
+    use smithay::wayland::shell::wlr_layer::LayerSurfaceCachedState;
+    with_states(layer.wl_surface(), |states| {
+        states
+            .cached_state
+            .get::<LayerSurfaceCachedState>()
+            .current()
+            .keyboard_interactivity
+    })
 }
 
 /// Send initial configures on commit, for both toplevels and popups.
