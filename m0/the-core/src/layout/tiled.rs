@@ -1335,6 +1335,7 @@ impl Layout for Tiled {
                     if let Some(toplevel) = window.toplevel() {
                         toplevel.with_pending_state(|state| {
                             state.size = Some(want.size);
+                            crate::layout::set_tiled_states(state, true);
                         });
                         toplevel.send_pending_configure();
                     }
@@ -1345,6 +1346,7 @@ impl Layout for Tiled {
             if let Some(toplevel) = window.toplevel() {
                 toplevel.with_pending_state(|state| {
                     state.size = Some(geo.size);
+                    crate::layout::set_tiled_states(state, true);
                 });
                 toplevel.send_pending_configure();
             }

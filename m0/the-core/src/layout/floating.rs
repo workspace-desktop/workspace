@@ -46,6 +46,7 @@ impl Layout for Floating {
         if capped != size && capped.w > 0 && capped.h > 0 {
             if let Some(t) = &toplevel {
                 t.with_pending_state(|state| {
+                    crate::layout::set_tiled_states(state, false); // a float owns its size
                     state.size = Some(capped);
                 });
             }
@@ -66,6 +67,7 @@ impl Layout for Floating {
         // bounds (so the window does not overlap the bar) and map at its origin.
         if let Some(toplevel) = window.toplevel() {
             toplevel.with_pending_state(|state| {
+                crate::layout::set_tiled_states(state, false); // a float owns its size
                 state.bounds = Some(area.rect.size);
             });
         }
