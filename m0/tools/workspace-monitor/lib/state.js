@@ -99,27 +99,27 @@ export const StateView = GObject.registerClass(
             const gen = (this.gen = (this.gen ?? 0) + 1);
             // Three independent async reads; each section fills in as its reply
             // lands, and a reply from a superseded refresh is dropped.
-            const [ws, wins, out] = await Promise.all([
-                readWorkspaces().catch((e) => e),
-                readWindows().catch((e) => e),
-                readOutputs().catch((e) => e),
-            ]);
+            // A GIO rejection is a GLib.Error, not a JS Error — never sort replies with
+            // instanceof; carry the outcome explicitly (review).
+            const attempt = (p) => p.then((v) => ({ ok: true, v }), (e) => ({ ok: false, message: e?.message ?? String(e) }));
+            const [ws, wins, out] = await Promise.all([attempt(readWorkspaces()), attempt(readWindows()), attempt(readOutputs())]);
             if (gen !== this.gen || this.torn) return;
             for (let c = this.content.get_first_child(); c; c = this.content.get_first_child()) this.content.remove(c);
             const section = (title) => { const l = new Gtk.Label({ label: title, xalign: 0, css_classes: ['monitor-section'], margin_start: 12 }); this.content.append(l); };
-            if (ws instanceof Error) section(`Workspaces: ${ws.message}`);
-            else section(`Workspaces — ${ws.WorkspaceCount} total, active #${ws.ActiveWorkspace}, policy ${ws.Policy}, layouts ${ws.Layouts}`);
-            if (wins instanceof Error) section(`Windows: ${wins.message}`);
+            if (!ws.ok) section(`Workspaces: ${ws.message}`);
+            else section(`Workspaces — ${ws.v.WorkspaceCount} total, active #${ws.v.ActiveWorkspace}, policy ${ws.v.Policy}, layouts ${ws.v.Layouts}`);
+            if (!wins.ok || !Array.isArray(wins.v)) section(`Windows: ${wins.ok ? 'unexpected reply' : wins.message}`);
             else {
-                section(`Windows — ${wins.length}`);
+                const list = wins.v;
+                section(`Windows — ${list.length}`);
                 this.content.append(table(['id', 'app', 'title', 'ws', 'output', 'geometry', 'states', 'pid'],
-                    wins.map((w) => [w.id, w.app_id, w.title, w.workspace, w.output || '(primary)', Array.isArray(w.geometry) ? `${w.geometry[2]}×${w.geometry[3]} @ ${w.geometry[0]},${w.geometry[1]}` : '', (w.states ?? []).join(' ') + (w.focused ? ' ★' : ''), w.pid])));
+                    list.map((w) => [w.id, w.app_id, w.title, w.workspace, w.output || '(primary)', Array.isArray(w.geometry) ? `${w.geometry[2]}×${w.geometry[3]} @ ${w.geometry[0]},${w.geometry[1]}` : '', (w.states ?? []).join(' ') + (w.focused ? ' ★' : ''), w.pid])));
             }
-            if (out instanceof Error) section(`Outputs: ${out.message}`);
+            if (!out.ok) section(`Outputs: ${out.message}`);
             else {
-                section(`Outputs — backend ${out.backend ?? '?'}`);
+                section(`Outputs — backend ${out.v.backend ?? '?'}`);
                 this.content.append(table(['name', 'make/model', 'logical', 'position', 'rotation', 'scale', 'primary'],
-                    (out.outputs ?? []).map((o) => [o.name, `${o.make ?? ''} ${o.model ?? ''}`.trim(), `${o.width}×${o.height}`, `${o.x},${o.y}`, o.orientation, o.scale, o.primary ? 'yes' : ''])));
+                    (out.v.outputs ?? []).map((o) => [o.name, `${o.make ?? ''} ${o.model ?? ''}`.trim(), `${o.width}×${o.height}`, `${o.x},${o.y}`, o.orientation, o.scale, o.primary ? 'yes' : ''])));
             }
             this.stamp.set_label(`updated ${new Date().toLocaleTimeString()}`);
         }

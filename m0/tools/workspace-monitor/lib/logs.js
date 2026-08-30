@@ -17,27 +17,21 @@ const MAX_LINE = 4096; // one shown line never holds more than this — the boun
 
 /**
  * The systemd session appends to $XDG_STATE_HOME/workspace/session.log; a
- * checkout-based session keeps its own state directory (review). Tail whichever
- * `$XDG_STATE_HOME/<dir>/session.log` was written to last — the systemd one when
- * none exists yet.
+ * checkout-based session to …/theshell/session.log. Tail whichever of the TWO
+ * was written to last — never an unrelated app's session.log (review) — and the
+ * systemd one when neither exists yet.
  */
 export function logPath() {
     const state = GLib.get_user_state_dir();
-    let best = GLib.build_filenamev([state, 'workspace', 'session.log']);
+    const candidates = ['workspace', 'theshell'].map((d) => GLib.build_filenamev([state, d, 'session.log']));
+    let best = candidates[0];
     let bestMtime = -1;
-    try {
-        const en = Gio.File.new_for_path(state).enumerate_children('standard::name,standard::type', Gio.FileQueryInfoFlags.NONE, null);
-        let info;
-        while ((info = en.next_file(null)) !== null) {
-            if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
-            const p = GLib.build_filenamev([state, info.get_name(), 'session.log']);
-            try {
-                const t = Gio.File.new_for_path(p).query_info('time::modified', 0, null).get_modification_date_time()?.to_unix() ?? 0;
-                if (t > bestMtime) { bestMtime = t; best = p; }
-            } catch (e) { /* no log in that directory */ }
-        }
-        en.close(null);
-    } catch (e) { /* no state directory yet */ }
+    for (const p of candidates) {
+        try {
+            const t = Gio.File.new_for_path(p).query_info('time::modified', 0, null).get_modification_date_time()?.to_unix() ?? 0;
+            if (t > bestMtime) { bestMtime = t; best = p; }
+        } catch (e) { /* absent */ }
+    }
     return best;
 }
 
@@ -211,8 +205,11 @@ export const LogsView = GObject.registerClass(
             // tiny lines is more arguments than a call may take (review).
             if (added.length > MAX_LINES) added.splice(0, added.length - MAX_LINES);
             for (const l of added) this.lines.push(l);
-            if (this.lines.length > MAX_LINES) this.lines.splice(0, this.lines.length - MAX_LINES);
-            this.appendToBuffer(added);
+            // Records aging out of the tail take their rendered lines with them, even
+            // when nothing in this batch is shown (review): count the evicted matches.
+            let dropShown = 0;
+            if (this.lines.length > MAX_LINES) for (const l of this.lines.splice(0, this.lines.length - MAX_LINES)) if (this.matches(l)) dropShown++;
+            this.appendToBuffer(added, dropShown);
         }
 
         matches(l) {
@@ -223,9 +220,12 @@ export const LogsView = GObject.registerClass(
             return l.text.toLowerCase().includes(this.filterLower);
         }
 
-        appendToBuffer(added) {
+        appendToBuffer(added, dropShown = 0) {
+            if (dropShown > 0) {
+                const [, it] = this.buffer.get_iter_at_line(Math.min(dropShown, Math.max(0, this.buffer.get_line_count() - 1)));
+                this.buffer.delete(this.buffer.get_start_iter(), it);
+            }
             const shown = added.filter((l) => this.matches(l));
-            if (!shown.length) return;
             // insert_with_tags is C-varargs too: insert, then tag the inserted span.
             for (const l of shown) {
                 const startOffset = this.buffer.get_end_iter().get_offset();
@@ -240,7 +240,7 @@ export const LogsView = GObject.registerClass(
             }
             const skipped = this.skipped ? ` · skipped ${(this.skipped / 1024 / 1024).toFixed(1)} MB of flood` : '';
             this.status.set_label(`${this.lines.length} lines buffered${skipped} · ${this.path}`);
-            if (this.follow) this.scrollToEnd();
+            if (shown.length && this.follow) this.scrollToEnd();
         }
 
         rerender() {
