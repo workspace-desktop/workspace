@@ -3080,8 +3080,12 @@ impl TheCore {
             // slice's cgroup children (a socket unit holds no cgroup; systemctl has
             // no slice filter for list-units), and a plain `stop` does not trigger
             // Restart= the way `kill` would.
+            // RECURSIVE: D-Bus-activated apps live in generated child slices
+            // (app-…Nautilus.slice/dbus-….service), which a flat listing missed
+            // (review). -prune stops at each matched unit so a unit's own
+            // sub-cgroups (delegated trees) are never mistaken for units.
             const STOP_APPS: &str = r#"d=/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/app.slice
-units=$(ls "$d" 2>/dev/null | grep -E '\.(service|scope)$' || true)
+units=$(find "$d" -mindepth 1 -type d \( -name '*.service' -o -name '*.scope' \) -prune -printf '%f\n' 2>/dev/null || true)
 [ -z "$units" ] || exec systemctl --user stop -- $units"#;
             std::thread::spawn(move || {
                 let status = std::process::Command::new("timeout")
