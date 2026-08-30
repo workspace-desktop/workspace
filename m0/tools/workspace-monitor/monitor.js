@@ -32,10 +32,12 @@ const KIND_LABEL = { rust: 'Rust', js: 'JS', x11: 'X11', other: 'other' };
 const COMPACT = 340; // the floating square's side, logical px
 
 // ---- the process row (a GObject so ColumnView/sorters can hold it) --------------
-const ProcRow = GObject.registerClass(
+const ProcRow = GObject.registerClass({ Signals: { changed: {} } },
     class ProcRow extends GObject.Object {
-        _init(p) { super._init(); this.update(p); }
-        update(p) { Object.assign(this, p); }
+        _init(p) { super._init(); Object.assign(this, p); }
+        /** New sample for a live pid: the bound cells listen for `changed` and
+         *  re-render — mutating fields alone never reaches a ColumnView (review). */
+        update(p) { Object.assign(this, p); this.emit('changed'); }
     });
 
 function badge(kind) {
@@ -86,7 +88,15 @@ class ProcessesPage {
         const col = (title, width, render, sortKey) => {
             const factory = new Gtk.SignalListItemFactory();
             factory.connect('setup', (_f, item) => item.set_child(render.setup ? render.setup() : new Gtk.Label({ xalign: 0 })));
-            factory.connect('bind', (_f, item) => render.bind(item.get_child(), item.get_item()));
+            factory.connect('bind', (_f, item) => {
+                const row = item.get_item();
+                const w = item.get_child();
+                render.bind(w, row);
+                item._live = row.connect('changed', () => render.bind(w, row));
+            });
+            factory.connect('unbind', (_f, item) => {
+                if (item._live) { item.get_item()?.disconnect(item._live); item._live = 0; }
+            });
             const c = new Gtk.ColumnViewColumn({ title, factory, resizable: true });
             if (width) c.set_fixed_width(width);
             if (sortKey) c.set_sorter(Gtk.CustomSorter.new((a, b) => sortKey(a, b)));
@@ -94,7 +104,9 @@ class ProcessesPage {
             return c;
         };
         const text = (fn) => ({ bind: (w, p) => w.set_label(fn(p)) });
-        const num = (get) => (a, b) => get(b) - get(a);
+        // A comparator's result is coerced to an integer Gtk.Ordering: a fractional
+        // difference (0.1% vs 0.9%) would become 0 — return the sign only (review).
+        const num = (get) => (a, b) => Math.sign(get(b) - get(a)) || 0;
         col('Component', 170, text((p) => p.name), (a, b) => a.name.localeCompare(b.name));
         col('Kind', 70, { setup: () => new Gtk.Box({}), bind: (w, p) => { for (let c = w.get_first_child(); c; c = w.get_first_child()) w.remove(c); w.append(badge(p.kind)); } }, (a, b) => a.kind.localeCompare(b.kind));
         col('PID', 70, text((p) => String(p.pid)), num((p) => p.pid));
@@ -168,7 +180,7 @@ class ProcessesPage {
         for (const p of procs) {
             seen.add(p.pid);
             const hit = byPid.get(p.pid);
-            if (hit) { hit.r.update(p); this.store.items_changed(hit.i, 1, 1); }
+            if (hit) hit.r.update(p);
             else this.store.append(new ProcRow(p));
         }
         for (let i = this.store.get_n_items() - 1; i >= 0; i--) if (!seen.has(this.store.get_item(i).pid)) this.store.remove(i);
