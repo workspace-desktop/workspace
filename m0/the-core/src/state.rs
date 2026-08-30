@@ -2387,6 +2387,9 @@ impl TheCore {
     /// accumulates and the Core never blocks. The vec is bounded by the number of
     /// launchers running at once (normally one).
     pub fn spawn_launcher(&mut self, hidden: bool) {
+        if self.shutdown_fade_started.is_some() {
+            return; // logging out: no launch surface spawns or respawns (review)
+        }
         self.reap_launchers(); // clear any finished prior launcher first
         if !self.launcher_children.is_empty() {
             // A launcher is already running (pre-warmed or open) — don't stack a
@@ -2444,6 +2447,9 @@ impl TheCore {
     /// missing/non-executable script logs and does nothing. Guarded against stacking a
     /// second copy.
     pub fn spawn_grid(&mut self, hidden: bool) {
+        if self.shutdown_fade_started.is_some() {
+            return; // logging out: no launch surface spawns or respawns (review)
+        }
         self.reap_launchers(); // drop a finished prior grid first
         if !self.grid_children.is_empty() {
             return; // already running (pre-warmed or open)
@@ -2879,6 +2885,9 @@ impl TheCore {
     }
 
     pub fn spawn_shot_ui(&mut self) {
+        if self.shutdown_fade_started.is_some() {
+            return; // logging out: no launch surface spawns or respawns (review)
+        }
         // Coalesce triggers: every spawn fork+execs ON the compositor thread (a peer
         // looping OpenScreenshotUI froze frames and piled up processes between reaps).
         // the-shot is a unique GApplication — a trigger within the window adds nothing
