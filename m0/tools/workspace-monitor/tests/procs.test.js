@@ -11,7 +11,11 @@ const bar = classify(['gjs', '-m', '/home/user/.local/lib/workspace/the-bar/bar.
 check('the bar is JS, named by component dir', bar?.kind === 'js' && bar.name === 'the-bar' && bar.role === 'component');
 const grid = classify(['gjs', '-m', '/home/user/.local/lib/workspace/the-grid/grid.js', '--start-hidden'], 'gjs');
 check('a pre-warmed grid is flagged', grid?.name === 'the-grid' && grid.role === 'pre-warmed');
-check('xwayland-satellite by truncated comm', classify(['/usr/bin/xwayland-satellite', ':12'], 'xwayland-satell')?.kind === 'x11');
+check('xwayland-satellite by truncated comm, in our unit', classify(['/usr/bin/xwayland-satellite', ':12'], 'xwayland-satell', { unit: 'workspace-xwayland.service' })?.kind === 'x11');
+check('xwayland-satellite as the Core\'s child (dev supervisor)', classify(['/usr/bin/xwayland-satellite', ':12'], 'xwayland-satell', { parentComm: 'the-core' })?.kind === 'x11');
+check('a host desktop\'s satellite is not ours', classify(['/usr/bin/xwayland-satellite', ':1'], 'xwayland-satell', { unit: 'app-foo.scope', parentComm: 'systemd' }) === null);
+check('Xwayland under our satellite', classify(['/usr/bin/Xwayland', ':12', '-rootless'], 'Xwayland', { parentComm: 'xwayland-satell' })?.kind === 'x11');
+check('a host GNOME Xwayland is not ours', classify(['/usr/bin/Xwayland', ':0'], 'Xwayland', { parentComm: 'gnome-shell' }) === null);
 check('a dev checkout path classifies too', classify(['gjs', '-m', '/home/x/Projects/Workspace/m0/the-shot/shot.js'], 'gjs')?.name === 'the-shot');
 check('an unrelated gjs is not ours', classify(['gjs', '-m', '/usr/share/gnome-shell/foo.js'], 'gjs') === null);
 check('a shell is not ours', classify(['/usr/bin/zsh', '-c', 'x'], 'zsh') === null);

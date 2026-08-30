@@ -28,13 +28,26 @@ const NATIVE = new Map([
  * @param {string} comm    /proc/<pid>/comm (15 chars max, kernel-truncated)
  * @returns {{name: string, kind: 'rust'|'js'|'x11', role: string}|null}
  */
-export function classify(argv, comm) {
+export function classify(argv, comm, ctx = {}) {
     const exe = argv[0] ?? '';
     const base = exe.split('/').pop() ?? '';
-    if (NATIVE.has(base)) return NATIVE.get(base);
+    let native = NATIVE.get(base) ?? null;
     // comm is truncated to 15 bytes: 'xwayland-satell' — match by prefix.
-    for (const [key, info] of NATIVE) {
-        if (key.startsWith(comm) && comm.length >= 12) return info;
+    if (!native) for (const [key, info] of NATIVE) if (comm.length >= 12 && key.startsWith(comm)) native = info;
+    if (native) {
+        // The X11 bridge only when it is OURS: a nested Workspace shares /proc with
+        // the host desktop's Xwayland (review). The satellite runs under our unit
+        // (or as the Core's child in a dev supervisor); Xwayland is the satellite's
+        // child.
+        if (native.kind === 'x11') {
+            const parent = ctx.parentComm ?? '';
+            const unit = ctx.unit ?? '';
+            const ours = native.name === 'Xwayland'
+                ? parent.startsWith('xwayland-satell')
+                : unit === 'workspace-xwayland.service' || parent === 'the-core';
+            if (!ours) return null;
+        }
+        return native;
     }
     // gjs -m /…/lib/workspace/<component>/<script>.js [args]
     if (base === 'gjs' || base.startsWith('gjs-')) {
@@ -123,9 +136,18 @@ export function scanShellProcesses() {
         if (!raw) continue; // kernel thread or gone
         const argv = raw.split('\0').filter((a, i, arr) => !(i === arr.length - 1 && a === ''));
         const comm = (readText(`/proc/${pid}/comm`) ?? '').trim();
-        const info = classify(argv, comm);
+        // Cheap pre-filter: only candidates read stat/cgroup for the session check.
+        const base = (argv[0] ?? '').split('/').pop() ?? '';
+        const candidate = argv.some((a) => a.includes('/lib/workspace/') || a.includes('/m0/'))
+            || NATIVE.has(base) || [...NATIVE.keys()].some((k) => comm.length >= 12 && k.startsWith(comm));
+        if (!candidate) continue;
+        const statText = readText(`/proc/${pid}/stat`);
+        const stat = statText ? parseStat(statText) : null;
+        const parentComm = stat ? (readText(`/proc/${stat.ppid}/comm`) ?? '').trim() : '';
+        const unit = parseUnit(readText(`/proc/${pid}/cgroup`) ?? '');
+        const info = classify(argv, comm, { parentComm, unit });
         if (!info) continue;
-        out.push({ pid, comm, argv, ...info });
+        out.push({ pid, comm, argv, unit, ...info });
     }
     dir.close();
     return out;
@@ -204,7 +226,7 @@ export class Sampler {
                 pssKb = parsePssKb(readText(`/proc/${p.pid}/smaps_rollup`) ?? '');
                 this.lastPss.set(p.pid, pssKb);
             }
-            const unit = parseUnit(readText(`/proc/${p.pid}/cgroup`) ?? '');
+            const unit = p.unit;
             const stale = this.tickCount % 5 === 1 ? binaryStale(p.pid, p.argv, this.bootSecs) : (this.lastStale?.get(p.pid) ?? false);
             (this.lastStale ??= new Map()).set(p.pid, stale);
             let s = this.series.get(p.pid);

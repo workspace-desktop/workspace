@@ -110,6 +110,14 @@ export const LogsView = GObject.registerClass(
             try { size = this.file.query_info('standard::size', 0, null).get_size(); } catch (e) { return; }
             if (size < this.offset) { this.offset = 0; this.lines = []; skipPartialFirst = false; } // truncated/rotated
             if (size === this.offset) return;
+            // A flood (or a long pause) can leave hundreds of MB unread: never decode
+            // more than the tail window at once — skip to it and drop the partial line
+            // (review). What was skipped is noted in the status line.
+            if (size - this.offset > TAIL_BYTES) {
+                this.skipped = (this.skipped ?? 0) + (size - this.offset - TAIL_BYTES);
+                this.offset = size - TAIL_BYTES;
+                skipPartialFirst = true;
+            }
             let text = '';
             try {
                 const stream = this.file.read(null);
@@ -162,7 +170,8 @@ export const LogsView = GObject.registerClass(
                 const [, it] = this.buffer.get_iter_at_line(excess);
                 this.buffer.delete(this.buffer.get_start_iter(), it);
             }
-            this.status.set_label(`${this.lines.length} lines buffered · ${this.path}`);
+            const skipped = this.skipped ? ` · skipped ${(this.skipped / 1024 / 1024).toFixed(1)} MB of flood` : '';
+            this.status.set_label(`${this.lines.length} lines buffered${skipped} · ${this.path}`);
             if (this.follow) this.scrollToEnd();
         }
 

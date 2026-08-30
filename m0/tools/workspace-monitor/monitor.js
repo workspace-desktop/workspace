@@ -98,16 +98,18 @@ class ProcessesPage {
         col('Component', 170, text((p) => p.name), (a, b) => a.name.localeCompare(b.name));
         col('Kind', 70, { setup: () => new Gtk.Box({}), bind: (w, p) => { for (let c = w.get_first_child(); c; c = w.get_first_child()) w.remove(c); w.append(badge(p.kind)); } }, (a, b) => a.kind.localeCompare(b.kind));
         col('PID', 70, text((p) => String(p.pid)), num((p) => p.pid));
-        col('CPU %', 80, text((p) => p.cpu.toFixed(1)), num((p) => p.cpu));
+        const cpuCol = col('CPU %', 80, text((p) => p.cpu.toFixed(1)), num((p) => p.cpu));
         col('RSS', 90, text((p) => fmtMb(p.rssKb)), num((p) => p.rssKb));
         col('PSS', 90, text((p) => (p.pssKb === null ? '…' : fmtMb(p.pssKb))), num((p) => p.pssKb ?? 0));
         col('Threads', 70, text((p) => String(p.threads)), num((p) => p.threads));
         col('Up', 80, text((p) => fmtUptime(p.uptimeSecs)), num((p) => p.uptimeSecs ?? 0));
         col('Role', 110, text((p) => p.role));
         col('Unit', 220, text((p) => p.unit));
-        // Default sort: CPU descending — click any header to change.
+        // Default sort: CPU descending — click any header to change. Selected
+        // explicitly: an unset column sorter keeps insertion order (review).
         this.sorted = new Gtk.SortListModel({ model: this.store, sorter: view.get_sorter() });
         selection.set_model(this.sorted);
+        view.sort_by_column(cpuCol, Gtk.SortType.ASCENDING); // the comparator is descending by value
         const wrap = new Gtk.ScrolledWindow({ vexpand: true, child: view, min_content_height: 180 });
         wrap.add_css_class('monitor-procs');
         this.widget.append(wrap);

@@ -42,6 +42,10 @@ mkdir -p "$APPS_DIR"
 EXEC_Q=$(printf '%s' "$M0/the-settings/run-settings.sh" | sed 's/\\/\\\\/g; s/"/\\"/g')
 sed "s|^Exec=.*|Exec=\"$EXEC_Q\"|" \
     "$M0/the-settings/org.theshell.Settings.desktop" > "$APPS_DIR/org.theshell.Settings.desktop"
+# The monitor too, straight from the checkout (mirrors the systemd installer).
+EXEC_M=$(printf '%s' "$M0/tools/workspace-monitor/run-monitor.sh" | sed 's/\\/\\\\/g; s/"/\\"/g')
+sed "s|^Exec=.*|Exec=\"$EXEC_M\"|" \
+    "$M0/tools/workspace-monitor/org.theshell.Monitor.desktop" > "$APPS_DIR/org.theshell.Monitor.desktop"
 update-desktop-database "$APPS_DIR" 2>/dev/null || true
 
 echo "Installed: /usr/local/bin/theshell-session (THESHELL_HOME=$M0)"
