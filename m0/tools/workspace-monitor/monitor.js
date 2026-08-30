@@ -28,7 +28,10 @@ import { StateView } from './lib/state.js';
 const SELF_DIR = GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]);
 const THEME_JS = GLib.build_filenamev([SELF_DIR, '..', '..', 'the-theme', 'theme.js']);
 
-const KIND_LABEL = { rust: 'Rust', js: 'JS', x11: 'X11', other: 'other' };
+const KIND_LABEL = { rust: 'Rust', js: 'JS', x11: 'X11', other: 'Helper' };
+// Every kind the totals carry: the graphs must agree with the tiles and the table,
+// helpers included (review).
+const KINDS = ['rust', 'js', 'x11', 'other'];
 const COMPACT = 340; // the floating square's side, logical px
 
 // ---- the process row (a GObject so ColumnView/sorters can hold it) --------------
@@ -76,8 +79,8 @@ class ProcessesPage {
         const charts = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 10, homogeneous: true });
         this.cpuChart = new TimeSeriesChart({ ceiling: 100, unit: '%', height: 130 });
         this.memChart = new TimeSeriesChart({ ceiling: null, unit: 'MB', format: (v) => `${(v / 1024).toFixed(0)} MB`, height: 130 });
-        charts.append(this.chartBox('CPU by language', this.cpuChart, ['rust', 'js', 'x11']));
-        charts.append(this.chartBox('Memory (RSS) by language', this.memChart, ['rust', 'js', 'x11']));
+        charts.append(this.chartBox('CPU by language', this.cpuChart, KINDS));
+        charts.append(this.chartBox('Memory (RSS) by language', this.memChart, KINDS));
         this.widget.append(charts);
 
         // Table
@@ -162,14 +165,14 @@ class ProcessesPage {
         this.stale.set_visible(procs.some((p) => p.stale));
 
         // aggregate histories per kind
-        this.hist ??= { cpu: { rust: [], js: [], x11: [] }, mem: { rust: [], js: [], x11: [] } };
-        for (const k of ['rust', 'js', 'x11']) {
+        this.hist ??= { cpu: Object.fromEntries(KINDS.map((k) => [k, []])), mem: Object.fromEntries(KINDS.map((k) => [k, []])) };
+        for (const k of KINDS) {
             this.hist.cpu[k].push(totals[k].cpu); this.hist.mem[k].push(totals[k].rssKb);
             if (this.hist.cpu[k].length > 120) { this.hist.cpu[k].shift(); this.hist.mem[k].shift(); }
             this.cpuChart.legend[k].setValue(`${totals[k].cpu.toFixed(1)}%`);
             this.memChart.legend[k].setValue(fmtMb(totals[k].rssKb));
         }
-        const series = (h) => ['rust', 'js', 'x11'].map((k) => ({ color: PALETTE[k], values: h[k] }));
+        const series = (h) => KINDS.map((k) => ({ color: PALETTE[k], values: h[k] }));
         this.cpuChart.setSeries(series(this.hist.cpu));
         this.memChart.setSeries(series(this.hist.mem));
 
@@ -234,7 +237,7 @@ class CompactView {
         const top = procs.slice(0, 3).map((p) => `${p.name} ${p.cpu.toFixed(0)}%`).join('  ');
         this.line2.set_label(top);
         if (hist) {
-            const series = (h) => ['rust', 'js', 'x11'].map((k) => ({ color: PALETTE[k], values: h[k] }));
+            const series = (h) => KINDS.map((k) => ({ color: PALETTE[k], values: h[k] }));
             this.cpu.setSeries(series(hist.cpu));
             this.mem.setSeries(series(hist.mem));
         }
@@ -262,7 +265,9 @@ app.connect('activate', () => {
     } catch (e) { logError(e, 'workspace-monitor: style.css failed to load'); }
     // The user's theme.css, when installed alongside the shell (the-theme lives two
     // directories up in both the payload and the source tree).
-    import(`file://${THEME_JS}`).then((m) => m.installUserTheme({ Gtk, Gdk, Gio, GLib })).catch(() => {});
+    // A real file URI: `#` or `?` in a checkout path would otherwise be read as
+    // fragment/query and the theme silently not load (review).
+    import(GLib.filename_to_uri(THEME_JS, null)).then((m) => m.installUserTheme({ Gtk, Gdk, Gio, GLib })).catch(() => {});
 
     const sampler = new Sampler({ history: 120 });
     const procs = new ProcessesPage(sampler);
