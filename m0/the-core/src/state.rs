@@ -1947,9 +1947,14 @@ impl TheCore {
             }
         }
         if marks_changed {
-            // Windows1 reports the mark: a layout switched to Floating must say so now,
-            // not at the next commit (review). Diff-guarded — silent when unchanged.
-            self.refresh_windows_snapshot();
+            // Windows1 reports the mark: a layout switched to Floating must say so —
+            // but not from inside this arrange, which can run mid-activation before
+            // the keyboard focus has moved (the snapshot would name a hidden window as
+            // focused, then correct itself — review). An idle runs once the operation
+            // on the stack has finished; diff-guarded, silent when unchanged.
+            let _ = self.loop_handle.insert_idle(|data| {
+                data.state.refresh_windows_snapshot();
+            });
         }
     }
 
