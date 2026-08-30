@@ -3055,12 +3055,17 @@ impl TheCore {
         // compositor keeps compositing meanwhile — and time-bounded twice over:
         // `timeout 8` on the stop, and finish_shutdown's own deadline. The flag is
         // set on EVERY path out of the thread, so the exit is never held forever.
-        // Same explicit opt-in as `launch_into_app_slice`: exactly "1". A NESTED
-        // session (no systemd management) shares the host user's manager — reaching
-        // for app.slice there would terminate the host desktop's own browsers and
-        // editors (review). One user running two desktops concurrently still shares
+        // Same explicit opt-in as `launch_into_app_slice` — exactly "1" — AND the
+        // TTY backend. The env alone is not enough: the session script exports it
+        // session-wide, so a NESTED dev compositor launched from a terminal inside
+        // the managed session inherits it, and quitting that nested instance would
+        // stop the real desktop's apps (review). The backend cannot be inherited:
+        // only the managed session runs on udev; nested is winit, and never tears
+        // anything down. One user running two desktops concurrently still shares
         // app.slice; a Workspace-owned slice would isolate that, later.
-        if std::env::var("THESHELL_APP_SLICE").ok().as_deref() == Some("1") {
+        if self.udev.is_some()
+            && std::env::var("THESHELL_APP_SLICE").ok().as_deref() == Some("1")
+        {
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             self.apps_teardown = Some(done.clone());
             std::thread::spawn(move || {
