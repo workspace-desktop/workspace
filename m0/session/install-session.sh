@@ -40,6 +40,9 @@ mkdir -p "$APPS_DIR"
 # Desktop Entry Exec quoting: the path goes inside double quotes with \ and "
 # escaped, so a prefix containing spaces/reserved characters still launches.
 EXEC_Q=$(printf '%s' "$M0/the-settings/run-settings.sh" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')
+# Verified with GLib's loader: spaces, & | ( ) [ ] $ ' and \ in the prefix launch the
+# exact script; a prefix containing " or % is rejected by GLib itself (its binary-token
+# scan cannot read \" or %%) — a GLib limit, not this writer's.
 # awk + ENVIRON, not a sed replacement: `&`, `|` and `\` in the checkout path would be sed syntax (review).
 EXEC_LINE="Exec=\"$EXEC_Q\"" awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } { print }' \
     "$M0/the-settings/org.theshell.Settings.desktop" > "$APPS_DIR/org.theshell.Settings.desktop"
