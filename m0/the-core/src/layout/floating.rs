@@ -19,7 +19,7 @@
 use smithay::desktop::{Space, Window};
 use smithay::utils::{Logical, Point, Rectangle};
 
-use super::{DropZone, Layout, LayoutArea, LayoutSnapshot, Placement, PointerAction};
+use super::{DropZone, Layout, LayoutArea, LayoutSnapshot, Placement, PointerAction, set_placement, window_state};
 
 /// Today's behaviour behind the trait. Zero-sized; the `Space` is the model.
 #[derive(Default)]
@@ -71,6 +71,9 @@ impl Layout for Floating {
                 state.bounds = Some(area.rect.size);
             });
         }
+        // Placement authoritative (the tiled layouts assert theirs the same way):
+        // the arrange sweep above recognises this layout's windows by it.
+        set_placement(&window, Placement::Floating);
         space.map_element(window, area.rect.loc, false);
     }
 
@@ -79,8 +82,16 @@ impl Layout for Floating {
         // caller — see TheCore::remove_window — exactly as before.
     }
 
-    fn arrange(&mut self, _space: &mut Space<Window>, _area: LayoutArea) {
-        // Floating windows are user-positioned; nothing to recompute.
+    fn arrange(&mut self, space: &mut Space<Window>, _area: LayoutArea) {
+        // Floating windows are user-positioned; nothing to recompute — but a window
+        // that arrived here from a tiled tree without a map (a layout switched to
+        // floating, a tile unstashed into this workspace, the maximise home) still
+        // wears the tiled states. Shed them; a no-op for windows already clear.
+        for window in space.elements() {
+            if window_state(window).is_some_and(|s| matches!(s.placement, Placement::Floating)) {
+                super::shed_tiled_states(window);
+            }
+        }
     }
 
     fn pointer_action(

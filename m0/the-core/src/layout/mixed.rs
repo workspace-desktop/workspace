@@ -259,6 +259,8 @@ impl Layout for Mixed {
             // marks the floating ones, and `workspace.rs` snapshots stashed windows
             // from `placement` — a stale Tiled value would silently lose a float.
             set_placement(window, Placement::Floating);
+            // And no tiled states on a float (a no-op once shed).
+            super::shed_tiled_states(window);
         }
         // Floating windows stay ABOVE the tiled ones: `Tiled::arrange` re-maps changed
         // tiles with `map_element`, which re-inserts them at the top of the stack, so
@@ -359,6 +361,8 @@ impl Layout for Mixed {
             self.tiled.forget(window);
             self.floating.insert(id);
             set_placement(window, Placement::Floating);
+            // Tile -> float: the states go now, not at the next arrange (Sol review).
+            super::shed_tiled_states(window);
         }
     }
 

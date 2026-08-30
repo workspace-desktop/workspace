@@ -63,6 +63,20 @@ pub fn set_tiled_states(state: &mut smithay::wayland::shell::xdg::ToplevelState,
     }
 }
 
+/// Clear the tiled states on a window that floats, and SEND it — a no-op configure
+/// when they were already clear (smithay only sends a changed pending state). The
+/// floating layouts sweep their windows with this on every arrange: a window can
+/// become a float without passing a map path — Super+F, a workspace whose layout
+/// switched to floating, a stashed tile unstashed into a floating workspace, the
+/// maximise home — and a float that still wears Tiled* is size-fixed to GTK
+/// (review).
+pub fn shed_tiled_states(window: &Window) {
+    if let Some(toplevel) = window.toplevel() {
+        toplevel.with_pending_state(|state| set_tiled_states(state, false));
+        toplevel.send_pending_configure();
+    }
+}
+
 /// How a window is currently placed by its workspace's layout.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Placement {
