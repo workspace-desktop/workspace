@@ -42,7 +42,7 @@ There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **mode
 | `id` | string **(required)** | (none) | stable unique id (edit-UI, per-bar state, layer namespace) |
 | `name` | string | `id` | label for the edit-UI |
 | `enabled` | bool | `true` | toggle without deleting |
-| `output` | `primary` / `all` / connector | `primary` | target monitor (M0 = one output) |
+| `output` | `primary` / `all` / connector | `primary` | which screen: the main screen (follows it when it changes), every screen (one bar each), or a port such as `DP-3`. A pinned bar whose port is unplugged moves to the biggest screen left, outermost, and after a 20 s grace the bar asks which set to keep until the port returns |
 | `mode` | `bar` / `dock` / `floating` / `free` | `bar` | preset (see below) |
 | `edge` | `top` / `bottom` / `left` / `right` | `top` | edge + orientation |
 | `layer` | `background` / `bottom` / `top` / `overlay` | `top` | z-band (need `top`/`overlay` to click above windows) |
