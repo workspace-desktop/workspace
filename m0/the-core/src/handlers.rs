@@ -544,9 +544,24 @@ impl XdgShellHandler for TheCore {
                 })
             });
         let prev = window.as_ref().and_then(crate::layout::premaximize_geometry);
+        // Nothing to unmaximise: a client restoring its remembered "not maximised"
+        // state at startup (Nautilus, and every GNOME app that saves its window)
+        // sends this for a window that never was. Answering with a size-less
+        // configure — 0×0, "choose your own size" — made it choose LAST TIME's size
+        // over the tile it had just been given: a lone Nautilus came up at the
+        // 1274×1400 half tile it was closed at, and stayed there until some later
+        // arrange changed its rect (report: "opens half the screen"). A no-op
+        // request gets no configure at all; a real one without a remembered
+        // geometry keeps the size it has.
+        let maximized = surface.with_pending_state(|st| st.states.contains(XdgState::Maximized));
+        if prev.is_none() && !maximized {
+            return;
+        }
         surface.with_pending_state(|st| {
             st.states.unset(XdgState::Maximized);
-            st.size = prev.map(|r| r.size);
+            if let Some(prev) = prev {
+                st.size = Some(prev.size);
+            }
         });
         surface.send_configure();
         if let Some(window) = window {
@@ -589,9 +604,17 @@ impl XdgShellHandler for TheCore {
         let prev = window
             .as_ref()
             .and_then(crate::layout::prefullscreen_geometry);
+        // Same rule as unmaximize_request: no size-less configure for a window that
+        // is not fullscreen, and no size change without a remembered geometry.
+        let fullscreen = surface.with_pending_state(|st| st.states.contains(XdgState::Fullscreen));
+        if prev.is_none() && !fullscreen {
+            return;
+        }
         surface.with_pending_state(|st| {
             st.states.unset(XdgState::Fullscreen);
-            st.size = prev.map(|r| r.size);
+            if let Some(prev) = prev {
+                st.size = Some(prev.size);
+            }
         });
         surface.send_configure();
         if let Some(window) = window {
