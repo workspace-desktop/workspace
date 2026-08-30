@@ -3055,19 +3055,26 @@ impl TheCore {
         // compositor keeps compositing meanwhile — and time-bounded twice over:
         // `timeout 8` on the stop, and finish_shutdown's own deadline. The flag is
         // set on EVERY path out of the thread, so the exit is never held forever.
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.apps_teardown = Some(done.clone());
-        std::thread::spawn(move || {
-            let status = std::process::Command::new("timeout")
-                .args(["8", "systemctl", "--user", "stop", "app.slice"])
-                .status();
-            match status {
-                Ok(st) if st.success() => tracing::info!("logout: app.slice stopped cleanly"),
-                Ok(st) => tracing::warn!(status = ?st, "logout: app.slice stop did not finish cleanly"),
-                Err(e) => tracing::warn!(error = %e, "logout: could not run systemctl to stop app.slice"),
-            }
-            done.store(true, std::sync::atomic::Ordering::Release);
-        });
+        // Same explicit opt-in as `launch_into_app_slice`: exactly "1". A NESTED
+        // session (no systemd management) shares the host user's manager — reaching
+        // for app.slice there would terminate the host desktop's own browsers and
+        // editors (review). One user running two desktops concurrently still shares
+        // app.slice; a Workspace-owned slice would isolate that, later.
+        if std::env::var("THESHELL_APP_SLICE").ok().as_deref() == Some("1") {
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.apps_teardown = Some(done.clone());
+            std::thread::spawn(move || {
+                let status = std::process::Command::new("timeout")
+                    .args(["8", "systemctl", "--user", "stop", "app.slice"])
+                    .status();
+                match status {
+                    Ok(st) if st.success() => tracing::info!("logout: app.slice stopped cleanly"),
+                    Ok(st) => tracing::warn!(status = ?st, "logout: app.slice stop did not finish cleanly"),
+                    Err(e) => tracing::warn!(error = %e, "logout: could not run systemctl to stop app.slice"),
+                }
+                done.store(true, std::sync::atomic::Ordering::Release);
+            });
+        }
         let timer = smithay::reexports::calloop::timer::Timer::from_duration(
             self.shutdown_fade() * 2,
         );
