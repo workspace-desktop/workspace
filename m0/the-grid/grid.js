@@ -251,6 +251,7 @@ let ws = null; // Workspaces1 proxy
 let overview = null; // Overview1 proxy
 let activeWs = 0;
 let rebuild = () => {};
+let resetView = () => {}; // the per-open reset when the grid is already built (see show)
 let rebuildStrip = () => {}; // reassigned in activate — show()'s async refresh calls it
 let weSetOverview = false;
 
@@ -313,7 +314,16 @@ function show(echo = true) {
             return GLib.SOURCE_REMOVE;
         });
     }
-    rebuild();
+    // The pre-warm (and every earlier open) already built the pages: hundreds of
+    // icon cells. Rebuilding them on every open threw that work away and held the
+    // click for seconds with the overview sitting blank behind (report: "took
+    // really long, hung the system a second"). Reset the VIEW — folder closed,
+    // first page, fresh workspace strip — and keep the cells.
+    if (pageNames.length > 0) {
+        resetView();
+    } else {
+        rebuild();
+    }
     visible = true;
     win.set_opacity(0); // fade in from transparent (fadeTo below) — no hard pop
     win.set_visible(true);
@@ -898,6 +908,12 @@ app.connect('activate', () => {
         }
     };
 
+    resetView = () => {
+        closeFolderView();
+        rebuildStrip();
+        if (pageNames.length) stack.set_visible_child_name(pageNames[0]);
+        syncDots();
+    };
     rebuild = () => {
         closeFolderView();
         rebuildStrip();
