@@ -52,7 +52,17 @@ As a real session, which installs to `~/.local/lib/workspace` and adds a session
 bash m0/session/install-systemd-session.sh
 ```
 
-Then log out and pick "Workspace (systemd)". Read `m0/session/RUNNING-AS-A-SESSION.md` first. It explains what the installer touches and how to get back out.
+Then log out and pick "Workspace (systemd)". Read `m0/RUNNING-AS-A-SESSION.md` first. It explains what the installer touches and how to get back out.
+
+From then on, one command builds and installs the checkout again:
+
+```bash
+workspace-update            # build (niced) → install → restart the bar/wallpaper/notifications that changed
+workspace-update --pull     # git pull --ff-only first
+workspace-update <checkout> # switch to installing a different checkout
+```
+
+It only asks for sudo when a root-owned file (the session entry, portal routing) actually differs. When the compositor binary changed it says so and leaves the logging-out to you.
 
 ## Working on it
 
