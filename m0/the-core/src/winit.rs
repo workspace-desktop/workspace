@@ -401,6 +401,7 @@ pub fn init_winit(
                         || state.overview_anim_active()
         || state.ws_slide_anim_active()
                         || state.session_anim_active()
+                        || state.hotplug_pulse_active()
                     {
                         state.queue_redraw();
                     }

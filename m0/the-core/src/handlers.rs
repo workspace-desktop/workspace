@@ -342,7 +342,57 @@ impl XdgShellHandler for TheCore {
         let _ = self.popups.track_popup(PopupKind::Xdg(surface));
     }
 
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        let Some(window) = self
+            .space
+            .elements()
+            .find(|w| {
+                w.toplevel()
+                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
+            })
+            .cloned()
+        else {
+            // Not in the Space: on an inactive workspace (stashed), or already
+            // minimised. A stashed window's request is honoured in place (review).
+            let stashed = self.workspaces.iter().find_map(|ws| {
+                ws.stashed
+                    .iter()
+                    .map(|(w, _)| w)
+                    .find(|w| {
+                        w.toplevel()
+                            .is_some_and(|t| t.wl_surface() == surface.wl_surface())
+                    })
+                    .cloned()
+            });
+            if let Some(w) = stashed {
+                self.minimize_stashed(&w);
+            }
+            return;
+        };
+        self.minimize_window(&window);
+    }
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        // A minimised window that closes must not stay restorable as a ghost —
+        // nor keep pinning the workspace it went fullscreen from (review): the
+        // origin cleanup below only looks in the Space and the stashes.
+        let dead_minimised: Vec<crate::layout::WinId> = self
+            .minimized
+            .iter()
+            .filter(|m| {
+                m.window
+                    .toplevel()
+                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
+            })
+            .filter_map(|m| crate::layout::window_state(&m.window).map(|s| s.id))
+            .collect();
+        for id in &dead_minimised {
+            self.fullscreen_origins.remove(id);
+        }
+        self.minimized.retain(|m| {
+            m.window
+                .toplevel()
+                .is_some_and(|t| t.wl_surface() != surface.wl_surface())
+        });
         // A window that dies while macOS-fullscreened must not leak its origin
         // record; its dedicated workspace collapses via the invariant.
         let dead = self
@@ -538,9 +588,19 @@ impl XdgShellHandler for TheCore {
             .user_data()
             .get::<FocusOnMap>()
             .is_some_and(|f| f.0.get());
+        // `layout.maximize`: in place, a workspace of its own, or automatic — own
+        // workspace exactly when the window is tiled with neighbours, where filling
+        // the screen in place would either un-tile everyone else or (as tiled.rs
+        // does) be undone by the next arrange, which is the "maximise does nothing"
+        // the user reported.
+        let mode = crate::state::layout_config().maximize;
         let own_workspace = !startup
-            && crate::state::layout_config().maximize_to_new_workspace
-            && self.screen_has_workspaces(&window);
+            && self.screen_has_workspaces(&window)
+            && match mode {
+                crate::state::MaximizeMode::OwnWorkspace => true,
+                crate::state::MaximizeMode::InPlace => false,
+                crate::state::MaximizeMode::Auto => self.tiled_with_neighbours(&window),
+            };
         if let (true, Some(home)) = (own_workspace, &home) {
             // Records the origin workspace and collapses the home on the way back.
             self.fullscreen_to_new_workspace(&window, home);

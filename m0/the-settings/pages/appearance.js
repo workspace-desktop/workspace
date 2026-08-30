@@ -75,6 +75,46 @@ function croppedTexture(path, w, h) {
 }
 
 /**
+ * The connectors we can set a wallpaper for, in layout order.
+ *
+ * From the Core's own Outputs1.GetState, the same ungated read the display page uses.
+ * Mirrors are dropped: setting a wallpaper on a mirror means setting it on the screen
+ * it mirrors, under a name that is not on anybody's desk.
+ */
+function listScreens() {
+    try {
+        const proxy = Gio.DBusProxy.new_for_bus_sync(
+            Gio.BusType.SESSION, Gio.DBusProxyFlags.NONE, null,
+            'org.theshell.Core', '/org/theshell/Outputs', 'org.theshell.Outputs1', null);
+        const state = JSON.parse(proxy.call_sync('GetState', null, Gio.DBusCallFlags.NONE, 3000, null)
+            .deep_unpack()[0]);
+        return (state.outputs || [])
+            .filter((o) => o && o.name && o.enabled !== false && !o.mirror_of)
+            .sort((a, b) => (a.x || 0) - (b.x || 0) || (a.y || 0) - (b.y || 0))
+            .map((o) => ({
+                name: o.name,
+                label: [o.make, o.model].filter(Boolean).join(' ').trim() || o.name,
+            }));
+    } catch (e) {
+        return [];   // no Core (nested test bus): the per-screen row simply does not appear
+    }
+}
+
+/** How many workspaces exist, so the picker offers the real ones. */
+function workspaceCount() {
+    try {
+        const r = Gio.DBus.session.call_sync(
+            'org.theshell.Core', '/org/theshell/Workspaces', 'org.freedesktop.DBus.Properties',
+            'Get', new GLib.Variant('(ss)', ['org.theshell.Workspaces1', 'WorkspaceCount']),
+            null, Gio.DBusCallFlags.NONE, 2000, null);
+        const n = r.deep_unpack()[0].deep_unpack();
+        return Number.isFinite(n) && n > 0 ? Math.min(n, 32) : 0;
+    } catch (e) {
+        return 0;
+    }
+}
+
+/**
  * The shape of the screen, as a width/height ratio.
  *
  * Wallpaper thumbnails and the preview are drawn at this ratio so they are small
@@ -501,14 +541,111 @@ function build(ctx) {
     let applyTarget = 0; // 0 = both, 1 = light, 2 = dark
     const targetR = comboRow('Set wallpaper for', 'Light and dark mode can have separate wallpapers',
         ['Both modes', 'Light mode only', 'Dark mode only'], 0, (idx) => { applyTarget = idx; });
+
+    // --- WHERE a picked wallpaper lands ------------------------------------------
+    //
+    // The daemon already resolves a (monitor, workspace) pair through four levels:
+    //   workspaces.<ws>.outputs.<connector> -> workspaces.<ws>.default
+    //   -> outputs.<connector>              -> default
+    // These two pickers choose which of the four a click writes to, so the UI offers
+    // exactly what the config has always supported and nothing it does not.
+    const screens = listScreens();
+    const wsCount = workspaceCount();
+    let pickScreen = 0;    // 0 = every screen
+    let pickWorkspace = 0; // 0 = every workspace
+
+    const screenR = screens.length > 1
+        ? comboRow('Screen', 'Which monitor this wallpaper is for',
+            ['All screens', ...screens.map((o) => o.label)], 0, (idx) => { pickScreen = idx; })
+        : null;
+    const workspaceR = wsCount > 1
+        ? comboRow('Workspace', 'Which workspace this wallpaper is for',
+            ['All workspaces', ...Array.from({ length: wsCount }, (_, i) => `Workspace ${i + 1}`)],
+            0, (idx) => { pickWorkspace = idx; })
+        : null;
+
+    /** Merge `patch` into the scope the pickers name, without disturbing the others. */
+    const patchScope = (patch) => {
+        const root = { ...wp() };
+        const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? { ...v } : {});
+        if (pickWorkspace === 0 && pickScreen === 0) {
+            Object.assign(root, patch);                      // the global default
+        } else if (pickWorkspace === 0) {
+            const outputs = obj(root.outputs);
+            outputs[screens[pickScreen - 1].name] = patch.default;
+            root.outputs = outputs;
+        } else {
+            const all = obj(root.workspaces);
+            const one = obj(all[String(pickWorkspace - 1)]);
+            if (pickScreen === 0) {
+                one.default = patch.default;
+            } else {
+                const outputs = obj(one.outputs);
+                outputs[screens[pickScreen - 1].name] = patch.default;
+                one.outputs = outputs;
+            }
+            all[String(pickWorkspace - 1)] = one;
+            root.workspaces = all;
+        }
+        // `source` is GLOBAL, so only a change to the global default may set it.
+        //
+        // Setting it from a scoped write turned the folder slideshow off everywhere to
+        // put one image on one screen — and clearing that override afterwards left
+        // folder mode off, because nothing turned it back on. A per-workspace entry
+        // already overrides folder mode on its own (see CONFIG.md), so it needs no help.
+        if (patch.source && pickWorkspace === 0 && pickScreen === 0) root.source = patch.source;
+        return patchWp(root);
+    };
+
+    /** What the chosen scope currently holds, so light/dark edits build on it. */
+    const scopeImage = () => {
+        const w = wp();
+        const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+        if (pickWorkspace === 0) {
+            return pickScreen === 0 ? w.default : obj(w.outputs)[screens[pickScreen - 1].name];
+        }
+        const one = obj(obj(w.workspaces)[String(pickWorkspace - 1)]);
+        return pickScreen === 0 ? one.default : obj(one.outputs)[screens[pickScreen - 1].name];
+    };
+
     const applyWall = (path) => {
-        const cur = wp().default;
+        const cur = scopeImage();
         const prev = typeof cur === 'object' && cur !== null ? cur
             : typeof cur === 'string' ? { light: cur, dark: cur } : {};
         const next = applyTarget === 0 ? { light: path, dark: path }
             : applyTarget === 1 ? { ...prev, light: path }
             : { ...prev, dark: path };
-        patchWp({ source: 'image', default: next });
+        // A per-MONITOR override does nothing while the folder slideshow is running:
+        // resolveSource is global, so folder mode draws from the folder on every screen
+        // and never consults `outputs`. Rather than silently do nothing — or silently
+        // switch the whole desktop to image mode to make it work — say so. (A
+        // per-WORKSPACE override is different: it wins over folder mode by design.)
+        // The same question the daemon asks, not just the explicit setting. `source`
+        // unset means "image if one is configured anywhere, otherwise the folder", so a
+        // fresh config with pictures in ~/Pictures/wallpaper IS running the slideshow
+        // while `source === 'folder'` is false. Checking only the explicit value let a
+        // per-monitor image through — and adding one flips the global resolver to image
+        // mode, stopping the slideshow on every screen and leaving the others on the
+        // solid fill. Mirrors resolveSource/anyConfiguredImage in the-wallpaper.
+        const resolvesToFolder = () => {
+            const w = wp();
+            if (w.source === 'folder') return true;
+            if (w.source === 'image') return false;
+            const themed = (v) => (typeof v === 'string' ? v : (v?.light || v?.dark || null));
+            if (themed(w.default)) return false;
+            const outs = w.outputs && typeof w.outputs === 'object' ? w.outputs : {};
+            return !Object.keys(outs).some((k) => themed(outs[k]));
+        };
+        const folderMode = resolvesToFolder();
+        if (folderMode && pickScreen !== 0 && pickWorkspace === 0) {
+            ctx.oops(
+                'Per-monitor wallpapers need image mode — the folder slideshow draws the '
+                + 'same folder on every screen. Switch the source to a single image first, '
+                + 'or set this for a workspace instead.');
+            return;
+        }
+        patchScope({ source: 'image', default: next });
+        refreshOverrides();
     };
     const THUMB_W = 148;
     const wallFlow = new Gtk.FlowBox({
@@ -576,9 +713,103 @@ function build(ctx) {
     // No inner ScrolledWindow: nested scrolling squeezed the browser into a
     // ~2-row sliver (live finding). The FlowBox takes its natural height and
     // the page's own scroll does the scrolling, GNOME-style.
-    const wg = group('Wallpapers on this system', [targetR]);
+    // --- what is currently overridden, and how to undo it ------------------------
+    //
+    // An override you cannot see is a trap: the wallpaper on one screen stops matching
+    // the others and nothing in the UI says why or offers to undo it. Every scope that
+    // holds an image is listed here with a way to clear it.
+    const overrideBox = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL, spacing: 4,
+        margin_start: 10, margin_end: 10, margin_bottom: 8,
+    });
+    const nameOfPath = (v) => {
+        const one = typeof v === 'string' ? v : (v?.dark || v?.light || null);
+        return one ? GLib.path_get_basename(one) : null;
+    };
+    const clearScope = (wsIdx, connector) => {
+        const root = { ...wp() };
+        const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? { ...v } : {});
+        if (wsIdx === null) {
+            const outputs = obj(root.outputs);
+            delete outputs[connector];
+            if (Object.keys(outputs).length) root.outputs = outputs;
+            else delete root.outputs;
+        } else {
+            const all = obj(root.workspaces);
+            const one = obj(all[String(wsIdx)]);
+            if (connector === null) {
+                delete one.default;
+            } else {
+                const outputs = obj(one.outputs);
+                delete outputs[connector];
+                if (Object.keys(outputs).length) one.outputs = outputs;
+                else delete one.outputs;
+            }
+            // An empty scope is removed rather than left as {}: it would resolve to
+            // nothing anyway, and a config full of empty objects is a config nobody
+            // wants to read.
+            if (Object.keys(one).length) all[String(wsIdx)] = one;
+            else delete all[String(wsIdx)];
+            if (Object.keys(all).length) root.workspaces = all;
+            else delete root.workspaces;
+        }
+        patchWp(root);
+        refreshOverrides();
+    };
+    function refreshOverrides() {
+        for (let c = overrideBox.get_first_child(); c; c = overrideBox.get_first_child()) {
+            overrideBox.remove(c);
+        }
+        const w = wp();
+        const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+        const labelFor = (conn) =>
+            screens.find((o) => o.name === conn)?.label || conn;
+        const entries = [];
+        for (const [conn, v] of Object.entries(obj(w.outputs))) {
+            const n = nameOfPath(v);
+            if (n) entries.push({ text: `${labelFor(conn)} — ${n}`, ws: null, conn });
+        }
+        for (const [ws, scope] of Object.entries(obj(w.workspaces))) {
+            const sc = obj(scope);
+            const n = nameOfPath(sc.default);
+            if (n) entries.push({ text: `Workspace ${Number(ws) + 1} — ${n}`, ws: Number(ws), conn: null });
+            for (const [conn, v] of Object.entries(obj(sc.outputs))) {
+                const m = nameOfPath(v);
+                if (m) {
+                    entries.push({
+                        text: `Workspace ${Number(ws) + 1} · ${labelFor(conn)} — ${m}`,
+                        ws: Number(ws),
+                        conn,
+                    });
+                }
+            }
+        }
+        if (!entries.length) {
+            overrideBox.set_visible(false);
+            return;
+        }
+        overrideBox.set_visible(true);
+        overrideBox.append(dim('Overrides — these screens and workspaces ignore the wallpaper above'));
+        for (const e of entries) {
+            const line = new Gtk.Box({ spacing: 8 });
+            const lbl = new Gtk.Label({ label: e.text, xalign: 0, hexpand: true, ellipsize: 3 });
+            const clear = new Gtk.Button({ label: 'Clear' });
+            clear.add_css_class('flat');
+            clear.connect('clicked', () => clearScope(e.ws, e.conn));
+            line.append(lbl);
+            line.append(clear);
+            overrideBox.append(line);
+        }
+    }
+
+    const scopeRows = [targetR];
+    if (screenR) scopeRows.push(screenR);
+    if (workspaceR) scopeRows.push(workspaceR);
+    const wg = group('Wallpapers on this system', scopeRows);
+    wg._card.append(overrideBox);
     wg._card.append(wallFlow);
     box.append(wg);
+    refreshOverrides();
 
     // --- Desktop icons ---
     // wallpaper.desktop = { icons, stacks }. Stacks depend on icons: the switch

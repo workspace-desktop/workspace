@@ -24,7 +24,12 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-const LEDGER_VERSION = 1;
+// v1 counted WALL-CLOCK time for soft strikes, so a machine busy with something
+// else (a release build on every core) struck whatever extension happened to be
+// running. v2 counts the callback's own CPU time. Loading a v1 ledger lifts every
+// quarantine that soft strikes alone had tripped — those verdicts were built on
+// the wrong ruler — and keeps the crash-attributed (hard) ones.
+const LEDGER_VERSION = 2;
 // Quarantine thresholds. Hard crashes are serious → 3 attributed crashes. Slow
 // callbacks are a nuisance → tolerate more before quarantine.
 const QUARANTINE_HARD = 3;
@@ -174,8 +179,35 @@ export class FaultLedger {
             const [ok, bytes] = GLib.file_get_contents(ledgerPath());
             if (ok) {
                 const parsed = JSON.parse(new TextDecoder().decode(bytes));
-                if (parsed && typeof parsed === 'object')
-                    this._data = { version: LEDGER_VERSION, ext: sanitizeExt(parsed.ext) };
+                if (parsed && typeof parsed === 'object') {
+                    const ext = sanitizeExt(parsed.ext);
+                    // No version, or one that is not a finite number, is v1 too (a
+                    // hand-edited or pre-version file): a ledger that cannot say it
+                    // is v2 keeps no v1 strikes (review).
+                    const version = Number(parsed.version);
+                    const fromV1 = !Number.isInteger(version) || version < 2;
+                    if (fromV1) {
+                        for (const uuid of Object.keys(ext)) {
+                            const r = ext[uuid];
+                            // Every v1 soft strike was measured with the wrong ruler, not
+                            // only the ones that tripped: eleven of them left behind would
+                            // make the first genuinely slow v2 callback a quarantine.
+                            const lifted = r.quarantined && r.hard < QUARANTINE_HARD;
+                            r.soft = 0;
+                            if (lifted) {
+                                // `last` stays: `_decay` needs it for any hard strikes
+                                // left to keep ageing (review).
+                                r.quarantined = false;
+                                log(`[bar/faults] lifting the quarantine of ${uuid}: it was `
+                                    + `tripped by slow-callback strikes counted on the wall `
+                                    + `clock (ledger v1), which blamed extensions for a busy `
+                                    + `machine (last reason: ${r.lastReason || 'none'})`);
+                            }
+                        }
+                    }
+                    this._data = { version: LEDGER_VERSION, ext };
+                    if (fromV1) this._save();
+                }
             }
         } catch (e) {
             // Corrupt/absent ledger → start clean. Never fatal.

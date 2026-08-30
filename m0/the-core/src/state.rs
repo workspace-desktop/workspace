@@ -307,6 +307,20 @@ pub struct TheCore {
     /// the *owning layer* changes, never re-grabbed out from under a focus the user
     /// moved elsewhere. See [`TheCore::refresh_layer_keyboard_focus`].
     pub focused_layer: Option<WlSurface>,
+    /// The screen of the user's LAST interaction: a pointer motion or press stamps
+    /// the screen under the cursor, a key press the screen of whatever holds the
+    /// keyboard. A BRAND-NEW window opens here (`new_window_layout_target`).
+    ///
+    /// Neither simpler rule survived contact with a real desk. The pointer alone
+    /// routed keyboard launches to whatever monitor the cursor was RESTING on
+    /// ("typed in the overview on the primary, the app opened tiled into the side
+    /// monitor's portrait area"). The focused window's screen alone routed every
+    /// launch to wherever an editor held the keyboard — clicking the launcher on
+    /// the main screen still opened on the side monitor, because the launcher had
+    /// closed and focus had returned to the editor by the time the app mapped
+    /// ("new windows now all open on the left screen"). The last thing the user
+    /// actually touched is the screen they mean.
+    pub attention_output: Option<String>,
     /// Keyboard focus to restore (the window that had it) once the last interactive
     /// layer surface goes away. See [`TheCore::refresh_layer_keyboard_focus`].
     pub focus_before_layer: Option<WlSurface>,
@@ -340,6 +354,20 @@ pub struct TheCore {
     /// Where a macOS-style fullscreened window returns to: window id → the
     /// ORIGIN workspace's stable id (indexes shift; identities don't).
     pub fullscreen_origins: std::collections::HashMap<crate::layout::WinId, u64>,
+    /// Windows the user minimised (see [`crate::layout::Minimized`]). The taskbar
+    /// lists them from the Windows1 snapshot with state `minimized`; `Activate`
+    /// or `SetState(id, "minimized", false)` puts one back.
+    pub minimized: Vec<crate::layout::Minimized>,
+    /// Sysnames of the libinput devices that are touchpads, so a scroll or button
+    /// event is charged to the right class's settings (mouse vs touchpad).
+    pub touchpad_ids: std::collections::HashSet<String>,
+    /// Extra-button presses an action consumed; the matching release is swallowed
+    /// too so no client ever sees a bare mouse-up.
+    pub swallowed_buttons: std::collections::HashSet<(String, u32)>,
+    /// Fractional v120 scroll left over after scaling, per (device, axis): the
+    /// wire carries whole units, and dropping the fraction on every event would
+    /// under-scroll a high-resolution wheel forever (review).
+    pub scroll_v120_carry: std::collections::HashMap<(String, u8), f64>,
     /// Re-entrancy guard for [`TheCore::ensure_workspace_invariant`].
     pub workspace_invariant_running: bool,
     /// The fixed set of workspaces. Each owns its placement [`Layout`] and, while
@@ -416,6 +444,10 @@ pub struct TheCore {
     /// Session-exit fade: set (to the start instant, as start_time elapsed) by
     /// `Core1.Quit`; the scene fades to black over ~320ms, THEN the loop stops.
     pub shutdown_fade_started: Option<std::time::Duration>,
+    /// A monitor was plugged in or unplugged: every screen's frame shrinks around
+    /// its centre, holds while the bars re-home, and grows back. `Some(t)` is when
+    /// it started (relative to `start_time`); see [`Self::hotplug_pulse_scale`].
+    pub hotplug_pulse_started: Option<std::time::Duration>,
     /// The full-desktop black rect the fade renders (resized to the outputs bbox).
     pub shutdown_fade_buffer: SolidColorBuffer,
     /// Virtual-GPU damage forcer: a fully TRANSPARENT full-screen solid whose
@@ -794,6 +826,7 @@ impl TheCore {
             screencopy_pending: Vec::new(),
             screencopy_drain_armed: false,
             focused_layer: None,
+            attention_output: None,
             focus_before_layer: None,
             on_demand_layer: None,
             focus_before_on_demand: None,
@@ -802,6 +835,10 @@ impl TheCore {
             active_workspace: 0,
             workspace_policy,
             fullscreen_origins: std::collections::HashMap::new(),
+            minimized: Vec::new(),
+            touchpad_ids: std::collections::HashSet::new(),
+            swallowed_buttons: std::collections::HashSet::new(),
+            scroll_v120_carry: std::collections::HashMap::new(),
             workspace_invariant_running: false,
             workspaces,
             win_ids: WinIdAllocator::default(),
@@ -821,6 +858,7 @@ impl TheCore {
             displays: crate::displays::DisplayState::new(),
             display_revert_timer: None,
             shutdown_fade_started: None,
+            hotplug_pulse_started: None,
             shutdown_fade_buffer: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 1.0]),
             damage_all_buffer: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 0.0]),
             boot_splash_dismissed: None,
@@ -966,6 +1004,9 @@ impl TheCore {
                         }
                         DbusCmd::FocusWindow(id) => data.state.focus_window_by_id(id),
                         DbusCmd::CloseWindow(id) => data.state.close_window_by_id(id),
+                        DbusCmd::SetWindowState { id, state, value } => {
+                            data.state.set_window_state_by_id(id, &state, value)
+                        }
                         DbusCmd::MoveWindow { id, ws } => {
                             data.state.move_window_by_id(id, ws as usize)
                         }
@@ -1839,6 +1880,55 @@ impl TheCore {
             .map(|o| o.name())
     }
 
+    /// Record where the user's attention is (see `attention_output`): the output
+    /// under `pos`, when there is one. A position in the dead zone between
+    /// monitors stamps nothing rather than guessing.
+    pub fn note_attention_at(&mut self, pos: Point<f64, Logical>) {
+        let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
+        let name = self
+            .space
+            .outputs()
+            .find(|o| {
+                !self.displays.mirrors.contains_key(&o.name())
+                    && self.space.output_geometry(o).is_some_and(|g| g.contains(p))
+            })
+            .map(|o| o.name());
+        if name.is_some() {
+            self.attention_output = name;
+        }
+    }
+
+    /// The keyboard half of [`Self::note_attention_at`]: the screen of whatever
+    /// holds the keyboard — a window's screen, or the output whose layer map holds
+    /// the focused layer surface (the launcher, a panel).
+    pub fn note_attention_keyboard(&mut self) {
+        let Some(focus) = self.seat.get_keyboard().and_then(|k| k.current_focus()) else {
+            return;
+        };
+        if let Some(window) = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| *t.wl_surface() == focus))
+            .cloned()
+        {
+            if let Some(name) = self.output_under_window(&window) {
+                self.attention_output = Some(name);
+            }
+            return;
+        }
+        let mut owner = None;
+        for output in self.space.outputs() {
+            let map = smithay::desktop::layer_map_for_output(output);
+            if map.layers().any(|l| *l.wl_surface() == focus) {
+                owner = Some(output.name());
+                break;
+            }
+        }
+        if owner.is_some() {
+            self.attention_output = owner;
+        }
+    }
+
     /// The screen a window fullscreens or maximises ONTO: the one under its centre
     /// (`output_name_for_window` — the ownership rule the layouts use, not "any
     /// screen its bbox overlaps": a client-side shadow reaching onto the next monitor
@@ -1914,9 +2004,36 @@ impl TheCore {
         // seen would keep a layout (and its per-window state) alive for the session.
         let live: std::collections::HashSet<String> =
             self.space.outputs().map(|o| o.name()).collect();
-        for ws in &mut self.workspaces {
-            ws.retain_outputs(&live);
+        // A window the dead screen's layout still tracks has already been moved onto
+        // a surviving screen (udev rehomes by geometry before the output goes). Hand
+        // it to THAT screen's layout while the old tree still knows it was tiled or
+        // floating: pruning first would leave it tracked by nothing, and a window no
+        // layout owns is exactly what ends up the wrong size in the wrong corner.
+        let idx = self.active_workspace;
+        let orphans: Vec<(Window, String)> = self
+            .space
+            .elements()
+            .filter_map(|w| {
+                let id = crate::layout::window_state(w).map(|s| s.id)?;
+                let tracked_by_dead = self.workspaces[idx]
+                    .layouts
+                    .iter()
+                    .any(|(name, l)| !live.contains(name) && l.tracks(id));
+                if !tracked_by_dead {
+                    return None;
+                }
+                Some((w.clone(), self.output_under_window(w)?))
+            })
+            .collect();
+        for (window, output) in orphans {
+            self.hand_window_to_output(&window, &output);
         }
+        // Prune the ACTIVE workspace only. An inactive workspace's windows are
+        // stashed, not mapped, so they cannot be handed over here; its dead layout
+        // stays until that workspace is activated, when the step above finds the
+        // windows still tracked by a layout no live output owns and adopts them
+        // (review). Bounded: a workspace is pruned the first time it is arranged.
+        self.workspaces[idx].retain_outputs(&live);
         // Before laying anything out: make sure each window belongs to the screen it
         // is on. Arranging first would just re-confirm a stray window's old tile.
         self.reconcile_window_outputs();
@@ -2279,16 +2396,21 @@ impl TheCore {
 
     /// The layout target for a BRAND-NEW window.
     ///
-    /// The focused window's screen wins; the pointer is the fallback. Routing purely by
-    /// pointer meant a keyboard-only launch — typing in the overview, a keybinding, a
-    /// D-Bus activation — put the window on whatever monitor the cursor happened to be
-    /// resting on, which on a desk with differently shaped screens also decides how it
-    /// is tiled. Observed: an app launched by typing on the primary opened tiled into
-    /// the side monitor's portrait area.
+    /// The screen of the user's LAST interaction wins (`attention_output` — see the
+    /// field for why neither the pointer alone nor the focused window's screen alone
+    /// was right); the focused window's screen and then the pointer are the fallbacks
+    /// for a session nothing has touched yet.
     ///
     /// Only NEW windows use this. An existing window being re-homed goes through
     /// [`Self::layout_target_at`], which keeps the location it already has.
     pub fn new_window_layout_target(&self) -> (String, LayoutArea) {
+        if let Some(name) = self.attention_output.clone() {
+            if self.space.outputs().any(|o| o.name() == name)
+                && !self.displays.mirrors.contains_key(&name)
+            {
+                return self.layout_target_named(name);
+            }
+        }
         if let Some(focused) = self
             .seat
             .get_keyboard()
@@ -3066,6 +3188,9 @@ impl TheCore {
     /// timer also stops it ~2× later, so a session with no repainting output
     /// still exits.
     pub fn start_shutdown_fade(&mut self) {
+        // A pulse mid-flight would scale the black fade too and leave the clear
+        // colour showing around it on the last frame (review).
+        self.hotplug_pulse_started = None;
         if self.shutdown_fade_started.is_some() {
             return;
         }
@@ -3256,7 +3381,7 @@ exit 0"#;
         // seat — re-reading the file here would report values that were never
         // applied (and do file I/O on a hot-plug path).
         let state =
-            crate::inputcfg::state_of_devices(&self.input_devices, self.input_cfg.keyboard);
+            crate::inputcfg::state_of_devices(&self.input_devices, &self.input_cfg);
         let json = serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string());
         self.shared.set_input_state_json(json);
     }
@@ -3266,6 +3391,12 @@ exit 0"#;
     pub fn input_device_added(&mut self, mut device: smithay::reexports::input::Device) {
         let cfg = self.input_cfg.clone();
         crate::inputcfg::apply_to_device(&mut device, &cfg);
+        let id = smithay::backend::input::Device::id(&device);
+        if crate::inputcfg::is_touchpad(&device) {
+            self.touchpad_ids.insert(id);
+        } else {
+            self.touchpad_ids.remove(&id);
+        }
         // Replug of a device we already track (libinput can re-add after a
         // suspend/VT cycle): replace rather than accumulate duplicates.
         if let Some(slot) = self.input_devices.iter_mut().find(|d| **d == device) {
@@ -3279,6 +3410,13 @@ exit 0"#;
     /// A libinput device went away: stop holding a reference to it.
     pub fn input_device_removed(&mut self, device: &smithay::reexports::input::Device) {
         self.input_devices.retain(|d| d != device);
+        self.touchpad_ids
+            .remove(&smithay::backend::input::Device::id(device));
+        // A release we were waiting to swallow will never come from a device that
+        // is gone; a stale entry would swallow a real click of that code later.
+        let gone = smithay::backend::input::Device::id(device);
+        self.swallowed_buttons.retain(|(dev, _)| *dev != gone);
+        self.scroll_v120_carry.retain(|(dev, _), _| *dev != gone);
         self.publish_input_state();
     }
 
@@ -3452,6 +3590,34 @@ exit 0"#;
 
     /// The current exit-fade alpha (0..1), or `None` when no fade is running.
     /// Reaching 1.0 finishes the shutdown (the last black frame is on screen).
+    /// Begin (or, mid-pulse, re-open) the hotplug pulse. A second change while one
+    /// is running — an unplug followed by the replug — lands at the start of the
+    /// hold rather than snapping back to full size and zooming out again.
+    pub fn start_hotplug_pulse(&mut self) {
+        // The same switch that quiets the drop pill and the bar's slides.
+        if self.reduced_animations {
+            return;
+        }
+        let now = self.start_time.elapsed();
+        self.hotplug_pulse_started = match self.hotplug_pulse_started {
+            Some(started) if pulse_scale_at(now.saturating_sub(started)).is_some() => {
+                Some(now.saturating_sub(hotplug_pulse::OUT))
+            }
+            _ => Some(now),
+        };
+        self.queue_redraw();
+    }
+    /// The scale every screen's frame is drawn at right now, `None` when no pulse
+    /// is running (the common case: no wrapper, no cost).
+    pub fn hotplug_pulse_scale(&self) -> Option<f64> {
+        let started = self.hotplug_pulse_started?;
+        pulse_scale_at(self.start_time.elapsed().saturating_sub(started))
+    }
+    /// True while the pulse still needs frames (drives the bounded keep-painting
+    /// burst, like the overview zoom and the shutdown fade).
+    pub fn hotplug_pulse_active(&self) -> bool {
+        self.hotplug_pulse_scale().is_some()
+    }
     pub fn shutdown_fade_alpha(&mut self) -> Option<f32> {
         let started = self.shutdown_fade_started?;
         let t = (self.start_time.elapsed().saturating_sub(started)).as_secs_f32()
@@ -3817,11 +3983,45 @@ pub struct LayoutCfg {
     /// `workspaces-only-on-primary` behaves. Off by default: it changes what a
     /// workspace switch does, which should be the user's explicit choice.
     pub workspaces_only_on_primary: bool,
-    /// `layout.maximizeToNewWorkspace` — the maximise button gives a window a
-    /// workspace of its own (created on the fly, collapsing when it unmaximises),
-    /// instead of just filling the current screen. Only on screens that HAVE
-    /// workspaces: with `workspaces_only_on_primary` that is the primary alone.
-    pub maximize_to_new_workspace: bool,
+    /// `layout.maximize` — what the maximise button does; see [`MaximizeMode`].
+    /// Only ever a workspace of its own on screens that HAVE workspaces: with
+    /// `workspaces_only_on_primary` that is the primary alone.
+    pub maximize: MaximizeMode,
+}
+
+/// What maximising a window does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaximizeMode {
+    /// Fill the screen's work area where the window is. In a tiled layout with
+    /// neighbours this is the tile it already has — the tiling wins.
+    InPlace,
+    /// A workspace of its own, created on the fly and collapsed when the window is
+    /// restored (`layout.maximizeToNewWorkspace: true` in older configs).
+    OwnWorkspace,
+    /// Own workspace when the window is TILED WITH NEIGHBOURS — where filling the
+    /// screen in place would mean un-tiling everyone else — and in place when it
+    /// floats or is alone. The default.
+    Auto,
+}
+
+impl MaximizeMode {
+    /// `layout.maximize` ("inPlace" / "ownWorkspace" / "auto"), falling back to the
+    /// older boolean `layout.maximizeToNewWorkspace`, then to `Auto`.
+    pub fn from_layout(l: &serde_json::Value) -> Self {
+        match l.get("maximize").and_then(|m| m.as_str()) {
+            Some("inPlace") | Some("in-place") | Some("inplace") => return Self::InPlace,
+            Some("ownWorkspace") | Some("own-workspace") | Some("workspace") => {
+                return Self::OwnWorkspace
+            }
+            Some("auto") => return Self::Auto,
+            _ => {}
+        }
+        match l.get("maximizeToNewWorkspace").and_then(|b| b.as_bool()) {
+            Some(true) => Self::OwnWorkspace,
+            Some(false) => Self::InPlace,
+            None => Self::Auto,
+        }
+    }
 }
 
 pub fn layout_config() -> LayoutCfg {
@@ -3851,17 +4051,14 @@ pub fn layout_config() -> LayoutCfg {
                 .get("workspacesOnlyOnPrimary")
                 .and_then(|b| b.as_bool())
                 .unwrap_or(false),
-            maximize_to_new_workspace: l
-                .get("maximizeToNewWorkspace")
-                .and_then(|b| b.as_bool())
-                .unwrap_or(false),
+            maximize: MaximizeMode::from_layout(l),
         })
     })()
     .unwrap_or(LayoutCfg {
         gap: 4,
         new_workspaces: crate::layout::LayoutKind::Mixed(crate::layout::tiled::TilingStrategy::Bsp),
         workspaces_only_on_primary: false,
-        maximize_to_new_workspace: false,
+        maximize: MaximizeMode::Auto,
     });
     *guard = Some((Instant::now(), cfg));
     cfg
@@ -4003,5 +4200,106 @@ fn fd_is_listening_unix_socket(fd: i32) -> bool {
             return false;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod maximize_mode_tests {
+    use super::MaximizeMode;
+    #[test]
+    fn maximize_mode_reads_the_new_key_then_the_old_bool_then_auto() {
+        let v = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        let m = |s: &str| MaximizeMode::from_layout(&v(s));
+        assert_eq!(m(r#"{"maximize":"inPlace"}"#), MaximizeMode::InPlace);
+        let own = MaximizeMode::OwnWorkspace;
+        assert_eq!(m(r#"{"maximize":"ownWorkspace"}"#), own);
+        assert_eq!(m(r#"{"maximize":"auto"}"#), MaximizeMode::Auto);
+        // the new key wins over the old bool
+        let both = r#"{"maximize":"inPlace","maximizeToNewWorkspace":true}"#;
+        assert_eq!(m(both), MaximizeMode::InPlace);
+        // the old bool still means what it meant
+        assert_eq!(m(r#"{"maximizeToNewWorkspace":true}"#), own);
+        let in_place = MaximizeMode::InPlace;
+        assert_eq!(m(r#"{"maximizeToNewWorkspace":false}"#), in_place);
+        // nothing said: auto; garbage: auto
+        assert_eq!(m(r#"{}"#), MaximizeMode::Auto);
+        assert_eq!(m(r#"{"maximize":"sideways"}"#), MaximizeMode::Auto);
+    }
+}
+
+/// The hotplug pulse: out, hold, in. The hold is long enough for the bar process
+/// to notice the new monitor set (a 250 ms debounce), rebuild its bars and slide
+/// them in (380 ms) — so the bars arrive while the screens are still small and
+/// the zoom back is the reveal.
+pub mod hotplug_pulse {
+    use std::time::Duration;
+    /// Shrinking: 1.0 → [`MIN_SCALE`].
+    pub const OUT: Duration = Duration::from_millis(220);
+    /// Held small while the bars re-home.
+    pub const HOLD: Duration = Duration::from_millis(700);
+    /// Growing back: [`MIN_SCALE`] → 1.0.
+    pub const IN: Duration = Duration::from_millis(260);
+    /// How small the screens get. Visibly a step back, not a flinch.
+    pub const MIN_SCALE: f64 = 0.86;
+}
+
+/// The frame scale `elapsed` into a pulse: `None` once it is over. Ease-in-out
+/// on both slopes so neither end snaps.
+pub fn pulse_scale_at(elapsed: std::time::Duration) -> Option<f64> {
+    use hotplug_pulse::{HOLD, IN, MIN_SCALE, OUT};
+    let ease = |t: f64| {
+        if t < 0.5 {
+            4.0 * t * t * t
+        } else {
+            1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+        }
+    };
+    let e = elapsed.as_secs_f64();
+    let (out, hold, inn) = (OUT.as_secs_f64(), HOLD.as_secs_f64(), IN.as_secs_f64());
+    if e < out {
+        Some(1.0 - (1.0 - MIN_SCALE) * ease(e / out))
+    } else if e < out + hold {
+        Some(MIN_SCALE)
+    } else if e < out + hold + inn {
+        Some(MIN_SCALE + (1.0 - MIN_SCALE) * ease((e - out - hold) / inn))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod hotplug_pulse_tests {
+    use super::hotplug_pulse::{HOLD, IN, MIN_SCALE, OUT};
+    use super::pulse_scale_at;
+    use std::time::Duration;
+
+    #[test]
+    fn the_pulse_goes_out_holds_and_comes_back() {
+        assert_eq!(pulse_scale_at(Duration::ZERO), Some(1.0));
+        let mid_out = pulse_scale_at(OUT / 2).unwrap();
+        assert!(mid_out < 1.0 && mid_out > MIN_SCALE, "{mid_out}");
+        assert_eq!(pulse_scale_at(OUT), Some(MIN_SCALE));
+        assert_eq!(pulse_scale_at(OUT + HOLD / 2), Some(MIN_SCALE));
+        let mid_in = pulse_scale_at(OUT + HOLD + IN / 2).unwrap();
+        assert!(mid_in > MIN_SCALE && mid_in < 1.0, "{mid_in}");
+        assert_eq!(pulse_scale_at(OUT + HOLD + IN), None, "over: no wrapper");
+    }
+
+    #[test]
+    fn the_out_slope_never_grows_and_never_snaps() {
+        let mut last = 1.0;
+        for ms in 0..=OUT.as_millis() as u64 {
+            let s = pulse_scale_at(Duration::from_millis(ms)).unwrap();
+            assert!(s <= last + 1e-9, "grew at {ms}ms");
+            assert!(last - s < 0.02, "snapped at {ms}ms: {last} -> {s}");
+            last = s;
+        }
+    }
+
+    #[test]
+    fn the_hold_outlasts_the_bars_rebuild_and_slide() {
+        // the-bar: 250 ms debounce after the monitor set changes, then a 380 ms
+        // slide-in. Those must land while the screens are still small.
+        assert!(HOLD >= Duration::from_millis(250 + 380));
     }
 }

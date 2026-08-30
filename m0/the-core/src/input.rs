@@ -67,12 +67,172 @@ impl TheCore {
         self.queue_redraw();
     }
 
+    /// The logical position a point of the DRAWN, pulse-scaled frame corresponds
+    /// to: the inverse of the scale around the centre of the screen the point is
+    /// on, clamped to that screen. Identity when no pulse is running.
+    fn unpulse(&self, pos: Point<f64, Logical>) -> Point<f64, Logical> {
+        let Some(s) = self.hotplug_pulse_scale() else {
+            return pos;
+        };
+        if s <= 0.0 || (s - 1.0).abs() < f64::EPSILON {
+            return pos;
+        }
+        let Some(geo) = self
+            .space
+            .outputs()
+            .filter_map(|o| self.space.output_geometry(o))
+            .find(|g| g.to_f64().contains(pos))
+        else {
+            return pos;
+        };
+        let g = geo.to_f64();
+        let cx = g.loc.x + g.size.w / 2.0;
+        let cy = g.loc.y + g.size.h / 2.0;
+        let x = (cx + (pos.x - cx) / s).clamp(g.loc.x, g.loc.x + g.size.w - 1.0);
+        let y = (cy + (pos.y - cy) / s).clamp(g.loc.y, g.loc.y + g.size.h - 1.0);
+        (x, y).into()
+    }
+    /// The scroll multiplier for the device class `device_id` (a libinput sysname)
+    /// belongs to: touchpads and mice have their own.
+    fn scroll_multiplier_for(&self, device_id: &str) -> f64 {
+        if self.touchpad_ids.contains(device_id) {
+            self.input_cfg.touchpad.scroll_multiplier()
+        } else {
+            self.input_cfg.mouse.scroll_multiplier()
+        }
+    }
+    /// A scaled v120 delta as the whole number the wire carries, keeping the
+    /// fraction for the next event on the same device and axis (0 = horizontal,
+    /// 1 = vertical). A high-resolution wheel scaled by 0.5 is a stream of 30s that
+    /// would otherwise all truncate to 0.
+    fn v120_whole(&mut self, device_id: &str, axis: u8, scaled: f64) -> i32 {
+        let carry = self
+            .scroll_v120_carry
+            .entry((device_id.to_string(), axis))
+            .or_insert(0.0);
+        let total = *carry + scaled;
+        let whole = total.trunc();
+        *carry = total - whole;
+        whole as i32
+    }
+    /// Handle an extra mouse button bound to an action. Returns true when the
+    /// event was consumed (the press ran the action; the release is swallowed so
+    /// the client never sees half a click). The main three buttons are never
+    /// consumed, whatever the config says.
+    fn consume_extra_button(
+        &mut self,
+        button: u32,
+        state: ButtonState,
+        device_id: &str,
+        pointer_grabbed: bool,
+    ) -> bool {
+        // A release whose press was consumed is swallowed whatever else is going
+        // on — the client must never see half a click.
+        if state == ButtonState::Released {
+            return self
+                .swallowed_buttons
+                .remove(&(device_id.to_string(), button));
+        }
+        if matches!(button, 0x110..=0x112) {
+            return false;
+        }
+        // Mid-drag (a move, a resize, a gutter or tile drag) the grab owns the
+        // pointer: switching workspace or minimising the window underneath it
+        // would leave the grab's release working on a layout that is gone
+        // (Greptile). The press goes to the grab like any other button.
+        if pointer_grabbed {
+            return false;
+        }
+        // A trusted modal owns every input event; a shell action running
+        // underneath it would be exactly the bypass the modal role exists to
+        // prevent (review). The press goes on to the modal like any other.
+        if self.modal.as_ref().is_some_and(|s| s.alive()) {
+            return false;
+        }
+        let cfg = if self.touchpad_ids.contains(device_id) {
+            &self.input_cfg.touchpad
+        } else {
+            &self.input_cfg.mouse
+        };
+        let Some(action) = cfg.button_action(button) else {
+            return false;
+        };
+        if action == crate::inputcfg::ButtonAction::Passthrough {
+            return false;
+        }
+        // Keyed by device too: two mice pressing the same code must each keep
+        // their own release to swallow (review).
+        self.swallowed_buttons
+            .insert((device_id.to_string(), button));
+        // A bound button IS the gesture; a Super held meanwhile must not fire the
+        // bare-Super overview on its release as well (CodeRabbit).
+        self.pending_super_overview = false;
+        self.run_button_action(action);
+        true
+    }
+    fn run_button_action(&mut self, action: crate::inputcfg::ButtonAction) {
+        use crate::inputcfg::ButtonAction as A;
+        use smithay::wayland::shell::xdg::XdgShellHandler;
+        match action {
+            A::Passthrough => {}
+            A::Overview => self.toggle_overview(),
+            A::Launcher => self.toggle_launcher(),
+            A::WorkspacePrev | A::WorkspaceNext => {
+                let step: i32 = if action == A::WorkspacePrev { -1 } else { 1 };
+                let last = self.workspaces.len() as i32 - 1;
+                if last >= 0 {
+                    let next = (self.active_workspace as i32 + step).clamp(0, last);
+                    if next as usize != self.active_workspace {
+                        self.activate_workspace(next as u32);
+                        self.queue_redraw();
+                    }
+                }
+            }
+            A::Minimize | A::Maximize | A::CloseWindow => {
+                let Some(window) = self.focused_window() else {
+                    return;
+                };
+                match action {
+                    A::Minimize => {
+                        self.minimize_window(&window);
+                    }
+                    A::Maximize => {
+                        if let Some(t) = window.toplevel().cloned() {
+                            if crate::layout::premaximize_geometry(&window).is_some() {
+                                self.unmaximize_request(t);
+                            } else {
+                                self.maximize_request(t);
+                            }
+                        }
+                    }
+                    A::CloseWindow => {
+                        if let Some(t) = window.toplevel() {
+                            t.send_close();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    /// The window that has keyboard focus, if it is a mapped toplevel.
+    fn focused_window(&self) -> Option<smithay::desktop::Window> {
+        let focus = self.seat.get_keyboard()?.current_focus()?;
+        self.space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| *t.wl_surface() == focus))
+            .cloned()
+    }
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         match event {
             InputEvent::Keyboard { event, .. } => {
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = Event::time_msec(&event);
                 let pressed = event.state() == KeyState::Pressed;
+                if pressed {
+                    // Attention follows typing: keys land where the keyboard is.
+                    self.note_attention_keyboard();
+                }
                 // Physical identity of THIS key event, for exact VT-chord
                 // release matching (device ids may be recycled, but not within
                 // the seconds a chord lives).
@@ -431,6 +591,7 @@ impl TheCore {
 
                 let pos = self.clamp_to_outputs(pointer.current_location() + event.delta());
                 self.check_hot_corner(pos);
+                self.note_attention_at(pos);
                 // The overview drag must follow RELATIVE motion too (libinput mice
                 // on the TTY backend) — it only tracked the absolute path before,
                 // so on real hardware the ghost froze and the slop never crossed.
@@ -472,7 +633,13 @@ impl TheCore {
 
                 let pos = self
                     .clamp_to_outputs(event.position_transformed(bbox.size) + bbox.loc.to_f64());
+                // While the hotplug pulse scales the frame, a finger or pen lands on
+                // the picture as drawn: map the contact point back through the
+                // inverse of the pulse around its screen's centre (review). Relative
+                // pointers need nothing — their cursor is scaled with the scene.
+                let pos = self.unpulse(pos);
                 self.check_hot_corner(pos);
+                self.note_attention_at(pos);
 
                 // An armed overview drag follows the cursor; past the slop threshold it
                 // becomes a real drag (the renderer draws the ghost + drop feedback).
@@ -516,9 +683,26 @@ impl TheCore {
                 let serial = SERIAL_COUNTER.next_serial();
                 let button = event.button_code();
                 let button_state = event.state();
+                if ButtonState::Pressed == button_state {
+                    // Attention follows clicks — including one that only closes a
+                    // popover or presses a launcher button on another screen.
+                    self.note_attention_at(pointer.current_location());
+                }
                 // BTN_LEFT / BTN_RIGHT from linux/input-event-codes.h.
                 const BTN_LEFT: u32 = 0x110;
                 const BTN_RIGHT: u32 = 0x111;
+
+                // An extra button bound to an action (input.mouse.buttons) is the
+                // shell's, press and release; anything else goes on to the client.
+                let grabbed = pointer.is_grabbed();
+                if self.consume_extra_button(
+                    button,
+                    button_state,
+                    &smithay::backend::input::Device::id(&event.device()),
+                    grabbed,
+                ) {
+                    return;
+                }
 
                 // Swallow the left-release that matches a press we consumed as a tab /
                 // detach-button click, so the client never sees a bare mouse-up.
@@ -1022,6 +1206,12 @@ impl TheCore {
             }
             InputEvent::PointerAxis { event, .. } => {
                 let source = event.source();
+                // A wheel notch (or a swipe) while Super is down makes it a chord —
+                // Super+scroll walks workspaces below — not a tap: releasing Super
+                // afterwards must not open the overview on top of the switch
+                // (report: "holding Super and scrolling, letting go opens the
+                // overview"). Same rule as pointer buttons and other keys.
+                self.pending_super_overview = false;
 
                 let horizontal_amount = event.amount(Axis::Horizontal).unwrap_or_else(|| {
                     event.amount_v120(Axis::Horizontal).unwrap_or(0.0) * 15.0 / 120.
@@ -1029,6 +1219,13 @@ impl TheCore {
                 let vertical_amount = event.amount(Axis::Vertical).unwrap_or_else(|| {
                     event.amount_v120(Axis::Vertical).unwrap_or(0.0) * 15.0 / 120.
                 });
+                // Scroll speed: libinput has no such knob, so the compositor scales the
+                // deltas — per class of device, because a wheel notch and a finger
+                // swipe want different distances (input.mouse/touchpad.scrollSpeed).
+                let dev_id = smithay::backend::input::Device::id(&event.device());
+                let scroll_mult = self.scroll_multiplier_for(&dev_id);
+                let horizontal_amount = horizontal_amount * scroll_mult;
+                let vertical_amount = vertical_amount * scroll_mult;
 
                 // GNOME: while the overview picker owns the screen, the wheel
                 // walks workspaces instead of scrolling any client. One step per
@@ -1103,20 +1300,24 @@ impl TheCore {
                 // session: sub-threshold residue must not combine with a LATER
                 // chord/overview gesture into a surprise switch (bot review).
                 self.overview_scroll_accum = 0.0;
-                let horizontal_amount_discrete = event.amount_v120(Axis::Horizontal);
-                let vertical_amount_discrete = event.amount_v120(Axis::Vertical);
+                let horizontal_amount_discrete =
+                    event.amount_v120(Axis::Horizontal).map(|v| v * scroll_mult);
+                let vertical_amount_discrete =
+                    event.amount_v120(Axis::Vertical).map(|v| v * scroll_mult);
 
                 let mut frame = AxisFrame::new(event.time_msec()).source(source);
                 if horizontal_amount != 0.0 {
                     frame = frame.value(Axis::Horizontal, horizontal_amount);
                     if let Some(discrete) = horizontal_amount_discrete {
-                        frame = frame.v120(Axis::Horizontal, discrete as i32);
+                        let whole = self.v120_whole(&dev_id, 0, discrete);
+                        frame = frame.v120(Axis::Horizontal, whole);
                     }
                 }
                 if vertical_amount != 0.0 {
                     frame = frame.value(Axis::Vertical, vertical_amount);
                     if let Some(discrete) = vertical_amount_discrete {
-                        frame = frame.v120(Axis::Vertical, discrete as i32);
+                        let whole = self.v120_whole(&dev_id, 1, discrete);
+                        frame = frame.v120(Axis::Vertical, whole);
                     }
                 }
 

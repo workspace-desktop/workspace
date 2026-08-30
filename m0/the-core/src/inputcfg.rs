@@ -53,6 +53,96 @@ pub struct DeviceCfg {
     pub two_finger_scroll: Option<bool>,
     /// Touchpad: ignore the pad briefly after a keystroke (palm rejection).
     pub disable_while_typing: Option<bool>,
+    /// How far one notch / one finger-length scrolls, as a multiplier on what the
+    /// device reports: 1.0 is the hardware's own distance, 0.25..4.0 is the range
+    /// the settings app offers. Applied by the compositor to every scroll event
+    /// from this class of device — libinput has no such knob, which is the whole
+    /// reason GNOME cannot offer one either. Absent = 1.0.
+    pub scroll_speed: Option<f64>,
+    /// What the extra buttons do: `"back"`, `"forward"`, `"side"`, `"extra"`,
+    /// `"task"` (linux/input-event-codes.h names for BTN_SIDE .. BTN_TASK) or a
+    /// bare decimal event code such as `"280"`, each mapped to an action name —
+    /// see [`ButtonAction`]. A button not in the map passes through to the
+    /// client as it always did.
+    #[serde(default)]
+    pub buttons: std::collections::BTreeMap<String, String>,
+}
+
+/// Where a scroll-speed multiplier is allowed to go. Below 0.25 a wheel notch
+/// rounds to nothing; above 4.0 a single notch flies past a page.
+pub const SCROLL_SPEED_RANGE: (f64, f64) = (0.25, 4.0);
+
+impl DeviceCfg {
+    /// The multiplier to apply to this class's scroll deltas (1.0 = as reported).
+    pub fn scroll_multiplier(&self) -> f64 {
+        self.scroll_speed
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(SCROLL_SPEED_RANGE.0, SCROLL_SPEED_RANGE.1))
+            .unwrap_or(1.0)
+    }
+    /// The action bound to `code` (a linux button code), if any. An unknown
+    /// action name is `None`, i.e. passthrough: a typo costs one binding.
+    pub fn button_action(&self, code: u32) -> Option<ButtonAction> {
+        let by_name = button_name(code).and_then(|n| self.buttons.get(n));
+        let by_code = self.buttons.get(&code.to_string());
+        by_name.or(by_code).and_then(|a| ButtonAction::parse(a))
+    }
+}
+
+/// What an extra mouse button can be told to do. `Passthrough` is the same as
+/// not naming the button at all: the client gets the click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonAction {
+    Passthrough,
+    Overview,
+    Launcher,
+    WorkspacePrev,
+    WorkspaceNext,
+    Minimize,
+    Maximize,
+    CloseWindow,
+}
+
+impl ButtonAction {
+    /// The names the config uses.
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name.trim() {
+            "none" | "passthrough" | "" => Self::Passthrough,
+            "overview" => Self::Overview,
+            "launcher" => Self::Launcher,
+            "workspace-prev" | "workspacePrev" => Self::WorkspacePrev,
+            "workspace-next" | "workspaceNext" => Self::WorkspaceNext,
+            "minimize" | "minimise" => Self::Minimize,
+            "maximize" | "maximise" => Self::Maximize,
+            "close" | "close-window" => Self::CloseWindow,
+            _ => return None,
+        })
+    }
+    /// Every name the settings app can offer, in display order.
+    pub const NAMES: &'static [&'static str] = &[
+        "none",
+        "overview",
+        "launcher",
+        "workspace-prev",
+        "workspace-next",
+        "minimize",
+        "maximize",
+        "close",
+    ];
+}
+
+/// The config name of an extra button (linux/input-event-codes.h). The plain
+/// left/right/middle buttons are deliberately absent: they are not extras, and
+/// rebinding them would take the pointer away from every client.
+pub fn button_name(code: u32) -> Option<&'static str> {
+    Some(match code {
+        0x113 => "side",    // BTN_SIDE
+        0x114 => "extra",   // BTN_EXTRA
+        0x115 => "forward", // BTN_FORWARD
+        0x116 => "back",    // BTN_BACK
+        0x117 => "task",    // BTN_TASK
+        _ => return None,
+    })
 }
 
 /// Key repeat. Unlike the pointer settings these have a real default, because
@@ -167,7 +257,7 @@ pub fn read_from(path: &str) -> Option<InputCfg> {
 /// treated as a mouse and get the wrong settings entirely. Gesture capability
 /// catches the rest: touchpads report it, mice don't. Requiring Pointer as well
 /// keeps touchscreens (Touch + Gesture, no Pointer) out.
-fn is_touchpad(device: &input::Device) -> bool {
+pub(crate) fn is_touchpad(device: &input::Device) -> bool {
     device.config_tap_finger_count() > 0
         || (device.has_capability(DeviceCapability::Pointer)
             && device.has_capability(DeviceCapability::Gesture))
@@ -268,6 +358,10 @@ pub struct DeviceState {
     pub tap_to_click: Option<bool>,
     pub two_finger_scroll: Option<bool>,
     pub disable_while_typing: Option<bool>,
+    /// From the config, not the hardware: libinput has no scroll-speed knob.
+    pub scroll_speed: f64,
+    /// From the config: the extra-button bindings in force for this class.
+    pub buttons: std::collections::BTreeMap<String, String>,
 }
 
 /// `Core1.GetInputState` payload.
@@ -305,12 +399,16 @@ fn state_of(device: &input::Device) -> DeviceState {
             .map(|m| m == ScrollMethod::TwoFinger),
         disable_while_typing: (touchpad && device.config_dwt_is_available())
             .then(|| device.config_dwt_enabled()),
+        // Filled in by `state_of_devices` from the config: not a device property.
+        scroll_speed: 1.0,
+        buttons: Default::default(),
     }
 }
 
 /// Summarize the connected devices: the FIRST device of each class stands for
 /// the class, matching the UI, which tunes classes rather than devices.
-pub fn state_of_devices(devices: &[input::Device], keyboard: KeyboardCfg) -> InputState {
+pub fn state_of_devices(devices: &[input::Device], cfg: &InputCfg) -> InputState {
+    let keyboard = cfg.keyboard;
     let mut state = InputState {
         repeat_delay: keyboard.repeat_delay,
         repeat_rate: keyboard.repeat_rate,
@@ -329,6 +427,12 @@ pub fn state_of_devices(devices: &[input::Device], keyboard: KeyboardCfg) -> Inp
             *slot = state_of(device);
         }
     }
+    // The compositor-side knobs are reported whether or not a device is present,
+    // so the settings app can show them for a class that is plugged in later.
+    state.mouse.scroll_speed = cfg.mouse.scroll_multiplier();
+    state.mouse.buttons = cfg.mouse.buttons.clone();
+    state.touchpad.scroll_speed = cfg.touchpad.scroll_multiplier();
+    state.touchpad.buttons = cfg.touchpad.buttons.clone();
     state
 }
 
@@ -451,6 +555,56 @@ mod tests {
     }
 
     #[test]
+    fn scroll_speed_is_a_clamped_multiplier_and_absent_means_as_reported() {
+        let mut d = DeviceCfg::default();
+        assert_eq!(d.scroll_multiplier(), 1.0);
+        d.scroll_speed = Some(2.0);
+        assert_eq!(d.scroll_multiplier(), 2.0);
+        d.scroll_speed = Some(0.0);
+        let floor = SCROLL_SPEED_RANGE.0;
+        assert_eq!(d.scroll_multiplier(), floor, "never rounds a notch away");
+        d.scroll_speed = Some(99.0);
+        assert_eq!(d.scroll_multiplier(), SCROLL_SPEED_RANGE.1);
+        d.scroll_speed = Some(f64::NAN);
+        assert_eq!(d.scroll_multiplier(), 1.0, "garbage is 'as reported'");
+    }
+
+    #[test]
+    fn extra_buttons_bind_by_name_or_decimal_code() {
+        let mut d = DeviceCfg::default();
+        d.buttons.insert("back".into(), "workspace-prev".into());
+        d.buttons.insert("0x115".into(), "overview".into()); // not decimal: ignored
+        d.buttons.insert("279".into(), "minimise".into()); // BTN_TASK by code
+        d.buttons.insert("side".into(), "fly".into()); // unknown action: passthrough
+        assert_eq!(d.button_action(0x116), Some(ButtonAction::WorkspacePrev));
+        assert_eq!(d.button_action(0x115), None);
+        assert_eq!(d.button_action(0x117), Some(ButtonAction::Minimize));
+        assert_eq!(d.button_action(0x113), None);
+        assert_eq!(button_name(0x110), None, "the main three have no name");
+        for n in ButtonAction::NAMES {
+            assert!(ButtonAction::parse(n).is_some(), "{n} must round-trip");
+        }
+    }
+
+    #[test]
+    fn the_input_section_accepts_the_new_keys() {
+        let dir = std::env::temp_dir().join(format!("theshell-inputcfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"input":{"mouse":{"scrollSpeed":1.5,"buttons":{"back":"overview"}}}}"#,
+        )
+        .unwrap();
+        let cfg = read_from(&path.to_string_lossy()).expect("readable");
+        assert_eq!(cfg.mouse.scroll_speed, Some(1.5));
+        let back = cfg.mouse.buttons.get("back").map(String::as_str);
+        assert_eq!(back, Some("overview"));
+        assert_eq!(cfg.touchpad.scroll_multiplier(), 1.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn state_serializes_as_the_settings_app_expects() {
         let state = InputState {
             mouse: DeviceState {
@@ -467,5 +621,7 @@ mod tests {
         assert!(json.contains(r#""naturalScroll":false"#), "{json}");
         assert!(json.contains(r#""repeatDelay":300"#), "{json}");
         assert!(json.contains(r#""present":false"#), "touchpad absent: {json}");
+        assert!(json.contains(r#""scrollSpeed":"#), "{json}");
+        assert!(json.contains(r#""buttons":{}"#), "{json}");
     }
 }
