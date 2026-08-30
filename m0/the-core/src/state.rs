@@ -3085,16 +3085,30 @@ impl TheCore {
             // (review). -prune stops at each matched unit so a unit's own
             // sub-cgroups (delegated trees) are never mistaken for units.
             const STOP_APPS: &str = r#"d=/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/app.slice
-units=$(find "$d" -mindepth 1 -type d \( -name '*.service' -o -name '*.scope' \) -prune -printf '%f\n' 2>/dev/null || true)
-[ -z "$units" ] || exec systemctl --user stop -- $units"#;
+[ -d "$d" ] || exit 3
+list() { find "$d" -mindepth 1 -type d \( -name '*.service' -o -name '*.scope' \) -prune -printf '%f\n' 2>/dev/null; }
+units=$(list); [ -z "$units" ] && exit 0
+timeout 8 systemctl --user stop -- $units
+rest=$(list); [ -z "$rest" ] && exit 0
+systemctl --user kill --signal=SIGKILL -- $rest 2>/dev/null || true
+exit 0"#;
+            // The script: stop every member; whatever survives the 8 s grace — a
+            // client ignoring SIGTERM, a launch that raced the snapshot — gets
+            // SIGKILL while the display still exists. SIGKILL never dumps core,
+            // which is the point: a hard kill under our control beats a segfault
+            // and a multi-GB coredump after logout (review). Exit 3 = no cgroup
+            // v2 dir where expected: logged, logout proceeds without teardown.
             std::thread::spawn(move || {
                 let status = std::process::Command::new("timeout")
-                    .args(["8", "sh", "-c", STOP_APPS])
+                    .args(["12", "sh", "-c", STOP_APPS])
                     .status();
                 match status {
-                    Ok(st) if st.success() => tracing::info!("logout: app.slice stopped cleanly"),
-                    Ok(st) => tracing::warn!(status = ?st, "logout: app.slice stop did not finish cleanly"),
-                    Err(e) => tracing::warn!(error = %e, "logout: could not run systemctl to stop app.slice"),
+                    Ok(st) if st.success() => tracing::info!("logout: app.slice members stopped"),
+                    Ok(st) if st.code() == Some(3) => {
+                        tracing::warn!("logout: no app.slice cgroup dir (cgroup v1/odd mount?); apps not torn down")
+                    }
+                    Ok(st) => tracing::warn!(status = ?st, "logout: app teardown did not finish cleanly"),
+                    Err(e) => tracing::warn!(error = %e, "logout: could not run the app teardown"),
                 }
                 done.store(true, std::sync::atomic::Ordering::Release);
             });
@@ -3325,7 +3339,8 @@ units=$(find "$d" -mindepth 1 -type d \( -name '*.service' -o -name '*.scope' \)
             .as_ref()
             .is_some_and(|done| !done.load(std::sync::atomic::Ordering::Acquire));
         let overdue = self.shutdown_fade_started.is_some_and(|since| {
-            self.start_time.elapsed().saturating_sub(since) > std::time::Duration::from_secs(12)
+            // Past the teardown thread's own 12 s outer bound, with a margin.
+            self.start_time.elapsed().saturating_sub(since) > std::time::Duration::from_secs(15)
         });
         if pending && !overdue {
             // ONE retry timer at a time: clients keep producing damage while they
