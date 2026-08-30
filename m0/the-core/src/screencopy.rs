@@ -119,10 +119,16 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameState> for TheCore {
     ) {
         use zwlr_screencopy_frame_v1::Request;
         match request {
-            // copy and copy_with_damage differ only in the (optional) damage event, which a
-            // full read-back capture doesn't track — treat both as a full copy.
-            Request::Copy { buffer } | Request::CopyWithDamage { buffer } => {
-                state.screencopy_enqueue(frame.clone(), buffer, *data);
+            // Both are a full copy here, but copy_with_damage OWES a damage event
+            // right before ready (the protocol is not optional about it) — an empty
+            // damage union reads as "nothing changed" and freezes the consumer's
+            // stream (review). We don't track per-frame damage, so the whole buffer
+            // is reported, conservatively; the flag travels with the frame.
+            Request::Copy { buffer } => {
+                state.screencopy_enqueue(frame.clone(), buffer, *data, false);
+            }
+            Request::CopyWithDamage { buffer } => {
+                state.screencopy_enqueue(frame.clone(), buffer, *data, true);
             }
             Request::Destroy => {}
             _ => {}
@@ -194,8 +200,15 @@ impl TheCore {
         frame: ZwlrScreencopyFrameV1,
         buffer: WlBuffer,
         data: FrameState,
+        with_damage: bool,
     ) {
-        self.screencopy_pending.push((frame, buffer, data));
+        if self.screencopy_pending.len() >= 64 {
+            // The queue is the flood surface the inline path did not have (review):
+            // a client spraying copies without waiting gets failures, not memory.
+            frame.failed();
+            return;
+        }
+        self.screencopy_pending.push((frame, buffer, data, with_damage));
         if self.screencopy_drain_armed {
             return;
         }
@@ -228,15 +241,15 @@ impl TheCore {
             Option<Rectangle<i32, Logical>>,
             bool,
         );
-        let mut groups: Vec<(Key, Vec<(ZwlrScreencopyFrameV1, WlBuffer)>)> = Vec::new();
-        for (frame, buffer, data) in pending {
+        let mut groups: Vec<(Key, Vec<(ZwlrScreencopyFrameV1, WlBuffer, bool)>)> = Vec::new();
+        for (frame, buffer, data, with_damage) in pending {
             if !smithay::reexports::wayland_server::Resource::is_alive(&frame) {
                 continue; // destroyed (or its client died) while queued
             }
             let key = (data.region, data.output_geo, data.overlay_cursor);
             match groups.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, v)) => v.push((frame, buffer)),
-                None => groups.push((key, vec![(frame, buffer)])),
+                Some((_, v)) => v.push((frame, buffer, with_damage)),
+                None => groups.push((key, vec![(frame, buffer, with_damage)])),
             }
         }
         for ((region, output_geo, overlay_cursor), waiters) in groups {
@@ -251,11 +264,11 @@ impl TheCore {
     fn screencopy_serve_group(
         &mut self,
         data: &FrameState,
-        waiters: Vec<(ZwlrScreencopyFrameV1, WlBuffer)>,
+        waiters: Vec<(ZwlrScreencopyFrameV1, WlBuffer, bool)>,
     ) {
         let Some(capture) = self.capture_hook.clone() else {
             tracing::warn!("screencopy: no capture backend (TTY backend?)");
-            for (frame, _) in waiters {
+            for (frame, _, _) in waiters {
                 frame.failed();
             }
             return;
@@ -269,14 +282,14 @@ impl TheCore {
             (None, r) => r, // output already gone; the hook will fail the frame
         };
         let Some((pixels, size)) = capture(self, global_region, data.overlay_cursor) else {
-            for (frame, _) in waiters {
+            for (frame, _, _) in waiters {
                 frame.failed();
             }
             return;
         };
         let (sw, sh) = (size.w as usize, size.h as usize);
-        for (frame, buffer) in waiters {
-            self.screencopy_blit_one(&frame, &buffer, &pixels, sw, sh);
+        for (frame, buffer, with_damage) in waiters {
+            self.screencopy_blit_one(&frame, &buffer, with_damage, &pixels, sw, sh);
         }
     }
 
@@ -284,10 +297,18 @@ impl TheCore {
         &mut self,
         frame: &ZwlrScreencopyFrameV1,
         buffer: &WlBuffer,
+        with_damage: bool,
         pixels: &[u8],
         sw: usize,
         sh: usize,
     ) {
+        if !smithay::reexports::wayland_server::Resource::is_alive(buffer) {
+            // The client destroyed the buffer while the frame was parked: the pool
+            // mapping is pinned only by our clone, and a ready() would lie about a
+            // frame nobody can see (review). The inline path could never hit this.
+            frame.failed();
+            return;
+        }
         let blit = shm::with_buffer_contents_mut(buffer, |ptr, len, data: BufferData| {
             if data.format != wl_shm::Format::Abgr8888 {
                 return Err("unexpected buffer format");
@@ -329,6 +350,13 @@ impl TheCore {
 
         match blit {
             Ok(Ok(())) => {
+                if with_damage
+                    && smithay::reexports::wayland_server::Resource::version(frame) >= 2
+                {
+                    // copy_with_damage owes this right before ready; whole-buffer,
+                    // conservatively (we do not track per-frame damage).
+                    frame.damage(0, 0, sw as u32, sh as u32);
+                }
                 // The blit above un-flipped the read-back, so the buffer really is
                 // top-down now and no y_invert is owed.
                 frame.flags(zwlr_screencopy_frame_v1::Flags::empty());

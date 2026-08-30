@@ -298,6 +298,7 @@ pub struct TheCore {
         smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
         smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
         crate::screencopy::FrameState,
+        bool, // copy_with_damage: a damage event is owed before ready
     )>,
     /// One screencopy drain timer at a time.
     pub screencopy_drain_armed: bool,
