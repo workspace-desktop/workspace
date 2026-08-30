@@ -1837,6 +1837,19 @@ impl TheCore {
             .cloned()
     }
 
+    /// The stash entry (window + parked location) holding `surface`, if any.
+    pub fn stashed_entry(
+        &self,
+        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    ) -> Option<(Window, Point<i32, Logical>)> {
+        self.workspaces.iter().find_map(|ws| {
+            ws.stashed
+                .iter()
+                .find(|(w, _)| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+                .cloned()
+        })
+    }
+
     /// The output under `pos` (global logical), else the layout output.
     /// The rotation the user sees on `output` — its transform, except under the
     /// nested backend, whose `Flipped180` is a scanout arrangement, not a rotation
@@ -1898,8 +1911,11 @@ impl TheCore {
         // maximise home — and sheds them; a window a tiled tree tracks keeps them,
         // even while its committed centre still lies on the screen it came from (a
         // hand-over in flight, `reconcile_exempt`), which a geometry sweep on that
-        // screen got wrong (review). The placement mark is repaired the same way;
-        // the shed is a no-op configure once clear.
+        // screen got wrong (review). The shed is a no-op configure once clear. The
+        // placement MARK is left alone: a tile parked in its maximise/fullscreen home
+        // (a floating layout) must come back as the tile it was, and the return leg
+        // rebuilds the origin's layout from that mark — stamping Floating here sent a
+        // Console back as a float nobody could tile (report).
         let idx = self.active_workspace;
         let floats: Vec<Window> = self
             .space
@@ -1916,7 +1932,6 @@ impl TheCore {
             .cloned()
             .collect();
         for window in &floats {
-            crate::layout::set_placement(window, crate::layout::Placement::Floating);
             crate::layout::shed_tiled_states(window);
         }
     }

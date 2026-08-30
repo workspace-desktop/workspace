@@ -386,6 +386,13 @@ impl XdgShellHandler for TheCore {
                 .or_else(|| self.space.outputs().next().cloned())
                 .and_then(|o| self.space.output_geometry(&o))
                 .map(|g| g.size);
+            // As for maximise: remember the parked geometry for the return leg.
+            if let Some((w, loc)) = self.stashed_entry(surface.wl_surface()) {
+                if crate::layout::prefullscreen_geometry(&w).is_none() {
+                    let rect = Rectangle::new(loc, w.geometry().size);
+                    crate::layout::set_prefullscreen_geometry(&w, Some(rect));
+                }
+            }
             surface.with_pending_state(|st| {
                 st.states.set(XdgState::Fullscreen);
                 if let Some(size) = size {
@@ -470,6 +477,14 @@ impl XdgShellHandler for TheCore {
                 Some(out) => self.work_area_for(&out.name()).rect.size,
                 None => self.non_exclusive_geometry().size,
             };
+            // Remember where it was parked, as the mapped branch does below: a genuine
+            // unmaximise later needs a size to give back (review).
+            if let Some((w, loc)) = self.stashed_entry(surface.wl_surface()) {
+                if crate::layout::premaximize_geometry(&w).is_none() {
+                    let rect = Rectangle::new(loc, w.geometry().size);
+                    crate::layout::set_premaximize_geometry(&w, Some(rect));
+                }
+            }
             surface.with_pending_state(|st| {
                 st.states.set(XdgState::Maximized);
                 st.size = Some(size);
@@ -495,7 +510,18 @@ impl XdgShellHandler for TheCore {
             .as_ref()
             .map(|o| o.name())
             .unwrap_or_else(|| self.output_name_for_window(&window));
-        let own_workspace = crate::state::layout_config().maximize_to_new_workspace
+        // A maximise request BEFORE the first buffer is the app restoring its
+        // remembered window state at startup (GNOME Console, every GTK app that saves
+        // it), not the user asking: it must not carry the window off to a workspace
+        // of its own (report: "Console opened on a second workspace I didn't want").
+        // Maximise in place — a tile with neighbours is un-maximised by the arrange
+        // that follows, a lone tile fills the work area either way.
+        let startup = window
+            .user_data()
+            .get::<FocusOnMap>()
+            .is_some_and(|f| f.0.get());
+        let own_workspace = !startup
+            && crate::state::layout_config().maximize_to_new_workspace
             && self.screen_has_workspaces(&window);
         if let (true, Some(home)) = (own_workspace, &home) {
             // Records the origin workspace and collapses the home on the way back.
@@ -559,9 +585,10 @@ impl XdgShellHandler for TheCore {
         }
         surface.with_pending_state(|st| {
             st.states.unset(XdgState::Maximized);
-            if let Some(prev) = prev {
-                st.size = Some(prev.size);
-            }
+            // The remembered size — or, with none recorded, 0×0: "choose your own
+            // size", the xdg meaning, right for a float; a tile is re-laid by the
+            // arrange that follows (review).
+            st.size = prev.map(|r| r.size);
         });
         surface.send_configure();
         if let Some(window) = window {
@@ -612,9 +639,7 @@ impl XdgShellHandler for TheCore {
         }
         surface.with_pending_state(|st| {
             st.states.unset(XdgState::Fullscreen);
-            if let Some(prev) = prev {
-                st.size = Some(prev.size);
-            }
+            st.size = prev.map(|r| r.size); // none recorded: the client chooses
         });
         surface.send_configure();
         if let Some(window) = window {
