@@ -67,6 +67,31 @@ impl TheCore {
         self.queue_redraw();
     }
 
+    /// The logical position a point of the DRAWN, pulse-scaled frame corresponds
+    /// to: the inverse of the scale around the centre of the screen the point is
+    /// on, clamped to that screen. Identity when no pulse is running.
+    fn unpulse(&self, pos: Point<f64, Logical>) -> Point<f64, Logical> {
+        let Some(s) = self.hotplug_pulse_scale() else {
+            return pos;
+        };
+        if s <= 0.0 || (s - 1.0).abs() < f64::EPSILON {
+            return pos;
+        }
+        let Some(geo) = self
+            .space
+            .outputs()
+            .filter_map(|o| self.space.output_geometry(o))
+            .find(|g| g.to_f64().contains(pos))
+        else {
+            return pos;
+        };
+        let g = geo.to_f64();
+        let cx = g.loc.x + g.size.w / 2.0;
+        let cy = g.loc.y + g.size.h / 2.0;
+        let x = (cx + (pos.x - cx) / s).clamp(g.loc.x, g.loc.x + g.size.w - 1.0);
+        let y = (cy + (pos.y - cy) / s).clamp(g.loc.y, g.loc.y + g.size.h - 1.0);
+        (x, y).into()
+    }
     /// The scroll multiplier for the device class `device_id` (a libinput sysname)
     /// belongs to: touchpads and mice have their own.
     fn scroll_multiplier_for(&self, device_id: &str) -> f64 {
@@ -608,6 +633,11 @@ impl TheCore {
 
                 let pos = self
                     .clamp_to_outputs(event.position_transformed(bbox.size) + bbox.loc.to_f64());
+                // While the hotplug pulse scales the frame, a finger or pen lands on
+                // the picture as drawn: map the contact point back through the
+                // inverse of the pulse around its screen's centre (review). Relative
+                // pointers need nothing — their cursor is scaled with the scene.
+                let pos = self.unpulse(pos);
                 self.check_hot_corner(pos);
                 self.note_attention_at(pos);
 

@@ -312,7 +312,7 @@ pub fn init_udev(
         deferred_device_open: None,
     });
     for (device_id, path) in initial.clone() {
-        device_added(&mut data.state, device_id, path, &primary_gpu_path);
+        device_added(&mut data.state, device_id, path, &primary_gpu_path, false);
     }
     // `device_added` bails out early on every step that can fail before a surface
     // exists — opening the node through libseat, DrmDevice, GBM, EGL, the renderer —
@@ -336,7 +336,7 @@ pub fn init_udev(
     handle
         .insert_source(udev_backend, move |event, _, data| match event {
             UdevEvent::Added { device_id, path } => {
-                device_added(&mut data.state, device_id, path, &hotplug_primary)
+                device_added(&mut data.state, device_id, path, &hotplug_primary, true)
             }
             UdevEvent::Changed { device_id } => device_changed(&mut data.state, device_id),
             UdevEvent::Removed { device_id } => device_removed(&mut data.state, device_id),
@@ -388,7 +388,16 @@ pub fn init_udev(
 
 /// Open one GPU, build its render stack, and create a scanout surface per connected
 /// output. Any failure logs and returns — a bad GPU/output must not kill the session.
-fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu: &Option<PathBuf>) {
+/// `hotplug`: true when udev reported the device while the session was already
+/// running (an eGPU, a USB dock); false for the boot enumeration and its deferred
+/// retries, which must not pulse however many GPUs they bring up (review).
+fn device_added(
+    state: &mut TheCore,
+    device_id: u64,
+    path: PathBuf,
+    primary_gpu: &Option<PathBuf>,
+    hotplug: bool,
+) {
     let node = match DrmNode::from_dev_id(device_id) {
         Ok(n) => n,
         Err(e) => {
@@ -531,6 +540,9 @@ fn device_added(state: &mut TheCore, device_id: u64, path: PathBuf, primary_gpu:
         },
     );
     refresh_phantom_map(state.udev.as_ref(), &mut state.displays);
+    if hotplug && count > 0 {
+        state.start_hotplug_pulse();
+    }
     tracing::info!(path = %path.display(), outputs = count, "udev: GPU opened + scanout ready");
 
     // A restored profile may reposition outputs that were built before this GPU
@@ -996,7 +1008,7 @@ fn arm_device_open_retry(
                     .and_then(|u| DrmNode::from_dev_id(device_id).ok().map(|n| u.backends.contains_key(&n)))
                     != Some(true)
                 {
-                    device_added(&mut data.state, device_id, path, &primary_gpu);
+                    device_added(&mut data.state, device_id, path, &primary_gpu, false);
                 }
             }
             arm_device_open_retry(
@@ -1747,9 +1759,13 @@ fn paint_surface(
     // coordinates; scale it uniformly to fit this CRTC and center it
     // (letterboxing the rest — the clear color shows through). An exact-fit
     // mirror (same resolution) skips the wrapper entirely.
+    // The hotplug pulse rides the same wrapper: the whole composed frame, scaled
+    // around its centre, the clear colour showing around it. Combined with the
+    // mirror fit when this CRTC mirrors another.
+    let pulse = state.hotplug_pulse_scale();
     let frame_elements: Vec<
         MirrorFrameElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>,
-    > = if mirror_src.is_some() {
+    > = if mirror_src.is_some() || pulse.is_some() {
         // PHYSICAL sizes on both sides: the composed source scene is in
         // source-physical pixels (logical × source scale) and this CRTC's frame
         // is dest-physical (logical × dest scale) — comparing logical sizes
@@ -1769,7 +1785,7 @@ fn paint_surface(
             (dst_size.w.max(1) as f64) * dst_scale,
             (dst_size.h.max(1) as f64) * dst_scale,
         );
-        let scale = (tw / sw).min(th / sh);
+        let scale = (tw / sw).min(th / sh) * pulse.unwrap_or(1.0);
         let off_x = ((tw - sw * scale) / 2.0).round() as i32;
         let off_y = ((th - sh * scale) / 2.0).round() as i32;
         if (scale - 1.0).abs() < f64::EPSILON && off_x == 0 && off_y == 0 {
@@ -1778,6 +1794,13 @@ fn paint_surface(
                 .map(MirrorFrameElements::Direct)
                 .collect()
         } else {
+            // The cursor scales WITH the scene, pulse and mirror alike. Hit testing
+            // stays in unscaled logical space, so what is under the physical pointer
+            // is the same surface the drawn cursor sits on when both are scaled
+            // together; an unscaled cursor would drift off it for the length of the
+            // pulse and a click would land beside what it showed (review). The cost
+            // is cosmetic: the cursor image shifts toward the centre by up to 14% of
+            // the screen for 1.2 s, and comes back.
             elements
                 .into_iter()
                 .map(|e| {
@@ -1822,7 +1845,10 @@ fn paint_surface(
             // Virtual GPUs: no plane offloads — vmwgfx's cursor/overlay planes
             // are unreliable (black-square cursor artifacts); GL-compose
             // everything into the primary framebuffer instead.
-            if state_virtual_gpu {
+            // ...and during the hotplug pulse: a scaled cursor element would ask
+            // the hardware cursor plane to scale, which many drivers refuse, and
+            // the fallback to GL every frame jitters (review). Compose it all.
+            if state_virtual_gpu || pulse.is_some() {
                 FrameFlags::empty()
             } else {
                 FrameFlags::DEFAULT
@@ -2057,6 +2083,7 @@ fn paint_surface(
         || state.overview_anim_active()
         || state.ws_slide_anim_active()
         || state.session_anim_active()
+        || state.hotplug_pulse_active()
     {
         state.queue_redraw();
     }
@@ -2257,13 +2284,16 @@ fn device_changed(state: &mut TheCore, device_id: u64) {
         };
         renderer
     };
-    reconcile_connectors(state, &mut renderer, node);
+    let topology_changed = reconcile_connectors(state, &mut renderer, node);
     if let Some(backend) = state
         .udev
         .as_mut()
         .and_then(|udev| udev.backends.get_mut(&node))
     {
         backend.renderer = Some(renderer);
+    }
+    if topology_changed {
+        state.start_hotplug_pulse();
     }
     // A re-matched profile may reposition/re-mode SURVIVING outputs too (the
     // second monitor of a saved pair coming back), and mirrors re-pin onto
@@ -2671,9 +2701,11 @@ pub(crate) fn verify_realized(state: &TheCore) -> Option<String> {
     }
 }
 
-fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: DrmNode) {
+/// Returns true when the SET of screens changed (a monitor came or went) — the
+/// caller starts the hotplug pulse once its borrows are released.
+fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: DrmNode) -> bool {
     let Some(udev) = state.udev.as_mut() else {
-        return;
+        return false;
     };
     let outputs_elsewhere: usize = udev
         .backends
@@ -2682,13 +2714,13 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
         .map(|(_, b)| b.surfaces.len())
         .sum();
     let Some(backend) = udev.backends.get_mut(&node) else {
-        return;
+        return false;
     };
     let res = match backend.drm.resource_handles() {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(error = %e, "udev: resource_handles failed during hotplug");
-            return;
+            return false;
         }
     };
 
@@ -2840,6 +2872,9 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
         })
         .map(|(crtc, _)| *crtc)
         .collect();
+    // A different monitor answering on a port it had before: rebuilt in place
+    // below, but for the person at the desk a monitor DID come and go (review).
+    let mut identity_swapped = false;
     let stale: Vec<crtc::Handle> = backend
         .surfaces
         .iter()
@@ -2858,6 +2893,7 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
                 .map(|m| &m.identity);
             if let (Some(live), Some(meta)) = (live_identity, meta_identity) {
                 if live != meta {
+                    identity_swapped = true;
                     return true;
                 }
             }
@@ -2900,6 +2936,9 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
     // are NOT in this set: they come right back at the same coordinates, so they're
     // valid rehome targets — excluding them could leave NO target on a two-output
     // disconnect+mode-change event.
+    // Did the SET of screens change (a monitor came or went), as opposed to one
+    // being rebuilt in place? Only a real change earns the pulse.
+    let mut topology_changed = identity_swapped;
     let dead_names: HashSet<String> = dead
         .iter()
         .filter(|crtc| !stale.contains(crtc))
@@ -2924,6 +2963,9 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
             // monitor would sit outside every remaining output, inaccessible. (A
             // mode-rebuild output comes right back at the same spot — its windows
             // stay put.)
+            if !is_mode_rebuild {
+                topology_changed = true;
+            }
             if !is_mode_rebuild && !is_mirror {
                 let dead_geo = state.space.output_geometry(&surface.output);
                 let target_geo = rehome_target(&state.space, &state.displays.mirrors, &dead_names);
@@ -2990,6 +3032,9 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
             identity,
             desired.as_ref(),
         ) {
+            if !stale_locations.contains_key(&conn_handle) {
+                topology_changed = true; // a monitor arrived, not a rebuild
+            }
             backend.surfaces.insert(crtc, surface);
         }
     }
@@ -3021,11 +3066,13 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
         }
     }
     refresh_phantom_map(state.udev.as_ref(), &mut state.displays);
+    topology_changed
 }
 
 /// Drop the render backend for a removed GPU and unregister its vblank source. Its
 /// outputs are unmapped from the Space as the `SurfaceData`s drop.
 fn device_removed(state: &mut TheCore, device_id: u64) {
+    let mut lost_screens = false;
     let node = match DrmNode::from_dev_id(device_id) {
         Ok(n) => n,
         Err(_) => return,
@@ -3052,6 +3099,7 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
         // Names of every output going away with this GPU, so the window-rehome
         // target below is never one of them.
         let dying: HashSet<String> = backend.surfaces.values().map(|s| s.output.name()).collect();
+        lost_screens = !dying.is_empty();
         for (_, surface) in backend.surfaces {
             // Same as the hotplug path: don't leak the armed watchdog timer.
             if let Some(token) = surface.watchdog {
@@ -3119,6 +3167,9 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     state.arrange_all();
     state.refresh_outputs_snapshot();
     state.queue_redraw();
+    if lost_screens {
+        state.start_hotplug_pulse();
+    }
 }
 
 /// Helper to unmap an output (kept separate so `device_removed`'s borrows stay simple).
