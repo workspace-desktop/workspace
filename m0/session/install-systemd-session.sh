@@ -84,12 +84,13 @@ mkdir -p "$APPS_DIR"
 # Desktop Entry Exec quoting: the path goes inside double quotes with \ and "
 # escaped, so a prefix containing spaces/reserved characters still launches.
 EXEC_Q=$(printf '%s' "$PREFIX/the-settings/run-settings.sh" | sed 's/\\/\\\\/g; s/"/\\"/g')
-sed "s|^Exec=.*|Exec=\"$EXEC_Q\"|" \
+# awk + ENVIRON, not a sed replacement: `&`, `|` and `\` in the prefix would be sed syntax (review).
+EXEC_LINE="Exec=\"$EXEC_Q\"" awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } { print }' \
     "$HERE/the-settings/org.theshell.Settings.desktop" > "$APPS_DIR/org.theshell.Settings.desktop"
 # The monitor (tools/workspace-monitor) as an app too: process/CPU/memory view of
 # the shell's own components, the session log, the compositor's live state.
 EXEC_M=$(printf '%s' "$PREFIX/tools/workspace-monitor/run-monitor.sh" | sed 's/\\/\\\\/g; s/"/\\"/g')
-sed "s|^Exec=.*|Exec=\"$EXEC_M\"|" \
+EXEC_LINE="Exec=\"$EXEC_M\"" awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } { print }' \
     "$HERE/tools/workspace-monitor/org.theshell.Monitor.desktop" > "$APPS_DIR/org.theshell.Monitor.desktop"
 update-desktop-database "$APPS_DIR" 2>/dev/null || true
 

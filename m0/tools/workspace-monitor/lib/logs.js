@@ -12,10 +12,33 @@ import Gio from 'gi://Gio';
 const ANSI = /\x1b\[[0-9;]*[A-Za-z]/g;
 const MAX_LINES = 6000; // on-screen bound; older lines fall off the top
 const TAIL_BYTES = 512 * 1024; // how much of an existing file to show at first
-const MAX_PENDING = 64 * 1024; // an unterminated line longer than this is shown as it is
+const MAX_PENDING = 64 * 1024; // an unterminated fragment longer than this becomes a line
+const MAX_LINE = 4096; // one shown line never holds more than this — the bound is BYTES, not just lines
 
+/**
+ * The systemd session appends to $XDG_STATE_HOME/workspace/session.log; a
+ * checkout-based session keeps its own state directory (review). Tail whichever
+ * `$XDG_STATE_HOME/<dir>/session.log` was written to last — the systemd one when
+ * none exists yet.
+ */
 export function logPath() {
-    return GLib.build_filenamev([GLib.get_user_state_dir(), 'workspace', 'session.log']);
+    const state = GLib.get_user_state_dir();
+    let best = GLib.build_filenamev([state, 'workspace', 'session.log']);
+    let bestMtime = -1;
+    try {
+        const en = Gio.File.new_for_path(state).enumerate_children('standard::name,standard::type', Gio.FileQueryInfoFlags.NONE, null);
+        let info;
+        while ((info = en.next_file(null)) !== null) {
+            if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
+            const p = GLib.build_filenamev([state, info.get_name(), 'session.log']);
+            try {
+                const t = Gio.File.new_for_path(p).query_info('time::modified', 0, null).get_modification_date_time()?.to_unix() ?? 0;
+                if (t > bestMtime) { bestMtime = t; best = p; }
+            } catch (e) { /* no log in that directory */ }
+        }
+        en.close(null);
+    } catch (e) { /* no state directory yet */ }
+    return best;
 }
 
 /** Classify one line for colouring and level filters. */
@@ -173,12 +196,14 @@ export const LogsView = GObject.registerClass(
             this.pending = parts.pop(); // an unterminated last line waits for its end
             if (skipPartialFirst) parts.shift();
             // A flood WITHOUT newlines must not grow the fragment forever: past the cap
-            // it is shown as a line of its own (review).
+            // it becomes a line of its own — and like every line it is then cut to
+            // MAX_LINE, so 6000 entries can never hold gigabytes (review).
             if (this.pending.length > MAX_PENDING) { parts.push(this.pending); this.pending = ''; }
             const added = [];
             for (const raw of parts) {
-                const line = raw.replace(ANSI, '');
+                let line = raw.replace(ANSI, '');
                 if (!line.trim()) continue;
+                if (line.length > MAX_LINE) line = `${line.slice(0, MAX_LINE)} … [+${line.length - MAX_LINE} chars]`;
                 added.push({ text: line, level: classifyLine(line) });
             }
             if (!added.length) return;
