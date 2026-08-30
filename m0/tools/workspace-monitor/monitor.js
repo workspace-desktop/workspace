@@ -178,7 +178,14 @@ class ProcessesPage {
 
     renderSelected() {
         const item = this.selection.get_selected_item();
-        if (!item) { return; }
+        if (!item) {
+            // The selected process exited (autoselect is off): its pid, title and
+            // last graphs must not stay up as if it were alive (review).
+            this.selTitle.set_label('Select a row for its own graphs');
+            this.selCpu.setSeries([]);
+            this.selMem.setSeries([]);
+            return;
+        }
         const s = this.sampler.seriesFor(item.pid);
         this.selTitle.set_label(`${item.name} (pid ${item.pid}) — CPU and RSS`);
         this.selCpu.setSeries([{ color: PALETTE.single, values: s.cpu }]);

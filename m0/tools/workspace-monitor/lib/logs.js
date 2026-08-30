@@ -105,10 +105,21 @@ export const LogsView = GObject.registerClass(
             this.readAppended(start > 0);
         }
 
+        /** The file shrank (truncated or replaced): forget everything shown, not just
+         *  the line array — a stale buffer under fresh lines is worse than empty (review). */
+        resetView() {
+            this.offset = 0;
+            this.lines = [];
+            this.pending = '';
+            this.skipped = 0;
+            this.buffer.set_text('', -1);
+            this.status.set_label(`log truncated · ${this.path}`);
+        }
+
         readAppended(skipPartialFirst = false) {
             let size = 0;
             try { size = this.file.query_info('standard::size', 0, null).get_size(); } catch (e) { return; }
-            if (size < this.offset) { this.offset = 0; this.lines = []; skipPartialFirst = false; } // truncated/rotated
+            if (size < this.offset) { this.resetView(); skipPartialFirst = false; } // truncated/rotated
             if (size === this.offset) return;
             // A flood (or a long pause) can leave hundreds of MB unread: never decode
             // more than the tail window at once — skip to it and drop the partial line

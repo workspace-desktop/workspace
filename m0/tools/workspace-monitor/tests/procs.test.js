@@ -19,6 +19,10 @@ check('a host GNOME Xwayland is not ours', classify(['/usr/bin/Xwayland', ':0'],
 check('a dev checkout path classifies too', classify(['gjs', '-m', '/home/x/Projects/Workspace/m0/the-shot/shot.js'], 'gjs')?.name === 'the-shot');
 check('an unrelated gjs is not ours', classify(['gjs', '-m', '/usr/share/gnome-shell/foo.js'], 'gjs') === null);
 check('a shell is not ours', classify(['/usr/bin/zsh', '-c', 'x'], 'zsh') === null);
+check('an editor opened on a payload file is not ours', classify(['/usr/bin/vim', '/home/user/.local/lib/workspace/the-bar/bar.js'], 'vim') === null);
+check('a build script mentioning the payload is not ours', classify(['/usr/bin/python3', '-c', 'open("/home/x/.local/lib/workspace/the-core")'], 'python3') === null);
+check('a payload script run by sh is a helper', classify(['/bin/sh', '/home/user/.local/lib/workspace/tools/workspace-monitor/run-monitor.sh'], 'sh')?.role === 'helper');
+check('a payload binary is a helper named by its directory', classify(['/home/user/.local/lib/workspace/tools/foo', '--x'], 'foo')?.name === 'tools');
 check('the-resolver is Rust', classify(['/usr/lib/workspace/the-resolver'], 'the-resolver')?.kind === 'rust');
 
 // /proc/<pid>/stat with a comm containing spaces and parens.

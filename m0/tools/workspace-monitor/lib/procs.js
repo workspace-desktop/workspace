@@ -14,6 +14,9 @@ import GLib from 'gi://GLib';
  *  100 on every architecture for two decades and it is part of the /proc ABI. */
 export const CLK_TCK = 100;
 
+/** Interpreters whose first non-flag argument is the thing actually being run. */
+const INTERPRETERS = new Set(['sh', 'bash', 'dash', 'zsh', 'fish', 'python3', 'python', 'node']);
+
 const NATIVE = new Map([
     ['the-core', { name: 'the-core', kind: 'rust', role: 'compositor' }],
     ['the-resolver', { name: 'the-resolver', kind: 'rust', role: 'DNS forwarder' }],
@@ -60,12 +63,15 @@ export function classify(argv, comm, ctx = {}) {
         }
         return null;
     }
-    // Anything else run from the payload (a tool, a helper script).
-    const fromPayload = argv.find((a) => a.includes('/lib/workspace/'));
-    if (fromPayload) {
-        const m = fromPayload.match(/\/lib\/workspace\/([^/]+)/);
-        return { name: m ? m[1] : base, kind: 'other', role: 'helper' };
-    }
+    // Anything else run from the payload (a tool, a helper script). Only what was
+    // LAUNCHED counts — the executable, or the script an interpreter was handed —
+    // never an arbitrary argument: an editor opened on a payload file, or a build
+    // script that mentions one, is not the shell (review).
+    const launched = INTERPRETERS.has(base) ? (argv.slice(1).find((a) => !a.startsWith('-')) ?? '') : exe;
+    // Anchored: an absolute path, not inline code (`python3 -c '…/lib/workspace/…'`)
+    // whose first non-flag argument merely quotes the directory.
+    const m = launched.match(/^\/[^\s"']*\/lib\/workspace\/([^/]+)/);
+    if (m) return { name: m[1], kind: 'other', role: 'helper' };
     return null;
 }
 
