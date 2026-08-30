@@ -286,6 +286,10 @@ pub struct TheCore {
     /// arrange in the window (a work-area change, an output update) bounced it just
     /// the same (review).
     pub reconcile_exempt: Option<(crate::layout::WinId, smithay::utils::Size<i32, Logical>)>,
+    /// The logout app teardown's completion flag (see `start_shutdown_fade`): the
+    /// thread stopping `app.slice` sets it, and `finish_shutdown` holds the exit on
+    /// it. `None` until a quit begins.
+    pub apps_teardown: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The keyboard-interactive layer surface we currently treat as the keyboard-focus
     /// owner (e.g. the launcher), if any. Tracked so focus is only (re)assigned when
     /// the *owning layer* changes, never re-grabbed out from under a focus the user
@@ -773,6 +777,7 @@ impl TheCore {
             dead_layer_surfaces: std::collections::HashSet::new(),
             nested_output_flip: false,
             reconcile_exempt: None,
+            apps_teardown: None,
             focused_layer: None,
             focus_before_layer: None,
             on_demand_layer: None,
@@ -3041,6 +3046,28 @@ impl TheCore {
             return;
         }
         self.shutdown_fade_started = Some(self.start_time.elapsed());
+        // The apps go FIRST, while the display they are connected to still exists:
+        // `systemctl --user stop app.slice` SIGTERMs every client (and the shell's
+        // own components) so they exit cleanly under the fade. Left running, they
+        // crashed on the dead socket after logout, and systemd-coredump chewed
+        // their multi-GB cores right as the NEXT session logged in (report:
+        // "visuals hung a couple of seconds after startup"). Off-thread — the
+        // compositor keeps compositing meanwhile — and time-bounded twice over:
+        // `timeout 8` on the stop, and finish_shutdown's own deadline. The flag is
+        // set on EVERY path out of the thread, so the exit is never held forever.
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.apps_teardown = Some(done.clone());
+        std::thread::spawn(move || {
+            let status = std::process::Command::new("timeout")
+                .args(["8", "systemctl", "--user", "stop", "app.slice"])
+                .status();
+            match status {
+                Ok(st) if st.success() => tracing::info!("logout: app.slice stopped cleanly"),
+                Ok(st) => tracing::warn!(status = ?st, "logout: app.slice stop did not finish cleanly"),
+                Err(e) => tracing::warn!(error = %e, "logout: could not run systemctl to stop app.slice"),
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+        });
         let timer = smithay::reexports::calloop::timer::Timer::from_duration(
             self.shutdown_fade() * 2,
         );
@@ -3253,10 +3280,40 @@ impl TheCore {
     }
 
     pub(crate) fn finish_shutdown(&mut self) {
-        if !self.shutdown_requested {
-            self.shutdown_requested = true;
-            self.loop_signal.stop();
+        if self.shutdown_requested {
+            return;
         }
+        // The last black frame may already be on screen, but the apps are still
+        // being told to leave (start_shutdown_fade). Hold the exit until the
+        // teardown thread reports — it always does; its stop is time-bounded —
+        // re-checking on a short timer, since no more frames are coming to
+        // re-enter here from the render path. The hard deadline caps everything:
+        // logout is delayed by seconds at most, never hung.
+        let pending = self
+            .apps_teardown
+            .as_ref()
+            .is_some_and(|done| !done.load(std::sync::atomic::Ordering::Acquire));
+        let overdue = self.shutdown_fade_started.is_some_and(|since| {
+            self.start_time.elapsed().saturating_sub(since) > std::time::Duration::from_secs(12)
+        });
+        if pending && !overdue {
+            let timer = smithay::reexports::calloop::timer::Timer::from_duration(
+                std::time::Duration::from_millis(200),
+            );
+            if self
+                .loop_handle
+                .insert_source(timer, |_, _, data| {
+                    data.state.finish_shutdown();
+                    smithay::reexports::calloop::timer::TimeoutAction::Drop
+                })
+                .is_ok()
+            {
+                return; // re-checked in 200ms; the loop keeps running meanwhile
+            }
+            // No timer to wait on — exit now rather than risk hanging the logout.
+        }
+        self.shutdown_requested = true;
+        self.loop_signal.stop();
     }
 
     /// Give up: end the event loop with a failure `run()` reports as an `Err`. Use only
