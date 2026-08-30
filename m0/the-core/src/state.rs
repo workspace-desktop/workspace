@@ -3071,6 +3071,19 @@ impl TheCore {
         {
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             self.apps_teardown = Some(done.clone());
+            // The resident launch surfaces die NOW, not in Drop: the pre-warmed
+            // launcher, grid and shot are our own children (session.slice), so the
+            // app teardown does not touch them, and a queued Enter or click could
+            // mint a fresh app scope after the final enumeration (review). No
+            // launch surface, no late launches; Drop reaps the zombies.
+            for child in self
+                .launcher_children
+                .iter_mut()
+                .chain(self.grid_children.iter_mut())
+                .chain(self.shot_children.iter_mut())
+            {
+                let _ = child.kill();
+            }
             // The slice's active MEMBERS — its .service and .scope units — never the
             // slice itself: `dbus.socket` and `pipewire.socket` default into
             // app.slice too, and stopping the slice pulls the session BUS and audio
@@ -3087,12 +3100,10 @@ impl TheCore {
             const STOP_APPS: &str = r#"d=/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/app.slice
 [ -d "$d" ] || exit 3
 list() { find "$d" -mindepth 1 -type d \( -name '*.service' -o -name '*.scope' \) -prune -printf '%f\n' 2>/dev/null | grep -E '\.scope$|^app-.*\.service$|^dbus-:.*\.service$|^workspace-(bar|wallpaper|notifications)\.service$|^xdg-desktop-portal.*\.service$' || true; }
-i=0
-while [ $i -lt 3 ]; do
-  units=$(list); [ -z "$units" ] && exit 0
-  timeout 8 systemctl --user stop -- $units
-  i=$((i+1))
-done
+units=$(list); [ -z "$units" ] && exit 0
+timeout 8 systemctl --user stop -- $units
+units=$(list); [ -z "$units" ] && exit 0
+timeout 2 systemctl --user stop -- $units
 rest=$(list); [ -z "$rest" ] && exit 0
 systemctl --user stop --no-block -- $rest 2>/dev/null || true
 systemctl --user kill --signal=SIGKILL -- $rest 2>/dev/null || true
@@ -3104,8 +3115,10 @@ exit 0"#;
             // original multi-GB coredump source) and static DBus-activated apps
             // like Ghostty's — dbus-:*.service units, the shell's own three
             // components, and the portal frontend/backends (display clients). The
-            // stop loop re-enumerates up to three times so activations racing the
-            // snapshot are caught. NAMED user services are spared: this user lingers,
+            // stop runs twice — 8 s then 2 s, so with the fallback it always fits
+            // inside the outer 12 s: three 8 s passes let a single hung client eat
+            // the whole budget and the SIGKILL fallback never ran (review). The
+            // second pass catches activations that raced the first snapshot. NAMED user services are spared: this user lingers,
             // and a lingering daemon is supposed to outlive logout — stopping it
             // here would be a permanent stop, the opposite of what linger asks
             // (review). The script: stop the selection; whatever survives the 8 s
