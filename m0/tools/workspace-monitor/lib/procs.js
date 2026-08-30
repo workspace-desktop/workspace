@@ -1,0 +1,256 @@
+// workspace-monitor/lib/procs — which processes ARE the shell, what language they
+// are, and what they cost. Pure /proc reading, no GTK: tests/procs.test.js drives
+// the parsing with captured fixtures.
+//
+// A shell process is one whose command line runs out of the install payload
+// (`…/lib/workspace/<component>/…`) or one of the known native helpers. Language
+// follows from that: `the-core` and `the-resolver` are Rust binaries, everything
+// launched through `gjs -m` is JavaScript, xwayland-satellite/Xwayland are the X11
+// bridge. btop shows a wall of `gjs` — the whole point here is the component name.
+
+import GLib from 'gi://GLib';
+
+/** Linux USER_HZ. /proc/<pid>/stat times are in these ticks; the kernel has reported
+ *  100 on every architecture for two decades and it is part of the /proc ABI. */
+export const CLK_TCK = 100;
+
+const NATIVE = new Map([
+    ['the-core', { name: 'the-core', kind: 'rust', role: 'compositor' }],
+    ['the-resolver', { name: 'the-resolver', kind: 'rust', role: 'DNS forwarder' }],
+    ['xwayland-satellite', { name: 'xwayland-satellite', kind: 'x11', role: 'X11 bridge' }],
+    ['Xwayland', { name: 'Xwayland', kind: 'x11', role: 'X server' }],
+]);
+
+/**
+ * Classify a process from its argv and comm. Returns null when it is not part of
+ * the shell.
+ * @param {string[]} argv  command line, NUL-split
+ * @param {string} comm    /proc/<pid>/comm (15 chars max, kernel-truncated)
+ * @returns {{name: string, kind: 'rust'|'js'|'x11', role: string}|null}
+ */
+export function classify(argv, comm) {
+    const exe = argv[0] ?? '';
+    const base = exe.split('/').pop() ?? '';
+    if (NATIVE.has(base)) return NATIVE.get(base);
+    // comm is truncated to 15 bytes: 'xwayland-satell' — match by prefix.
+    for (const [key, info] of NATIVE) {
+        if (key.startsWith(comm) && comm.length >= 12) return info;
+    }
+    // gjs -m /…/lib/workspace/<component>/<script>.js [args]
+    if (base === 'gjs' || base.startsWith('gjs-')) {
+        const script = argv.find((a) => a.endsWith('.js')) ?? '';
+        const m = script.match(/\/lib\/workspace\/([^/]+)\/[^/]+\.js$/)
+            ?? script.match(/\/m0\/([^/]+)\/[^/]+\.js$/); // a dev checkout
+        if (m) {
+            const hidden = argv.includes('--start-hidden');
+            return { name: m[1], kind: 'js', role: hidden ? 'pre-warmed' : 'component' };
+        }
+        return null;
+    }
+    // Anything else run from the payload (a tool, a helper script).
+    const fromPayload = argv.find((a) => a.includes('/lib/workspace/'));
+    if (fromPayload) {
+        const m = fromPayload.match(/\/lib\/workspace\/([^/]+)/);
+        return { name: m ? m[1] : base, kind: 'other', role: 'helper' };
+    }
+    return null;
+}
+
+/**
+ * Parse /proc/<pid>/stat. The comm field may contain spaces and parentheses, so the
+ * line is split at the LAST ')' — everything after it is the fixed field list.
+ * @returns {{state: string, ppid: number, utime: number, stime: number, threads: number, starttime: number}|null}
+ */
+export function parseStat(text) {
+    const close = text.lastIndexOf(')');
+    if (close < 0) return null;
+    const rest = text.slice(close + 1).trim().split(/\s+/);
+    // rest[0] = state (field 3), [1] = ppid (4), [11] = utime (14), [12] = stime (15),
+    // [17] = num_threads (20), [19] = starttime (22).
+    if (rest.length < 20) return null;
+    return {
+        state: rest[0],
+        ppid: Number(rest[1]),
+        utime: Number(rest[11]),
+        stime: Number(rest[12]),
+        threads: Number(rest[17]),
+        starttime: Number(rest[19]),
+    };
+}
+
+/** VmRSS in kB from /proc/<pid>/status text, or 0. */
+export function parseRssKb(statusText) {
+    const m = statusText.match(/^VmRSS:\s+(\d+)\s+kB/m);
+    return m ? Number(m[1]) : 0;
+}
+
+/** Pss in kB from /proc/<pid>/smaps_rollup text, or null when unavailable. */
+export function parsePssKb(rollupText) {
+    const m = rollupText.match(/^Pss:\s+(\d+)\s+kB/m);
+    return m ? Number(m[1]) : null;
+}
+
+/** The systemd unit a cgroup line places the process in, e.g. `workspace-bar.service`. */
+export function parseUnit(cgroupText) {
+    const line = cgroupText.split('\n').find((l) => l.startsWith('0::')) ?? '';
+    const last = line.split('/').pop() ?? '';
+    return last || '?';
+}
+
+function readText(path) {
+    try {
+        const [ok, bytes] = GLib.file_get_contents(path);
+        return ok ? new TextDecoder().decode(bytes) : null;
+    } catch (e) {
+        return null; // the process went away between listing and reading
+    }
+}
+
+/** Enumerate shell processes right now: [{pid, ...classify, comm, argv}]. */
+export function scanShellProcesses() {
+    const out = [];
+    let dir;
+    try {
+        dir = GLib.Dir.open('/proc', 0);
+    } catch (e) {
+        return out;
+    }
+    let name;
+    while ((name = dir.read_name()) !== null) {
+        if (!/^\d+$/.test(name)) continue;
+        const pid = Number(name);
+        const raw = readText(`/proc/${pid}/cmdline`);
+        if (!raw) continue; // kernel thread or gone
+        const argv = raw.split('\0').filter((a, i, arr) => !(i === arr.length - 1 && a === ''));
+        const comm = (readText(`/proc/${pid}/comm`) ?? '').trim();
+        const info = classify(argv, comm);
+        if (!info) continue;
+        out.push({ pid, comm, argv, ...info });
+    }
+    dir.close();
+    return out;
+}
+
+/**
+ * Whether the executable on disk has been replaced since the process started —
+ * the installed shell was updated and this process still runs the old copy
+ * (the kernel appends " (deleted)" to the exe link). For gjs the interpreter is
+ * not what changes; the script is — compare its mtime with the process start.
+ */
+export function binaryStale(pid, argv, bootSecs) {
+    try {
+        const link = GLib.file_read_link(`/proc/${pid}/exe`);
+        if (link.endsWith(' (deleted)')) return true;
+    } catch (e) { /* no permission or gone */ }
+    const script = argv.find((a) => a.endsWith('.js'));
+    if (script && bootSecs !== null) {
+        try {
+            const st = readText(`/proc/${pid}/stat`);
+            const parsed = st ? parseStat(st) : null;
+            const f = imports.gi.Gio.File.new_for_path(script);
+            const mtime = f.query_info('time::modified', 0, null).get_modification_date_time()?.to_unix() ?? 0;
+            if (parsed && mtime > 0) {
+                const started = bootSecs + parsed.starttime / CLK_TCK;
+                return mtime > started;
+            }
+        } catch (e) { /* fall through */ }
+    }
+    return false;
+}
+
+/** Seconds since the epoch at boot (from /proc/stat `btime`), or null. */
+export function bootTimeSecs() {
+    const t = readText('/proc/stat') ?? '';
+    const m = t.match(/^btime\s+(\d+)/m);
+    return m ? Number(m[1]) : null;
+}
+
+/**
+ * Sampler: call `tick()` once per interval. Keeps per-pid CPU deltas and bounded
+ * history for the charts. CPU is percent of ONE core (top's convention).
+ */
+export class Sampler {
+    constructor({ history = 120 } = {}) {
+        this.history = history;
+        this.prev = new Map(); // pid -> {ticks, at}
+        this.series = new Map(); // pid -> {cpu: number[], rss: number[]}
+        this.bootSecs = bootTimeSecs();
+        this.tickCount = 0;
+    }
+
+    /** @returns {{procs: object[], totals: object}} the latest sample */
+    tick() {
+        this.tickCount += 1;
+        const now = GLib.get_monotonic_time() / 1e6;
+        const procs = [];
+        const seen = new Set();
+        for (const p of scanShellProcesses()) {
+            const statText = readText(`/proc/${p.pid}/stat`);
+            const stat = statText ? parseStat(statText) : null;
+            if (!stat) continue;
+            const ticks = stat.utime + stat.stime;
+            const prev = this.prev.get(p.pid);
+            let cpu = 0;
+            if (prev && now > prev.at) {
+                cpu = ((ticks - prev.ticks) / CLK_TCK) / (now - prev.at) * 100;
+                if (cpu < 0) cpu = 0;
+            }
+            this.prev.set(p.pid, { ticks, at: now });
+            const rssKb = parseRssKb(readText(`/proc/${p.pid}/status`) ?? '');
+            // PSS is the honest number for gjs processes sharing GTK; smaps_rollup
+            // costs a few ms per process, so read it every other tick.
+            let pssKb = (this.lastPss ??= new Map()).get(p.pid) ?? null;
+            if (this.tickCount % 2 === 0 || pssKb === null) {
+                pssKb = parsePssKb(readText(`/proc/${p.pid}/smaps_rollup`) ?? '');
+                this.lastPss.set(p.pid, pssKb);
+            }
+            const unit = parseUnit(readText(`/proc/${p.pid}/cgroup`) ?? '');
+            const stale = this.tickCount % 5 === 1 ? binaryStale(p.pid, p.argv, this.bootSecs) : (this.lastStale?.get(p.pid) ?? false);
+            (this.lastStale ??= new Map()).set(p.pid, stale);
+            let s = this.series.get(p.pid);
+            if (!s) {
+                s = { cpu: [], rss: [] };
+                this.series.set(p.pid, s);
+            }
+            s.cpu.push(cpu);
+            s.rss.push(rssKb);
+            if (s.cpu.length > this.history) { s.cpu.shift(); s.rss.shift(); }
+            seen.add(p.pid);
+            procs.push({ ...p, cpu, rssKb, pssKb, threads: stat.threads, state: stat.state, unit, stale, uptimeSecs: this.uptimeOf(stat) });
+        }
+        for (const pid of [...this.prev.keys()]) {
+            if (!seen.has(pid)) { this.prev.delete(pid); this.series.delete(pid); }
+        }
+        const totals = { rust: { cpu: 0, rssKb: 0, n: 0 }, js: { cpu: 0, rssKb: 0, n: 0 }, x11: { cpu: 0, rssKb: 0, n: 0 }, other: { cpu: 0, rssKb: 0, n: 0 } };
+        for (const p of procs) {
+            const t = totals[p.kind] ?? totals.other;
+            t.cpu += p.cpu; t.rssKb += p.rssKb; t.n += 1;
+        }
+        procs.sort((a, b) => b.cpu - a.cpu || a.name.localeCompare(b.name));
+        return { procs, totals };
+    }
+
+    uptimeOf(stat) {
+        if (this.bootSecs === null) return null;
+        const started = this.bootSecs + stat.starttime / CLK_TCK;
+        return Math.max(0, GLib.get_real_time() / 1e6 - started);
+    }
+
+    seriesFor(pid) {
+        return this.series.get(pid) ?? { cpu: [], rss: [] };
+    }
+}
+
+export function fmtMb(kb) {
+    if (kb >= 1024 * 1024) return `${(kb / 1024 / 1024).toFixed(2)} GB`;
+    return `${(kb / 1024).toFixed(1)} MB`;
+}
+
+export function fmtUptime(secs) {
+    if (secs === null || secs === undefined) return '';
+    const s = Math.floor(secs);
+    if (s < 60) return `${s}s`;
+    if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+    const h = Math.floor(s / 3600);
+    return `${h}h ${Math.floor((s % 3600) / 60)}m`;
+}

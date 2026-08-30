@@ -1,0 +1,39 @@
+// Headless: gjs -m tools/workspace-monitor/tests/procs.test.js
+import System from 'system';
+import { classify, parseStat, parseRssKb, parsePssKb, parseUnit, CLK_TCK } from '../lib/procs.js';
+
+let failures = 0;
+const check = (name, ok) => { if (ok) print(`ok - ${name}`); else { failures++; print(`FAIL - ${name}`); } };
+
+// Captured from a live session (2026-08-30).
+check('the-core is Rust', classify(['/home/user/.local/lib/workspace/the-core', '--tty'], 'the-core')?.kind === 'rust');
+const bar = classify(['gjs', '-m', '/home/user/.local/lib/workspace/the-bar/bar.js'], 'gjs');
+check('the bar is JS, named by component dir', bar?.kind === 'js' && bar.name === 'the-bar' && bar.role === 'component');
+const grid = classify(['gjs', '-m', '/home/user/.local/lib/workspace/the-grid/grid.js', '--start-hidden'], 'gjs');
+check('a pre-warmed grid is flagged', grid?.name === 'the-grid' && grid.role === 'pre-warmed');
+check('xwayland-satellite by truncated comm', classify(['/usr/bin/xwayland-satellite', ':12'], 'xwayland-satell')?.kind === 'x11');
+check('a dev checkout path classifies too', classify(['gjs', '-m', '/home/x/Projects/Workspace/m0/the-shot/shot.js'], 'gjs')?.name === 'the-shot');
+check('an unrelated gjs is not ours', classify(['gjs', '-m', '/usr/share/gnome-shell/foo.js'], 'gjs') === null);
+check('a shell is not ours', classify(['/usr/bin/zsh', '-c', 'x'], 'zsh') === null);
+check('the-resolver is Rust', classify(['/usr/lib/workspace/the-resolver'], 'the-resolver')?.kind === 'rust');
+
+// /proc/<pid>/stat with a comm containing spaces and parens.
+const stat = '4242 (my (odd) name) S 1 4242 4242 0 -1 4194560 100 0 0 0 350 120 0 0 20 0 18 0 123456 400000000 36953 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0';
+const p = parseStat(stat);
+check('stat: state', p?.state === 'S');
+check('stat: ppid', p?.ppid === 1);
+check('stat: utime/stime', p?.utime === 350 && p?.stime === 120);
+check('stat: threads', p?.threads === 18);
+check('stat: starttime', p?.starttime === 123456);
+check('stat: garbage → null', parseStat('nonsense') === null);
+check('CLK_TCK is the Linux USER_HZ', CLK_TCK === 100);
+
+check('VmRSS parses', parseRssKb('Name:\tthe-core\nVmRSS:\t  147812 kB\nThreads:\t18\n') === 147812);
+check('VmRSS absent → 0', parseRssKb('Name:\tx\n') === 0);
+check('Pss parses', parsePssKb('Rss:   147812 kB\nPss:    67939 kB\n') === 67939);
+check('Pss absent → null', parsePssKb('') === null);
+check('unit from cgroup', parseUnit('0::/user.slice/user-1000.slice/user@1000.service/app.slice/workspace-bar.service\n') === 'workspace-bar.service');
+check('unit: compositor in session.slice', parseUnit('0::/user.slice/user-1000.slice/user@1000.service/session.slice/workspace-compositor.service') === 'workspace-compositor.service');
+
+if (failures) { print(`${failures} failure(s)`); System.exit(1); }
+print('all procs checks passed');

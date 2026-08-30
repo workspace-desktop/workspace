@@ -52,7 +52,7 @@ install -m755 "$HERE/session/lib/crash-marker.sh" "$PREFIX/crash-marker.sh"
 # wide instead of a whole recursive copy, and a component that reloads mid-swap
 # still finds a complete tree.
 for d in the-bar the-wallpaper the-notifications the-launcher the-settings \
-         the-grid the-shot the-prompt the-portal the-theme the-setup the-intro config; do
+         the-grid the-shot the-prompt the-portal the-theme the-setup the-intro config tools; do
     # Per-process names as well as the lock: the lock covers concurrent runs of THIS
     # script, and a stale `.the-bar.new` left by a run that was killed mid-copy would
     # otherwise be adopted as if it were ours.
@@ -86,6 +86,11 @@ mkdir -p "$APPS_DIR"
 EXEC_Q=$(printf '%s' "$PREFIX/the-settings/run-settings.sh" | sed 's/\\/\\\\/g; s/"/\\"/g')
 sed "s|^Exec=.*|Exec=\"$EXEC_Q\"|" \
     "$HERE/the-settings/org.theshell.Settings.desktop" > "$APPS_DIR/org.theshell.Settings.desktop"
+# The monitor (tools/workspace-monitor) as an app too: process/CPU/memory view of
+# the shell's own components, the session log, the compositor's live state.
+EXEC_M=$(printf '%s' "$PREFIX/tools/workspace-monitor/run-monitor.sh" | sed 's/\\/\\\\/g; s/"/\\"/g')
+sed "s|^Exec=.*|Exec=\"$EXEC_M\"|" \
+    "$HERE/tools/workspace-monitor/org.theshell.Monitor.desktop" > "$APPS_DIR/org.theshell.Monitor.desktop"
 update-desktop-database "$APPS_DIR" 2>/dev/null || true
 
 echo "==> Installing systemd user units to $UNIT_DIR"
