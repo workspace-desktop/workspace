@@ -119,7 +119,7 @@ class ProcessesPage {
         col('Threads', 70, text((p) => String(p.threads)), num((p) => p.threads));
         col('Up', 80, text((p) => fmtUptime(p.uptimeSecs)), num((p) => p.uptimeSecs ?? 0));
         col('Role', 110, text((p) => p.role));
-        col('Unit', 220, text((p) => p.unit));
+        col('Unit', 220, text((p) => p.unit)).set_expand(true); // the last column takes the rest: no bare strip beside the rows
         // Default sort: CPU descending — click any header to change. Selected
         // explicitly: an unset column sorter keeps insertion order (review).
         this.sorted = new Gtk.SortListModel({ model: this.store, sorter: view.get_sorter() });
