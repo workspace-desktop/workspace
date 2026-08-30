@@ -44,6 +44,11 @@ mkdir -p "${XDG_STATE_HOME:-$HOME/.local/state}/workspace"
 install -m755 "$CORE_BIN" "$PREFIX/the-core"
 install -m755 "$HERE/session/lib/run-gjs.sh" "$PREFIX/run-gjs.sh"
 install -m755 "$HERE/session/lib/crash-marker.sh" "$PREFIX/crash-marker.sh"
+# Configuration snapshots and the way back to one. The session wrapper sources the
+# first; the second is the hand tool, and it has to work from a TTY when the desktop
+# will not start — which is the only time it really matters.
+install -m755 "$HERE/session/lib/snapshot.sh" "$PREFIX/snapshot.sh"
+install -m755 "$HERE/session/workspace-restore.sh" "$PREFIX/workspace-restore"
 # The GJS component trees + shared config/theme. Staged then SWAPPED, never
 # rm -rf'd in place: a live bar watches its extension directory, so deleting the
 # tree under a running session made every extension vanish at once and left an
