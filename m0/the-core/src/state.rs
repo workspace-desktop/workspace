@@ -292,6 +292,15 @@ pub struct TheCore {
     pub apps_teardown: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Exactly one logout retry timer at a time (see `finish_shutdown`).
     pub shutdown_retry_armed: bool,
+    /// Screencopy requests parked for the next drain tick (see
+    /// `TheCore::screencopy_enqueue` for why they are not served inline).
+    pub screencopy_pending: Vec<(
+        smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
+        smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+        crate::screencopy::FrameState,
+    )>,
+    /// One screencopy drain timer at a time.
+    pub screencopy_drain_armed: bool,
     /// The keyboard-interactive layer surface we currently treat as the keyboard-focus
     /// owner (e.g. the launcher), if any. Tracked so focus is only (re)assigned when
     /// the *owning layer* changes, never re-grabbed out from under a focus the user
@@ -781,6 +790,8 @@ impl TheCore {
             reconcile_exempt: None,
             apps_teardown: None,
             shutdown_retry_armed: false,
+            screencopy_pending: Vec::new(),
+            screencopy_drain_armed: false,
             focused_layer: None,
             focus_before_layer: None,
             on_demand_layer: None,
