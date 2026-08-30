@@ -290,6 +290,8 @@ pub struct TheCore {
     /// thread stopping `app.slice` sets it, and `finish_shutdown` holds the exit on
     /// it. `None` until a quit begins.
     pub apps_teardown: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Exactly one logout retry timer at a time (see `finish_shutdown`).
+    pub shutdown_retry_armed: bool,
     /// The keyboard-interactive layer surface we currently treat as the keyboard-focus
     /// owner (e.g. the launcher), if any. Tracked so focus is only (re)assigned when
     /// the *owning layer* changes, never re-grabbed out from under a focus the user
@@ -778,6 +780,7 @@ impl TheCore {
             nested_output_flip: false,
             reconcile_exempt: None,
             apps_teardown: None,
+            shutdown_retry_armed: false,
             focused_layer: None,
             focus_before_layer: None,
             on_demand_layer: None,
@@ -3309,17 +3312,26 @@ impl TheCore {
             self.start_time.elapsed().saturating_sub(since) > std::time::Duration::from_secs(12)
         });
         if pending && !overdue {
+            // ONE retry timer at a time: clients keep producing damage while they
+            // are being told to leave, so every post-fade render calls back in
+            // here — a timer per call multiplied into concurrent chains for the
+            // whole teardown (review).
+            if self.shutdown_retry_armed {
+                return;
+            }
             let timer = smithay::reexports::calloop::timer::Timer::from_duration(
                 std::time::Duration::from_millis(200),
             );
             if self
                 .loop_handle
                 .insert_source(timer, |_, _, data| {
+                    data.state.shutdown_retry_armed = false;
                     data.state.finish_shutdown();
                     smithay::reexports::calloop::timer::TimeoutAction::Drop
                 })
                 .is_ok()
             {
+                self.shutdown_retry_armed = true;
                 return; // re-checked in 200ms; the loop keeps running meanwhile
             }
             // No timer to wait on — exit now rather than risk hanging the logout.
