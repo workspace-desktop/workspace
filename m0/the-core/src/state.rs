@@ -1928,6 +1928,7 @@ impl TheCore {
             })
             .cloned()
             .collect();
+        let mut marks_changed = false;
         for window in &floats {
             crate::layout::shed_tiled_states(window);
             // The placement mark follows, for ORDINARY floats: a workspace switched to
@@ -1936,11 +1937,19 @@ impl TheCore {
             // a floating layout — whose origin mark is what brings it back as the tile
             // it was: stamping Floating there sent a Console back as a float nobody
             // could tile (report). `fullscreen_origins` knows exactly which those are.
-            let parked = crate::layout::window_state(window)
-                .is_some_and(|st| self.fullscreen_origins.contains_key(&st.id));
-            if !parked {
+            let Some(st) = crate::layout::window_state(window) else {
+                continue;
+            };
+            let parked = self.fullscreen_origins.contains_key(&st.id);
+            if !parked && !matches!(st.placement, crate::layout::Placement::Floating) {
                 crate::layout::set_placement(window, crate::layout::Placement::Floating);
+                marks_changed = true;
             }
+        }
+        if marks_changed {
+            // Windows1 reports the mark: a layout switched to Floating must say so now,
+            // not at the next commit (review). Diff-guarded — silent when unchanged.
+            self.refresh_windows_snapshot();
         }
     }
 
