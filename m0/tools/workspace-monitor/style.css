@@ -34,7 +34,10 @@ window.theshell-monitor headerbar windowcontrols button:hover image { background
 .monitor-th { font-weight: 600; font-size: 11px; }
 .monitor-table label { font-variant-numeric: tabular-nums; }
 
-/* Process table */
+/* Process table — the list, its header strip and the empty space below the rows are
+ * all ours: the theme's light view background must not show through anywhere. */
+.monitor-procs, .monitor-procs columnview, .monitor-procs columnview > listview { background: #141418; color: #eceaf0; border-radius: 10px; }
+.monitor-procs columnview > header { background: #19191d; }
 .monitor-procs columnview > header > button { background: #19191d; color: #eceaf0; border: none; box-shadow: none; padding: 6px 8px; font-size: 11px; font-weight: 600; }
 .monitor-procs columnview > listview > row { padding: 2px 0; }
 .monitor-procs columnview > listview > row:selected { background: alpha(#ed5b00, 0.35); }
