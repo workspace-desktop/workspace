@@ -3090,6 +3090,7 @@ list() { find "$d" -mindepth 1 -type d \( -name '*.service' -o -name '*.scope' \
 units=$(list); [ -z "$units" ] && exit 0
 timeout 8 systemctl --user stop -- $units
 rest=$(list); [ -z "$rest" ] && exit 0
+systemctl --user stop --no-block -- $rest 2>/dev/null || true
 systemctl --user kill --signal=SIGKILL -- $rest 2>/dev/null || true
 exit 0"#;
             // Members are SELECTED, not everything: every .scope (interactive
@@ -3105,20 +3106,31 @@ exit 0"#;
             // which is the point: a hard kill under our control beats a segfault
             // and a multi-GB coredump after logout (review). Exit 3 = no cgroup
             // v2 dir where expected: logged, logout proceeds without teardown.
-            std::thread::spawn(move || {
-                let status = std::process::Command::new("timeout")
-                    .args(["12", "sh", "-c", STOP_APPS])
-                    .status();
-                match status {
-                    Ok(st) if st.success() => tracing::info!("logout: app.slice members stopped"),
-                    Ok(st) if st.code() == Some(3) => {
-                        tracing::warn!("logout: no app.slice cgroup dir (cgroup v1/odd mount?); apps not torn down")
+            let spawned = std::thread::Builder::new()
+                .name("logout-app-teardown".into())
+                .spawn(move || {
+                    let status = std::process::Command::new("timeout")
+                        .args(["12", "sh", "-c", STOP_APPS])
+                        .status();
+                    match status {
+                        Ok(st) if st.success() => tracing::info!("logout: app.slice members stopped"),
+                        Ok(st) if st.code() == Some(3) => {
+                            tracing::warn!("logout: no app.slice cgroup dir (cgroup v1/odd mount?); apps not torn down")
+                        }
+                        Ok(st) => tracing::warn!(status = ?st, "logout: app teardown did not finish cleanly"),
+                        Err(e) => tracing::warn!(error = %e, "logout: could not run the app teardown"),
                     }
-                    Ok(st) => tracing::warn!(status = ?st, "logout: app teardown did not finish cleanly"),
-                    Err(e) => tracing::warn!(error = %e, "logout: could not run the app teardown"),
+                    done.store(true, std::sync::atomic::Ordering::Release);
+                });
+            if let Err(e) = spawned {
+                // No thread, no teardown — logout must degrade, never crash
+                // (std::thread::spawn would panic here). The flag is set so
+                // finish_shutdown does not wait on nothing.
+                tracing::warn!(error = %e, "logout: could not spawn the app teardown thread");
+                if let Some(done) = &self.apps_teardown {
+                    done.store(true, std::sync::atomic::Ordering::Release);
                 }
-                done.store(true, std::sync::atomic::Ordering::Release);
-            });
+            }
         }
         let timer = smithay::reexports::calloop::timer::Timer::from_duration(
             self.shutdown_fade() * 2,
