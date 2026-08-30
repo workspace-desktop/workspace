@@ -89,30 +89,12 @@ impl Layout for Floating {
         // caller — see TheCore::remove_window — exactly as before.
     }
 
-    fn arrange(&mut self, space: &mut Space<Window>, area: LayoutArea) {
-        // Floating windows are user-positioned; nothing to recompute — but a window
-        // that arrived here without a map still wears the tiled states: a layout
-        // switched to floating rebuilds from a snapshot that still says
-        // Placement::Tiled, a tile unstashed into this workspace, the maximise home.
-        // This layout owns every window on its screen, so ownership is GEOMETRY —
-        // the window's centre in this work area, the compositor's own "screen it is
-        // ON" rule — not the placement mark those paths leave stale (review). The
-        // mark is repaired on the way; the shed is a no-op once clear.
-        let mine: Vec<Window> = space
-            .elements()
-            .filter(|w| {
-                let Some(loc) = space.element_location(w) else {
-                    return false;
-                };
-                let size = w.geometry().size;
-                area.rect.contains(loc + Point::from((size.w / 2, size.h / 2)))
-            })
-            .cloned()
-            .collect();
-        for window in &mine {
-            set_placement(window, Placement::Floating);
-            super::shed_tiled_states(window);
-        }
+    fn arrange(&mut self, _space: &mut Space<Window>, _area: LayoutArea) {
+        // Floating windows are user-positioned; nothing to recompute. The tiled states
+        // a window may still wear from a tiled tree (a layout switched to floating, a
+        // tile unstashed here, the maximise home) are shed by `TheCore::arrange_all`,
+        // which alone can tell a window this layout owns from one a tiled tree on
+        // another screen still tracks (review).
     }
 
     fn pointer_action(

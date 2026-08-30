@@ -1892,6 +1892,33 @@ impl TheCore {
             let name = output.name();
             self.with_layout_on(&name, |layout, space, area| layout.arrange(space, area));
         }
+        // The tiled states follow OWNERSHIP, decided here where every layout is
+        // visible: a window no tiled tree tracks is a float — on a floating screen
+        // (whose layout tracks nothing), a tile unstashed or rebuilt into one, the
+        // maximise home — and sheds them; a window a tiled tree tracks keeps them,
+        // even while its committed centre still lies on the screen it came from (a
+        // hand-over in flight, `reconcile_exempt`), which a geometry sweep on that
+        // screen got wrong (review). The placement mark is repaired the same way;
+        // the shed is a no-op configure once clear.
+        let idx = self.active_workspace;
+        let floats: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|w| {
+                let Some(id) = crate::layout::window_state(w).map(|s| s.id) else {
+                    return false;
+                };
+                !self.workspaces[idx]
+                    .layouts
+                    .values()
+                    .any(|l| l.tracks(id) && !l.floats(id))
+            })
+            .cloned()
+            .collect();
+        for window in &floats {
+            crate::layout::set_placement(window, crate::layout::Placement::Floating);
+            crate::layout::shed_tiled_states(window);
+        }
     }
 
     /// The work area of the output named `output_name`, falling back to the layout
