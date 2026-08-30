@@ -177,6 +177,7 @@ let _textures = new Map();
  * session — in the component whose entire purpose here was to stop doing that.
  */
 const MAX_TEXTURES = 6;
+/** Only for a deliberate reset; a rebuild no longer clears (see rebuildAll). */
 function clearTextureCache() {
     _textures = new Map();
 }
@@ -198,7 +199,17 @@ function decodeForScreen(path, mode, target) {
     // Rounded, because 1920/1080 and 2560/1440 are the same shape but not the same
     // float. Four places is finer than any real monitor's aspect and coarse enough
     // that arithmetic noise does not split a shape in two.
-    const key = `${path}|${mode}|${(w / h).toFixed(4)}`;
+    // The mtime is part of the key so the cache can OUTLIVE a rebuild. Everything that
+    // changes the pixels is in here: the file, its contents, the mode, and the shape.
+    let mtime = 0;
+    try {
+        mtime = Gio.File.new_for_path(path)
+            .query_info('time::modified', Gio.FileQueryInfoFlags.NONE, null)
+            .get_attribute_uint64('time::modified');
+    } catch (e) {
+        mtime = 0;   // unreadable: fall through and decode, the loader will complain
+    }
+    const key = `${path}|${mode}|${(w / h).toFixed(4)}|${mtime}`;
     const hit = _textures.get(key);
     if (hit) rememberTexture(key, hit);   // a hit is a use: keep it, drop something older
     // A cached texture is reusable when it is at least as big as this screen needs;
@@ -232,14 +243,24 @@ function decodeForScreen(path, mode, target) {
                 : GdkPixbuf.Pixbuf.new_from_file_at_scale(path, w, -1, true);
             const cw = Math.min(w, pb.get_width());
             const ch = Math.min(h, pb.get_height());
-            // A METHOD on the pixbuf, not a static: gdk_pixbuf_new_subpixbuf takes the
-            // source as its first argument.
-            pb = pb.new_subpixbuf(
+            // copy_area into a FRESH pixbuf, not new_subpixbuf.
+            //
+            // A sub-pixbuf is a VIEW: it shares the parent's buffer and keeps the
+            // parent's rowstride, so a texture made from it holds every pixel the crop
+            // was supposed to throw away. Measured with six textures cropped from a
+            // 3072x1920 parent down to 1080x1920 — which is exactly what a portrait
+            // screen asks for here — 25.2 MB each as a sub-pixbuf against 11.7 MB each
+            // copied into their own buffer, where the crop itself is 7.9 MB.
+            //
+            // `.copy()` does NOT fix it: it preserves the parent's stride and measured
+            // 26.2 MB. The destination has to be allocated at the crop's own size.
+            const cropped = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, true, 8, cw, ch);
+            pb.copy_area(
                 Math.floor((pb.get_width() - cw) / 2),
                 Math.floor((pb.get_height() - ch) / 2),
-                cw,
-                ch
+                cw, ch, cropped, 0, 0
             );
+            pb = cropped;
         }
         const texture = Gdk.Texture.new_for_pixbuf(pb);
         if (shareable) rememberTexture(key, texture);
@@ -589,8 +610,18 @@ app.connect('activate', () => {
 // Restart=always would trip the start-limit when the user click-browses
 // wallpapers. Reloading in place has no such cliff, and no black flash.
 function rebuildAll() {
-    // The old textures belong to the old config; a new one may point somewhere else.
-    clearTextureCache();
+    // The texture cache DELIBERATELY SURVIVES a rebuild.
+    //
+    // Clearing it here meant every rebuild re-decoded the source for every monitor, and
+    // decoding is the expensive part twice over: a 5120x3200 JPEG costs real time, and
+    // GdkPixbuf's scaled JPEG path leaks about 4 MB per call — measured in isolation,
+    // with every reference dropped and a forced collection between rounds. Three
+    // monitors, and a rebuild is triggered by any config edit or monitor event.
+    //
+    // Keeping it is safe because the key already names everything that decides the
+    // pixels: the path, the file's mtime, the scaling mode and the screen's shape. A
+    // wallpaper that actually changed produces a different key and decodes; one that
+    // did not is reused. The LRU bound still caps what is held.
     closeDesktopPopovers(); // an open popover must not ride through the unparent
     for (const w of _windows.splice(0)) {
         try {
@@ -599,6 +630,17 @@ function rebuildAll() {
             logError(e, 'the-wallpaper: teardown failed (continuing rebuild)');
         }
     }
+    // KNOWN LEAK, measured and not yet explained: every rebuild leaves a full set of
+    // screen-sized textures resident. On a live three-monitor session, forcing four
+    // rebuilds took the process from 137 MB to 480 MB — one distinct ~67 MB anonymous
+    // mapping per rebuild — while the JS heap stayed at 5 MB.
+    //
+    // A forced collection here does NOT recover it, which was tried and measured. That
+    // rules out the obvious explanation (large C-side allocations invisible to
+    // SpiderMonkey's heap pressure, so nothing makes it collect) and points instead at
+    // something still holding a hard reference to each rebuild's widgets after
+    // teardown. Finding the holder is the fix; a gc() call is not, and leaving one here
+    // would read as a solved problem.
     buildAll();
 }
 
