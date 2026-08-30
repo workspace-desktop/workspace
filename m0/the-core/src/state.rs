@@ -3071,9 +3071,21 @@ impl TheCore {
         {
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             self.apps_teardown = Some(done.clone());
+            // The slice's active MEMBERS — its .service and .scope units — never the
+            // slice itself: `dbus.socket` and `pipewire.socket` default into
+            // app.slice too, and stopping the slice pulls the session BUS and audio
+            // down (RequiredBy propagation into their session.slice services) in the
+            // same transaction that SIGTERMs the apps — recreating the unclean
+            // deaths this exists to stop (review). Active members are exactly the
+            // slice's cgroup children (a socket unit holds no cgroup; systemctl has
+            // no slice filter for list-units), and a plain `stop` does not trigger
+            // Restart= the way `kill` would.
+            const STOP_APPS: &str = r#"d=/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/app.slice
+units=$(ls "$d" 2>/dev/null | grep -E '\.(service|scope)$' || true)
+[ -z "$units" ] || exec systemctl --user stop -- $units"#;
             std::thread::spawn(move || {
                 let status = std::process::Command::new("timeout")
-                    .args(["8", "systemctl", "--user", "stop", "app.slice"])
+                    .args(["8", "sh", "-c", STOP_APPS])
                     .status();
                 match status {
                     Ok(st) if st.success() => tracing::info!("logout: app.slice stopped cleanly"),
