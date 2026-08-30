@@ -252,6 +252,7 @@ let overview = null; // Overview1 proxy
 let activeWs = 0;
 let rebuild = () => {};
 let resetView = () => {}; // the per-open reset when the grid is already built (see show)
+let gridBuilt = false; // pages exist (prewarm or a previous open) — show() resets, not rebuilds
 let rebuildStrip = () => {}; // reassigned in activate — show()'s async refresh calls it
 let weSetOverview = false;
 
@@ -318,8 +319,10 @@ function show(echo = true) {
     // icon cells. Rebuilding them on every open threw that work away and held the
     // click for seconds with the overview sitting blank behind (report: "took
     // really long, hung the system a second"). Reset the VIEW — folder closed,
-    // first page, fresh workspace strip — and keep the cells.
-    if (pageNames.length > 0) {
+    // first page, fresh workspace strip — and keep the cells. `gridBuilt`, not the
+    // page list: that lives inside activate's scope, and reaching for it from here
+    // threw at open time and no grid appeared at all (report).
+    if (gridBuilt) {
         resetView();
     } else {
         rebuild();
@@ -974,6 +977,7 @@ app.connect('activate', () => {
             dots.append(dot);
         }
         stack.set_visible_child_name(pageNames[0]);
+        gridBuilt = true;
         stack.set_visible(true);
         dots.set_visible(true);
         syncDots();
