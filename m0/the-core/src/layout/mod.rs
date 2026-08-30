@@ -35,6 +35,20 @@ use smithay::wayland::compositor::with_states;
 /// runs frequently. (graft: Design 3)
 pub type WinId = u64;
 
+/// A window the user minimised. Gone from the Space and from every layout, kept
+/// with everything needed to put it back: where it was, on which workspace (by
+/// stable id, so dynamic workspaces coming and going cannot misfile it), on which
+/// screen, and whether it floated — so restoring adopts it into the right layout
+/// the same way a cross-screen drag does.
+#[derive(Debug, Clone)]
+pub struct Minimized {
+    pub window: Window,
+    pub loc: Point<i32, Logical>,
+    pub workspace_id: u64,
+    pub output: String,
+    pub floating: bool,
+}
+
 /// Internal split-boundary / node id inside a tiling tree.
 pub type NodeId = u64;
 
