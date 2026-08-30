@@ -156,13 +156,31 @@ impl CompositorHandler for TheCore {
                 {
                     newly_mapped = Some(window.clone());
                 }
-            } else if self.workspaces.iter().any(|ws| {
+            } else if let Some(stashed) = self.workspaces.iter().find_map(|ws| {
                 ws.stashed
                     .iter()
-                    .any(|(w, _)| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+                    .map(|(w, _)| w)
+                    .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+                    .cloned()
             }) {
                 // A STASHED window can still commit (title changes while off-screen).
                 toplevel_committed = true;
+                // Its FIRST BUFFER may arrive here too — the user switched away between
+                // new_toplevel and the client's first frame. The startup marker is
+                // consumed all the same, so a later maximise there is the user's, not
+                // the app restoring its state (review). Focus is not touched: the
+                // window is off-screen.
+                if let Some(f) = stashed.user_data().get::<FocusOnMap>() {
+                    if f.0.get()
+                        && smithay::backend::renderer::utils::with_renderer_surface_state(
+                            &root,
+                            |s| s.buffer().is_some(),
+                        )
+                        .unwrap_or(false)
+                    {
+                        f.0.set(false);
+                    }
+                }
             }
         }
 

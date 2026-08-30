@@ -1911,11 +1911,8 @@ impl TheCore {
         // maximise home — and sheds them; a window a tiled tree tracks keeps them,
         // even while its committed centre still lies on the screen it came from (a
         // hand-over in flight, `reconcile_exempt`), which a geometry sweep on that
-        // screen got wrong (review). The shed is a no-op configure once clear. The
-        // placement MARK is left alone: a tile parked in its maximise/fullscreen home
-        // (a floating layout) must come back as the tile it was, and the return leg
-        // rebuilds the origin's layout from that mark — stamping Floating here sent a
-        // Console back as a float nobody could tile (report).
+        // screen got wrong (review). The shed is a no-op configure once clear; the
+        // placement mark is repaired below, with one exception.
         let idx = self.active_workspace;
         let floats: Vec<Window> = self
             .space
@@ -1933,6 +1930,17 @@ impl TheCore {
             .collect();
         for window in &floats {
             crate::layout::shed_tiled_states(window);
+            // The placement mark follows, for ORDINARY floats: a workspace switched to
+            // Floating must report its windows as floats and rebuild them as such
+            // later (review). Not for a tile parked in its maximise/fullscreen home —
+            // a floating layout — whose origin mark is what brings it back as the tile
+            // it was: stamping Floating there sent a Console back as a float nobody
+            // could tile (report). `fullscreen_origins` knows exactly which those are.
+            let parked = crate::layout::window_state(window)
+                .is_some_and(|st| self.fullscreen_origins.contains_key(&st.id));
+            if !parked {
+                crate::layout::set_placement(window, crate::layout::Placement::Floating);
+            }
         }
     }
 
