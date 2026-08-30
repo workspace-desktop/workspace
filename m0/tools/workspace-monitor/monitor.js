@@ -7,9 +7,9 @@
 //              workspaces, outputs — refreshed on its own change signals.
 //
 // Two shapes: a normal resizable window that tiles like any app, and a compact
-// floating square to leave over whatever you are watching. The compact shape is
-// asked of the compositor (Windows1.SetState "floating"), and its fixed size also
-// meets the layout's auto-float rule, so it floats even on a Core without that call.
+// floating square to leave over whatever you are watching. The compact shape is a
+// fresh fixed-size toplevel (min == max), which the Mixed layout's auto-float rule
+// floats; no privileged bus call is involved (Windows1.SetState is a stub on main).
 //
 //   run-monitor.sh [--page processes|logs|state] [--compact] [--screenshot PATH]
 
@@ -329,13 +329,21 @@ app.connect('activate', () => {
     tick();
     const timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1000, tick);
 
-    win.connect('close-request', () => { GLib.source_remove(timer); logs.teardown(); state.teardown(); return false; });
+    let shotTimer = 0;
+    win.connect('close-request', () => {
+        GLib.source_remove(timer);
+        if (shotTimer) { GLib.source_remove(shotTimer); shotTimer = 0; } // closed before the snapshot: no quit from a dead window
+        logs.teardown();
+        state.teardown();
+        return false;
+    });
     win.present();
     if (argv.includes('--compact')) setCompact(true);
 
     if (screenshotPath) {
         // Render the window to a PNG (dev aid for PR screenshots), then quit.
-        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 3500, () => {
+        shotTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 3500, () => {
+            shotTimer = 0;
             try {
                 const paintable = new Gtk.WidgetPaintable({ widget: win });
                 const w = win.get_width(), h = win.get_height();

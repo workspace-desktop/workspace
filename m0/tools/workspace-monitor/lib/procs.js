@@ -194,6 +194,22 @@ export function bootTimeSecs() {
 }
 
 /**
+ * CPU percent of ONE core between two samples. 0 on the first sample, when no
+ * time has passed, or when the tick count went backwards (a recycled pid, a
+ * /proc race) — never NaN or negative.
+ */
+export function cpuPercent(prev, ticks, now) {
+    if (!prev || !(now > prev.at)) return 0;
+    const pct = ((ticks - prev.ticks) / CLK_TCK) / (now - prev.at) * 100;
+    return pct < 0 ? 0 : pct;
+}
+
+/** Same pid, same process? A recycled pid shows a different starttime. */
+export function sameProcess(prev, stat) {
+    return !!prev && prev.starttime === stat.starttime;
+}
+
+/**
  * Sampler: call `tick()` once per interval. Keeps per-pid CPU deltas and bounded
  * history for the charts. CPU is percent of ONE core (top's convention).
  */
@@ -202,6 +218,8 @@ export class Sampler {
         this.history = history;
         this.prev = new Map(); // pid -> {ticks, at}
         this.series = new Map(); // pid -> {cpu: number[], rss: number[]}
+        this.lastPss = new Map(); // pid -> kB (smaps_rollup is read every other tick)
+        this.lastStale = new Map(); // pid -> bool (the exe link is checked every fifth tick)
         this.bootSecs = bootTimeSecs();
         this.tickCount = 0;
     }
@@ -217,24 +235,23 @@ export class Sampler {
             const stat = statText ? parseStat(statText) : null;
             if (!stat) continue;
             const ticks = stat.utime + stat.stime;
-            const prev = this.prev.get(p.pid);
-            let cpu = 0;
-            if (prev && now > prev.at) {
-                cpu = ((ticks - prev.ticks) / CLK_TCK) / (now - prev.at) * 100;
-                if (cpu < 0) cpu = 0;
-            }
-            this.prev.set(p.pid, { ticks, at: now });
+            let prev = this.prev.get(p.pid);
+            // A recycled pid is a new process: no delta against the old occupant, no
+            // inherited series, PSS or stale badge (review).
+            if (prev && !sameProcess(prev, stat)) { this.forget(p.pid); prev = undefined; }
+            const cpu = cpuPercent(prev, ticks, now);
+            this.prev.set(p.pid, { ticks, at: now, starttime: stat.starttime });
             const rssKb = parseRssKb(readText(`/proc/${p.pid}/status`) ?? '');
             // PSS is the honest number for gjs processes sharing GTK; smaps_rollup
             // costs a few ms per process, so read it every other tick.
-            let pssKb = (this.lastPss ??= new Map()).get(p.pid) ?? null;
+            let pssKb = this.lastPss.get(p.pid) ?? null;
             if (this.tickCount % 2 === 0 || pssKb === null) {
                 pssKb = parsePssKb(readText(`/proc/${p.pid}/smaps_rollup`) ?? '');
                 this.lastPss.set(p.pid, pssKb);
             }
             const unit = p.unit;
-            const stale = this.tickCount % 5 === 1 ? binaryStale(p.pid, p.argv, this.bootSecs) : (this.lastStale?.get(p.pid) ?? false);
-            (this.lastStale ??= new Map()).set(p.pid, stale);
+            const stale = this.tickCount % 5 === 1 ? binaryStale(p.pid, p.argv, this.bootSecs) : (this.lastStale.get(p.pid) ?? false);
+            this.lastStale.set(p.pid, stale);
             let s = this.series.get(p.pid);
             if (!s) {
                 s = { cpu: [], rss: [] };
@@ -246,9 +263,7 @@ export class Sampler {
             seen.add(p.pid);
             procs.push({ ...p, cpu, rssKb, pssKb, threads: stat.threads, state: stat.state, unit, stale, uptimeSecs: this.uptimeOf(stat) });
         }
-        for (const pid of [...this.prev.keys()]) {
-            if (!seen.has(pid)) { this.prev.delete(pid); this.series.delete(pid); }
-        }
+        for (const pid of [...this.prev.keys()]) if (!seen.has(pid)) this.forget(pid);
         const totals = { rust: { cpu: 0, rssKb: 0, n: 0 }, js: { cpu: 0, rssKb: 0, n: 0 }, x11: { cpu: 0, rssKb: 0, n: 0 }, other: { cpu: 0, rssKb: 0, n: 0 } };
         for (const p of procs) {
             const t = totals[p.kind] ?? totals.other;
@@ -256,6 +271,15 @@ export class Sampler {
         }
         procs.sort((a, b) => b.cpu - a.cpu || a.name.localeCompare(b.name));
         return { procs, totals };
+    }
+
+    /** Drop everything remembered about a pid — it exited, or the number was recycled.
+     *  Every per-pid map, so a crash-looping unit cannot grow them for the whole uptime. */
+    forget(pid) {
+        this.prev.delete(pid);
+        this.series.delete(pid);
+        this.lastPss.delete(pid);
+        this.lastStale.delete(pid);
     }
 
     uptimeOf(stat) {

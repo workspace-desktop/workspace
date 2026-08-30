@@ -12,6 +12,7 @@ import Gio from 'gi://Gio';
 const ANSI = /\x1b\[[0-9;]*[A-Za-z]/g;
 const MAX_LINES = 6000; // on-screen bound; older lines fall off the top
 const TAIL_BYTES = 512 * 1024; // how much of an existing file to show at first
+const MAX_PENDING = 64 * 1024; // an unterminated line longer than this is shown as it is
 
 export function logPath() {
     return GLib.build_filenamev([GLib.get_user_state_dir(), 'workspace', 'session.log']);
@@ -34,13 +35,16 @@ export const LogsView = GObject.registerClass(
             this.lines = []; // [{text, level}]
             this.levels = new Set(['error', 'warn', 'core', 'js', 'session', 'other']);
             this.filter = '';
+            this.filterLower = '';
+            this.filterRe = null;
+            this.filterBad = false;
             this.offset = 0;
             this.follow = true;
 
             // Toolbar
             const bar = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 6, margin_top: 6, margin_bottom: 6, margin_start: 8, margin_end: 8 });
             this.entry = new Gtk.SearchEntry({ placeholder_text: 'Filter (substring, or re:regex)', hexpand: true });
-            this.entry.connect('search-changed', () => { this.filter = this.entry.get_text(); this.rerender(); });
+            this.entry.connect('search-changed', () => { this.setFilter(this.entry.get_text()); this.rerender(); });
             bar.append(this.entry);
             for (const [level, label] of [['error', 'Errors'], ['warn', 'Warnings'], ['core', 'Core'], ['js', 'JS'], ['other', 'Other']]) {
                 const b = new Gtk.ToggleButton({ label, active: true });
@@ -90,7 +94,13 @@ export const LogsView = GObject.registerClass(
             try {
                 this.monitor = this.file.monitor_file(Gio.FileMonitorFlags.NONE, null);
                 this.monitor.connect('changed', (_m, _f, _o, ev) => {
-                    if (ev === Gio.FileMonitorEvent.CHANGED || ev === Gio.FileMonitorEvent.CHANGES_DONE_HINT || ev === Gio.FileMonitorEvent.CREATED) this.readAppended();
+                    // An exception here would wedge the tailer for good (review): log it, go on.
+                    // The monitor watches the NAME, so a file removed or renamed under us
+                    // resets the view and its recreation arrives as CREATED.
+                    try {
+                        if (ev === Gio.FileMonitorEvent.DELETED || ev === Gio.FileMonitorEvent.MOVED_OUT || ev === Gio.FileMonitorEvent.RENAMED) this.resetView();
+                        else if (ev === Gio.FileMonitorEvent.CHANGED || ev === Gio.FileMonitorEvent.CHANGES_DONE_HINT || ev === Gio.FileMonitorEvent.CREATED) this.readAppended();
+                    } catch (e) { logError(e, 'workspace-monitor: log tail'); }
                 });
             } catch (e) {
                 this.status.set_label(`Cannot watch ${this.path}: ${e.message}`);
@@ -113,10 +123,26 @@ export const LogsView = GObject.registerClass(
             this.pending = '';
             this.skipped = 0;
             this.buffer.set_text('', -1);
-            this.status.set_label(`log truncated · ${this.path}`);
+            this.status.set_label(`log truncated or replaced · ${this.path}`);
+        }
+
+        /** Compile the filter ONCE per edit, not per line per append: `re:` becomes one
+         *  RegExp; an invalid one matches nothing and says so, instead of flashing
+         *  every line (review). */
+        setFilter(text) {
+            this.filter = text;
+            this.filterRe = null;
+            this.filterBad = false;
+            this.filterLower = '';
+            if (text.startsWith('re:')) {
+                try { this.filterRe = new RegExp(text.slice(3), 'i'); } catch (e) { this.filterBad = true; }
+            } else {
+                this.filterLower = text.toLowerCase();
+            }
         }
 
         readAppended(skipPartialFirst = false) {
+            if (this.torn) return;
             let size = 0;
             try { size = this.file.query_info('standard::size', 0, null).get_size(); } catch (e) { return; }
             if (size < this.offset) { this.resetView(); skipPartialFirst = false; } // truncated/rotated
@@ -127,6 +153,7 @@ export const LogsView = GObject.registerClass(
             if (size - this.offset > TAIL_BYTES) {
                 this.skipped = (this.skipped ?? 0) + (size - this.offset - TAIL_BYTES);
                 this.offset = size - TAIL_BYTES;
+                this.pending = ''; // the fragment before the gap belongs to nothing
                 skipPartialFirst = true;
             }
             let text = '';
@@ -141,10 +168,13 @@ export const LogsView = GObject.registerClass(
                 this.status.set_label(`Read failed: ${e.message}`);
                 return;
             }
-            let chunk = (this.pending ?? '') + text;
+            const chunk = (this.pending ?? '') + text;
             const parts = chunk.split('\n');
             this.pending = parts.pop(); // an unterminated last line waits for its end
             if (skipPartialFirst) parts.shift();
+            // A flood WITHOUT newlines must not grow the fragment forever: past the cap
+            // it is shown as a line of its own (review).
+            if (this.pending.length > MAX_PENDING) { parts.push(this.pending); this.pending = ''; }
             const added = [];
             for (const raw of parts) {
                 const line = raw.replace(ANSI, '');
@@ -152,7 +182,10 @@ export const LogsView = GObject.registerClass(
                 added.push({ text: line, level: classifyLine(line) });
             }
             if (!added.length) return;
-            this.lines.push(...added);
+            // Only the last MAX_LINES can ever be shown; and no spread — a 512 KB chunk of
+            // tiny lines is more arguments than a call may take (review).
+            if (added.length > MAX_LINES) added.splice(0, added.length - MAX_LINES);
+            for (const l of added) this.lines.push(l);
             if (this.lines.length > MAX_LINES) this.lines.splice(0, this.lines.length - MAX_LINES);
             this.appendToBuffer(added);
         }
@@ -160,10 +193,9 @@ export const LogsView = GObject.registerClass(
         matches(l) {
             if (!this.levels.has(l.level)) return false;
             if (!this.filter) return true;
-            if (this.filter.startsWith('re:')) {
-                try { return new RegExp(this.filter.slice(3), 'i').test(l.text); } catch (e) { return true; }
-            }
-            return l.text.toLowerCase().includes(this.filter.toLowerCase());
+            if (this.filterBad) return false;
+            if (this.filterRe) return this.filterRe.test(l.text);
+            return l.text.toLowerCase().includes(this.filterLower);
         }
 
         appendToBuffer(added) {
@@ -189,18 +221,25 @@ export const LogsView = GObject.registerClass(
         rerender() {
             this.buffer.set_text('', -1);
             this.appendToBuffer(this.lines);
-            if (!this.lines.length) this.status.set_label(`0 lines · ${this.path}`);
+            if (this.filterBad) this.status.set_label(`invalid regex — nothing shown · ${this.path}`);
+            else if (!this.lines.length) this.status.set_label(`0 lines · ${this.path}`);
         }
 
         scrollToEnd() {
-            GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            if (this.scrollIdle) return; // one pending scroll is enough
+            this.scrollIdle = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                this.scrollIdle = 0;
+                if (this.torn) return GLib.SOURCE_REMOVE;
                 const adj = this.scroller.get_vadjustment();
                 adj.set_value(adj.get_upper() - adj.get_page_size());
                 return GLib.SOURCE_REMOVE;
             });
         }
 
+        /** The window is closing: no source may outlive the widgets it touches (review). */
         teardown() {
+            this.torn = true;
+            if (this.scrollIdle) { GLib.source_remove(this.scrollIdle); this.scrollIdle = 0; }
             try { this.monitor?.cancel(); } catch (e) { /* already gone */ }
         }
     });

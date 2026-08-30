@@ -1,6 +1,6 @@
 // Headless: gjs -m tools/workspace-monitor/tests/procs.test.js
 import System from 'system';
-import { classify, parseStat, parseRssKb, parsePssKb, parseUnit, CLK_TCK } from '../lib/procs.js';
+import { classify, parseStat, parseRssKb, parsePssKb, parseUnit, cpuPercent, sameProcess, CLK_TCK } from '../lib/procs.js';
 
 let failures = 0;
 const check = (name, ok) => { if (ok) print(`ok - ${name}`); else { failures++; print(`FAIL - ${name}`); } };
@@ -42,6 +42,17 @@ check('Pss parses', parsePssKb('Rss:   147812 kB\nPss:    67939 kB\n') === 67939
 check('Pss absent → null', parsePssKb('') === null);
 check('unit from cgroup', parseUnit('0::/user.slice/user-1000.slice/user@1000.service/app.slice/workspace-bar.service\n') === 'workspace-bar.service');
 check('unit: compositor in session.slice', parseUnit('0::/user.slice/user-1000.slice/user@1000.service/session.slice/workspace-compositor.service') === 'workspace-compositor.service');
+
+// The sampler's arithmetic, without /proc.
+check('cpu: the first sample is 0', cpuPercent(undefined, 500, 10.0) === 0);
+check('cpu: 50 ticks over one second of one core is 50%', Math.abs(cpuPercent({ ticks: 100, at: 9.0 }, 150, 10.0) - 50) < 1e-9);
+check('cpu: 100 ticks over two seconds is 50%', Math.abs(cpuPercent({ ticks: 0, at: 8.0 }, 100, 10.0) - 50) < 1e-9);
+check('cpu: a tick regression clamps to 0', cpuPercent({ ticks: 200, at: 9.0 }, 150, 10.0) === 0);
+check('cpu: no time elapsed is 0, not NaN', cpuPercent({ ticks: 100, at: 10.0 }, 150, 10.0) === 0);
+check('same process while starttime matches', sameProcess({ starttime: 4242 }, { starttime: 4242 }) === true);
+check('a recycled pid is a different process', sameProcess({ starttime: 4242 }, { starttime: 9000 }) === false);
+check('no previous sample is not the same process', sameProcess(undefined, { starttime: 1 }) === false);
+check('stat: too few fields → null', parseStat('1 (x) S 1') === null);
 
 if (failures) { print(`${failures} failure(s)`); System.exit(1); }
 print('all procs checks passed');
