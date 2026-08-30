@@ -1307,6 +1307,15 @@ impl Layout for Tiled {
         // no-op map keeps z-order — and is also the configure-storm guard.
         for (id, geo) in computed {
             if !changed_ids.contains(&id) {
+                // Unchanged tile: no re-map (z-order) and no size — but its tiled
+                // states are re-asserted, a no-op configure unless something shed
+                // them (a floating screen's sweep while the window was in transit
+                // between screens). Tiles wear them, floats do not, on every arrange
+                // from both sides.
+                if let Some(toplevel) = by_id.get(&id).and_then(|w| w.toplevel()) {
+                    toplevel.with_pending_state(|state| crate::layout::set_tiled_states(state, true));
+                    toplevel.send_pending_configure();
+                }
                 continue;
             }
             let Some(window) = by_id.get(&id) else {
