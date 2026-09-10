@@ -593,6 +593,13 @@ pub struct DisplayState {
     /// app can never strand an unusable layout — and nothing is persisted
     /// until confirmed.
     pub pending_revert: Option<HashMap<String, MonitorConfig>>,
+    /// Ports the kernel calls connected but that have no monitor behind them, by
+    /// connector name, with the reason. A dock, hub or KVM keeps its DisplayPort
+    /// link "connected" after the monitor is unplugged — no EDID, no physical
+    /// size — and lighting that up made a phantom screen windows could be lost
+    /// on. Remembered so the port stays dark until it presents an EDID again
+    /// (see `udev::phantom_reason`).
+    pub phantom: HashMap<String, String>,
 }
 
 impl DisplayState {

@@ -161,7 +161,8 @@ const CONTENT_FIT = {
  * everyone sharp, against 22.0MB for one texture per aspect. Same memory, much more
  * machinery, and no plain Gtk.Picture.
  *
- * Cleared on every rebuild, so it never outlives the config that produced it.
+ * Survives a rebuild on purpose (see rebuildAll): the key names everything that
+ * decides the pixels, so a changed wallpaper decodes and an unchanged one is reused.
  */
 let _textures = new Map();
 /**
@@ -177,6 +178,7 @@ let _textures = new Map();
  * session — in the component whose entire purpose here was to stop doing that.
  */
 const MAX_TEXTURES = 6;
+/** Only for a deliberate reset; a rebuild no longer clears (see rebuildAll). */
 function clearTextureCache() {
     _textures = new Map();
 }
@@ -198,7 +200,17 @@ function decodeForScreen(path, mode, target) {
     // Rounded, because 1920/1080 and 2560/1440 are the same shape but not the same
     // float. Four places is finer than any real monitor's aspect and coarse enough
     // that arithmetic noise does not split a shape in two.
-    const key = `${path}|${mode}|${(w / h).toFixed(4)}`;
+    // The mtime is part of the key so the cache can OUTLIVE a rebuild. Everything that
+    // changes the pixels is in here: the file, its contents, the mode, and the shape.
+    let mtime = 0;
+    try {
+        mtime = Gio.File.new_for_path(path)
+            .query_info('time::modified', Gio.FileQueryInfoFlags.NONE, null)
+            .get_attribute_uint64('time::modified');
+    } catch (e) {
+        mtime = 0;   // unreadable: fall through and decode, the loader will complain
+    }
+    const key = `${path}|${mode}|${(w / h).toFixed(4)}|${mtime}`;
     const hit = _textures.get(key);
     if (hit) rememberTexture(key, hit);   // a hit is a use: keep it, drop something older
     // A cached texture is reusable when it is at least as big as this screen needs;
@@ -207,6 +219,7 @@ function decodeForScreen(path, mode, target) {
     const shareable = mode === 'cover' || mode === 'fill';
     if (shareable && hit && hit.get_width() >= w && hit.get_height() >= h) return hit;
     try {
+        if (!imageSizeSane(path)) return null;
         const info = GdkPixbuf.Pixbuf.get_file_info(path);
         const iw = info ? info[1] : 0;
         const ih = info ? info[2] : 0;
@@ -232,14 +245,24 @@ function decodeForScreen(path, mode, target) {
                 : GdkPixbuf.Pixbuf.new_from_file_at_scale(path, w, -1, true);
             const cw = Math.min(w, pb.get_width());
             const ch = Math.min(h, pb.get_height());
-            // A METHOD on the pixbuf, not a static: gdk_pixbuf_new_subpixbuf takes the
-            // source as its first argument.
-            pb = pb.new_subpixbuf(
+            // copy_area into a FRESH pixbuf, not new_subpixbuf.
+            //
+            // A sub-pixbuf is a VIEW: it shares the parent's buffer and keeps the
+            // parent's rowstride, so a texture made from it holds every pixel the crop
+            // was supposed to throw away. Measured with six textures cropped from a
+            // 3072x1920 parent down to 1080x1920 — which is exactly what a portrait
+            // screen asks for here — 25.2 MB each as a sub-pixbuf against 11.7 MB each
+            // copied into their own buffer, where the crop itself is 7.9 MB.
+            //
+            // `.copy()` does NOT fix it: it preserves the parent's stride and measured
+            // 26.2 MB. The destination has to be allocated at the crop's own size.
+            const cropped = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, true, 8, cw, ch);
+            pb.copy_area(
                 Math.floor((pb.get_width() - cw) / 2),
                 Math.floor((pb.get_height() - ch) / 2),
-                cw,
-                ch
+                cw, ch, cropped, 0, 0
             );
+            pb = cropped;
         }
         const texture = Gdk.Texture.new_for_pixbuf(pb);
         if (shareable) rememberTexture(key, texture);
@@ -254,13 +277,8 @@ function decodeForScreen(path, mode, target) {
 // image can't be loaded (caller falls back to the solid color).
 function makeImageWidget(path, mode, target) {
     if (mode === 'tile') {
-        let pixbuf;
-        try {
-            pixbuf = GdkPixbuf.Pixbuf.new_from_file(path);
-        } catch (e) {
-            logError(e, `the-wallpaper: could not load ${path} for tiling`);
-            return null;
-        }
+        const pixbuf = decodeTile(path, target);
+        if (!pixbuf) return null;
         const area = new Gtk.DrawingArea({ hexpand: true, vexpand: true });
         area.set_draw_func((_a, cr, w, h) => {
             // Paint the pixbuf as a REPEAT pattern over the whole output → a tiled wall.
@@ -274,12 +292,83 @@ function makeImageWidget(path, mode, target) {
         return area;
     }
     const picture = new Gtk.Picture({ content_fit: CONTENT_FIT[mode] || Gtk.ContentFit.COVER, can_shrink: true });
-    // Decoded at the screen's size when we know it. set_filename is the fallback for
-    // callers with no monitor in hand; it decodes the file at its full size.
-    const texture = decodeForScreen(path, mode, target);
-    if (texture) picture.set_paintable(texture);
-    else picture.set_filename(path);
+    // Decoded at the screen's size when we know it. A decode that FAILS with a
+    // screen in hand is a failed image — return null so a folder skips it
+    // (firstDecodable exists for exactly that, and used to be handed a Picture
+    // whatever happened). set_filename is only for callers with no monitor in
+    // hand; it decodes the file at its full size.
+    if (target) {
+        const texture = decodeForScreen(path, mode, target);
+        if (!texture) return null;
+        picture.set_paintable(texture);
+    } else {
+        // GTK decodes this at full size too: the same header check applies.
+        try {
+            if (!imageSizeSane(path)) return null;
+        } catch (e) {
+            return null;
+        }
+        picture.set_filename(path);
+    }
     return picture;
+}
+
+// The pixbuf a tiled wallpaper repeats: decoded once per file+screen (the same
+// LRU as the textures, keyed the same way) and never larger than the screen —
+// a tile drawn from (0, 0) with REPEAT only ever shows its top-left screen's
+// worth, so anything beyond that is pixels held for nothing. It used to be the
+// whole file, every rebuild, per monitor. `null` when the file does not decode.
+function decodeTile(path, target) {
+    const w = target && target.w > 0 ? target.w : 0;
+    const h = target && target.h > 0 ? target.h : 0;
+    let mtime = 0;
+    try {
+        mtime = Gio.File.new_for_path(path)
+            .query_info('time::modified', Gio.FileQueryInfoFlags.NONE, null)
+            .get_attribute_uint64('time::modified');
+    } catch (e) {
+        mtime = 0;
+    }
+    const key = `${path}|tile|${w}x${h}|${mtime}`;
+    const hit = _textures.get(key);
+    if (hit) {
+        rememberTexture(key, hit);
+        return hit;
+    }
+    try {
+        if (!imageSizeSane(path)) return null;
+        let pb = GdkPixbuf.Pixbuf.new_from_file(path);
+        if (w > 0 && h > 0 && (pb.get_width() > w || pb.get_height() > h)) {
+            const cw = Math.min(w, pb.get_width());
+            const ch = Math.min(h, pb.get_height());
+            const cropped = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, pb.get_has_alpha(), 8, cw, ch);
+            pb.copy_area(0, 0, cw, ch, cropped, 0, 0); // a fresh buffer, not a view
+            pb = cropped;
+        }
+        rememberTexture(key, pb);
+        return pb;
+    } catch (e) {
+        logError(e, `the-wallpaper: could not load ${path} for tiling`);
+        return null;
+    }
+}
+
+// Before any decode: the header's dimensions, as an AREA. What a decode
+// allocates is width × height × 4 bytes before anything can scale it down, so
+// the bound is on pixels, not on either edge: a 20000×2000 panorama for five
+// screens is 40 Mpx and fine, a 16384×16384 square is 268 Mpx (a gigabyte) and
+// is not a wallpaper. 100 Mpx is well above any spanning image and caps the
+// transient at 400 MB.
+const MAX_IMAGE_PIXELS = 100_000_000;
+function imageSizeSane(path) {
+    const info = GdkPixbuf.Pixbuf.get_file_info(path);
+    if (!info || !info[0]) return true; // unknown format: let the loader decide
+    const [, iw, ih] = info;
+    if (iw * ih > MAX_IMAGE_PIXELS) {
+        log(`the-wallpaper: ${path} is ${iw}x${ih}; refusing to decode more than ${MAX_IMAGE_PIXELS / 1e6} Mpx`);
+        return false;
+    }
+    return true;
 }
 
 // ---- Folder source (slideshow / random / static from a directory of images) ------------
@@ -589,8 +678,18 @@ app.connect('activate', () => {
 // Restart=always would trip the start-limit when the user click-browses
 // wallpapers. Reloading in place has no such cliff, and no black flash.
 function rebuildAll() {
-    // The old textures belong to the old config; a new one may point somewhere else.
-    clearTextureCache();
+    // The texture cache DELIBERATELY SURVIVES a rebuild.
+    //
+    // Clearing it here meant every rebuild re-decoded the source for every monitor, and
+    // decoding is the expensive part twice over: a 5120x3200 JPEG costs real time, and
+    // GdkPixbuf's scaled JPEG path leaks about 4 MB per call — measured in isolation,
+    // with every reference dropped and a forced collection between rounds. Three
+    // monitors, and a rebuild is triggered by any config edit or monitor event.
+    //
+    // Keeping it is safe because the key already names everything that decides the
+    // pixels: the path, the file's mtime, the scaling mode and the screen's shape. A
+    // wallpaper that actually changed produces a different key and decodes; one that
+    // did not is reused. The LRU bound still caps what is held.
     closeDesktopPopovers(); // an open popover must not ride through the unparent
     for (const w of _windows.splice(0)) {
         try {

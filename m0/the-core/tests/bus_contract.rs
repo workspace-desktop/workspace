@@ -34,6 +34,8 @@ struct Driver {
     /// Core re-reads config.json here; the contract under test is only that the
     /// privileged method marshals across the bridge at all.
     reload_input_seen: Arc<AtomicBool>,
+    /// Flipped when a `Windows1.SetState` reaches the compositor side.
+    set_state_seen: Arc<AtomicBool>,
 }
 
 impl Driver {
@@ -80,6 +82,8 @@ fn shell_bus_contract_roundtrip() {
     let conn_drv = conn.clone();
     let reload_seen = Arc::new(AtomicBool::new(false));
     let reload_seen_drv = reload_seen.clone();
+    let set_state_seen = Arc::new(AtomicBool::new(false));
+    let set_state_seen_drv = set_state_seen.clone();
     let driver = std::thread::spawn(move || {
         let mut event_loop: EventLoop<Driver> = EventLoop::try_new().unwrap();
         event_loop
@@ -90,6 +94,10 @@ fn shell_bus_contract_roundtrip() {
                     Event::Msg(DbusCmd::ReloadInput) => {
                         st.reload_input_seen.store(true, Ordering::SeqCst)
                     }
+                    Event::Msg(DbusCmd::SetWindowState { id, state, value }) => {
+                        assert_eq!((id, state.as_str(), value), (1, "minimized", true));
+                        st.set_state_seen.store(true, Ordering::SeqCst)
+                    }
                     _ => {}
                 }
             })
@@ -99,6 +107,7 @@ fn shell_bus_contract_roundtrip() {
             shared: shared_drv,
             conn: conn_drv,
             reload_input_seen: reload_seen_drv,
+            set_state_seen: set_state_seen_drv,
         };
         while running_thread.load(Ordering::SeqCst) {
             event_loop
@@ -176,6 +185,40 @@ fn shell_bus_contract_roundtrip() {
 
     // Core1.ReloadInput: the settings app's "apply the input section now" verb.
     // Fire-and-forget on the bus, so poll for the compositor side to observe it.
+    // Windows1.SetState: a real method now (minimised / maximised / fullscreen).
+    // The name check comes first — an unknown state is InvalidArgs before any
+    // privilege check — and a known one is carried to the compositor as
+    // DbusCmd::SetWindowState. (What the compositor then does needs a window.)
+    let windows = Proxy::new(
+        &client,
+        test_name.as_str(),
+        the_core::bus::WINDOWS_PATH,
+        "org.theshell.Windows1",
+    )
+    .unwrap();
+    let unknown = windows.call::<_, _, ()>("SetState", &(1u32, "sideways", true));
+    match unknown {
+        Err(zbus::Error::MethodError(name, _, _)) => assert_eq!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.InvalidArgs",
+            "unknown state name"
+        ),
+        other => panic!("SetState(sideways) should be InvalidArgs, got {other:?}"),
+    }
+    // This test binary lives next to the compositor's own build output, which the
+    // authorisation rule treats as a shell component — so a known state goes
+    // through, and must arrive on the compositor side as SetWindowState.
+    windows
+        .call::<_, _, ()>("SetState", &(1u32, "minimized", true))
+        .expect("SetState(minimized) from a component");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !set_state_seen.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < deadline,
+            "SetState never reached the compositor side"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     core.call::<_, _, ()>("ReloadInput", &()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
     while !reload_seen.load(Ordering::SeqCst) {

@@ -251,6 +251,8 @@ let ws = null; // Workspaces1 proxy
 let overview = null; // Overview1 proxy
 let activeWs = 0;
 let rebuild = () => {};
+let resetView = () => {}; // the per-open reset when the grid is already built (see show)
+let gridBuilt = false; // pages exist (prewarm or a previous open) — show() resets, not rebuilds
 let rebuildStrip = () => {}; // reassigned in activate — show()'s async refresh calls it
 let weSetOverview = false;
 
@@ -313,7 +315,18 @@ function show(echo = true) {
             return GLib.SOURCE_REMOVE;
         });
     }
-    rebuild();
+    // The pre-warm (and every earlier open) already built the pages: hundreds of
+    // icon cells. Rebuilding them on every open threw that work away and held the
+    // click for seconds with the overview sitting blank behind (report: "took
+    // really long, hung the system a second"). Reset the VIEW — folder closed,
+    // first page, fresh workspace strip — and keep the cells. `gridBuilt`, not the
+    // page list: that lives inside activate's scope, and reaching for it from here
+    // threw at open time and no grid appeared at all (report).
+    if (gridBuilt) {
+        resetView();
+    } else {
+        rebuild();
+    }
     visible = true;
     win.set_opacity(0); // fade in from transparent (fadeTo below) — no hard pop
     win.set_visible(true);
@@ -466,7 +479,12 @@ app.connect('activate', () => {
         for (const e of ['TOP', 'BOTTOM', 'LEFT', 'RIGHT']) {
             LayerShell.set_anchor(win, LayerShell.Edge[e], true);
         }
-        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND);
+        // EXCLUSIVE, not ON_DEMAND: this is a modal overlay (typing goes to it,
+        // Esc closes it), and the compositor treats only exclusive layers as
+        // modal owners of the keyboard. An on-demand layer gets the keyboard when
+        // it maps or is clicked and gives it back when a window is clicked — right
+        // for a bar or the wallpaper's edit HUD, wrong for a full-screen overlay.
+        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE);
         LayerShell.set_exclusive_zone(win, -1);
     }
 
@@ -907,6 +925,12 @@ app.connect('activate', () => {
         }
     };
 
+    resetView = () => {
+        closeFolderView();
+        rebuildStrip();
+        if (pageNames.length) stack.set_visible_child_name(pageNames[0]);
+        syncDots();
+    };
     rebuild = () => {
         closeFolderView();
         rebuildStrip();
@@ -973,6 +997,7 @@ app.connect('activate', () => {
             dots.append(dot);
         }
         showPage(pageNames[0]);
+        gridBuilt = true;
         stack.set_visible(true);
         dots.set_visible(true);
         syncDots();

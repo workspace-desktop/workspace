@@ -619,14 +619,21 @@ impl TheCore {
     ///
     /// [`GutterResizeGrab`]: crate::grabs::GutterResizeGrab
     /// [`Layout::resize_gutter`]: crate::layout::Layout::resize_gutter
-    pub fn resize_active_gutter(&mut self, gutter: &layout::Gutter, delta_fraction: f32) {
-        // The gutter belongs to one screen's layout — resolve it from the gutter's
-        // own rect rather than assuming the primary output.
-        let centre = smithay::utils::Point::<f64, smithay::utils::Logical>::from((
-            (gutter.rect.loc.x + gutter.rect.size.w / 2) as f64,
-            (gutter.rect.loc.y + gutter.rect.size.h / 2) as f64,
-        ));
-        let out = self.output_name_at(centre);
+    pub fn resize_active_gutter(
+        &mut self,
+        gutter: &layout::Gutter,
+        output: &str,
+        delta_fraction: f32,
+    ) {
+        // The gutter belongs to one screen's layout: the one the drag STARTED on,
+        // carried by the grab. Resolving it from the gutter's rect on every motion
+        // fell back to the primary screen once the drag's screen was unplugged, and
+        // node ids are per tree — the delta then resized an unrelated split there.
+        // Teardown cancels the grab too; this is the guard for the motion that
+        // races it.
+        if !self.space.outputs().any(|o| o.name() == output) {
+            return;
+        }
         // Coalesced: the motion accumulates and one arrange runs per frame (a 16 ms
         // timer), instead of an arrange_all — every screen, every tile — per pointer
         // event. One grab at a time, so a pending entry is always this gutter's.
@@ -641,7 +648,7 @@ impl TheCore {
         }
         match self.gutter_pending.as_mut() {
             Some((_, _, pending)) => *pending += delta_fraction,
-            None => self.gutter_pending = Some((*gutter, out, delta_fraction)),
+            None => self.gutter_pending = Some((*gutter, output.to_string(), delta_fraction)),
         }
         if !self.gutter_flush_armed {
             let flush = Timer::from_duration(std::time::Duration::from_millis(16));
@@ -704,6 +711,13 @@ impl TheCore {
                 layout.drag_end(space, area, window, pos)
             });
         }
+        // The window's COMMITTED size is still the pre-drop one — for a drag-restored
+        // maximised window, the maximised size the client has not shed yet — so its
+        // centre may still lie on the screen it came from, and `arrange_all`'s
+        // `reconcile_window_outputs` would read that stale centre and hand the window
+        // straight back (review: a 2560-wide browser dropped on a 1080-wide portrait
+        // screen bounced to the primary). The hand-over above set `reconcile_exempt`
+        // for exactly this; a same-screen drop needs none.
         self.arrange_all();
         self.queue_redraw();
         // Tiles moved under a possibly-stationary cursor, but we're inside the grab's
@@ -728,6 +742,13 @@ impl TheCore {
         }
 
         // Where does it live now? (One pass: workspace + stash index together.)
+        // A minimised window is on no workspace's stash; moving it is re-pointing
+        // where it will be restored (review). Nothing to map or unmap.
+        if let Some(m) = self.minimized.iter_mut().find(|m| &m.window == window) {
+            m.workspace_id = self.workspaces[target].stable_id;
+            self.refresh_windows_snapshot();
+            return;
+        }
         let in_active = self.space.elements().any(|w| w == window);
         let stash_pos = if in_active {
             None
@@ -930,6 +951,14 @@ impl TheCore {
             self.arrange_all();
             self.queue_redraw();
         }
+        // A minimised window is in neither the Space nor a stash; every caller of
+        // this reaper must drop its record too, or closes would grow the list
+        // forever (CodeRabbit). toplevel_destroyed also clears its fullscreen origin.
+        self.minimized.retain(|m| {
+            !m.window
+                .toplevel()
+                .is_some_and(|t| t.wl_surface() == surface)
+        });
         // Reap from every inactive workspace's stash too (Space::refresh only reaps
         // the active space — M0.6 stashed-window reaping). Each reaped window is
         // forgotten by ITS workspace's layout first, so a non-floating layout
@@ -964,6 +993,10 @@ impl TheCore {
         self.workspace_invariant_running = true;
         let before = self.workspaces.len();
         let index_before = self.active_workspace;
+        // Composition, not just count: the Dynamic branch can drop the emptied
+        // active workspace AND append a fresh spare in one pass — same length,
+        // different workspaces — and the published layout list must follow (review).
+        let ids_before: Vec<u64> = self.workspaces.iter().map(|w| w.stable_id).collect();
         // An ACTIVE but emptied fullscreen home (its window died) must not
         // linger as a ghost: step off it first so compaction can take it.
         if self.workspaces[self.active_workspace].fullscreen_home
@@ -992,6 +1025,14 @@ impl TheCore {
                 }
                 while self.workspaces.len() > count {
                     let ws = self.workspaces.pop().expect("len > count >= 1");
+                    // Its minimised windows fold like its stashed ones: they restore
+                    // into the last workspace kept, not whichever is active by then.
+                    let keep = self.workspaces[count - 1].stable_id;
+                    for m in &mut self.minimized {
+                        if m.workspace_id == ws.stable_id {
+                            m.workspace_id = keep;
+                        }
+                    }
                     // Fold the removed workspace's windows into the last kept
                     // one (GNOME's static-workspace behaviour on shrink).
                     for (w, loc) in ws.stashed {
@@ -1013,10 +1054,18 @@ impl TheCore {
                 let occupied: Vec<bool> = (0..self.workspaces.len())
                     .map(|i| self.workspace_occupied(i))
                     .collect();
+                // The spare — the one empty workspace kept to the right — exists so
+                // there is always somewhere to put the next window. When the
+                // workspace being LOOKED AT is itself empty it already is that
+                // somewhere: no second empty beside it (report: "keep one empty to
+                // the right, but not when the one you are looking at is empty").
+                // A fullscreen home is never the spare, empty or not.
+                let active_empty = !occupied[self.active_workspace]
+                    && !self.workspaces[self.active_workspace].fullscreen_home;
                 let mut keep: Vec<bool> = Vec::with_capacity(self.workspaces.len());
                 for (i, ws) in self.workspaces.iter().enumerate() {
                     let is_active = ws.stable_id == active_id;
-                    let is_last = i == occupied.len() - 1;
+                    let is_last = i == occupied.len() - 1 && !active_empty;
                     // An orphaned fullscreen home is ALWAYS collapsible — it
                     // exists solely for its (now gone) window.
                     let orphan_home = ws.fullscreen_home && !occupied[i] && !is_active;
@@ -1042,9 +1091,12 @@ impl TheCore {
                     .position(|w| w.stable_id == active_id)
                     .unwrap_or_else(|| self.active_workspace.min(self.workspaces.len() - 1));
                 // Exactly one trailing empty: append when the tail is occupied
-                // (or is a fullscreen home, which must not double as "the empty").
+                // (or is a fullscreen home, which must not double as "the empty") —
+                // unless the active workspace is empty and so already the spare.
                 let last = self.workspaces.len() - 1;
-                if self.workspace_occupied(last) || self.workspaces[last].fullscreen_home {
+                if !active_empty
+                    && (self.workspace_occupied(last) || self.workspaces[last].fullscreen_home)
+                {
                     self.workspaces.push(crate::layout::Workspace::new_of(crate::state::layout_config().new_workspaces));
                 }
             }
@@ -1058,6 +1110,8 @@ impl TheCore {
             .unwrap_or_else(|| self.active_workspace.min(self.workspaces.len() - 1));
 
         let now = self.workspaces.len();
+        let composition_changed =
+            now != before || self.workspaces.iter().map(|w| w.stable_id).ne(ids_before.iter().copied());
         self.shared.set_active(self.active_workspace as u32);
         if self.active_workspace != index_before {
             // Compaction renumbered the active workspace: the bar tracks its
@@ -1068,7 +1122,7 @@ impl TheCore {
                 ));
             }
         }
-        if now != before {
+        if composition_changed {
             self.shared.set_workspace_count(now as u32);
             if let Some(tx) = &self.bus_signal_tx {
                 let _ = tx.send(crate::bus::BusSignal::WorkspacesChanged(now as u32));
@@ -1081,17 +1135,24 @@ impl TheCore {
         // re-entrant paths (the guard makes them no-ops, but activate paths
         // still publish snapshots). One fresh publish after settling; the
         // nested invariant call it triggers finds nothing to do.
-        if now != before || self.active_workspace != index_before {
+        if composition_changed || self.active_workspace != index_before {
             self.refresh_windows_snapshot();
         }
     }
 
     /// Whether workspace `idx` holds any window (live windows only).
     fn workspace_occupied(&self, idx: usize) -> bool {
+        // A minimised window still belongs to its workspace; collapsing that
+        // workspace would leave it nowhere to be restored to.
+        let stable = self.workspaces[idx].stable_id;
+        let minimised_here = self
+            .minimized
+            .iter()
+            .any(|m| m.workspace_id == stable && m.window.alive());
         if idx == self.active_workspace {
-            self.space.elements().next().is_some()
+            self.space.elements().next().is_some() || minimised_here
         } else {
-            self.workspaces[idx].stashed.iter().any(|(w, _)| w.alive())
+            self.workspaces[idx].stashed.iter().any(|(w, _)| w.alive()) || minimised_here
         }
     }
 
@@ -1143,7 +1204,11 @@ impl TheCore {
     /// (inserted right after the active one) and switch to it. Dynamic policy
     /// only — under Fixed the caller fullscreens in place. Returns whether the
     /// window moved.
-    pub fn fullscreen_to_new_workspace(&mut self, window: &Window) -> bool {
+    pub fn fullscreen_to_new_workspace(
+        &mut self,
+        window: &Window,
+        home_output: &smithay::output::Output,
+    ) -> bool {
         if !matches!(
             self.workspace_policy,
             crate::workspace::WorkspacePolicy::Dynamic
@@ -1156,6 +1221,13 @@ impl TheCore {
         let Some(st) = layout::window_state(window) else {
             return false;
         };
+        // `home_output`: the screen the home fills — the CALLER resolves it from the
+        // window's centre (`TheCore::home_output_for`) BEFORE this move, since the
+        // remap below leaves the window at the home's origin with its old size and
+        // a re-query afterwards could answer a neighbouring screen. With no output
+        // at all the caller does not get here: the session idles blind and the
+        // window fullscreens where it is. (This used to be an `.expect`, and a
+        // client asking for fullscreen in that state took the compositor down.)
         // Even a LONE window moves to a dedicated home: staying in a Mixed/
         // Tiled layout would let the next launched window re-tile the
         // "fullscreen" one. (Its old workspace empties and collapses.)
@@ -1168,15 +1240,7 @@ impl TheCore {
         home.fullscreen_home = true;
         let home_loc = self
             .space
-            .output_geometry(
-                &self
-                    .space
-                    .outputs_for_element(window)
-                    .first()
-                    .cloned()
-                    .or_else(|| self.space.outputs().next().cloned())
-                    .expect("an output exists while windows are mapped"),
-            )
+            .output_geometry(home_output)
             .map(|g| g.loc)
             .unwrap_or_default();
 

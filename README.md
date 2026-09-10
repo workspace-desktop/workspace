@@ -1,5 +1,7 @@
 # Workspace
 
+[![CI](https://github.com/SilasVogt/Workspace/actions/workflows/ci.yml/badge.svg)](https://github.com/SilasVogt/Workspace/actions/workflows/ci.yml) [![Nightly](https://github.com/SilasVogt/Workspace/actions/workflows/nightly.yml/badge.svg)](https://github.com/SilasVogt/Workspace/releases/tag/nightly)
+
 A Wayland desktop shell written from scratch. The compositor is Rust on Smithay. Everything you actually see, the bar, the launcher, the settings app, the wallpaper, is a separate GJS and GTK4 program talking to the compositor over D-Bus.
 
 It follows GNOME's design closely on purpose. The goal is a desktop that feels familiar to use and is possible to read, change and debug one piece at a time.
@@ -52,14 +54,26 @@ As a real session, which installs to `~/.local/lib/workspace` and adds a session
 bash m0/session/install-systemd-session.sh
 ```
 
-Then log out and pick "Workspace (systemd)". Read `m0/session/RUNNING-AS-A-SESSION.md` first. It explains what the installer touches and how to get back out.
+Then log out and pick "Workspace (systemd)". Read `m0/RUNNING-AS-A-SESSION.md` first. It explains what the installer touches and how to get back out.
+
+From then on, one command builds and installs the checkout again:
+
+```bash
+workspace-update            # build (niced) → install → restart the bar/wallpaper/notifications that changed
+workspace-update --pull     # git pull --ff-only first
+workspace-update <checkout> # switch to installing a different checkout
+```
+
+It only asks for sudo when a root-owned file (the session entry, portal routing) actually differs. When the compositor binary changed it says so and leaves the logging-out to you.
 
 ## Working on it
 
 ```bash
-cd m0/the-core && cargo test        # 105 tests
+cd m0/the-core && cargo test        # 151 tests
 node m0/the-bar/tests/items.test.js # the bar's pure logic
 ```
+
+`CONTRIBUTING.md` lists the full set; CI runs them on every pull request. A prebuilt tarball of `main` is published every night as the [`nightly` pre-release](https://github.com/SilasVogt/Workspace/releases/tag/nightly).
 
 The compositor writes to `~/.local/state/workspace/session.log`, not the journal. That is the first place to look when something goes wrong. `m0/stall-probe.js` answers "who stopped responding" when the desktop hitches, by measuring the compositor's own main loop separately from the machine's.
 
@@ -67,4 +81,4 @@ The compositor writes to `~/.local/state/workspace/session.log`, not the journal
 
 ## Licence
 
-GPL-3.0. See `LICENSE`.
+GPL-3.0. See `LICENSE`. Parts of the compositor began as Smithay's example code, which is MIT; `NOTICE.md` lists them with the licence text.
