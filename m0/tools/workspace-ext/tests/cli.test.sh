@@ -131,5 +131,11 @@ gjs -m "$CLI" remove from-registry@theshell >/dev/null 2>&1 || true
 ( cd "$T/cwd" && gjs -m "$CLI" install from-registry@theshell >/dev/null )
 check "a bare uuid installs from the registry, not from a same-named local file" 3 \
     "$(gjs -m "$CLI" info from-registry@theshell --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["installed"]["version"])')"
+# Control characters from a manifest never reach the terminal as such.
+mkdir -p "$T/data/theshell/bar/extensions/esc@theshell"
+printf '{ "uuid": "esc@theshell", "name": "Evil\u001b]52;c;aGVsbG8=\u0007name", "api-version": 1 }' > "$T/data/theshell/bar/extensions/esc@theshell/metadata.json"
+echo "export function enable() {}" > "$T/data/theshell/bar/extensions/esc@theshell/extension.js"
+check "control characters are stripped from human output" 0 \
+    "$(gjs -m "$CLI" list | grep -c $'\x1b')"
 [ "$fail" = 0 ] && echo "cli.test.sh: all passed"
 exit $fail

@@ -236,7 +236,13 @@ const json = argv.includes('--json');
 const args = argv.filter((a) => a !== '--json');
 const cmd = args[0] || 'help';
 
-const out = (value, human) => print(json ? JSON.stringify(value, null, 2) : human);
+// Human output carries registry- and manifest-controlled strings (names,
+// versions, descriptions). Control characters in them would be terminal
+// escape sequences on the way out — a forged table, or an OSC 52 clipboard
+// write, from nothing more than running `available` (review). JSON output
+// escapes them by construction; the human text has them replaced here.
+const plain = (text) => `${text}`.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '?');
+const out = (value, human) => print(json ? JSON.stringify(value, null, 2) : plain(human));
 // Exit 1 = the operation failed; 2 = the invocation was wrong (see the header).
 const fail = (message, code = 1) => { printerr(`workspace-ext: ${message}`); imports.system.exit(code); };
 const table = (rows) => rows.map((r) => r.join('  ')).join('\n');
