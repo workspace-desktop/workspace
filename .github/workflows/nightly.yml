@@ -41,11 +41,14 @@ jobs:
     steps:
       # Always main, whatever branch a manual run was started from: the release
       # notes say "a build of main" and the rolling tag must not lie.
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: main
           fetch-depth: 0
           fetch-tags: true
+          # The build runs dependency build scripts; none of them should find a
+          # write-capable token in .git/config. gh gets GH_TOKEN explicitly below.
+          persist-credentials: false
 
       # A nightly that is byte-for-byte the previous one is noise in the release
       # list. Skip unless main moved (or someone asked for it explicitly).
@@ -74,12 +77,12 @@ jobs:
             libwayland-dev libxkbcommon-dev libpixman-1-dev \
             libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master, 2026-09
         if: steps.changed.outputs.build == 'true'
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: steps.changed.outputs.build == 'true'
         with:
           workspaces: |
@@ -104,7 +107,7 @@ jobs:
           VERSION: ${{ steps.changed.outputs.version }}
         run: bash .github/scripts/package-nightly.sh "$VERSION" dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: steps.changed.outputs.build == 'true'
         with:
           name: ${{ steps.changed.outputs.version }}
@@ -126,7 +129,7 @@ jobs:
             echo "Automated build of \`main\` at $(git rev-parse HEAD), $(date -u '+%Y-%m-%d %H:%M UTC')."
             echo
             echo "Install with \`bash m0/session/install-systemd-session.sh --no-build\` from the unpacked tree."
-            echo "Binaries are linked against Ubuntu 24.04 (glibc 2.39). See \`m0/RUNNING-AS-A-SESSION.md\`."
+            echo "Binaries are linked against Ubuntu 24.04 (glibc 2.39), $(uname -m). See \`m0/RUNNING-AS-A-SESSION.md\`."
             echo
             echo "Last commits:"
             git log --no-merges -8 --format='- %h %s'

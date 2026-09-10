@@ -43,8 +43,11 @@ SOFTWARE.
 
 ## Rust dependencies
 
-Every crate the two Rust programs link is under a permissive licence (MIT,
-Apache-2.0, BSD, ISC, Zlib, Unicode-3.0, MPL-2.0 or CDLA-Permissive-2.0 for the
-`webpki-roots` certificate bundle). `deny.toml` at the repository root is the
-allow list that CI checks against; `cargo deny list` in either crate directory
+Every crate the two Rust programs link is under one of the licences allowed in
+`deny.toml` at the repository root: the permissive MIT, Apache-2.0, BSD, ISC,
+Zlib, 0BSD, Unlicense and Unicode-3.0; CDLA-Permissive-2.0 for the `webpki-roots`
+certificate bundle; and MPL-2.0, a file-level copyleft, for `option-ext`
+(modifications to that crate's own files must be published under the MPL, which
+does not extend to the rest of the program). CI checks the graph against that
+list; `cargo deny --config ../../deny.toml list` in either crate directory
 prints the full inventory.

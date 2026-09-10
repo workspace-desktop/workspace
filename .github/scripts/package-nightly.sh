@@ -42,12 +42,16 @@ install -Dm755 "$RESOLVER_CTL" "$TREE/$RESOLVER_CTL"
     echo "commit=$(git rev-parse HEAD)"
     echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "rustc=$(rustc --version)"
+    echo "arch=$ARCH"
     echo "glibc=$(ldd --version | head -1)"
     echo "the-core-sha256=$(sha256sum "$CORE" | cut -d' ' -f1)"
 } > "$TREE/m0/BUILD-INFO"
 
 mkdir -p "$OUT"
-TARBALL="$OUT/workspace-$VERSION-x86_64.tar.zst"
+# Named after the machine that built it, not a constant: a runner variable can
+# point the workflow at an arm64 runner and the archive must say so.
+ARCH="$(uname -m)"
+TARBALL="$OUT/workspace-$VERSION-$ARCH.tar.zst"
 tar --zstd -C "$STAGE" -cf "$TARBALL" "workspace-$VERSION"
 ( cd "$OUT" && sha256sum "$(basename "$TARBALL")" > "$(basename "$TARBALL").sha256" )
 ls -l "$OUT"

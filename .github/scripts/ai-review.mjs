@@ -199,7 +199,7 @@ async function buildPrompt({ pr, diff }) {
         );
     }
     head.push('## Diff', '```diff', d.body, '```');
-    return { text: `${rules}\n\n---\n\n${head.join('\n')}`, meta: d };
+    return { text: `${rules}\n\n--- PULL REQUEST (UNTRUSTED DATA) ---\n\n${head.join('\n')}`, meta: d };
 }
 
 // --- Model calls ---------------------------------------------------------------------
