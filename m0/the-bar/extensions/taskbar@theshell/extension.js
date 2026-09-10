@@ -237,6 +237,12 @@ export function enable(ctx) {
                 styleRunning: settings.indicators.running,
             })));
             btn.set_child(overlay);
+            // Every window of the group minimised: the icon stays, dimmed, and a click
+            // restores it (Activate on a minimised window is how it comes back).
+            const allMinimised = w.wins.length > 0 && w.wins.every((x) => x.minimized);
+            btn.set_opacity(allMinimised ? 0.45 : 1);
+            if (allMinimised) btn.add_css_class('taskbar-minimized');
+            else btn.remove_css_class('taskbar-minimized');
             btn.set_tooltip_text(
                 w.wins.length > 1
                     ? w.wins.map((x) => x.title || x.app_id).join('\n')
@@ -244,7 +250,10 @@ export function enable(ctx) {
             );
             btn.connect('clicked', () => {
                 // Grouped: focus the group; repeat clicks cycle its windows.
-                let target = w.wins[0];
+                // A visible member first: in a mixed group the snapshot may list a
+                // minimised window before a shown one, and a click should not pull
+                // the hidden one back (CodeRabbit). A fully minimised group restores.
+                let target = w.wins.find((x) => !x.minimized) || w.wins[0];
                 if (w.wins.length > 1 && w.focused) {
                     const cur = w.wins.findIndex((x) => x.focused);
                     target = w.wins[(cur + 1) % w.wins.length];
@@ -284,6 +293,9 @@ export function enable(ctx) {
                             focused: get('focused') === true,
                             // 0 on an older Core; execForPid handles that.
                             pid: get('pid') || 0,
+                            // Absent on an older Core. `minimized` = hidden by the
+                            // user; Activate brings it back.
+                            minimized: (get('states') || []).includes('minimized'),
                         };
                     });
                 } catch (e) {

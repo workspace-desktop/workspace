@@ -12,6 +12,11 @@ PartOf=workspace-session.target
 Wants=workspace-bar.service workspace-wallpaper.service workspace-notifications.service workspace-xwayland.service workspace-recover.timer
 
 [Service]
+# session.slice, NOT the user manager's default app.slice: logout stops app.slice
+# while this unit must keep running — to composite the exit fade and reap the very
+# apps being stopped (review: the compositor stopping its own slice killed itself
+# mid-logout and the wrapper read it as a crash).
+Slice=session.slice
 Type=exec
 # The units append here so the crash notice's "Open logs" has a real file.
 StateDirectory=workspace

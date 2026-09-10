@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Builds four archives with bsdtar and runs extensions-install.test.js against
+# them in a throwaway XDG_DATA_HOME, so nothing lands in the real extension dir.
+#
+#   bash the-settings/tests/extensions-install.test.sh
+set -eu
+HERE="$(cd "$(dirname "$0")" && pwd)"
+T="$(mktemp -d)"
+trap 'rm -rf "$T"' EXIT
+mkdir -p "$T/data" "$T/src/sub"
+cat > "$T/src/metadata.json" <<'JSON'
+{ "uuid": "install-test@theshell", "name": "Install test", "api-version": 1 }
+JSON
+echo "export function enable() {}" > "$T/src/extension.js"
+echo "x" > "$T/src/sub/a.txt"
+# clean
+bsdtar -cf "$T/clean.zip" --format zip -C "$T/src" .
+# the same tree plus a link pointing outside
+ln -s /etc/hostname "$T/src/link"
+bsdtar -cf "$T/symlink.zip" --format zip -C "$T/src" .
+rm "$T/src/link"
+# a member that climbs out (bsdtar keeps the .. when told to)
+mkdir -p "$T/climb/inner"
+echo "evil" > "$T/climb/escaped.txt"
+cp "$T/src/metadata.json" "$T/climb/inner/"
+( cd "$T/climb/inner" && bsdtar -cf "$T/dotdot.zip" --format zip -P metadata.json ../escaped.txt )
+# thousands of empty members: under the byte cap, over the member cap
+mkdir -p "$T/many"
+cp "$T/src/metadata.json" "$T/many/"
+( cd "$T/many" && seq 1 3000 | xargs -I{} touch "m{}" )
+bsdtar -cf "$T/many.zip" --format zip -C "$T/many" .
+XDG_DATA_HOME="$T/data" gjs -m "$HERE/extensions-install.test.js" "$T"

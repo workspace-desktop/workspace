@@ -4,11 +4,37 @@
 // in-place editor, which is better at it (drag & drop on the real thing).
 
 import Gtk from 'gi://Gtk?version=4.0';
+import Gdk from 'gi://Gdk?version=4.0';
 
 import {
     page, group, row, switchRow, comboRow, spinRow, dim,
     readConfig, writeConfigPatch, addRow,
 } from '../lib/widgets.js';
+
+// The `output` values a bar can take, with labels: 'primary', 'all', then every
+// connector Gdk knows, plus `current` if it names a port that is not plugged in.
+function screenChoices(current) {
+    const out = [
+        { value: 'primary', label: 'Main screen' },
+        { value: 'all', label: 'Every screen' },
+    ];
+    try {
+        const mons = Gdk.Display.get_default()?.get_monitors?.();
+        if (mons) {
+            for (let i = 0; i < mons.get_n_items(); i++) {
+                const m = mons.get_item(i);
+                const c = m.get_connector?.();
+                if (!c) continue;
+                const model = m.get_model?.() || '';
+                out.push({ value: c, label: model ? `${c} — ${model}` : c });
+            }
+        }
+    } catch (e) { /* no display: just the two generic choices */ }
+    if (current && !out.some((c) => c.value === current)) {
+        out.push({ value: current, label: `${current} (not plugged in)` });
+    }
+    return out;
+}
 
 const EDGES = ['top', 'bottom', 'left', 'right'];
 const MODES = ['bar', 'dock', 'floating', 'free'];
@@ -76,8 +102,18 @@ function build(ctx) {
                 comboRow('Visibility', 'When the bar shows', REVEAL_LABELS,
                     Math.max(0, REVEALS.indexOf(bar.reveal || 'always')),
                     (i) => patchBar(idx, { reveal: REVEALS[i] })),
+                (() => {
+                    // Which screen: the main screen, every screen, or a specific port.
+                    // A port the bar names that is not plugged in right now is still
+                    // offered, so the current choice always shows as itself.
+                    const screens = screenChoices(bar.output || 'primary');
+                    return comboRow('Screen', 'The main screen follows the primary; every screen gets its own copy',
+                        screens.map((c) => c.label),
+                        Math.max(0, screens.findIndex((c) => c.value === (bar.output || 'primary'))),
+                        (i) => patchBar(idx, { output: screens[i].value }));
+                })(),
                 row('Widgets', `${itemCount} placed. Right-click the bar itself to arrange them`, (() => {
-                    const l = new Gtk.Label({ label: bar.output || 'primary' });
+                    const l = new Gtk.Label({ label: '' });
                     l.add_css_class('dim-label');
                     return l;
                 })()),

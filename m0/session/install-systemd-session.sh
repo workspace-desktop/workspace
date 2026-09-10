@@ -15,11 +15,14 @@ DATA_DIR="$HOME/.local/share/workspace"
 DO_BUILD=1
 [ "${1:-}" = "--no-build" ] && DO_BUILD=0
 
-echo "==> Building the-core (release)"
 if [ "$DO_BUILD" = 1 ]; then
+    echo "==> Building the-core (release)"
     ( cd "$HERE/the-core" && cargo build --release )
 fi
-CORE_BIN="$HERE/the-core/target/release/the-core"
+# cargo resolves a RELATIVE CARGO_TARGET_DIR against its own cwd — the-core/ here.
+TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/the-core/target}"
+case "$TARGET_DIR" in /*) ;; *) TARGET_DIR="$HERE/the-core/$TARGET_DIR" ;; esac
+CORE_BIN="$TARGET_DIR/release/the-core"
 [ -x "$CORE_BIN" ] || { echo "the-core release binary missing: $CORE_BIN"; exit 1; }
 
 # ONE installer at a time. Two runs share $PREFIX, and with fixed staging names they
@@ -28,7 +31,9 @@ CORE_BIN="$HERE/the-core/target/release/the-core"
 # which point workspace-bar.service restarts with no ExecStart script to run. The lock
 # is released when this shell exits, however it exits.
 mkdir -p "$PREFIX"
-if command -v flock >/dev/null 2>&1; then
+# workspace-update holds this same lock across its change detection + this install,
+# and says so; taking it again here (a new open file description) would deadlock.
+if [ "${WORKSPACE_INSTALL_LOCK_HELD:-}" != 1 ] && command -v flock >/dev/null 2>&1; then
     exec 9>"$PREFIX/.install.lock"
     if ! flock -w 120 9; then
         echo "another install is running (waited 120s); giving up" >&2
@@ -45,6 +50,11 @@ install -m755 "$CORE_BIN" "$PREFIX/the-core"
 install -m755 "$HERE/session/lib/run-gjs.sh" "$PREFIX/run-gjs.sh"
 install -m755 "$HERE/session/lib/crash-marker.sh" "$PREFIX/crash-marker.sh"
 install -m755 "$HERE/session/lib/recover-components.sh" "$PREFIX/recover-components.sh"
+# Configuration snapshots and the way back to one. The session wrapper sources the
+# first; the second is the hand tool, and it has to work from a TTY when the desktop
+# will not start — which is the only time it really matters.
+install -m755 "$HERE/session/lib/snapshot.sh" "$PREFIX/snapshot.sh"
+install -m755 "$HERE/session/workspace-restore.sh" "$PREFIX/workspace-restore"
 # The GJS component trees + shared config/theme. Staged then SWAPPED, never
 # rm -rf'd in place: a live bar watches its extension directory, so deleting the
 # tree under a running session made every extension vanish at once and left an
@@ -53,7 +63,7 @@ install -m755 "$HERE/session/lib/recover-components.sh" "$PREFIX/recover-compone
 # wide instead of a whole recursive copy, and a component that reloads mid-swap
 # still finds a complete tree.
 for d in the-bar the-wallpaper the-notifications the-launcher the-settings \
-         the-grid the-shot the-prompt the-portal the-theme the-setup the-intro config; do
+         the-grid the-shot the-prompt the-portal the-theme the-setup the-intro config tools; do
     # Per-process names as well as the lock: the lock covers concurrent runs of THIS
     # script, and a stale `.the-bar.new` left by a run that was killed mid-copy would
     # otherwise be adopted as if it were ours.
@@ -84,9 +94,18 @@ APPS_DIR="$HOME/.local/share/applications"
 mkdir -p "$APPS_DIR"
 # Desktop Entry Exec quoting: the path goes inside double quotes with \ and "
 # escaped, so a prefix containing spaces/reserved characters still launches.
-EXEC_Q=$(printf '%s' "$PREFIX/the-settings/run-settings.sh" | sed 's/\\/\\\\/g; s/"/\\"/g')
-sed "s|^Exec=.*|Exec=\"$EXEC_Q\"|" \
+EXEC_Q=$(printf '%s' "$PREFIX/the-settings/run-settings.sh" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')
+# Verified with GLib's loader: spaces, & | ( ) [ ] $ ' and \ in the prefix launch the
+# exact script; a prefix containing " or % is rejected by GLib itself (its binary-token
+# scan cannot read \" or %%) — a GLib limit, not this writer's.
+# awk + ENVIRON, not a sed replacement: `&`, `|` and `\` in the prefix would be sed syntax (review).
+EXEC_LINE="Exec=\"$EXEC_Q\"" awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } { print }' \
     "$HERE/the-settings/org.theshell.Settings.desktop" > "$APPS_DIR/org.theshell.Settings.desktop"
+# The monitor (tools/workspace-monitor) as an app too: process/CPU/memory view of
+# the shell's own components, the session log, the compositor's live state.
+EXEC_M=$(printf '%s' "$PREFIX/tools/workspace-monitor/run-monitor.sh" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')
+EXEC_LINE="Exec=\"$EXEC_M\"" awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } { print }' \
+    "$HERE/tools/workspace-monitor/org.theshell.Monitor.desktop" > "$APPS_DIR/org.theshell.Monitor.desktop"
 update-desktop-database "$APPS_DIR" 2>/dev/null || true
 
 echo "==> Installing systemd user units to $UNIT_DIR"
@@ -112,15 +131,86 @@ CONF
 done
 systemctl --user daemon-reload 2>/dev/null || true  # non-fatal: units load at next login
 
-echo "==> Installing the session entry (needs sudo for /usr/local)"
-sudo install -m755 "$HERE/session/workspace-systemd-session.sh" /usr/local/bin/workspace-systemd-session
-sudo install -m644 "$HERE/session/workspace-systemd.desktop" /usr/share/wayland-sessions/workspace-systemd.desktop
-# Portal backend + routing, so screenshots / settings portals resolve (without
-# these, external apps' portal requests time out).
-sudo install -Dm644 "$HERE/the-portal/theshell.portal" \
-    /usr/share/xdg-desktop-portal/portals/theshell.portal
-sudo install -Dm644 "$HERE/the-portal/workspace-portals.conf" \
-    /usr/share/xdg-desktop-portal/workspace-portals.conf
+# The one-command updater: `workspace-update` rebuilds and reinstalls from the
+# checkout recorded here, so the next update needs no path and no thinking.
+install -m755 "$HERE/session/workspace-update.sh" "$PREFIX/workspace-update"
+mkdir -p "$HOME/.local/bin"
+ln -sfn "$PREFIX/workspace-update" "$HOME/.local/bin/workspace-update"
+# Whole-or-not: a reader between truncate and write would see an empty record.
+printf '%s\n' "$(cd "$HERE/.." && pwd)" > "$DATA_DIR/.source-tree.$$" \
+    && mv -f "$DATA_DIR/.source-tree.$$" "$DATA_DIR/source-tree"
+
+echo "==> Root-owned files (session entry, portal routing)"
+# Only touched when they differ from what is installed: a routine update of the
+# shell payload must not ask for a password. When they DO differ and there is no
+# terminal to ask on, the commands are left in a script to run later instead of
+# aborting the whole install half-way (that happened, silently, behind a pipe).
+#   src|dest|mode
+ROOT_FILES=(
+    "$HERE/session/workspace-systemd-session.sh|/usr/local/bin/workspace-systemd-session|755"
+    "$HERE/session/workspace-systemd.desktop|/usr/share/wayland-sessions/workspace-systemd.desktop|644"
+    "$HERE/the-portal/theshell.portal|/usr/share/xdg-desktop-portal/portals/theshell.portal|644"
+    "$HERE/the-portal/workspace-portals.conf|/usr/share/xdg-desktop-portal/workspace-portals.conf|644"
+)
+PENDING="$DATA_DIR/pending-root-step.sh"
+root_todo=()   # the specs that differ
+root_cmds=()   # the same, as shell-quoted command lines (shown, and written to $PENDING)
+for spec in "${ROOT_FILES[@]}"; do
+    src="${spec%%|*}"; rest="${spec#*|}"; dest="${rest%%|*}"; mode="${rest#*|}"
+    # Content AND mode: a session script that lost its x bit is as broken as a stale one.
+    if ! cmp -s "$src" "$dest" || [ "$(stat -c %a "$dest" 2>/dev/null)" != "$mode" ]; then
+        root_todo+=("$spec")
+        root_cmds+=("sudo install -Dm$mode $(printf '%q' "$src") $(printf '%q' "$dest")")
+    fi
+done
+if [ "${#root_todo[@]}" = 0 ]; then
+    echo "    up to date; no sudo needed"
+    rm -f "$PENDING"
+elif [ -t 0 ] || sudo -n true 2>/dev/null; then
+    for spec in "${root_todo[@]}"; do
+        src="${spec%%|*}"; rest="${spec#*|}"; dest="${rest%%|*}"; mode="${rest#*|}"
+        echo "    sudo install -Dm$mode $src $dest"
+        sudo install -D -m "$mode" "$src" "$dest"
+    done
+    rm -f "$PENDING"
+else
+    {
+        echo '#!/usr/bin/env bash'
+        echo '# Root-owned files the last Workspace install could not update (no terminal'
+        echo '# for sudo). Run: bash '"$PENDING"
+        echo 'set -e'
+        printf '%s\n' "${root_cmds[@]}"
+    } > "$PENDING"
+    echo "    NO TERMINAL FOR SUDO; the commands are in $PENDING — run it when you can:"
+    printf '        %s\n' "${root_cmds[@]}"
+fi
+
+# The DNS resolver: a SYSTEM service, its polkit action, and the root-only control
+# helper the DNS settings page runs under pkexec. Root-owned copies under
+# /usr/lib/workspace, deliberately: pkexec elevates whatever path it is handed, so a
+# helper left in the user's checkout would be one the user (or anything running as
+# them) could replace before typing the password — and the settings page refuses to
+# elevate anything but this path. Installing the unit does NOT enable it; the
+# Settings → DNS switch does that, after a probe.
+RESOLVER_TARGET="${CARGO_TARGET_DIR:-$HERE/the-resolver/target}"
+case "$RESOLVER_TARGET" in /*) ;; *) RESOLVER_TARGET="$HERE/the-resolver/$RESOLVER_TARGET" ;; esac
+if [ "$DO_BUILD" = 1 ]; then
+    echo "==> Building the-resolver (release)"
+    ( cd "$HERE/the-resolver" && cargo build --release )
+fi
+if [ -x "$RESOLVER_TARGET/release/the-resolver" ] && [ -x "$RESOLVER_TARGET/release/the-resolver-ctl" ]; then
+    echo "==> Installing the DNS resolver system-wide (needs sudo)"
+    sudo install -Dm755 "$RESOLVER_TARGET/release/the-resolver" /usr/lib/workspace/the-resolver
+    sudo install -Dm755 "$RESOLVER_TARGET/release/the-resolver-ctl" /usr/lib/workspace/the-resolver-ctl
+    sudo install -Dm644 "$HERE/the-resolver/polkit/org.theshell.resolver.policy" \
+        /usr/share/polkit-1/actions/org.theshell.resolver.policy
+    sudo install -Dm644 "$HERE/the-resolver/systemd/workspace-resolver.service" \
+        /etc/systemd/system/workspace-resolver.service
+    sudo systemctl daemon-reload || echo "    NOTE: systemctl daemon-reload failed; the unit loads at next boot"
+else
+    echo "    NOTE: the-resolver is not built; Settings → DNS keeps its advanced modes off."
+    echo "          cargo build --release --manifest-path $HERE/the-resolver/Cargo.toml, then rerun."
+fi
 
 # The screencast output picker. xdpw's default chooser is slurp — a bare crosshair with
 # no indication that a choice is being asked for; this points it at the shell's own

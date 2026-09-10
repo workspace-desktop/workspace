@@ -1,8 +1,10 @@
 // Notifications — the bell. Talks to the-notifications daemon over
-// org.theshell.Notifications1: unread count badge on the bar, click opens the
-// notification center (history list with per-item dismiss, Clear All, and a
-// Do Not Disturb switch). Renders a quiet bell when the daemon is absent
-// (nested under a host desktop, where the host owns the fd.o name).
+// org.theshell.Notifications1 (on the daemon's own name, org.theshell.Notifications
+// — the history is not served on the public fd.o name): unread count badge on
+// the bar, click opens the notification center (history list with per-item
+// dismiss, Clear All, and a Do Not Disturb switch). Renders a quiet bell when
+// the daemon is absent (nested under a host desktop, where the host owns the
+// fd.o name and our daemon stands down).
 
 const IFACE = `
 <node>
@@ -171,7 +173,7 @@ export function enable(ctx) {
 
     try {
         const Proxy = Gio.DBusProxy.makeProxyWrapper(IFACE);
-        Proxy(Gio.DBus.session, 'org.freedesktop.Notifications', '/org/freedesktop/Notifications',
+        Proxy(Gio.DBus.session, 'org.theshell.Notifications', '/org/theshell/Notifications',
             (p, err) => {
                 if (disposed) return;
                 if (err) { icon.set_opacity(0.5); return; }

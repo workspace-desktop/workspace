@@ -1128,7 +1128,7 @@ function buildToggleGrid(ctx, life) {
         b.set_sensitive(false); // until the daemon answers — a click before the
         // handler exists would flip the visual with nothing behind it
         let applying = false;
-        DndProxy(Gio.DBus.session, 'org.freedesktop.Notifications', '/org/freedesktop/Notifications',
+        DndProxy(Gio.DBus.session, 'org.theshell.Notifications', '/org/theshell/Notifications',
             (p, err) => {
                 if (!life.alive() || err) return;
                 b.set_sensitive(true);
@@ -1501,7 +1501,7 @@ export function enable(ctx) {
   <method name="GetDnd"><arg type="b" direction="out" name="enabled"/></method>
   <signal name="Changed"/>
 </interface></node>`);
-            DndProxy(ctx.Gio.DBus.session, 'org.freedesktop.Notifications', '/org/freedesktop/Notifications',
+            DndProxy(ctx.Gio.DBus.session, 'org.theshell.Notifications', '/org/theshell/Notifications',
                 (p, err) => {
                     if (!life.alive() || err) return;
                     const syncDnd = () => p.GetDndRemote((result, e2) => {

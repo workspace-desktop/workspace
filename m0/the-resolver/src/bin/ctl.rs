@@ -21,6 +21,7 @@
 //! bug — so it doesn't.
 
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
@@ -29,6 +30,15 @@ use the_resolver::config::Config;
 const CONFIG_DIR: &str = "/etc/theshell";
 const CONFIG_FILE: &str = "/etc/theshell/resolver.json";
 const UNIT: &str = "workspace-resolver.service";
+
+/// Where the installer puts this binary, and the only place it does privileged
+/// work from. pkexec elevates whatever path it is handed, and a copy in a
+/// user's build tree is a copy that user — or anything running as them — can
+/// replace before the password is typed. The polkit action pins this path with
+/// `exec.path` and the settings page only ever names it; this is the same rule
+/// enforced from the inside, for a `pkexec ./target/release/the-resolver-ctl`
+/// typed by hand under the generic action.
+const INSTALLED_PATH: &str = "/usr/lib/workspace/the-resolver-ctl";
 
 /// A config file is a handful of servers. Anything larger is not a config, and
 /// reading it into memory as root is not something to do politely.
@@ -42,6 +52,12 @@ fn main() -> ExitCode {
     if args.len() > 1 {
         eprintln!("{verb}: takes no arguments");
         return ExitCode::FAILURE;
+    }
+    if is_root() {
+        if let Err(why) = installed_copy() {
+            eprintln!("refusing to run as root: {why}");
+            return ExitCode::FAILURE;
+        }
     }
     match verb {
         "status" => status(),
@@ -57,6 +73,42 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// Root runs the installed copy only: this executable must resolve to
+/// [`INSTALLED_PATH`], and it and its directory must be root-owned with no
+/// group/other write bit — otherwise the path is just a name for whatever
+/// somebody put there last.
+fn installed_copy() -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map_err(|e| format!("cannot resolve my own path: {e}"))?;
+    if exe != Path::new(INSTALLED_PATH) {
+        return Err(format!(
+            "{} is not the installed copy ({INSTALLED_PATH}); install it with the session installer",
+            exe.display()
+        ));
+    }
+    let dir = exe
+        .parent()
+        .ok_or_else(|| "installed path has no parent".to_string())?;
+    for path in [exe.as_path(), dir] {
+        let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+            return Err(format!(
+                "{} is not root-owned and write-protected (uid {}, mode {:o})",
+                path.display(),
+                meta.uid(),
+                meta.mode() & 0o7777
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn systemctl(args: &[&str]) -> std::io::Result<std::process::Output> {

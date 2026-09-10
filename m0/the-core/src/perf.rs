@@ -29,6 +29,8 @@ pub struct PerfStats {
     /// only when the (rounded) numbers change, at most every 500 ms.
     pub hud_cache: Option<(String, MemoryRenderBuffer, (i32, i32))>,
     hud_stamp: Option<Instant>,
+    /// When the GetStats snapshot was last published (see `stats_json_if_stale`).
+    stats_stamp: Option<Instant>,
     /// Which backend runs the session ("winit" / "drm"), for GetStats.
     pub backend: &'static str,
     /// True while the 500 ms HUD-refresh redraw timer is registered.
@@ -50,6 +52,7 @@ impl PerfStats {
             hud: std::env::var("THESHELL_PERF_HUD").is_ok_and(|v| v == "1"),
             hud_cache: None,
             hud_stamp: None,
+            stats_stamp: None,
             backend: "unknown",
             hud_timer_armed: false,
         }
@@ -127,6 +130,22 @@ impl PerfStats {
             self.damage_skips,
             self.frames.len(),
         )
+    }
+
+    /// The GetStats payload, at most four times a second; `None` while the
+    /// last one is fresh. The bus serves stats from a published snapshot rather
+    /// than asking this thread, so an unprivileged peer polling GetStats can
+    /// never queue work on the compositor (see `Diagnostics1::get_stats`).
+    pub fn stats_json_if_stale(&mut self) -> Option<String> {
+        let now = Instant::now();
+        if self
+            .stats_stamp
+            .is_some_and(|s| now.duration_since(s) < Duration::from_millis(250))
+        {
+            return None;
+        }
+        self.stats_stamp = Some(now);
+        Some(self.stats_json())
     }
 
     /// The one-line HUD text, throttled to two updates per second; returns
