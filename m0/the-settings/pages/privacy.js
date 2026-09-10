@@ -1,5 +1,4 @@
-// Privacy & Security — the shell's real security model, explained (this part
-// is live TODAY and stricter than most desktops), plus the planned toggles.
+// Privacy controls and the implemented shell authorization boundaries.
 
 import Gtk from 'gi://Gtk?version=4.0';
 
@@ -9,8 +8,8 @@ function build(_ctx) {
     const { widget, box } = page('Privacy & Security');
 
     box.append(group('How this shell protects you (active now)', [
-        infoRow('Screen capture', 'Apps cannot read the screen. Captures go through a private channel that only shell UI holds, and you confirm each one'),
-        infoRow('System dialogs', 'Un-spoofable: password prompts are compositor-verified modals no app can imitate'),
+        infoRow('Screenshots', 'The shell asks for consent before an app receives a screenshot'),
+        infoRow('System dialogs', 'The compositor verifies the shell prompt process before granting modal input'),
         infoRow('Shell control', 'The shell verifies privileged bus calls by process identity. Sandboxed apps cannot move windows or change displays'),
     ]));
 
@@ -25,7 +24,7 @@ function build(_ctx) {
         plannedRow('Location services', null, loc),
         plannedRow('File history', 'Recently-used tracking', history),
     ]));
-    box.append(dim('The portal consent flow (screen sharing, screenshots) is live; per-app permission toggles land as portals grow.'));
+    box.append(dim('Camera, location, and file-history controls are not implemented yet.'));
     return widget;
 }
 

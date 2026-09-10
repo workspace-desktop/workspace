@@ -1,29 +1,29 @@
 # Code of conduct
 
-## The short version
+Discuss the code and explain disagreements without attacking the person.
+Treat questions, bug reports, and corrections with respect.
 
-Be decent. Assume the other person is trying to help.
-
-## What is expected
-
-Argue about the code, not the person. Disagreement is how a design gets better, and a project this young needs a lot of it. Say what you think is wrong and why, and be specific enough that someone can act on it.
-
-Take correction the same way. Being wrong in public is normal here. Several of the fixes in this repository replaced an earlier fix that missed the real cause.
-
-Assume good faith when a bug report is thin or a patch is rough. Most people filing an issue are not going to attach the session log until asked, and that is fine.
-
-## What is not
-
-Harassment, personal attacks, and dragging someone's identity into a technical argument. Sexualised language or imagery. Publishing anyone's private information. Sustained disruption of a discussion after being asked to stop.
+Harassment, threats, personal attacks, sexualized language or imagery, publishing
+someone's private information, and sustained disruption after a request to stop
+are not accepted.
 
 ## Scope
 
-This applies in the issue tracker, pull requests, commit messages and anywhere else the project is discussed.
+This policy applies to the repository's issues, pull requests, reviews, commit
+messages, and other project-managed discussion spaces. It applies to contributors
+and maintainers.
 
-## Enforcement
+## Reporting and enforcement
 
-Report a problem to the maintainer through GitHub. Reports stay private.
+Report incidents through the maintainer's [private contact channels](CONTACT.md).
+Include links or other evidence and describe what happened. The maintainer will
+limit sharing of private reports to what is needed to investigate and respond;
+do not include information you do not want shared with anyone involved.
 
-The response depends on what happened. Most cases end with a request to change the behaviour. Repeated or serious problems get someone removed from the project's spaces.
+Responses may include removing content, requesting a behavior change, restricting
+participation, or banning an account, depending on severity and repeated behavior.
 
-The maintainer is held to this too. If the problem is the maintainer's behaviour, say so publicly in an issue. That is an uncomfortable thing to ask of someone, and it is still better than having no route at all.
+There is currently one maintainer and no independent project appeal panel. If a
+report concerns the maintainer or you do not feel comfortable contacting them,
+you can use GitHub's Report abuse controls for conduct on GitHub. You do not need
+to open a public issue to report a concern.
