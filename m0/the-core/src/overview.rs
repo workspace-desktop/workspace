@@ -519,6 +519,10 @@ impl TheCore {
         let mut bottom = 0;
         let mut left = (work.loc.x - geo.loc.x).max(0);
         let mut right = ((geo.loc.x + geo.size.w) - (work.loc.x + work.size.w)).max(0);
+        // Resolved BEFORE the layer map is locked below: `layer_map_for_output` is
+        // a mutex, and `strip_edge_for` takes it too. Taking it twice on one
+        // thread wedged the compositor on the first overview frame (VM finding).
+        let strip = self.strip_edge_for(&output);
         let map = smithay::desktop::layer_map_for_output(&output);
         // Side bars and side dashes inset the scene's width whether or not they
         // reserve space: a dock-mode bar keeps the work area whole, and the strip
@@ -553,7 +557,8 @@ impl TheCore {
                 top = top.max(g.loc.y + g.size.h);
             }
         }
-        let chrome = Chrome { top, bottom, left, right, strip: self.strip_edge_for(&output) };
+        drop(map);
+        let chrome = Chrome { top, bottom, left, right, strip };
         self.overview.scene_chrome.set(chrome);
         chrome
     }
