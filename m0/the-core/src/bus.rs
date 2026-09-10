@@ -140,6 +140,9 @@ pub enum DbusCmd {
     CloseWindow(u32),
     /// `Windows1.MoveToWorkspace(id, ws)` — relocate a window (`ws` pre-validated).
     MoveWindow { id: u32, ws: u32 },
+    /// `Windows1.SetState(id, state, value)` — `minimized` / `maximized` /
+    /// `fullscreen` on or off, as if the window had asked for it itself.
+    SetWindowState { id: u32, state: String, value: bool },
     /// `Outputs1.Apply(config_json)` — reconfigure the outputs (mode / position /
     /// orientation / enabled / mirror / primary). The compositor validates and applies
     /// on its thread; `reply` carries `"ok"` or `"error: <reason>"` back to the
@@ -154,10 +157,6 @@ pub enum DbusCmd {
     },
     /// `Workspaces1.SetPolicy` — switch the workspace counting policy.
     SetWorkspacePolicy(crate::workspace::WorkspacePolicy),
-    /// `Diagnostics1.GetStats` — frame-timing snapshot as JSON.
-    PerfStats {
-        reply: async_channel::Sender<String>,
-    },
     /// `Diagnostics1.SetHud` — toggle the on-screen perf HUD.
     SetPerfHud(bool),
     /// `Outputs1.Revert` — restore the last confirmed config now, instead of
@@ -252,6 +251,12 @@ pub struct SharedState {
     /// JSON (see [`crate::inputcfg::InputState`]) — what `Core1.GetInputState`
     /// serves. Same clone-out contract as `windows`.
     input_state_json: std::sync::Mutex<String>,
+    /// The `Diagnostics1.GetStats` payload, published by the render paths at
+    /// most four times a second. Served from here so that an UNPRIVILEGED
+    /// caller — GetStats is deliberately open — can poll it without sending a
+    /// command to the compositor thread; the command channel is unbounded and
+    /// every other ungated read is answered the same way.
+    stats_json: std::sync::Mutex<String>,
 }
 
 impl SharedState {
@@ -259,6 +264,7 @@ impl SharedState {
         Arc::new(Self {
             active: AtomicU32::new(active),
             input_state_json: std::sync::Mutex::new("{}".to_string()),
+            stats_json: std::sync::Mutex::new(crate::perf::PerfStats::new().stats_json()),
             overview: AtomicU32::new(0),
             focused_window: AtomicU32::new(0),
             windows: std::sync::Mutex::new(Vec::new()),
@@ -280,6 +286,21 @@ impl SharedState {
     /// The published input state, or `{}` before the first device is seen.
     pub fn input_state_json(&self) -> String {
         self.input_state_json
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Replace the published frame-timing stats (compositor thread only).
+    pub fn set_stats_json(&self, json: String) {
+        if let Ok(mut guard) = self.stats_json.lock() {
+            *guard = json;
+        }
+    }
+
+    /// The published frame-timing stats, as of the last painted frame.
+    pub fn stats_json(&self) -> String {
+        self.stats_json
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "{}".to_string())
@@ -1021,12 +1042,34 @@ impl Windows1 {
         Ok(())
     }
 
-    /// `SetState(u id, s state, b value)` — spec-reserved; the Core tracks no
-    /// maximize/minimize/fullscreen per-window state yet.
-    async fn set_state(&self, _id: u32, _state: &str, _value: bool) -> zbus::fdo::Result<()> {
-        Err(zbus::fdo::Error::NotSupported(
-            "per-window states are not implemented yet".into(),
-        ))
+    /// `SetState(u id, s state, b value)` — `minimized`, `maximized` or
+    /// `fullscreen`, on or off, applied as if the window had asked for it itself
+    /// (so the same layout rules apply). Any other state name is refused.
+    /// PRIVILEGED: shell components only.
+    async fn set_state(
+        &self,
+        id: u32,
+        state: &str,
+        value: bool,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        // The state names are public; checking them first costs an unauthorised
+        // caller nothing and lets the contract test cover both answers.
+        if !matches!(state, "minimized" | "maximized" | "fullscreen") {
+            return Err(zbus::fdo::Error::InvalidArgs(format!(
+                "unknown window state {state:?}; one of minimized|maximized|fullscreen"
+            )));
+        }
+        authorize_component(&header, conn).await?;
+        self.cmd_tx
+            .send(DbusCmd::SetWindowState {
+                id,
+                state: state.to_string(),
+                value,
+            })
+            .map_err(to_fdo)?;
+        Ok(())
     }
 
     /// `Changed()` — the window list (or any window's metadata) changed; re-read
@@ -1239,34 +1282,32 @@ fn build(
         .serve_at(
             OUTPUTS_PATH,
             Outputs1 {
-                shared,
+                shared: shared.clone(),
                 cmd_tx: cmd_tx.clone(),
             },
         )?
-        .serve_at(DIAGNOSTICS_PATH, Diagnostics1 { cmd_tx })?
+        .serve_at(DIAGNOSTICS_PATH, Diagnostics1 { cmd_tx, shared })?
         .build()
 }
 
 /// `org.theshell.Diagnostics1` — frame-timing diagnostics. Read-only stats are
-/// unprivileged (nothing sensitive: fps + render durations); the HUD toggle is
-/// privileged like every other stage-changing call.
+/// unprivileged (nothing sensitive: fps + render durations) and, BECAUSE they
+/// are unprivileged, served from a snapshot: a method any session-bus peer may
+/// call must not be able to queue work on the compositor thread. The HUD toggle
+/// is privileged like every other stage-changing call.
 struct Diagnostics1 {
     cmd_tx: Sender<DbusCmd>,
+    shared: Arc<SharedState>,
 }
 
 #[zbus::interface(name = "org.theshell.Diagnostics1")]
 impl Diagnostics1 {
     /// `GetStats() → s` — `{"backend","fps","frame_ms_avg","frame_ms_max",
-    /// "frames_total","damage_skips","window_frames"}`, computed on the
-    /// compositor thread from the live rolling window.
+    /// "frames_total","damage_skips","window_frames"}`, as published by the
+    /// render path after the last painted frame (refreshed at most every
+    /// 250 ms while frames are painted; unchanged while the screen is idle).
     async fn get_stats(&self) -> zbus::fdo::Result<String> {
-        let (tx, rx) = async_channel::bounded::<String>(1);
-        self.cmd_tx
-            .send(DbusCmd::PerfStats { reply: tx })
-            .map_err(to_fdo)?;
-        rx.recv()
-            .await
-            .map_err(|_| zbus::fdo::Error::Failed("core torn down".into()))
+        Ok(self.shared.stats_json())
     }
 
     /// `SetHud(b enabled)` — draw (or drop) the on-screen fps/frame-time line.

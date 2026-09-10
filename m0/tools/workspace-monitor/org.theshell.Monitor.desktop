@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Workspace Monitor
+GenericName=System Monitor
+Comment=CPU and memory of the shell's own processes, the session log, and the compositor's live state
+# Exec is rewritten by the installers to the absolute run-monitor.sh path.
+Exec=run-monitor.sh
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;
+Keywords=monitor;performance;cpu;memory;logs;debug;workspace;shell;
+StartupNotify=false

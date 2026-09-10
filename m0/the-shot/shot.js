@@ -129,7 +129,10 @@ let win = null;
 let visible = false;
 let mode = 'screen'; // screen | window | region
 let screens = []; // the outputs we can capture, from Outputs1.GetState
-let pickedScreen = null; // connector name, or null for "the one under the pointer"
+let pickedScreen = null; // connector name, or null for "the screen this tool is on"
+let surfaceScreen = null; // connector our surface is on (wl_surface.enter), or null
+let freezeWanted = false; // show() asked for a freeze; armed once the screen is known
+let showGen = 0; // bumps per show(): a previous opening's fallback timer must stay inert
 let region = null; // {x, y, w, h} from the drag
 let windowsList = []; // Windows1 snapshot for the window picker
 let activeWs = 0; // only active-workspace windows are on screen to capture
@@ -180,7 +183,7 @@ function armFreeze() {
             Gio.File.new_for_path(p).delete(null);
         } catch (e) { /* not there yet / already gone */ }
     };
-    controlRequest(`FULL ${name}`, (path, err) => {
+    controlRequest(surfaceScreen ? `FULL ${surfaceScreen} ${name}` : `FULL ${name}`, (path, err) => {
         if (gen !== freezeGen) {
             // A newer opening owns the stream; this opening's capture file must
             // not linger in the private dir (bot review).
@@ -276,11 +279,30 @@ function show() {
     win.set_sensitive(true);
     win.set_visible(true);
     win.present();
-    armFreeze();
+    // Freeze once the screen is known (enter-monitor follows the map). A Core that
+    // never says which — no wl_surface.enter — gets the unnamed request after 300ms.
+    freezeWanted = true;
+    if (surfaceScreen) {
+        freezeWanted = false;
+        armFreeze();
+    } else {
+        // Per-show generation: a hide + reshow inside these 300ms must not let THIS
+        // opening's timer arm the next opening's freeze early — unnamed, and so of
+        // the pointer's screen again (review).
+        const gen = ++showGen;
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => {
+            if (gen === showGen && freezeWanted && visible) {
+                freezeWanted = false;
+                armFreeze();
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+    }
 }
 function hide() {
     if (!win) return;
     visible = false;
+    freezeWanted = false;
     freezeGen += 1; // invalidate any in-flight freeze reply/poll
     discardFreeze();
     win.set_visible(false);
@@ -445,10 +467,14 @@ function capture(kind, arg) {
         const name = `shot-${GLib.get_monotonic_time()}`;
         const req =
             kind === 'screen'
-                ? // A NAMED screen when one is chosen. Without a name the Core picks the
-                  // screen under the pointer — and this tool holds the pointer while you
-                  // use it, so every other monitor was unreachable.
-                  (pickedScreen ? `FULL ${pickedScreen} ${name}` : `FULL ${name}`)
+                ? // A NAMED screen: the one picked, else the one this tool is on — the
+                  // frozen picture the user is looking at. Only a Core that never said
+                  // which screen we are on gets the unnamed request (the one under the
+                  // pointer — which this tool holds, so it was always the tool's screen
+                  // at best and the wrong one at worst).
+                  ((pickedScreen ?? surfaceScreen)
+                      ? `FULL ${pickedScreen ?? surfaceScreen} ${name}`
+                      : `FULL ${name}`)
                 : kind === 'window'
                   ? `WINDOW ${arg} ${name}`
                   : `AREA ${arg.x} ${arg.y} ${arg.w} ${arg.h} ${name}`;
@@ -492,9 +518,33 @@ app.connect('activate', () => {
         for (const e of ['TOP', 'BOTTOM', 'LEFT', 'RIGHT']) {
             LayerShell.set_anchor(win, LayerShell.Edge[e], true);
         }
-        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND);
+        // EXCLUSIVE, not ON_DEMAND: this is a modal overlay (typing goes to it,
+        // Esc closes it), and the compositor treats only exclusive layers as
+        // modal owners of the keyboard. An on-demand layer gets the keyboard when
+        // it maps or is clicked and gives it back when a window is clicked — right
+        // for a bar or the wallpaper's edit HUD, wrong for a full-screen overlay.
+        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE);
         LayerShell.set_exclusive_zone(win, -1);
     }
+    // Which screen the surface actually lands on — the Core chooses (the primary),
+    // and wl_surface.enter says so after the map. The freeze and the default
+    // full-screen capture are of THAT screen: "the screen under the pointer" froze
+    // the left portrait monitor while the tool sat on the main one, and showed it
+    // there sideways (report).
+    win.connect('realize', () => {
+        const surface = win.get_surface();
+        if (!surface) return;
+        surface.connect('enter-monitor', (_s, monitor) => {
+            surfaceScreen = monitor.connector ?? null;
+            if (freezeWanted && visible) {
+                freezeWanted = false;
+                armFreeze();
+            }
+        });
+        surface.connect('leave-monitor', () => {
+            surfaceScreen = null;
+        });
+    });
 
     const css = new Gtk.CssProvider();
     css.load_from_string(`
@@ -688,7 +738,9 @@ app.connect('activate', () => {
                   : screens.length > 1
                     ? pickedScreen
                         ? `Captures ${pickedScreen}`
-                        : 'Captures the screen under the pointer — or pick one'
+                        : surfaceScreen
+                          ? 'Captures this screen — or pick one'
+                          : 'Captures the screen under the pointer — or pick one'
                     : 'Captures the whole screen'
         );
         snap.set_sensitive(

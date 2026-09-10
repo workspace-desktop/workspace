@@ -42,7 +42,7 @@ There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **mode
 | `id` | string **(required)** | (none) | stable unique id (edit-UI, per-bar state, layer namespace) |
 | `name` | string | `id` | label for the edit-UI |
 | `enabled` | bool | `true` | toggle without deleting |
-| `output` | `primary` / `all` / connector | `primary` | target monitor (M0 = one output) |
+| `output` | `primary` / `all` / connector | `primary` | which screen: the main screen (follows it when it changes), every screen (one bar each), or a port such as `DP-3`. A pinned bar whose port is unplugged moves to the biggest screen left, outermost, and after a 20 s grace the bar asks which set to keep until the port returns |
 | `mode` | `bar` / `dock` / `floating` / `free` | `bar` | preset (see below) |
 | `edge` | `top` / `bottom` / `left` / `right` | `top` | edge + orientation |
 | `layer` | `background` / `bottom` / `top` / `overlay` | `top` | z-band (need `top`/`overlay` to click above windows) |
@@ -260,7 +260,12 @@ drag is felt immediately, with no restart.
     "accel": true,             // false = flat 1:1 profile (games, drawing tablets)
     "naturalScroll": false,
     "leftHanded": false,
-    "middleEmulation": false   // left+right chord = middle click
+    "middleEmulation": false,  // left+right chord = middle click
+    "scrollSpeed": 1.0,        // distance per wheel notch, 0.25..4.0 (1.0 = as reported)
+    "buttons": {               // extra buttons → actions; a bound button never reaches the app
+      "back": "workspace-prev",     // back / forward / side / extra / task, or a decimal event code
+      "forward": "workspace-next"   // overview | launcher | workspace-prev | workspace-next |
+    }                               //   minimize | maximize | close | none
   },
   "touchpad": {
     "speed": 0.0,
@@ -268,7 +273,8 @@ drag is felt immediately, with no restart.
     "naturalScroll": true,
     "tapToClick": true,
     "twoFingerScroll": true,   // false = edge scrolling
-    "disableWhileTyping": true
+    "disableWhileTyping": true,
+    "scrollSpeed": 1.0         // distance per finger-length; separate from the mouse's
   },
   "keyboard": {
     "repeatDelay": 200,        // ms before a held key repeats (clamped 100..2000)
@@ -276,6 +282,14 @@ drag is felt immediately, with no restart.
   }
 }
 ```
+
+**Scroll speed is the compositor's, not libinput's.** libinput has no scroll-speed
+setting at all (which is why GNOME cannot offer one); the Core scales every scroll
+event from a class of device by that class's `scrollSpeed` — wheel notches and
+smooth deltas alike. Mice and touchpads are separate because a notch and a finger
+swipe want different distances. **Extra buttons** are consumed by the Core when
+bound: the app sees neither the press nor the release. The main three buttons cannot
+be bound.
 
 **An absent key means "this device's own default".** This is the rule that matters:
 libinput's per-device defaults are good and they *differ per device* (tap-to-click
@@ -307,6 +321,30 @@ everything". Input tuning must not be able to lock the user out of their session
 
 The nested winit backend has no libinput devices of its own, so only `keyboard`
 applies there.
+
+## Restore points
+
+Workspace keeps copies of the four files that make up your arrangement — `config.json`,
+`displays.json`, `theme.css` and `workspaces.json` — under
+`~/.local/state/workspace/snapshots/`. Ten are kept; they are a few KB each.
+
+One is saved automatically once a session has been up for two minutes, which is the only
+moment anything can tell that a configuration works. **After three crashes in a row the
+session restores the newest of those by itself**, once per session, and says so in the
+log. A desktop that will not start cannot be repaired from the settings app that lives on
+it, so this does not wait to be asked.
+
+From the desktop: Settings → Shell Profiles → Restore points. From a TTY, when the
+desktop is the thing that is broken:
+
+```
+~/.local/lib/workspace/workspace-restore              # list them
+~/.local/lib/workspace/workspace-restore good         # the newest one that stayed up
+~/.local/lib/workspace/workspace-restore --snapshot   # save one before trying something
+```
+
+Restoring always saves what it is about to replace first, so picking the wrong point is
+not a one-way door.
 
 ## Workspaces (`workspaces.json`)
 
@@ -353,3 +391,17 @@ config writer), and a hand-edited file is picked up at the next boot/hotplug.
   consult, in priority order (the first registry to offer a uuid wins). Unset →
   the project registry. `$THESHELL_EXTENSION_INDEX` prepends a dev override.
   The index format is docs/extension-registry.md.
+
+## Layout (`layout`) — maximise
+
+```jsonc
+"layout": {
+  "maximize": "auto"   // "auto" = a workspace of its own when the window is tiled next to
+                       //   others, else fill the screen; "inPlace"; "ownWorkspace".
+                       //   Replaces the boolean `maximizeToNewWorkspace`, which is still read.
+}
+```
+
+Minimise needs no setting: a window's own minimise button hides it, the taskbar shows
+it dimmed, and clicking it there (or `Windows1.Activate`) brings it back to the
+workspace and screen it left, tiled or floating as it was.

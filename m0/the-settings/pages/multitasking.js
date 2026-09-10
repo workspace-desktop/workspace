@@ -121,12 +121,26 @@ function build(ctx) {
             layoutCfg.workspacesOnlyOnPrimary === true,
             (on) => patchLayout({ workspacesOnlyOnPrimary: on }),
         ),
-        switchRow(
-            'Maximise gives a window its own workspace',
-            'Created on the fly and closed again when the window is restored. Only on screens that have workspaces; elsewhere maximise just fills the screen',
-            layoutCfg.maximizeToNewWorkspace === true,
-            (on) => patchLayout({ maximizeToNewWorkspace: on }),
-        ),
+        (() => {
+            // `layout.maximize`: the older boolean `maximizeToNewWorkspace` is read as
+            // the mode it meant, and rewritten as the new key on the first change.
+            const MODES = ['auto', 'inPlace', 'ownWorkspace'];
+            const current = MODES.includes(layoutCfg.maximize)
+                ? layoutCfg.maximize
+                : layoutCfg.maximizeToNewWorkspace === true ? 'ownWorkspace'
+                    : layoutCfg.maximizeToNewWorkspace === false ? 'inPlace' : 'auto';
+            return comboRow(
+                'Maximise',
+                'A workspace of its own is created on the fly and closed again when the window is restored — only on screens that have workspaces',
+                [
+                    'Automatic — own workspace when tiled next to others, else fill the screen',
+                    'Fill the screen',
+                    'A workspace of its own',
+                ],
+                MODES.indexOf(current),
+                (i) => patchLayout({ maximize: MODES[i], maximizeToNewWorkspace: undefined }),
+            );
+        })(),
     ]));
 
 

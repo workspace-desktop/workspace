@@ -1307,6 +1307,15 @@ impl Layout for Tiled {
         // no-op map keeps z-order — and is also the configure-storm guard.
         for (id, geo) in computed {
             if !changed_ids.contains(&id) {
+                // Unchanged tile: no re-map (z-order) and no size — but its tiled
+                // states are re-asserted, a no-op configure unless something shed
+                // them (a floating screen's sweep while the window was in transit
+                // between screens). Tiles wear them, floats do not, on every arrange
+                // from both sides.
+                if let Some(toplevel) = by_id.get(&id).and_then(|w| w.toplevel()) {
+                    toplevel.with_pending_state(|state| crate::layout::set_tiled_states(state, true));
+                    toplevel.send_pending_configure();
+                }
                 continue;
             }
             let Some(window) = by_id.get(&id) else {
@@ -1321,12 +1330,32 @@ impl Layout for Tiled {
             // space, so leave it filling the screen rather than yanking it to tile size
             // while the client still believes it is maximised.
             if crate::layout::premaximize_geometry(window).is_some() {
+                // …but maximised for THIS screen. A maximised window dragged from a
+                // larger monitor arrives still sized for the one it left and overflows
+                // (report: Zen would not shrink onto the smaller top screen); re-issue
+                // the maximise for this work area rather than leave it be.
+                let want = area.rect;
+                let have = Rectangle::new(
+                    space.element_location(window).unwrap_or_default(),
+                    window.geometry().size,
+                );
+                if have != want {
+                    space.map_element(window.clone(), want.loc, false);
+                    if let Some(toplevel) = window.toplevel() {
+                        toplevel.with_pending_state(|state| {
+                            state.size = Some(want.size);
+                            crate::layout::set_tiled_states(state, true);
+                        });
+                        toplevel.send_pending_configure();
+                    }
+                }
                 continue;
             }
             space.map_element(window.clone(), geo.loc, false);
             if let Some(toplevel) = window.toplevel() {
                 toplevel.with_pending_state(|state| {
                     state.size = Some(geo.size);
+                    crate::layout::set_tiled_states(state, true);
                 });
                 toplevel.send_pending_configure();
             }

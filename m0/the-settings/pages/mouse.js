@@ -20,7 +20,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 
 import {
-    page, group, row, dim, switchRow, buttonRow,
+    page, group, row, dim, switchRow, buttonRow, comboRow,
     inputConfig, inputState, setInputOption, clearInputOptions,
 } from '../lib/widgets.js';
 
@@ -28,12 +28,35 @@ import {
 // reached at all (a nested dev session). Never written to the file — they only
 // decide which way a switch points before the real answer arrives.
 const FALLBACK = {
-    mouse: { speed: 0, accel: true, naturalScroll: false, leftHanded: false, middleEmulation: false },
+    mouse: {
+        speed: 0, accel: true, naturalScroll: false, leftHanded: false, middleEmulation: false,
+        scrollSpeed: 1, buttons: {},
+    },
     touchpad: {
         speed: 0, accel: true, naturalScroll: true, tapToClick: true,
-        twoFingerScroll: true, disableWhileTyping: true,
+        twoFingerScroll: true, disableWhileTyping: true, scrollSpeed: 1, buttons: {},
     },
 };
+// The extra buttons a mouse can have (linux/input-event-codes.h names, as the
+// Core's config uses them) and what they can be told to do. The main three are
+// deliberately not here: rebinding them would take the pointer away from every app.
+const EXTRA_BUTTONS = [
+    ['back', 'Back button'],
+    ['forward', 'Forward button'],
+    ['side', 'Side button'],
+    ['extra', 'Extra button'],
+    ['task', 'Task button'],
+];
+const BUTTON_ACTIONS = [
+    ['none', 'Send to the app (default)'],
+    ['overview', 'Overview'],
+    ['launcher', 'App launcher'],
+    ['workspace-prev', 'Previous workspace'],
+    ['workspace-next', 'Next workspace'],
+    ['minimize', 'Minimise the window'],
+    ['maximize', 'Maximise / restore the window'],
+    ['close', 'Close the window'],
+];
 
 // A speed slider bound to one device class. -1 .. 1 is libinput's own
 // normalized range; the tick at 0 is the hardware's neutral speed.
@@ -61,6 +84,27 @@ function speedRow(title, current, onCancel, onSet) {
     // emitted from dispose, which the JS wrapper's own reference postpones.)
     onCancel(() => { if (pending) GLib.source_remove(pending); pending = 0; });
     return row(title, 'Slower ← → faster', scale);
+}
+// Scroll distance per notch / per finger-length, as a multiplier on what the
+// device reports. libinput has no such setting — the compositor scales the
+// events — so this is the one GNOME famously cannot offer. 1.0 = as reported.
+function scrollRow(title, current, onCancel, onSet) {
+    const scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.25, 4, 0.05);
+    scale.set_size_request(220, -1);
+    scale.set_draw_value(false);
+    scale.add_mark(1, Gtk.PositionType.BOTTOM, null);
+    scale.set_value(Number.isFinite(current) ? current : 1);
+    let pending = 0;
+    scale.connect('value-changed', () => {
+        if (pending) GLib.source_remove(pending);
+        pending = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
+            pending = 0;
+            onSet(Math.round(scale.get_value() * 100) / 100);
+            return GLib.SOURCE_REMOVE;
+        });
+    });
+    onCancel(() => { if (pending) GLib.source_remove(pending); pending = 0; });
+    return row(title, 'Shorter ← → further per notch', scale);
 }
 
 function build(ctx) {
@@ -141,6 +185,8 @@ function build(ctx) {
                 valueOf('mouse', 'accel'), (on) => set('mouse', 'accel', on)),
             switchRow('Natural scrolling', 'Content follows the wheel',
                 valueOf('mouse', 'naturalScroll'), (on) => set('mouse', 'naturalScroll', on)),
+            scrollRow('Scroll speed', valueOf('mouse', 'scrollSpeed'), (c) => cancels.push(c),
+                (v) => set('mouse', 'scrollSpeed', v)),
             switchRow('Left-handed', 'Swap the primary and secondary buttons',
                 valueOf('mouse', 'leftHanded'), (on) => set('mouse', 'leftHanded', on)),
             switchRow('Middle-click emulation', 'Left + right together acts as a middle click',
@@ -154,6 +200,8 @@ function build(ctx) {
                 valueOf('touchpad', 'accel'), (on) => set('touchpad', 'accel', on)),
             switchRow('Natural scrolling', 'Content follows your fingers',
                 valueOf('touchpad', 'naturalScroll'), (on) => set('touchpad', 'naturalScroll', on)),
+            scrollRow('Scroll speed', valueOf('touchpad', 'scrollSpeed'), (c) => cancels.push(c),
+                (v) => set('touchpad', 'scrollSpeed', v)),
             switchRow('Tap to click', 'Tapping the pad clicks, without pressing it down',
                 valueOf('touchpad', 'tapToClick'), (on) => set('touchpad', 'tapToClick', on)),
             switchRow('Two-finger scrolling', 'Off falls back to scrolling along the right edge',
@@ -162,6 +210,24 @@ function build(ctx) {
                 valueOf('touchpad', 'disableWhileTyping'), (on) => set('touchpad', 'disableWhileTyping', on)),
         ]));
 
+        // Extra buttons: one row per button the config knows a name for. A binding
+        // is written into `mouse.buttons`; "Send to the app" removes it.
+        const bound = cfg.mouse.buttons && typeof cfg.mouse.buttons === 'object' ? cfg.mouse.buttons : {};
+        content.append(group('Extra mouse buttons', [
+            dim('Most mice with side buttons report them as Back and Forward. A bound button never reaches the app.'),
+            ...EXTRA_BUTTONS.map(([name, label]) => {
+                const cur = BUTTON_ACTIONS.findIndex(([a]) => a === (bound[name] || 'none'));
+                return comboRow(label, null, BUTTON_ACTIONS.map(([, l]) => l), Math.max(0, cur), (i) => {
+                    // From the file as it is NOW, not the render-time snapshot: two
+                    // picks before the idle rebuild must not undo each other.
+                    const latest = inputConfig().mouse.buttons;
+                    const next = { ...(latest && typeof latest === 'object' ? latest : {}) };
+                    if (BUTTON_ACTIONS[i][0] === 'none') delete next[name];
+                    else next[name] = BUTTON_ACTIONS[i][0];
+                    set('mouse', 'buttons', next);
+                });
+            }),
+        ]));
         const customized = Object.keys(cfg.mouse).length + Object.keys(cfg.touchpad).length;
         content.append(group(null, [
             buttonRow('Reset to hardware defaults',

@@ -30,11 +30,19 @@ import {
 } from '../lib/widgets.js';
 
 // Where the shipped binaries land. The in-tree paths keep a dev checkout usable
-// without installing.
+// without installing — for the UNPRIVILEGED parts (the probe, `status`).
+//
+// Anything that runs as root uses the system copy alone. pkexec elevates
+// whatever path it is handed, and a binary under the user's own checkout is a
+// binary the user — or anything running as the user — can replace before the
+// password is typed; the prompt would then be theatre. The polkit action pins
+// the same path with its exec.path annotation, so the installed copy also gets
+// the resolver's own prompt rather than the generic "run as superuser" one.
+const CTL_SYSTEM = '/usr/lib/workspace/the-resolver-ctl';
 const RESOLVER_BIN = ['/usr/lib/workspace/the-resolver',
     GLib.build_filenamev([ROOT, 'the-resolver', 'target', 'release', 'the-resolver']),
     GLib.build_filenamev([ROOT, 'the-resolver', 'target', 'debug', 'the-resolver'])];
-const CTL_BIN = ['/usr/lib/workspace/the-resolver-ctl',
+const CTL_BIN = [CTL_SYSTEM,
     GLib.build_filenamev([ROOT, 'the-resolver', 'target', 'release', 'the-resolver-ctl']),
     GLib.build_filenamev([ROOT, 'the-resolver', 'target', 'debug', 'the-resolver-ctl'])];
 
@@ -107,6 +115,7 @@ function build(ctx) {
 
     const resolverBin = firstExisting(RESOLVER_BIN);
     const ctlBin = firstExisting(CTL_BIN);
+    const privilegedCtl = GLib.file_test(CTL_SYSTEM, GLib.FileTest.IS_EXECUTABLE) ? CTL_SYSTEM : null;
 
     // --- live status -------------------------------------------------------
     const statusNote = dim('Reading DNS status…');
@@ -136,15 +145,19 @@ function build(ctx) {
     const ctl = async (verb, stdin = null) => {
         if (!ctlBin) return { ok: false, stderr: 'the-resolver-ctl is not installed' };
         if (verb === 'status') return runCmd([ctlBin, 'status'], { timeoutMs: READ_TIMEOUT_MS });
+        // Root only ever runs the installed, root-owned copy (see CTL_SYSTEM).
+        if (!privilegedCtl) {
+            return { ok: false, stderr: 'the-resolver-ctl is not installed system-wide; run the session installer' };
+        }
         if (stdin !== null) {
             // The helper reads the config from stdin, and pkexec does pass it
             // through. Writing it into the child directly avoids a temp file
             // that would briefly hold the config where another local process
             // could read or swap it.
-            return runCmdWithInput(['pkexec', ctlBin, verb], stdin,
+            return runCmdWithInput(['pkexec', privilegedCtl, verb], stdin,
                 { timeoutMs: PRIVILEGED_TIMEOUT_MS });
         }
-        return runCmd(['pkexec', ctlBin, verb], { timeoutMs: PRIVILEGED_TIMEOUT_MS });
+        return runCmd(['pkexec', privilegedCtl, verb], { timeoutMs: PRIVILEGED_TIMEOUT_MS });
     };
 
     const configJson = () => JSON.stringify({
@@ -276,6 +289,14 @@ function build(ctx) {
             actionHolder.append(group(null, [row('Advanced DNS',
                 'the-resolver is not installed on this system, so the modes above and DNS-over-HTTPS are unavailable. Everything else on this page still applies.',
                 dim('Unavailable'))]));
+            return;
+        }
+        if (!privilegedCtl) {
+            // A checkout build can test settings but never switch the machine
+            // over: the switch runs as root, and root runs the installed copy only.
+            actionHolder.append(group(null, [row('Advanced DNS',
+                'the-resolver is built but not installed system-wide. Run the session installer (m0/session/install-systemd-session.sh); it installs the resolver, its polkit action and its system unit. Until then the settings above can be tested but not applied.',
+                dim('Not installed'))]));
             return;
         }
 

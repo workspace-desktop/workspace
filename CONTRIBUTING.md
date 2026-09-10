@@ -43,12 +43,22 @@ Match the surrounding code. Comment density, naming and structure vary a little 
 ## Checks to run
 
 ```bash
-cd m0/the-core && cargo test && cargo clippy -- -D warnings
+cd m0/the-core && cargo test && cargo clippy --all-targets -- -D warnings
+cd m0/the-resolver && cargo test && cargo clippy --all-targets -- -D warnings
 node m0/the-bar/tests/items.test.js
 node m0/the-bar/tests/surface.test.js
+node m0/the-bar/tests/homes.test.js
+dbus-run-session -- gjs -m m0/the-bar/tests/config.test.gjs
+dbus-run-session -- gjs -m m0/the-bar/tests/notify.test.gjs
+dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
+dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
 ```
 
-CI runs these on every pull request, along with a security scan. A pull request that fails CI will not be reviewed until it passes, because a red run hides everything after it.
+Run the GJS tests on a private bus, as above, never on your session bus: one of them takes the `org.freedesktop.Notifications` name and would hijack your real daemon.
+
+`.github/workflows/ci.yml` runs exactly these on every pull request and every push to `main`, plus `cargo deny check` against `deny.toml` for advisories and licences. A pull request that fails CI will not be reviewed until it passes, because a red run hides everything after it. If you add a dependency, `cargo install cargo-deny` and run `cargo deny --config ../../deny.toml check` from the crate directory before pushing.
+
+A nightly tarball of `main` is built by `.github/workflows/nightly.yml` and published as the rolling `nightly` pre-release.
 
 ## Writing
 
@@ -58,7 +68,7 @@ The point is not style for its own sake. A comment that says "handles the edge c
 
 ## Review
 
-Pull requests get automated review for correctness and security, and a human read after that. Expect questions about failure modes, especially "what happens if this runs while no compositor is up" and "what happens with three monitors, one rotated". Those two have caught most of what has gone wrong so far.
+Pull requests get automated review for correctness, then a separate pass by three AI models that read only for security problems and malicious intent (`.github/workflows/pr-ai-review.yml`: GPT-6 Astra, Kimi K3 and GLM-5.3-Flash, one sticky comment each), and a human read after that. The security reviewers are skipped on pull requests from forks because they need repository secrets; a maintainer runs them by pushing the branch into this repository. Expect questions about failure modes, especially "what happens if this runs while no compositor is up" and "what happens with three monitors, one rotated". Those two have caught most of what has gone wrong so far.
 
 ## Licence
 

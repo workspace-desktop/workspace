@@ -54,6 +54,30 @@ function copyRecursive(srcPath, destPath) {
     }
 }
 
+// What landed under `path` (itself included): whether anything is a symlink, and
+// the bytes on disk. Walked NOFOLLOW so a link to a huge tree is a link, not a
+// tree. The bytes are what was actually written — the listing's sizes are
+// metadata the archive's author chose, so the cap is enforced against both.
+function inspectTree(path, acc = { symlink: false, bytes: 0 }) {
+    const f = Gio.File.new_for_path(path);
+    const info = f.query_info('standard::type,standard::size', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+    const type = info.get_file_type();
+    if (type === Gio.FileType.SYMBOLIC_LINK) { acc.symlink = true; return acc; }
+    if (type !== Gio.FileType.DIRECTORY) { acc.bytes += info.get_size(); return acc; }
+    let en = null;
+    try {
+        en = f.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+        let child;
+        while ((child = en.next_file(null))) {
+            inspectTree(GLib.build_filenamev([path, child.get_name()]), acc);
+            if (acc.symlink) return acc;
+        }
+    } finally {
+        try { en?.close(null); } catch (e) { /* closed */ }
+    }
+    return acc;
+}
+
 function deleteRecursive(path) {
     const f = Gio.File.new_for_path(path);
     // NOFOLLOW: a symlinked directory must be deleted AS A LINK — following it
@@ -169,6 +193,44 @@ function scaffold(name) {
     return { uuid, dest };
 }
 
+// An extension is a few scripts and icons. An archive that unpacks to more
+// than this is not one, and is not worth filling /tmp for.
+const MAX_UNPACKED_BYTES = 64 * 1024 * 1024;
+// Bytes are not the only thing an archive can exhaust: thousands of empty
+// members cost inodes and directory entries under /tmp while staying under the
+// byte cap. No extension has more than a few dozen files.
+const MAX_ARCHIVE_MEMBERS = 2048;
+
+// The archive's members with their types, from whichever tool is installed:
+// `{ tool, names, entries: [{ link, size }] }`. Names come from the plain
+// listing; type and size from the long one (`bsdtar -tv`: `lrwxrwxrwx … a -> b`,
+// `unzip -Z`: `lrwxrwxrwx  2.0 unx   13 …`), both of which put the type in
+// column one. Throws when neither tool can read the archive.
+async function listArchive(zipPath) {
+    for (const [tool, plain, long] of [['bsdtar', ['-tf'], ['-tvf']], ['unzip', ['-Z1'], ['-Z']]]) {
+        const names = await runCmd([tool, ...plain, zipPath], { timeoutMs: READ_TIMEOUT_MS });
+        if (!names.ok) continue;
+        const verbose = await runCmd([tool, ...long, zipPath], { timeoutMs: READ_TIMEOUT_MS });
+        if (!verbose.ok) continue;
+        const entries = [];
+        for (const line of verbose.stdout.split('\n')) {
+            // Mode string first, then whitespace-separated columns; unzip -Z
+            // also prints a header and a totals line, which don't match.
+            const m = line.match(/^([-dlbcps?])[rwxstST-]{9}\s+(.*)$/);
+            if (!m) continue;
+            const cols = m[2].trim().split(/\s+/);
+            // bsdtar -tv: links uid gid SIZE …; unzip -Z: ver os SIZE …
+            const size = parseInt(cols[tool === 'bsdtar' ? 3 : 2], 10);
+            entries.push({
+                link: m[1] === 'l' || / -> /.test(line),
+                size: Number.isFinite(size) ? size : 0,
+            });
+        }
+        return { tool, names: names.stdout.split('\n').map((n) => n.trim()).filter(Boolean), entries };
+    }
+    throw new Error('Could not read the archive (neither bsdtar nor unzip is available).');
+}
+
 async function installZip(zipPath) {
     // Extract to a staging dir, find the extension root (the dir containing
     // metadata.json — either the zip root or a single top-level folder), then
@@ -176,25 +238,57 @@ async function installZip(zipPath) {
     // ZIP-SLIP guard: entry paths come from the (untrusted) archive — refuse
     // absolute paths and any '..' segment BEFORE extraction, or an entry like
     // ../../.config/autostart/evil.desktop would land outside staging.
-    let listing = await runCmd(['bsdtar', '-tf', zipPath], { timeoutMs: READ_TIMEOUT_MS });
-    if (!listing.ok) listing = await runCmd(['unzip', '-Z1', zipPath], { timeoutMs: READ_TIMEOUT_MS });
-    if (!listing.ok) {
-        throw new Error('Could not read the archive (neither bsdtar nor unzip is available).');
-    }
-    for (const entry of listing.stdout.split('\n')) {
-        const p = entry.trim();
-        if (!p) continue;
+    const listing = await listArchive(zipPath);
+    for (const p of listing.names) {
         if (p.startsWith('/') || p.split('/').includes('..') || p.includes('\\')) {
             throw new Error('Archive rejected: it contains absolute or parent-directory paths.');
         }
     }
-    const staging = GLib.build_filenamev([GLib.get_tmp_dir(), `theshell-ext-install-${GLib.uuid_string_random()}`]);
-    GLib.mkdir_with_parents(staging, 0o700);
+    // LINK guard: a symlink member is a path that points OUTSIDE staging once it
+    // exists — `link -> ~/.config/autostart` followed by `link/evil.desktop`.
+    // libarchive refuses to extract through a link it just made and unzip
+    // defers links to the end, so neither takes the bait today; this makes the
+    // install depend on its own rule rather than on the extractor's defaults,
+    // or on which extractor happens to be installed. An extension has no use for
+    // a link anyway (copyRecursive drops them). Hard links are stored as plain
+    // files in zip, so the type column covers everything that can alias a path.
+    if (listing.entries.length > MAX_ARCHIVE_MEMBERS) {
+        throw new Error(`Archive rejected: it has ${listing.entries.length} members (limit ${MAX_ARCHIVE_MEMBERS}).`);
+    }
+    let total = 0;
+    for (const e of listing.entries) {
+        if (e.link) throw new Error('Archive rejected: it contains symbolic links.');
+        total += e.size;
+    }
+    if (total > MAX_UNPACKED_BYTES) {
+        throw new Error(`Archive rejected: it unpacks to ${Math.round(total / 1048576)} MB (limit ${MAX_UNPACKED_BYTES / 1048576} MB).`);
+    }
+    const freshStaging = () => {
+        const dir = GLib.build_filenamev([GLib.get_tmp_dir(), `theshell-ext-install-${GLib.uuid_string_random()}`]);
+        GLib.mkdir_with_parents(dir, 0o700);
+        return dir;
+    };
+    let staging = freshStaging();
     try {
         let res = await runCmd(['bsdtar', '-xf', zipPath, '-C', staging], { timeoutMs: MUTATE_TIMEOUT_MS });
-        if (!res.ok) res = await runCmd(['unzip', '-o', zipPath, '-d', staging], { timeoutMs: MUTATE_TIMEOUT_MS });
+        if (!res.ok) {
+            // A fresh directory for the fallback: bsdtar may have half-filled
+            // this one before failing, and unzip must not build on that.
+            try { deleteRecursive(staging); } catch (e) { /* best effort */ }
+            staging = freshStaging();
+            res = await runCmd(['unzip', '-o', zipPath, '-d', staging], { timeoutMs: MUTATE_TIMEOUT_MS });
+        }
         if (!res.ok) {
             throw new Error('Could not extract the archive (neither bsdtar nor unzip is available).');
+        }
+        // Whatever the listing said: nothing that landed may be a link, and what
+        // landed must fit the cap — the listing's sizes came from the archive.
+        const landed = inspectTree(staging);
+        if (landed.symlink) {
+            throw new Error('Archive rejected: extracting it produced a symbolic link.');
+        }
+        if (landed.bytes > MAX_UNPACKED_BYTES) {
+            throw new Error(`Archive rejected: it unpacked to ${Math.round(landed.bytes / 1048576)} MB (limit ${MAX_UNPACKED_BYTES / 1048576} MB).`);
         }
         let extRoot = staging;
         if (!readManifest(extRoot)) {
@@ -367,7 +461,10 @@ export async function installFromRegistry(entry) {
     }
     const tmp = GLib.build_filenamev([GLib.get_tmp_dir(), `theshell-registry-${GLib.uuid_string_random()}.zip`]);
     try {
-        const res = await runCmd(['curl', '-fsSL', '--max-time', '60', '-o', tmp, entry.url]);
+        // Same cap as the unpacked size: an index that points at something
+        // larger than an extension is wrong, or hostile, either way not for /tmp.
+        const res = await runCmd(['curl', '-fsSL', '--max-time', '60',
+            '--max-filesize', String(MAX_UNPACKED_BYTES), '-o', tmp, entry.url]);
         if (!res.ok) throw new Error('Download failed.');
         const [ok, bytes] = GLib.file_get_contents(tmp);
         if (!ok) throw new Error('Could not read the download.');
@@ -681,6 +778,8 @@ export default {
 };
 
 // For the workspace-ext CLI (tools/workspace-ext), which manages the same user
-// root with the same guards. The shared-library home for all of this comes with
-// the monorepo restructure; until then the page is the library.
-export { installZip, readManifest, deleteRecursive };
+// root with the same guards, and for tests (tests/extensions-install.test.sh),
+// which take the archive path with no UI around it. The shared-library home for
+// all of this comes with the monorepo restructure; until then the page is the
+// library.
+export { listArchive, installZip, readManifest, deleteRecursive };

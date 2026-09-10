@@ -150,3 +150,7 @@ Once those land, the `.desktop` above boots straight into the shell.
 - **Boot into it (GDM/SDDM):** register `session/theshell.desktop` (mechanics above) and
   the session starts on `--tty`, but it's experimental until the TTY render gaps in §3
   close (cursor, dmabuf, chrome).
+- **Update an installed session:** `workspace-update` (installed by
+  `session/install-systemd-session.sh`) rebuilds the recorded checkout, reinstalls,
+  restarts the GJS components that changed, and asks for sudo only when a root-owned
+  file differs. It tells you when the compositor changed; logging out is yours to do.

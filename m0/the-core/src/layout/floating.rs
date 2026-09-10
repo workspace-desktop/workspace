@@ -19,7 +19,7 @@
 use smithay::desktop::{Space, Window};
 use smithay::utils::{Logical, Point, Rectangle};
 
-use super::{DropZone, Layout, LayoutArea, LayoutSnapshot, Placement, PointerAction};
+use super::{DropZone, Layout, LayoutArea, LayoutSnapshot, Placement, PointerAction, set_placement};
 
 /// Today's behaviour behind the trait. Zero-sized; the `Space` is the model.
 #[derive(Default)]
@@ -46,6 +46,7 @@ impl Layout for Floating {
         if capped != size && capped.w > 0 && capped.h > 0 {
             if let Some(t) = &toplevel {
                 t.with_pending_state(|state| {
+                    crate::layout::set_tiled_states(state, false); // a float owns its size
                     state.size = Some(capped);
                 });
             }
@@ -66,9 +67,20 @@ impl Layout for Floating {
         // bounds (so the window does not overlap the bar) and map at its origin.
         if let Some(toplevel) = window.toplevel() {
             toplevel.with_pending_state(|state| {
+                crate::layout::set_tiled_states(state, false); // a float owns its size
                 state.bounds = Some(area.rect.size);
             });
+            // A window that is already configured — moved here from another workspace
+            // by move_window_to_workspace, which maps rather than adopts — gets no
+            // initial configure to carry this: send it (review). A fresh toplevel's
+            // initial configure follows on its own.
+            if toplevel.is_initial_configure_sent() {
+                toplevel.send_pending_configure();
+            }
         }
+        // Placement authoritative (the tiled layouts assert theirs the same way):
+        // the arrange sweep above recognises this layout's windows by it.
+        set_placement(&window, Placement::Floating);
         space.map_element(window, area.rect.loc, false);
     }
 
@@ -78,7 +90,11 @@ impl Layout for Floating {
     }
 
     fn arrange(&mut self, _space: &mut Space<Window>, _area: LayoutArea) {
-        // Floating windows are user-positioned; nothing to recompute.
+        // Floating windows are user-positioned; nothing to recompute. The tiled states
+        // a window may still wear from a tiled tree (a layout switched to floating, a
+        // tile unstashed here, the maximise home) are shed by `TheCore::arrange_all`,
+        // which alone can tell a window this layout owns from one a tiled tree on
+        // another screen still tracks (review).
     }
 
     fn pointer_action(
