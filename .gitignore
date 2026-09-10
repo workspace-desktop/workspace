@@ -20,3 +20,8 @@ stall-probe.jsonl
 # Generated wallpapers and other large local artefacts. Anything meant to ship is
 # committed deliberately under m0/config or m0/docs.
 /scratch/
+
+# Wallpapers are not shipped in the repository (the ones used for testing were AI
+# generated throwaways). Anything you drop here is picked up by the setup wizard
+# but stays local.
+/m0/config/wallpapers/
