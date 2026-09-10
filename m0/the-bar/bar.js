@@ -1123,6 +1123,7 @@ function installHandleCss() {
             '.ws-pill .ws-dot.active { min-width: 22px; background: currentColor; }' +
             '.ws-pill.vertical .ws-dot { margin: 2px 0; transition: min-height 150ms ease, background 150ms ease; }' +
             '.ws-pill.vertical .ws-dot.active { min-width: 8px; min-height: 22px; }' +
+            '.ws-pill.vertical { padding: 12px 5px; min-width: 20px; min-height: 44px; }' +
             // Workspace pager (Plasma style): miniature screens, active lit.
             '.ws-pager-cell { background: alpha(currentColor, 0.10); border: 1px solid alpha(currentColor, 0.25); border-radius: 3px; }' +
             '.ws-pager-cell.active { background: alpha(currentColor, 0.28); border-color: alpha(currentColor, 0.6); }'

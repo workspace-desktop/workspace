@@ -107,8 +107,10 @@ enum BarSide {
 }
 
 /// Which side edge a layer surface hangs on, from its anchor: left without right
-/// is a left bar, right without left a right bar. Anything else (top, bottom, all
-/// edges, none) is not a side bar.
+/// is a left bar, right without left a right bar, provided the surface either
+/// spans the height (top and bottom too) or floats free of both. A bar anchored
+/// to one corner (top and left) is a horizontal bar sitting at that corner, not
+/// a side bar. Anything else (top, bottom, all edges, none) is not a side bar.
 fn side_anchor(layer: &smithay::desktop::LayerSurface) -> Option<BarSide> {
     use smithay::wayland::shell::wlr_layer::{Anchor, LayerSurfaceCachedState};
     let anchor = smithay::wayland::compositor::with_states(layer.wl_surface(), |states| {
@@ -118,6 +120,16 @@ fn side_anchor(layer: &smithay::desktop::LayerSurface) -> Option<BarSide> {
             .current()
             .anchor
     });
+    side_of_anchor(anchor)
+}
+
+/// The anchor rule behind [`side_anchor`], on the raw anchor so it can be tested.
+fn side_of_anchor(anchor: smithay::wayland::shell::wlr_layer::Anchor) -> Option<BarSide> {
+    use smithay::wayland::shell::wlr_layer::Anchor;
+    let vertical_ok = anchor.contains(Anchor::TOP) == anchor.contains(Anchor::BOTTOM);
+    if !vertical_ok {
+        return None;
+    }
     match (anchor.contains(Anchor::LEFT), anchor.contains(Anchor::RIGHT)) {
         (true, false) => Some(BarSide::Left),
         (false, true) => Some(BarSide::Right),
@@ -2861,6 +2873,21 @@ mod tests {
         assert!(v[0].1.loc.y + v[0].1.size.h < tile.loc.y && v[0].1.loc.x == tile.loc.x);
         assert!(v[1].1.loc.y > tile.loc.y + tile.size.h && v[1].1.loc.x == tile.loc.x);
         assert!(peek_rects(tile, 0, 0, true).is_empty());
+    }
+
+    /// A side bar spans the height or floats free of top and bottom; a bar in a
+    /// corner is a horizontal bar there.
+    #[test]
+    fn side_bars_are_told_from_corner_bars_by_anchor() {
+        use smithay::wayland::shell::wlr_layer::Anchor;
+        assert_eq!(side_of_anchor(Anchor::LEFT), Some(BarSide::Left));
+        assert_eq!(side_of_anchor(Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM), Some(BarSide::Left));
+        assert_eq!(side_of_anchor(Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM), Some(BarSide::Right));
+        assert_eq!(side_of_anchor(Anchor::TOP | Anchor::LEFT), None, "a top-left corner bar");
+        assert_eq!(side_of_anchor(Anchor::BOTTOM | Anchor::RIGHT), None, "a bottom-right corner bar");
+        assert_eq!(side_of_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT), None, "a top bar");
+        assert_eq!(side_of_anchor(Anchor::all()), None, "a free bar");
+        assert_eq!(side_of_anchor(Anchor::empty()), None);
     }
 
     /// `auto` follows the bar; an explicit edge is taken as is.
