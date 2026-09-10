@@ -481,11 +481,6 @@ pub trait Layout {
         false
     }
 
-    /// Cycle the size preset of the lane holding `win` (Smeary). Returns whether
-    /// anything changed. Default: no presets.
-    fn cycle_size(&mut self, _win: WinId) -> bool {
-        false
-    }
 
     fn is_user_decided(&self, _id: WinId) -> bool {
         false

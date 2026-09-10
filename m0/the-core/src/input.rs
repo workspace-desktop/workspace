@@ -1280,7 +1280,10 @@ impl TheCore {
                         .get_pointer()
                         .map(|p| p.current_location())
                         .unwrap_or_default();
-                    let over_desktop = self.space.element_under(pointer_loc).is_none();
+                    // Empty desktop: no window and no bar or other top layer under
+                    // the pointer (the wallpaper itself does not count).
+                    let over_desktop = self.space.element_under(pointer_loc).is_none()
+                        && self.chrome_surface_under(pointer_loc).is_none();
                     if !self.overview_showing()
                         && self.focused_layer.is_none()
                         && ((logo && shift) || (!logo && over_desktop))

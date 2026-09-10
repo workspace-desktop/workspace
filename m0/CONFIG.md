@@ -396,7 +396,7 @@ config writer), and a hand-edited file is picked up at the next boot/hotplug.
   registry (the project registry is not appended behind it). The index format
   is docs/extension-registry.md.
 
-## Layout (`layout`) — Smeary
+## Layout (`layout`): Smeary
 
 `"newWorkspaces": "smeary"` (or `"smeary-vertical"`), also per workspace through
 `Workspaces1.SetLayout` and the Multitasking page. A Smeary workspace is an endless
@@ -417,6 +417,9 @@ Mouse controls:
   pointer is over.
 - The gap between two lanes is a resize handle: dragging it fixes the lane's length
   in pixels. The gap between two windows of a lane fixes the upper window's height.
+  `layout.gap` sets the gap size, as for the tiled layouts.
+- Lanes scrolled fully out of view are kept off every screen until they return, so
+  a second monitor never shows them.
 - Dialogs and fixed-size windows float above the strip, and Super + F toggles any
   window between a lane and floating, as in the Mixed layout.
 
