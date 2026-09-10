@@ -396,7 +396,7 @@ config writer), and a hand-edited file is picked up at the next boot/hotplug.
   registry (the project registry is not appended behind it). The index format
   is docs/extension-registry.md.
 
-## Layout (`layout`) — workspace strip
+## Layout (`layout`): workspace strip
 
 ```jsonc
 "layout": {

@@ -498,7 +498,7 @@ impl TheCore {
     /// exclusive -1, so the work area doesn't know about them); left/right = the
     /// exclusive bands of side bars. While the overview is showing this computes
     /// live (dash layers map a beat after entry) and caches; exit frames return the
-    /// cache — `set_overview` unmapped the dash before the first exit frame, and a
+    /// cache: `set_overview` unmapped the dash before the first exit frame, and a
     /// live read would snap the zoom-out to no-dash geometry.
     pub fn overview_chrome(&self) -> Chrome {
         if !self.overview.showing {
@@ -954,7 +954,7 @@ pub fn layout(
     let no_strip = workspaces == 0;
     let workspaces = workspaces.max(1);
     // Chrome insets: the top bar overlays the strip band and the GNOME dash
-    // overlays the bottom — the scene must fit BETWEEN them, like GNOME. Side bars
+    // overlays the bottom, so the scene must fit BETWEEN them, like GNOME. Side bars
     // that reserve space inset the scene's width the same way.
     let (top_inset, bottom_inset) = (chrome.top.max(0), chrome.bottom.max(0));
     let (left_inset, right_inset) = (chrome.left.max(0), chrome.right.max(0));
@@ -973,7 +973,7 @@ pub fn layout(
     // reserved. Only the STRIP goes away; zeroing this put the scene tile under the
     // search pill.
     let search_band = SEARCH_PILL_H + MARGIN;
-    // GNOME's workspace minimap is small — ~6% of the screen — so the scene
+    // GNOME's workspace minimap is small, about 6% of the screen, so the scene
     // tile stays the visual protagonist (live finding: 13% read as a
     // top-heavy, unbalanced overview). A vertical strip takes the same share
     // of the width.
@@ -1345,7 +1345,7 @@ const PEEK_GAP: i32 = 14;
 /// The neighbor-workspace PEEK rects (GNOME's carousel edges): full-size
 /// workspace rects hanging mostly off-screen beside the tile, so only a sliver
 /// shows. Left/right of it for a horizontal strip, above/below for a vertical one
-/// (`vertical`), so the peeks sit on the axis workspaces move along. Pure — shared
+/// (`vertical`), so the peeks sit on the axis workspaces move along. Pure, shared
 /// by the renderer and the hit-test; clicking a sliver switches, dropping a window
 /// on one moves it there.
 pub fn peek_rects(
