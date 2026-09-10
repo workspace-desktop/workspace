@@ -38,11 +38,14 @@ const canon = (p) => GLib.canonicalize_filename(p, null);
 // that repeats a fixed one would otherwise appear again after the system roots
 // and win a precedence the bar never gives it (review).
 const fixedCanon = new Set([...FIXED_ROOTS.map((r) => r.path), USER_DIR].map(canon));
-// The bar's rule for a root it will trust at all (the-bar/extensions.js
-// rootTrustProblem): on the RESOLVED path, the root and every ancestor owned by
-// root or the user and not group/other-writable, sticky world-writable
-// ancestors excepted; an absent root is judged by the ancestors that exist.
-function realPath(path, depth = 0) {
+// The path as the kernel sees it: every symlink component resolved, so the
+// ownership walk below looks at the directories that really hold the files and
+// not at the names that point there . Absent components are kept as
+// given from the first one that does not exist. Every symlink followed on the
+// way is reported too, so its own parents can be judged: an alias sitting in
+// another account's directory can be re-pointed at will, however sound its
+// current target . `null` for a link loop.
+function realPath(path, links = [], depth = 0) {
     if (depth > 40) return null;
     const parts = path.split('/').filter(Boolean);
     let cur = '/';
@@ -50,56 +53,92 @@ function realPath(path, depth = 0) {
         const next = GLib.build_filenamev([cur, parts[i]]);
         let info;
         try {
-            info = Gio.File.new_for_path(next).query_info('standard::is-symlink,standard::symlink-target', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+            info = Gio.File.new_for_path(next).query_info(
+                'standard::is-symlink,standard::symlink-target',
+                Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
+                null
+            );
         } catch (e) {
-            return GLib.build_filenamev([cur, ...parts.slice(i)]);
+            return { path: GLib.build_filenamev([cur, ...parts.slice(i)]), links }; // absent from here on
         }
         if (info.get_is_symlink()) {
+            links.push(next);
             let target = info.get_symlink_target() || '';
             if (!GLib.path_is_absolute(target)) target = GLib.build_filenamev([cur, target]);
             const rest = parts.slice(i + 1);
-            return realPath(GLib.canonicalize_filename(rest.length ? GLib.build_filenamev([target, ...rest]) : target, null), depth + 1);
+            const joined = rest.length ? GLib.build_filenamev([target, ...rest]) : target;
+            return realPath(GLib.canonicalize_filename(joined, null), links, depth + 1);
         }
         cur = next;
     }
-    return cur;
+    return { path: cur, links };
 }
-function rootTrustProblem(root) {
-    const resolved = realPath(root);
-    if (!resolved) return `${root}: symlink loop`;
-    let p = resolved;
+
+// One path component and everything above it, NOT following links: owned by
+// root or by the user, and (for a directory) not group/other-writable, except
+// a sticky world-writable directory such as /tmp where others may create
+// entries but cannot rename or remove ours. Absent components are skipped:
+// the ancestors that exist decide. Returns the reason it fails, or null.
+function chainProblem(path) {
+    let p = path;
     for (;;) {
         let info;
         try {
-            info = Gio.File.new_for_path(p).query_info('unix::mode,owner::user,standard::type', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+            info = Gio.File.new_for_path(p).query_info(
+                'unix::mode,owner::user,standard::type,standard::is-symlink',
+                Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
+                null
+            );
         } catch (e) {
-            const parent = GLib.path_get_dirname(p);
-            if (parent === p) return `${root}: no existing ancestor`;
-            p = parent;
-            continue;
+            info = null;
         }
-        if (info.get_file_type() !== Gio.FileType.DIRECTORY) return `${p} is not a directory`;
-        const owner = info.get_attribute_string('owner::user');
-        if (owner !== 'root' && owner !== GLib.get_user_name()) return `${p} is owned by ${owner}`;
-        const mode = info.get_attribute_uint32('unix::mode');
-        if (mode & 0o022 && !(mode & 0o1000)) return `${p} is group/other-writable`;
+        if (info) {
+            const owner = info.get_attribute_string('owner::user');
+            if (owner !== 'root' && owner !== GLib.get_user_name()) return `${p} is owned by ${owner}`;
+            if (!info.get_is_symlink()) {
+                if (info.get_file_type() !== Gio.FileType.DIRECTORY) return `${p} is not a directory`;
+                const mode = info.get_attribute_uint32('unix::mode');
+                if (mode & 0o022 && !(mode & 0o1000)) return `${p} is group/other-writable`;
+            }
+        }
         const parent = GLib.path_get_dirname(p);
         if (parent === p) return null;
         p = parent;
     }
 }
+
+// The bar's rule (the-bar/extensions.js trustedRoot). A root is only as trustworthy as the directories above it: an extension
+// directory whose root, or any ancestor of it, another account can write to
+// could be swapped between the trust check and the import . Three
+// chains are judged: the path as written, every symlink followed on the way
+// (each with its own parents), and the resolved path. Returns the resolved
+// path to use as the root, or throws with the reason.
+function trustedRoot(root) {
+    const resolved = realPath(root);
+    if (!resolved) throw new Error(`${root}: symlink loop`);
+    for (const chain of [root, ...resolved.links, resolved.path]) {
+        const problem = chainProblem(chain);
+        if (problem) throw new Error(problem);
+    }
+    return resolved.path;
+}
+
 const EXTRA_ROOTS = [...new Set(
     (GLib.getenv('THESHELL_EXTENSION_ROOTS') || '')
         .split(':')
         .map((p) => p.trim())
         .filter((p) => p && GLib.path_is_absolute(p))
         .map(canon)
+        .flatMap((p) => {
+            try {
+                return [trustedRoot(p)];
+            } catch (e) {
+                printerr(`workspace-ext: ignoring extension root ${p}: ${e.message}`);
+                return [];
+            }
+        })
         .filter((p) => !fixedCanon.has(p))
-)].filter((p) => {
-    const problem = rootTrustProblem(p);
-    if (problem) printerr(`workspace-ext: ignoring extension root ${p}: ${problem}`);
-    return !problem;
-}).map((p) => ({ path: p, kind: 'extra' }));
+)].map((p) => ({ path: p, kind: 'extra' }));
 const ROOTS = [...FIXED_ROOTS, ...EXTRA_ROOTS, { path: USER_DIR, kind: 'user' }];
 
 // What the bar's trust gate asks before importing a copy (the-bar/extensions.js

@@ -105,5 +105,15 @@ check "an absent root under a sound parent is kept" 1 \
 # ...but not under a loose one.
 check "an absent root under a loose parent is ignored" 0 \
     "$(THESHELL_EXTENSION_ROOTS="$T/loose/not-yet" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if "not-yet" in json.dumps(r)))')"
+# An alias that lives in a loose directory can be re-pointed by whoever owns that
+# directory, however sound its target: ignored.
+mkdir -p "$T/tidy"
+ln -s "$T/tidy" "$T/loose/alias"
+check "an alias inside a loose directory is ignored" 0 \
+    "$(THESHELL_EXTENSION_ROOTS="$T/loose/alias" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if "tidy" in json.dumps(r) or "alias" in json.dumps(r)))')"
+# A sound alias is listed as the directory it resolves to.
+ln -s "$T/tidy" "$T/sound-alias"
+check "a sound alias is listed by its resolved path" 1 \
+    "$(THESHELL_EXTENSION_ROOTS="$T/sound-alias" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if json.dumps(r).count("/tidy") and not json.dumps(r).count("sound-alias")))')"
 [ "$fail" = 0 ] && echo "cli.test.sh: all passed"
 exit $fail
