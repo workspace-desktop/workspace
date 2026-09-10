@@ -241,7 +241,10 @@ impl TheCore {
             Option<Rectangle<i32, Logical>>,
             bool,
         );
-        let mut groups: Vec<(Key, Vec<(ZwlrScreencopyFrameV1, WlBuffer, bool)>)> = Vec::new();
+        // One pending frame: the wlr object, the client's buffer, and whether it asked
+        // for damage tracking.
+        type Pending = (ZwlrScreencopyFrameV1, WlBuffer, bool);
+        let mut groups: Vec<(Key, Vec<Pending>)> = Vec::new();
         for (frame, buffer, data, with_damage) in pending {
             if !smithay::reexports::wayland_server::Resource::is_alive(&frame) {
                 continue; // destroyed (or its client died) while queued
@@ -342,7 +345,7 @@ impl TheCore {
             // slice ONCE here replaces per-pixel pointer arithmetic with bounds-checked
             // indexing in `blit_bottom_up`, which is also what makes it unit-testable.
             let dst = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
-            if !blit_bottom_up(&pixels, w, h, dst, offset, dstride) {
+            if !blit_bottom_up(pixels, w, h, dst, offset, dstride) {
                 return Err("buffer too small");
             }
             Ok(())

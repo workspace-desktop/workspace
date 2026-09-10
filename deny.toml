@@ -1,0 +1,53 @@
+# cargo-deny configuration, shared by m0/the-core and m0/the-resolver:
+#   cargo deny --config ../../deny.toml check     (from either crate directory)
+# CI runs the same check on every pull request.
+
+[graph]
+# Only the platform the shell runs on. Pulling in Windows/macOS-only crates would add
+# licences nobody ships.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+# Unmaintained upstreams we cannot swap out without leaving Smithay or resvg. Each
+# entry names who pulls it in; drop the entry when that dependency moves on.
+ignore = [
+    { id = "RUSTSEC-2026-0196", reason = "cgmath: smithay 0.7 depends on it; no maintained drop-in" },
+    { id = "RUSTSEC-2024-0436", reason = "paste: proc-macro used by the pixman crate smithay's software renderer wraps" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser: via fontdb (cosmic-text, usvg); the fork usvg will move to is not released" },
+    { id = "RUSTSEC-2026-0206", reason = "rustybuzz: via usvg 0.47 (resvg), used for icon rendering only" },
+]
+
+[licenses]
+version = 2
+# Everything here is compatible with the GPL-3.0 the shell is released under.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "Unlicense",
+    "Unicode-3.0",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+    "GPL-3.0-only",
+]
+confidence-threshold = 0.8
+
+[bans]
+# Duplicate versions are the normal state of a Smithay dependency tree. Report them,
+# do not fail on them.
+multiple-versions = "warn"
+wildcards = "deny"
+deny = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = []
