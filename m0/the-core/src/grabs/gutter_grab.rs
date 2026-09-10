@@ -191,8 +191,12 @@ impl PointerGrab<TheCore> for GutterResizeGrab {
         &self.start_data
     }
 
-    fn unset(&mut self, _data: &mut TheCore) {
-        // No teardown: the resize was applied incrementally, nothing is left
-        // half-applied on the surface (unlike the xdg resize grab).
+    fn unset(&mut self, data: &mut TheCore) {
+        // The motion since the last frame is still pending (it is applied once per
+        // frame, not per event): apply it now, so the release lands exactly where the
+        // pointer let go rather than a frame later. A CANCELLED grab has had its
+        // pending dropped by cancel_pointer_grab before this runs, so this is a no-op
+        // there — the delta must not reach whatever layout is active by then.
+        data.flush_gutter_resize();
     }
 }

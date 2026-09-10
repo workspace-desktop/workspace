@@ -214,7 +214,17 @@ pub enum ConfigError {
     NoListeners,
     MissingName { index: usize, protocol: Protocol },
     ForwardsToItself(SocketAddr),
+    CacheSizeOutOfRange(u64),
 }
+
+/// The most cached answers a config may ask for. hickory's cache does not
+/// preallocate, so a huge value is not an immediate cost — it is the absence of
+/// a bound: a system service whose memory grows with every distinct name looked
+/// up until TTLs expire. It caches whole responses (a few hundred bytes each,
+/// TXT and DNSSEC answers far more), so the bound has to fit under the unit's
+/// MemoryMax with room to spare: a hundred thousand is a hundred times any
+/// desktop's working set and stays in the tens of megabytes.
+pub const MAX_CACHE_SIZE: u64 = 100_000;
 
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -222,6 +232,10 @@ impl std::fmt::Display for ConfigError {
             Self::NoServers => write!(
                 f,
                 "no upstream servers configured — every lookup would fail"
+            ),
+            Self::CacheSizeOutOfRange(n) => write!(
+                f,
+                "cacheSize {n} is above the limit of {MAX_CACHE_SIZE} entries"
             ),
             Self::NotLoopback(addr) => write!(
                 f,
@@ -281,6 +295,11 @@ impl Config {
             if self.listen.contains(&upstream) {
                 return Err(ConfigError::ForwardsToItself(upstream));
             }
+        }
+        // Validated here — not clamped in resolver_opts — so `--check` and
+        // `set-config` refuse it, as they promise: the rules the daemon enforces.
+        if self.cache_size > MAX_CACHE_SIZE {
+            return Err(ConfigError::CacheSizeOutOfRange(self.cache_size));
         }
         Ok(())
     }

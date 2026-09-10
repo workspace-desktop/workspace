@@ -156,7 +156,13 @@ function discardFreeze() {
         } catch (e) { /* already collected/moved */ }
         freezePath = null;
     }
-    if (freezePicture) freezePicture.set_visible(false);
+    if (freezePicture) {
+        freezePicture.set_visible(false);
+        // Hiding keeps the texture; dropping the paintable is what frees the
+        // last frozen frame (a full-screen texture, ~14 MB per screen at 1440p)
+        // while the tool sits hidden between captures.
+        freezePicture.set_paintable(null);
+    }
 }
 
 function armFreeze() {

@@ -375,7 +375,13 @@ pub fn init_winit(
                     if rendered && !submit_failed {
                         let now = state.start_time.elapsed();
                         let throttle = Some(Duration::from_millis(16));
+                        // Covered tabs are hidden only in the normal scene; the overview and
+                        // the slide show them as thumbnails that must keep animating.
+                        let covered_hidden = !(state.overview_render_active() || state.ws_slide_active_for(&output));
                         state.space.elements().for_each(|window| {
+                            if covered_hidden && crate::layout::is_covered(window) {
+                                return; // under a stack's active tab: nothing to draw for
+                            }
                             window.send_frame(&output, now, throttle, |_, _| Some(output.clone()))
                         });
                         for layer in smithay::desktop::layer_map_for_output(&output).layers() {

@@ -324,6 +324,13 @@ pub struct TheCore {
     /// Keyboard focus to restore (the window that had it) once the last interactive
     /// layer surface goes away. See [`TheCore::refresh_layer_keyboard_focus`].
     pub focus_before_layer: Option<WlSurface>,
+    /// A gutter drag's motion, accumulated between frames: (the gutter, the screen
+    /// it is on, the fraction of the split still to apply). Applied by
+    /// [`TheCore::flush_gutter_resize`] on a 16 ms timer, so a drag arranges the
+    /// screen once per frame instead of once per pointer event.
+    pub gutter_pending: Option<(crate::layout::Gutter, String, f32)>,
+    /// True while the flush timer for `gutter_pending` is armed.
+    pub gutter_flush_armed: bool,
     /// The ON-DEMAND layer surface holding the keyboard non-modally, if any: a bar
     /// set to `keyboard: on-demand`, the wallpaper's edit HUD. It got the keyboard
     /// by being clicked, and a window click takes it back. Never a modal owner —
@@ -828,6 +835,8 @@ impl TheCore {
             focused_layer: None,
             attention_output: None,
             focus_before_layer: None,
+            gutter_pending: None,
+            gutter_flush_armed: false,
             on_demand_layer: None,
             focus_before_on_demand: None,
             loop_handle,
@@ -2034,6 +2043,11 @@ impl TheCore {
         // Before laying anything out: make sure each window belongs to the screen it
         // is on. Arranging first would just re-confirm a stray window's old tile.
         self.reconcile_window_outputs();
+        // Every arrange decides afresh which windows a stack covers; a layout that
+        // has no stacks (floating) must not inherit a stale flag from one that did.
+        for window in self.space.elements() {
+            crate::layout::set_covered(window, false);
+        }
         self.reclaim_side_screen_stashes();
         for output in self.layout_outputs() {
             let name = output.name();
@@ -2090,6 +2104,10 @@ impl TheCore {
                 data.state.refresh_windows_snapshot();
             });
         }
+        // Windows move screens through arranges (tiling, drags, rehomes): this is
+        // where their preferred fractional scale has to follow, now that the
+        // per-commit snapshot refresh no longer walks every surface each frame.
+        self.update_preferred_scales();
     }
 
     /// The work area of the output named `output_name`, falling back to the layout

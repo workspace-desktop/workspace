@@ -1250,6 +1250,44 @@ impl Layout for Tiled {
             .filter_map(|w| Some((window_state(w)?.id, w.clone())))
             .collect();
 
+        // Stack members under the active tab are fully covered by it (same rect,
+        // mapped below): mark them so the render loops stop sending them frame
+        // callbacks — a hidden tab otherwise keeps rendering at full rate. Every
+        // window on this screen is set explicitly, true or false, each arrange.
+        // ... but only under an active tab that is actually opaque. A translucent
+        // active window (a terminal at 90 %) shows the tabs behind it, and a member
+        // whose frame callbacks stop would freeze in that see-through (review).
+        // What the client declared opaque decides; no declaration means not opaque.
+        let covered: HashSet<WinId> = self
+            .tree
+            .nodes
+            .values()
+            .filter_map(|node| match node {
+                Node::Stack { wins, active } => {
+                    let opaque = wins
+                        .get(*active)
+                        .and_then(|id| by_id.get(id))
+                        .is_some_and(crate::layout::window_is_opaque);
+                    opaque.then(|| {
+                        wins.iter()
+                            .enumerate()
+                            .filter(|(i, _)| i != active)
+                            .map(|(_, w)| *w)
+                            .collect::<Vec<_>>()
+                    })
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        for (id, window) in &by_id {
+            // Only THIS tree's windows: by_id holds every mapped window, and an
+            // arrange of one screen must not uncover another screen's stacks.
+            if self.tree.leaves.contains_key(id) {
+                crate::layout::set_covered(window, covered.contains(id));
+            }
+        }
+
         // In a tree with company, TILING WINS over maximise.
         //
         // A maximised window is skipped further down so an unrelated reflow cannot yank
@@ -1290,7 +1328,10 @@ impl Layout for Tiled {
 
         let changed = self.diff(&computed);
         if !changed.is_empty() {
-            tracing::info!(
+            // debug, not info: a gutter drag arranges once per frame, and the
+            // default subscriber (no RUST_LOG) prints INFO — this was a line with
+            // a Debug-formatted Vec of rects at pointer rate.
+            tracing::debug!(
                 tiles = computed.len(),
                 reconfigured = changed.len(),
                 rects = ?changed,

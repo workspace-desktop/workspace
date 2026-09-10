@@ -8,6 +8,7 @@
 
 use smithay::desktop::Window;
 use smithay::input::pointer::MotionEvent;
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER};
 
@@ -633,8 +634,50 @@ impl TheCore {
         if !self.space.outputs().any(|o| o.name() == output) {
             return;
         }
-        self.with_layout_on(output, |layout, _space, _area| {
-            layout.resize_gutter(gutter, delta_fraction)
+        // Coalesced: the motion accumulates and one arrange runs per frame (a 16 ms
+        // timer), instead of an arrange_all — every screen, every tile — per pointer
+        // event. One grab at a time, so a pending entry is always this gutter's.
+        // (A new drag starting inside the previous one's flush window applies the
+        // old delta first rather than crediting it to the new gutter.)
+        // A different gutter, or a REVERSAL: motion the other way is applied first,
+        // not summed. Summing would lose it at the layout's clamp — a -0.2 that the
+        // bound cut to -0.1, followed by +0.2, nets to zero and leaves the gutter
+        // pinned instead of moving it back (review).
+        if self.gutter_pending.as_ref().is_some_and(|(g, _, pending)| {
+            g.node != gutter.node
+                || g.boundary != gutter.boundary
+                || (*pending != 0.0 && pending.signum() != delta_fraction.signum())
+        }) {
+            self.flush_gutter_resize();
+        }
+        match self.gutter_pending.as_mut() {
+            Some((_, _, pending)) => *pending += delta_fraction,
+            None => self.gutter_pending = Some((*gutter, output.to_string(), delta_fraction)),
+        }
+        if !self.gutter_flush_armed {
+            let flush = Timer::from_duration(std::time::Duration::from_millis(16));
+            match self.loop_handle.insert_source(flush, |_, _, data| {
+                data.state.flush_gutter_resize();
+                TimeoutAction::Drop
+            }) {
+                Ok(_) => self.gutter_flush_armed = true,
+                Err(_) => self.flush_gutter_resize(), // no timer: apply now, as before
+            }
+        }
+    }
+
+    /// Apply the gutter motion accumulated since the last frame (see
+    /// [`Self::resize_active_gutter`]). A screen that went away meanwhile drops it.
+    pub fn flush_gutter_resize(&mut self) {
+        self.gutter_flush_armed = false;
+        let Some((gutter, output, delta)) = self.gutter_pending.take() else {
+            return;
+        };
+        if delta == 0.0 || !self.space.outputs().any(|o| o.name() == output) {
+            return;
+        }
+        self.with_layout_on(&output, |layout, _space, _area| {
+            layout.resize_gutter(&gutter, delta)
         });
         self.arrange_all();
         self.queue_redraw();
@@ -817,6 +860,10 @@ impl TheCore {
     /// focus. `get_pointer()` returns a cheap `Arc`-backed clone, so holding it
     /// across `unset_grab(self, ..)` doesn't conflict with the `&mut self` borrow.
     pub(crate) fn cancel_pointer_grab(&mut self) {
+        // A gutter drag's motion still waiting for its frame goes with the grab:
+        // applied after a workspace switch or a layout replacement, it would land
+        // on the NEW active layout, where its per-tree node id names some other split.
+        self.gutter_pending = None;
         // A POPUP grab must be unwound, never merely dropped. smithay's
         // `PopupPointerGrab::unset` tears down only the KEYBOARD grab, so unsetting the
         // pointer grab underneath an open menu leaves that popup alive and still

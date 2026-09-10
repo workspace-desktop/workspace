@@ -131,6 +131,180 @@ function maybeDropToastWindow() {
     }
 }
 
+// An image-path hint (or an absolute app_icon) is any caller's file. The
+// decode is bounded before it starts: new_from_file_at_size scales JPEG while
+// decoding, but PNG and the rest are decoded at full size first and scaled
+// after — a 16k×16k PNG is a gigabyte of transient for a 32 px icon. Bigger
+// than a 4K screenshot, or bigger than this on disk, is not an icon.
+//
+// Everything is checked on the ONE descriptor the decode then reads from: a
+// path checked and then reopened by name could be swapped in between for a
+// FIFO, a device node or a huge image (review). The type and size come from
+// the open stream; the dimensions and the format come from the decoder's own
+// header parse, where set_size also asks it to produce the icon size rather
+// than the full image.
+const MAX_ICON_FILE_DIM = 4096;
+const MAX_ICON_FILE_BYTES = 32 * 1024 * 1024;
+const ICON_LOAD_TIMEOUT_MS = 3000;
+// Raster, single-frame formats only. An animated GIF or WebP decodes EVERY
+// frame into memory behind get_pixbuf(), so the dimension cap would bound one
+// frame and not the file; an SVG's outer size says nothing about the rasters
+// it embeds or the work it takes to render, and the render runs synchronously
+// in write_bytes (review). A notification icon has no use for either. The
+// format is read from the file's own first bytes, HERE, and the loader is
+// built for that one decoder: a loader left to sniff for itself has already
+// chosen (and may already be running) whichever decoder is installed before
+// it says which (review).
+// The image's dimensions from its own header, before any decoder has run:
+// a PNG's IHDR is at a fixed offset; a JPEG's SOFn segment is found by walking
+// the marker segments in the first chunk. A file whose dimensions cannot be
+// read from that chunk is refused. The decoder's size-prepared stays as a
+// second opinion, but a decoder that allocates the full frame before scaling
+// would already have done so by then (review).
+function headerDims(format, bytes) {
+    const b = bytes.get_data();
+    const u16 = (i) => (b[i] << 8) | b[i + 1];
+    const u32 = (i) => ((b[i] << 24) >>> 0) + (b[i + 1] << 16) + (b[i + 2] << 8) + b[i + 3];
+    if (format === 'png') {
+        if (b.length < 24 || String.fromCharCode(b[12], b[13], b[14], b[15]) !== 'IHDR') return null;
+        return [u32(16), u32(20)];
+    }
+    // JPEG: FFD8, then segments FF xx [length(2) data]; SOF0..SOF15 minus the
+    // DHT/JPG/DAC markers carry [precision(1) height(2) width(2)].
+    let i = 2;
+    while (i + 4 <= b.length) {
+        if (b[i] !== 0xff) return null;
+        const marker = b[i + 1];
+        if (marker === 0xff) { i += 1; continue; } // fill byte
+        if (marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) { i += 2; continue; }
+        if (marker === 0xd9 || marker === 0xda) return null; // end, or scan data before any SOF
+        const len = u16(i + 2);
+        if (len < 2) return null;
+        const isSof = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+        if (isSof) {
+            if (i + 9 > b.length) return null;
+            return [u16(i + 7), u16(i + 5)];
+        }
+        i += 2 + len;
+    }
+    return null;
+}
+
+function sniffIconFormat(bytes) {
+    const b = bytes.get_data();
+    if (b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47
+        && b[4] === 0x0d && b[5] === 0x0a && b[6] === 0x1a && b[7] === 0x0a) return 'png';
+    if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'jpeg';
+    return null;
+}
+// Failed loads name a caller-controlled path in the log. Trimmed, and no more
+// than a few a minute: a flood of bogus hints must not turn into a flood of
+// log lines (review).
+let iconLogBudget = 5;
+let iconLogRefill = 0;
+function logIconFailure(path, reason) {
+    const now = GLib.get_monotonic_time();
+    if (now - iconLogRefill > 60_000_000) { iconLogBudget = 5; iconLogRefill = now; }
+    if (iconLogBudget <= 0) return;
+    iconLogBudget -= 1;
+    const shown = path.length > 120 ? `${path.slice(0, 117)}...` : path;
+    log(`the-notifications: ignoring image ${shown}: ${reason}${iconLogBudget === 0 ? ' (further image failures muted for a minute)' : ''}`);
+}
+// Loads in flight, counted from the first stat to the end of the decode. Above
+// this many, images are skipped outright and the notification keeps its
+// generic icon. This is what bounds a flood of hostile image hints: GIO
+// workers (a blocked open(2) cannot be cancelled, so a FIFO swapped in between
+// the type check and the open pins one for good, and it keeps its slot), file
+// descriptors, decode memory and I/O all stay within four loads' worth
+// (review).
+const MAX_PENDING_LOADS = 4;
+let pendingLoads = 0;
+Gio._promisify(Gio.File.prototype, 'query_info_async', 'query_info_finish');
+Gio._promisify(Gio.File.prototype, 'read_async', 'read_finish');
+Gio._promisify(Gio.FileInputStream.prototype, 'query_info_async', 'query_info_finish');
+Gio._promisify(Gio.InputStream.prototype, 'read_bytes_async', 'read_bytes_finish');
+// Nothing here touches the file on the main loop: a stat, an open or a read on
+// a stalled network mount would otherwise hang the daemon with the deadline
+// unable to fire (review). The deadline settles the promise; the worker that
+// is stuck stays stuck, which the pending-opens cap keeps bounded.
+function loadIconFile(path, size) {
+    if (pendingLoads >= MAX_PENDING_LOADS) return Promise.reject(new Error(`${pendingLoads} image loads still in flight; skipping`));
+    let timer = 0;
+    const timeout = new Promise((_, reject) => {
+        timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ICON_LOAD_TIMEOUT_MS, () => {
+            timer = 0;
+            reject(new Error(`not read within ${ICON_LOAD_TIMEOUT_MS} ms`));
+            return GLib.SOURCE_REMOVE;
+        });
+    });
+    return Promise.race([readIconFile(path, size), timeout]).finally(() => {
+        if (timer) GLib.source_remove(timer);
+    });
+}
+async function readIconFile(path, size) {
+    pendingLoads += 1;
+    const cancel = new Gio.Cancellable();
+    const deadline = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ICON_LOAD_TIMEOUT_MS, () => {
+        cancel.cancel();
+        return GLib.SOURCE_REMOVE;
+    });
+    let stream = null;
+    let rejected = null;
+    try {
+        const file = Gio.File.new_for_path(path);
+        // By name first, WITHOUT opening: a FIFO named here would block the open.
+        const pre = await file.query_info_async('standard::type', Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_DEFAULT, cancel);
+        if (pre.get_file_type() !== Gio.FileType.REGULAR) throw new Error('not a regular file');
+        stream = await file.read_async(GLib.PRIORITY_DEFAULT, cancel);
+        // And again on the descriptor the decode reads from: what was opened is
+        // what is checked.
+        const info = await stream.query_info_async('standard::type,standard::size', GLib.PRIORITY_DEFAULT, cancel);
+        if (info.get_file_type() !== Gio.FileType.REGULAR) throw new Error('not a regular file');
+        if (info.get_size() > MAX_ICON_FILE_BYTES) throw new Error('larger than an icon should be');
+        // The first chunk decides the decoder before any decoder sees a byte.
+        const first = await stream.read_bytes_async(65536, GLib.PRIORITY_DEFAULT, cancel);
+        const format = sniffIconFormat(first);
+        if (!format) throw new Error('not a PNG or JPEG');
+        const dims = headerDims(format, first);
+        if (!dims) throw new Error(`${format} header unreadable`);
+        if (dims[0] <= 0 || dims[1] <= 0 || dims[0] > MAX_ICON_FILE_DIM || dims[1] > MAX_ICON_FILE_DIM) {
+            throw new Error(`${dims[0]}x${dims[1]} is larger than an icon should be`);
+        }
+        const loader = GdkPixbuf.PixbufLoader.new_with_type(format);
+        loader.connect('size-prepared', (l, w, h) => {
+            if (w > MAX_ICON_FILE_DIM || h > MAX_ICON_FILE_DIM) {
+                rejected = `${w}x${h} is larger than an icon should be`;
+                l.set_size(1, 1); // decode as little as the loader allows before we stop
+                return;
+            }
+            const scale = Math.min(1, size / Math.max(w, h));
+            l.set_size(Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale)));
+        });
+        let total = 0;
+        let bytes = first;
+        for (;;) {
+            if (bytes.get_size() === 0) break;
+            total += bytes.get_size();
+            // The size was checked above, but the file can still grow under us.
+            if (total > MAX_ICON_FILE_BYTES) { rejected = 'grew past the size cap while reading'; break; }
+            loader.write_bytes(bytes);
+            if (rejected) break;
+            bytes = await stream.read_bytes_async(65536, GLib.PRIORITY_DEFAULT, cancel);
+        }
+        try { loader.close(); } catch (e) { if (!rejected) throw e; }
+        if (rejected) throw new Error(rejected);
+        const pixbuf = loader.get_pixbuf();
+        if (!pixbuf) throw new Error('nothing decoded');
+        return pixbuf;
+    } finally {
+        // Released when the whole load is over, decode included, not when the
+        // deadline gave up on it: a load still stuck in a worker still counts.
+        pendingLoads -= 1;
+        if (!cancel.is_cancelled()) GLib.source_remove(deadline);
+        try { stream?.close(null); } catch (e) { /* closed */ }
+    }
+}
+
 function iconWidget(n) {
     const img = new Gtk.Image({ pixel_size: 32 });
     if (n.pixbuf) {
@@ -139,14 +313,13 @@ function iconWidget(n) {
     }
     if (n.iconName) {
         if (n.iconName.startsWith('/')) {
-            try {
-                // Regular files only: a hostile path hint naming a FIFO or
-                // device node would hang or crash the loader in C.
-                if (GLib.file_test(n.iconName, GLib.FileTest.IS_REGULAR)) {
-                    img.set_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_size(n.iconName, 32, 32));
-                    return img;
-                }
-            } catch (e) { /* fall through */ }
+            // The generic icon shows first; the file replaces it when it has been
+            // read and decoded, or never, if it turns out not to be an icon.
+            img.set_from_icon_name('dialog-information-symbolic');
+            loadIconFile(n.iconName, 32)
+                .then((pb) => img.set_from_pixbuf(pb))
+                .catch((e) => logIconFailure(n.iconName, e.message));
+            return img;
         } else {
             img.set_from_icon_name(n.iconName);
             return img;

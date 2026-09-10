@@ -788,6 +788,89 @@ pub fn prefullscreen_geometry(window: &Window) -> Option<Rectangle<i32, Logical>
     })
 }
 
+/// Whether the window is a stack member fully covered by the stack's active tab.
+/// Set by the tiled arrange, cleared by `arrange_all` before every arrange (so a
+/// layout switch cannot leave it stuck). The render loops skip frame callbacks
+/// for a covered window: it stays mapped (so the tab strip and `retain_leaves`
+/// still see it) but its client stops being told "now is a good time to draw",
+/// and so stops drawing at full rate for a surface nobody can see. The next
+/// arrange that uncovers it resumes the callbacks.
+struct Covered(RefCell<bool>);
+
+pub fn set_covered(window: &Window, covered: bool) {
+    let Some(toplevel) = window.toplevel() else {
+        return;
+    };
+    with_states(toplevel.wl_surface(), |states| {
+        states
+            .data_map
+            .insert_if_missing(|| Covered(RefCell::new(false)));
+        if let Some(cell) = states.data_map.get::<Covered>() {
+            *cell.0.borrow_mut() = covered;
+        }
+    });
+}
+
+/// Whether the client declared its window opaque where it matters: the opaque
+/// region (`wl_surface.set_opaque_region`) covers the centre and the four inner
+/// quarter points of the window's geometry. GTK excludes its rounded corners
+/// from the region, so the corners are deliberately not asked; a client that
+/// set no region at all, or a region that leaves the middle out, is translucent
+/// as far as covering anything behind it goes.
+pub fn window_is_opaque(window: &Window) -> bool {
+    let Some(toplevel) = window.toplevel() else {
+        return false;
+    };
+    let geo = window.geometry();
+    if geo.size.w <= 0 || geo.size.h <= 0 {
+        return false;
+    }
+    // The geometry is the client's: computed wide, and a probe that does not fit
+    // an i32 is a geometry no real window has, so "not opaque" (review).
+    let (x, y, w, h) = (
+        i64::from(geo.loc.x),
+        i64::from(geo.loc.y),
+        i64::from(geo.size.w),
+        i64::from(geo.size.h),
+    );
+    let mut probes = [(0i32, 0i32); 5];
+    for (slot, (px, py)) in probes.iter_mut().zip([
+        (x + w / 2, y + h / 2),
+        (x + w / 4, y + h / 4),
+        (x + w * 3 / 4, y + h / 4),
+        (x + w / 4, y + h * 3 / 4),
+        (x + w * 3 / 4, y + h * 3 / 4),
+    ]) {
+        let (Ok(px), Ok(py)) = (i32::try_from(px), i32::try_from(py)) else {
+            return false;
+        };
+        *slot = (px, py);
+    }
+    smithay::wayland::compositor::with_states(toplevel.wl_surface(), |states| {
+        let mut attrs = states
+            .cached_state
+            .get::<smithay::wayland::compositor::SurfaceAttributes>();
+        match &attrs.current().opaque_region {
+            Some(region) => probes
+                .iter()
+                .all(|&(px, py)| region.contains(smithay::utils::Point::from((px, py)))),
+            None => false,
+        }
+    })
+}
+
+pub fn is_covered(window: &Window) -> bool {
+    let Some(toplevel) = window.toplevel() else {
+        return false;
+    };
+    with_states(toplevel.wl_surface(), |states| {
+        states
+            .data_map
+            .get::<Covered>()
+            .is_some_and(|cell| *cell.0.borrow())
+    })
+}
+
 /// The window's location+size before `maximize_request`, cleared on the way back.
 /// Separate from [`PreFullscreen`] because xdg lets a window be maximized AND
 /// fullscreen at once — sharing one slot would make whichever came back first

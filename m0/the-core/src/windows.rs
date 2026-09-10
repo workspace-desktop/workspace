@@ -94,7 +94,92 @@ fn record(
     })
 }
 
+/// A window's Windows1 record as its last commit saw it — title, app_id, the
+/// fullscreen state, geometry, whether it holds the keyboard, the screen it is
+/// on — kept on the surface by [`TheCore::toplevel_snapshot_changed`]. Focus and
+/// placement are in here because commits are how they become visible: a click
+/// sets focus and sends a configure, and it is the client's acknowledging commit
+/// that used to publish FocusChanged. A commit that changed none of it (every
+/// frame of a video, a cursor blink) does not rebuild and diff the whole
+/// snapshot and walk every surface tree for scales.
+struct SnapshotSeen(std::cell::RefCell<Option<SnapshotKey>>);
+// title, app_id, fullscreen, maximised, tiled, (x, y, w, h), focused, output.
+type SnapshotKey = (String, String, bool, bool, bool, (i32, i32, i32, i32), bool, String);
+
 impl TheCore {
+    /// Did this toplevel's commit change anything the Windows1 snapshot shows?
+    /// True for a surface with no mapped window (conservative: let the refresh
+    /// decide) and the first time a window is seen.
+    pub fn toplevel_snapshot_changed(
+        &self,
+        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    ) -> bool {
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+        // A window that is not mapped in the space (stashed on another
+        // workspace, or not mapped yet) is not in the snapshot: its commits
+        // change nothing there. Map and unmap refresh explicitly (review).
+        let Some(window) = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+        else {
+            return false;
+        };
+        let Some(toplevel) = window.toplevel() else {
+            return false;
+        };
+        let fullscreen = toplevel.current_state().states.contains(State::Fullscreen);
+        let maximized = toplevel.current_state().states.contains(State::Maximized);
+        // The placement is decided by the layout, not the client, and can change
+        // on a commit that moves nothing (a dialog auto-floated once its parent
+        // is known): Windows1 reports it, so it is part of what "changed" means.
+        let tiled = crate::layout::window_state(window)
+            .is_some_and(|st| matches!(st.placement, crate::layout::Placement::Tiled(_)));
+        let loc = self.space.element_location(window).unwrap_or_default();
+        let size = window.geometry().size;
+        let focused = self
+            .seat
+            .get_keyboard()
+            .and_then(|k| k.current_focus())
+            .is_some_and(|f| &f == surface);
+        let output = self.output_under_window(window).unwrap_or_default();
+        smithay::wayland::compositor::with_states(surface, |states| {
+            let (title, app_id) = states
+                .data_map
+                .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                .map(|d| {
+                    let g = d.lock().unwrap();
+                    (
+                        g.title.clone().unwrap_or_default(),
+                        g.app_id.clone().unwrap_or_default(),
+                    )
+                })
+                .unwrap_or_default();
+            let now: SnapshotKey = (
+                title,
+                app_id,
+                fullscreen,
+                maximized,
+                tiled,
+                (loc.x, loc.y, size.w, size.h),
+                focused,
+                output,
+            );
+            states
+                .data_map
+                .insert_if_missing(|| SnapshotSeen(std::cell::RefCell::new(None)));
+            let Some(seen) = states.data_map.get::<SnapshotSeen>() else {
+                return true;
+            };
+            let mut last = seen.0.borrow_mut();
+            if last.as_ref() == Some(&now) {
+                return false;
+            }
+            *last = Some(now);
+            true
+        })
+    }
+
     /// Rebuild the Windows1 snapshot and, when it actually changed, publish it and
     /// queue the `Changed` / `FocusChanged` signals. Idempotent and cheap — safe to
     /// call from every coarse "something about windows moved" site.

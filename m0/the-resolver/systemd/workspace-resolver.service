@@ -26,6 +26,11 @@ Restart=on-failure
 # degrade to restart, never to "no DNS".
 RestartForceExitStatus=SIGHUP
 RestartSec=2
+# A backstop, not a budget: the cache is bounded by config (cacheSize, validated
+# against a hard limit of 100k responses — tens of megabytes even for large
+# answers), so a resolver anywhere near this is a bug — and a restart with an
+# empty cache beats a machine with no memory.
+MemoryMax=512M
 
 # --- privilege -----------------------------------------------------------
 # The only thing this needs root for is binding port 53. It gets that one

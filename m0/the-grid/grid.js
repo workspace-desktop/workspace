@@ -573,12 +573,26 @@ app.connect('activate', () => {
     root.append(dots);
 
     let pageNames = [];
+    // A page's cells (24 buttons, boxes, images, labels, two drag controllers each)
+    // are built the first time the page is turned to, not all at rebuild: with a
+    // couple of hundred apps that was seven pages of widgets resident from the
+    // first show, six of them never looked at. `pageBuilders` holds the recipe
+    // for each not-yet-built page; `showPage` is the one way to turn.
+    let pageBuilders = new Map();
+    const showPage = (name) => {
+        const build = pageBuilders.get(name);
+        if (build) {
+            pageBuilders.delete(name);
+            build();
+        }
+        stack.set_visible_child_name(name);
+    };
     const flipPage = (dir) => {
         if (search.get_text()) return; // results own the stack while searching
         const cur = pageNames.indexOf(stack.get_visible_child_name());
         const next = Math.min(Math.max(cur + dir, 0), pageNames.length - 1);
         if (next !== cur) {
-            stack.set_visible_child_name(pageNames[next]);
+            showPage(pageNames[next]);
             syncDots();
         }
     };
@@ -604,7 +618,7 @@ app.connect('activate', () => {
             searchGrid.remove(c);
         }
         if (!searching) {
-            if (pageNames.length) stack.set_visible_child_name(pageNames[0]);
+            if (pageNames.length) showPage(pageNames[0]);
             syncDots();
             return;
         }
@@ -949,9 +963,15 @@ app.connect('activate', () => {
         }
         for (let c = dots.get_first_child(); c; c = dots.get_first_child()) dots.remove(c);
         pageNames = [];
+        pageBuilders = new Map();
         const entries = displayEntries();
         const pages = Math.max(1, Math.ceil(entries.length / PER_PAGE));
         for (let p = 0; p < pages; p++) {
+            const name = `page${p}`;
+            pageNames.push(name);
+            // Built on first turn (see showPage); the stack child exists from the
+            // start so the dots and the page count are right.
+            const slice = entries.slice(p * PER_PAGE, (p + 1) * PER_PAGE);
             const g = new Gtk.Grid({
                 row_spacing: 22,
                 column_spacing: 22,
@@ -960,23 +980,23 @@ app.connect('activate', () => {
                 vexpand: true,
                 hexpand: true,
             });
-            entries.slice(p * PER_PAGE, (p + 1) * PER_PAGE).forEach((token, i) => {
-                const cell = makeCell(token, false);
-                if (cell) g.attach(cell, i % COLS, Math.floor(i / COLS), 1, 1);
-            });
-            const name = `page${p}`;
-            pageNames.push(name);
             stack.add_named(g, name);
+            pageBuilders.set(name, () => {
+                slice.forEach((token, i) => {
+                    const cell = makeCell(token, false);
+                    if (cell) g.attach(cell, i % COLS, Math.floor(i / COLS), 1, 1);
+                });
+            });
             const dot = new Gtk.Button();
             dot.add_css_class('flat');
             dot.add_css_class('page-dot');
             dot.connect('clicked', () => {
-                stack.set_visible_child_name(name);
+                showPage(name);
                 syncDots();
             });
             dots.append(dot);
         }
-        stack.set_visible_child_name(pageNames[0]);
+        showPage(pageNames[0]);
         gridBuilt = true;
         stack.set_visible(true);
         dots.set_visible(true);

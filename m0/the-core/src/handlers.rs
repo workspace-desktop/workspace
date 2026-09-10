@@ -119,6 +119,10 @@ impl CompositorHandler for TheCore {
         // O(windows) snapshot rebuilds, nor storm FocusChanged while a popup grab
         // holds keyboard focus.
         let mut toplevel_committed = false;
+        // The toplevel's own surface, for the snapshot guard: a desynchronized
+        // subsurface (a browser's video) commits on its own, and asking about the
+        // child would find no window and refresh every frame.
+        let mut toplevel_root: Option<WlSurface> = None;
         let mut newly_mapped: Option<Window> = None;
 
         if !is_sync_subsurface(surface) {
@@ -143,6 +147,7 @@ impl CompositorHandler for TheCore {
                     }
                 }
                 toplevel_committed = true;
+                toplevel_root = Some(root.clone());
                 // First buffer = the window just became visible: hand it the
                 // keyboard (GNOME's new-window focus; see FocusOnMap).
                 if window
@@ -165,6 +170,7 @@ impl CompositorHandler for TheCore {
             }) {
                 // A STASHED window can still commit (title changes while off-screen).
                 toplevel_committed = true;
+                toplevel_root = Some(root.clone());
                 // Its FIRST BUFFER may arrive here too — the user switched away between
                 // new_toplevel and the client's first frame. The startup marker is
                 // consumed all the same, so a later maximise there is the user's, not
@@ -191,9 +197,16 @@ impl CompositorHandler for TheCore {
         // on commit and float it if it now qualifies (no-op for other layouts).
         self.maybe_autofloat(surface);
 
-        // Title/app_id changes arrive as commits: refresh the Windows1 snapshot
-        // (diff-guarded — no bus traffic unless something actually changed).
-        if toplevel_committed {
+        // Title/app_id/state/size changes arrive as commits: refresh the Windows1
+        // snapshot — but only when THIS window's record changed. The refresh is
+        // diff-guarded on the bus side, yet building it walks every window and every
+        // surface tree (preferred scales); at a video player's frame rate that was
+        // the compositor's busiest path for nothing.
+        if toplevel_committed
+            && toplevel_root
+                .as_ref()
+                .is_some_and(|root| self.toplevel_snapshot_changed(root))
+        {
             self.refresh_windows_snapshot();
         }
 
