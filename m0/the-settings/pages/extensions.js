@@ -379,6 +379,8 @@ async function installFolder(srcPath) {
 
 // --- registry client (see docs/extension-registry.md) -----------------------------------
 
+const MAX_INDEX_BYTES = 4 * 1024 * 1024;
+const MAX_INDEX_ENTRIES = 5000;
 const DEFAULT_INDEX =
     'https://raw.githubusercontent.com/SilasVogt/workspace-extensions/main/index.json';
 
@@ -453,12 +455,17 @@ export async function fetchIndex() {
             // -L follows redirects, and curl follows them to plain http by
             // default; that would hand the index to whoever owns the network
             // after all (review). Redirects may only land on https.
-            const res = await runCmd(['curl', '-fsSL', '--proto-redir', '=https', '--max-time', '15', url]);
+            // Bounded in bytes as well as in time: an index is a few KB per
+            // extension, so a registry answering with more than this is not one,
+            // and a list longer than this would only be a way to fill memory.
+            const res = await runCmd(['curl', '-fsSL', '--proto-redir', '=https', '--max-time', '15',
+                '--max-filesize', String(MAX_INDEX_BYTES), url]);
             if (!res.ok) throw new Error('unreachable');
+            if (res.stdout.length > MAX_INDEX_BYTES) throw new Error('index too large');
             const idx = JSON.parse(res.stdout);
             if (!idx || !Array.isArray(idx.extensions)) throw new Error('malformed index');
             reachable += 1;
-            for (const e of idx.extensions) {
+            for (const e of idx.extensions.slice(0, MAX_INDEX_ENTRIES)) {
                 if (!e || typeof e !== 'object' || typeof e.uuid !== 'string') continue;
                 // Only an INSTALLABLE entry may claim a uuid: one without a url
                 // and checksum can never install, and letting it occupy the slot
