@@ -20,15 +20,15 @@ GTK + app-discovery cost is paid once at startup, showing/hiding is instant. Esc
 launching an app hides it; the process stays resident for the next Super+Space.
 
 To run one by hand inside the Core (overlay layer-shell surface, takes keyboard
-focus):
+focus), from the repository root:
 
 ```sh
-./run-launcher.sh                 # show immediately
-./run-launcher.sh --start-hidden  # stay hidden until SIGUSR1
+CORE_WAYLAND_DISPLAY=theshell-0 bash m0/the-launcher/run-launcher.sh
+CORE_WAYLAND_DISPLAY=theshell-0 bash m0/the-launcher/run-launcher.sh --start-hidden
 ```
 
 `run-launcher.sh` points at the Core's socket (`CORE_WAYLAND_DISPLAY`, default
-`wayland-1` — set it if the Core listens elsewhere) and sets the GTK4 +
+`wayland-1`; the supervisor defaults to `theshell-0` nested and `wayland-0` on hardware) and sets the GTK4 +
 `gtk4-layer-shell` env the shell needs.
 
 ## Headless check
@@ -37,7 +37,7 @@ Print the discovered apps and exit (no window, no display needed) — handy for
 verifying discovery:
 
 ```sh
-gjs -m launcher.js --list
+gjs -m m0/the-launcher/launcher.js --list
 ```
 
 ## How it launches
@@ -49,8 +49,7 @@ the Core. We avoid `Gio.AppInfo.launch()` for these because, for DBus-activatabl
 apps, it hands the launch to the host session bus / systemd, which would start
 them with the host's `WAYLAND_DISPLAY` (on the host compositor). Apps whose
 `.desktop` omits `Exec` (DBusActivatable) fall back to `Gio.AppInfo.launch()`.
-AppImages are made executable and spawned directly. The launcher quits after
-launching.
+AppImages are made executable and spawned directly. The resident launcher hides after launching.
 
 ### Known limitation when nested under another compositor (e.g. GNOME)
 

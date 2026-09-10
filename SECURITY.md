@@ -2,32 +2,47 @@
 
 ## Reporting a vulnerability
 
-Report privately through GitHub's [security advisory form](https://github.com/SilasVogt/Workspace/security/advisories/new). Do not open a public issue for a security bug.
+Contact the maintainer through the [private contact channels](CONTACT.md). Include
+the affected commit, reproduction steps, prerequisites, and what an attacker can
+do. A minimal reproducer is useful. Do not open a public issue containing an
+exploit or another person's private information.
 
-Include what an attacker can do, not only what is wrong. "An unprivileged client can read the screen" is actionable. "This looks unsafe" is not.
+The maintainer aims to acknowledge reports within a week. Response and fix times
+are not guaranteed. Credit and disclosure timing will be discussed with the reporter.
 
-You should get a reply within a week. If the report is valid, expect a fix and a public advisory that credits you, unless you would rather stay anonymous.
+## Scope and boundaries
 
-## What counts
+Workspace runs as the logged-in user. The compositor checks identity for privileged
+D-Bus calls, passes private control channels to capture and prompt components,
+and restricts screencopy clients. Relevant implementations are
+`m0/the-core/src/authz.rs`, `control.rs`, and `screencopy.rs`.
 
-This is a desktop shell, so the boundary that matters is the one between an ordinary
-application and the shell itself. Take these seriously:
+Report issues such as:
 
-- An unprivileged Wayland client reaching a capability it should not have. Screen capture, input capture, and the private control socket are the ones to look at first.
-- One client being able to affect or kill another, or the compositor.
-- The system modal dialog being spoofable by a normal client. The whole point of it is that it cannot be.
-- Privilege escalation through the portal or polkit paths.
-- Anything that lets a client read another client's buffers or clipboard without consent.
+- A sandboxed or otherwise unauthorized client capturing screen contents,
+  controlling another application's windows, or changing display configuration.
+- An ordinary client crashing or wedging the compositor for other clients.
+- Bypassing prompt identity checks or impersonating an authenticated shell prompt.
+- Privilege escalation through the resolver helper, polkit integration, installers,
+  extensions, or CI workflows.
+- Unauthorized access to another client's buffers or clipboard.
 
-Known and deliberate: screen capture is offered only to the screencast portal, identified by its executable path through the connecting socket's peer credentials. If you can get that check to pass as something else, that is a real finding.
+The shell does not provide a sandbox for arbitrary same-user native processes.
+Bar extensions run in the bar process with the user's privileges. A compromised
+unsandboxed process, root access, or malicious installed extension is outside the
+ordinary-client isolation model; report any additional privilege boundary crossed.
 
-## What does not count
+Screen locking is not implemented. Do not rely on Workspace to protect an
+unattended session. Development overrides can relax bus authorization or expose
+capture methods and must not be enabled for a normal login session.
 
-- Bugs that need root, or physical access, or an already compromised session.
-- Crashing your own session with your own client. The shell isolates component failures, but a client that abuses the protocol can still take itself down.
-- Denial of service through ordinary resource exhaustion, unless a client can wedge the compositor for other clients.
-- Findings from a scanner with no working path to abuse.
+A client crashing only itself is generally an application bug. Resource exhaustion
+that prevents the compositor from serving other clients is relevant. Scanner
+findings should explain a plausible path to impact, even if a complete exploit is
+not available.
 
 ## Supported versions
 
-There are no releases yet, so only the `main` branch is supported. Once tagged releases exist this section will say which of them still get fixes.
+Security work targets `main`. Nightly builds are development snapshots; there is
+no maintained stable release branch. Include the exact commit or BUILD-INFO when
+reporting a problem.

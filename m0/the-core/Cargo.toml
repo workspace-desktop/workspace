@@ -12,14 +12,6 @@ publish = false
 # dev-supervisor.sh) unambiguously launch the compositor.
 default-run = "the-core"
 
-# M0 proof-of-concept compositor. Start from Smithay's `smallvil` example, then
-# lift the wlr-layer-shell wiring from `anvil` (anvil/src/shell/mod.rs).
-#
-# NOTE: verify the exact Smithay feature-flag names against smithay 0.7.0's own
-# Cargo.toml and enable only what you use. Likely set:
-#   desktop, wayland_frontend, backend_winit, backend_egl, renderer_gl,
-#   renderer_pixman (software/headless), renderer_test (DummyRenderer for CI).
-
 [dependencies]
 smithay = { version = "0.7.0", default-features = false, features = [
     "desktop",

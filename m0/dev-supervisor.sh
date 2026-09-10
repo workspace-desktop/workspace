@@ -20,19 +20,6 @@ set -u
 # child (and its new group leader), which the group-kill teardown relies on.
 set +m
 HERE="$(cd "$(dirname "$0")" && pwd)"
-# Locate the built binary. Honor an explicit override, then CARGO_TARGET_DIR (set when
-# building a host-mounted shared folder into a VM-local target dir; see vm-bootstrap.sh),
-# else the in-tree default. `cargo build --release` below already respects CARGO_TARGET_DIR.
-CORE_BIN="${THESHELL_CORE_BIN:-}"
-if [ -z "$CORE_BIN" ]; then
-    _tdir="${CARGO_TARGET_DIR:-$HERE/the-core/target}"
-    # Release preferred (debug builds turn smithay debug_asserts into
-    # session-killing panics on client input); debug kept as a fallback for
-    # bootstrap flows that only built debug.
-    if [ -x "$_tdir/release/the-core" ]; then CORE_BIN="$_tdir/release/the-core"
-    else CORE_BIN="$_tdir/debug/the-core"; fi
-fi
-
 # A component that dies within MIN_UPTIME seconds counts as a "fast crash"; after
 # MAX_FAST_CRASHES consecutive fast crashes we stop respawning it (no 1Hz spin loop).
 MIN_UPTIME=5
@@ -93,10 +80,24 @@ bar_hung() {
 # don't rebuild. A login session may have no toolchain in PATH: then we require a
 # pre-built binary instead of failing.
 if command -v cargo >/dev/null 2>&1; then
-    ( cd "$HERE/the-core" && cargo build --release ) || { echo "[supervisor] build failed"; exit 1; }
+    ( cd "$HERE/the-core" && cargo build --release --locked ) || { echo "[supervisor] build failed"; exit 1; }
 else
     echo "[supervisor] cargo not in PATH; using the pre-built binary"
 fi
+# Select the binary AFTER building: a fresh checkout has no release artifact yet,
+# and selecting beforehand would retain a missing or stale debug path. Honor the
+# explicit binary override and resolve relative Cargo targets within the crate.
+CORE_BIN="${THESHELL_CORE_BIN:-}"
+if [ -z "$CORE_BIN" ]; then
+    _tdir="${CARGO_TARGET_DIR:-$HERE/the-core/target}"
+    case "$_tdir" in /*) ;; *) _tdir="$HERE/the-core/$_tdir" ;; esac
+    # Release preferred (debug builds turn smithay debug_asserts into
+    # session-killing panics on client input); debug kept as a fallback for
+    # bootstrap flows that only built debug.
+    if [ -x "$_tdir/release/the-core" ]; then CORE_BIN="$_tdir/release/the-core"
+    else CORE_BIN="$_tdir/debug/the-core"; fi
+fi
+
 [ -x "$CORE_BIN" ] || {
     # Fall back to the VM-bootstrap target dir: vm-bootstrap.sh builds into
     # ~/.cache/workspace-target so a host-shared repo isn't clobbered, but its
