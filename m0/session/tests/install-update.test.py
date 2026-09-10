@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise installer/updater behavior without root, real services, or Rust builds."""
 import os
+import pty
 from pathlib import Path
 import shutil
 import subprocess
@@ -135,6 +136,30 @@ class InstallUpdateTests(unittest.TestCase):
                 self.env['CARGO_TARGET_DIR'] = target
                 self.run_script('workspace-update.sh', str(self.tree), '--no-restart')
                 self.assertTrue((self.root / 'system/usr/lib/workspace/the-resolver-ctl').exists())
+
+    def test_interactive_install_without_sudo_defers_root_step(self):
+        self.run_script('install-systemd-session.sh')
+        (self.root / 'system/usr/local/bin/workspace-systemd-session').unlink()
+        (self.bin / 'sudo').unlink()
+        # No host sudo can fall through PATH. Expose only the tools used by the
+        # --no-build installer, preserving the fixture cmp/stat/systemctl wrappers.
+        for name in ['bash', 'python3', 'dirname', 'mkdir', 'install', 'cp', 'mv',
+                     'rm', 'sed', 'awk', 'ln', 'flock', 'grep', 'cat']:
+            tool = shutil.which(name)
+            self.assertIsNotNone(tool, name)
+            (self.bin / name).symlink_to(tool)
+        self.env['PATH'] = str(self.bin)
+        master, slave = pty.openpty()
+        try:
+            result = subprocess.run([str(self.bin / 'bash'),
+                                     str(self.tree / 'm0/session/install-systemd-session.sh'), '--no-build'],
+                                    env=self.env, stdin=slave, capture_output=True, text=True)
+        finally:
+            os.close(master)
+            os.close(slave)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        pending = self.home / '.local/share/workspace/pending-root-step.sh'
+        self.assertIn('/usr/local/bin/workspace-systemd-session', pending.read_text())
 
     def test_wrong_mode_is_repaired(self):
         self.run_script('install-systemd-session.sh')

@@ -196,7 +196,8 @@ fi
 if [ "${#root_todo[@]}" = 0 ]; then
     echo "    up to date; no sudo needed"
     rm -f "$PENDING"
-elif [ -t 0 ] || sudo -n true 2>/dev/null; then
+elif command -v sudo >/dev/null 2>&1 \
+     && { [ -t 0 ] || sudo -n true 2>/dev/null; }; then
     for spec in "${root_todo[@]}"; do
         src="${spec%%|*}"; rest="${spec#*|}"; dest="${rest%%|*}"; mode="${rest#*|}"
         echo "    sudo install -Dm$mode $src $dest"
