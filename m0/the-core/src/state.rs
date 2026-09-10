@@ -4002,6 +4002,10 @@ pub struct LayoutCfg {
     /// Only ever a workspace of its own on screens that HAVE workspaces: with
     /// `workspaces_only_on_primary` that is the primary alone.
     pub maximize: MaximizeMode,
+    /// `layout.workspaceStrip` — where the overview's workspace strip sits and so
+    /// which way workspaces slide. `None` = `auto`: follow the bar (a side bar puts
+    /// the strip beside it; otherwise on top).
+    pub workspace_strip: Option<crate::overview::StripEdge>,
 }
 
 /// What maximising a window does.
@@ -4067,6 +4071,10 @@ pub fn layout_config() -> LayoutCfg {
                 .and_then(|b| b.as_bool())
                 .unwrap_or(false),
             maximize: MaximizeMode::from_layout(l),
+            workspace_strip: l
+                .get("workspaceStrip")
+                .and_then(|s| s.as_str())
+                .and_then(crate::overview::StripEdge::from_config),
         })
     })()
     .unwrap_or(LayoutCfg {
@@ -4074,6 +4082,7 @@ pub fn layout_config() -> LayoutCfg {
         new_workspaces: crate::layout::LayoutKind::Mixed(crate::layout::tiled::TilingStrategy::Bsp),
         workspaces_only_on_primary: false,
         maximize: MaximizeMode::Auto,
+        workspace_strip: None,
     });
     *guard = Some((Instant::now(), cfg));
     cfg

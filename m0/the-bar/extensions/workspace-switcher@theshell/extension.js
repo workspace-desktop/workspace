@@ -42,8 +42,23 @@ export function enable(ctx) {
     const { Gtk, Gdk, GLib, Gio } = ctx;
     const style = ctx.settings?.style === 'pager' ? 'pager' : 'dots';
 
-    const container = new Gtk.Box({ spacing: 3, valign: Gtk.Align.CENTER });
+    // The switcher follows its bar: a row on a top/bottom bar, a column on a
+    // side bar, the way the overview's workspace strip does.
+    const orientationFor = (edge) => (edge === 'left' || edge === 'right')
+        ? Gtk.Orientation.VERTICAL
+        : Gtk.Orientation.HORIZONTAL;
+    const container = new Gtk.Box({
+        spacing: 3,
+        valign: Gtk.Align.CENTER,
+        halign: Gtk.Align.CENTER,
+        orientation: orientationFor(ctx.barEdge),
+    });
     if (style === 'pager') container.add_css_class('ws-pager');
+    if (typeof ctx.onBarChanged === 'function') {
+        ctx.onBarChanged(({ edge }) => {
+            container.set_orientation(orientationFor(edge));
+        });
+    }
 
     let active = ctx.currentWorkspace() || 0;
     let count = WS_FALLBACK; // live-updated from Workspaces1 (dynamic policy)
