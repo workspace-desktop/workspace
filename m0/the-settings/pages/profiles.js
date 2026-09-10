@@ -14,123 +14,10 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 import { page, group, row, dim, readFile, readConfig, replaceConfig, addRow, ROOT } from '../lib/widgets.js';
+import { listSnapshots, applySnapshot, takeSnapshot } from '../lib/snapshots.js';
+import { trialApply } from '../lib/trial.js';
 
 const PROFILES_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'profiles']);
-const CONFIG_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell']);
-/**
- * Where each snapshotted file actually LIVES.
- *
- * $THESHELL_CONFIG and $THESHELL_THEME redirect the config and the theme, and every
- * other component honours them. Reading and writing the XDG paths regardless would
- * snapshot a file the session is not using and "restore" without touching the broken
- * one — reporting success either way. Mirrors snap_target in session/lib/snapshot.sh.
- */
-const SNAP_ENV = {
-    'config.json': 'THESHELL_CONFIG',
-    'theme.css': 'THESHELL_THEME',
-    'displays.json': 'THESHELL_DISPLAYS',
-    'workspaces.json': 'THESHELL_WORKSPACES',
-};
-const snapTarget = (f) => {
-    const env = SNAP_ENV[f];
-    const override = env ? GLib.getenv(env) : null;
-    return override || GLib.build_filenamev([CONFIG_DIR, f]);
-};
-const SNAP_ROOT = GLib.build_filenamev([
-    GLib.get_user_state_dir(), 'workspace', 'snapshots',
-]);
-/** The four files that ARE the arrangement — the same set session/lib/snapshot.sh keeps. */
-const SNAP_FILES = ['config.json', 'displays.json', 'theme.css', 'workspaces.json'];
-
-/** Restore points on disk, newest first. */
-function listSnapshots() {
-    const out = [];
-    try {
-        const e = Gio.File.new_for_path(SNAP_ROOT).enumerate_children(
-            'standard::name,standard::type', Gio.FileQueryInfoFlags.NONE, null);
-        let info;
-        while ((info = e.next_file(null)) !== null) {
-            if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
-            const name = info.get_name();
-            const dir = GLib.build_filenamev([SNAP_ROOT, name]);
-            const reason = (readFile(GLib.build_filenamev([dir, '.reason'])) || '').trim();
-            out.push({ name, dir, reason });
-        }
-    } catch (err) {
-        // No snapshots directory yet: the first is taken once a session has stayed up.
-    }
-    return out.sort((a, b) => b.name.localeCompare(a.name));
-}
-
-/**
- * How a snapshot's name reads to a person. The directory is `YYYYMMDD-HHMMSS-reason`,
- * in UTC, because that sorts — but nobody thinks in UTC stamps.
- */
-function snapshotLabel(snap) {
-    const m = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/.exec(snap.name);
-    let when = snap.name;
-    if (m) {
-        const utc = GLib.DateTime.new_utc(
-            Number(m[1]), Number(m[2]), Number(m[3]),
-            Number(m[4]), Number(m[5]), Number(m[6]));
-        const local = utc && utc.to_local();
-        if (local) when = local.format('%e %b, %H:%M').trim();
-    }
-    const why = {
-        good: 'after a session that stayed up',
-        manual: 'saved by hand',
-        'pre-restore': 'replaced by a restore',
-    }[snap.reason] || snap.reason || '';
-    return why ? `${when} — ${why}` : when;
-}
-
-/** Copy a snapshot's files back over the live config. Returns an error string or null. */
-function applySnapshot(snap) {
-    // Keep what is about to be replaced. Restoring the wrong point should not be the
-    // step there is no way back from — the shell script does the same before it writes.
-    takeSnapshot('pre-restore');
-    let restored = 0;
-    for (const f of SNAP_FILES) {
-        const src = GLib.build_filenamev([snap.dir, f]);
-        if (!GLib.file_test(src, GLib.FileTest.EXISTS)) continue;
-        const body = readFile(src);
-        if (body === null) continue;
-        try {
-            const dest = snapTarget(f);
-            GLib.mkdir_with_parents(GLib.path_get_dirname(dest), 0o755);
-            const tmp = `${dest}.restore-tmp`;
-            if (!GLib.file_set_contents(tmp, body)) continue;
-            if (GLib.rename(tmp, dest) === 0) restored += 1;
-            else GLib.unlink(tmp);
-        } catch (err) {
-            logError(err, `the-settings: could not restore ${f}`);
-        }
-    }
-    return restored ? null : 'Nothing could be restored — check permissions on ~/.config/theshell.';
-}
-
-/** Take a restore point now. Mirrors session/lib/snapshot.sh, minus the pruning. */
-function takeSnapshot(reason) {
-    const now = GLib.DateTime.new_now_utc();
-    const dir = GLib.build_filenamev([SNAP_ROOT, `${now.format('%Y%m%d-%H%M%S')}-${reason}`]);
-    let copied = 0;
-    try {
-        GLib.mkdir_with_parents(dir, 0o755);
-        for (const f of SNAP_FILES) {
-            const body = readFile(snapTarget(f));
-            if (body === null) continue;
-            if (GLib.file_set_contents(GLib.build_filenamev([dir, f]), body)) copied += 1;
-        }
-        // A restore point holding nothing is not a restore point; it is something that
-        // would wipe the config it claims to protect.
-        if (!copied) return null;
-        GLib.file_set_contents(GLib.build_filenamev([dir, '.reason']), `${reason}\n`);
-        return dir;
-    } catch (err) {
-        logError(err, 'the-settings: could not save a restore point');
-        return null;
-    }
-}
 const THEME_TARGET =
     GLib.getenv('THESHELL_THEME') ||
     GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'theme.css']);
@@ -387,7 +274,11 @@ function build(ctx) {
                 dialog.choose(ctx.getWindow(), null, (d, res) => {
                     try {
                         if (d.choose_finish(res) !== 1) return;
-                        const err = applyProfile(p);
+                        const err = trialApply(ctx, {
+                            reason: 'pre-profile',
+                            what: `The "${p.name}" workspace`,
+                            apply: () => applyProfile(p),
+                        });
                         if (err) ctx.oops(err);
                     } catch (e) { /* dismissed */ }
                 });
@@ -430,7 +321,11 @@ function build(ctx) {
                 dialog.choose(ctx.getWindow(), null, (d, res) => {
                     try {
                         if (d.choose_finish(res) !== 1) return;
-                        const err = applyProfile(p);
+                        const err = trialApply(ctx, {
+                            reason: 'pre-profile',
+                            what: `The "${p.name}" workspace`,
+                            apply: () => applyProfile(p),
+                        });
                         if (err) ctx.oops(err);
                     } catch (e) { /* dismissed */ }
                 });

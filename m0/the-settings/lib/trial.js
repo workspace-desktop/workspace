@@ -1,0 +1,102 @@
+// Trial apply: save a restore point, apply a change, then ask whether to keep it.
+//
+// A pre-made workspace, a theme, or the Plan 9 look offered with Rio mode can
+// leave the desktop looking wrong with no obvious way back. So every one of them
+// goes through here: the four arrangement files are snapshotted first (the same
+// restore points the session keeps), the change is applied, and a small window
+// counts down from TRIAL_SECONDS. Keep closes it; Revert, or the countdown
+// running out, puts the restore point back.
+
+import Gtk from 'gi://Gtk?version=4.0';
+import GLib from 'gi://GLib';
+
+import { applySnapshot, takeSnapshot } from './snapshots.js';
+
+export const TRIAL_SECONDS = 30;
+
+/**
+ * Snapshot, apply, then offer to keep or revert.
+ *
+ * `apply` returns an error string or null, like applyProfile. Returns that error
+ * (nothing else happens on failure), or null. With no restore point to save (an
+ * empty config directory) the change is applied without the countdown: there
+ * is nothing to go back to.
+ */
+export function trialApply(ctx, { reason, what, apply }) {
+    const dir = takeSnapshot(reason);
+    const err = apply();
+    if (err) return err;
+    if (!dir) return null;
+    showKeepDialog(ctx, { what, dir });
+    return null;
+}
+
+function showKeepDialog(ctx, { what, dir }) {
+    const parent = typeof ctx?.getWindow === 'function' ? ctx.getWindow() : null;
+    const win = new Gtk.Window({
+        title: 'Keep the changes?',
+        transient_for: parent,
+        resizable: false,
+        default_width: 400,
+    });
+    win.add_css_class('theshell-trial');
+
+    const box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 12 });
+    box.set_margin_top(18);
+    box.set_margin_bottom(18);
+    box.set_margin_start(18);
+    box.set_margin_end(18);
+
+    const title = new Gtk.Label({ label: `${what} is applied.`, xalign: 0 });
+    title.add_css_class('heading');
+    box.append(title);
+
+    let remaining = TRIAL_SECONDS;
+    const text = () => `It goes back to how it was in ${remaining} seconds unless you keep it.`;
+    const body = new Gtk.Label({ label: text(), xalign: 0, wrap: true });
+    box.append(body);
+
+    const buttons = new Gtk.Box({ spacing: 8, halign: Gtk.Align.END });
+    const revertBtn = new Gtk.Button({ label: 'Revert now' });
+    revertBtn.add_css_class('destructive-action');
+    const keepBtn = new Gtk.Button({ label: 'Keep' });
+    keepBtn.add_css_class('suggested-action');
+    buttons.append(revertBtn);
+    buttons.append(keepBtn);
+    box.append(buttons);
+    win.set_child(box);
+
+    let timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => {
+        remaining -= 1;
+        if (remaining <= 0) {
+            timer = 0;
+            revert();
+            return GLib.SOURCE_REMOVE;
+        }
+        body.set_label(text());
+        return GLib.SOURCE_CONTINUE;
+    });
+    const stop = () => {
+        if (timer) GLib.source_remove(timer);
+        timer = 0;
+    };
+    const revert = () => {
+        stop();
+        const err = applySnapshot({ dir });
+        if (err && typeof ctx?.oops === 'function') ctx.oops(err);
+        win.close();
+    };
+    const keep = () => {
+        stop();
+        win.close();
+    };
+    revertBtn.connect('clicked', revert);
+    keepBtn.connect('clicked', keep);
+    // Closing the window is keeping: nothing surprising happens behind the user's back.
+    win.connect('close-request', () => {
+        stop();
+        return false;
+    });
+    win.present();
+    keepBtn.grab_focus();
+}

@@ -1,0 +1,31 @@
+/* Plan 9: rio and acme's palette. Pale yellow surfaces, the greygreen that marks
+   rio's current window, grey ground. Copy to ~/.config/theshell/theme.css (or
+   merge), or accept it when Rio mode offers it. */
+
+.bar-surface {
+  background: #ffffea;
+  color: #000000;
+}
+.taskbar-item:hover { background-color: rgba(85, 170, 170, 0.25); border-radius: 0; }
+.taskbar-active { border-bottom: 3px solid #55aaaa; }
+.taskbar-active-v { border-left: 3px solid #55aaaa; }
+.bar-insert-point { color: #000000; background-color: rgba(85, 170, 170, 0.2); }
+.bar-insert-point:hover { background-color: #55aaaa; color: #000000; }
+
+.theshell-menu > contents {
+  background: #eaffff;
+  color: #000000;
+  border: 2px solid #55aaaa;
+  border-radius: 0;
+}
+.theshell-menu button { background: transparent; border: none; box-shadow: none; color: #000000; border-radius: 0; }
+.theshell-menu button:hover { background: #55aaaa; color: #000000; }
+.theshell-menu button.suggested-action { background: #55aaaa; color: #000000; }
+.theshell-menu button.destructive-action { background: #ffaaaa; color: #000000; }
+
+.theshell-launcher, .theshell-grid { background: #ffffea; color: #000000; }
+.ws-card.active { border: 2px solid #55aaaa; }
+.sort-bar button.suggested-action { background: #55aaaa; color: #000000; }
+.grid-label { color: #000000; }
+
+.wp-dark, .wp-light { background: #777777; }

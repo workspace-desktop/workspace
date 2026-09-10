@@ -8,6 +8,8 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 import { page, group, comboRow, row, dim, plannedRow, spinRow, switchRow, readConfig, writeConfigPatch } from '../lib/widgets.js';
+import { trialApply } from '../lib/trial.js';
+import { THEMES, applyTheme } from './appearance.js';
 
 const LAYOUTS = ['mixed', 'tiled', 'rows', 'monocle', 'spiral', 'dwindle', 'rio', 'floating'];
 const LAYOUT_LABELS = [
@@ -20,6 +22,31 @@ const LAYOUT_LABELS = [
     'Rio (Plan 9: sweep windows into place)',
     'Floating',
 ];
+
+// Rio mode was just chosen: offer the Plan 9 look with it. The theme goes on
+// through the trial countdown, so a look that does not suit reverts on its own.
+function offerPlan9Look(ctx) {
+    const plan9 = THEMES.find((t) => t.id === 'plan9');
+    if (!plan9) return;
+    const dialog = new Gtk.AlertDialog({
+        message: 'Switch to the Plan 9 look too?',
+        detail: 'Rio mode works with any theme. The Plan 9 theme gives bars and menus rio\'s pale yellow and greygreen. It can be kept or reverted within 30 seconds, and Appearance has it later too.',
+        buttons: ['Not now', 'Switch'],
+        cancel_button: 0,
+        default_button: 1,
+    });
+    dialog.choose(ctx.getWindow(), null, (d, res) => {
+        try {
+            if (d.choose_finish(res) !== 1) return;
+            const err = trialApply(ctx, {
+                reason: 'pre-plan9',
+                what: 'The Plan 9 look',
+                apply: () => (applyTheme(plan9) ? null : 'Writing the theme failed. Check permissions and disk space.'),
+            });
+            if (err) ctx.oops(err);
+        } catch (e) { /* dismissed */ }
+    });
+}
 
 function build(ctx) {
     const { widget, box } = page('Multitasking',
@@ -85,6 +112,7 @@ function build(ctx) {
         (idx) => {
             // Only meaningful while "new workspaces tile" is ON; remembered either way.
             patchLayout({ newWorkspaces: tilingDefaultOn() ? LAYOUTS[idx] : 'floating', tilingMode: LAYOUTS[idx] });
+            if (LAYOUTS[idx] === 'rio' && tilingDefaultOn()) offerPlan9Look(ctx);
         });
     // The stored preference for WHICH tiling mode, independent of the on/off switch.
     const storedTilingMode = () => {
@@ -169,7 +197,10 @@ function build(ctx) {
                 if (idx === 0 || !proxy) return;
                 proxy.call('SetLayout', new GLib.Variant('(us)', [ws, LAYOUTS[idx - 1]]),
                     Gio.DBusCallFlags.NONE, -1, null, (p, res) => {
-                        try { p.call_finish(res); } catch (e) {
+                        try {
+                            p.call_finish(res);
+                            if (LAYOUTS[idx - 1] === 'rio') offerPlan9Look(ctx);
+                        } catch (e) {
                             status.set_label(`Could not set layout: ${e.message}`);
                         }
                     });

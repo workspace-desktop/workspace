@@ -8,8 +8,9 @@ scene or window chrome.
 
 Create `~/.config/theshell/theme.css` (or point `$THESHELL_THEME` at a file) and
 save. Edits apply **live** to every running component, no restarts. Delete the
-file to go back to stock. A starter theme ships at `config/theme.example.css`, and three curated themes live in
-`config/themes/` (nord, sunset, mono). Copy any of them into place.
+file to go back to stock. A starter theme ships at `config/theme.example.css`, and four curated themes live in
+`config/themes/` (nord, sunset, mono, plan9). Copy any of them into place, or pick one in
+Settings, where it is applied with a 30 second keep-or-revert countdown.
 
 ```css
 /* a gradient top bar */

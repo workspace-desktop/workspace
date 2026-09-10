@@ -12,6 +12,7 @@ import Gio from 'gi://Gio';
 import {
     page, group, row, comboRow, switchRow, dim, readFile, readConfig, writeConfigPatch, ROOT,
 } from '../lib/widgets.js';
+import { trialApply } from '../lib/trial.js';
 
 const THEME_TARGET =
     GLib.getenv('THESHELL_THEME') ||
@@ -165,12 +166,13 @@ function aspectUnder(widget) {
 }
 
 // Shipped themes + swatch colors for the preview cards (bg, accent, text).
-const THEMES = [
+export const THEMES = [
     { id: 'stock', name: 'Stock', desc: 'The default look', file: null, sw: ['#241f31', '#3584e4', '#ffffff'] },
     { id: 'nord', name: 'Nord', desc: 'Arctic blues', file: 'config/themes/nord.css', sw: ['#2e3440', '#88c0d0', '#eceff4'] },
     { id: 'sunset', name: 'Sunset', desc: 'Warm gradients', file: 'config/themes/sunset.css', sw: ['#2a1a2e', '#ff7e79', '#ffe8d6'] },
     { id: 'mono', name: 'Mono', desc: 'Flat near-black', file: 'config/themes/mono.css', sw: ['#101014', '#e0e0e0', '#ffffff'] },
     { id: 'example', name: 'Starter', desc: 'Documented base to edit', file: 'config/theme.example.css', sw: ['#1e1e26', '#7aa2f7', '#e6e6f0'] },
+    { id: 'plan9', name: 'Plan 9', desc: 'rio and acme: pale yellow, greygreen', file: 'config/themes/plan9.css', sw: ['#ffffea', '#55aaaa', '#000000'] },
 ];
 const themeSource = (t) => (t.file ? readFile(GLib.build_filenamev([ROOT, t.file])) : '');
 
@@ -183,7 +185,7 @@ function currentThemeId() {
     return 'custom';
 }
 
-function applyTheme(t) {
+export function applyTheme(t) {
     try {
         GLib.mkdir_with_parents(GLib.path_get_dirname(THEME_TARGET), 0o755);
         if (t.id === 'stock') {
@@ -267,8 +269,14 @@ function build(ctx) {
         for (const t of THEMES) {
             if (t.file && themeSource(t) === null) continue; // not shipped here
             cards.append(themeCard(t, t.id === cur, (picked) => {
-                if (applyTheme(picked)) rebuildCards();
-                else ctx.oops(`Writing ${THEME_TARGET} failed. Check permissions and disk space.`);
+                const err = trialApply(ctx, {
+                    reason: 'pre-theme',
+                    what: `The ${picked.name} theme`,
+                    apply: () => (applyTheme(picked) ? null
+                        : `Writing ${THEME_TARGET} failed. Check permissions and disk space.`),
+                });
+                if (err) ctx.oops(err);
+                else rebuildCards();
             }));
         }
     };
