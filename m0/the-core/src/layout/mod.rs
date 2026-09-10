@@ -668,6 +668,9 @@ pub enum LayoutKind {
     Dwindle,
     /// Float + tile coexistence; the inner strategy tiles its tiled subset (BSP or Rows).
     Mixed(tiled::TilingStrategy),
+    /// Plan 9 rio: floating placement plus the Super + right-button menu that
+    /// sweeps new windows into place (see [`crate::rio`]).
+    Rio,
 }
 
 impl LayoutKind {
@@ -688,6 +691,7 @@ impl LayoutKind {
             Self::Dwindle => "dwindle",
             Self::Mixed(tiled::TilingStrategy::Rows) => "mixed-rows",
             Self::Mixed(_) => "mixed",
+            Self::Rio => "rio",
         }
     }
 
@@ -701,6 +705,7 @@ impl LayoutKind {
             "dwindle" => Some(Self::Dwindle),
             "mixed" | "mixed-bsp" => Some(Self::Mixed(tiled::TilingStrategy::Bsp)),
             "mixed-rows" | "mixed-row" => Some(Self::Mixed(tiled::TilingStrategy::Rows)),
+            "rio" => Some(Self::Rio),
             _ => None,
         }
     }
@@ -721,7 +726,7 @@ pub fn build(kind: LayoutKind, snap: LayoutSnapshot, _area: LayoutArea) -> Box<d
         LayoutKind::Monocle => Some(S::Monocle),
         LayoutKind::Spiral => Some(S::Spiral),
         LayoutKind::Dwindle => Some(S::Dwindle),
-        LayoutKind::Floating | LayoutKind::Mixed(_) => None,
+        LayoutKind::Floating | LayoutKind::Mixed(_) | LayoutKind::Rio => None,
     };
     match strategy {
         Some(strategy) => Box::new(tiled::Tiled::from_snapshot_with(&snap, strategy)),

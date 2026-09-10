@@ -484,6 +484,13 @@ impl TheCore {
                                 state.set_overview(false, true);
                                 return FilterResult::Intercept(());
                             }
+                            // Escape leaves a rio menu, pick or sweep. The grab is
+                            // dropped after this filter returns (see below), not from
+                            // inside it.
+                            if is_esc && state.rio_interaction_active() {
+                                state.rio_cancel_pending = true;
+                                return FilterResult::Intercept(());
+                            }
                             if mods.logo && is_t {
                                 state.pending_super_t_release = true;
                                 state.set_active_mode(crate::layout::LayoutKind::Tiled);
@@ -575,6 +582,12 @@ impl TheCore {
                         FilterResult::Forward
                     },
                 );
+                // Escape asked to end a rio interaction: drop its pointer grab here,
+                // with the keyboard filter off the stack.
+                if self.rio_cancel_pending {
+                    self.rio_cancel_pending = false;
+                    self.rio_cancel();
+                }
             }
             InputEvent::PointerMotion { event, .. } => {
                 // Relative motion (libinput mice on the TTY backend; winit only ever
@@ -1023,6 +1036,37 @@ impl TheCore {
                     let on_demand = self.on_demand_layer_under(loc);
                     if let Some(layer) = on_demand.clone() {
                         self.focus_on_demand_layer(layer, serial);
+                    }
+
+                    // Rio mode: Super + right button opens rio's menu where the
+                    // pointer is, over a window or the desktop alike. The press
+                    // starts the grab that carries the whole interaction.
+                    if on_demand.is_none()
+                        && keyboard.modifier_state().logo
+                        && button == BTN_RIGHT
+                        && button_state == ButtonState::Pressed
+                        && self.rio_active()
+                        && !self.overview_showing()
+                        && !pointer.is_grabbed()
+                    {
+                        self.rio_open_menu(loc);
+                        let start_data = PointerGrabStartData {
+                            focus: None,
+                            button,
+                            location: loc,
+                        };
+                        pointer.set_grab(self, crate::grabs::RioGrab::new(start_data), serial, Focus::Clear);
+                        pointer.button(
+                            self,
+                            &ButtonEvent {
+                                button,
+                                state: button_state,
+                                serial,
+                                time: event.time_msec(),
+                            },
+                        );
+                        pointer.frame(self);
+                        return;
                     }
 
                     // Super+drag a window from anywhere on it: LEFT moves (free-move if

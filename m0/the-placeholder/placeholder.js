@@ -166,6 +166,33 @@ function activationContext(win, info) {
     }
 }
 
+// Terminals, in preference order, for `--launch terminal` (rio's New Terminal:
+// the sweep happens first, then the terminal opens in it).
+const TERMINAL_IDS = [
+    'org.gnome.Ptyxis', 'org.gnome.Console', 'org.gnome.Terminal', 'foot',
+    'org.kde.konsole', 'Alacritty', 'com.mitchellh.ghostty', 'kitty', 'xterm',
+];
+
+// `--launch <what>`: open an app right away instead of showing the grid.
+// `terminal` picks the first installed terminal; anything else is a desktop id.
+function launchArg() {
+    const args = ARGV ?? [];
+    const i = args.indexOf('--launch');
+    return i >= 0 && typeof args[i + 1] === 'string' ? args[i + 1] : null;
+}
+
+function findLaunchTarget(apps, what) {
+    const byId = new Map(apps.map((a) => [bareId(a), a]));
+    if (what === 'terminal') {
+        for (const id of TERMINAL_IDS) {
+            const app = byId.get(id.toLowerCase());
+            if (app) return app;
+        }
+        return null;
+    }
+    return byId.get(what.replace(/\.desktop$/, '').toLowerCase()) ?? null;
+}
+
 const app = new Gtk.Application({ application_id: APP_ID, flags: Gio.ApplicationFlags.NON_UNIQUE });
 
 app.connect('activate', () => {
@@ -359,6 +386,21 @@ app.connect('activate', () => {
     });
     win.present();
     search.grab_focus();
+
+    // A launch asked for on the command line runs once the window is up and the
+    // compositor lists it, so the hand-over has a placeholder to replace.
+    const wanted = launchArg();
+    if (wanted) {
+        const target = findLaunchTarget(apps, wanted);
+        if (!target) {
+            setBusy(false, `No app for "${wanted}" is installed. Pick one instead.`);
+        } else {
+            GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
+                launch(target);
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+    }
 });
 
 app.run([]);
