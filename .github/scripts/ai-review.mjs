@@ -48,6 +48,7 @@ function need(name) {
 // --- GitHub ------------------------------------------------------------------------
 
 async function gh(path, init = {}, accept = 'application/vnd.github+json') {
+    const method = init.method || 'GET';
     const headers = {
         Authorization: `Bearer ${TOKEN}`,
         Accept: accept,
@@ -56,19 +57,31 @@ async function gh(path, init = {}, accept = 'application/vnd.github+json') {
         ...(init.body ? { 'Content-Type': 'application/json' } : {}),
         ...(init.headers || {}),
     };
-    // A dropped connection or a 5xx from GitHub should not cost a whole review run.
+    // Reads are retried: a dropped connection or a 5xx from GitHub should not cost
+    // a whole review run. Writes are not: a POST whose response was lost may still
+    // have landed, and a retry would post the comment twice.
+    const attempts = method === 'GET' ? 3 : 1;
     let last;
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+        let delay = 2000 * attempt;
         try {
             const res = await fetch(`https://api.github.com${path}`, { ...init, headers });
             if (res.ok) return accept.includes('json') ? res.json() : res.text();
-            last = new Error(`GitHub ${init.method || 'GET'} ${path}: ${res.status} ${(await res.text()).slice(0, 300)}`);
-            if (res.status < 500 && res.status !== 429) throw last;
+            last = new Error(`GitHub ${method} ${path}: ${res.status} ${(await res.text()).slice(0, 300)}`);
+            // Rate limits arrive as 429 or as 403 with the limit headers; wait for the
+            // reset when it is near, otherwise the fixed back-off.
+            const limited = res.status === 429 || (res.status === 403 && res.headers.get('x-ratelimit-remaining') === '0');
+            if (!limited && res.status < 500) throw last;
+            const retryAfter = Number(res.headers.get('retry-after'));
+            const reset = Number(res.headers.get('x-ratelimit-reset'));
+            if (retryAfter) delay = retryAfter * 1000;
+            else if (reset) delay = Math.max(0, reset * 1000 - Date.now()) + 1000;
+            delay = Math.min(delay, 120_000);
         } catch (e) {
-            last = e;
             if (!(e instanceof TypeError)) throw e; // network errors are TypeErrors; everything else is final
+            last = e;
         }
-        await new Promise((r) => setTimeout(r, 2000 * attempt));
+        if (attempt < attempts) await new Promise((r) => setTimeout(r, delay));
     }
     throw last;
 }
@@ -96,10 +109,12 @@ async function upsertComment(body) {
 
 // --- The diff, trimmed to what a security read needs ---------------------------------
 
-// Lock files are huge and mostly noise, but the one thing in them that matters (which
-// packages appeared or vanished) is exactly what a supply-chain read wants. So they
-// are dropped from the diff and summarised separately. Binary files carry no text.
-const LOCK_FILES = /(^|\/)(Cargo\.lock|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|flake\.lock)$/;
+// Cargo.lock is huge and mostly noise, but the one thing in it that matters (which
+// packages appeared, vanished or moved) is exactly what a supply-chain read wants,
+// so it is summarised instead of pasted. Only the format the summariser actually
+// parses is treated that way; any other lock file stays in the diff verbatim, which
+// is long but never hides a change. Binary files carry no text.
+const LOCK_FILES = /(^|\/)Cargo\.lock$/;
 const BINARY_EXT = /\.(png|jpe?g|gif|webp|ico|svgz|woff2?|ttf|otf|zst|gz|zip|rgba|bin)$/i;
 
 function splitPerFile(diff) {
@@ -202,6 +217,28 @@ async function buildPrompt({ pr, diff }) {
     return { text: `${rules}\n\n--- PULL REQUEST (UNTRUSTED DATA) ---\n\n${head.join('\n')}`, meta: d };
 }
 
+// --- Credential scrubbing ---------------------------------------------------------------
+
+// Codex runs shell commands in a read-only sandbox, which blocks writes and network
+// but not reads, so a prompt-injected command can read its own auth.json. The two
+// ways that content could leave the runner are the review comment and the job log.
+// Both pass through here. The workflow additionally masks the token values in the
+// log, and the API mode never spawns anything, so it has no such path at all.
+const SECRET_SHAPES = [
+    /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, // JWTs (ChatGPT access/id tokens)
+    /"(?:access_token|refresh_token|id_token|OPENAI_API_KEY)"\s*:\s*"[^"]+"/g,
+    /\b(?:sk|rt)-[A-Za-z0-9_-]{20,}\b/g,   // OpenAI-style keys, refresh tokens
+    /\bgh[pousr]_[A-Za-z0-9]{30,}\b/g,      // GitHub tokens
+    /\bgithub_pat_[A-Za-z0-9_]{30,}\b/g,
+];
+
+function scrub(text) {
+    let hits = 0;
+    let out = text;
+    for (const re of SECRET_SHAPES) out = out.replace(re, () => { hits++; return '[redacted credential-shaped text]'; });
+    return { text: out, hits };
+}
+
 // --- Model calls ---------------------------------------------------------------------
 
 async function viaApi(prompt) {
@@ -249,17 +286,25 @@ async function viaCodex(prompt) {
     ];
     for (const kv of (env.CODEX_CONFIG || '').split('\n').map((s) => s.trim()).filter(Boolean)) args.push('-c', kv);
     args.push('-');
+    // Codex's transcript (every command it ran and what came back) is captured,
+    // scrubbed and only then echoed to the job log, never streamed raw.
+    const transcript = [];
     const code = await new Promise((resolve, reject) => {
         // Only what the CLI needs. The job's GitHub token and API keys stay out of
         // the model's reach, sandbox or not.
         const child = spawn('codex', args, {
             env: { PATH: env.PATH, HOME: env.HOME, TMPDIR: env.TMPDIR, LANG: 'C.UTF-8', CODEX_HOME: codexHome },
-            stdio: ['pipe', 'inherit', 'inherit'],
+            stdio: ['pipe', 'pipe', 'pipe'],
         });
+        child.stdout.on('data', (d) => transcript.push(d));
+        child.stderr.on('data', (d) => transcript.push(d));
         child.on('error', reject);
         child.on('close', resolve);
         child.stdin.end(prompt);
     });
+    const log = scrub(Buffer.concat(transcript).toString('utf8'));
+    console.error(log.text.split('\n').slice(-60).join('\n'));
+    if (log.hits) console.error(`ai-review: ${log.hits} credential-shaped fragment(s) redacted from the Codex transcript`);
     if (code !== 0) throw new Error(`codex exec exited ${code}`);
     const text = await readFile(out, 'utf8').catch(() => '');
     if (!text.trim()) throw new Error('codex produced no final message');
@@ -281,7 +326,18 @@ function render({ pr, review, meta, error }) {
     if (error) {
         lines.push(`**Reviewer did not run.** ${error}`, '', '_Re-run the workflow, or review by hand. Absence of a review is not a clean review._');
     } else {
-        lines.push(review.text.trim());
+        const cleaned = scrub(review.text);
+        if (cleaned.hits) {
+            lines.push(
+                `## Verdict: BLOCK`,
+                '',
+                `**The reviewer's output contained ${cleaned.hits} credential-shaped fragment(s), redacted here.** ` +
+                'Nothing in a clean review looks like a token. Treat this pull request as hostile until read by a person, ' +
+                'and rotate the reviewer credential (`codex login` again and replace `CODEX_AUTH_JSON`).',
+                '',
+            );
+        }
+        lines.push(cleaned.text.trim());
         if (review.usage) lines.push('', `<sub>tokens: ${review.usage.prompt_tokens ?? '?'} in / ${review.usage.completion_tokens ?? '?'} out</sub>`);
     }
     return lines.join('\n');

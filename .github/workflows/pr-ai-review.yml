@@ -105,15 +105,27 @@ jobs:
         if: steps.creds.outputs.mode == 'codex'
         run: npm install -g --ignore-scripts @openai/codex@0.154.0
 
+      # Codex's read-only sandbox blocks writes and network for the commands the
+      # model runs, but not reads, so a prompt-injected command could read this
+      # file. What it could do with it is limited to the two outputs of the job:
+      # the token values are masked in the log here, and the review script scrubs
+      # both the transcript and the review text before either is shown. The API
+      # path (OPENAI_API_KEY) spawns nothing and does not have this exposure; the
+      # subscription path trades that for cost. The directory name is random so a
+      # guessed path from this public workflow file does not work either.
       - name: ChatGPT sign-in for Codex
         if: steps.creds.outputs.mode == 'codex'
         env:
           CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
         run: |
-          mkdir -p "$RUNNER_TEMP/codex-home"
-          printf '%s' "$CODEX_AUTH_JSON" > "$RUNNER_TEMP/codex-home/auth.json"
-          chmod 600 "$RUNNER_TEMP/codex-home/auth.json"
-          echo "CODEX_HOME=$RUNNER_TEMP/codex-home" >> "$GITHUB_ENV"
+          set -eu
+          for v in $(printf '%s' "$CODEX_AUTH_JSON" | jq -r '[.. | strings | select(length > 20)] | .[]'); do
+            echo "::add-mask::$v"
+          done
+          home="$(mktemp -d "$RUNNER_TEMP/codex-XXXXXXXXXXXX")"
+          printf '%s' "$CODEX_AUTH_JSON" > "$home/auth.json"
+          chmod 600 "$home/auth.json"
+          echo "CODEX_HOME=$home" >> "$GITHUB_ENV"
 
       - name: Review
         if: steps.creds.outputs.mode != 'skip'
