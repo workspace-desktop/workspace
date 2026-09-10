@@ -147,25 +147,65 @@ const SYSTEM_DIRS = [
 ];
 // Extra roots for a session (colon-separated): a dev checkout, a distro spin's
 // overlay under /opt — trusted like the user dir (owned by the user).
+// The path as the kernel sees it: every symlink component resolved, so the
+// ownership walk below looks at the directories that really hold the files and
+// not at the names that point there (review). Absent components are kept as
+// given from the first one that does not exist; `null` for a link loop.
+function realPath(path, depth = 0) {
+    if (depth > 40) return null;
+    const parts = path.split('/').filter(Boolean);
+    let cur = '/';
+    for (let i = 0; i < parts.length; i++) {
+        const next = GLib.build_filenamev([cur, parts[i]]);
+        let info;
+        try {
+            info = Gio.File.new_for_path(next).query_info(
+                'standard::is-symlink,standard::symlink-target',
+                Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
+                null
+            );
+        } catch (e) {
+            return GLib.build_filenamev([cur, ...parts.slice(i)]); // absent from here on
+        }
+        if (info.get_is_symlink()) {
+            let target = info.get_symlink_target() || '';
+            if (!GLib.path_is_absolute(target)) target = GLib.build_filenamev([cur, target]);
+            const rest = parts.slice(i + 1);
+            const joined = rest.length ? GLib.build_filenamev([target, ...rest]) : target;
+            return realPath(GLib.canonicalize_filename(joined, null), depth + 1);
+        }
+        cur = next;
+    }
+    return cur;
+}
+
 // A root is only as trustworthy as the directories above it: an extension
 // directory whose root, or any ancestor of it, another account can write to
 // could be swapped between the trust check and the import (review). So the
-// root and every ancestor must be owned by root or by the user and must not be
-// group/other-writable — except a sticky world-writable directory such as
-// /tmp, where others may create entries but cannot rename or remove ours.
+// root and every ancestor, on the RESOLVED path, must be owned by root or by
+// the user and must not be group/other-writable — except a sticky
+// world-writable directory such as /tmp, where others may create entries but
+// cannot rename or remove ours. A root that does not exist yet is judged by
+// the ancestors that do, and judged again when it arrives (see _discoverRoot).
 // Returns the reason a path fails, or null.
 function rootTrustProblem(root) {
-    let p = root;
+    const resolved = realPath(root);
+    if (!resolved) return `${root}: symlink loop`;
+    let p = resolved;
     for (;;) {
         let info;
         try {
             info = Gio.File.new_for_path(p).query_info(
                 'unix::mode,owner::user,standard::type',
-                Gio.FileQueryInfoFlags.NONE,
+                Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
                 null
             );
         } catch (e) {
-            return p === root ? null : `${p}: ${e.message}`; // an absent root is merely absent
+            // Absent: nothing to judge here, the ancestors decide.
+            const parent = GLib.path_get_dirname(p);
+            if (parent === p) return `${root}: no existing ancestor`;
+            p = parent;
+            continue;
         }
         if (info.get_file_type() !== Gio.FileType.DIRECTORY) return `${p} is not a directory`;
         const owner = info.get_attribute_string('owner::user');
@@ -479,6 +519,16 @@ export class ExtensionHost {
     // --- discovery -----------------------------------------------------------------
 
     async _discoverRoot(root) {
+        // An extra root is judged again every time it is discovered, not only
+        // at startup: the one that was absent then and has arrived now must be
+        // held to the same rule, on the path it resolves to now (review).
+        if (EXTRA_ROOTS.includes(root)) {
+            const problem = rootTrustProblem(root);
+            if (problem) {
+                log(`[bar/host] not loading from extension root ${root}: ${problem}`);
+                return;
+            }
+        }
         const dir = Gio.File.new_for_path(root);
         let en;
         try {

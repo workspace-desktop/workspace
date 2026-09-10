@@ -39,16 +39,44 @@ const canon = (p) => GLib.canonicalize_filename(p, null);
 // and win a precedence the bar never gives it (review).
 const fixedCanon = new Set([...FIXED_ROOTS.map((r) => r.path), USER_DIR].map(canon));
 // The bar's rule for a root it will trust at all (the-bar/extensions.js
-// rootTrustProblem): the root and every ancestor owned by root or the user
-// and not group/other-writable, sticky world-writable ancestors excepted.
+// rootTrustProblem): on the RESOLVED path, the root and every ancestor owned by
+// root or the user and not group/other-writable, sticky world-writable
+// ancestors excepted; an absent root is judged by the ancestors that exist.
+function realPath(path, depth = 0) {
+    if (depth > 40) return null;
+    const parts = path.split('/').filter(Boolean);
+    let cur = '/';
+    for (let i = 0; i < parts.length; i++) {
+        const next = GLib.build_filenamev([cur, parts[i]]);
+        let info;
+        try {
+            info = Gio.File.new_for_path(next).query_info('standard::is-symlink,standard::symlink-target', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+        } catch (e) {
+            return GLib.build_filenamev([cur, ...parts.slice(i)]);
+        }
+        if (info.get_is_symlink()) {
+            let target = info.get_symlink_target() || '';
+            if (!GLib.path_is_absolute(target)) target = GLib.build_filenamev([cur, target]);
+            const rest = parts.slice(i + 1);
+            return realPath(GLib.canonicalize_filename(rest.length ? GLib.build_filenamev([target, ...rest]) : target, null), depth + 1);
+        }
+        cur = next;
+    }
+    return cur;
+}
 function rootTrustProblem(root) {
-    let p = root;
+    const resolved = realPath(root);
+    if (!resolved) return `${root}: symlink loop`;
+    let p = resolved;
     for (;;) {
         let info;
         try {
-            info = Gio.File.new_for_path(p).query_info('unix::mode,owner::user,standard::type', Gio.FileQueryInfoFlags.NONE, null);
+            info = Gio.File.new_for_path(p).query_info('unix::mode,owner::user,standard::type', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
         } catch (e) {
-            return p === root ? null : `${p}: ${e.message}`;
+            const parent = GLib.path_get_dirname(p);
+            if (parent === p) return `${root}: no existing ancestor`;
+            p = parent;
+            continue;
         }
         if (info.get_file_type() !== Gio.FileType.DIRECTORY) return `${p} is not a directory`;
         const owner = info.get_attribute_string('owner::user');

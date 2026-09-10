@@ -95,5 +95,15 @@ cp "$T/src/metadata.json" "$T/loose/ext@theshell/metadata.json"
 chmod 777 "$T/loose"
 check "a group/other-writable extra root is ignored" 0 \
     "$(THESHELL_EXTENSION_ROOTS="$T/loose" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if "loose" in json.dumps(r)))')"
+# ...and a symlink to such a root is judged by where it leads, not by its name.
+ln -s "$T/loose" "$T/tidy-name"
+check "a symlink into a loose root is ignored too" 0 \
+    "$(THESHELL_EXTENSION_ROOTS="$T/tidy-name" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if "tidy-name" in json.dumps(r) or "loose" in json.dumps(r)))')"
+# An absent root under a sound parent is fine (it may be created later)...
+check "an absent root under a sound parent is kept" 1 \
+    "$(THESHELL_EXTENSION_ROOTS="$T/not-yet" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if "not-yet" in json.dumps(r)))')"
+# ...but not under a loose one.
+check "an absent root under a loose parent is ignored" 0 \
+    "$(THESHELL_EXTENSION_ROOTS="$T/loose/not-yet" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if "not-yet" in json.dumps(r)))')"
 [ "$fail" = 0 ] && echo "cli.test.sh: all passed"
 exit $fail
