@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Email the maintainer using the [private contact channels](CONTACT.md). Include
+Contact the maintainer through the [private contact channels](CONTACT.md). Include
 the affected commit, reproduction steps, prerequisites, and what an attacker can
 do. A minimal reproducer is useful. Do not open a public issue containing an
 exploit or another person's private information.
