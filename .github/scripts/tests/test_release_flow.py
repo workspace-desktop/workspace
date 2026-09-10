@@ -1,11 +1,14 @@
 """Exercise release selection against real Git histories without publishing."""
 
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+
+import yaml
 
 SPEC = importlib.util.spec_from_file_location('release_source', Path(__file__).resolve().parents[1] / 'release-source.py')
 release_source = importlib.util.module_from_spec(SPEC)
@@ -90,6 +93,75 @@ class ReleaseSourceTests(unittest.TestCase):
                            ('push', 'refs/tags/v01.2.3'), ('push', 'refs/tags/v1.2.3\n')]:
             with self.subTest(event=event, ref=ref), self.assertRaises(ValueError):
                 release_source.select(event, ref)
+
+
+class WorkflowCommandTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        repo = Path(__file__).resolve().parents[3]
+        ci = yaml.safe_load((repo / '.github/workflows/ci.yml').read_text())
+        release = yaml.safe_load((repo / '.github/workflows/nightly.yml').read_text())
+        cls.target_script = ci['jobs']['pr-target']['steps'][0]['run']
+        cls.publish_script = release['jobs']['publish']['steps'][-1]['run']
+
+    def test_pr_target_commands(self):
+        cases = [
+            ('develop', 'feature/test', 'outside/fork', 0),
+            ('preview', 'release/0.1', 'example/repo', 0),
+            ('preview', 'develop', 'example/repo', 1),
+            ('main', 'preview', 'example/repo', 0),
+            ('main', 'feature/test', 'example/repo', 1),
+            ('preview', 'release/0.1', 'outside/fork', 1),
+            ('main', 'preview', 'outside/fork', 1),
+            ('main', 'develop', 'example/repo', 1),
+        ]
+        for base, head, head_repo, expected in cases:
+            with self.subTest(base=base, head=head, head_repo=head_repo):
+                env = {'PATH': os.defpath, 'BASE': base, 'HEAD': head,
+                       'HEAD_REPO': head_repo, 'REPO': 'example/repo'}
+                result = subprocess.run(['bash', '-c', self.target_script], env=env,
+                                        capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
+    def test_publication_commands_and_moved_tag(self):
+        # Run the actual workflow shell with a fake gh; no token or network access.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'bin').mkdir()
+            (root / 'dist').mkdir()
+            for name in ['archive.tar.zst', 'archive.tar.zst.sha256', 'notes.md']:
+                (root / 'dist' / name).touch()
+            gh = root / 'bin/gh'
+            gh.write_text("#!/usr/bin/python3\nimport os, sys, json\n"
+                          "with open(os.environ['CALLS'], 'a') as f: "
+                          "f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                          "if sys.argv[1] == 'api': print(os.environ['REMOTE_TAG'])\n")
+            gh.chmod(0o755)
+            for channel in ['nightly', 'preview', 'stable']:
+                with self.subTest(channel=channel):
+                    calls = root / 'calls'
+                    calls.write_text('')
+                    env = {'PATH': f'{root}/bin:{os.defpath}', 'CALLS': str(calls),
+                           'GH_REPO': 'example/repo', 'CHANNEL': channel,
+                           'TAG': 'v1.2.3' if channel == 'stable' else channel,
+                           'VERSION': 'test', 'SHA': 'a' * 40,
+                           'TAG_OID': 'b' * 40, 'REMOTE_TAG': 'b' * 40}
+                    result = subprocess.run(['bash', '-c', self.publish_script], cwd=root,
+                                            env=env, capture_output=True, text=True, check=False)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    commands = [json.loads(line) for line in calls.read_text().splitlines()]
+                    create = next(command for command in commands if command[:2] == ['release', 'create'])
+                    self.assertEqual('--verify-tag' in create, channel == 'stable')
+                    self.assertEqual('--prerelease' in create, channel != 'stable')
+                    self.assertEqual(create[-2:], ['dist/archive.tar.zst', 'dist/archive.tar.zst.sha256'])
+                    if channel == 'stable':
+                        calls.write_text('')
+                        env['REMOTE_TAG'] = 'c' * 40
+                        result = subprocess.run(['bash', '-c', self.publish_script], cwd=root,
+                                                env=env, capture_output=True, text=True, check=False)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertFalse(any(json.loads(line)[:2] == ['release', 'create']
+                                             for line in calls.read_text().splitlines()))
 
 
 if __name__ == '__main__':

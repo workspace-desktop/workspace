@@ -50,7 +50,11 @@ jobs:
         with:
           ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
-      - run: python3 -m unittest discover -s .github/scripts/tests -p 'test_release_flow.py' -v
+      - name: Python YAML parser for workflow command fixtures
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml
+      - run: /usr/bin/python3 -B -m unittest discover -s .github/scripts/tests -p 'test_release_flow.py' -v
 
   pr-target:
     name: PR target
