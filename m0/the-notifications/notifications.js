@@ -150,8 +150,31 @@ const ICON_LOAD_TIMEOUT_MS = 3000;
 // frame into memory behind get_pixbuf(), so the dimension cap would bound one
 // frame and not the file; an SVG's outer size says nothing about the rasters
 // it embeds or the work it takes to render, and the render runs synchronously
-// in write_bytes (review). A notification icon has no use for either.
-const ICON_FORMATS = new Set(['png', 'jpeg']);
+// in write_bytes (review). A notification icon has no use for either. The
+// format is read from the file's own first bytes, HERE, and the loader is
+// built for that one decoder: a loader left to sniff for itself has already
+// chosen (and may already be running) whichever decoder is installed before
+// it says which (review).
+function sniffIconFormat(bytes) {
+    const b = bytes.get_data();
+    if (b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47
+        && b[4] === 0x0d && b[5] === 0x0a && b[6] === 0x1a && b[7] === 0x0a) return 'png';
+    if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'jpeg';
+    return null;
+}
+// Failed loads name a caller-controlled path in the log. Trimmed, and no more
+// than a few a minute: a flood of bogus hints must not turn into a flood of
+// log lines (review).
+let iconLogBudget = 5;
+let iconLogRefill = 0;
+function logIconFailure(path, reason) {
+    const now = GLib.get_monotonic_time();
+    if (now - iconLogRefill > 60_000_000) { iconLogBudget = 5; iconLogRefill = now; }
+    if (iconLogBudget <= 0) return;
+    iconLogBudget -= 1;
+    const shown = path.length > 120 ? `${path.slice(0, 117)}...` : path;
+    log(`the-notifications: ignoring image ${shown}: ${reason}${iconLogBudget === 0 ? ' (further image failures muted for a minute)' : ''}`);
+}
 // Loads in flight, counted from the first stat to the end of the decode. Above
 // this many, images are skipped outright and the notification keeps its
 // generic icon. This is what bounds a flood of hostile image hints: GIO
@@ -203,14 +226,12 @@ async function readIconFile(path, size) {
         const info = await stream.query_info_async('standard::type,standard::size', GLib.PRIORITY_DEFAULT, cancel);
         if (info.get_file_type() !== Gio.FileType.REGULAR) throw new Error('not a regular file');
         if (info.get_size() > MAX_ICON_FILE_BYTES) throw new Error('larger than an icon should be');
-        const loader = new GdkPixbuf.PixbufLoader();
+        // The first chunk decides the decoder before any decoder sees a byte.
+        const first = await stream.read_bytes_async(65536, GLib.PRIORITY_DEFAULT, cancel);
+        const format = sniffIconFormat(first);
+        if (!format) throw new Error('not a PNG or JPEG');
+        const loader = GdkPixbuf.PixbufLoader.new_with_type(format);
         loader.connect('size-prepared', (l, w, h) => {
-            const format = l.get_format()?.get_name() ?? '?';
-            if (!ICON_FORMATS.has(format)) {
-                rejected = `${format} is not an icon format`;
-                l.set_size(1, 1);
-                return;
-            }
             if (w > MAX_ICON_FILE_DIM || h > MAX_ICON_FILE_DIM) {
                 rejected = `${w}x${h} is larger than an icon should be`;
                 l.set_size(1, 1); // decode as little as the loader allows before we stop
@@ -220,14 +241,15 @@ async function readIconFile(path, size) {
             l.set_size(Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale)));
         });
         let total = 0;
+        let bytes = first;
         for (;;) {
-            const bytes = await stream.read_bytes_async(65536, GLib.PRIORITY_DEFAULT, cancel);
             if (bytes.get_size() === 0) break;
             total += bytes.get_size();
             // The size was checked above, but the file can still grow under us.
             if (total > MAX_ICON_FILE_BYTES) { rejected = 'grew past the size cap while reading'; break; }
             loader.write_bytes(bytes);
             if (rejected) break;
+            bytes = await stream.read_bytes_async(65536, GLib.PRIORITY_DEFAULT, cancel);
         }
         try { loader.close(); } catch (e) { if (!rejected) throw e; }
         if (rejected) throw new Error(rejected);
@@ -256,7 +278,7 @@ function iconWidget(n) {
             img.set_from_icon_name('dialog-information-symbolic');
             loadIconFile(n.iconName, 32)
                 .then((pb) => img.set_from_pixbuf(pb))
-                .catch((e) => log(`the-notifications: ignoring image ${n.iconName}: ${e.message}`));
+                .catch((e) => logIconFailure(n.iconName, e.message));
             return img;
         } else {
             img.set_from_icon_name(n.iconName);
