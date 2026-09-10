@@ -1,0 +1,27 @@
+# Rust build output. m0/the-core/.gitignore already covers its own target/, this is
+# for any crate added later.
+target/
+
+# Node, if a component ever grows a package.json.
+node_modules/
+
+# Editors and desktops.
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# Runtime and state that belongs on the machine, not in the repository.
+*.log
+session.log*
+stall-probe.jsonl
+
+# Generated wallpapers and other large local artefacts. Anything meant to ship is
+# committed deliberately under m0/config or m0/docs.
+/scratch/
+
+# Wallpapers are not shipped in the repository (the ones used for testing were AI
+# generated throwaways). Anything you drop here is picked up by the setup wizard
+# but stays local.
+/m0/config/wallpapers/

@@ -29,6 +29,9 @@ const BTN_LEFT: u32 = 0x110;
 pub struct GutterResizeGrab {
     start_data: PointerGrabStartData<TheCore>,
     gutter: Gutter,
+    /// The screen whose layout the gutter belongs to (`NodeId`s are per tree, so
+    /// the gutter alone does not say). Fixed when the drag starts.
+    output: String,
     /// Pointer location at the previous motion, so each step applies only the
     /// incremental delta (f32 split weights accumulate without integer drift).
     last_pos: Point<f64, Logical>,
@@ -38,11 +41,13 @@ impl GutterResizeGrab {
     pub fn new(
         start_data: PointerGrabStartData<TheCore>,
         gutter: Gutter,
+        output: String,
         start_pos: Point<f64, Logical>,
     ) -> Self {
         Self {
             start_data,
             gutter,
+            output,
             last_pos: start_pos,
         }
     }
@@ -69,7 +74,7 @@ impl PointerGrab<TheCore> for GutterResizeGrab {
         // the split to move the boundary, so the boundary tracks the cursor 1:1.
         if self.gutter.span > 0 && delta != 0.0 {
             let fraction = (delta / self.gutter.span as f64) as f32;
-            data.resize_active_gutter(&self.gutter, fraction);
+            data.resize_active_gutter(&self.gutter, &self.output, fraction);
         }
     }
 

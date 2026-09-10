@@ -1,0 +1,30 @@
+name: Feature request
+description: Something the shell should do and does not
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you are trying to do
+      description: >
+        Describe the situation, not the solution. Knowing what you are actually
+        trying to achieve often turns up a better answer than the one being asked for.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you think should happen
+    validations:
+      required: false
+
+  - type: textarea
+    id: prior
+    attributes:
+      label: How other desktops do it
+      description: >
+        This project follows GNOME closely on purpose. If GNOME, KDE or macOS already
+        solve this, saying how is the fastest way to agree on a design.
+    validations:
+      required: false

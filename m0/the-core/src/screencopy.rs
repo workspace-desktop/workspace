@@ -32,6 +32,7 @@ pub type ScreencopyManager = ZwlrScreencopyManagerV1;
 /// Per-frame state: the requested region (`None` = whole output). A frame is single-use —
 /// created, one `copy`, gone.
 #[derive(Debug, Default)]
+#[derive(Clone, Copy)]
 pub struct FrameState {
     pub region: Option<Rectangle<i32, Logical>>,
     /// The requested output's geometry in SPACE coordinates at capture time. Screencopy
@@ -39,6 +40,9 @@ pub struct FrameState {
     /// coordinates (it resolves the containing output and translates back) — this is
     /// what lets a full-output capture land on the right monitor on multi-output.
     pub output_geo: Option<Rectangle<i32, Logical>>,
+    /// The client asked for the cursor to be composited into the frame (OBS's
+    /// "show mouse cursor"); the capture draws the software cursor when set.
+    pub overlay_cursor: bool,
 }
 
 impl GlobalDispatch<ZwlrScreencopyManagerV1, ()> for TheCore {
@@ -80,14 +84,14 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for TheCore {
         match request {
             Request::CaptureOutput {
                 frame,
-                overlay_cursor: _,
+                overlay_cursor,
                 output,
             } => {
-                state.init_screencopy_frame(frame, &output, None, data_init);
+                state.init_screencopy_frame(frame, &output, None, overlay_cursor != 0, data_init);
             }
             Request::CaptureOutputRegion {
                 frame,
-                overlay_cursor: _,
+                overlay_cursor,
                 output,
                 x,
                 y,
@@ -95,7 +99,7 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for TheCore {
                 height,
             } => {
                 let region = Rectangle::new((x, y).into(), (width.max(0), height.max(0)).into());
-                state.init_screencopy_frame(frame, &output, Some(region), data_init);
+                state.init_screencopy_frame(frame, &output, Some(region), overlay_cursor != 0, data_init);
             }
             Request::Destroy => {}
             _ => {}
@@ -115,10 +119,16 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameState> for TheCore {
     ) {
         use zwlr_screencopy_frame_v1::Request;
         match request {
-            // copy and copy_with_damage differ only in the (optional) damage event, which a
-            // full read-back capture doesn't track — treat both as a full copy.
-            Request::Copy { buffer } | Request::CopyWithDamage { buffer } => {
-                state.screencopy_do_copy(frame, &buffer, data);
+            // Both are a full copy here, but copy_with_damage OWES a damage event
+            // right before ready (the protocol is not optional about it) — an empty
+            // damage union reads as "nothing changed" and freezes the consumer's
+            // stream (review). We don't track per-frame damage, so the whole buffer
+            // is reported, conservatively; the flag travels with the frame.
+            Request::Copy { buffer } => {
+                state.screencopy_enqueue(frame.clone(), buffer, *data, false);
+            }
+            Request::CopyWithDamage { buffer } => {
+                state.screencopy_enqueue(frame.clone(), buffer, *data, true);
             }
             Request::Destroy => {}
             _ => {}
@@ -133,13 +143,14 @@ impl TheCore {
         frame: New<ZwlrScreencopyFrameV1>,
         output: &smithay::reexports::wayland_server::protocol::wl_output::WlOutput,
         region: Option<Rectangle<i32, Logical>>,
+        overlay_cursor: bool,
         data_init: &mut DataInit<'_, Self>,
     ) {
         // Resolve the output's space geometry up front, so the later copy can route
         // the capture to THIS output (not whatever the hook would default to).
         let output_geo =
             Output::from_resource(output).and_then(|out| self.space.output_geometry(&out));
-        let f = data_init.init(frame, FrameState { region, output_geo });
+        let f = data_init.init(frame, FrameState { region, output_geo, overlay_cursor });
         let Some(size) = self.screencopy_frame_size(output, region) else {
             f.failed();
             return;
@@ -152,8 +163,14 @@ impl TheCore {
         }
     }
 
-    /// The output's full logical size, or the region clamped to it. `None` if the output has
-    /// no mode / the region misses it entirely.
+    /// The BUFFER size this frame will fill: the output's panel size, or the region's
+    /// footprint on the panel — the region arrives in output-local LOGICAL coordinates
+    /// (the protocol's contract), so it is scaled, rotated and clamped by the same
+    /// mapping the capture will crop with ([`crate::screenshot::region_to_buffer_rect`]).
+    /// Clamping the logical region against the physical mode, as this used to, made
+    /// every region capture fail at any scale but 1: the advertised size and the
+    /// rendered size disagreed and the copy was refused. `None` if the output has no
+    /// mode / the region misses it entirely.
     fn screencopy_frame_size(
         &self,
         output: &smithay::reexports::wayland_server::protocol::wl_output::WlOutput,
@@ -163,24 +180,100 @@ impl TheCore {
         // another output's pixels if the resource no longer resolves.
         let out = Output::from_resource(output)?;
         let mode = out.current_mode()?;
-        let full = Rectangle::new((0, 0).into(), (mode.size.w, mode.size.h).into());
         match region {
             None => Some((mode.size.w, mode.size.h)),
-            Some(r) => r.intersection(full).map(|c| (c.size.w, c.size.h)),
+            Some(r) => {
+                crate::screenshot::region_to_buffer_rect(&out, self.visible_transform(&out), r)
+                    .map(|c| (c.size.w, c.size.h))
+            }
         }
     }
 
-    /// Render the scene and blit it into the client's shm `buffer`, then fire `ready`
-    /// (`failed` on any problem). Forces opaque alpha (post-composite alpha is meaningless).
-    fn screencopy_do_copy(
+    /// Queue a copy for the next drain tick. Serving copies the moment they arrived
+    /// let a capturing client re-request as fast as frames could be produced — an
+    /// uncapped full-scene render + read-back loop on the compositor thread (OBS
+    /// held the compositor at ~43% CPU and froze it, cursor included, on connect).
+    /// One drain per ~7 ms caps the rate just below the fastest panel here, and
+    /// every waiter with the same request shape shares a single capture.
+    pub(crate) fn screencopy_enqueue(
         &mut self,
-        frame: &ZwlrScreencopyFrameV1,
-        buffer: &WlBuffer,
+        frame: ZwlrScreencopyFrameV1,
+        buffer: WlBuffer,
+        data: FrameState,
+        with_damage: bool,
+    ) {
+        if self.screencopy_pending.len() >= 64 {
+            // The queue is the flood surface the inline path did not have (review):
+            // a client spraying copies without waiting gets failures, not memory.
+            frame.failed();
+            return;
+        }
+        self.screencopy_pending.push((frame, buffer, data, with_damage));
+        if self.screencopy_drain_armed {
+            return;
+        }
+        let timer = smithay::reexports::calloop::timer::Timer::from_duration(
+            std::time::Duration::from_millis(7),
+        );
+        match self.loop_handle.insert_source(timer, |_, _, d| {
+            d.state.screencopy_drain_armed = false;
+            d.state.screencopy_drain();
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        }) {
+            Ok(_) => self.screencopy_drain_armed = true,
+            Err(e) => {
+                // No timer: serve inline rather than starve the client.
+                tracing::warn!(error = %e, "screencopy: no drain timer; serving inline");
+                self.screencopy_drain();
+            }
+        }
+    }
+
+    pub(crate) fn screencopy_drain(&mut self) {
+        let pending = std::mem::take(&mut self.screencopy_pending);
+        if pending.is_empty() {
+            return;
+        }
+        // Group by request shape: one capture serves every waiter of that shape (an
+        // OBS scene with several captures of one output costs one render, not N).
+        type Key = (
+            Option<Rectangle<i32, Logical>>,
+            Option<Rectangle<i32, Logical>>,
+            bool,
+        );
+        // One pending frame: the wlr object, the client's buffer, and whether it asked
+        // for damage tracking.
+        type Pending = (ZwlrScreencopyFrameV1, WlBuffer, bool);
+        let mut groups: Vec<(Key, Vec<Pending>)> = Vec::new();
+        for (frame, buffer, data, with_damage) in pending {
+            if !smithay::reexports::wayland_server::Resource::is_alive(&frame) {
+                continue; // destroyed (or its client died) while queued
+            }
+            let key = (data.region, data.output_geo, data.overlay_cursor);
+            match groups.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, v)) => v.push((frame, buffer, with_damage)),
+                None => groups.push((key, vec![(frame, buffer, with_damage)])),
+            }
+        }
+        for ((region, output_geo, overlay_cursor), waiters) in groups {
+            let data = FrameState { region, output_geo, overlay_cursor };
+            self.screencopy_serve_group(&data, waiters);
+        }
+    }
+
+    /// Render the scene ONCE and blit it into every waiter's shm buffer, firing
+    /// `ready` (`failed` on any problem) per frame. Forces opaque alpha
+    /// (post-composite alpha is meaningless).
+    fn screencopy_serve_group(
+        &mut self,
         data: &FrameState,
+        waiters: Vec<(ZwlrScreencopyFrameV1, WlBuffer, bool)>,
     ) {
         let Some(capture) = self.capture_hook.clone() else {
             tracing::warn!("screencopy: no capture backend (TTY backend?)");
-            frame.failed();
+            for (frame, _, _) in waiters {
+                frame.failed();
+            }
             return;
         };
         // Output-local region → global space coordinates (the hook's contract). A
@@ -191,12 +284,34 @@ impl TheCore {
             (Some(geo), None) => Some(geo),
             (None, r) => r, // output already gone; the hook will fail the frame
         };
-        let Some((pixels, size)) = capture(self, global_region) else {
-            frame.failed();
+        let Some((pixels, size)) = capture(self, global_region, data.overlay_cursor) else {
+            for (frame, _, _) in waiters {
+                frame.failed();
+            }
             return;
         };
         let (sw, sh) = (size.w as usize, size.h as usize);
+        for (frame, buffer, with_damage) in waiters {
+            self.screencopy_blit_one(&frame, &buffer, with_damage, &pixels, sw, sh);
+        }
+    }
 
+    fn screencopy_blit_one(
+        &mut self,
+        frame: &ZwlrScreencopyFrameV1,
+        buffer: &WlBuffer,
+        with_damage: bool,
+        pixels: &[u8],
+        sw: usize,
+        sh: usize,
+    ) {
+        if !smithay::reexports::wayland_server::Resource::is_alive(buffer) {
+            // The client destroyed the buffer while the frame was parked: the pool
+            // mapping is pinned only by our clone, and a ready() would lie about a
+            // frame nobody can see (review). The inline path could never hit this.
+            frame.failed();
+            return;
+        }
         let blit = shm::with_buffer_contents_mut(buffer, |ptr, len, data: BufferData| {
             if data.format != wl_shm::Format::Abgr8888 {
                 return Err("unexpected buffer format");
@@ -230,7 +345,7 @@ impl TheCore {
             // slice ONCE here replaces per-pixel pointer arithmetic with bounds-checked
             // indexing in `blit_bottom_up`, which is also what makes it unit-testable.
             let dst = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
-            if !blit_bottom_up(&pixels, w, h, dst, offset, dstride) {
+            if !blit_bottom_up(pixels, w, h, dst, offset, dstride) {
                 return Err("buffer too small");
             }
             Ok(())
@@ -241,6 +356,14 @@ impl TheCore {
                 // The blit above un-flipped the read-back, so the buffer really is
                 // top-down now and no y_invert is owed.
                 frame.flags(zwlr_screencopy_frame_v1::Flags::empty());
+                if with_damage
+                    && smithay::reexports::wayland_server::Resource::version(frame) >= 2
+                {
+                    // copy_with_damage owes this IMMEDIATELY before ready — after
+                    // flags, which strict clients require first (review). Whole-
+                    // buffer, conservatively: we do not track per-frame damage.
+                    frame.damage(0, 0, sw as u32, sh as u32);
+                }
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default();

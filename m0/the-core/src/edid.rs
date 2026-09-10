@@ -42,6 +42,14 @@ impl MonitorIdentity {
             serial: String::new(),
         }
     }
+
+    /// Is this the [`Self::from_connector`] fallback for `connector` — i.e. was
+    /// there no usable EDID behind that port? A parsed EDID can also say
+    /// `unknown` for its make, but its model is then the numeric product code,
+    /// never the connector name, so all three fields together are unambiguous.
+    pub fn is_fallback_for(&self, connector: &str) -> bool {
+        self.make == "unknown" && self.model == connector && self.serial.is_empty()
+    }
 }
 
 /// Parse the base EDID block. `None` only when the blob is too short or the
@@ -117,6 +125,23 @@ pub fn parse(blob: &[u8]) -> Option<MonitorIdentity> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_connector_fallback_is_recognisable_and_a_real_identity_is_not() {
+        use super::MonitorIdentity;
+        let fallback = MonitorIdentity::from_connector("DP-3");
+        assert!(fallback.is_fallback_for("DP-3"));
+        let other_port = fallback.is_fallback_for("DP-1");
+        assert!(!other_port, "a fallback names ITS port");
+        // A cheap panel with a zeroed PNP id and no serial still has a product code
+        // for a model, so it must not be mistaken for "no EDID at all".
+        let cheap = MonitorIdentity {
+            make: "unknown".into(),
+            model: "4660".into(),
+            serial: String::new(),
+        };
+        assert!(!cheap.is_fallback_for("DP-3"));
+    }
+
     use super::*;
 
     /// A synthetic 128-byte base block: header, "DEL" vendor, product 0xA0C5,

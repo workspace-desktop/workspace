@@ -763,7 +763,10 @@ impl TheCore {
             if !self.overview.search_apps.is_empty() {
                 let idx = self.overview.search_sel.min(self.overview.search_apps.len() - 1);
                 let app = self.overview.search_apps[idx].clone();
-                crate::appsearch::launch(&app, self.socket_name.as_os_str());
+                // Not during a logout (see input.rs: the teardown snapshot is final).
+                if self.shutdown_fade_started.is_none() {
+                    crate::appsearch::launch(&app, self.socket_name.as_os_str());
+                }
                 self.set_overview(false, true);
             }
             return;

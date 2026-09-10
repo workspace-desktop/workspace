@@ -15,6 +15,11 @@ StartLimitIntervalSec=30
 StartLimitBurst=6
 
 [Service]
+# session.slice, NOT the user manager's default app.slice: logout stops app.slice
+# while this unit must keep running — to composite the exit fade and reap the very
+# apps being stopped (review: the compositor stopping its own slice killed itself
+# mid-logout and the wrapper read it as a crash).
+Slice=session.slice
 # xwayland-satellite sd_notifies once the X socket is live (its own upstream
 # unit uses the same contract) — Type=notify makes "started" mean "X11 apps
 # can connect", not just "process spawned".
