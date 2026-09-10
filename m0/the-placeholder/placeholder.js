@@ -1,6 +1,6 @@
 #!/usr/bin/env -S gjs -m
 //
-// the-placeholder — the "New window" stand-in.
+// the-placeholder: the "New window" stand-in.
 //
 // The desktop menu's "New window" opens this: an ordinary toplevel that the active
 // layout places like any app window (a tile, a lane, or a float), showing a grid

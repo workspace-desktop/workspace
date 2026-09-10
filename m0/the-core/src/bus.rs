@@ -63,7 +63,7 @@ pub enum DbusCmd {
         workspace: u32,
         kind: crate::layout::LayoutKind,
     },
-    /// `Windows1.ReplaceWhenMapped` — window `placeholder` stands in for an app
+    /// `Windows1.ReplaceWhenMapped`: window `placeholder` stands in for an app
     /// launched with xdg-activation `token` (fallback: desktop/app id `app_id`).
     ReplaceWhenMapped {
         placeholder: u32,
@@ -1015,7 +1015,7 @@ impl Windows1 {
         Ok(())
     }
 
-    /// `ReplaceWhenMapped(u placeholder, s token, s app_id)` — the caller's window
+    /// `ReplaceWhenMapped(u placeholder, s token, s app_id)`: the caller's window
     /// `placeholder` stands in for an app it just launched with xdg-activation
     /// `token` (and, failing that, the desktop or app id `app_id`). When that app's
     /// first toplevel maps it takes the placeholder's place in the layout and the
