@@ -48,19 +48,29 @@ function need(name) {
 // --- GitHub ------------------------------------------------------------------------
 
 async function gh(path, init = {}, accept = 'application/vnd.github+json') {
-    const res = await fetch(`https://api.github.com${path}`, {
-        ...init,
-        headers: {
-            Authorization: `Bearer ${TOKEN}`,
-            Accept: accept,
-            'X-GitHub-Api-Version': '2022-11-28',
-            'User-Agent': 'workspace-ai-review',
-            ...(init.body ? { 'Content-Type': 'application/json' } : {}),
-            ...(init.headers || {}),
-        },
-    });
-    if (!res.ok) throw new Error(`GitHub ${init.method || 'GET'} ${path}: ${res.status} ${await res.text()}`);
-    return accept.includes('json') ? res.json() : res.text();
+    const headers = {
+        Authorization: `Bearer ${TOKEN}`,
+        Accept: accept,
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': 'workspace-ai-review',
+        ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(init.headers || {}),
+    };
+    // A dropped connection or a 5xx from GitHub should not cost a whole review run.
+    let last;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+            const res = await fetch(`https://api.github.com${path}`, { ...init, headers });
+            if (res.ok) return accept.includes('json') ? res.json() : res.text();
+            last = new Error(`GitHub ${init.method || 'GET'} ${path}: ${res.status} ${(await res.text()).slice(0, 300)}`);
+            if (res.status < 500 && res.status !== 429) throw last;
+        } catch (e) {
+            last = e;
+            if (!(e instanceof TypeError)) throw e; // network errors are TypeErrors; everything else is final
+        }
+        await new Promise((r) => setTimeout(r, 2000 * attempt));
+    }
+    throw last;
 }
 
 async function pullRequest() {
