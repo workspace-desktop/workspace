@@ -55,18 +55,23 @@ function promptPassword(parent, ssid, onDone) {
     btns.append(ok);
     v.append(btns);
     w.set_child(v);
-    const submit = () => {
-        const pw = entry.get_text();
-        // Clear the entry before the window goes: GTK's password buffer scrubs
-        // its memory on finalize, and this makes sure the text is gone even if
-        // something keeps the widget alive a little longer.
+    // Clear the entry before the window goes, on EVERY way out: GTK's password
+    // buffer scrubs its memory on finalize, and this makes sure the text is gone
+    // even if something keeps the widget alive a little longer. Cancel and the
+    // window's close button take this path too, not only Connect.
+    const close = () => {
         entry.set_text('');
         w.destroy();
+    };
+    const submit = () => {
+        const pw = entry.get_text();
+        close();
         if (pw) onDone(pw);
     };
     ok.connect('clicked', submit);
     entry.connect('activate', submit);
-    cancel.connect('clicked', () => w.destroy());
+    cancel.connect('clicked', close);
+    w.connect('close-request', () => { entry.set_text(''); return false; });
     w.present();
 }
 

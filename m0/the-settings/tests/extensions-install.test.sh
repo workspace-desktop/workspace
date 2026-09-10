@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds three archives with bsdtar and runs extensions-install.test.js against
+# Builds four archives with bsdtar and runs extensions-install.test.js against
 # them in a throwaway XDG_DATA_HOME, so nothing lands in the real extension dir.
 #
 #   bash the-settings/tests/extensions-install.test.sh
@@ -24,4 +24,9 @@ mkdir -p "$T/climb/inner"
 echo "evil" > "$T/climb/escaped.txt"
 cp "$T/src/metadata.json" "$T/climb/inner/"
 ( cd "$T/climb/inner" && bsdtar -cf "$T/dotdot.zip" --format zip -P metadata.json ../escaped.txt )
+# thousands of empty members: under the byte cap, over the member cap
+mkdir -p "$T/many"
+cp "$T/src/metadata.json" "$T/many/"
+( cd "$T/many" && seq 1 3000 | xargs -I{} touch "m{}" )
+bsdtar -cf "$T/many.zip" --format zip -C "$T/many" .
 XDG_DATA_HOME="$T/data" gjs -m "$HERE/extensions-install.test.js" "$T"

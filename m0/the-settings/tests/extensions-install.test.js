@@ -28,6 +28,7 @@ const loop = new GLib.MainLoop(null, false);
 
         await expectRejected('symlink member', `${dir}/symlink.zip`, 'symbolic links');
         await expectRejected('parent-directory path', `${dir}/dotdot.zip`, 'parent-directory');
+        await expectRejected('too many members', `${dir}/many.zip`, 'members');
 
         const manifest = await installZip(`${dir}/clean.zip`);
         const installed = GLib.build_filenamev([GLib.get_user_data_dir(), 'theshell', 'bar', 'extensions', manifest.uuid, 'extension.js']);

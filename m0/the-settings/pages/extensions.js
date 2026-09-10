@@ -185,6 +185,10 @@ function scaffold(name) {
 // An extension is a few scripts and icons. An archive that unpacks to more
 // than this is not one, and is not worth filling /tmp for.
 const MAX_UNPACKED_BYTES = 64 * 1024 * 1024;
+// Bytes are not the only thing an archive can exhaust: thousands of empty
+// members cost inodes and directory entries under /tmp while staying under the
+// byte cap. No extension has more than a few dozen files.
+const MAX_ARCHIVE_MEMBERS = 2048;
 
 // The archive's members with their types, from whichever tool is installed:
 // `{ tool, names, entries: [{ link, size }] }`. Names come from the plain
@@ -237,6 +241,9 @@ async function installZip(zipPath) {
     // or on which extractor happens to be installed. An extension has no use for
     // a link anyway (copyRecursive drops them). Hard links are stored as plain
     // files in zip, so the type column covers everything that can alias a path.
+    if (listing.entries.length > MAX_ARCHIVE_MEMBERS) {
+        throw new Error(`Archive rejected: it has ${listing.entries.length} members (limit ${MAX_ARCHIVE_MEMBERS}).`);
+    }
     let total = 0;
     for (const e of listing.entries) {
         if (e.link) throw new Error('Archive rejected: it contains symbolic links.');

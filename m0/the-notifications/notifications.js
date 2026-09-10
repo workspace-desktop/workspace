@@ -541,6 +541,11 @@ app.connect('startup', () => {
                 }
                 shellImpl.export(conn, SHELL_PATH);
                 log(`the-notifications: serving ${SHELL_NAME}`);
+                // SHELL_NAME was on the bus before this interface was (GApplication
+                // owns it from registration). A bar that asked in between got an
+                // unknown-interface error and dimmed its bell; it refreshes on
+                // Changed, so say it once now that there is something to read.
+                shellImpl.emit_signal('Changed', null);
             } catch (e) {
                 logError(e, 'the-notifications: shell export failed');
             }
