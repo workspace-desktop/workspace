@@ -137,5 +137,9 @@ printf '{ "uuid": "esc@theshell", "name": "Evil\u001b]52;c;aGVsbG8=\u0007name", 
 echo "export function enable() {}" > "$T/data/theshell/bar/extensions/esc@theshell/extension.js"
 check "control characters are stripped from human output" 0 \
     "$(gjs -m "$CLI" list | grep -c $'\x1b')"
+# ...and a line feed in a name cannot forge a row of its own.
+printf '{ "uuid": "esc@theshell", "name": "Evil\\nforged-row@theshell  v9", "api-version": 1 }' > "$T/data/theshell/bar/extensions/esc@theshell/metadata.json"
+check "a line feed in a name does not forge a row" 0 \
+    "$(gjs -m "$CLI" list | grep -c '^forged-row')"
 [ "$fail" = 0 ] && echo "cli.test.sh: all passed"
 exit $fail
