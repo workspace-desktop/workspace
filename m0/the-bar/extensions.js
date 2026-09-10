@@ -638,7 +638,23 @@ export class ExtensionHost {
             const problem = chainProblem(chain);
             if (problem) throw new Error(`refusing ${dir}: ${problem}`);
         }
-        if (entry.links.length) {
+        // ...and the owning ROOT is re-judged on EVERY load, whichever path led
+        // here (discovery, a live change, the fallback after a removal): a root
+        // accepted while absent may have been created since by another account,
+        // and only a check at import time sees that (review). An extra root
+        // must still resolve to itself and pass the chain rule; the fixed roots
+        // are root's (/usr) or the user's own (the shell tree, the user dir).
+        const owningRoot = rootOf(entry.path) ?? rootOf(GLib.canonicalize_filename(dir, null));
+        if (EXTRA_ROOTS.includes(owningRoot)) {
+            let resolvedRoot;
+            try {
+                resolvedRoot = trustedRoot(owningRoot);
+            } catch (e) {
+                throw new Error(`refusing ${dir}: its root ${owningRoot} is no longer trusted: ${e.message}`);
+            }
+            if (resolvedRoot !== owningRoot) throw new Error(`refusing ${dir}: its root ${owningRoot} now resolves elsewhere`);
+        }
+        {
             const problem = chainProblem(entry.path, { strictLeaf: true });
             if (problem) throw new Error(`refusing ${dir}: ${problem}`);
         }
