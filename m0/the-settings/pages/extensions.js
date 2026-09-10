@@ -401,10 +401,14 @@ export function registryUrls() {
         const sys = defaultConfig();
         list = sys && typeof sys === 'object' ? sys.extensions?.registries : null;
     }
+    // A configured list is exactly the list, even when it is empty: an
+    // administrator who wrote `"registries": []` wants no registry, not the
+    // project's (review). Only an ABSENT setting falls back to it.
     if (Array.isArray(list)) {
         for (const u of list) if (typeof u === 'string' && u) urls.push(u);
+    } else if (!urls.length) {
+        urls.push(DEFAULT_INDEX);
     }
-    if (!urls.length) urls.push(DEFAULT_INDEX);
     return [...new Set(urls)];
 }
 
@@ -446,7 +450,10 @@ export async function fetchIndex() {
             continue;
         }
         try {
-            const res = await runCmd(['curl', '-fsSL', '--max-time', '15', url]);
+            // -L follows redirects, and curl follows them to plain http by
+            // default; that would hand the index to whoever owns the network
+            // after all (review). Redirects may only land on https.
+            const res = await runCmd(['curl', '-fsSL', '--proto-redir', '=https', '--max-time', '15', url]);
             if (!res.ok) throw new Error('unreachable');
             const idx = JSON.parse(res.stdout);
             if (!idx || !Array.isArray(idx.extensions)) throw new Error('malformed index');
@@ -483,7 +490,8 @@ export async function installFromRegistry(entry) {
     try {
         // Same cap as the unpacked size: an index that points at something
         // larger than an extension is wrong, or hostile, either way not for /tmp.
-        const res = await runCmd(['curl', '-fsSL', '--max-time', '60',
+        // Same rule for the download: a redirect may only land on https.
+        const res = await runCmd(['curl', '-fsSL', '--proto-redir', '=https', '--max-time', '60',
             '--max-filesize', String(MAX_UNPACKED_BYTES), '-o', tmp, entry.url]);
         if (!res.ok) throw new Error('Download failed.');
         const [ok, bytes] = GLib.file_get_contents(tmp);
