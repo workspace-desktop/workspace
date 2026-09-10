@@ -119,5 +119,11 @@ check "a sound alias is listed by its resolved path" 1 \
 mkdir -p "$T/sticky-root"; chmod 1777 "$T/sticky-root"
 check "a sticky world-writable root is still ignored" 0 \
     "$(THESHELL_EXTENSION_ROOTS="$T/sticky-root" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if "sticky-root" in json.dumps(r)))')"
+# `..` after a symlink applies to where the link LEADS: tidy/pivot -> loose/shared/sub,
+# so tidy/pivot/../checkout is loose/shared/checkout, whose parent is loose.
+mkdir -p "$T/loose/shared/sub" "$T/loose/shared/checkout"
+ln -s "$T/loose/shared/sub" "$T/tidy/pivot"
+check "dot-dot after a link is applied to the link's target" 0 \
+    "$(THESHELL_EXTENSION_ROOTS="$T/tidy/pivot/../checkout" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if "checkout" in json.dumps(r)))')"
 [ "$fail" = 0 ] && echo "cli.test.sh: all passed"
 exit $fail

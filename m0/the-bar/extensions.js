@@ -154,12 +154,20 @@ const SYSTEM_DIRS = [
 // way is reported too, so its own parents can be judged: an alias sitting in
 // another account's directory can be re-pointed at will, however sound its
 // current target (review). `null` for a link loop.
-function realPath(path, links = [], depth = 0) {
-    if (depth > 40) return null;
-    const parts = path.split('/').filter(Boolean);
+function realPath(path, links = []) {
+    // Components are resolved IN FILESYSTEM ORDER: a `..` applies to whatever the
+    // components before it resolved to, links included, never to the name as
+    // written. Normalising `..` away first (canonicalize_filename does) would
+    // turn `pivot/../checkout` with `pivot -> /srv/shared/sub` into a different
+    // directory than the kernel opens (review).
+    const queue = path.split('/').filter(Boolean);
     let cur = '/';
-    for (let i = 0; i < parts.length; i++) {
-        const next = GLib.build_filenamev([cur, parts[i]]);
+    let hops = 0;
+    while (queue.length) {
+        const part = queue.shift();
+        if (part === '.') continue;
+        if (part === '..') { cur = GLib.path_get_dirname(cur); continue; }
+        const next = GLib.build_filenamev([cur, part]);
         let info;
         try {
             info = Gio.File.new_for_path(next).query_info(
@@ -168,15 +176,15 @@ function realPath(path, links = [], depth = 0) {
                 null
             );
         } catch (e) {
-            return { path: GLib.build_filenamev([cur, ...parts.slice(i)]), links }; // absent from here on
+            return { path: GLib.build_filenamev([next, ...queue]), links }; // absent from here on
         }
         if (info.get_is_symlink()) {
+            if (++hops > 40) return null;
             links.push(next);
-            let target = info.get_symlink_target() || '';
-            if (!GLib.path_is_absolute(target)) target = GLib.build_filenamev([cur, target]);
-            const rest = parts.slice(i + 1);
-            const joined = rest.length ? GLib.build_filenamev([target, ...rest]) : target;
-            return realPath(GLib.canonicalize_filename(joined, null), links, depth + 1);
+            const target = info.get_symlink_target() || '';
+            if (GLib.path_is_absolute(target)) cur = '/';
+            queue.unshift(...target.split('/').filter(Boolean));
+            continue;
         }
         cur = next;
     }
@@ -246,13 +254,12 @@ const EXTRA_ROOTS = (GLib.getenv('THESHELL_EXTENSION_ROOTS') || '')
     .split(':')
     .map((p) => p.trim())
     .filter((p) => p && GLib.path_is_absolute(p))
-    // Canonicalized: a root spelled with a trailing slash or a `..` would rank
-    // its own (normalized) children as outside itself and the bar would refuse
-    // extensions the Settings page happily lists. Duplicates of the fixed roots
-    // are dropped so every root keeps exactly one rank.
-    .map((p) => GLib.canonicalize_filename(p, null))
-    // ...and RESOLVED: the root the bar loads from is the directory the files
-    // really live in, never an alias someone else could re-point (review).
+    // RESOLVED, not merely normalised: the root the bar loads from is the
+    // directory the files really live in, with every link followed and every
+    // `..` applied to what came before it, never an alias someone else could
+    // re-point (review). A root spelled with a trailing slash or a `..` would
+    // otherwise rank its own children as outside itself. Duplicates of the
+    // fixed roots are dropped so every root keeps exactly one rank.
     .flatMap((p) => {
         try {
             return [trustedRoot(p)];
