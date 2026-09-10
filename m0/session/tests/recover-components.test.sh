@@ -44,5 +44,7 @@ nocheck "a unit failed for another reason is left alone" "start workspace-wallpa
 nocheck "a healthy unit is left alone"        "start workspace-notifications.service" "$CALLS"
 nocheck "reset-failed only for the limited one" "reset-failed workspace-wallpaper" "$CALLS"
 nocheck "a command that cannot run is not retried" "start workspace-xwayland.service" "$CALLS"
+nocheck "nor reset"                           "reset-failed workspace-xwayland" "$CALLS"
+nocheck "a healthy unit is not reset either"  "reset-failed workspace-notifications" "$CALLS"
 [ "$fail" = 0 ] && echo "recover-components.test.sh: all passed"
 exit $fail
