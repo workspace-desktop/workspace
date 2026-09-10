@@ -56,7 +56,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution workflow and
 [documentation index](docs/README.md) links configuration, extension, and API references.
 The directory name `m0/` comes from the first milestone; it contains the current implementation.
 
-The nightly workflow builds a source-and-binary tarball when `main` changes.
+The nightly workflow builds a source-and-binary tarball when `develop` changes.
 See the [nightly release](https://github.com/SilasVogt/Workspace/releases/tag/nightly)
 for available artifacts and their build environment. Native distribution packages
 are not provided here.
