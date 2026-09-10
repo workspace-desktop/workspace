@@ -1,0 +1,78 @@
+# Branches and releases
+
+Start feature and fix branches from `develop` and open their PRs into `develop`.
+Use names such as `feature/display-settings` or `fix/resolver-reload`. `develop`
+is the default branch and contains work accepted for integration.
+
+| Branch or channel | Purpose | Build publication |
+| --- | --- | --- |
+| `develop` | Integrate reviewed changes | Nightly at 03:30 UTC when the source commit has changed |
+| `preview` | Test a selected release candidate | A separate prerelease for each passing preview push |
+| `main` | Record accepted releases | A versioned release when a maintainer pushes `vMAJOR.MINOR.PATCH` |
+
+Nightly is a build channel, not a branch. Its rolling `nightly` tag is replaced
+on each successful publication. Preview tags include the full source commit and
+remain available for testers to identify their build. Stable tags use versions
+such as `v0.1.0`. The workflow rejects stable tags whose commits are not on `main`.
+
+All three branches run CI on pushes. Pull requests run CI against their proposed
+merge commit. Release builds run the same CI workflow against the exact source
+commit before compiling and publishing the archive. CI covers automated checks;
+it does not establish that a desktop works on real hardware.
+
+## Promote a release
+
+1. Test a nightly from `develop` and record its full source commit. Create a
+   temporary `release/<version>` branch at that commit and open a maintainer
+   promotion PR into `preview`. Using a fixed branch keeps later `develop`
+   changes out of the candidate. A direct `develop` to `preview` PR is also
+   allowed when its current head is the intended candidate.
+2. Merge the promotion after review. Use a merge commit for promotions so branch
+   ancestry is preserved. The push to `preview` runs CI and produces a prerelease.
+   Test the resulting archive in a disposable VM or a separate test session,
+   including installation, startup, input, displays, and resource use.
+3. Keep unrelated development on `develop` while testing the candidate. Fix a
+   candidate bug through `develop`, then cherry-pick the needed fix onto a
+   temporary `release/<version>-fix` branch based on `preview` and open another
+   maintainer promotion PR into `preview`. Check that the fix exists in both
+   branches before continuing.
+4. Open a maintainer promotion PR from `preview` into `main`. After review and
+   explicit maintainer approval, merge it with a merge commit. Tag that commit
+   with the chosen version and push the tag. CI and release builds run again.
+   The stable archive is a new build of the accepted source, not the identical
+   binary archive previously published for preview.
+
+Agents file ordinary work into `develop`. Release promotion PRs and release tags
+are maintainer actions. No workflow automatically merges a PR. The `PR target`
+check accepts ordinary PRs into `develop`, same-repository `develop` or `release/*`
+PRs into `preview`, and same-repository `preview` PRs into `main`.
+
+## Builds and retries
+
+The Actions workflow named **Release builds** supports manual nightlies. Select
+`develop`; select `force` to rebuild an unchanged commit. Manual runs from other
+branches fail rather than publishing an incorrectly labelled nightly.
+
+Archives contain source and release binaries for the runner's architecture.
+Release notes state the build distribution and glibc version. Extract the archive
+and run `bash m0/session/install-systemd-session.sh --no-build` after installing
+runtime dependencies from [the session guide](../m0/RUNNING-AS-A-SESSION.md).
+Older distributions may need to build from source.
+
+A failed test or build prevents publication. A failed run can be rerun from
+Actions. Existing preview and stable releases are not overwritten by reruns.
+If a publication needs repair, inspect its tag, source commit, and assets before
+making a manual correction. Do not move stable tags to different source commits.
+
+## Repository settings
+
+Set `develop` as the GitHub default. Keep `preview` and `main` when deleting merged
+feature branches. CodeRabbit is configured to review all three target branches;
+other review apps need equivalent repository access and branch coverage.
+
+Once branch protection is available, protect `develop`, `preview`, and `main`
+against deletion and force pushes. Require passing CI and resolved review
+conversations, and restrict release promotions to maintainers. The workflow's
+`PR target` check only reports violations until GitHub requires it for merging.
+Protection is currently unavailable under this private repository's GitHub plan.
+Making the repository public is a separate maintainer decision.

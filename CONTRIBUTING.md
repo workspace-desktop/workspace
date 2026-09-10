@@ -30,6 +30,12 @@ If the desktop hitches rather than crashes, run `gjs -m m0/stall-probe.js --seco
 
 Components are separate processes so one failing cannot take the others with it. Keep it that way. A change that makes the compositor depend on a component being alive is a change in the wrong direction.
 
+## Branches and releases
+
+Start a `feature/...` or `fix/...` branch from `develop` and target `develop` in
+its pull request. Maintainers promote selected work through `preview` and then
+`main`. See [the release guide](docs/releases.md) for builds and promotion steps.
+
 ## What a good patch looks like
 
 Fix the cause, not the symptom. Several bugs in this codebase were first "fixed" by suppressing the visible effect, which left the real fault to surface somewhere else later. If you are not sure which you have found, say so in the pull request and we will work it out.
@@ -56,9 +62,9 @@ dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
 
 Run the GJS tests on a private bus, as above, never on your session bus: one of them takes the `org.freedesktop.Notifications` name and would hijack your real daemon.
 
-`.github/workflows/ci.yml` runs exactly these on every pull request and every push to `main`, plus `cargo deny check` against `deny.toml` for advisories and licences. A pull request that fails CI will not be reviewed until it passes, because a red run hides everything after it. If you add a dependency, `cargo install cargo-deny` and run `cargo deny --config ../../deny.toml check` from the crate directory before pushing.
+`.github/workflows/ci.yml` runs exactly these on every pull request and every push to `develop`, `preview`, and `main`, plus `cargo deny check` against `deny.toml` for advisories and licences. A pull request that fails CI will not be reviewed until it passes, because a red run hides everything after it. If you add a dependency, `cargo install cargo-deny` and run `cargo deny --config ../../deny.toml check` from the crate directory before pushing.
 
-A nightly tarball of `main` is built by `.github/workflows/nightly.yml` and published as the rolling `nightly` pre-release.
+A nightly tarball of `develop` is built by `.github/workflows/nightly.yml` and published as the rolling `nightly` pre-release.
 
 ## Writing
 

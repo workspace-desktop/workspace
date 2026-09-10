@@ -10,6 +10,7 @@ set -euo pipefail
 
 VERSION="${1:?version label, e.g. nightly-20260910-abc123}"
 OUT="${2:-dist}"
+ARCH="$(uname -m)"
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 
@@ -50,7 +51,6 @@ install -Dm755 "$RESOLVER_CTL" "$TREE/$RESOLVER_CTL"
 mkdir -p "$OUT"
 # Named after the machine that built it, not a constant: a runner variable can
 # point the workflow at an arm64 runner and the archive must say so.
-ARCH="$(uname -m)"
 TARBALL="$OUT/workspace-$VERSION-$ARCH.tar.zst"
 tar --zstd -C "$STAGE" -cf "$TARBALL" "workspace-$VERSION"
 ( cd "$OUT" && sha256sum "$(basename "$TARBALL")" > "$(basename "$TARBALL").sha256" )
