@@ -924,9 +924,6 @@ impl TheCore {
                             data.state.set_workspace_layout(workspace as usize, kind)
                         }
                         DbusCmd::OverviewToggle => data.state.toggle_overview(),
-                        DbusCmd::PerfStats { reply } => {
-                            let _ = reply.send_blocking(data.state.perf.stats_json());
-                        }
                         DbusCmd::SetPerfHud(enabled) => {
                             data.state.perf.hud = enabled;
                             if !enabled {

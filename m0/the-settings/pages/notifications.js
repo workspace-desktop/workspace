@@ -58,16 +58,15 @@ function build(_ctx) {
 
     try {
         const Proxy = Gio.DBusProxy.makeProxyWrapper(IFACE);
-        Proxy(Gio.DBus.session, 'org.freedesktop.Notifications', '/org/freedesktop/Notifications',
+        Proxy(Gio.DBus.session, 'org.theshell.Notifications', '/org/theshell/Notifications',
             (p, err) => {
                 if (err || !p.g_name_owner) {
                     showAbsent();
                     return;
                 }
-                // The fd.o name resolving is NOT enough: nested under a host
-                // desktop, the host daemon owns it without our shell interface.
-                // The first GetDnd doubles as the probe — controls appear only
-                // once it answers.
+                // The shell's own name (the daemon stands down nested under a
+                // host desktop, so it has no owner there). The first GetDnd
+                // doubles as the probe — controls appear only once it answers.
                 p.GetDndRemote((result, probeErr) => {
                     if (probeErr) {
                         showAbsent();

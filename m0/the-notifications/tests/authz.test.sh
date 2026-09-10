@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# authz.js end to end: a real gjs process running <root>/the-bar/bar.js is a
+# shell caller; the same script at another path, a script that smuggles the
+# allowlisted path later in argv, and a non-gjs caller are not.
+#
+# Runs under a PRIVATE session bus. Never against the user's: the harness owns
+# a bus name and a stray call could reach a live daemon.
+#
+#   bash the-notifications/tests/authz.test.sh
+set -eu
+HERE="$(cd "$(dirname "$0")" && pwd)"
+if [ "${AUTHZ_TEST_INNER:-}" != 1 ]; then
+    # GIO_USE_VFS=local: keep the private bus from activating gvfs for a stat.
+    exec env AUTHZ_TEST_INNER=1 GIO_USE_VFS=local dbus-run-session -- bash "$0"
+fi
+
+ROOT="$(mktemp -d)"
+trap 'kill $HARNESS 2>/dev/null || true; wait $HARNESS 2>/dev/null || true; rm -rf "$ROOT"' EXIT
+mkdir -p "$ROOT/the-bar" "$ROOT/other" "$ROOT/via-link"
+cp "$HERE/authz-caller.js" "$ROOT/the-bar/bar.js"
+cp "$HERE/authz-caller.js" "$ROOT/other/evil.js"
+ln -s "$ROOT/the-bar" "$ROOT/via-link/the-bar"
+
+THESHELL_ROOT="$ROOT" gjs -m "$HERE/authz-harness.js" &
+HARNESS=$!
+gdbus wait --session --timeout 10 org.theshell.NotificationsAuthzTest
+
+fail=0
+check() { # <label> <expected-prefix> <actual>
+    if [[ "$3" == "$2"* ]]; then echo "ok   $1 -> $3"; else echo "FAIL $1: expected $2*, got $3"; fail=1; fi
+}
+check "shell script by absolute path"      allowed "$(gjs -m "$ROOT/the-bar/bar.js")"
+check "shell script by relative path"      allowed "$(cd "$ROOT/the-bar" && gjs -m bar.js)"
+check "shell script through a symlinked root" allowed "$(gjs -m "$ROOT/via-link/the-bar/bar.js")"
+check "same script at another path"        denied  "$(gjs -m "$ROOT/other/evil.js")"
+check "allowlisted path smuggled after the real script" denied "$(gjs -m "$ROOT/other/evil.js" -m "$ROOT/the-bar/bar.js")"
+# busctl prints the error NAME's short form, not our message.
+check "non-gjs caller (busctl)" "Call failed: Access denied" \
+    "$(busctl --user call org.theshell.NotificationsAuthzTest /test org.theshell.AuthzTest Probe 2>&1 || true)"
+[ "$fail" = 0 ] && echo "authz.test.sh: all passed"
+exit $fail

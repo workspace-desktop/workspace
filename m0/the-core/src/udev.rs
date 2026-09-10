@@ -260,6 +260,7 @@ pub fn init_udev(
     data: &mut CalloopData,
 ) -> Result<(), Box<dyn std::error::Error>> {
     data.state.perf.backend = "drm";
+    data.state.shared.set_stats_json(data.state.perf.stats_json());
     data.state.arm_hud_timer();
     // Virtual-GPU policy is decided in TheCore::new (before the bus name is
     // acquired — clients read ReducedAnimations exactly once at startup, so
@@ -1889,6 +1890,11 @@ fn paint_surface(
 
     if frame_is_empty {
         state.perf.record_skip();
+        // A skip changes the published stats too (winit publishes after either
+        // outcome); a screen that stays damage-free would otherwise never report its skips.
+        if let Some(json) = state.perf.stats_json_if_stale() {
+            state.shared.set_stats_json(json);
+        }
         // Damage-less commit: no flip to queue, but STILL answer committed clients — else a
         // live bar anchor edit (an anchor change that doesn't repaint) never re-commits and
         // GTK4's frame clock stays frozen until an input event. A `wl_surface.frame` callback
@@ -1935,6 +1941,9 @@ fn paint_surface(
             return;
         }
         state.perf.record_frame(frame_started.elapsed());
+        if let Some(json) = state.perf.stats_json_if_stale() {
+            state.shared.set_stats_json(json);
+        }
         // Lost-vblank watchdog: if the flip-complete event never arrives (driver bug,
         // wedged CRTC — seen on VirtualBox), `pending` would stay set and freeze this
         // surface forever. Re-arm per queued flip (frame_gen): the timer only acts if

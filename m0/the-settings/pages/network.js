@@ -8,7 +8,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 import {
-    page, group, row, infoRow, dim, runCmd, placeholder, addRow,
+    page, group, row, infoRow, dim, runCmd, runCmdWithInput, placeholder, addRow,
     READ_TIMEOUT_MS, MUTATE_TIMEOUT_MS,
 } from '../lib/widgets.js';
 
@@ -55,14 +55,23 @@ function promptPassword(parent, ssid, onDone) {
     btns.append(ok);
     v.append(btns);
     w.set_child(v);
+    // Clear the entry before the window goes, on EVERY way out: GTK's password
+    // buffer scrubs its memory on finalize, and this makes sure the text is gone
+    // even if something keeps the widget alive a little longer. Cancel and the
+    // window's close button take this path too, not only Connect.
+    const close = () => {
+        entry.set_text('');
+        w.destroy();
+    };
     const submit = () => {
         const pw = entry.get_text();
-        w.destroy();
+        close();
         if (pw) onDone(pw);
     };
     ok.connect('clicked', submit);
     entry.connect('activate', submit);
-    cancel.connect('clicked', () => w.destroy());
+    cancel.connect('clicked', close);
+    w.connect('close-request', () => { entry.set_text(''); return false; });
     w.present();
 }
 
@@ -122,11 +131,19 @@ function build(ctx) {
             const secured = security && security !== '--';
             const connectTo = (pw) => {
                 note.set_label(`Connecting to ${ssid}…`);
-                const argv = ['nmcli', 'dev', 'wifi', 'connect', ssid];
-                if (pw) argv.push('password', pw);
-                // Joining a network can take tens of seconds (association,
-                // DHCP), so this is the most likely callback to outlive its page.
-                runCmd(argv, { timeoutMs: 60_000 }).then((r) => {
+                // The password goes in on STDIN, never on the command line:
+                // argv is readable by every process of this user in /proc for
+                // as long as nmcli runs, and an association runs for seconds.
+                // `--ask` makes nmcli read the secrets it is missing from stdin
+                // (it does so without a tty — checked against 1.58), so the
+                // PSK only ever exists in the pipe. Joining a network can take
+                // tens of seconds (association, DHCP), so this is the most
+                // likely callback to outlive its page.
+                const run = pw
+                    ? runCmdWithInput(['nmcli', '--ask', 'dev', 'wifi', 'connect', ssid],
+                        `${pw}\n`, { timeoutMs: 60_000 })
+                    : runCmd(['nmcli', 'dev', 'wifi', 'connect', ssid], { timeoutMs: 60_000 });
+                run.then((r) => {
                     if (destroyed) return;
                     note.set_label(r.ok ? `Connected to ${ssid}.` :
                         `Could not connect to ${ssid}: ${r.timedOut ? 'it timed out'

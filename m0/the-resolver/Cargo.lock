@@ -1159,6 +1159,7 @@ dependencies = [
  "hickory-proto",
  "hickory-resolver",
  "hickory-server",
+ "libc",
  "serde",
  "serde_json",
  "tokio",

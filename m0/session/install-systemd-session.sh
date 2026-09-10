@@ -183,6 +183,33 @@ else
     printf '        %s\n' "${root_cmds[@]}"
 fi
 
+# The DNS resolver: a SYSTEM service, its polkit action, and the root-only control
+# helper the DNS settings page runs under pkexec. Root-owned copies under
+# /usr/lib/workspace, deliberately: pkexec elevates whatever path it is handed, so a
+# helper left in the user's checkout would be one the user (or anything running as
+# them) could replace before typing the password — and the settings page refuses to
+# elevate anything but this path. Installing the unit does NOT enable it; the
+# Settings → DNS switch does that, after a probe.
+RESOLVER_TARGET="${CARGO_TARGET_DIR:-$HERE/the-resolver/target}"
+case "$RESOLVER_TARGET" in /*) ;; *) RESOLVER_TARGET="$HERE/the-resolver/$RESOLVER_TARGET" ;; esac
+if [ "$DO_BUILD" = 1 ]; then
+    echo "==> Building the-resolver (release)"
+    ( cd "$HERE/the-resolver" && cargo build --release )
+fi
+if [ -x "$RESOLVER_TARGET/release/the-resolver" ] && [ -x "$RESOLVER_TARGET/release/the-resolver-ctl" ]; then
+    echo "==> Installing the DNS resolver system-wide (needs sudo)"
+    sudo install -Dm755 "$RESOLVER_TARGET/release/the-resolver" /usr/lib/workspace/the-resolver
+    sudo install -Dm755 "$RESOLVER_TARGET/release/the-resolver-ctl" /usr/lib/workspace/the-resolver-ctl
+    sudo install -Dm644 "$HERE/the-resolver/polkit/org.theshell.resolver.policy" \
+        /usr/share/polkit-1/actions/org.theshell.resolver.policy
+    sudo install -Dm644 "$HERE/the-resolver/systemd/workspace-resolver.service" \
+        /etc/systemd/system/workspace-resolver.service
+    sudo systemctl daemon-reload || echo "    NOTE: systemctl daemon-reload failed; the unit loads at next boot"
+else
+    echo "    NOTE: the-resolver is not built; Settings → DNS keeps its advanced modes off."
+    echo "          cargo build --release --manifest-path $HERE/the-resolver/Cargo.toml, then rerun."
+fi
+
 # The screencast output picker. xdpw's default chooser is slurp — a bare crosshair with
 # no indication that a choice is being asked for; this points it at the shell's own
 # window instead. USER-scoped and desktop-specific ($XDG_CURRENT_DESKTOP filename), so it

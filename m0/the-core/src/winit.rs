@@ -29,6 +29,7 @@ pub fn init_winit(
     let display_handle = &mut data.display_handle;
     let state = &mut data.state;
     state.perf.backend = "winit";
+    state.shared.set_stats_json(state.perf.stats_json());
     state.arm_hud_timer();
     // Nested runs on the host GPU (no auto-detection here), but the env
     // override must still reach clients via Core1.ReducedAnimations.
@@ -366,6 +367,9 @@ pub fn init_winit(
                             state.perf.record_frame(frame_started.elapsed());
                         } else {
                             state.perf.record_skip();
+                        }
+                        if let Some(json) = state.perf.stats_json_if_stale() {
+                            state.shared.set_stats_json(json);
                         }
                     }
                     if rendered && !submit_failed {

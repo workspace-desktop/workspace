@@ -137,6 +137,17 @@ un-spoofable modal. The helper takes no paths from its caller, validates with
 exactly the rules the daemon enforces before writing anything, and installs the
 file with an atomic rename.
 
+**Installing.** `m0/session/install-systemd-session.sh` builds the resolver and
+installs both binaries under `/usr/lib/workspace/`, the polkit action under
+`/usr/share/polkit-1/actions/`, and the unit under `/etc/systemd/system/` —
+root-owned, and nothing is enabled until the switch is flipped. The settings
+page only ever elevates `/usr/lib/workspace/the-resolver-ctl`, and the helper
+itself refuses to do root work from anywhere else: pkexec elevates whatever
+path it is given, and a copy in a user's build tree is a copy that user could
+replace before typing the password. A checkout build still serves the
+unprivileged half (the probe, `status`), so the page works in a dev tree; the
+switch stays off until the system copy exists.
+
 Switching over is the dangerous moment: point the machine at a resolver that
 cannot answer and you lose name resolution, including whatever you would use to
 fix it. So the order is fixed:
