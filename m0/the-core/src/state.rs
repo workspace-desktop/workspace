@@ -1021,7 +1021,8 @@ impl TheCore {
                             placeholder,
                             token,
                             app_id,
-                        } => data.state.register_placeholder(placeholder, token, app_id),
+                            caller_pid,
+                        } => data.state.register_placeholder(placeholder, token, app_id, caller_pid),
                         DbusCmd::CloseWindow(id) => data.state.close_window_by_id(id),
                         DbusCmd::SetWindowState { id, state, value } => {
                             data.state.set_window_state_by_id(id, &state, value)

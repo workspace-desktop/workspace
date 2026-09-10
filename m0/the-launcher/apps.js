@@ -60,10 +60,7 @@ export function spawnOnCore(info, paths = [], uris = [], extraEnv = []) {
     // so the host-display half does not apply; app.slice is the one thing this
     // path forgoes.
     if (typeof info.get_boolean === 'function' && info.get_boolean('Terminal')) {
-        const ctx = new Gio.AppLaunchContext();
-        const preload = childEnv().find((e) => e.startsWith('LD_PRELOAD='));
-        if (preload) ctx.setenv('LD_PRELOAD', preload.slice('LD_PRELOAD='.length));
-        else ctx.unsetenv('LD_PRELOAD');
+        const ctx = launchContext(extraEnv);
         const files = paths.map((p) => Gio.File.new_for_path(p));
         log(`spawnOnCore: ${info.get_id() || '?'} -> a terminal (Terminal=true)`);
         const ok = uris.length ? info.launch_uris(uris, ctx) : info.launch(files, ctx);
@@ -75,11 +72,12 @@ export function spawnOnCore(info, paths = [], uris = [], extraEnv = []) {
     // (may open on the host, but launching beats refusing).
     if (!cmd) {
         const files = paths.map((p) => Gio.File.new_for_path(p));
+        const ctx = launchContext(extraEnv);
         if (uris.length) {
-            if (!info.launch_uris(uris, null)) throw new Error(`launch failed for ${info.get_id()}`);
+            if (!info.launch_uris(uris, ctx)) throw new Error(`launch failed for ${info.get_id()}`);
             return;
         }
-        if (!info.launch(files, null)) throw new Error(`launch failed for ${info.get_id()}`);
+        if (!info.launch(files, ctx)) throw new Error(`launch failed for ${info.get_id()}`);
         return;
     }
     // Exec field codes per the Desktop Entry spec: file/URL ones are stripped (we
@@ -123,6 +121,21 @@ export function spawnOnCore(info, paths = [], uris = [], extraEnv = []) {
 // that has a command rather than a .desktop entry (a pinned AppImage, a script
 // widget's action). `label` names the launch in the log line; `workDir` is the
 // working directory (a .desktop entry's Path=), or null for ours.
+// A GIO launch context carrying the same environment the direct spawn uses: the
+// layer-shell preload stripped and `extraEnv` applied.
+function launchContext(extraEnv = []) {
+    const ctx = new Gio.AppLaunchContext();
+    const preload = childEnv().find((e) => e.startsWith('LD_PRELOAD='));
+    if (preload) ctx.setenv('LD_PRELOAD', preload.slice('LD_PRELOAD='.length));
+    else ctx.unsetenv('LD_PRELOAD');
+    for (const e of Array.isArray(extraEnv) ? extraEnv : []) {
+        if (typeof e !== 'string' || !e.includes('=')) continue;
+        const i = e.indexOf('=');
+        ctx.setenv(e.slice(0, i), e.slice(i + 1));
+    }
+    return ctx;
+}
+
 // The child environment with `extraEnv` (`NAME=value` strings) added, replacing
 // any variable of the same name: the placeholder passes the launch's
 // xdg-activation token this way.

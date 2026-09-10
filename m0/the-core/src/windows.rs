@@ -685,10 +685,28 @@ pub fn app_id_matches(hint: &str, app_id: &str) -> bool {
 
 impl TheCore {
     /// `Windows1.ReplaceWhenMapped`: remember that window `placeholder` stands in
-    /// for a launch. Unknown windows and empty requests are ignored.
-    pub fn register_placeholder(&mut self, placeholder: u32, token: String, app_id: String) {
-        if self.window_by_id(placeholder).is_none() {
+    /// for a launch. The window must belong to the calling process: a component
+    /// cannot volunteer someone else's window to be closed. Unknown windows and
+    /// empty requests are ignored.
+    pub fn register_placeholder(
+        &mut self,
+        placeholder: u32,
+        token: String,
+        app_id: String,
+        caller_pid: u32,
+    ) {
+        let Some((window, _)) = self.window_by_id(placeholder) else {
             tracing::warn!(placeholder, "placeholder: no such window");
+            return;
+        };
+        let dh = self.display_handle.clone();
+        let owner = window
+            .toplevel()
+            .and_then(|t| dh.get_client(t.wl_surface().id()).ok())
+            .and_then(|c| c.get_credentials(&dh).ok())
+            .map(|c| c.pid as u32);
+        if owner != Some(caller_pid) {
+            tracing::warn!(placeholder, caller_pid, ?owner, "placeholder: not the caller's window");
             return;
         }
         if token.is_empty() && app_id.is_empty() {

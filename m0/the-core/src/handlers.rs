@@ -941,6 +941,20 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for TheCore {
         &mut self.xdg_activation_state
     }
 
+    /// Any client may mint tokens. Ones nobody presents are dropped after a
+    /// minute and the pool is capped, so minting tokens cannot grow the
+    /// compositor without bound.
+    fn token_created(
+        &mut self,
+        _token: smithay::wayland::xdg_activation::XdgActivationToken,
+        _data: smithay::wayland::xdg_activation::XdgActivationTokenData,
+    ) -> bool {
+        const TOKEN_MAX: usize = 64;
+        const TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+        self.xdg_activation_state.retain_tokens(|_, data| data.timestamp.elapsed() < TOKEN_TTL);
+        self.xdg_activation_state.tokens().count() < TOKEN_MAX
+    }
+
     /// A client presented a token on one of its surfaces. The only tokens the shell
     /// acts on are the ones a "New window" placeholder launched an app with: that
     /// surface's window takes the placeholder's place. Anything else is ignored;

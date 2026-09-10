@@ -61,8 +61,25 @@ function noteRecent(id) {
     }
 }
 
-// The dock's pinned apps from the shell config, as desktop ids without `.desktop`.
+// The dock's pinned apps: the list the dock keeps (`pins.json` in its state
+// directory), or the config's seed defaults before the dock has written one.
 function pinnedIds() {
+    const pins = GLib.build_filenamev([
+        GLib.get_user_state_dir(), 'theshell', 'bar', 'pinned-dock@theshell', 'pins.json',
+    ]);
+    try {
+        const [ok, bytes] = GLib.file_get_contents(pins);
+        if (ok) {
+            const list = JSON.parse(new TextDecoder().decode(bytes));
+            if (Array.isArray(list)) {
+                return list
+                    .filter((p) => p && p.kind === 'app' && typeof p.app === 'string')
+                    .map((p) => p.app);
+            }
+        }
+    } catch (e) {
+        // No pins yet: fall through to the config's defaults.
+    }
     const path = GLib.getenv('THESHELL_CONFIG')
         || GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
     try {
@@ -108,11 +125,21 @@ function ownPid() {
     }
 }
 
-// The compositor's id for this window: the entry with our app id and pid.
+// The compositor's id for this window: the entry with our app id and pid. Read
+// fresh: the property does not announce changes, so the proxy's cache predates
+// this window.
 function ownWindowId(proxy) {
     const pid = ownPid();
     try {
-        const entries = proxy.Windows ?? [];
+        const reply = proxy.call_sync(
+            'org.freedesktop.DBus.Properties.Get',
+            new GLib.Variant('(ss)', ['org.theshell.Windows1', 'Windows']),
+            Gio.DBusCallFlags.NONE,
+            2000,
+            null,
+        );
+        const [v] = reply.deep_unpack();
+        const entries = v.deep_unpack();
         for (const e of entries) {
             const appId = e.app_id?.deep_unpack?.() ?? e.app_id;
             const epid = Number(e.pid?.deep_unpack?.() ?? e.pid ?? 0);
