@@ -21,7 +21,7 @@ The test supplies its own caller authorization and uses a unique service name.
 
 ## JavaScript and shell
 
-The following Node and GJS checks run in CI:
+The following JavaScript and installer checks run in CI:
 
 ```sh
 node m0/the-bar/tests/items.test.js
@@ -31,6 +31,7 @@ dbus-run-session -- gjs -m m0/the-bar/tests/config.test.gjs
 dbus-run-session -- gjs -m m0/the-bar/tests/notify.test.gjs
 dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
 dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
+python3 m0/session/tests/install-update.test.py
 ```
 
 Use a private bus: notification tests claim service names that would conflict with
@@ -43,7 +44,6 @@ bash m0/the-settings/tests/extensions-install.test.sh
 bash m0/the-settings/tests/profile-apply.test.sh
 bash m0/tools/workspace-ext/tests/cli.test.sh
 bash m0/session/tests/recover-components.test.sh
-python3 m0/session/tests/install-update.test.py
 ```
 
 The notification authorization/daemon wrappers create private buses; the daemon

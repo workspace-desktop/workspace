@@ -78,9 +78,12 @@ connection DNS settings are saved first. Running the daemon directly on port 53
 requires permission to bind that port.
 
 After editing an active service's configuration, `sudo systemctl reload
-workspace-resolver` sends `SIGHUP`. A successful reload replaces the upstreams
-and policy while retaining the listening sockets; listener changes require a
-restart. Invalid reload configuration leaves the running configuration in place.
+workspace-resolver` sends `SIGHUP`. When the daemon accepts the configuration,
+it replaces the upstreams and policy while retaining the listening sockets;
+listener changes require a restart. Invalid configuration leaves the running
+configuration in place. The command's exit status only confirms signal delivery.
+Check `journalctl -u workspace-resolver -n 20` for `the-resolver: reloaded` or
+`the-resolver: reload refused`.
 
 ## Service permissions
 
