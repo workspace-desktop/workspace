@@ -131,28 +131,83 @@ function maybeDropToastWindow() {
     }
 }
 
-// An image-path hint (or an absolute app_icon) is any caller's file. The header
-// says what a decode would cost before one is started: new_from_file_at_size
-// scales JPEG while decoding, but PNG, WebP, BMP and GIF are decoded at full
-// size first and scaled after — a 16k×16k PNG is a gigabyte of transient for a
-// 32 px icon. Bigger than a 4K screenshot, or bigger than this on disk, is not
-// an icon.
+// An image-path hint (or an absolute app_icon) is any caller's file. The
+// decode is bounded before it starts: new_from_file_at_size scales JPEG while
+// decoding, but PNG, WebP, BMP and GIF are decoded at full size first and
+// scaled after — a 16k×16k PNG is a gigabyte of transient for a 32 px icon.
+// Bigger than a 4K screenshot, or bigger than this on disk, is not an icon.
+//
+// Everything is checked on the ONE descriptor the decode then reads from: a
+// path checked and then reopened by name could be swapped in between for a
+// FIFO, a device node or a huge image (review). The type and size come from
+// the open stream; the dimensions come from the decoder's own header parse,
+// where set_size also asks it to produce the icon size rather than the full
+// image. The open itself happens off the main loop with a deadline: open(2) on
+// a FIFO blocks until a writer shows up, which on the main loop hung the daemon
+// (tested), and GIO cannot cancel a blocked open — so a FIFO is also refused by
+// name first, and the deadline settles the promise while the worker thread
+// waits it out. Swapping a regular file for a FIFO between the name check and
+// the open costs the attacker's own file a thread, not the daemon its loop.
 const MAX_ICON_FILE_DIM = 4096;
 const MAX_ICON_FILE_BYTES = 32 * 1024 * 1024;
-function iconFileAcceptable(path) {
-    // Regular files only: a hostile path hint naming a FIFO or device node
-    // would hang or crash the loader in C.
-    if (!GLib.file_test(path, GLib.FileTest.IS_REGULAR)) return false;
+const ICON_LOAD_TIMEOUT_MS = 3000;
+Gio._promisify(Gio.File.prototype, 'read_async', 'read_finish');
+Gio._promisify(Gio.InputStream.prototype, 'read_bytes_async', 'read_bytes_finish');
+function loadIconFile(path, size) {
+    if (!GLib.file_test(path, GLib.FileTest.IS_REGULAR)) return Promise.reject(new Error('not a regular file'));
+    let timer = 0;
+    const timeout = new Promise((_, reject) => {
+        timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ICON_LOAD_TIMEOUT_MS, () => {
+            timer = 0;
+            reject(new Error(`not read within ${ICON_LOAD_TIMEOUT_MS} ms`));
+            return GLib.SOURCE_REMOVE;
+        });
+    });
+    return Promise.race([readIconFile(path, size), timeout]).finally(() => {
+        if (timer) GLib.source_remove(timer);
+    });
+}
+async function readIconFile(path, size) {
+    const cancel = new Gio.Cancellable();
+    const deadline = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ICON_LOAD_TIMEOUT_MS, () => {
+        cancel.cancel();
+        return GLib.SOURCE_REMOVE;
+    });
+    let stream = null;
+    let rejected = null;
     try {
-        const size = Gio.File.new_for_path(path)
-            .query_info('standard::size', Gio.FileQueryInfoFlags.NONE, null)
-            .get_size();
-        if (size > MAX_ICON_FILE_BYTES) return false;
-        // Header only — no pixels are decoded for this.
-        const [format, w, h] = GdkPixbuf.Pixbuf.get_file_info(path);
-        return !!format && w > 0 && h > 0 && w <= MAX_ICON_FILE_DIM && h <= MAX_ICON_FILE_DIM;
-    } catch (e) {
-        return false;
+        stream = await Gio.File.new_for_path(path).read_async(GLib.PRIORITY_DEFAULT, cancel);
+        const info = stream.query_info('standard::type,standard::size', cancel);
+        if (info.get_file_type() !== Gio.FileType.REGULAR) throw new Error('not a regular file');
+        if (info.get_size() > MAX_ICON_FILE_BYTES) throw new Error('larger than an icon should be');
+        const loader = new GdkPixbuf.PixbufLoader();
+        loader.connect('size-prepared', (l, w, h) => {
+            if (w > MAX_ICON_FILE_DIM || h > MAX_ICON_FILE_DIM) {
+                rejected = `${w}x${h} is larger than an icon should be`;
+                l.set_size(1, 1); // decode as little as the loader allows before we stop
+                return;
+            }
+            const scale = Math.min(1, size / Math.max(w, h));
+            l.set_size(Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale)));
+        });
+        let total = 0;
+        for (;;) {
+            const bytes = await stream.read_bytes_async(65536, GLib.PRIORITY_DEFAULT, cancel);
+            if (bytes.get_size() === 0) break;
+            total += bytes.get_size();
+            // The size was checked above, but the file can still grow under us.
+            if (total > MAX_ICON_FILE_BYTES) { rejected = 'grew past the size cap while reading'; break; }
+            loader.write_bytes(bytes);
+            if (rejected) break;
+        }
+        try { loader.close(); } catch (e) { if (!rejected) throw e; }
+        if (rejected) throw new Error(rejected);
+        const pixbuf = loader.get_pixbuf();
+        if (!pixbuf) throw new Error('nothing decoded');
+        return pixbuf;
+    } finally {
+        if (!cancel.is_cancelled()) GLib.source_remove(deadline);
+        try { stream?.close(null); } catch (e) { /* closed */ }
     }
 }
 
@@ -164,12 +219,13 @@ function iconWidget(n) {
     }
     if (n.iconName) {
         if (n.iconName.startsWith('/')) {
-            try {
-                if (iconFileAcceptable(n.iconName)) {
-                    img.set_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_size(n.iconName, 32, 32));
-                    return img;
-                }
-            } catch (e) { /* fall through */ }
+            // The generic icon shows first; the file replaces it when it has been
+            // read and decoded, or never, if it turns out not to be an icon.
+            img.set_from_icon_name('dialog-information-symbolic');
+            loadIconFile(n.iconName, 32)
+                .then((pb) => img.set_from_pixbuf(pb))
+                .catch((e) => log(`the-notifications: ignoring image ${n.iconName}: ${e.message}`));
+            return img;
         } else {
             img.set_from_icon_name(n.iconName);
             return img;

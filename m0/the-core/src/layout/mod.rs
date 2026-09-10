@@ -811,6 +811,40 @@ pub fn set_covered(window: &Window, covered: bool) {
     });
 }
 
+/// Whether the client declared its window opaque where it matters: the opaque
+/// region (`wl_surface.set_opaque_region`) covers the centre and the four inner
+/// quarter points of the window's geometry. GTK excludes its rounded corners
+/// from the region, so the corners are deliberately not asked; a client that
+/// set no region at all, or a region that leaves the middle out, is translucent
+/// as far as covering anything behind it goes.
+pub fn window_is_opaque(window: &Window) -> bool {
+    let Some(toplevel) = window.toplevel() else {
+        return false;
+    };
+    let geo = window.geometry();
+    if geo.size.w <= 0 || geo.size.h <= 0 {
+        return false;
+    }
+    let probes = [
+        (geo.loc.x + geo.size.w / 2, geo.loc.y + geo.size.h / 2),
+        (geo.loc.x + geo.size.w / 4, geo.loc.y + geo.size.h / 4),
+        (geo.loc.x + geo.size.w * 3 / 4, geo.loc.y + geo.size.h / 4),
+        (geo.loc.x + geo.size.w / 4, geo.loc.y + geo.size.h * 3 / 4),
+        (geo.loc.x + geo.size.w * 3 / 4, geo.loc.y + geo.size.h * 3 / 4),
+    ];
+    smithay::wayland::compositor::with_states(toplevel.wl_surface(), |states| {
+        let mut attrs = states
+            .cached_state
+            .get::<smithay::wayland::compositor::SurfaceAttributes>();
+        match &attrs.current().opaque_region {
+            Some(region) => probes
+                .iter()
+                .all(|&(x, y)| region.contains(smithay::utils::Point::from((x, y)))),
+            None => false,
+        }
+    })
+}
+
 pub fn is_covered(window: &Window) -> bool {
     let Some(toplevel) = window.toplevel() else {
         return false;

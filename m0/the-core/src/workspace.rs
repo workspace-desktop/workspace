@@ -639,11 +639,15 @@ impl TheCore {
         // event. One grab at a time, so a pending entry is always this gutter's.
         // (A new drag starting inside the previous one's flush window applies the
         // old delta first rather than crediting it to the new gutter.)
-        if self
-            .gutter_pending
-            .as_ref()
-            .is_some_and(|(g, _, _)| g.node != gutter.node || g.boundary != gutter.boundary)
-        {
+        // A different gutter, or a REVERSAL: motion the other way is applied first,
+        // not summed. Summing would lose it at the layout's clamp — a -0.2 that the
+        // bound cut to -0.1, followed by +0.2, nets to zero and leaves the gutter
+        // pinned instead of moving it back (review).
+        if self.gutter_pending.as_ref().is_some_and(|(g, _, pending)| {
+            g.node != gutter.node
+                || g.boundary != gutter.boundary
+                || (*pending != 0.0 && pending.signum() != delta_fraction.signum())
+        }) {
             self.flush_gutter_resize();
         }
         match self.gutter_pending.as_mut() {

@@ -1254,18 +1254,28 @@ impl Layout for Tiled {
         // mapped below): mark them so the render loops stop sending them frame
         // callbacks — a hidden tab otherwise keeps rendering at full rate. Every
         // window on this screen is set explicitly, true or false, each arrange.
+        // ... but only under an active tab that is actually opaque. A translucent
+        // active window (a terminal at 90 %) shows the tabs behind it, and a member
+        // whose frame callbacks stop would freeze in that see-through (review).
+        // What the client declared opaque decides; no declaration means not opaque.
         let covered: HashSet<WinId> = self
             .tree
             .nodes
             .values()
             .filter_map(|node| match node {
-                Node::Stack { wins, active } => Some(
-                    wins.iter()
-                        .enumerate()
-                        .filter(|(i, _)| i != active)
-                        .map(|(_, w)| *w)
-                        .collect::<Vec<_>>(),
-                ),
+                Node::Stack { wins, active } => {
+                    let opaque = wins
+                        .get(*active)
+                        .and_then(|id| by_id.get(id))
+                        .is_some_and(crate::layout::window_is_opaque);
+                    opaque.then(|| {
+                        wins.iter()
+                            .enumerate()
+                            .filter(|(i, _)| i != active)
+                            .map(|(_, w)| *w)
+                            .collect::<Vec<_>>()
+                    })
+                }
                 _ => None,
             })
             .flatten()
