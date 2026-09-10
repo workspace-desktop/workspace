@@ -37,7 +37,7 @@ my-thing@you/
 Read and validated **before any of your code runs** (the security / forward-compat
 gate). Unknown or incompatible manifests are skipped with a log, never a crash.
 
-```json
+```jsonc
 {
   "uuid": "my-thing@you",
   "name": "My Thing",
@@ -48,6 +48,8 @@ gate). Unknown or incompatible manifests are skipped with a log, never a crash.
   "api-version": 1               // must match the bar's API version
 }
 ```
+
+The comments above explain the fields; omit them from the actual strict-JSON file.
 
 ### `extension.js`
 

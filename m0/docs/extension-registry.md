@@ -5,10 +5,10 @@ ZIP archives they list. A registry can be served as static files over HTTPS.
 This document describes the client format, not a deployed marketplace service.
 
 Registries are consulted in priority order. `$THESHELL_EXTENSION_INDEX` comes
-first when set, followed by configured `extensions.registries`. With no configured
-registries, the override replaces the default registry; otherwise the default is
-used when neither source is supplied. The first registry offering a UUID wins.
-See [CONFIG.md](../CONFIG.md) and `the-bar/extensions.js` for root/registry resolution.
+first when set, followed by configured `extensions.registries`. When the setting is absent, the override replaces the default registry; the
+default is used only if neither an override nor a configured list is supplied.
+An explicit empty list disables configured registries but still permits the override. The first registry offering a UUID wins.
+See [CONFIG.md](../CONFIG.md) and `the-settings/pages/extensions.js` (`registryUrls`) for registry resolution.
 
 ## index.json
 

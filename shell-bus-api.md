@@ -1,7 +1,7 @@
 # Implemented Shell Bus API
 
 This reference describes `m0/the-core/src/bus.rs`. The compositor owns the session-bus
-name **`org.theshell.Core`** and exports all five interfaces below. The
+name **`org.theshell.Core`** and exports all six interfaces below. The
 [original design](docs/archive/shell-bus-api.md) is historical: Registry1,
 Keybindings1, capability negotiation, and a separately owned overview service are
 not implemented.
@@ -13,6 +13,7 @@ not implemented.
 | `/org/theshell/Overview` | `org.theshell.Overview1` |
 | `/org/theshell/Windows` | `org.theshell.Windows1` |
 | `/org/theshell/Outputs` | `org.theshell.Outputs1` |
+| `/org/theshell/Diagnostics` | `org.theshell.Diagnostics1` |
 
 ## Authorization and update semantics
 
@@ -131,6 +132,18 @@ With `confirm:true`, the compositor reverts after 30 seconds unless Confirm arri
 without it, a successful change is persisted immediately. The Settings UI uses a
 shorter confirmation countdown. Applying output changes is unsupported on winit.
 See [display configuration](m0/CONFIG.md) for persistence and validation details.
+
+## Diagnostics1
+
+| Member | Signature | Behavior |
+| --- | --- | --- |
+| `GetStats` | `() → s` | Read-only JSON rendering statistics from the last published snapshot |
+| `SetHud` | `(b enabled) → ()` | Authorized; toggle the compositor's performance HUD |
+
+Stats include `backend`, `fps`, `frame_ms_avg`, `frame_ms_max`, `frames_total`,
+`damage_skips`, and `window_frames`. The render paths refresh the snapshot at
+most every 250 ms while painting. It can remain unchanged while the screen is idle;
+an unchanged snapshot alone does not prove the compositor has stalled.
 
 ## Read-only inspection
 
