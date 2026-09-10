@@ -43,6 +43,12 @@ if name == 'systemctl':
     with (root / 'calls').open('a') as f: f.write('systemctl ' + ' '.join(args) + '\n')
     sys.exit(1 if 'is-active' in args else 0)
 if name == 'cargo':
+    if os.environ.get('CHECK_BUILD_LOCK') == '1':
+        import fcntl
+        with (pathlib.Path.home() / '.local/lib/workspace/.install.lock').open('a') as lock:
+            try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError: pass
+            else: sys.exit('build began without the installation lock')
     crate = pathlib.Path.cwd().name
     with (root / 'calls').open('a') as f: f.write(crate + ' cargo ' + ' '.join(args) + '\n')
     if os.environ.get('FAIL_CRATE') == crate: sys.exit(1)
@@ -160,6 +166,35 @@ class InstallUpdateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         pending = self.home / '.local/share/workspace/pending-root-step.sh'
         self.assertIn('/usr/local/bin/workspace-systemd-session', pending.read_text())
+
+    def test_supervisor_selects_the_release_binary_after_building(self):
+        script = self.tree / 'm0/dev-supervisor.sh'
+        # Exercise the real preparation section, stopping before display setup or
+        # process launch. $0 remains the real script path for its HERE resolution.
+        parts = script.read_text().split('# Capture the HOST display', 1)
+        self.assertEqual(len(parts), 2)
+        program = parts[0] + '\nprintf "%s\\n" "$CORE_BIN"\n'
+        for target, stale_debug in [('target', False), ('relative-target', True)]:
+            with self.subTest(target=target):
+                self.env['CARGO_TARGET_DIR'] = target
+                self.env.pop('THESHELL_CORE_BIN', None)
+                if stale_debug:
+                    binary = self.tree / 'm0/the-core' / target / 'debug/the-core'
+                    binary.parent.mkdir(parents=True)
+                    binary.write_text('#!/bin/sh\nexit 1\n')
+                    binary.chmod(0o755)
+                result = subprocess.run(['bash', '-c', program, str(script)], env=self.env,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                expected = self.tree / 'm0/the-core' / target / 'release/the-core'
+                self.assertEqual(result.stdout.strip().splitlines()[-1], str(expected))
+                self.assertTrue(expected.exists())
+
+    def test_standalone_installer_holds_lock_during_builds(self):
+        self.env['CHECK_BUILD_LOCK'] = '1'
+        self.run_script('install-systemd-session.sh')
+        self.assertIn('the-core cargo build', self.calls())
+        self.assertIn('the-resolver cargo build', self.calls())
 
     def test_wrong_mode_is_repaired(self):
         self.run_script('install-systemd-session.sh')

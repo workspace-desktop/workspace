@@ -219,6 +219,6 @@ else
 fi
 if [ -s "$DATA_DIR/pending-root-step.sh" ]; then
     echo
-    echo "    ROOT STEP PENDING (no terminal for sudo). Run:"
+    echo "    ROOT STEP PENDING (sudo unavailable). Run:"
     echo "        bash $DATA_DIR/pending-root-step.sh"
 fi

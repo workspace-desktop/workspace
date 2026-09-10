@@ -14,6 +14,22 @@ DATA_DIR="$HOME/.local/share/workspace"
 DO_BUILD=1
 [ "${1:-}" = "--no-build" ] && DO_BUILD=0
 
+# ONE installer at a time. Two runs share $PREFIX, and with fixed staging names they
+# also share their scratch and backup trees: the second run's `rm -rf` deletes the tree
+# the first is about to publish, and $PREFIX/the-bar can end up absent entirely — at
+# which point workspace-bar.service restarts with no ExecStart script to run. The lock
+# is released when this shell exits, however it exits.
+mkdir -p "$PREFIX"
+# workspace-update holds this same lock across its change detection + this install,
+# and says so; taking it again here (a new open file description) would deadlock.
+if [ "${WORKSPACE_INSTALL_LOCK_HELD:-}" != 1 ] && command -v flock >/dev/null 2>&1; then
+    exec 9>"$PREFIX/.install.lock"
+    if ! flock -w 120 9; then
+        echo "another install is running (waited 120s); giving up" >&2
+        exit 1
+    fi
+fi
+
 if [ "$DO_BUILD" = 1 ]; then
     echo "==> Building the-core (release)"
     ( cd "$HERE/the-core" && cargo build --release --locked )
@@ -31,22 +47,6 @@ case "$RESOLVER_TARGET" in /*) ;; *) RESOLVER_TARGET="$HERE/the-resolver/$RESOLV
 if [ "$DO_BUILD" = 1 ]; then
     echo "==> Building the-resolver (release)"
     ( cd "$HERE/the-resolver" && cargo build --release --locked )
-fi
-
-# ONE installer at a time. Two runs share $PREFIX, and with fixed staging names they
-# also share their scratch and backup trees: the second run's `rm -rf` deletes the tree
-# the first is about to publish, and $PREFIX/the-bar can end up absent entirely — at
-# which point workspace-bar.service restarts with no ExecStart script to run. The lock
-# is released when this shell exits, however it exits.
-mkdir -p "$PREFIX"
-# workspace-update holds this same lock across its change detection + this install,
-# and says so; taking it again here (a new open file description) would deadlock.
-if [ "${WORKSPACE_INSTALL_LOCK_HELD:-}" != 1 ] && command -v flock >/dev/null 2>&1; then
-    exec 9>"$PREFIX/.install.lock"
-    if ! flock -w 120 9; then
-        echo "another install is running (waited 120s); giving up" >&2
-        exit 1
-    fi
 fi
 
 echo "==> Installing shell payload to $PREFIX"
@@ -211,12 +211,12 @@ elif command -v sudo >/dev/null 2>&1 \
 else
     {
         echo '#!/usr/bin/env bash'
-        echo '# Root-owned files the last Workspace install could not update (no terminal'
-        echo '# for sudo). Run: bash '"$PENDING"
+        echo '# Root-owned files the last Workspace install could not update with sudo.'
+        echo '# Run: bash '"$PENDING"
         echo 'set -e'
         printf '%s\n' "${root_cmds[@]}"
     } > "$PENDING"
-    echo "    NO TERMINAL FOR SUDO; the commands are in $PENDING — run it when you can:"
+    echo "    SUDO UNAVAILABLE; the commands are in $PENDING — run it when you can:"
     printf '        %s\n' "${root_cmds[@]}"
 fi
 
