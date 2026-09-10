@@ -2,6 +2,8 @@
 name = "the-resolver"
 version = "0.0.0"
 edition = "2021"
+license = "GPL-3.0-only"
+repository = "https://github.com/SilasVogt/Workspace"
 # Matches the-core, so one toolchain builds the whole shell.
 rust-version = "1.88"
 publish = false

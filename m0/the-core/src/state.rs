@@ -184,6 +184,7 @@ pub struct TheCore {
             dyn Fn(
                 &mut TheCore,
                 Option<Rectangle<i32, Logical>>,
+                bool, // overlay the cursor (screencopy's `overlay_cursor`)
             ) -> Option<(Vec<u8>, smithay::utils::Size<i32, smithay::utils::Buffer>)>,
         >,
     >,
@@ -269,14 +270,68 @@ pub struct TheCore {
     /// hook (see `CompositorHandler::new_surface`) consults this set and legalizes
     /// the reset state instead of letting the client die.
     pub dead_layer_surfaces: std::collections::HashSet<crate::handlers::SurfaceId>,
+    /// True when the backend sets the OUTPUT transform to `Flipped180` as its own
+    /// scanout arrangement (winit renders into a window whose rows are already
+    /// GL-oriented) rather than as a rotation the user asked for. Captures must
+    /// not treat it as one: see [`TheCore::visible_transform`].
+    pub nested_output_flip: bool,
+    /// A window `reconcile_window_outputs` must leave alone, with its committed size
+    /// at the time: the one `hand_window_to_output` just moved to another screen (a
+    /// tile drop, an overview drop), whose COMMITTED size is still the old one (a
+    /// drag-restored maximised window is waiting on the client to shed it), so its
+    /// centre may lie on the screen it came from — reconcile would read that stale
+    /// centre and undo the hand-over. Ends when a commit changes that size (the
+    /// client caught up; its centre is the truth again), or when a new drag or
+    /// hand-over of the window supersedes it — not after one arrange: a second
+    /// arrange in the window (a work-area change, an output update) bounced it just
+    /// the same (review).
+    pub reconcile_exempt: Option<(crate::layout::WinId, smithay::utils::Size<i32, Logical>)>,
+    /// The logout app teardown's completion flag (see `start_shutdown_fade`): the
+    /// thread stopping `app.slice` sets it, and `finish_shutdown` holds the exit on
+    /// it. `None` until a quit begins.
+    pub apps_teardown: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Exactly one logout retry timer at a time (see `finish_shutdown`).
+    pub shutdown_retry_armed: bool,
+    /// Screencopy requests parked for the next drain tick (see
+    /// `TheCore::screencopy_enqueue` for why they are not served inline).
+    pub screencopy_pending: Vec<(
+        smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
+        smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+        crate::screencopy::FrameState,
+        bool, // copy_with_damage: a damage event is owed before ready
+    )>,
+    /// One screencopy drain timer at a time.
+    pub screencopy_drain_armed: bool,
     /// The keyboard-interactive layer surface we currently treat as the keyboard-focus
     /// owner (e.g. the launcher), if any. Tracked so focus is only (re)assigned when
     /// the *owning layer* changes, never re-grabbed out from under a focus the user
     /// moved elsewhere. See [`TheCore::refresh_layer_keyboard_focus`].
     pub focused_layer: Option<WlSurface>,
+    /// The screen of the user's LAST interaction: a pointer motion or press stamps
+    /// the screen under the cursor, a key press the screen of whatever holds the
+    /// keyboard. A BRAND-NEW window opens here (`new_window_layout_target`).
+    ///
+    /// Neither simpler rule survived contact with a real desk. The pointer alone
+    /// routed keyboard launches to whatever monitor the cursor was RESTING on
+    /// ("typed in the overview on the primary, the app opened tiled into the side
+    /// monitor's portrait area"). The focused window's screen alone routed every
+    /// launch to wherever an editor held the keyboard — clicking the launcher on
+    /// the main screen still opened on the side monitor, because the launcher had
+    /// closed and focus had returned to the editor by the time the app mapped
+    /// ("new windows now all open on the left screen"). The last thing the user
+    /// actually touched is the screen they mean.
+    pub attention_output: Option<String>,
     /// Keyboard focus to restore (the window that had it) once the last interactive
     /// layer surface goes away. See [`TheCore::refresh_layer_keyboard_focus`].
     pub focus_before_layer: Option<WlSurface>,
+    /// The ON-DEMAND layer surface holding the keyboard non-modally, if any: a bar
+    /// set to `keyboard: on-demand`, the wallpaper's edit HUD. It got the keyboard
+    /// by being clicked, and a window click takes it back. Never a modal owner —
+    /// only [`Self::focused_layer`] is. See [`TheCore::focus_on_demand_layer`].
+    pub on_demand_layer: Option<WlSurface>,
+    /// Keyboard focus to restore when the on-demand layer goes away, unless the
+    /// user moved focus elsewhere meanwhile.
+    pub focus_before_on_demand: Option<WlSurface>,
     /// Handle used to arm the one-shot redraw [`Timer`] from `commit()` (and the
     /// other damage sources) without re-entering the winit event source.
     pub loop_handle: LoopHandle<'static, CalloopData>,
@@ -299,6 +354,20 @@ pub struct TheCore {
     /// Where a macOS-style fullscreened window returns to: window id → the
     /// ORIGIN workspace's stable id (indexes shift; identities don't).
     pub fullscreen_origins: std::collections::HashMap<crate::layout::WinId, u64>,
+    /// Windows the user minimised (see [`crate::layout::Minimized`]). The taskbar
+    /// lists them from the Windows1 snapshot with state `minimized`; `Activate`
+    /// or `SetState(id, "minimized", false)` puts one back.
+    pub minimized: Vec<crate::layout::Minimized>,
+    /// Sysnames of the libinput devices that are touchpads, so a scroll or button
+    /// event is charged to the right class's settings (mouse vs touchpad).
+    pub touchpad_ids: std::collections::HashSet<String>,
+    /// Extra-button presses an action consumed; the matching release is swallowed
+    /// too so no client ever sees a bare mouse-up.
+    pub swallowed_buttons: std::collections::HashSet<(String, u32)>,
+    /// Fractional v120 scroll left over after scaling, per (device, axis): the
+    /// wire carries whole units, and dropping the fraction on every event would
+    /// under-scroll a high-resolution wheel forever (review).
+    pub scroll_v120_carry: std::collections::HashMap<(String, u8), f64>,
     /// Re-entrancy guard for [`TheCore::ensure_workspace_invariant`].
     pub workspace_invariant_running: bool,
     /// The fixed set of workspaces. Each owns its placement [`Layout`] and, while
@@ -348,6 +417,11 @@ pub struct TheCore {
     /// confirm on `self.modal` alone races two back-to-back spawns — gate on the PROCESS,
     /// which is alive for the whole in-flight+visible window.
     pub prompt_child: Option<std::process::Child>,
+    /// Prompts killed by a cancel or the deadline, waiting to be reaped off the
+    /// dispatch path (see `kill_prompt_reap_later`). Out of `prompt_child` at
+    /// once, so a confirm arriving within the reap window is not refused as
+    /// "already active", nor reaped with a blocking wait.
+    pub dying_prompts: Vec<std::process::Child>,
 
     /// The resident the-portal process (consent portal / polkit-agent host), spawned once at
     /// startup with a `Channel::Portal` control fd. Killed on Drop.
@@ -370,6 +444,10 @@ pub struct TheCore {
     /// Session-exit fade: set (to the start instant, as start_time elapsed) by
     /// `Core1.Quit`; the scene fades to black over ~320ms, THEN the loop stops.
     pub shutdown_fade_started: Option<std::time::Duration>,
+    /// A monitor was plugged in or unplugged: every screen's frame shrinks around
+    /// its centre, holds while the bars re-home, and grows back. `Some(t)` is when
+    /// it started (relative to `start_time`); see [`Self::hotplug_pulse_scale`].
+    pub hotplug_pulse_started: Option<std::time::Duration>,
     /// The full-desktop black rect the fade renders (resized to the outputs bbox).
     pub shutdown_fade_buffer: SolidColorBuffer,
     /// Virtual-GPU damage forcer: a fully TRANSPARENT full-screen solid whose
@@ -741,13 +819,26 @@ impl TheCore {
             pending_vt_release: std::collections::HashMap::new(),
             ws_slide: None,
             dead_layer_surfaces: std::collections::HashSet::new(),
+            nested_output_flip: false,
+            reconcile_exempt: None,
+            apps_teardown: None,
+            shutdown_retry_armed: false,
+            screencopy_pending: Vec::new(),
+            screencopy_drain_armed: false,
             focused_layer: None,
+            attention_output: None,
             focus_before_layer: None,
+            on_demand_layer: None,
+            focus_before_on_demand: None,
             loop_handle,
             winit_redraw: None,
             active_workspace: 0,
             workspace_policy,
             fullscreen_origins: std::collections::HashMap::new(),
+            minimized: Vec::new(),
+            touchpad_ids: std::collections::HashSet::new(),
+            swallowed_buttons: std::collections::HashSet::new(),
+            scroll_v120_carry: std::collections::HashMap::new(),
             workspace_invariant_running: false,
             workspaces,
             win_ids: WinIdAllocator::default(),
@@ -760,12 +851,14 @@ impl TheCore {
             pending_confirm: None,
             modal_ns: None,
             prompt_child: None,
+            dying_prompts: Vec::new(),
             modal_claimed: false,
             portal_child: None,
             portal_guard: RespawnGuard::default(),
             displays: crate::displays::DisplayState::new(),
             display_revert_timer: None,
             shutdown_fade_started: None,
+            hotplug_pulse_started: None,
             shutdown_fade_buffer: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 1.0]),
             damage_all_buffer: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 0.0]),
             boot_splash_dismissed: None,
@@ -908,6 +1001,9 @@ impl TheCore {
                         }
                         DbusCmd::FocusWindow(id) => data.state.focus_window_by_id(id),
                         DbusCmd::CloseWindow(id) => data.state.close_window_by_id(id),
+                        DbusCmd::SetWindowState { id, state, value } => {
+                            data.state.set_window_state_by_id(id, &state, value)
+                        }
                         DbusCmd::MoveWindow { id, ws } => {
                             data.state.move_window_by_id(id, ws as usize)
                         }
@@ -1482,29 +1578,12 @@ impl TheCore {
         if let Some((reply, _)) = self.pending_confirm.take() {
             let _ = reply.try_send("cancel".to_string());
         }
-        // Kill but DO NOT wait() here — Child::wait() on the compositor dispatch
-        // thread can block if the child isn't immediately waitable, freezing
-        // input/render. Leave it in `prompt_child`; the reap timer below drains
-        // it non-blockingly (a SIGKILLed child is waitable almost at once).
-        if let Some(child) = self.prompt_child.as_mut() {
-            let _ = child.kill();
-        }
+        // Kill but DO NOT wait() here (see `kill_prompt_reap_later`).
+        self.kill_prompt_reap_later();
         self.clear_modal_state();
         self.modal = None;
         self.modal_claimed = false;
         self.queue_redraw();
-        // Reap the killed child off the dispatch path.
-        let reap = Timer::from_duration(Duration::from_millis(100));
-        if self
-            .loop_handle
-            .insert_source(reap, |_, _, data| {
-                data.state.reap_launchers();
-                TimeoutAction::Drop
-            })
-            .is_err()
-        {
-            tracing::warn!("could not arm prompt-reap timer; relying on the next reap pass");
-        }
     }
 
     /// Route the-prompt's reported decision (`RESULT <choice> <ns>`) to the awaiting caller.
@@ -1798,7 +1877,99 @@ impl TheCore {
             .map(|o| o.name())
     }
 
+    /// Record where the user's attention is (see `attention_output`): the output
+    /// under `pos`, when there is one. A position in the dead zone between
+    /// monitors stamps nothing rather than guessing.
+    pub fn note_attention_at(&mut self, pos: Point<f64, Logical>) {
+        let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
+        let name = self
+            .space
+            .outputs()
+            .find(|o| {
+                !self.displays.mirrors.contains_key(&o.name())
+                    && self.space.output_geometry(o).is_some_and(|g| g.contains(p))
+            })
+            .map(|o| o.name());
+        if name.is_some() {
+            self.attention_output = name;
+        }
+    }
+
+    /// The keyboard half of [`Self::note_attention_at`]: the screen of whatever
+    /// holds the keyboard — a window's screen, or the output whose layer map holds
+    /// the focused layer surface (the launcher, a panel).
+    pub fn note_attention_keyboard(&mut self) {
+        let Some(focus) = self.seat.get_keyboard().and_then(|k| k.current_focus()) else {
+            return;
+        };
+        if let Some(window) = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| *t.wl_surface() == focus))
+            .cloned()
+        {
+            if let Some(name) = self.output_under_window(&window) {
+                self.attention_output = Some(name);
+            }
+            return;
+        }
+        let mut owner = None;
+        for output in self.space.outputs() {
+            let map = smithay::desktop::layer_map_for_output(output);
+            if map.layers().any(|l| *l.wl_surface() == focus) {
+                owner = Some(output.name());
+                break;
+            }
+        }
+        if owner.is_some() {
+            self.attention_output = owner;
+        }
+    }
+
+    /// The screen a window fullscreens or maximises ONTO: the one under its centre
+    /// (`output_name_for_window` — the ownership rule the layouts use, not "any
+    /// screen its bbox overlaps": a client-side shadow reaching onto the next monitor
+    /// sent a video fullscreen there), else the first live output. `None` only with
+    /// no output at all. Resolve it ONCE, before a `fullscreen_to_new_workspace`
+    /// move: the move remaps the window at the home's origin while it still has its
+    /// old size, and a window wider than twice a portrait side screen then has its
+    /// centre on the neighbouring primary — re-asking afterwards sized the
+    /// fullscreen for the wrong monitor (review).
+    pub fn home_output_for(&self, window: &Window) -> Option<Output> {
+        let name = self.output_name_for_window(window);
+        self.space
+            .outputs()
+            .find(|o| o.name() == name)
+            .or_else(|| self.space.outputs().next())
+            .cloned()
+    }
+
+    /// The stash entry (window + parked location) holding `surface`, if any.
+    pub fn stashed_entry(
+        &self,
+        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    ) -> Option<(Window, Point<i32, Logical>)> {
+        self.workspaces.iter().find_map(|ws| {
+            ws.stashed
+                .iter()
+                .find(|(w, _)| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+                .cloned()
+        })
+    }
+
     /// The output under `pos` (global logical), else the layout output.
+    /// The rotation the user sees on `output` — its transform, except under the
+    /// nested backend, whose `Flipped180` is a scanout arrangement, not a rotation
+    /// (see `nested_output_flip`). What the capture paths map regions and choose
+    /// their render transform by.
+    pub fn visible_transform(&self, output: &Output) -> smithay::utils::Transform {
+        if self.nested_output_flip {
+            smithay::utils::Transform::Normal
+        } else {
+            output.current_transform()
+        }
+    }
+
     pub fn output_name_at(&self, pos: Point<f64, Logical>) -> String {
         let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
         self.space
@@ -1830,15 +2001,94 @@ impl TheCore {
         // seen would keep a layout (and its per-window state) alive for the session.
         let live: std::collections::HashSet<String> =
             self.space.outputs().map(|o| o.name()).collect();
-        for ws in &mut self.workspaces {
-            ws.retain_outputs(&live);
+        // A window the dead screen's layout still tracks has already been moved onto
+        // a surviving screen (udev rehomes by geometry before the output goes). Hand
+        // it to THAT screen's layout while the old tree still knows it was tiled or
+        // floating: pruning first would leave it tracked by nothing, and a window no
+        // layout owns is exactly what ends up the wrong size in the wrong corner.
+        let idx = self.active_workspace;
+        let orphans: Vec<(Window, String)> = self
+            .space
+            .elements()
+            .filter_map(|w| {
+                let id = crate::layout::window_state(w).map(|s| s.id)?;
+                let tracked_by_dead = self.workspaces[idx]
+                    .layouts
+                    .iter()
+                    .any(|(name, l)| !live.contains(name) && l.tracks(id));
+                if !tracked_by_dead {
+                    return None;
+                }
+                Some((w.clone(), self.output_under_window(w)?))
+            })
+            .collect();
+        for (window, output) in orphans {
+            self.hand_window_to_output(&window, &output);
         }
+        // Prune the ACTIVE workspace only. An inactive workspace's windows are
+        // stashed, not mapped, so they cannot be handed over here; its dead layout
+        // stays until that workspace is activated, when the step above finds the
+        // windows still tracked by a layout no live output owns and adopts them
+        // (review). Bounded: a workspace is pruned the first time it is arranged.
+        self.workspaces[idx].retain_outputs(&live);
         // Before laying anything out: make sure each window belongs to the screen it
         // is on. Arranging first would just re-confirm a stray window's old tile.
         self.reconcile_window_outputs();
+        self.reclaim_side_screen_stashes();
         for output in self.layout_outputs() {
             let name = output.name();
             self.with_layout_on(&name, |layout, space, area| layout.arrange(space, area));
+        }
+        // The tiled states follow OWNERSHIP, decided here where every layout is
+        // visible: a window no tiled tree tracks is a float — on a floating screen
+        // (whose layout tracks nothing), a tile unstashed or rebuilt into one, the
+        // maximise home — and sheds them; a window a tiled tree tracks keeps them,
+        // even while its committed centre still lies on the screen it came from (a
+        // hand-over in flight, `reconcile_exempt`), which a geometry sweep on that
+        // screen got wrong (review). The shed is a no-op configure once clear; the
+        // placement mark is repaired below, with one exception.
+        let idx = self.active_workspace;
+        let floats: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|w| {
+                let Some(id) = crate::layout::window_state(w).map(|s| s.id) else {
+                    return false;
+                };
+                !self.workspaces[idx]
+                    .layouts
+                    .values()
+                    .any(|l| l.tracks(id) && !l.floats(id))
+            })
+            .cloned()
+            .collect();
+        let mut marks_changed = false;
+        for window in &floats {
+            crate::layout::shed_tiled_states(window);
+            // The placement mark follows, for ORDINARY floats: a workspace switched to
+            // Floating must report its windows as floats and rebuild them as such
+            // later (review). Not for a tile parked in its maximise/fullscreen home —
+            // a floating layout — whose origin mark is what brings it back as the tile
+            // it was: stamping Floating there sent a Console back as a float nobody
+            // could tile (report). `fullscreen_origins` knows exactly which those are.
+            let Some(st) = crate::layout::window_state(window) else {
+                continue;
+            };
+            let parked = self.fullscreen_origins.contains_key(&st.id);
+            if !parked && !matches!(st.placement, crate::layout::Placement::Floating) {
+                crate::layout::set_placement(window, crate::layout::Placement::Floating);
+                marks_changed = true;
+            }
+        }
+        if marks_changed {
+            // Windows1 reports the mark: a layout switched to Floating must say so —
+            // but not from inside this arrange, which can run mid-activation before
+            // the keyboard focus has moved (the snapshot would name a hidden window as
+            // focused, then correct itself — review). An idle runs once the operation
+            // on the stack has finished; diff-guarded, silent when unchanged.
+            let _ = self.loop_handle.insert_idle(|data| {
+                data.state.refresh_windows_snapshot();
+            });
         }
     }
 
@@ -1960,7 +2210,89 @@ impl TheCore {
         self.with_layout_on(output_name, |layout, space, area| {
             layout.adopt(space, area, w, was_floating)
         });
+        // The hand-over decides where the window lives until the client has committed
+        // its new size; reconcile must not re-file it by the stale centre meanwhile.
+        // Set HERE so every hand-over + arrange_all path is covered — a tile drop, an
+        // overview drop across screens — not just the one that was reported (review).
+        self.reconcile_exempt = Some((id, window.geometry().size));
         true
+    }
+
+    /// `layout.workspacesOnlyOnPrimary`: a screen other than the primary shows one
+    /// set of windows, always — so a window stashed on an INACTIVE workspace while it
+    /// sat on such a screen (stashed under the old rule, before the option was
+    /// switched on) has nowhere to come back from: that screen never activates a
+    /// workspace again, and the window is simply gone (report: "the window is just
+    /// gone and hidden"). Bring every such window back onto its screen, into the
+    /// active layout there. Cheap when there is nothing to do; idempotent.
+    fn reclaim_side_screen_stashes(&mut self) {
+        if !layout_config().workspaces_only_on_primary {
+            return;
+        }
+        let primary = self.layout_output_name();
+        let active = self.active_workspace;
+        let mut back: Vec<(Window, Point<i32, Logical>)> = Vec::new();
+        for i in 0..self.workspaces.len() {
+            if i == active {
+                continue;
+            }
+            let mut keep = Vec::new();
+            for (w, loc) in std::mem::take(&mut self.workspaces[i].stashed) {
+                if w.alive() && !self.stash_belongs_to(&w, loc, &primary) {
+                    back.push((w, loc));
+                } else {
+                    keep.push((w, loc));
+                }
+            }
+            self.workspaces[i].stashed = keep;
+        }
+        if back.is_empty() {
+            return;
+        }
+        // The top of the stack before any reclaim: `map_element` restacks each
+        // reclaimed window to the top, and activate_workspace's focus pass takes the
+        // topmost — a reclaimed side-screen window would take the keyboard from the
+        // window the user is typing in (review).
+        let top = self.space.elements().last().cloned();
+        for (w, loc) in back {
+            let id = crate::layout::window_state(&w).map(|s| s.id);
+            // What it was doing where it came from — read BEFORE any layout forgets
+            // it: the inactive workspace's side layout is the only one that knows,
+            // and a floating window adopted as tiled would join the tree.
+            let was_floating = id.is_some_and(|id| {
+                self.workspaces
+                    .iter()
+                    .any(|ws| ws.layouts.values().any(|l| l.tracks(id) && l.floats(id)))
+            });
+            // Whatever an inactive workspace's side layout remembered about it is
+            // stale by construction (side layouts travel with the active workspace
+            // and replace what the target held): forget it everywhere first.
+            for ws in &mut self.workspaces {
+                for layout in ws.layouts.values_mut() {
+                    layout.forget(&w);
+                }
+            }
+            self.space.map_element(w.clone(), loc, false);
+            let name = self.output_name_for_window(&w);
+            let adopted = w.clone();
+            self.with_layout_on(&name, |layout, space, area| {
+                layout.adopt(space, area, adopted, was_floating)
+            });
+            tracing::info!(
+                output = %name,
+                "workspaces-only-on-primary: reclaimed a window stashed on a side screen"
+            );
+        }
+        if let Some(top) = top {
+            self.space.raise_element(&top, false);
+        }
+        // `Tiled::map_new` maps with activate=true, and smithay's insert_elem then
+        // pending-clears Activated on every OTHER mapped window — the focused one
+        // would draw unfocused at its next configure. Re-assert the seat's focus
+        // (an unchanged state sends no configure).
+        let focus = self.seat.get_keyboard().and_then(|k| k.current_focus());
+        self.set_window_activation(focus.as_ref());
+        self.queue_redraw();
     }
 
     /// Put every window in the layout of the screen it is actually ON.
@@ -1983,6 +2315,9 @@ impl TheCore {
             .elements()
             .filter_map(|w| {
                 let id = crate::layout::window_state(w).map(|s| s.id)?;
+                if self.reconcile_exempt.is_some_and(|(x, _)| x == id) {
+                    return None; // the drop decided; its committed size is not yet the truth
+                }
                 // A window whose centre is over NO output is mid-move, off to the side,
                 // or on a screen that just went away. `output_name_for_window` answers
                 // "the primary" for those, and acting on that answer would drag windows
@@ -2058,16 +2393,21 @@ impl TheCore {
 
     /// The layout target for a BRAND-NEW window.
     ///
-    /// The focused window's screen wins; the pointer is the fallback. Routing purely by
-    /// pointer meant a keyboard-only launch — typing in the overview, a keybinding, a
-    /// D-Bus activation — put the window on whatever monitor the cursor happened to be
-    /// resting on, which on a desk with differently shaped screens also decides how it
-    /// is tiled. Observed: an app launched by typing on the primary opened tiled into
-    /// the side monitor's portrait area.
+    /// The screen of the user's LAST interaction wins (`attention_output` — see the
+    /// field for why neither the pointer alone nor the focused window's screen alone
+    /// was right); the focused window's screen and then the pointer are the fallbacks
+    /// for a session nothing has touched yet.
     ///
     /// Only NEW windows use this. An existing window being re-homed goes through
     /// [`Self::layout_target_at`], which keeps the location it already has.
     pub fn new_window_layout_target(&self) -> (String, LayoutArea) {
+        if let Some(name) = self.attention_output.clone() {
+            if self.space.outputs().any(|o| o.name() == name)
+                && !self.displays.mirrors.contains_key(&name)
+            {
+                return self.layout_target_named(name);
+            }
+        }
         if let Some(focused) = self
             .seat
             .get_keyboard()
@@ -2178,6 +2518,9 @@ impl TheCore {
     /// accumulates and the Core never blocks. The vec is bounded by the number of
     /// launchers running at once (normally one).
     pub fn spawn_launcher(&mut self, hidden: bool) {
+        if self.shutdown_fade_started.is_some() {
+            return; // logging out: no launch surface spawns or respawns (review)
+        }
         self.reap_launchers(); // clear any finished prior launcher first
         if !self.launcher_children.is_empty() {
             // A launcher is already running (pre-warmed or open) — don't stack a
@@ -2235,6 +2578,9 @@ impl TheCore {
     /// missing/non-executable script logs and does nothing. Guarded against stacking a
     /// second copy.
     pub fn spawn_grid(&mut self, hidden: bool) {
+        if self.shutdown_fade_started.is_some() {
+            return; // logging out: no launch surface spawns or respawns (review)
+        }
         self.reap_launchers(); // drop a finished prior grid first
         if !self.grid_children.is_empty() {
             return; // already running (pre-warmed or open)
@@ -2302,6 +2648,11 @@ impl TheCore {
     /// non-zero exit. Drives both the post-spawn timer and the next-spawn backstop
     /// in [`Self::spawn_launcher`]; keeps `launcher_children` (and zombies) bounded.
     pub fn reap_launchers(&mut self) {
+        // Prompts killed by a cancel or the deadline: reap the ones that are waitable,
+        // keep trying the rest on later passes. Their modal state was cleared when
+        // they were killed.
+        self.dying_prompts
+            .retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_))));
         // The-prompt: reap it when it exits, and drop any modal role it never claimed so a
         // prompt that died before mapping its surface can't wedge every future confirm.
         if let Some(child) = self.prompt_child.as_mut() {
@@ -2630,14 +2981,44 @@ impl TheCore {
         if let Some((reply, _)) = self.pending_confirm.take() {
             let _ = reply.try_send("cancel".to_string());
         }
-        if let Some(mut child) = self.prompt_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        // Kill, never wait: this runs on the compositor thread (polkit's
+        // CancelAuthentication reaches it through the portal's control fd), and
+        // a `Child::wait()` here stalls input and frames on a child that is not
+        // immediately waitable. The reap timer drains it off the dispatch path.
+        self.kill_prompt_reap_later();
         self.clear_modal_state();
     }
 
+    /// Kill the-prompt and arm the reap timer — never `wait()` on this thread.
+    /// `Child::wait()` on the compositor dispatch thread blocks if the child is
+    /// not immediately waitable, freezing input and render. The child moves to
+    /// `dying_prompts` — out of the active slot, so the next confirm is neither
+    /// refused as "already active" nor made to reap it synchronously — and
+    /// [`Self::reap_launchers`] drains it 100 ms later (a SIGKILLed child is
+    /// waitable almost at once). Shared by the deadline path and
+    /// [`Self::cancel_prompt`].
+    fn kill_prompt_reap_later(&mut self) {
+        if let Some(mut child) = self.prompt_child.take() {
+            let _ = child.kill();
+            self.dying_prompts.push(child);
+        }
+        let reap = Timer::from_duration(Duration::from_millis(100));
+        if self
+            .loop_handle
+            .insert_source(reap, |_, _, data| {
+                data.state.reap_launchers();
+                TimeoutAction::Drop
+            })
+            .is_err()
+        {
+            tracing::warn!("could not arm prompt-reap timer; relying on the next reap pass");
+        }
+    }
+
     pub fn spawn_shot_ui(&mut self) {
+        if self.shutdown_fade_started.is_some() {
+            return; // logging out: no launch surface spawns or respawns (review)
+        }
         // Coalesce triggers: every spawn fork+execs ON the compositor thread (a peer
         // looping OpenScreenshotUI froze frames and piled up processes between reaps).
         // the-shot is a unique GApplication — a trigger within the window adds nothing
@@ -2804,10 +3185,118 @@ impl TheCore {
     /// timer also stops it ~2× later, so a session with no repainting output
     /// still exits.
     pub fn start_shutdown_fade(&mut self) {
+        // A pulse mid-flight would scale the black fade too and leave the clear
+        // colour showing around it on the last frame (review).
+        self.hotplug_pulse_started = None;
         if self.shutdown_fade_started.is_some() {
             return;
         }
         self.shutdown_fade_started = Some(self.start_time.elapsed());
+        // The apps go FIRST, while the display they are connected to still exists:
+        // `systemctl --user stop app.slice` SIGTERMs every client (and the shell's
+        // own components) so they exit cleanly under the fade. Left running, they
+        // crashed on the dead socket after logout, and systemd-coredump chewed
+        // their multi-GB cores right as the NEXT session logged in (report:
+        // "visuals hung a couple of seconds after startup"). Off-thread — the
+        // compositor keeps compositing meanwhile — and time-bounded twice over:
+        // `timeout 8` on the stop, and finish_shutdown's own deadline. The flag is
+        // set on EVERY path out of the thread, so the exit is never held forever.
+        // Same explicit opt-in as `launch_into_app_slice` — exactly "1" — AND the
+        // TTY backend. The env alone is not enough: the session script exports it
+        // session-wide, so a NESTED dev compositor launched from a terminal inside
+        // the managed session inherits it, and quitting that nested instance would
+        // stop the real desktop's apps (review). The backend cannot be inherited:
+        // only the managed session runs on udev; nested is winit, and never tears
+        // anything down. One user running two desktops concurrently still shares
+        // app.slice; a Workspace-owned slice would isolate that, later.
+        if self.udev.is_some()
+            && std::env::var("THESHELL_APP_SLICE").ok().as_deref() == Some("1")
+        {
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.apps_teardown = Some(done.clone());
+            // The resident launch surfaces die NOW, not in Drop: the pre-warmed
+            // launcher, grid and shot are our own children (session.slice), so the
+            // app teardown does not touch them, and a queued Enter or click could
+            // mint a fresh app scope after the final enumeration (review). No
+            // launch surface, no late launches; Drop reaps the zombies.
+            for child in self
+                .launcher_children
+                .iter_mut()
+                .chain(self.grid_children.iter_mut())
+                .chain(self.shot_children.iter_mut())
+            {
+                let _ = child.kill();
+            }
+            // The slice's active MEMBERS — its .service and .scope units — never the
+            // slice itself: `dbus.socket` and `pipewire.socket` default into
+            // app.slice too, and stopping the slice pulls the session BUS and audio
+            // down (RequiredBy propagation into their session.slice services) in the
+            // same transaction that SIGTERMs the apps — recreating the unclean
+            // deaths this exists to stop (review). Active members are exactly the
+            // slice's cgroup children (a socket unit holds no cgroup; systemctl has
+            // no slice filter for list-units), and a plain `stop` does not trigger
+            // Restart= the way `kill` would.
+            // RECURSIVE: D-Bus-activated apps live in generated child slices
+            // (app-…Nautilus.slice/dbus-….service), which a flat listing missed
+            // (review). -prune stops at each matched unit so a unit's own
+            // sub-cgroups (delegated trees) are never mistaken for units.
+            const STOP_APPS: &str = r#"d=/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/app.slice
+[ -d "$d" ] || exit 3
+list() { find "$d" -mindepth 1 -type d \( -name '*.service' -o -name '*.scope' \) -prune -printf '%f\n' 2>/dev/null | grep -E '\.scope$|^app-.*\.service$|^dbus-:.*\.service$|^workspace-(bar|wallpaper|notifications)\.service$|^xdg-desktop-portal.*\.service$' || true; }
+units=$(list); [ -z "$units" ] && exit 0
+timeout 8 systemctl --user stop -- $units
+units=$(list); [ -z "$units" ] && exit 0
+timeout 2 systemctl --user stop -- $units
+rest=$(list); [ -z "$rest" ] && exit 0
+systemctl --user stop --no-block -- $rest 2>/dev/null || true
+systemctl --user kill --signal=SIGKILL -- $rest 2>/dev/null || true
+exit 0"#;
+            // Members are SELECTED, not everything: every .scope (interactive
+            // launches, Flatpak's app-*.scope — the coredump sources), bus-activated
+            // every app-*.service — the XDG prefix that MARKS a unit as a desktop
+            // application, covering autostarts (an autostarted browser is the
+            // original multi-GB coredump source) and static DBus-activated apps
+            // like Ghostty's — dbus-:*.service units, the shell's own three
+            // components, and the portal frontend/backends (display clients). The
+            // stop runs twice — 8 s then 2 s, so with the fallback it always fits
+            // inside the outer 12 s: three 8 s passes let a single hung client eat
+            // the whole budget and the SIGKILL fallback never ran (review). The
+            // second pass catches activations that raced the first snapshot. NAMED user services are spared: this user lingers,
+            // and a lingering daemon is supposed to outlive logout — stopping it
+            // here would be a permanent stop, the opposite of what linger asks
+            // (review). The script: stop the selection; whatever survives the 8 s
+            // grace — a
+            // client ignoring SIGTERM, a launch that raced the snapshot — gets
+            // SIGKILL while the display still exists. SIGKILL never dumps core,
+            // which is the point: a hard kill under our control beats a segfault
+            // and a multi-GB coredump after logout (review). Exit 3 = no cgroup
+            // v2 dir where expected: logged, logout proceeds without teardown.
+            let spawned = std::thread::Builder::new()
+                .name("logout-app-teardown".into())
+                .spawn(move || {
+                    let status = std::process::Command::new("timeout")
+                        .args(["12", "sh", "-c", STOP_APPS])
+                        .status();
+                    match status {
+                        Ok(st) if st.success() => tracing::info!("logout: app.slice members stopped"),
+                        Ok(st) if st.code() == Some(3) => {
+                            tracing::warn!("logout: no app.slice cgroup dir (cgroup v1/odd mount?); apps not torn down")
+                        }
+                        Ok(st) => tracing::warn!(status = ?st, "logout: app teardown did not finish cleanly"),
+                        Err(e) => tracing::warn!(error = %e, "logout: could not run the app teardown"),
+                    }
+                    done.store(true, std::sync::atomic::Ordering::Release);
+                });
+            if let Err(e) = spawned {
+                // No thread, no teardown — logout must degrade, never crash
+                // (std::thread::spawn would panic here). The flag is set so
+                // finish_shutdown does not wait on nothing.
+                tracing::warn!(error = %e, "logout: could not spawn the app teardown thread");
+                if let Some(done) = &self.apps_teardown {
+                    done.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
         let timer = smithay::reexports::calloop::timer::Timer::from_duration(
             self.shutdown_fade() * 2,
         );
@@ -2889,7 +3378,7 @@ impl TheCore {
         // seat — re-reading the file here would report values that were never
         // applied (and do file I/O on a hot-plug path).
         let state =
-            crate::inputcfg::state_of_devices(&self.input_devices, self.input_cfg.keyboard);
+            crate::inputcfg::state_of_devices(&self.input_devices, &self.input_cfg);
         let json = serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string());
         self.shared.set_input_state_json(json);
     }
@@ -2899,6 +3388,12 @@ impl TheCore {
     pub fn input_device_added(&mut self, mut device: smithay::reexports::input::Device) {
         let cfg = self.input_cfg.clone();
         crate::inputcfg::apply_to_device(&mut device, &cfg);
+        let id = smithay::backend::input::Device::id(&device);
+        if crate::inputcfg::is_touchpad(&device) {
+            self.touchpad_ids.insert(id);
+        } else {
+            self.touchpad_ids.remove(&id);
+        }
         // Replug of a device we already track (libinput can re-add after a
         // suspend/VT cycle): replace rather than accumulate duplicates.
         if let Some(slot) = self.input_devices.iter_mut().find(|d| **d == device) {
@@ -2912,6 +3407,13 @@ impl TheCore {
     /// A libinput device went away: stop holding a reference to it.
     pub fn input_device_removed(&mut self, device: &smithay::reexports::input::Device) {
         self.input_devices.retain(|d| d != device);
+        self.touchpad_ids
+            .remove(&smithay::backend::input::Device::id(device));
+        // A release we were waiting to swallow will never come from a device that
+        // is gone; a stale entry would swallow a real click of that code later.
+        let gone = smithay::backend::input::Device::id(device);
+        self.swallowed_buttons.retain(|(dev, _)| *dev != gone);
+        self.scroll_v120_carry.retain(|(dev, _), _| *dev != gone);
         self.publish_input_state();
     }
 
@@ -3020,10 +3522,50 @@ impl TheCore {
     }
 
     pub(crate) fn finish_shutdown(&mut self) {
-        if !self.shutdown_requested {
-            self.shutdown_requested = true;
-            self.loop_signal.stop();
+        if self.shutdown_requested {
+            return;
         }
+        // The last black frame may already be on screen, but the apps are still
+        // being told to leave (start_shutdown_fade). Hold the exit until the
+        // teardown thread reports — it always does; its stop is time-bounded —
+        // re-checking on a short timer, since no more frames are coming to
+        // re-enter here from the render path. The hard deadline caps everything:
+        // logout is delayed by seconds at most, never hung.
+        let pending = self
+            .apps_teardown
+            .as_ref()
+            .is_some_and(|done| !done.load(std::sync::atomic::Ordering::Acquire));
+        let overdue = self.shutdown_fade_started.is_some_and(|since| {
+            // Past the teardown thread's own 12 s outer bound, with a margin.
+            self.start_time.elapsed().saturating_sub(since) > std::time::Duration::from_secs(15)
+        });
+        if pending && !overdue {
+            // ONE retry timer at a time: clients keep producing damage while they
+            // are being told to leave, so every post-fade render calls back in
+            // here — a timer per call multiplied into concurrent chains for the
+            // whole teardown (review).
+            if self.shutdown_retry_armed {
+                return;
+            }
+            let timer = smithay::reexports::calloop::timer::Timer::from_duration(
+                std::time::Duration::from_millis(200),
+            );
+            if self
+                .loop_handle
+                .insert_source(timer, |_, _, data| {
+                    data.state.shutdown_retry_armed = false;
+                    data.state.finish_shutdown();
+                    smithay::reexports::calloop::timer::TimeoutAction::Drop
+                })
+                .is_ok()
+            {
+                self.shutdown_retry_armed = true;
+                return; // re-checked in 200ms; the loop keeps running meanwhile
+            }
+            // No timer to wait on — exit now rather than risk hanging the logout.
+        }
+        self.shutdown_requested = true;
+        self.loop_signal.stop();
     }
 
     /// Give up: end the event loop with a failure `run()` reports as an `Err`. Use only
@@ -3045,6 +3587,34 @@ impl TheCore {
 
     /// The current exit-fade alpha (0..1), or `None` when no fade is running.
     /// Reaching 1.0 finishes the shutdown (the last black frame is on screen).
+    /// Begin (or, mid-pulse, re-open) the hotplug pulse. A second change while one
+    /// is running — an unplug followed by the replug — lands at the start of the
+    /// hold rather than snapping back to full size and zooming out again.
+    pub fn start_hotplug_pulse(&mut self) {
+        // The same switch that quiets the drop pill and the bar's slides.
+        if self.reduced_animations {
+            return;
+        }
+        let now = self.start_time.elapsed();
+        self.hotplug_pulse_started = match self.hotplug_pulse_started {
+            Some(started) if pulse_scale_at(now.saturating_sub(started)).is_some() => {
+                Some(now.saturating_sub(hotplug_pulse::OUT))
+            }
+            _ => Some(now),
+        };
+        self.queue_redraw();
+    }
+    /// The scale every screen's frame is drawn at right now, `None` when no pulse
+    /// is running (the common case: no wrapper, no cost).
+    pub fn hotplug_pulse_scale(&self) -> Option<f64> {
+        let started = self.hotplug_pulse_started?;
+        pulse_scale_at(self.start_time.elapsed().saturating_sub(started))
+    }
+    /// True while the pulse still needs frames (drives the bounded keep-painting
+    /// burst, like the overview zoom and the shutdown fade).
+    pub fn hotplug_pulse_active(&self) -> bool {
+        self.hotplug_pulse_scale().is_some()
+    }
     pub fn shutdown_fade_alpha(&mut self) -> Option<f32> {
         let started = self.shutdown_fade_started?;
         let t = (self.start_time.elapsed().saturating_sub(started)).as_secs_f32()
@@ -3410,11 +3980,45 @@ pub struct LayoutCfg {
     /// `workspaces-only-on-primary` behaves. Off by default: it changes what a
     /// workspace switch does, which should be the user's explicit choice.
     pub workspaces_only_on_primary: bool,
-    /// `layout.maximizeToNewWorkspace` — the maximise button gives a window a
-    /// workspace of its own (created on the fly, collapsing when it unmaximises),
-    /// instead of just filling the current screen. Only on screens that HAVE
-    /// workspaces: with `workspaces_only_on_primary` that is the primary alone.
-    pub maximize_to_new_workspace: bool,
+    /// `layout.maximize` — what the maximise button does; see [`MaximizeMode`].
+    /// Only ever a workspace of its own on screens that HAVE workspaces: with
+    /// `workspaces_only_on_primary` that is the primary alone.
+    pub maximize: MaximizeMode,
+}
+
+/// What maximising a window does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaximizeMode {
+    /// Fill the screen's work area where the window is. In a tiled layout with
+    /// neighbours this is the tile it already has — the tiling wins.
+    InPlace,
+    /// A workspace of its own, created on the fly and collapsed when the window is
+    /// restored (`layout.maximizeToNewWorkspace: true` in older configs).
+    OwnWorkspace,
+    /// Own workspace when the window is TILED WITH NEIGHBOURS — where filling the
+    /// screen in place would mean un-tiling everyone else — and in place when it
+    /// floats or is alone. The default.
+    Auto,
+}
+
+impl MaximizeMode {
+    /// `layout.maximize` ("inPlace" / "ownWorkspace" / "auto"), falling back to the
+    /// older boolean `layout.maximizeToNewWorkspace`, then to `Auto`.
+    pub fn from_layout(l: &serde_json::Value) -> Self {
+        match l.get("maximize").and_then(|m| m.as_str()) {
+            Some("inPlace") | Some("in-place") | Some("inplace") => return Self::InPlace,
+            Some("ownWorkspace") | Some("own-workspace") | Some("workspace") => {
+                return Self::OwnWorkspace
+            }
+            Some("auto") => return Self::Auto,
+            _ => {}
+        }
+        match l.get("maximizeToNewWorkspace").and_then(|b| b.as_bool()) {
+            Some(true) => Self::OwnWorkspace,
+            Some(false) => Self::InPlace,
+            None => Self::Auto,
+        }
+    }
 }
 
 pub fn layout_config() -> LayoutCfg {
@@ -3444,17 +4048,14 @@ pub fn layout_config() -> LayoutCfg {
                 .get("workspacesOnlyOnPrimary")
                 .and_then(|b| b.as_bool())
                 .unwrap_or(false),
-            maximize_to_new_workspace: l
-                .get("maximizeToNewWorkspace")
-                .and_then(|b| b.as_bool())
-                .unwrap_or(false),
+            maximize: MaximizeMode::from_layout(l),
         })
     })()
     .unwrap_or(LayoutCfg {
         gap: 4,
         new_workspaces: crate::layout::LayoutKind::Mixed(crate::layout::tiled::TilingStrategy::Bsp),
         workspaces_only_on_primary: false,
-        maximize_to_new_workspace: false,
+        maximize: MaximizeMode::Auto,
     });
     *guard = Some((Instant::now(), cfg));
     cfg
@@ -3596,5 +4197,106 @@ fn fd_is_listening_unix_socket(fd: i32) -> bool {
             return false;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod maximize_mode_tests {
+    use super::MaximizeMode;
+    #[test]
+    fn maximize_mode_reads_the_new_key_then_the_old_bool_then_auto() {
+        let v = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        let m = |s: &str| MaximizeMode::from_layout(&v(s));
+        assert_eq!(m(r#"{"maximize":"inPlace"}"#), MaximizeMode::InPlace);
+        let own = MaximizeMode::OwnWorkspace;
+        assert_eq!(m(r#"{"maximize":"ownWorkspace"}"#), own);
+        assert_eq!(m(r#"{"maximize":"auto"}"#), MaximizeMode::Auto);
+        // the new key wins over the old bool
+        let both = r#"{"maximize":"inPlace","maximizeToNewWorkspace":true}"#;
+        assert_eq!(m(both), MaximizeMode::InPlace);
+        // the old bool still means what it meant
+        assert_eq!(m(r#"{"maximizeToNewWorkspace":true}"#), own);
+        let in_place = MaximizeMode::InPlace;
+        assert_eq!(m(r#"{"maximizeToNewWorkspace":false}"#), in_place);
+        // nothing said: auto; garbage: auto
+        assert_eq!(m(r#"{}"#), MaximizeMode::Auto);
+        assert_eq!(m(r#"{"maximize":"sideways"}"#), MaximizeMode::Auto);
+    }
+}
+
+/// The hotplug pulse: out, hold, in. The hold is long enough for the bar process
+/// to notice the new monitor set (a 250 ms debounce), rebuild its bars and slide
+/// them in (380 ms) — so the bars arrive while the screens are still small and
+/// the zoom back is the reveal.
+pub mod hotplug_pulse {
+    use std::time::Duration;
+    /// Shrinking: 1.0 → [`MIN_SCALE`].
+    pub const OUT: Duration = Duration::from_millis(220);
+    /// Held small while the bars re-home.
+    pub const HOLD: Duration = Duration::from_millis(700);
+    /// Growing back: [`MIN_SCALE`] → 1.0.
+    pub const IN: Duration = Duration::from_millis(260);
+    /// How small the screens get. Visibly a step back, not a flinch.
+    pub const MIN_SCALE: f64 = 0.86;
+}
+
+/// The frame scale `elapsed` into a pulse: `None` once it is over. Ease-in-out
+/// on both slopes so neither end snaps.
+pub fn pulse_scale_at(elapsed: std::time::Duration) -> Option<f64> {
+    use hotplug_pulse::{HOLD, IN, MIN_SCALE, OUT};
+    let ease = |t: f64| {
+        if t < 0.5 {
+            4.0 * t * t * t
+        } else {
+            1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+        }
+    };
+    let e = elapsed.as_secs_f64();
+    let (out, hold, inn) = (OUT.as_secs_f64(), HOLD.as_secs_f64(), IN.as_secs_f64());
+    if e < out {
+        Some(1.0 - (1.0 - MIN_SCALE) * ease(e / out))
+    } else if e < out + hold {
+        Some(MIN_SCALE)
+    } else if e < out + hold + inn {
+        Some(MIN_SCALE + (1.0 - MIN_SCALE) * ease((e - out - hold) / inn))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod hotplug_pulse_tests {
+    use super::hotplug_pulse::{HOLD, IN, MIN_SCALE, OUT};
+    use super::pulse_scale_at;
+    use std::time::Duration;
+
+    #[test]
+    fn the_pulse_goes_out_holds_and_comes_back() {
+        assert_eq!(pulse_scale_at(Duration::ZERO), Some(1.0));
+        let mid_out = pulse_scale_at(OUT / 2).unwrap();
+        assert!(mid_out < 1.0 && mid_out > MIN_SCALE, "{mid_out}");
+        assert_eq!(pulse_scale_at(OUT), Some(MIN_SCALE));
+        assert_eq!(pulse_scale_at(OUT + HOLD / 2), Some(MIN_SCALE));
+        let mid_in = pulse_scale_at(OUT + HOLD + IN / 2).unwrap();
+        assert!(mid_in > MIN_SCALE && mid_in < 1.0, "{mid_in}");
+        assert_eq!(pulse_scale_at(OUT + HOLD + IN), None, "over: no wrapper");
+    }
+
+    #[test]
+    fn the_out_slope_never_grows_and_never_snaps() {
+        let mut last = 1.0;
+        for ms in 0..=OUT.as_millis() as u64 {
+            let s = pulse_scale_at(Duration::from_millis(ms)).unwrap();
+            assert!(s <= last + 1e-9, "grew at {ms}ms");
+            assert!(last - s < 0.02, "snapped at {ms}ms: {last} -> {s}");
+            last = s;
+        }
+    }
+
+    #[test]
+    fn the_hold_outlasts_the_bars_rebuild_and_slide() {
+        // the-bar: 250 ms debounce after the monitor set changes, then a 380 ms
+        // slide-in. Those must land while the screens are still small.
+        assert!(HOLD >= Duration::from_millis(250 + 380));
     }
 }

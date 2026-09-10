@@ -301,23 +301,52 @@ function emitChanged() {
     try { shellImpl?.emit_signal('Changed', null); } catch (e) { /* bus down */ }
 }
 
+/**
+ * The largest `image-data` payload we will even unpack.
+ *
+ * The result is scaled to 32x32 immediately, so nothing above a couple of hundred
+ * pixels was ever going to be seen. The cap is not about fidelity, it is about what an
+ * app can make this process allocate: `image-data` arrives over the session bus from
+ * ANY application that can post a notification, and the geometry checks below used to
+ * run AFTER deep_unpack() had already materialised the whole byte array in JS — and
+ * then GLib.Bytes copied it a second time. At the old 4096x4096 ceiling that is 64 MB
+ * unpacked plus 64 MB copied, per notification, from a caller that only had to ask.
+ *
+ * 1024x1024x4 = 4 MB is far past any real icon and bounds the damage.
+ */
+const MAX_IMAGE_DIM = 1024;
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+
 function pixbufFromImageData(v) {
     try {
+        // Read the GEOMETRY out of the variant without unpacking the pixels. Every
+        // rejection below therefore costs six integers, not the payload.
+        if (!v || v.n_children() !== 7) return null;
+        const w = v.get_child_value(0).get_int32();
+        const h = v.get_child_value(1).get_int32();
+        const rowstride = v.get_child_value(2).get_int32();
+        const hasAlpha = v.get_child_value(3).get_boolean();
+        const bps = v.get_child_value(4).get_int32();
+        const channels = v.get_child_value(5).get_int32();
+        if (!Number.isInteger(w) || !Number.isInteger(h) || !Number.isInteger(rowstride)) return null;
+        if (w <= 0 || h <= 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) return null;
+        if (bps !== 8 || (channels !== 3 && channels !== 4)) return null;
+        if (rowstride < w * channels) return null;
+        // The declared buffer size, before anything is copied.
+        const declared = rowstride * (h - 1) + w * channels;
+        if (declared <= 0 || declared > MAX_IMAGE_BYTES) return null;
+
         const unpacked = v.deep_unpack();
         if (!Array.isArray(unpacked) || unpacked.length !== 7) return null;
-        const [w, h, rowstride, hasAlpha, bps, channels, data] = unpacked;
+        const data = unpacked[6];
         // Validate BEFORE handing to C — new_from_bytes trusts the caller's
         // geometry, and a huge w×h over a tiny byte array reads out of bounds
         // where a JS try/catch can't save us.
-        if (bps !== 8 || (channels !== 3 && channels !== 4)) return null;
-        // channels and hasAlpha must AGREE: the size checks below are computed
-        // from channels, but GdkPixbuf strides by hasAlpha — a 3-channel buffer
-        // claiming alpha would be read 4 bytes/px past the validated length.
+        // channels and hasAlpha must AGREE: the size checks are computed from
+        // channels, but GdkPixbuf strides by hasAlpha — a 3-channel buffer claiming
+        // alpha would be read 4 bytes/px past the validated length.
         if (channels !== (hasAlpha === true ? 4 : 3)) return null;
-        if (!Number.isInteger(w) || !Number.isInteger(h) || !Number.isInteger(rowstride)) return null;
-        if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return null;
-        if (rowstride < w * channels) return null;
-        if (!data || data.length < rowstride * (h - 1) + w * channels) return null;
+        if (!data || data.length < declared) return null;
         return GdkPixbuf.Pixbuf.new_from_bytes(
             new GLib.Bytes(data), GdkPixbuf.Colorspace.RGB, hasAlpha, bps, w, h, rowstride)
             .scale_simple(32, 32, GdkPixbuf.InterpType.BILINEAR);

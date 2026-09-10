@@ -21,6 +21,7 @@
 
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import { sendNotification } from './notify.js';
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GObject from 'gi://GObject';
@@ -92,6 +93,40 @@ function notifyQuarantined(uuid) {
             logError(e, `[bar/ext] quarantine teardown of ${uuid} failed`);
         }
     }
+    announceQuarantine(uuid);
+}
+// A quarantine used to be a line in the log and a ⚠ in the bar editor, and a
+// user who had not opened the editor saw only that a button was gone. Say it
+// where they are looking, once per uuid per process, with the way back.
+const _announced = new Set();
+function announceQuarantine(uuid) {
+    if (_announced.has(uuid)) return;
+    _announced.add(uuid);
+    let name = uuid;
+    for (const h of _hosts) {
+        const dir = h._knownDirs.get(uuid);
+        if (!dir) continue;
+        try {
+            name = h._readManifest(dir).name || uuid;
+            break;
+        } catch (e) { /* the uuid is a fine fallback */ }
+    }
+    const reason = ledger().reason(uuid);
+    sendNotification({
+        summary: `${name} was turned off`,
+        body: reason
+            ? `The bar disabled it after repeated faults (last: ${reason}). The rest of the bar keeps working.`
+            : 'The bar disabled it after repeated faults. The rest of the bar keeps working.',
+        icon: 'dialog-warning-symbolic',
+        actions: [{ key: 'reenable', label: 'Turn it back on' }],
+        timeoutMs: 0,
+        onAction: (key) => {
+            if (key !== 'reenable') return;
+            _announced.delete(uuid); // if it trips again, say so again
+            const host = [..._hosts].find((h) => !h._disposed);
+            if (host) host.clearQuarantine(uuid);
+        },
+    });
 }
 
 // The built-in extensions live next to THIS module (resolved from its own URL, never
@@ -108,6 +143,36 @@ const USER_DIR = GLib.build_filenamev([
 // Wrap an extension callback so a THROW is logged and contained instead of escaping
 // into the GTK main loop. For GLib sources, returning SOURCE_REMOVE on throw kills only
 // that one timer rather than letting the exception abort the loop.
+// Nanoseconds this thread has spent WAITING for a CPU (Linux: the second field
+// of /proc/thread-self/schedstat, run-queue wait). Wall-clock time is the wrong
+// ruler for blame: a callback that took a second because every core was busy
+// compiling did not hold anything — it was queued like everyone else. But CPU
+// time alone is the wrong ruler too: a callback that blocks on a synchronous
+// D-Bus call or a file read holds the main loop just as surely while using no
+// CPU (review). So the charge is wall time MINUS run-queue wait: everything the
+// callback did, minus the time the machine kept it from doing anything.
+// ~10us a read, so two reads per callback are cheap. -1 when unavailable (not
+// Linux, or /proc not mounted), in which case wall time is all there is.
+function threadRunqueueWaitNs() {
+    try {
+        const [ok, bytes] = GLib.file_get_contents('/proc/thread-self/schedstat');
+        if (!ok) return -1;
+        // A JS number is exact below 2^53 ns, which is 104 days of waiting for
+        // ONE thread; the bar's main thread does not get there in a session.
+        const fields = new TextDecoder().decode(bytes).trim().split(/\s+/);
+        if (fields.length < 3) return -1;
+        const n = Number(fields[1]);
+        return Number.isFinite(n) ? n : -1;
+    } catch (e) {
+        return -1;
+    }
+}
+// Once per uuid per this many ms, log a callback that was slow on the wall clock
+// but cheap on the CPU. It is information, not a fault, and a busy machine would
+// otherwise fill the log with it.
+const STARVED_LOG_EVERY_MS = 60 * 1000;
+const _starvedLoggedAt = new Map();
+
 function guard(uuid, fn) {
     return (...args) => {
         // Breadcrumb BEFORE the call: if this callback hangs (sync infinite loop)
@@ -115,25 +180,51 @@ function guard(uuid, fn) {
         // next bar start attributes the crash to this extension. Cleared on return.
         const crumb = crumbMark(uuid, 'cb');
         const t0 = GLib.get_monotonic_time();
+        const w0 = threadRunqueueWaitNs();
         try {
             return fn(...args);
         } catch (e) {
             logError(e, `[bar/ext ${uuid}] callback threw`);
             return GLib.SOURCE_REMOVE;
         } finally {
-            const dtMs = (GLib.get_monotonic_time() - t0) / 1000;
+            const wallMs = (GLib.get_monotonic_time() - t0) / 1000;
             crumbClear(crumb);
-            // Soft fault: a callback that held the single main-loop thread past the
-            // threshold blocked every other extension and the bar's own paint. Strike
-            // it — enough soft strikes quarantine a chronically-janky extension.
-            if (dtMs > SLOW_CALLBACK_MS) {
-                const q = ledger().softStrike(uuid, `callback held the bar ${Math.round(dtMs)}ms`);
-                log(`[bar/ext ${uuid}] slow callback held the main loop ${Math.round(dtMs)}ms`
-                    + (q ? ' — now QUARANTINED (repeated jank)' : ''));
-                // Newly quarantined → tear it down now (deferred past this callback),
-                // so a chronically-janky extension actually stops blocking the bar
-                // instead of lingering until some unrelated reload.
-                if (q) notifyQuarantined(uuid);
+            if (wallMs > SLOW_CALLBACK_MS) {
+                // The strike is for holding the main loop: the time this callback
+                // was on the clock MINUS the time it spent queued for a CPU.
+                // Eighteen strikes on this machine — every one during a release
+                // build on all cores — took the quick-settings menu away for the
+                // rest of the day, and the extension had done ten milliseconds of
+                // work each time. Without schedstat (no /proc) wall time is all
+                // there is, as before.
+                const w1 = w0 >= 0 ? threadRunqueueWaitNs() : -1;
+                const waitedMs = w0 >= 0 && w1 >= 0 ? Math.max(0, (w1 - w0) / 1e6) : 0;
+                const cpuMs = Math.max(0, wallMs - waitedMs);
+                if (cpuMs > SLOW_CALLBACK_MS) {
+                    // Soft fault: a callback that held the single main-loop thread past
+                    // the threshold blocked every other extension and the bar's own
+                    // paint. Strike it — enough soft strikes quarantine a chronically-
+                    // janky extension.
+                    const q = ledger().softStrike(uuid,
+                        `callback held the bar ${Math.round(cpuMs)}ms`);
+                    log(`[bar/ext ${uuid}] slow callback held the main loop `
+                        + `${Math.round(cpuMs)}ms (${Math.round(wallMs)}ms on the clock, `
+                        + `${Math.round(waitedMs)}ms of it queued for a CPU)`
+                        + (q ? ' — now QUARANTINED (repeated jank)' : ''));
+                    // Newly quarantined → tear it down now (deferred past this
+                    // callback), so a chronically-janky extension actually stops
+                    // blocking the bar instead of lingering until some unrelated
+                    // reload.
+                    if (q) notifyQuarantined(uuid);
+                } else {
+                    const now = GLib.get_monotonic_time() / 1000;
+                    if (now - (_starvedLoggedAt.get(uuid) ?? -Infinity) > STARVED_LOG_EVERY_MS) {
+                        _starvedLoggedAt.set(uuid, now);
+                        log(`[bar/ext ${uuid}] callback took ${Math.round(wallMs)}ms on the `
+                            + `clock but spent ${Math.round(waitedMs)}ms of it queued for a `
+                            + `CPU — the machine was busy, not the extension; no strike`);
+                    }
+                }
             }
         }
     };
@@ -467,6 +558,7 @@ export class ExtensionHost {
         if (ledger().isQuarantined(uuid)) {
             if (this._exts.has(uuid)) this._teardown(uuid, /*keepMonitor=*/ false);
             log(`[bar/ext] skipping quarantined extension ${uuid}: ${ledger().reason(uuid)}`);
+            announceQuarantine(uuid);
             return;
         }
 

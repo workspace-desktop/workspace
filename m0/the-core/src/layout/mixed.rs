@@ -168,6 +168,7 @@ impl Mixed {
         let capped = super::fit_within(size, area.rect.size);
         if let Some(toplevel) = window.toplevel() {
             toplevel.with_pending_state(|state| {
+                crate::layout::set_tiled_states(state, false); // a float owns its size
                 state.bounds = Some(area.rect.size);
                 if capped != size && capped.w > 0 && capped.h > 0 {
                     state.size = Some(capped);
@@ -258,6 +259,8 @@ impl Layout for Mixed {
             // marks the floating ones, and `workspace.rs` snapshots stashed windows
             // from `placement` — a stale Tiled value would silently lose a float.
             set_placement(window, Placement::Floating);
+            // And no tiled states on a float (a no-op once shed).
+            super::shed_tiled_states(window);
         }
         // Floating windows stay ABOVE the tiled ones: `Tiled::arrange` re-maps changed
         // tiles with `map_element`, which re-inserts them at the top of the stack, so
@@ -303,6 +306,7 @@ impl Layout for Mixed {
         // it the work area as bounds (matching map_floating for a fresh float).
         if let Some(toplevel) = window.toplevel() {
             toplevel.with_pending_state(|state| {
+                crate::layout::set_tiled_states(state, false); // a float owns its size
                 state.bounds = Some(area.rect.size);
                 state.size = None;
             });
@@ -357,6 +361,8 @@ impl Layout for Mixed {
             self.tiled.forget(window);
             self.floating.insert(id);
             set_placement(window, Placement::Floating);
+            // Tile -> float: the states go now, not at the next arrange (Sol review).
+            super::shed_tiled_states(window);
         }
     }
 

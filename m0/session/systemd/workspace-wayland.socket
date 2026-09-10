@@ -7,6 +7,11 @@ Documentation=file:%h/.local/share/workspace/RUNNING-AS-A-SESSION.md
 PartOf=workspace-session.target
 
 [Socket]
+# session.slice, like the compositor and xwayland: the compositor Requires= this
+# socket, so a socket left in app.slice propagated the logout teardown's stop
+# straight back into the compositor — the same mid-logout self-termination the
+# slice moves exist to prevent (review).
+Slice=session.slice
 # systemd OWNS the wayland socket, so it outlives a compositor crash+restart:
 # the restarted compositor re-adopts this same fd and reconnect-capable clients
 # rejoin instead of being cut off. %t is $XDG_RUNTIME_DIR.
