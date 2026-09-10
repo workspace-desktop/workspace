@@ -78,7 +78,8 @@ failure. Production applications should use desktop portals.
 Workspace indices can change when dynamic workspaces collapse. Do not retain an
 index as a permanent identity. `SetLayout` accepts the modes and aliases defined
 by `LayoutKind::from_mode` in `src/layout/mod.rs`, including `floating`, `tiled`,
-`rows`, `monocle`, `spiral`, `dwindle`, `mixed`, and `mixed-rows`.
+`rows`, `monocle`, `spiral`, `dwindle`, `mixed`, `mixed-rows`, `smeary`, and
+`smeary-vertical`.
 
 ## Overview1
 

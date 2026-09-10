@@ -1,0 +1,1154 @@
+//! Smeary layout — a niri-style scrollable strip.
+//!
+//! A workspace is an endless strip of **lanes**. Along the strip's main axis each
+//! lane has its own length (a share of the view or a fixed pixel size); across it a
+//! lane's windows split the full height (or width) between them. Opening a window
+//! adds a lane after the active one and never shrinks the others: the view scrolls
+//! instead. The strip runs left-to-right ([`Axis::Horizontal`], niri's model) or
+//! top-to-bottom ([`Axis::Vertical`], the same engine with x and y swapped), so
+//! there is one code path for both.
+//!
+//! The view is stored as an offset RELATIVE to the active lane, the way niri does
+//! it: resizing a lane further back in the strip then moves nothing on screen, and
+//! the fit rule ("bring the focused lane into view with the least motion") is a
+//! pure function of lane and view lengths. Dialogs and fixed-size windows float
+//! above the strip exactly as in the Mixed layout.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+use smithay::desktop::{Space, Window};
+use smithay::utils::{Logical, Point, Rectangle, Size};
+
+use super::mixed::Mixed;
+use super::{
+    set_placement, window_state, DropZone, Gutter, Layout, LayoutArea, LayoutSnapshot, NodeId,
+    Orientation, Placement, PointerAction, WinId,
+};
+
+/// Which way the strip runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Axis {
+    /// Lanes side by side; the view scrolls left and right (niri).
+    #[default]
+    Horizontal,
+    /// Lanes stacked; the view scrolls up and down.
+    Vertical,
+}
+
+impl Axis {
+    /// The strip's own axis as a split orientation, for gutters between lanes.
+    pub fn main_orientation(self) -> Orientation {
+        match self {
+            Axis::Horizontal => Orientation::Horizontal,
+            Axis::Vertical => Orientation::Vertical,
+        }
+    }
+
+    /// The orientation windows inside one lane split along.
+    pub fn cross_orientation(self) -> Orientation {
+        match self {
+            Axis::Horizontal => Orientation::Vertical,
+            Axis::Vertical => Orientation::Horizontal,
+        }
+    }
+
+    fn main_len(self, s: Size<i32, Logical>) -> i32 {
+        match self {
+            Axis::Horizontal => s.w,
+            Axis::Vertical => s.h,
+        }
+    }
+
+    fn cross_len(self, s: Size<i32, Logical>) -> i32 {
+        match self {
+            Axis::Horizontal => s.h,
+            Axis::Vertical => s.w,
+        }
+    }
+
+    fn main_pos(self, p: Point<i32, Logical>) -> i32 {
+        match self {
+            Axis::Horizontal => p.x,
+            Axis::Vertical => p.y,
+        }
+    }
+
+    fn cross_pos(self, p: Point<i32, Logical>) -> i32 {
+        match self {
+            Axis::Horizontal => p.y,
+            Axis::Vertical => p.x,
+        }
+    }
+
+    fn main_f(self, p: Point<f64, Logical>) -> f64 {
+        match self {
+            Axis::Horizontal => p.x,
+            Axis::Vertical => p.y,
+        }
+    }
+
+    fn cross_f(self, p: Point<f64, Logical>) -> f64 {
+        match self {
+            Axis::Horizontal => p.y,
+            Axis::Vertical => p.x,
+        }
+    }
+
+    /// A rect from strip coordinates: `main`/`cross` position and extent.
+    fn rect(self, main: i32, cross: i32, main_len: i32, cross_len: i32) -> Rectangle<i32, Logical> {
+        match self {
+            Axis::Horizontal => Rectangle::new((main, cross).into(), (main_len, cross_len).into()),
+            Axis::Vertical => Rectangle::new((cross, main).into(), (cross_len, main_len).into()),
+        }
+    }
+}
+
+/// How long a lane is along the strip.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LaneSize {
+    /// A share of the view's length (niri's `proportion`): `0.5` is half the screen.
+    Proportion(f64),
+    /// Logical pixels, the result of a gutter drag.
+    Fixed(i32),
+}
+
+/// Gaps between lanes, between the windows of a lane, and around the strip.
+const GAP: i32 = 8;
+/// A lane can never be shorter than this along the strip, whatever the drag.
+const MIN_LANE: i32 = 120;
+/// A window inside a lane keeps at least this much across the strip.
+const MIN_TILE: i32 = 80;
+/// The view glides to a newly focused lane over this long (ease-out cubic, the
+/// project's one easing).
+const SCROLL_MS: u64 = 220;
+/// Half-width of the hit strip a gutter gets on each side of its gap.
+const GUTTER_SLOP: i32 = 4;
+/// Extra slop a press gets when it lands near a gutter.
+const GRAB_SLOP: i32 = 6;
+/// How close (as a share of a lane's length) to a lane's edge a drop must be to
+/// mean "a new lane here" rather than "into this lane".
+const EDGE_SHARE: f64 = 0.25;
+/// The thin bar drawn where a drop would insert a new lane or a new tile.
+const INSERT_BAR: i32 = 6;
+/// The size a brand-new lane starts with.
+const DEFAULT_LANE: LaneSize = LaneSize::Proportion(0.5);
+/// The lane sizes a preset cycle walks through.
+pub const PRESETS: [LaneSize; 3] = [
+    LaneSize::Proportion(1.0 / 3.0),
+    LaneSize::Proportion(0.5),
+    LaneSize::Proportion(2.0 / 3.0),
+];
+
+/// One lane of the strip: its windows across the strip, in order, and its length.
+#[derive(Clone, Debug)]
+struct Lane {
+    wins: Vec<WinId>,
+    size: LaneSize,
+}
+
+/// An in-flight glide of the view offset.
+#[derive(Clone, Copy, Debug)]
+struct Glide {
+    from: f64,
+    to: f64,
+    since: Instant,
+}
+
+/// The pure geometry of one arrange: where every lane and tile sits, in the
+/// output's coordinates, plus the strip's total length.
+#[derive(Clone, Debug, Default)]
+pub struct Geometry {
+    /// Per lane: its position along the strip (strip coordinates, lane 0 at 0) and
+    /// its length.
+    pub lanes: Vec<(i32, i32)>,
+    /// Every tile's rect on screen (offscreen ones included), in lane order.
+    pub tiles: Vec<(WinId, Rectangle<i32, Logical>)>,
+    /// Total strip length including the gaps between lanes.
+    pub total: i32,
+}
+
+pub struct Smeary {
+    axis: Axis,
+    lanes: Vec<Lane>,
+    /// The lane the view is anchored to (clamped to the lane count when empty).
+    active: usize,
+    /// View offset relative to the active lane's start: `view_pos = lane_pos +
+    /// view_off`. Negative means the lane starts inside the view.
+    view_off: f64,
+    glide: Option<Glide>,
+    /// Windows with a user-fixed extent across the strip.
+    fixed_cross: HashMap<WinId, i32>,
+    /// Windows floating above the strip (dialogs, fixed-size apps, Super+F).
+    floating: HashSet<WinId>,
+    /// Windows whose float decision was made (auto or by hand).
+    auto_handled: HashSet<WinId>,
+    /// Freshly floated dialogs awaiting one centring over their parent.
+    needs_recenter: HashSet<WinId>,
+    /// Geometry each tile was last configured to, for the configure diff.
+    configured: HashMap<WinId, Rectangle<i32, Logical>>,
+    gutters: Vec<Gutter>,
+    tiles: Vec<(WinId, Rectangle<i32, Logical>)>,
+    /// The last view length seen by `arrange`, so a focus change between arranges
+    /// can run the fit rule.
+    view_len: i32,
+}
+
+impl Smeary {
+    pub fn new(axis: Axis) -> Self {
+        Self {
+            axis,
+            lanes: Vec::new(),
+            active: 0,
+            view_off: 0.0,
+            glide: None,
+            fixed_cross: HashMap::new(),
+            floating: HashSet::new(),
+            auto_handled: HashSet::new(),
+            needs_recenter: HashSet::new(),
+            configured: HashMap::new(),
+            gutters: Vec::new(),
+            tiles: Vec::new(),
+            view_len: 0,
+        }
+    }
+
+    pub fn axis(&self) -> Axis {
+        self.axis
+    }
+
+    /// Re-absorb a snapshot: floating items float; tiled items are grouped into
+    /// lanes by the node id they carry, in snapshot order. Items coming from a BSP
+    /// tree carry distinct leaf ids, so each gets a lane of its own, which is the
+    /// honest reading of "I do not know how you were grouped".
+    pub fn from_snapshot(snap: &LayoutSnapshot, axis: Axis) -> Self {
+        let mut s = Self::new(axis);
+        let mut by_node: Vec<(NodeId, Vec<WinId>)> = Vec::new();
+        for (id, _, placement) in &snap.items {
+            match placement {
+                Placement::Floating => {
+                    s.floating.insert(*id);
+                }
+                Placement::Tiled(node) => match by_node.iter_mut().find(|(n, _)| n == node) {
+                    Some((_, wins)) => wins.push(*id),
+                    None => by_node.push((*node, vec![*id])),
+                },
+            }
+            s.auto_handled.insert(*id);
+        }
+        s.lanes = by_node
+            .into_iter()
+            .map(|(_, wins)| Lane { wins, size: DEFAULT_LANE })
+            .collect();
+        s
+    }
+
+    fn lane_of(&self, win: WinId) -> Option<(usize, usize)> {
+        self.lanes
+            .iter()
+            .enumerate()
+            .find_map(|(i, l)| l.wins.iter().position(|w| *w == win).map(|j| (i, j)))
+    }
+
+    fn remove_tile(&mut self, win: WinId) {
+        if let Some((i, j)) = self.lane_of(win) {
+            self.lanes[i].wins.remove(j);
+            if self.lanes[i].wins.is_empty() {
+                self.lanes.remove(i);
+                if self.active > i || self.active >= self.lanes.len() {
+                    self.active = self.active.saturating_sub(1);
+                }
+            }
+        }
+        self.fixed_cross.remove(&win);
+        self.configured.remove(&win);
+    }
+
+    /// The working area: the layout rect inset by one gap all round.
+    fn working(area: LayoutArea) -> Rectangle<i32, Logical> {
+        let r = area.rect;
+        Rectangle::new(
+            (r.loc.x + GAP, r.loc.y + GAP).into(),
+            ((r.size.w - 2 * GAP).max(1), (r.size.h - 2 * GAP).max(1)).into(),
+        )
+    }
+
+    /// A lane's length on screen for a view of `view_len`.
+    fn lane_len(size: LaneSize, view_len: i32) -> i32 {
+        let len = match size {
+            LaneSize::Proportion(p) => ((view_len + GAP) as f64 * p.clamp(0.05, 1.0)).round() as i32 - GAP,
+            LaneSize::Fixed(px) => px,
+        };
+        len.clamp(MIN_LANE.min(view_len.max(1)), view_len.max(1))
+    }
+
+    /// Where the view's start sits in strip coordinates.
+    fn view_pos(&self, lanes: &[(i32, i32)]) -> f64 {
+        let anchor = lanes.get(self.active).map(|(p, _)| *p).unwrap_or(0) as f64;
+        anchor + self.current_off()
+    }
+
+    fn current_off(&self) -> f64 {
+        match self.glide {
+            Some(g) => {
+                let t = (g.since.elapsed().as_millis() as f32 / SCROLL_MS as f32).clamp(0.0, 1.0);
+                let e = crate::overlay::ease_out_cubic(t) as f64;
+                g.from + (g.to - g.from) * e
+            }
+            None => self.view_off,
+        }
+    }
+
+    /// Start a glide of the view offset to `to` (no-op when already there).
+    fn glide_to(&mut self, to: f64) {
+        let from = self.current_off();
+        if (from - to).abs() < 0.5 {
+            self.view_off = to;
+            self.glide = None;
+            return;
+        }
+        self.view_off = to;
+        self.glide = Some(Glide { from, to, since: Instant::now() });
+    }
+
+    /// Make lane `idx` the active one without moving the view: the offset is
+    /// re-based so the same strip position stays on screen.
+    fn rebase_active(&mut self, idx: usize, lanes: &[(i32, i32)]) {
+        if idx == self.active || idx >= lanes.len() {
+            self.active = idx.min(lanes.len().saturating_sub(1));
+            return;
+        }
+        let pos = self.view_pos(lanes);
+        self.glide = None;
+        self.active = idx;
+        self.view_off = pos - lanes[idx].0 as f64;
+    }
+
+    /// Pure lane geometry for the current lanes and a view of `view_len`.
+    fn lane_positions(&self, view_len: i32) -> Vec<(i32, i32)> {
+        let mut out = Vec::with_capacity(self.lanes.len());
+        let mut pos = 0;
+        for lane in &self.lanes {
+            let len = Self::lane_len(lane.size, view_len);
+            out.push((pos, len));
+            pos += len + GAP;
+        }
+        out
+    }
+
+    /// The whole geometry for `area`, given the current view offset.
+    pub fn geometry(&self, area: LayoutArea) -> Geometry {
+        let working = Self::working(area);
+        let view_len = self.axis.main_len(working.size);
+        let cross_len = self.axis.cross_len(working.size);
+        let lanes = self.lane_positions(view_len);
+        let total = lanes.last().map(|(p, l)| p + l).unwrap_or(0);
+        let view_pos = self.view_pos(&lanes).round() as i32;
+        let main0 = self.axis.main_pos(working.loc);
+        let cross0 = self.axis.cross_pos(working.loc);
+        let mut tiles = Vec::new();
+        for (lane, (pos, len)) in self.lanes.iter().zip(&lanes) {
+            let n = lane.wins.len() as i32;
+            if n == 0 {
+                continue;
+            }
+            let avail = (cross_len - GAP * (n - 1)).max(n * MIN_TILE.min(cross_len.max(1) / n.max(1)).max(1));
+            // Fixed windows take their size (clamped), the rest share what is left.
+            let fixed: Vec<Option<i32>> = lane
+                .wins
+                .iter()
+                .map(|w| self.fixed_cross.get(w).copied())
+                .collect();
+            let fixed_sum: i32 = fixed.iter().flatten().sum();
+            let auto_n = fixed.iter().filter(|f| f.is_none()).count() as i32;
+            let auto_each = if auto_n > 0 { ((avail - fixed_sum).max(auto_n * MIN_TILE)) / auto_n } else { 0 };
+            let mut cross = cross0;
+            for (j, win) in lane.wins.iter().enumerate() {
+                let mut extent = match fixed[j] {
+                    Some(px) => px.clamp(MIN_TILE, avail.max(MIN_TILE)),
+                    None => auto_each,
+                };
+                if j as i32 == n - 1 {
+                    // The last window absorbs rounding so the lane ends on the edge.
+                    extent = (cross0 + cross_len - cross).max(MIN_TILE);
+                }
+                let rect = self.axis.rect(main0 + pos - view_pos, cross, *len, extent.max(1));
+                tiles.push((*win, rect));
+                cross += extent + GAP;
+            }
+        }
+        Geometry { lanes, tiles, total }
+    }
+
+    /// niri's fit rule: the offset (relative to lane `idx`) that shows the lane with
+    /// the least motion from `current`. A lane longer than the view aligns its
+    /// start; otherwise up to one gap of padding is kept on the near side.
+    pub fn fit_offset(current: f64, lane_len: i32, view_len: i32) -> f64 {
+        if lane_len >= view_len {
+            return 0.0;
+        }
+        let padding = ((view_len - lane_len) / 2).clamp(0, GAP) as f64;
+        let start = -padding;
+        let end = -((view_len - lane_len) as f64 - padding);
+        // Already fully visible (with padding on both sides): stay put.
+        if current <= start && current >= end {
+            return current;
+        }
+        if (current - start).abs() <= (current - end).abs() {
+            start
+        } else {
+            end
+        }
+    }
+
+    /// Bring lane `idx` into view: make it active and glide the view to it.
+    fn show_lane(&mut self, idx: usize, view_len: i32) {
+        let lanes = self.lane_positions(view_len);
+        if lanes.is_empty() {
+            self.active = 0;
+            self.view_off = 0.0;
+            self.glide = None;
+            return;
+        }
+        let idx = idx.min(lanes.len() - 1);
+        self.rebase_active(idx, &lanes);
+        let to = Self::fit_offset(self.current_off(), lanes[idx].1, view_len);
+        self.glide_to(to);
+    }
+
+    /// Clamp a free scroll so the strip never leaves the view behind: the view's
+    /// start stays within `[-GAP, total - view_len + GAP]` (or 0 when the strip
+    /// is shorter than the view).
+    fn clamp_view(&mut self, view_len: i32) {
+        let lanes = self.lane_positions(view_len);
+        let Some(anchor) = lanes.get(self.active).map(|(p, _)| *p as f64) else {
+            return;
+        };
+        let total = lanes.last().map(|(p, l)| p + l).unwrap_or(0) as f64;
+        let max_pos = (total - view_len as f64).max(0.0);
+        let pos = (anchor + self.view_off).clamp(0.0f64.min(max_pos), max_pos);
+        self.view_off = pos - anchor;
+    }
+
+    fn recompute_gutters(&mut self, area: LayoutArea, geo: &Geometry) {
+        let working = Self::working(area);
+        let view_len = self.axis.main_len(working.size);
+        let cross_len = self.axis.cross_len(working.size);
+        let view_pos = self.view_pos(&geo.lanes).round() as i32;
+        let main0 = self.axis.main_pos(working.loc);
+        let cross0 = self.axis.cross_pos(working.loc);
+        let mut out = Vec::new();
+        // Between lanes: the gap after lane i, spanning the strip's cross extent.
+        for i in 0..geo.lanes.len().saturating_sub(1) {
+            let (pos, len) = geo.lanes[i];
+            let gap_start = main0 + pos + len - view_pos;
+            out.push(Gutter {
+                rect: self.axis.rect(gap_start - GUTTER_SLOP, cross0, GAP + 2 * GUTTER_SLOP, cross_len),
+                axis: self.axis.main_orientation(),
+                node: i as NodeId,
+                boundary: 0,
+                span: view_len,
+            });
+        }
+        // Between the windows of one lane: the gap after tile j.
+        let mut k = 0;
+        for (i, lane) in self.lanes.iter().enumerate() {
+            let n = lane.wins.len();
+            for j in 0..n.saturating_sub(1) {
+                let Some((_, r)) = geo.tiles.get(k + j) else { continue };
+                let gap_start = self.axis.cross_pos(r.loc) + self.axis.cross_len(r.size);
+                let main = self.axis.main_pos(r.loc);
+                out.push(Gutter {
+                    rect: self.axis.rect(main, gap_start - GUTTER_SLOP, self.axis.main_len(r.size), GAP + 2 * GUTTER_SLOP),
+                    axis: self.axis.cross_orientation(),
+                    node: i as NodeId,
+                    boundary: j + 1,
+                    span: cross_len,
+                });
+            }
+            k += n;
+        }
+        self.gutters = out;
+    }
+
+    fn gutter_under(&self, pos: Point<f64, Logical>, slop: i32) -> Option<Gutter> {
+        let p: Point<i32, Logical> = (pos.x.round() as i32, pos.y.round() as i32).into();
+        self.gutters
+            .iter()
+            .find(|g| {
+                let mut r = g.rect;
+                r.loc.x -= slop;
+                r.loc.y -= slop;
+                r.size.w += 2 * slop;
+                r.size.h += 2 * slop;
+                r.contains(p)
+            })
+            .copied()
+    }
+
+    /// Where a drop at `pos` would go, with the bar to draw there. Pure over the
+    /// last arrange's geometry.
+    pub fn classify_drop(
+        &self,
+        area: LayoutArea,
+        pos: Point<f64, Logical>,
+    ) -> Option<(DropZone, Rectangle<i32, Logical>)> {
+        let working = Self::working(area);
+        let outer = area.rect;
+        let p: Point<i32, Logical> = (pos.x.round() as i32, pos.y.round() as i32).into();
+        if !outer.contains(p) {
+            return None;
+        }
+        let geo = self.geometry(area);
+        let view_pos = self.view_pos(&geo.lanes).round() as i32;
+        let main0 = self.axis.main_pos(working.loc);
+        let cross0 = self.axis.cross_pos(working.loc);
+        let cross_len = self.axis.cross_len(working.size);
+        let pm = self.axis.main_f(pos);
+        let pc = self.axis.cross_f(pos);
+        let bar_between_lanes = |strip_pos: i32| {
+            self.axis.rect(main0 + strip_pos - view_pos - INSERT_BAR / 2, cross0, INSERT_BAR, cross_len)
+        };
+        if geo.lanes.is_empty() {
+            return Some((DropZone::NewLane { index: 0 }, bar_between_lanes(0)));
+        }
+        for (i, (lpos, llen)) in geo.lanes.iter().enumerate() {
+            let start = (main0 + lpos - view_pos) as f64;
+            let end = start + *llen as f64;
+            if pm < start {
+                // In the gap before this lane (or before the first): a new lane here.
+                let at = if i == 0 { 0 } else { lpos - GAP / 2 };
+                return Some((DropZone::NewLane { index: i }, bar_between_lanes(at)));
+            }
+            if pm > end {
+                continue;
+            }
+            let edge = (*llen as f64 * EDGE_SHARE).max(24.0);
+            if pm - start < edge {
+                let at = if i == 0 { 0 } else { lpos - GAP / 2 };
+                return Some((DropZone::NewLane { index: i }, bar_between_lanes(at)));
+            }
+            if end - pm < edge {
+                return Some((DropZone::NewLane { index: i + 1 }, bar_between_lanes(lpos + llen + GAP / 2)));
+            }
+            // Into this lane: before the tile whose midpoint the pointer is above.
+            let first = geo.tiles.iter().position(|(w, _)| self.lanes[i].wins.first() == Some(w)).unwrap_or(0);
+            let n = self.lanes[i].wins.len();
+            let mut index = n;
+            for j in 0..n {
+                let Some((_, r)) = geo.tiles.get(first + j) else { break };
+                let mid = (self.axis.cross_pos(r.loc) + self.axis.cross_len(r.size) / 2) as f64;
+                if pc < mid {
+                    index = j;
+                    break;
+                }
+            }
+            let bar_cross = if index == n {
+                cross0 + cross_len - INSERT_BAR
+            } else {
+                geo.tiles
+                    .get(first + index)
+                    .map(|(_, r)| self.axis.cross_pos(r.loc) - GAP / 2 - INSERT_BAR / 2)
+                    .unwrap_or(cross0)
+            };
+            let bar = self.axis.rect(main0 + lpos - view_pos, bar_cross.max(cross0), *llen, INSERT_BAR);
+            return Some((DropZone::InLane { lane: i, index }, bar));
+        }
+        // Past the last lane: append.
+        let total = geo.total;
+        Some((DropZone::NewLane { index: geo.lanes.len() }, bar_between_lanes(total + GAP / 2)))
+    }
+
+    fn apply_drop(&mut self, dragged: WinId, zone: DropZone) {
+        // Where the dragged window was, so an insert index can be corrected once it
+        // has left its old lane.
+        let was = self.lane_of(dragged);
+        match zone {
+            DropZone::NewLane { index } => {
+                let mut index = index;
+                if let Some((i, _)) = was {
+                    if self.lanes[i].wins.len() == 1 {
+                        if i == index || i + 1 == index {
+                            return; // a lane of its own dropped next to itself: no change
+                        }
+                        if i < index {
+                            index -= 1;
+                        }
+                    }
+                }
+                self.remove_tile(dragged);
+                let index = index.min(self.lanes.len());
+                self.lanes.insert(index, Lane { wins: vec![dragged], size: DEFAULT_LANE });
+                self.active = index;
+            }
+            DropZone::InLane { lane, index } => {
+                let mut lane = lane;
+                let mut index = index;
+                if let Some((i, j)) = was {
+                    if i == lane {
+                        if j == index || j + 1 == index {
+                            return;
+                        }
+                        if j < index {
+                            index -= 1;
+                        }
+                    } else if self.lanes[i].wins.len() == 1 && i < lane {
+                        lane -= 1;
+                    }
+                }
+                self.remove_tile(dragged);
+                if lane >= self.lanes.len() {
+                    self.lanes.push(Lane { wins: vec![dragged], size: DEFAULT_LANE });
+                    self.active = self.lanes.len() - 1;
+                } else {
+                    let index = index.min(self.lanes[lane].wins.len());
+                    self.lanes[lane].wins.insert(index, dragged);
+                    self.active = lane;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Cycle the lane holding `win` through the preset sizes.
+    pub fn cycle_preset(&mut self, win: WinId) -> bool {
+        let Some((i, _)) = self.lane_of(win) else { return false };
+        let cur = self.lanes[i].size;
+        let next = match PRESETS.iter().position(|p| *p == cur) {
+            Some(k) => PRESETS[(k + 1) % PRESETS.len()],
+            None => PRESETS[1],
+        };
+        self.lanes[i].size = next;
+        true
+    }
+
+    /// Insert `win` as a lane of its own after the active lane and bring it into view.
+    fn insert_new_lane(&mut self, win: WinId, view_len: i32) {
+        let at = if self.lanes.is_empty() { 0 } else { (self.active + 1).min(self.lanes.len()) };
+        self.lanes.insert(at, Lane { wins: vec![win], size: DEFAULT_LANE });
+        self.show_lane(at, view_len);
+    }
+}
+
+impl Layout for Smeary {
+    fn name(&self) -> &'static str {
+        match self.axis {
+            Axis::Horizontal => "smeary",
+            Axis::Vertical => "smeary-vertical",
+        }
+    }
+
+    fn map_new(&mut self, space: &mut Space<Window>, area: LayoutArea, window: Window) {
+        let Some(id) = window_state(&window).map(|s| s.id) else {
+            return;
+        };
+        if Mixed::should_float(&window) {
+            self.floating.insert(id);
+            self.auto_handled.insert(id);
+            self.needs_recenter.insert(id);
+            Mixed::map_floating(space, area, window);
+            return;
+        }
+        let view_len = self.axis.main_len(Self::working(area).size);
+        self.insert_new_lane(id, view_len);
+        // Map now so the window exists in the Space; arrange places it.
+        space.map_element(window, area.rect.loc, false);
+    }
+
+    fn adopt(&mut self, space: &mut Space<Window>, area: LayoutArea, window: Window, floating: bool) {
+        let Some(id) = window_state(&window).map(|s| s.id) else {
+            return;
+        };
+        if floating {
+            self.floating.insert(id);
+            self.auto_handled.insert(id);
+            let at = space.element_location(&window);
+            Mixed::map_floating(space, area, window.clone());
+            if let Some(loc) = at {
+                let size = window.geometry().size;
+                let max_x = area.rect.loc.x + (area.rect.size.w - size.w).max(0);
+                let max_y = area.rect.loc.y + (area.rect.size.h - size.h).max(0);
+                let clamped = Point::<i32, Logical>::from((
+                    loc.x.clamp(area.rect.loc.x, max_x.max(area.rect.loc.x)),
+                    loc.y.clamp(area.rect.loc.y, max_y.max(area.rect.loc.y)),
+                ));
+                space.map_element(window, clamped, false);
+            }
+        } else {
+            self.auto_handled.insert(id);
+            let view_len = self.axis.main_len(Self::working(area).size);
+            self.insert_new_lane(id, view_len);
+            space.map_element(window, area.rect.loc, false);
+        }
+    }
+
+    fn forget(&mut self, window: &Window) {
+        if let Some(id) = window_state(window).map(|s| s.id) {
+            self.floating.remove(&id);
+            self.auto_handled.remove(&id);
+            self.needs_recenter.remove(&id);
+            self.remove_tile(id);
+        }
+    }
+
+    fn arrange(&mut self, space: &mut Space<Window>, area: LayoutArea) {
+        // Drop tiles whose window is gone, so a vanished window keeps no lane.
+        let live: HashSet<WinId> = space.elements().filter_map(|w| Some(window_state(w)?.id)).collect();
+        let gone: Vec<WinId> = self
+            .lanes
+            .iter()
+            .flat_map(|l| l.wins.iter().copied())
+            .filter(|w| !live.contains(w))
+            .collect();
+        for w in gone {
+            self.remove_tile(w);
+        }
+        self.floating.retain(|w| live.contains(w));
+
+        let working = Self::working(area);
+        self.view_len = self.axis.main_len(working.size);
+        if self.active >= self.lanes.len() {
+            self.active = self.lanes.len().saturating_sub(1);
+        }
+        // A settled glide collapses to its target.
+        if let Some(g) = self.glide {
+            if g.since.elapsed().as_millis() as u64 >= SCROLL_MS {
+                self.view_off = g.to;
+                self.glide = None;
+            }
+        }
+        self.clamp_view(self.view_len);
+
+        let geo = self.geometry(area);
+        self.recompute_gutters(area, &geo);
+        self.tiles = geo.tiles.clone();
+
+        let by_id: HashMap<WinId, Window> =
+            space.elements().filter_map(|w| Some((window_state(w)?.id, w.clone()))).collect();
+
+        for (id, rect) in &geo.tiles {
+            let Some(window) = by_id.get(id) else { continue };
+            set_placement(window, Placement::Tiled(self.lane_of(*id).map(|(i, _)| i as NodeId).unwrap_or(0)));
+            let unchanged = self.configured.get(id) == Some(rect);
+            if unchanged
+                && space.element_location(window) == Some(rect.loc)
+            {
+                if let Some(toplevel) = window.toplevel() {
+                    toplevel.with_pending_state(|state| super::set_tiled_states(state, true));
+                    toplevel.send_pending_configure();
+                }
+                continue;
+            }
+            // A glide only moves windows: re-map without a configure unless the
+            // size changed, so a scroll never storms the client with configures.
+            let size_changed = self.configured.get(id).map(|r| r.size) != Some(rect.size);
+            space.map_element(window.clone(), rect.loc, false);
+            if let Some(toplevel) = window.toplevel() {
+                toplevel.with_pending_state(|state| {
+                    if size_changed {
+                        state.size = Some(rect.size);
+                    }
+                    super::set_tiled_states(state, true);
+                });
+                toplevel.send_pending_configure();
+            }
+            self.configured.insert(*id, *rect);
+        }
+
+        // Floats stay above the strip, as in Mixed.
+        let floats: Vec<Window> = space
+            .elements()
+            .filter(|w| window_state(w).is_some_and(|s| self.floating.contains(&s.id)))
+            .cloned()
+            .collect();
+        for window in &floats {
+            set_placement(window, Placement::Floating);
+            super::shed_tiled_states(window);
+        }
+        for window in &floats {
+            space.raise_element(window, false);
+        }
+    }
+
+    fn anim_active(&self) -> bool {
+        self.glide
+            .is_some_and(|g| (g.since.elapsed().as_millis() as u64) < SCROLL_MS)
+    }
+
+    fn focus(&mut self, win: WinId) -> bool {
+        let Some((i, _)) = self.lane_of(win) else { return false };
+        if self.view_len <= 0 {
+            self.active = i;
+            return false;
+        }
+        let before = (self.active, self.current_off());
+        self.show_lane(i, self.view_len);
+        (self.active, self.view_off) != before
+    }
+
+    fn scroll(&mut self, delta: f64) -> bool {
+        if self.lanes.is_empty() || self.view_len <= 0 {
+            return false;
+        }
+        let cur = self.current_off();
+        self.glide = None;
+        self.view_off = cur + delta;
+        self.clamp_view(self.view_len);
+        true
+    }
+
+    fn cycle_size(&mut self, win: WinId) -> bool {
+        if !self.cycle_preset(win) {
+            return false;
+        }
+        if let Some((i, _)) = self.lane_of(win) {
+            if self.view_len > 0 {
+                self.show_lane(i, self.view_len);
+            }
+        }
+        true
+    }
+
+    fn gutters(&self) -> &[Gutter] {
+        &self.gutters
+    }
+
+    fn tiles(&self) -> Vec<(WinId, Rectangle<i32, Logical>)> {
+        self.tiles.clone()
+    }
+
+    fn pointer_action(&mut self, space: &Space<Window>, _area: LayoutArea, pos: Point<f64, Logical>) -> PointerAction {
+        if let Some((window, _)) = space.element_under(pos) {
+            if window_state(window).is_some_and(|s| self.floating.contains(&s.id)) {
+                return PointerAction::Move { window: window.clone() };
+            }
+        }
+        match self.gutter_under(pos, GRAB_SLOP) {
+            Some(gutter) => PointerAction::ResizeGutter { gutter },
+            None => PointerAction::None,
+        }
+    }
+
+    fn gutter_axis_at(&self, pos: Point<f64, Logical>, slop: i32) -> Option<Orientation> {
+        self.gutter_under(pos, slop).map(|g| g.axis)
+    }
+
+    fn drop_target(&self, _space: &Space<Window>, area: LayoutArea, pos: Point<f64, Logical>) -> Option<(DropZone, Rectangle<i32, Logical>)> {
+        self.classify_drop(area, pos)
+    }
+
+    fn drag_end(&mut self, space: &mut Space<Window>, area: LayoutArea, window: &Window, pos: Point<f64, Logical>) {
+        let Some(dragged) = window_state(window).map(|s| s.id) else { return };
+        if let Some((zone, _)) = self.classify_drop(area, pos) {
+            self.apply_drop(dragged, zone);
+            for w in space.elements() {
+                if let Some(id) = window_state(w).map(|s| s.id) {
+                    if let Some((i, _)) = self.lane_of(id) {
+                        set_placement(w, Placement::Tiled(i as NodeId));
+                    }
+                }
+            }
+            let view_len = self.axis.main_len(Self::working(area).size);
+            let active = self.active;
+            self.show_lane(active, view_len);
+        }
+    }
+
+    fn resize_gutter(&mut self, gutter: &Gutter, delta_fraction: f32) {
+        let i = gutter.node as usize;
+        if i >= self.lanes.len() || gutter.span <= 0 {
+            return;
+        }
+        let delta = (delta_fraction as f64 * gutter.span as f64).round() as i32;
+        if gutter.axis == self.axis.main_orientation() {
+            let view_len = self.view_len.max(gutter.span);
+            let cur = Self::lane_len(self.lanes[i].size, view_len);
+            self.lanes[i].size = LaneSize::Fixed((cur + delta).clamp(MIN_LANE, view_len));
+        } else {
+            let j = gutter.boundary.saturating_sub(1);
+            let Some(win) = self.lanes[i].wins.get(j).copied() else { return };
+            let cur = self
+                .tiles
+                .iter()
+                .find(|(w, _)| *w == win)
+                .map(|(_, r)| self.axis.cross_len(r.size))
+                .unwrap_or(MIN_TILE);
+            let max = (gutter.span - GAP * (self.lanes[i].wins.len() as i32 - 1)).max(MIN_TILE);
+            self.fixed_cross.insert(win, (cur + delta).clamp(MIN_TILE, max));
+        }
+    }
+
+    fn allows_floating(&self) -> bool {
+        true
+    }
+
+    fn floats(&self, win: WinId) -> bool {
+        self.floating.contains(&win)
+    }
+
+    fn wants_float(&self, window: &Window) -> bool {
+        Mixed::should_float(window)
+    }
+
+    fn is_user_decided(&self, id: WinId) -> bool {
+        self.auto_handled.contains(&id)
+    }
+
+    fn tracks(&self, win: WinId) -> bool {
+        self.floating.contains(&win) || self.lane_of(win).is_some()
+    }
+
+    fn toggle_float(&mut self, space: &mut Space<Window>, area: LayoutArea, window: &Window) {
+        let Some(id) = window_state(window).map(|s| s.id) else { return };
+        self.auto_handled.insert(id);
+        self.needs_recenter.remove(&id);
+        if self.floating.remove(&id) {
+            let view_len = self.axis.main_len(Self::working(area).size);
+            self.insert_new_lane(id, view_len);
+        } else {
+            self.remove_tile(id);
+            self.floating.insert(id);
+            set_placement(window, Placement::Floating);
+            super::shed_tiled_states(window);
+            let _ = space;
+        }
+    }
+
+    fn autofloat_dialog(&mut self, space: &mut Space<Window>, area: LayoutArea, window: &Window) -> bool {
+        let Some(id) = window_state(window).map(|s| s.id) else { return false };
+        if self.floating.contains(&id) || self.auto_handled.contains(&id) || !Mixed::should_float(window) {
+            return false;
+        }
+        self.remove_tile(id);
+        self.floating.insert(id);
+        self.auto_handled.insert(id);
+        self.needs_recenter.insert(id);
+        set_placement(window, Placement::Floating);
+        if let Some(toplevel) = window.toplevel() {
+            toplevel.with_pending_state(|state| {
+                super::set_tiled_states(state, false);
+                state.bounds = Some(area.rect.size);
+                state.size = None;
+            });
+            toplevel.send_pending_configure();
+        }
+        Mixed::center_over_parent(space, area, window);
+        true
+    }
+
+    fn settle_recenter(&mut self, space: &mut Space<Window>, area: LayoutArea, window: &Window) -> bool {
+        let Some(id) = window_state(window).map(|s| s.id) else { return false };
+        if !self.needs_recenter.remove(&id) {
+            return false;
+        }
+        Mixed::center_over_parent(space, area, window);
+        true
+    }
+
+    fn snapshot(&self, space: &Space<Window>) -> LayoutSnapshot {
+        let geo_of = |win: WinId| {
+            space
+                .elements()
+                .find(|w| window_state(w).is_some_and(|s| s.id == win))
+                .map(|w| Rectangle::new(space.element_location(w).unwrap_or_default(), w.geometry().size))
+                .unwrap_or_default()
+        };
+        let mut items = Vec::new();
+        for (i, lane) in self.lanes.iter().enumerate() {
+            for win in &lane.wins {
+                items.push((*win, geo_of(*win), Placement::Tiled(i as NodeId)));
+            }
+        }
+        for w in space.elements() {
+            if let Some(s) = window_state(w) {
+                if self.floating.contains(&s.id) {
+                    let loc = space.element_location(w).unwrap_or_default();
+                    items.push((s.id, Rectangle::new(loc, w.geometry().size), Placement::Floating));
+                }
+            }
+        }
+        LayoutSnapshot { items }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area(w: i32, h: i32) -> LayoutArea {
+        LayoutArea {
+            rect: Rectangle::new((0, 0).into(), (w, h).into()),
+            scroll: (0.0, 0.0).into(),
+        }
+    }
+
+    fn strip(axis: Axis, lanes: &[&[WinId]]) -> Smeary {
+        let mut s = Smeary::new(axis);
+        for wins in lanes {
+            s.lanes.push(Lane { wins: wins.to_vec(), size: DEFAULT_LANE });
+        }
+        s
+    }
+
+    #[test]
+    fn lanes_never_shrink_to_make_room() {
+        let a = area(1000, 600);
+        let mut s = strip(Axis::Horizontal, &[&[1], &[2], &[3], &[4]]);
+        s.view_len = 1000 - 2 * GAP;
+        let geo = s.geometry(a);
+        let len = geo.lanes[0].1;
+        assert!(geo.lanes.iter().all(|(_, l)| *l == len), "every half-lane is the same length");
+        assert!(geo.total > 1000, "four half-lanes overflow the view: {}", geo.total);
+        // Windows keep the lane's full cross extent.
+        for (_, r) in &geo.tiles {
+            assert_eq!(r.size.h, 600 - 2 * GAP);
+        }
+    }
+
+    #[test]
+    fn vertical_is_the_same_strip_transposed() {
+        let h = strip(Axis::Horizontal, &[&[1, 2], &[3]]);
+        let v = strip(Axis::Vertical, &[&[1, 2], &[3]]);
+        let gh = h.geometry(area(1000, 600));
+        let gv = v.geometry(area(600, 1000));
+        assert_eq!(gh.lanes, gv.lanes);
+        for ((_, rh), (_, rv)) in gh.tiles.iter().zip(&gv.tiles) {
+            assert_eq!((rh.loc.x, rh.loc.y, rh.size.w, rh.size.h), (rv.loc.y, rv.loc.x, rv.size.h, rv.size.w));
+        }
+    }
+
+    #[test]
+    fn fit_rule_moves_the_least() {
+        // Fully visible already: stay.
+        assert_eq!(Smeary::fit_offset(-100.0, 300, 1000), -100.0);
+        // Lane starts before the view: align its start (with padding).
+        assert_eq!(Smeary::fit_offset(50.0, 300, 1000), -(GAP as f64));
+        // Lane ends past the view: align its end.
+        let end = -((1000 - 300) as f64 - GAP as f64);
+        assert_eq!(Smeary::fit_offset(-900.0, 300, 1000), end);
+        // Longer than the view: start-aligned, no padding.
+        assert_eq!(Smeary::fit_offset(-50.0, 1500, 1000), 0.0);
+    }
+
+    #[test]
+    fn a_new_lane_lands_after_the_active_one_and_comes_into_view() {
+        let a = area(1000, 600);
+        let mut s = strip(Axis::Horizontal, &[&[1], &[2], &[3]]);
+        s.active = 0;
+        s.view_len = a.rect.size.w - 2 * GAP;
+        s.insert_new_lane(9, s.view_len);
+        assert_eq!(s.lanes.iter().map(|l| l.wins[0]).collect::<Vec<_>>(), vec![1, 9, 2, 3]);
+        assert_eq!(s.active, 1);
+        // Force the glide to settle, then check it is on screen.
+        s.view_off = s.glide.map(|g| g.to).unwrap_or(s.view_off);
+        s.glide = None;
+        let geo = s.geometry(a);
+        let (_, r) = geo.tiles.iter().find(|(w, _)| *w == 9).unwrap();
+        assert!(r.loc.x >= 0 && r.loc.x + r.size.w <= 1000, "new lane visible: {r:?}");
+    }
+
+    #[test]
+    fn drops_classify_edges_gaps_and_lane_interiors() {
+        let a = area(1000, 600);
+        let mut s = strip(Axis::Horizontal, &[&[1], &[2, 3]]);
+        s.view_len = 1000 - 2 * GAP;
+        let geo = s.geometry(a);
+        let (l0, l1) = (geo.lanes[0], geo.lanes[1]);
+        let x0 = (GAP + l0.0) as f64;
+        // Near the start edge of lane 0: a new lane before it.
+        let (z, _) = s.classify_drop(a, (x0 + 5.0, 300.0).into()).unwrap();
+        assert_eq!(z, DropZone::NewLane { index: 0 });
+        // Middle of lane 0 → into it, after its only window (pointer below the mid).
+        let (z, _) = s.classify_drop(a, (x0 + l0.1 as f64 / 2.0, 500.0).into()).unwrap();
+        assert_eq!(z, DropZone::InLane { lane: 0, index: 1 });
+        // Middle of lane 1, upper half → before window 2.
+        let x1 = (GAP + l1.0) as f64 + l1.1 as f64 / 2.0;
+        let (z, _) = s.classify_drop(a, (x1, 40.0).into()).unwrap();
+        assert_eq!(z, DropZone::InLane { lane: 1, index: 0 });
+        // Outside the area: nothing.
+        assert!(s.classify_drop(a, (-5.0, 10.0).into()).is_none());
+        // Applying: moving window 1 into lane 1 between 2 and 3 empties lane 0.
+        s.apply_drop(1, DropZone::InLane { lane: 1, index: 1 });
+        assert_eq!(s.lanes.len(), 1);
+        assert_eq!(s.lanes[0].wins, vec![2, 1, 3]);
+        // Dropping a lone lane next to itself changes nothing.
+        let mut t = strip(Axis::Horizontal, &[&[1], &[2]]);
+        t.apply_drop(1, DropZone::NewLane { index: 1 });
+        assert_eq!(t.lanes.iter().map(|l| l.wins.clone()).collect::<Vec<_>>(), vec![vec![1], vec![2]]);
+        t.apply_drop(1, DropZone::NewLane { index: 2 });
+        assert_eq!(t.lanes.iter().map(|l| l.wins.clone()).collect::<Vec<_>>(), vec![vec![2], vec![1]]);
+    }
+
+    #[test]
+    fn gutter_drags_fix_lane_and_tile_sizes() {
+        let a = area(1000, 600);
+        let mut s = strip(Axis::Horizontal, &[&[1, 2], &[3]]);
+        s.view_len = 1000 - 2 * GAP;
+        let geo = s.geometry(a);
+        s.recompute_gutters(a, &geo);
+        assert_eq!(s.gutters.len(), 2, "one lane gutter and one tile gutter");
+        s.tiles = geo.tiles.clone();
+        let lane_gutter = s.gutters.iter().find(|g| g.axis == Orientation::Horizontal).copied().unwrap();
+        let before = geo.lanes[0].1;
+        s.resize_gutter(&lane_gutter, 0.1);
+        let after = Smeary::lane_len(s.lanes[0].size, s.view_len);
+        assert_eq!(after, before + (0.1 * lane_gutter.span as f64).round() as i32);
+        let tile_gutter = s.gutters.iter().find(|g| g.axis == Orientation::Vertical).copied().unwrap();
+        s.resize_gutter(&tile_gutter, -0.5);
+        assert_eq!(s.fixed_cross.get(&1), Some(&MIN_TILE), "clamped at the minimum");
+        // A drag through the whole span cannot push a lane past the view.
+        s.resize_gutter(&lane_gutter, 5.0);
+        assert_eq!(Smeary::lane_len(s.lanes[0].size, s.view_len), s.view_len);
+    }
+
+    #[test]
+    fn scrolling_stays_within_the_strip() {
+        let a = area(1000, 600);
+        let mut s = strip(Axis::Horizontal, &[&[1], &[2], &[3], &[4]]);
+        s.view_len = 1000 - 2 * GAP;
+        assert!(s.scroll(-10_000.0));
+        let geo = s.geometry(a);
+        assert_eq!(geo.tiles[0].1.loc.x, GAP, "cannot scroll before the first lane");
+        assert!(s.scroll(10_000.0));
+        let geo = s.geometry(a);
+        let last = geo.tiles.last().unwrap().1;
+        assert_eq!(last.loc.x + last.size.w, 1000 - GAP, "cannot scroll past the last lane");
+        // A strip shorter than the view never scrolls.
+        let mut t = strip(Axis::Horizontal, &[&[1]]);
+        t.view_len = s.view_len;
+        t.scroll(500.0);
+        assert_eq!(t.geometry(a).tiles[0].1.loc.x, GAP);
+        // Nothing to scroll: not consumed.
+        let mut e = Smeary::new(Axis::Horizontal);
+        e.view_len = 900;
+        assert!(!e.scroll(10.0));
+    }
+
+    #[test]
+    fn snapshot_round_trips_lanes_and_floats() {
+        let s = strip(Axis::Vertical, &[&[1, 2], &[3]]);
+        let items = vec![
+            (1, Rectangle::default(), Placement::Tiled(0)),
+            (2, Rectangle::default(), Placement::Tiled(0)),
+            (3, Rectangle::default(), Placement::Tiled(1)),
+            (4, Rectangle::default(), Placement::Floating),
+        ];
+        let back = Smeary::from_snapshot(&LayoutSnapshot { items }, s.axis);
+        assert_eq!(back.lanes.iter().map(|l| l.wins.clone()).collect::<Vec<_>>(), vec![vec![1, 2], vec![3]]);
+        assert!(back.floats(4));
+        assert!(back.tracks(3) && back.tracks(4) && !back.tracks(5));
+    }
+
+    #[test]
+    fn removing_the_active_lane_keeps_the_anchor_valid() {
+        let mut s = strip(Axis::Horizontal, &[&[1], &[2], &[3]]);
+        s.active = 2;
+        s.remove_tile(3);
+        assert_eq!(s.active, 1);
+        s.remove_tile(1);
+        assert_eq!(s.active, 0);
+        s.remove_tile(2);
+        assert_eq!(s.active, 0);
+        assert!(s.lanes.is_empty());
+    }
+}

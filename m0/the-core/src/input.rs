@@ -1262,6 +1262,43 @@ impl TheCore {
                     }
                     return;
                 }
+                // A Smeary workspace pans its strip: Super+Shift+wheel anywhere, or a
+                // plain wheel over empty desktop with no window under the pointer.
+                // Super+wheel alone keeps walking workspaces below. A static layout
+                // consumes nothing, so the event carries on to the client.
+                {
+                    let (logo, shift) = self
+                        .seat
+                        .get_keyboard()
+                        .map(|k| {
+                            let m = k.modifier_state();
+                            (m.logo, m.shift)
+                        })
+                        .unwrap_or((false, false));
+                    let pointer_loc = self
+                        .seat
+                        .get_pointer()
+                        .map(|p| p.current_location())
+                        .unwrap_or_default();
+                    let over_desktop = self.space.element_under(pointer_loc).is_none();
+                    if !self.overview_showing()
+                        && self.focused_layer.is_none()
+                        && ((logo && shift) || (!logo && over_desktop))
+                    {
+                        let amount = if vertical_amount != 0.0 {
+                            vertical_amount
+                        } else {
+                            horizontal_amount
+                        };
+                        // A wheel notch is 15 units: ~90 px per notch. A finger
+                        // swipe already comes in pixels and wants a lighter touch.
+                        let px = if source == AxisSource::Finger { amount * 1.5 } else { amount * 6.0 };
+                        if px != 0.0 && self.layout_scroll_at(pointer_loc, px) {
+                            self.overview_scroll_accum = 0.0;
+                            return;
+                        }
+                    }
+                }
                 // SUPER + wheel on the desktop: same workspace walk as the
                 // overview (one step per notch, accumulated for trackpads, no
                 // wrap) — the chord GNOME users reach for without opening the

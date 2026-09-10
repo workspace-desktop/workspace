@@ -9,7 +9,7 @@ import Gio from 'gi://Gio';
 
 import { page, group, comboRow, row, dim, plannedRow, spinRow, switchRow, readConfig, writeConfigPatch } from '../lib/widgets.js';
 
-const LAYOUTS = ['mixed', 'tiled', 'rows', 'monocle', 'spiral', 'dwindle', 'floating'];
+const LAYOUTS = ['mixed', 'tiled', 'rows', 'monocle', 'spiral', 'dwindle', 'smeary', 'smeary-vertical', 'floating'];
 const LAYOUT_LABELS = [
     'Mixed (float + tile zones)',
     'Tiled (BSP)',
@@ -17,6 +17,8 @@ const LAYOUT_LABELS = [
     'Monocle (one at a time)',
     'Spiral',
     'Dwindle',
+    'Smeary (lanes side by side, scrolls sideways)',
+    'Smeary (lanes stacked, scrolls up and down)',
     'Floating',
 ];
 
