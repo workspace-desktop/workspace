@@ -9,6 +9,7 @@
 // part with a log and fall back to today's single top bar. An explicit `bars: []` is valid:
 // the editor uses it when the user deliberately deletes their final bar.
 
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
 export const CONFIG_VERSION = 1;

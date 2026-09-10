@@ -105,7 +105,12 @@ function update(mutator) {
             _status?.set_label('Another program changed the config just now; this change was not saved. Try it again.');
             return false;
         }
-        GLib.file_set_contents(target, `${JSON.stringify(raw, null, 2)}\n`);
+        // file_set_contents reports a refused write as false, not as a throw.
+        if (!GLib.file_set_contents(target, `${JSON.stringify(raw, null, 2)}\n`)) {
+            log(`wallpaper-settings: could not write ${target}`);
+            _status?.set_label('This change was not saved: the config file could not be written.');
+            return false;
+        }
         _status?.set_label(STATUS_OK);
         return true;
     } catch (e) {
