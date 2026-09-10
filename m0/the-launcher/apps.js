@@ -49,13 +49,36 @@ export function reap(pid) {
 // starts them with the HOST's WAYLAND_DISPLAY. Throws on a bad Exec or spawn failure.
 // `paths` (optional) substitute the spec's file/URL field codes — %f/%F as quoted
 // paths, %u/%U as quoted URIs — so a handler app opens the given files (used by the
-// desktop icons; the launcher itself always launches bare).
-export function spawnOnCore(info, paths = []) {
+// desktop icons; the launcher itself always launches bare). `uris` (optional) are
+// non-file URIs for %u/%U, for a scheme handler (a browser for https:).
+export function spawnOnCore(info, paths = [], uris = []) {
+    // Terminal=true (btop, vim, a game's console launcher): the entry wants a
+    // terminal around its command, and only GIO knows the user's terminal and how
+    // to wrap for it. Launch through GIO then — with the layer-shell preload
+    // stripped through the launch context, which is what the direct spawn does.
+    // Terminal entries are never DBus-activated (GIO spawns the terminal itself),
+    // so the host-display half does not apply; app.slice is the one thing this
+    // path forgoes.
+    if (typeof info.get_boolean === 'function' && info.get_boolean('Terminal')) {
+        const ctx = new Gio.AppLaunchContext();
+        const preload = childEnv().find((e) => e.startsWith('LD_PRELOAD='));
+        if (preload) ctx.setenv('LD_PRELOAD', preload.slice('LD_PRELOAD='.length));
+        else ctx.unsetenv('LD_PRELOAD');
+        const files = paths.map((p) => Gio.File.new_for_path(p));
+        log(`spawnOnCore: ${info.get_id() || '?'} -> a terminal (Terminal=true)`);
+        const ok = uris.length ? info.launch_uris(uris, ctx) : info.launch(files, ctx);
+        if (!ok) throw new Error(`launch failed for ${info.get_id()}`);
+        return;
+    }
     const cmd = info.get_commandline();
     // DBusActivatable entries may legitimately omit Exec — fall back to launch()
     // (may open on the host, but launching beats refusing).
     if (!cmd) {
         const files = paths.map((p) => Gio.File.new_for_path(p));
+        if (uris.length) {
+            if (!info.launch_uris(uris, null)) throw new Error(`launch failed for ${info.get_id()}`);
+            return;
+        }
         if (!info.launch(files, null)) throw new Error(`launch failed for ${info.get_id()}`);
         return;
     }
@@ -69,7 +92,9 @@ export function spawnOnCore(info, paths = []) {
     const desktopPath = typeof info.get_filename === 'function' ? info.get_filename() : null;
     const name = info.get_name();
     const qPaths = paths.map((p) => GLib.shell_quote(p)).join(' ');
-    const qUris = paths.map((p) => GLib.shell_quote(Gio.File.new_for_path(p).get_uri())).join(' ');
+    const qUris = [...paths.map((p) => Gio.File.new_for_path(p).get_uri()), ...uris]
+        .map((u) => GLib.shell_quote(u))
+        .join(' ');
     const stripped = cmd
         .replace(/%%/g, '\x00')
         .replace(/%i/g, iconName ? `--icon ${GLib.shell_quote(iconName)}` : '')
@@ -82,6 +107,23 @@ export function spawnOnCore(info, paths = []) {
         .trim();
     const [ok, argv] = GLib.shell_parse_argv(stripped);
     if (!ok || argv.length === 0) throw new Error(`unparseable Exec: ${cmd}`);
+    // An Exec with no file/URL field code still gets what it was asked to open,
+    // appended — GIO's rule (`Exec=gedit` opens the file handed to it). URIs as
+    // given when there are any, else the paths.
+    if (!/%[fFuU]/.test(cmd.replace(/%%/g, '')) && (paths.length || uris.length)) {
+        argv.push(...(uris.length ? [...paths.map((p) => Gio.File.new_for_path(p).get_uri()), ...uris] : paths));
+    }
+    // Path= is the directory the entry asked to start in (GIO honoured it too).
+    const workDir = typeof info.get_string === 'function' ? info.get_string('Path') : null;
+    spawnArgvOnCore(argv, info.get_id() || '?', workDir || null);
+}
+
+// Spawn an argv the way spawnOnCore does — the layer-shell preload stripped, into
+// app.slice under a systemd session, stdio detached, one log line — for a caller
+// that has a command rather than a .desktop entry (a pinned AppImage, a script
+// widget's action). `label` names the launch in the log line; `workDir` is the
+// working directory (a .desktop entry's Path=), or null for ours.
+export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null) {
     // APP SURVIVAL: under a systemd session, launch into a transient app.slice
     // scope so the app lives OUTSIDE the compositor's control-group and a
     // compositor crash+restart can't SIGKILL it (mirrors the-core's launch).
@@ -99,7 +141,7 @@ export function spawnOnCore(info, paths = []) {
     // program" is what this has to answer, and it does not need the names of somebody's
     // documents to answer it.
     log(
-        `spawnOnCore: ${info.get_id() || '?'} -> ${launchArgv[0] || '?'}`
+        `spawnOnCore: ${label} -> ${launchArgv[0] || '?'}`
         + ` (${Math.max(0, launchArgv.length - 1)} arg(s))`
     );
     // Detach the app's stdio from ours (mirrors the-core's launch). Every shell
@@ -108,7 +150,7 @@ export function spawnOnCore(info, paths = []) {
     // outlives the compositor. One chatty app can fill the disk (OBS wrote 5.0 GB of
     // v4l2 errors there in an evening), and a full disk is a session that won't start.
     GLib.spawn_async(
-        null,
+        workDir,
         launchArgv,
         childEnv(),
         GLib.SpawnFlags.SEARCH_PATH
@@ -116,6 +158,40 @@ export function spawnOnCore(info, paths = []) {
             | GLib.SpawnFlags.STDERR_TO_DEV_NULL,
         null
     );
+}
+
+// Open a file or URI with its default handler, ON the Core: the handler is
+// resolved here and spawned through spawnOnCore, because
+// Gio.AppInfo.launch_default_for_uri() inherits this process's LD_PRELOAD (the
+// layer-shell shim, fatal to GTK2/3 apps) and can DBus-activate the handler on the
+// HOST session when nested. Falls back to GIO when no handler is registered —
+// launching beats refusing. Throws when nothing can open it.
+export function openUriOnCore(uri) {
+    const file = Gio.File.new_for_uri(uri);
+    if (file.get_path() !== null) {
+        const path = file.get_path();
+        // A file that is gone or unreadable (a stale recent, a deleted pin) has no
+        // content type to ask for; the GIO fallback below gets to say so.
+        let handler = null;
+        try {
+            const info = file.query_info('standard::content-type', Gio.FileQueryInfoFlags.NONE, null);
+            handler = Gio.AppInfo.get_default_for_type(info.get_content_type(), false);
+        } catch (e) {
+            handler = null;
+        }
+        if (handler) {
+            spawnOnCore(handler, [path]);
+            return;
+        }
+    } else {
+        const scheme = GLib.uri_parse_scheme(uri);
+        const handler = scheme ? Gio.AppInfo.get_default_for_uri_scheme(scheme) : null;
+        if (handler) {
+            spawnOnCore(handler, [], [uri]);
+            return;
+        }
+    }
+    if (!Gio.AppInfo.launch_default_for_uri(uri, null)) throw new Error(`nothing opens ${uri}`);
 }
 
 // Prefix argv with `systemd-run --user --scope --slice=app.slice` when the

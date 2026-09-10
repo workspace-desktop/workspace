@@ -27,6 +27,7 @@ import system from 'system';
 import { attachDesktopMenu } from './desktop-menu.js';
 import { enterEditMode, resumeEditModeIfActive } from './edit-mode.js';
 import { attachDesktopIcons, closeDesktopPopovers } from './desktop-icons.js';
+import { fileMtime } from './mtime.js';
 
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
 const SETTINGS_PATH = GLib.build_filenamev([SELF_DIR, 'settings.js']);
@@ -1004,6 +1005,7 @@ function appendBar(edge) {
             }
             GLib.file_set_contents(target, json);
         }
+        const before = fileMtime(target);
         const [ok, bytes] = GLib.file_get_contents(target);
         if (!ok) throw new Error(`cannot read ${target}`);
         const raw = JSON.parse(new TextDecoder().decode(bytes));
@@ -1023,6 +1025,9 @@ function appendBar(edge) {
             autoMount: false, // starts EMPTY — populate via the bar's editor
             items: [],
         });
+        // Another writer got in between the read and this write (the settings
+        // app, the bar's editor): nothing is written, or their change is gone.
+        if (fileMtime(target) !== before) throw new Error('config.json changed under us; not overwriting');
         GLib.file_set_contents(target, `${JSON.stringify(raw, null, 2)}\n`);
         log(`the-wallpaper: added '${id}' (${edge}) to ${target}`);
     } catch (e) {

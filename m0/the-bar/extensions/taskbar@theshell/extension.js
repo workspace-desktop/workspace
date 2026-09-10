@@ -476,7 +476,8 @@ export function enable(ctx) {
                     entries.push({
                         label: 'New Window',
                         activate: () => {
-                            try { info.launch([], null); } catch (e) {
+                            // On the Core, in app.slice — see ctx.launchApp.
+                            try { ctx.launchApp(info); } catch (e) {
                                 ctx.logError(e, 'taskbar: New Window failed');
                             }
                         },

@@ -1,0 +1,13 @@
+[Unit]
+Description=Workspace component recovery, every 30 s while the session runs
+Documentation=file:%h/.local/share/workspace/RUNNING-AS-A-SESSION.md
+# Pulled in by the compositor unit (Wants=), stopped with the session.
+PartOf=workspace-session.target
+
+[Timer]
+OnActiveSec=30s
+OnUnitActiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=workspace-session.target
