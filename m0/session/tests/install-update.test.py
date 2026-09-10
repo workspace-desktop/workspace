@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise installer/updater behavior without root, real services, or Rust builds."""
+import json
 import os
 import pty
 from pathlib import Path
@@ -13,7 +14,7 @@ REPO = Path(__file__).resolve().parents[3]
 # These commands see a temporary home and redirect system destinations into a
 # fixture directory. No sudo or systemctl invocation reaches the host.
 COMMAND = r'''#!/usr/bin/env python3
-import os, pathlib, subprocess, sys
+import json, os, pathlib, subprocess, sys
 name = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
 root = pathlib.Path(os.environ['FIXTURE_ROOT'])
@@ -31,13 +32,25 @@ if name == 'sudo':
         while i < len(args):
             if args[i] in ('-o', '-g'): i += 2; continue
             clean.append(mapped(args[i])); i += 1
-        sys.exit(real('install', clean))
-    if args[:2] == ['systemctl', 'daemon-reload']: sys.exit(0)
+        result = real('install', clean)
+        if result == 0:
+            owners_path = root / 'owners.json'
+            owners = json.loads(owners_path.read_text()) if owners_path.exists() else {}
+            owners[args[-1]] = '0:0'
+            owners_path.write_text(json.dumps(owners))
+        sys.exit(result)
+    if args[:2] == ['systemctl', 'daemon-reload']:
+        sys.exit(1 if os.environ.get('FAIL_RELOAD') == '1' else 0)
     sys.exit(98)
 if name in ('cmp', 'stat'):
     if name == 'stat' and args[:2] == ['-c', '%u:%g']:
-        if pathlib.Path(mapped(args[-1])).exists(): print('0:0'); sys.exit(0)
-        sys.exit(1)
+        dest = pathlib.Path(mapped(args[-1]))
+        if not dest.exists(): sys.exit(1)
+        owners_path = root / 'owners.json'
+        owners = json.loads(owners_path.read_text()) if owners_path.exists() else {}
+        actual = dest.stat()
+        print(owners.get(args[-1], f'{actual.st_uid}:{actual.st_gid}'))
+        sys.exit(0)
     sys.exit(real(name, [mapped(a) for a in args]))
 if name == 'systemctl':
     with (root / 'calls').open('a') as f: f.write('systemctl ' + ' '.join(args) + '\n')
@@ -139,6 +152,7 @@ class InstallUpdateTests(unittest.TestCase):
     def test_relative_and_absolute_cargo_target_directories(self):
         for target in ['custom-target', str(self.root / 'shared-target')]:
             with self.subTest(target=target):
+                shutil.rmtree(self.root / 'system', ignore_errors=True)
                 self.env['CARGO_TARGET_DIR'] = target
                 self.run_script('workspace-update.sh', str(self.tree), '--no-restart')
                 self.assertTrue((self.root / 'system/usr/lib/workspace/the-resolver-ctl').exists())
@@ -196,6 +210,37 @@ class InstallUpdateTests(unittest.TestCase):
         self.assertIn('the-core cargo build', self.calls())
         self.assertIn('the-resolver cargo build', self.calls())
 
+    def test_failed_system_reload_still_completes_user_install(self):
+        self.env['FAIL_RELOAD'] = '1'
+        result = self.run_script('install-systemd-session.sh')
+        self.assertIn('systemd reload failed', result.stdout)
+        self.assertIn('==> Done.', result.stdout)
+        chooser = self.home / '.config/xdg-desktop-portal-wlr/Workspace'
+        self.assertTrue(chooser.exists())
+        # The deferred script must also explain a failed reload and finish.
+        shutil.rmtree(self.root / 'system')
+        self.env['DENY_SUDO'] = '1'
+        self.run_script('install-systemd-session.sh', '--no-build')
+        self.env.pop('DENY_SUDO')
+        pending = self.home / '.local/share/workspace/pending-root-step.sh'
+        result = subprocess.run(['bash', str(pending)], env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('systemd reload failed', result.stdout)
+
+    def test_wrong_ownership_is_repaired(self):
+        self.run_script('install-systemd-session.sh')
+        # Simulate ownership separately: fixtures must never chown host files.
+        path = '/usr/lib/workspace/the-resolver-ctl'
+        owners_file = self.root / 'owners.json'
+        owners = json.loads(owners_file.read_text())
+        owners[path] = '1234:1234'
+        owners_file.write_text(json.dumps(owners))
+        self.clear_calls()
+        self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertEqual(json.loads(owners_file.read_text())[path], '0:0')
+        self.assertIn('-o root -g root', self.calls())
+        self.assertIn(path, self.calls())
+
     def test_wrong_mode_is_repaired(self):
         self.run_script('install-systemd-session.sh')
         installed = self.root / 'system/usr/lib/workspace/the-resolver-ctl'
@@ -224,17 +269,23 @@ class PackagingTests(unittest.TestCase):
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text('#!/bin/sh\nexit 0\n')
                 p.chmod(0o755)
-            env = dict(os.environ)
-            env.pop('ARCH', None)
-            result = subprocess.run(['bash', str(REPO / '.github/scripts/package-nightly.sh'),
-                                     'test-fixture', 'dist'], cwd=root, env=env, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            archive = next((root / 'dist').glob('*.tar.zst'))
-            info = subprocess.check_output(['tar', '--zstd', '-xOf', str(archive),
-                                            'workspace-test-fixture/m0/BUILD-INFO'], text=True)
-            self.assertIn('arch=' + os.uname().machine + '\n', info)
-            subprocess.run(['sha256sum', '-c', archive.name + '.sha256'],
-                           cwd=root / 'dist', check=True, capture_output=True)
+            for arch in [None, 'not-the-native-architecture']:
+                with self.subTest(arch=arch):
+                    env = dict(os.environ)
+                    if arch is None: env.pop('ARCH', None)
+                    else: env['ARCH'] = arch
+                    result = subprocess.run(['bash', str(REPO / '.github/scripts/package-nightly.sh'),
+                                             'test-fixture', 'dist'], cwd=root, env=env,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    archive = root / 'dist' / f'workspace-test-fixture-{os.uname().machine}.tar.zst'
+                    self.assertTrue(archive.exists())
+                    info = subprocess.check_output(['tar', '--zstd', '-xOf', str(archive),
+                                                    'workspace-test-fixture/m0/BUILD-INFO'], text=True)
+                    self.assertIn('arch=' + os.uname().machine + '\n', info)
+                    subprocess.run(['sha256sum', '-c', archive.name + '.sha256'],
+                                   cwd=root / 'dist', check=True, capture_output=True)
+                    shutil.rmtree(root / 'dist')
 
 
 if __name__ == '__main__':

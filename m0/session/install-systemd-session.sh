@@ -24,9 +24,12 @@ mkdir -p "$PREFIX"
 # and says so; taking it again here (a new open file description) would deadlock.
 if [ "${WORKSPACE_INSTALL_LOCK_HELD:-}" != 1 ] && command -v flock >/dev/null 2>&1; then
     exec 9>"$PREFIX/.install.lock"
-    if ! flock -w 120 9; then
-        echo "another install is running (waited 120s); giving up" >&2
-        exit 1
+    if ! flock -n 9; then
+        echo "another install is running; waiting for it (up to an hour)"
+        if ! flock -w 3600 9; then
+            echo "still locked after an hour; giving up" >&2
+            exit 1
+        fi
     fi
 fi
 
@@ -188,7 +191,7 @@ for spec in "${ROOT_FILES[@]}"; do
     fi
 done
 if [ "$ROOT_RELOAD" = 1 ]; then
-    root_cmds+=("sudo systemctl daemon-reload")
+    root_cmds+=("sudo systemctl daemon-reload || echo 'NOTE: systemd reload failed; run sudo systemctl daemon-reload when the system bus is available.'")
 fi
 if [ "$RESOLVER_CHANGED" = 1 ]; then
     root_cmds+=("echo 'Resolver binaries updated. If DNS uses Workspace, run sudo systemctl restart workspace-resolver to load them.'")
@@ -203,7 +206,9 @@ elif command -v sudo >/dev/null 2>&1 \
         echo "    sudo install -Dm$mode $src $dest"
         sudo install -D -o root -g root -m "$mode" "$src" "$dest"
     done
-    if [ "$ROOT_RELOAD" = 1 ]; then sudo systemctl daemon-reload; fi
+    if [ "$ROOT_RELOAD" = 1 ]; then
+        sudo systemctl daemon-reload || echo "    NOTE: systemd reload failed; run sudo systemctl daemon-reload when the system bus is available."
+    fi
     if [ "$RESOLVER_CHANGED" = 1 ]; then
         echo "    Resolver binaries updated. If DNS uses Workspace, run sudo systemctl restart workspace-resolver to load them."
     fi
