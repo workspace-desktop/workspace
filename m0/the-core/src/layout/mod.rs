@@ -825,13 +825,27 @@ pub fn window_is_opaque(window: &Window) -> bool {
     if geo.size.w <= 0 || geo.size.h <= 0 {
         return false;
     }
-    let probes = [
-        (geo.loc.x + geo.size.w / 2, geo.loc.y + geo.size.h / 2),
-        (geo.loc.x + geo.size.w / 4, geo.loc.y + geo.size.h / 4),
-        (geo.loc.x + geo.size.w * 3 / 4, geo.loc.y + geo.size.h / 4),
-        (geo.loc.x + geo.size.w / 4, geo.loc.y + geo.size.h * 3 / 4),
-        (geo.loc.x + geo.size.w * 3 / 4, geo.loc.y + geo.size.h * 3 / 4),
-    ];
+    // The geometry is the client's: computed wide, and a probe that does not fit
+    // an i32 is a geometry no real window has, so "not opaque" (review).
+    let (x, y, w, h) = (
+        i64::from(geo.loc.x),
+        i64::from(geo.loc.y),
+        i64::from(geo.size.w),
+        i64::from(geo.size.h),
+    );
+    let mut probes = [(0i32, 0i32); 5];
+    for (slot, (px, py)) in probes.iter_mut().zip([
+        (x + w / 2, y + h / 2),
+        (x + w / 4, y + h / 4),
+        (x + w * 3 / 4, y + h / 4),
+        (x + w / 4, y + h * 3 / 4),
+        (x + w * 3 / 4, y + h * 3 / 4),
+    ]) {
+        let (Ok(px), Ok(py)) = (i32::try_from(px), i32::try_from(py)) else {
+            return false;
+        };
+        *slot = (px, py);
+    }
     smithay::wayland::compositor::with_states(toplevel.wl_surface(), |states| {
         let mut attrs = states
             .cached_state
@@ -839,7 +853,7 @@ pub fn window_is_opaque(window: &Window) -> bool {
         match &attrs.current().opaque_region {
             Some(region) => probes
                 .iter()
-                .all(|&(x, y)| region.contains(smithay::utils::Point::from((x, y)))),
+                .all(|&(px, py)| region.contains(smithay::utils::Point::from((px, py)))),
             None => false,
         }
     })

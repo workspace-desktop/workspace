@@ -103,7 +103,8 @@ fn record(
 /// frame of a video, a cursor blink) does not rebuild and diff the whole
 /// snapshot and walk every surface tree for scales.
 struct SnapshotSeen(std::cell::RefCell<Option<SnapshotKey>>);
-type SnapshotKey = (String, String, bool, (i32, i32, i32, i32), bool, String);
+// title, app_id, fullscreen, maximised, tiled, (x, y, w, h), focused, output.
+type SnapshotKey = (String, String, bool, bool, bool, (i32, i32, i32, i32), bool, String);
 
 impl TheCore {
     /// Did this toplevel's commit change anything the Windows1 snapshot shows?
@@ -114,17 +115,26 @@ impl TheCore {
         surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
     ) -> bool {
         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+        // A window that is not mapped in the space (stashed on another
+        // workspace, or not mapped yet) is not in the snapshot: its commits
+        // change nothing there. Map and unmap refresh explicitly (review).
         let Some(window) = self
             .space
             .elements()
             .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
         else {
-            return true;
+            return false;
         };
         let Some(toplevel) = window.toplevel() else {
-            return true;
+            return false;
         };
         let fullscreen = toplevel.current_state().states.contains(State::Fullscreen);
+        let maximized = toplevel.current_state().states.contains(State::Maximized);
+        // The placement is decided by the layout, not the client, and can change
+        // on a commit that moves nothing (a dialog auto-floated once its parent
+        // is known): Windows1 reports it, so it is part of what "changed" means.
+        let tiled = crate::layout::window_state(window)
+            .is_some_and(|st| matches!(st.placement, crate::layout::Placement::Tiled(_)));
         let loc = self.space.element_location(window).unwrap_or_default();
         let size = window.geometry().size;
         let focused = self
@@ -149,6 +159,8 @@ impl TheCore {
                 title,
                 app_id,
                 fullscreen,
+                maximized,
+                tiled,
                 (loc.x, loc.y, size.w, size.h),
                 focused,
                 output,

@@ -151,10 +151,18 @@ function maybeDropToastWindow() {
 const MAX_ICON_FILE_DIM = 4096;
 const MAX_ICON_FILE_BYTES = 32 * 1024 * 1024;
 const ICON_LOAD_TIMEOUT_MS = 3000;
+// Opens whose worker thread has not come back yet. A blocked open(2) cannot be
+// cancelled, so each one a caller manages to provoke (a regular file swapped
+// for a FIFO between the name check and the open) pins a GIO worker for good.
+// Above this many, images are skipped outright: the daemon keeps its threads,
+// the notification shows the generic icon (review).
+const MAX_PENDING_OPENS = 4;
+let pendingOpens = 0;
 Gio._promisify(Gio.File.prototype, 'read_async', 'read_finish');
 Gio._promisify(Gio.InputStream.prototype, 'read_bytes_async', 'read_bytes_finish');
 function loadIconFile(path, size) {
     if (!GLib.file_test(path, GLib.FileTest.IS_REGULAR)) return Promise.reject(new Error('not a regular file'));
+    if (pendingOpens >= MAX_PENDING_OPENS) return Promise.reject(new Error(`${pendingOpens} image opens still pending; skipping`));
     let timer = 0;
     const timeout = new Promise((_, reject) => {
         timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ICON_LOAD_TIMEOUT_MS, () => {
@@ -176,7 +184,14 @@ async function readIconFile(path, size) {
     let stream = null;
     let rejected = null;
     try {
-        stream = await Gio.File.new_for_path(path).read_async(GLib.PRIORITY_DEFAULT, cancel);
+        pendingOpens += 1;
+        try {
+            stream = await Gio.File.new_for_path(path).read_async(GLib.PRIORITY_DEFAULT, cancel);
+        } finally {
+            // Counted down when the OPEN returns, not when the deadline fires: a
+            // thread still sitting in open(2) is still a thread.
+            pendingOpens -= 1;
+        }
         const info = stream.query_info('standard::type,standard::size', cancel);
         if (info.get_file_type() !== Gio.FileType.REGULAR) throw new Error('not a regular file');
         if (info.get_size() > MAX_ICON_FILE_BYTES) throw new Error('larger than an icon should be');
