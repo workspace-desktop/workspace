@@ -101,8 +101,19 @@ class WorkflowCommandTests(unittest.TestCase):
         repo = Path(__file__).resolve().parents[3]
         ci = yaml.safe_load((repo / '.github/workflows/ci.yml').read_text())
         release = yaml.safe_load((repo / '.github/workflows/nightly.yml').read_text())
+        cls.ci_jobs = ci['jobs']
         cls.target_script = ci['jobs']['pr-target']['steps'][0]['run']
         cls.publish_script = release['jobs']['publish']['steps'][-1]['run']
+
+    def test_all_ci_checkouts_use_selected_release_source(self):
+        checkouts = [(job, step) for job, config in self.ci_jobs.items()
+                     for step in config.get('steps', [])
+                     if step.get('uses', '').startswith('actions/checkout@')]
+        self.assertTrue(checkouts)
+        for job, step in checkouts:
+            with self.subTest(job=job):
+                self.assertEqual(step.get('with', {}).get('ref'),
+                                 '${{ inputs.source_sha || github.sha }}')
 
     def test_pr_target_commands(self):
         cases = [
