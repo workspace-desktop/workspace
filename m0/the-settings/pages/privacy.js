@@ -8,7 +8,7 @@ function build(_ctx) {
     const { widget, box } = page('Privacy & Security');
 
     box.append(group('How this shell protects you (active now)', [
-        infoRow('Screen capture', 'Screenshots and screen sharing use shell consent prompts and restricted capture channels'),
+        infoRow('Screenshots', 'The shell asks for consent before an app receives a screenshot'),
         infoRow('System dialogs', 'The compositor verifies the shell prompt process before granting modal input'),
         infoRow('Shell control', 'The shell verifies privileged bus calls by process identity. Sandboxed apps cannot move windows or change displays'),
     ]));
@@ -24,7 +24,7 @@ function build(_ctx) {
         plannedRow('Location services', null, loc),
         plannedRow('File history', 'Recently-used tracking', history),
     ]));
-    box.append(dim('The portal consent flow (screen sharing, screenshots) is live; per-app permission toggles land as portals grow.'));
+    box.append(dim('Camera, location, and file-history controls are not implemented yet.'));
     return widget;
 }
 

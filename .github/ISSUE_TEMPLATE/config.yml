@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
   - name: Security vulnerability
-    url: https://github.com/SilasVogt/Workspace/blob/main/SECURITY.md
+    url: https://github.com/SilasVogt/Workspace/blob/develop/SECURITY.md
     about: Report privately. Do not open a public issue for a security bug.
