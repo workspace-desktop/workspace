@@ -321,6 +321,12 @@ function makeImageWidget(path, mode, target) {
 function decodeTile(path, target) {
     const w = target && target.w > 0 ? target.w : 0;
     const h = target && target.h > 0 ? target.h : 0;
+    // No screen size means no monitor has been reported, so nothing is visible
+    // that a tile could cover. Decoding anyway would either hold the whole source
+    // (a valid 100 Mpx file is 400 MB) or guess a crop that is wrong on a large
+    // screen. The caller falls back to the solid colour, and the rebuild that
+    // follows the first monitor decodes at that monitor's size.
+    if (!(w > 0 && h > 0)) return null;
     let mtime = 0;
     try {
         mtime = Gio.File.new_for_path(path)
@@ -338,7 +344,7 @@ function decodeTile(path, target) {
     try {
         if (!imageSizeSane(path)) return null;
         let pb = GdkPixbuf.Pixbuf.new_from_file(path);
-        if (w > 0 && h > 0 && (pb.get_width() > w || pb.get_height() > h)) {
+        if (pb.get_width() > w || pb.get_height() > h) {
             const cw = Math.min(w, pb.get_width());
             const ch = Math.min(h, pb.get_height());
             const cropped = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, pb.get_has_alpha(), 8, cw, ch);
