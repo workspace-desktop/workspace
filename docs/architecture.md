@@ -6,12 +6,12 @@
 | --- | --- |
 | `m0/the-core/` | Rust/Smithay compositor, rendering, input, layouts, workspaces, D-Bus, and private control channels |
 | `m0/the-bar/` | GJS/GTK4 bar host and its built-in extensions |
-| `m0/the-launcher/`, `the-grid/` | Launcher and app grid, with shared application discovery |
+| `m0/the-launcher/`, `m0/the-grid/` | Launcher and app grid, with shared application discovery |
 | `m0/the-wallpaper/` | Wallpaper and desktop UI |
 | `m0/the-settings/` | Settings application; some controls remain planned |
 | `m0/the-notifications/` | Notification service and toast UI |
-| `m0/the-shot/`, `the-prompt/`, `the-portal/` | Capture UI, system prompts, and desktop portal integration |
-| `m0/the-intro/`, `the-setup/` | Intro animation and first-run setup |
+| `m0/the-shot/`, `m0/the-prompt/`, `m0/the-portal/` | Capture UI, system prompts, and desktop portal integration |
+| `m0/the-intro/`, `m0/the-setup/` | Intro animation and first-run setup |
 | `m0/the-theme/` | Shared JavaScript theme module, not a separate service |
 | `m0/the-resolver/` | Optional Rust DNS daemon and privileged configuration helper |
 | `m0/session/` | Installers, session wrappers, systemd units, update and recovery scripts |

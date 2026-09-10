@@ -90,8 +90,10 @@ for changed system files. The DNS resolver is installed but not enabled.
 
 The install prefix and user-unit paths currently use the literal home locations
 above. Some runtime configuration and state files honor XDG overrides; see
-[CONFIG.md](CONFIG.md). Existing hand-edited screencast chooser configuration is
-preserved unless it contains the installer's managed marker.
+[CONFIG.md](CONFIG.md). Existing screencast chooser configuration is preserved
+unless it contains `the-shot/run-output-chooser.sh`. The installer treats that
+command path as a managed-file marker and replaces the whole file, including
+any custom settings added alongside it.
 
 If the installer cannot prompt for sudo, it leaves commands in
 `~/.local/share/workspace/pending-root-step.sh`. Read and run that script before
