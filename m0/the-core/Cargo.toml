@@ -2,6 +2,8 @@
 name = "the-core"
 version = "0.0.0"
 edition = "2021"
+license = "GPL-3.0-only"
+repository = "https://github.com/SilasVogt/Workspace"
 # Raised from 1.85 for the icon-rendering deps (resvg/usvg want >=1.87). The dev
 # toolchain is well ahead of this.
 rust-version = "1.88"
