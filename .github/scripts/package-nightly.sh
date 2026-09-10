@@ -28,7 +28,7 @@ mkdir -p "$TREE"
 
 # The tree as committed, not the working copy: nothing a build left behind, nothing
 # ignored, nothing untracked. Only what someone cloning the repository would get.
-git archive --format=tar HEAD m0 README.md LICENSE NOTICE.md CONTRIBUTING.md SECURITY.md \
+git archive --format=tar HEAD \
     | tar -x -C "$TREE"
 
 # The installer looks for the compositor at <target dir>/release/the-core, where the

@@ -6,10 +6,10 @@ let failures = 0;
 const check = (name, ok) => { if (ok) print(`ok - ${name}`); else { failures++; print(`FAIL - ${name}`); } };
 
 // Captured from a live session (2026-08-30).
-check('the-core is Rust', classify(['/home/user/.local/lib/workspace/the-core', '--tty'], 'the-core')?.kind === 'rust');
-const bar = classify(['gjs', '-m', '/home/user/.local/lib/workspace/the-bar/bar.js'], 'gjs');
+check('the-core is Rust', classify(['/home/test-user/.local/lib/workspace/the-core', '--tty'], 'the-core')?.kind === 'rust');
+const bar = classify(['gjs', '-m', '/home/test-user/.local/lib/workspace/the-bar/bar.js'], 'gjs');
 check('the bar is JS, named by component dir', bar?.kind === 'js' && bar.name === 'the-bar' && bar.role === 'component');
-const grid = classify(['gjs', '-m', '/home/user/.local/lib/workspace/the-grid/grid.js', '--start-hidden'], 'gjs');
+const grid = classify(['gjs', '-m', '/home/test-user/.local/lib/workspace/the-grid/grid.js', '--start-hidden'], 'gjs');
 check('a pre-warmed grid is flagged', grid?.name === 'the-grid' && grid.role === 'pre-warmed');
 check('xwayland-satellite by truncated comm, in our unit', classify(['/usr/bin/xwayland-satellite', ':12'], 'xwayland-satell', { unit: 'workspace-xwayland.service' })?.kind === 'x11');
 check('xwayland-satellite as the Core\'s child (dev supervisor)', classify(['/usr/bin/xwayland-satellite', ':12'], 'xwayland-satell', { parentComm: 'the-core' })?.kind === 'x11');
@@ -19,10 +19,10 @@ check('a host GNOME Xwayland is not ours', classify(['/usr/bin/Xwayland', ':0'],
 check('a dev checkout path classifies too', classify(['gjs', '-m', '/home/x/Projects/Workspace/m0/the-shot/shot.js'], 'gjs')?.name === 'the-shot');
 check('an unrelated gjs is not ours', classify(['gjs', '-m', '/usr/share/gnome-shell/foo.js'], 'gjs') === null);
 check('a shell is not ours', classify(['/usr/bin/zsh', '-c', 'x'], 'zsh') === null);
-check('an editor opened on a payload file is not ours', classify(['/usr/bin/vim', '/home/user/.local/lib/workspace/the-bar/bar.js'], 'vim') === null);
+check('an editor opened on a payload file is not ours', classify(['/usr/bin/vim', '/home/test-user/.local/lib/workspace/the-bar/bar.js'], 'vim') === null);
 check('a build script mentioning the payload is not ours', classify(['/usr/bin/python3', '-c', 'open("/home/x/.local/lib/workspace/the-core")'], 'python3') === null);
-check('a payload script run by sh is a helper', classify(['/bin/sh', '/home/user/.local/lib/workspace/tools/workspace-monitor/run-monitor.sh'], 'sh')?.role === 'helper');
-check('a payload binary is a helper named by its directory', classify(['/home/user/.local/lib/workspace/tools/foo', '--x'], 'foo')?.name === 'tools');
+check('a payload script run by sh is a helper', classify(['/bin/sh', '/home/test-user/.local/lib/workspace/tools/workspace-monitor/run-monitor.sh'], 'sh')?.role === 'helper');
+check('a payload binary is a helper named by its directory', classify(['/home/test-user/.local/lib/workspace/tools/foo', '--x'], 'foo')?.name === 'tools');
 check('the-resolver is Rust', classify(['/usr/lib/workspace/the-resolver'], 'the-resolver')?.kind === 'rust');
 
 // /proc/<pid>/stat with a comm containing spaces and parens.

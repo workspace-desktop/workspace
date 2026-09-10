@@ -4,35 +4,9 @@ A stub DNS resolver that listens on loopback, forwards to the upstreams you
 configure, and lets you say **how** they should be used. Upstreams may be plain
 UDP/TCP, DNS-over-TLS or DNS-over-HTTPS.
 
-It is **off by default and opt-in.** A desktop shell taking over the machine's
-name resolution is a real claim to make, so nothing happens until you ask for it
-in Settings, and there is always a visible way to hand it back.
-
-## Why it exists
-
-Nothing in the standard Linux stack does what people actually want here, and the
-gaps don't overlap:
-
-| | multiple servers | failover | round-robin | race, fastest wins | DoT | DoH |
-|---|---|---|---|---|---|---|
-| systemd-resolved | ✅ | ✅ sticky | ❌ | ❌ | ✅ | ❌ |
-| glibc + `resolv.conf` | ✅ | ✅ | ✅ `options rotate` | ❌ | ❌ | ❌ |
-| dnsmasq | ✅ | ✅ `strict-order` | ~ | ✅ `all-servers` | ❌ | ❌ |
-| NetworkManager | ✅ | (delegates) | (delegates) | ❌ | ✅ via resolved | ❌ |
-| **the-resolver** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-
-systemd-resolved's own manual is explicit that it "will continuously talk to the
-same server for all queries in a particular lookup scope until some form of
-error is seen, at which point it will switch to the next server" — that is
-failover, and it is the only policy it has. NetworkManager rejects a
-`dns+https://` server outright; its documented schemes are `dns+udp://` and
-`dns+tls://` only. dnsmasq can race its upstreams but speaks no encryption.
-
-The policy is the feature, and the policy is what lives here. The protocol
-itself — wire format, EDNS, TCP framing, TLS, HTTP/2 — is
-[hickory-dns](https://github.com/hickory-dns/hickory-dns)', because a
-hand-rolled DNS implementation on the path of every connection would be a
-liability rather than a feature.
+The resolver is off until you enable it in Settings. It uses
+[hickory-dns](https://github.com/hickory-dns/hickory-dns) for DNS transport and
+implements the upstream selection policies described below.
 
 ## Strategies
 
@@ -40,8 +14,8 @@ liability rather than a feature.
 |---|---|---|
 | `failover` *(default)* | Strictly in the order listed; move on only when one fails. | A backup server that really is a backup. Predictable. |
 | `round-robin` | Rotate through the list, one query each. | Spreading load, and splitting your query history across providers. |
-| `adaptive` | Continuously prefer whichever is answering fastest. | Usually fastest in practice; least predictable. |
-| `race` | Ask several at once, take the first answer. | Lowest latency, immune to one server stalling. Costs you the query being visible to every server asked. |
+| `adaptive` | Continuously prefer whichever is answering fastest. | Adapting to observed response times. |
+| `race` | Ask several at once, take the first answer. | Can reduce latency when one server stalls. Every queried server receives the name. |
 
 `race` queries every server by default; `raceCount` bounds it. A race of one
 would just be failover under another name, so it is floored at two.
@@ -82,11 +56,10 @@ talking to buys nothing.
 ### What the config will refuse
 
 Each of these fails startup with exit code 78 (`EX_CONFIG`) and a reason,
-because starting anyway would be worse than not starting:
+with an explanation:
 
 - **A non-loopback listen address.** That would make this an open resolver on
-  your network — free amplification for whoever finds it. There is no legitimate
-  reason for a desktop's own resolver to answer anyone else.
+  your network — free amplification for whoever finds it. This service is intended for local clients.
 - **An upstream that is one of our own listen addresses.** Every query would
   loop back here forever.
 - **`tls` or `https` without a `name`.**
@@ -132,8 +105,7 @@ provider presets, the strategy, and one switch to hand DNS over.
 
 Writing `/etc/theshell/resolver.json` and starting the unit both need root, so
 they go through `the-resolver-ctl` under `pkexec`, gated by the polkit action
-`org.theshell.resolver.manage` — the prompt lands on the shell's own
-un-spoofable modal. The helper takes no paths from its caller, validates with
+`org.theshell.resolver.manage` — the shell's prompt component handles authentication. The helper takes no paths from its caller, validates with
 exactly the rules the daemon enforces before writing anything, and installs the
 file with an atomic rename.
 

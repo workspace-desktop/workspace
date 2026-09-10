@@ -1,9 +1,9 @@
 # Shell config (`config.json`)
 
-One strict-JSON file describes every **Bar**. It's parsed by the GJS bar (`JSON.parse`),
-and later by the Rust core (`serde_json`) and the bash supervisor (`jq`). Zero extra
-deps. The primary editor will be the in-place right-click UI; hand-editing is fully
-supported too. Loader: [`the-bar/config.js`](the-bar/config.js).
+The shell stores bars and other preferences in strict JSON. The bar reads it
+with `JSON.parse`; Rust components use `serde_json`, and the supervisor reads
+selected settings. Edit bars through their right-click menu or edit the file.
+The bar loader lives in [`the-bar/config.js`](the-bar/config.js).
 
 ## Where it lives (first that exists wins)
 
@@ -11,7 +11,7 @@ supported too. Loader: [`the-bar/config.js`](the-bar/config.js).
 2. `$XDG_CONFIG_HOME/theshell/config.json` → default `~/.config/theshell/config.json` (the user config; what the edit UI writes)
 3. `/etc/xdg/theshell/config.json`: optional system-wide
 4. in-tree [`config/config.default.json`](config/config.default.json): seeds #2 on first run
-5. built-in fallback baked into the bar: if nothing loads, today's single top bar. **The session always boots.**
+5. built-in fallback baked into the bar: if nothing loads, today's single top bar. This recovers the bar configuration; it cannot guarantee session startup.
 
 ## Reliability rules
 
@@ -27,7 +27,7 @@ supported too. Loader: [`the-bar/config.js`](the-bar/config.js).
   "version": 1,
   "bars": [ /* Bar objects */ ],
   "input": { /* pointer / touchpad / key-repeat tuning, below */ }
-  // reserved (optional, ignored until implemented): "defaults", "theme", "keybinds", "supervisor"
+  // Additional sections are documented below.
 }
 ```
 

@@ -1,0 +1,76 @@
+# Development
+
+Install the [dependencies](../m0/RUNNING-AS-A-SESSION.md#dependencies) first.
+Run the commands below from the repository root. The manifests declare Rust 1.88;
+CI currently uses Rust 1.96.0. Use CI's toolchain when reproducing its Clippy results.
+
+## Rust
+
+```sh
+dbus-run-session -- cargo test --locked --manifest-path m0/the-core/Cargo.toml
+cargo clippy --all-targets --locked --manifest-path m0/the-core/Cargo.toml -- -D warnings
+cargo test --locked --manifest-path m0/the-resolver/Cargo.toml
+cargo clippy --all-targets --locked --manifest-path m0/the-resolver/Cargo.toml -- -D warnings
+cargo fmt --manifest-path m0/the-core/Cargo.toml --check
+cargo fmt --manifest-path m0/the-resolver/Cargo.toml --check
+```
+
+The compositor's bus contract test needs a D-Bus session. It skips when no bus is
+available, so the private `dbus-run-session` wrapper matters for local verification.
+The test supplies its own caller authorization and uses a unique service name.
+
+## JavaScript and shell
+
+The following Node and GJS checks run in CI:
+
+```sh
+node m0/the-bar/tests/items.test.js
+node m0/the-bar/tests/surface.test.js
+node m0/the-bar/tests/homes.test.js
+dbus-run-session -- gjs -m m0/the-bar/tests/config.test.gjs
+dbus-run-session -- gjs -m m0/the-bar/tests/notify.test.gjs
+dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
+dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
+```
+
+Use a private bus: notification tests claim service names that would conflict with
+a running desktop. Additional focused checks, not currently in CI:
+
+```sh
+bash m0/the-notifications/tests/authz.test.sh
+bash m0/the-notifications/tests/daemon.test.sh
+bash m0/the-settings/tests/extensions-install.test.sh
+bash m0/the-settings/tests/profile-apply.test.sh
+bash m0/tools/workspace-ext/tests/cli.test.sh
+bash m0/session/tests/recover-components.test.sh
+python3 m0/session/tests/install-update.test.py
+```
+
+The notification authorization/daemon wrappers create private buses; the daemon
+test requires a display and skips without one. Extension tests use temporary data
+directories, and profile-apply checks pure document logic. The installer test
+uses temporary files and mocked commands; it needs Python 3, Git, Rust's `rustc`
+for package metadata, GNU utilities, and zstd. It does not install into the host system.
+
+CI also runs cargo-deny for each crate against the root `deny.toml`. With cargo-deny
+installed, use `(cd m0/the-core && cargo deny --config ../../deny.toml check)` and
+the equivalent command in `m0/the-resolver`.
+
+## Running and debugging
+
+```sh
+THESHELL_BACKEND=winit bash m0/dev-supervisor.sh
+```
+
+This requires a host graphical display. The explicit backend prevents accidental
+selection of the DRM/TTY backend when display variables are missing. The supervisor
+otherwise selects winit when either `WAYLAND_DISPLAY` or `DISPLAY` is present.
+
+Installed systemd units write to `~/.local/state/workspace/session.log` (subject to
+XDG state configuration). A nested supervisor normally writes to its terminal.
+Use `gjs -m m0/stall-probe.js --seconds 600` against a running shell to investigate
+stalls. Workspace Monitor provides component process and log views.
+
+For changes to rendering, input, outputs, or session behavior, record the backend,
+GPU, monitor arrangement, and steps used for manual verification. Headless tests
+do not establish that a hardware login or display change works.

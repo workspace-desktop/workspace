@@ -1,156 +1,176 @@
-# Running the Workspace shell
+# Running and installing Workspace
 
-There are two ways to run the shell:
+Workspace can run nested inside another desktop or as a hardware login session.
+Start nested. Hardware sessions are experimental, and **screen locking is not
+implemented**. Keep another desktop available for recovery.
 
-1. **Nested**, as a window inside an existing desktop session (what the dev box and the
-   VM can do today; the supported path).
-2. **As a real login session**, selectable in GDM/SDDM, drawing straight to the screen
-   on a bare TTY via the-core's `--tty` (DRM/libseat) backend. **Experimental and not
-   yet boot-validated end-to-end.** The session plumbing is wired (backend pick,
-   deterministic socket, env propagation) but a real GDM/SDDM login has NOT been tested,
-   and the TTY render path still lacks a mouse cursor, linux-dmabuf, and the shell
-   chrome (overview/tab strips), so it is NOT daily-usable yet. See
-   [§3](#3-booting-into-it-what-is-missing).
+All commands below start at the repository root unless stated otherwise.
 
----
+## Dependencies
 
-## 0. Getting the code onto the VM + one-shot setup
+The two Rust manifests declare Rust 1.88; CI uses Rust 1.96.0 and the committed
+lockfiles. Building the compositor also needs a C toolchain, pkg-config, and
+Wayland, xkbcommon, Pixman, DRM, GBM, libinput, libseat, and udev development files.
+The [CI workflow](../.github/workflows/ci.yml) records the Ubuntu build packages.
 
-The repo is private, so a plain `git clone` on the VM needs auth. Easiest is a **shared
-folder**. Mount this host repo into the VM (QEMU/virt-manager **virtio-fs**, or a
-VirtualBox/VMware shared folder) so edits appear live with no re-sync. Then, in the VM,
-run the setup script **once**:
+To run the shell, install:
 
-```sh
-cd /path/to/the/mounted/repo
-./m0/vm-bootstrap.sh          # installs deps + rustup + builds the-core
-```
+- GJS, GTK4, and gtk4-layer-shell, including their GObject introspection typelibs.
+- Wayland/EGL/GLES runtime libraries, XKB keyboard data, icon themes, and a font.
+- D-Bus, systemd user services, and a usable logind/libseat session for the hardware backend.
+- xdg-desktop-portal, its GTK fallback backend, and Polkit/PolkitAgent typelibs for the portal process.
+- Bash and GNU command-line utilities; util-linux supplies `flock` and `setsid`.
 
-`vm-bootstrap.sh` builds into a **VM-local** target dir (`~/.cache/workspace-target`),
-NOT the repo's `target/`, which matters for a shared folder so the VM's Ubuntu build
-doesn't clobber the host's Arch build. It prints the binary path; `dev-supervisor.sh`
-honors the same `CARGO_TARGET_DIR`. After a code change on the host, just re-run
-`cargo build` (or `vm-bootstrap.sh`) in the VM. No re-sync is needed.
+Optional integrations need their own host services: NetworkManager for network and
+DNS settings, BlueZ for Bluetooth, PipeWire/PulseAudio tools for audio,
+xdg-desktop-portal-wlr for screencasting, and xwayland-satellite plus Xwayland for
+X11 applications. Extension downloads use curl and archive tools; see
+[the extension reference](the-bar/EXTENSIONS.md).
 
-(No shared folder? `rsync -a --exclude target ./ user@vm:/workspace/` from the host
-re-syncs over SSH with no GitHub auth; or `gh auth login` on the VM then `gh repo clone`.)
-
-The deps below are also needed for the **TTY/DRM backend** build: `libdrm-dev libgbm-dev
-libinput-dev libseat-dev libudev-dev` (the bootstrap installs them). The manual steps:
-
-## 1. Run it nested (works today, including in the VM)
-
-the-core's only backend that draws today is `--winit`. It opens a window inside whatever
-compositor is already running (your Ubuntu VM's default GNOME/KDE session). So in the VM:
+Check typelib availability before launching:
 
 ```sh
-# 1. Rust toolchain via rustup — NOT apt's `cargo`. the-core needs rustc 1.88+
-#    (Cargo.toml `rust-version = "1.88"`); Ubuntu's apt rustc is far older (24.04 = 1.75)
-#    and the build hard-refuses. rustup gives current stable.
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y   # then: source "$HOME/.cargo/env"
-
-# 2. system deps. Note the package names are Debian/Ubuntu, NOT Arch:
-#    - build-essential pkg-config : C toolchain + pkg-config (xkbcommon/-sys build scripts need them)
-#    - gjs                        : runs the bar + launcher
-#    - gir1.2-gtk-4.0             : GTK4 GObject-introspection TYPELIB (GJS `gi://Gtk` import; pulls libgtk-4-1)
-#    - libgtk4-layer-shell0       : the layer-shell lib the supervisor LD_PRELOADs
-#    - gir1.2-gtk4layershell-1.0  : its typelib (GJS `gi://Gtk4LayerShell` import)
-#    - libwayland-dev libxkbcommon-dev : headers the Rust core builds against
-#    - libpixman-1-dev                 : the software renderer (smithay renderer_pixman) links it
-#    - libdrm/gbm/input/seat/udev-dev  : the TTY/DRM backend links these (always built in)
-sudo apt install build-essential pkg-config gjs \
-    gir1.2-gtk-4.0 libgtk4-layer-shell0 gir1.2-gtk4layershell-1.0 \
-    libwayland-dev libxkbcommon-dev libpixman-1-dev \
-    libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev
-# (On Ubuntu 24.04 LTS the two layer-shell packages may not be in the archive yet — if
-#  apt can't find them, build gtk4-layer-shell from source: https://github.com/wmww/gtk4-layer-shell)
-
-# 3. build
-cd m0/the-core && cargo build && cd ..
-
-# 4. boot the VM to its NORMAL desktop, open a terminal, and run the supervisor.
-#    It builds, launches the Core (a nested window), then the bar + launcher inside it,
-#    and keeps them alive.
-./dev-supervisor.sh   # binds theshell-0 nested / wayland-0 on TTY; THESHELL_WAYLAND_DISPLAY overrides
+gjs -c "imports.gi.versions.Gtk = '4.0'; imports.gi.versions.Gtk4LayerShell = '1.0'; imports.gi.Gtk; imports.gi.Gtk4LayerShell; imports.gi.Polkit; imports.gi.PolkitAgent;"
 ```
 
-A window opens running the shell. Everything works there: tiling, the bar, `Super+Space`
-launcher, hot-reloaded extensions. This is the only supported way to run it right now,
-and it's enough to develop and demo on the VM. It is *not* "booting into it". You're
-running it on top of the VM's existing desktop.
+Package names and availability differ by distribution. The
+[August dependency audit](docs/audits/2-dependencies.md) and
+[VM matrix](docs/audits/matrix-results.md) record historical package lists and tests;
+they are not a current release support matrix. `m0/vm-bootstrap.sh` is an Ubuntu
+VM helper that installs packages and a toolchain; inspect it before running it.
+It is not a general cross-distribution installer.
 
----
+## Nested development
 
-## 2. How a Wayland session is registered (the GDM/SDDM mechanics)
-
-Both **GDM** and **SDDM** (and most others) discover Wayland sessions the same way. They
-read `*.desktop` files from **`/usr/share/wayland-sessions/`**. Each describes one entry
-in the login screen's session picker. KDE's SDDM uses the exact same directory and
-format, so there is nothing KDE-specific to do.
-
-A session entry looks like [`session/theshell.desktop`](session/theshell.desktop):
-
-```ini
-[Desktop Entry]
-Name=Workspace Shell
-Comment=From-scratch Wayland desktop shell
-Exec=/usr/local/bin/theshell-session
-Type=Application
-DesktopNames=Workspace
-```
-
-`Exec=` points at a launcher script ([`session/theshell-session.sh`](session/theshell-session.sh))
-that sets up the session environment and then execs the compositor. Install both with
-[`session/install-session.sh`](session/install-session.sh):
+Run from a terminal in a graphical desktop:
 
 ```sh
-./session/install-session.sh   # installs a THESHELL_HOME-baked wrapper + the .desktop
-# log out → the login screen's session menu (gear icon) now lists "Workspace Shell"
+THESHELL_BACKEND=winit bash m0/dev-supervisor.sh
 ```
 
-(The wrapper is needed because `Exec=` can't carry environment. It exports
-`THESHELL_HOME` pointing at this checkout so the session script finds the supervisor
-and components. Re-run the installer after moving the repo.)
+The supervisor builds the compositor, opens its window, and starts shell components
+on `theshell-0`. It requires the host's `WAYLAND_DISPLAY` or `DISPLAY` to reach a
+real display. An explicit winit backend does not create a headless renderer.
 
-That's the whole registration. The catch is what `theshell-session` execs, covered in §3.
+Without an explicit backend, the supervisor selects winit if either host display
+variable exists and DRM/TTY otherwise. Do not start the hardware backend from an
+ordinary desktop terminal expecting a nested window.
 
----
+Ctrl+C stops the supervisor and its supervised processes. Logs normally appear in
+that terminal. Nested components use your normal shell configuration, and the host
+and nested desktop can share D-Bus services. Single-instance applications already
+running on the host may open their windows there.
 
-## 3. Booting into it: what is missing
+## Install a hardware login session
 
-When GDM hands control to the session script, **there is no compositor running**. The
-script *is* the compositor, and it must drive the GPU and inputs directly. The plumbing
-for this now exists:
+```sh
+bash m0/session/install-systemd-session.sh
+```
 
-- `theshell-session.sh` auto-picks the backend: no host display → `THESHELL_BACKEND=tty`.
-- `dev-supervisor.sh` runs `the-core --tty`, tells it which socket to bind
-  (`THESHELL_BIND_SOCKET`, so clients and the Core always agree on the name), and, once
-  the Core is up, publishes `WAYLAND_DISPLAY` & friends to D-Bus-activated services and
-  the systemd user manager (`dbus-update-activation-environment --systemd`).
+The installer builds both Rust crates in release mode. It copies the UI and
+compositor into a user-local prefix, installs systemd user units, and asks for sudo
+for changed system files. The DNS resolver is installed but not enabled.
 
-The udev/DRM backend itself (libseat, udev, GBM/DrmCompositor, libinput, VT-switch) is
-staged in and renders real frames per VM logs. What still blocks daily use:
+| Location | Installed files |
+| --- | --- |
+| `~/.local/lib/workspace/` | Compositor, UI components, tools, config defaults, update and restore scripts |
+| `~/.config/systemd/user/` | `workspace-*.service`, session target, Wayland socket, recovery timer, and four component `root.conf` drop-ins |
+| `~/.local/share/workspace/` | Session guide, source checkout record, and a deferred root-step script when needed |
+| `~/.local/bin/workspace-update` | Symlink to the updater |
+| `~/.local/share/applications/` | `org.theshell.Settings.desktop` and `org.theshell.Monitor.desktop` |
+| `/usr/local/bin/workspace-systemd-session` | Session launcher |
+| `/usr/share/wayland-sessions/workspace-systemd.desktop` | Display-manager session entry |
+| `/usr/share/xdg-desktop-portal/` | `portals/theshell.portal` and `workspace-portals.conf` |
+| `/usr/lib/workspace/` | `the-resolver` and `the-resolver-ctl` |
+| `/usr/share/polkit-1/actions/org.theshell.resolver.policy` | Resolver authorization policy |
+| `/etc/systemd/system/workspace-resolver.service` | Resolver system unit |
+| `$XDG_CONFIG_HOME/xdg-desktop-portal-wlr/Workspace` | Workspace screencast chooser config; defaults to `~/.config/...` |
 
-| Gap | Impact |
-|---|---|
-| **No cursor rendered** on the DRM path | pointer is invisible |
-| **No `zwp_linux_dmabuf_v1`** | browsers / GL apps can't use GPU buffers |
-| **Shell chrome is winit-only** | overview, tab strips, drop pill don't draw on TTY |
-| **Screenshot/screencopy hooks winit-only** | no capture on TTY |
-| Pointer clamped to output 0; no connector hotplug | multi-monitor broken |
-| No lock screen / idle / XWayland | long tail |
+The install prefix and user-unit paths currently use the literal home locations
+above. Some runtime configuration and state files honor XDG overrides; see
+[CONFIG.md](CONFIG.md). Existing hand-edited screencast chooser configuration is
+preserved unless it contains the installer's managed marker.
 
-Once those land, the `.desktop` above boots straight into the shell.
+If the installer cannot prompt for sudo, it leaves commands in
+`~/.local/share/workspace/pending-root-step.sh`. Read and run that script before
+logging into a new installation. Root-owned session and resolver files are shared
+across users on the machine.
 
----
+Log out and select **Workspace (systemd)** in the display manager. Do not start
+`workspace-session.target` inside an existing graphical session as a nested test:
+it launches the DRM compositor and uses the hardware-session socket.
 
-## TL;DR
+The older `m0/session/install-session.sh` registers **Workspace Shell** and runs
+from its recorded checkout. It remains a development path; moving that checkout
+requires rerunning its installer. Prefer the systemd installation described above.
 
-- **VM today:** boot to the normal desktop and run `./dev-supervisor.sh`; the shell runs nested.
-- **Boot into it (GDM/SDDM):** register `session/theshell.desktop` (mechanics above) and
-  the session starts on `--tty`, but it's experimental until the TTY render gaps in §3
-  close (cursor, dmabuf, chrome).
-- **Update an installed session:** `workspace-update` (installed by
-  `session/install-systemd-session.sh`) rebuilds the recorded checkout, reinstalls,
-  restarts the GJS components that changed, and asks for sudo only when a root-owned
-  file differs. It tells you when the compositor changed; logging out is yours to do.
+## Updates and nightly archives
+
+```sh
+workspace-update
+workspace-update --pull
+workspace-update /path/to/another/checkout
+```
+
+Ensure `~/.local/bin` is on PATH. The updater builds both crates, installs changed
+files, and restarts changed bar, wallpaper, and notification services when active.
+It reports compositor changes; log out and back in to run the new compositor.
+Resolver binary changes require a separate resolver restart if it is in use. The
+installer does not activate DNS or restart a running resolver for you.
+
+`--no-build` reuses existing release binaries; `--no-restart` leaves running UI
+services alone. `CARGO_TARGET_DIR` applies to both crates. Relative target paths
+resolve within each crate, while an absolute path can hold both builds.
+
+For a [nightly archive](https://github.com/SilasVogt/Workspace/releases/tag/nightly),
+verify its published checksum, extract it, enter the extracted directory, and run:
+
+```sh
+bash m0/session/install-systemd-session.sh --no-build
+```
+
+The binaries require the architecture and runtime libraries described in the
+release notes and `m0/BUILD-INFO`. Build from source if they do not match your system.
+`--pull` requires a Git checkout and cannot update an extracted archive.
+
+## Logs and recovery
+
+The installed session appends logs to `~/.local/state/workspace/session.log`.
+Startup failures can also appear in `journalctl --user -u workspace-compositor.service`.
+Inspect both if no session log appears. Redact private paths, window titles, and
+other personal data before attaching logs to a public issue.
+
+If the shell cannot start, switch to a TTY, sign in, and inspect snapshots:
+
+```sh
+~/.local/lib/workspace/workspace-restore
+~/.local/lib/workspace/workspace-restore good
+```
+
+The second command restores the most recent snapshot marked good, if one exists.
+Snapshots cover `config.json`, `displays.json`, `theme.css`, and `workspaces.json`;
+they do not restore application data or system DNS settings. Log out and back in
+after restoring. A session crash loop also attempts a known-good config restore
+before giving up and returning to the login screen.
+
+Application scopes and the systemd listening socket can outlive a compositor
+process. Existing Wayland connections and window state are not preserved by that
+socket alone. Treat compositor crashes as possible application data loss.
+
+## Removal
+
+There is no automated uninstaller. To return to your previous desktop, log out and
+select it at the display manager. If Workspace DNS is enabled, turn it off in
+Settings first so it restores the saved NetworkManager settings before stopping
+the resolver. Do not remove the resolver while network connections still point to it.
+
+From another desktop or TTY, remove the installed files listed above that you no
+longer need, then run `systemctl --user daemon-reload`. Removing the session entry
+hides Workspace from the login picker. Remove shared system files only when no
+other user needs them; after removing the resolver unit, run
+`sudo systemctl daemon-reload` too. Preserve configuration and snapshots until you
+have confirmed the replacement desktop and DNS work.
+
+If you also installed the older checkout-based session, it has two additional
+files: `/usr/local/bin/theshell-session` and
+`/usr/share/wayland-sessions/theshell.desktop`.

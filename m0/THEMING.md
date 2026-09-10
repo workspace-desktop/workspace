@@ -1,7 +1,8 @@
 # Theming Workspace
 
-Every shell surface is GTK4, so themes are **one plain CSS file** with everything
-GTK CSS supports: colors, gradients, borders, shadows, transitions.
+GTK-based shell components share a user CSS file for colors, gradients, borders,
+shadows, and transitions. This does not style the compositor-rendered overview
+scene or window chrome.
 
 ## Quick start
 
@@ -55,6 +56,5 @@ priority, so plain rules win without `!important` fights.
 
 ## Sharing a theme
 
-A theme is the one file. Copy it, publish it, drop a friend's into place. Keep
-selectors to the classes above and it will survive shell updates; anything else
-(GTK-internal node names) may shift between GTK versions.
+A theme is the one file. Copy it, publish it, drop a friend's into place. Prefer the classes above over GTK-internal node names. Check themes after shell
+or GTK updates, since selectors and widget structure can change.
