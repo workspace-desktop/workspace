@@ -22,7 +22,11 @@ DO_BUILD=1
 mkdir -p "$PREFIX"
 # workspace-update holds this same lock across its change detection + this install,
 # and says so; taking it again here (a new open file description) would deadlock.
-if [ "${WORKSPACE_INSTALL_LOCK_HELD:-}" != 1 ] && command -v flock >/dev/null 2>&1; then
+if [ "${WORKSPACE_INSTALL_LOCK_HELD:-}" != 1 ]; then
+    command -v flock >/dev/null 2>&1 || {
+        echo "flock (util-linux) is required to serialize Workspace installation" >&2
+        exit 1
+    }
     exec 9>"$PREFIX/.install.lock"
     if ! flock -n 9; then
         echo "another install is running; waiting for it (up to an hour)"

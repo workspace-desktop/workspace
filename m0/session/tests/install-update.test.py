@@ -204,6 +204,19 @@ class InstallUpdateTests(unittest.TestCase):
                 self.assertEqual(result.stdout.strip().splitlines()[-1], str(expected))
                 self.assertTrue(expected.exists())
 
+    def test_standalone_installer_refuses_to_run_without_flock(self):
+        # Only expose the tools needed to reach the dependency check. This also
+        # proves no Cargo build or payload installation begins without the lock.
+        limited = self.root / 'without-flock'
+        limited.mkdir()
+        for name in ['bash', 'dirname', 'mkdir']:
+            (limited / name).symlink_to(shutil.which(name))
+        self.env['PATH'] = str(limited)
+        result = self.run_script('install-systemd-session.sh', ok=False)
+        self.assertIn('flock (util-linux) is required', result.stderr)
+        self.assertNotIn('cargo ', self.calls())
+        self.assertFalse((self.home / '.local/lib/workspace/the-bar').exists())
+
     def test_standalone_installer_holds_lock_during_builds(self):
         self.env['CHECK_BUILD_LOCK'] = '1'
         self.run_script('install-systemd-session.sh')
