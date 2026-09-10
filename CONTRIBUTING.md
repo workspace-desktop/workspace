@@ -23,7 +23,7 @@ concerns through [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
 ## Changes and tests
 
-Create a branch from `main` and keep the patch focused. Explain the problem,
+Create a `feature/...` or `fix/...` branch from `develop` and keep the patch focused. Explain the problem,
 resulting behavior, and how you verified it. For a bug fix, describe the trigger
 so a later maintainer can recognize a recurrence.
 
@@ -55,7 +55,7 @@ Use headings, lists, and punctuation where they make the information easier to r
 
 ## Review
 
-Pull requests target `main`. Configured GitHub review apps may post correctness
+Feature and fix pull requests target `develop`. Configured GitHub review apps may post correctness
 findings. The AI security workflow runs separately when its credentials are
 available; a skipped reviewer is not a security approval. Fork pull requests do
 not receive repository secrets.
