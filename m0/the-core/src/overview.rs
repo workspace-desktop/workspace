@@ -95,6 +95,36 @@ pub fn resolve_strip_edge(configured: Option<StripEdge>, bar_left: bool, bar_rig
     }
 }
 
+/// A bar or dash surface of the shell (`theshell-bar:*`, `theshell-dash:*`).
+fn is_shell_bar(namespace: &str) -> bool {
+    namespace.starts_with("theshell-bar:") || namespace.starts_with("theshell-dash:")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarSide {
+    Left,
+    Right,
+}
+
+/// Which side edge a layer surface hangs on, from its anchor: left without right
+/// is a left bar, right without left a right bar. Anything else (top, bottom, all
+/// edges, none) is not a side bar.
+fn side_anchor(layer: &smithay::desktop::LayerSurface) -> Option<BarSide> {
+    use smithay::wayland::shell::wlr_layer::{Anchor, LayerSurfaceCachedState};
+    let anchor = smithay::wayland::compositor::with_states(layer.wl_surface(), |states| {
+        states
+            .cached_state
+            .get::<LayerSurfaceCachedState>()
+            .current()
+            .anchor
+    });
+    match (anchor.contains(Anchor::LEFT), anchor.contains(Anchor::RIGHT)) {
+        (true, false) => Some(BarSide::Left),
+        (false, true) => Some(BarSide::Right),
+        _ => None,
+    }
+}
+
 /// The chrome around one output's overview scene: how far each edge is covered by
 /// a bar or dash the scene must stay clear of, and which edge the strip takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -447,27 +477,22 @@ impl TheCore {
         let work = self.work_area_of(output).unwrap_or(geo);
         let mut bar_left = work.loc.x - geo.loc.x > 0;
         let mut bar_right = (geo.loc.x + geo.size.w) - (work.loc.x + work.size.w) > 0;
-        // A side bar that reserves nothing (dock mode) still tells us where the bar
-        // is: any `theshell-bar:` layer that is taller than wide sits on a side.
+        // A side bar that reserves nothing (dock and floating modes) still says
+        // where it is through its anchor; so does a `reveal: overview` dash.
         let map = smithay::desktop::layer_map_for_output(output);
-        for g in map
-            .layers()
-            .filter(|l| l.namespace().starts_with("theshell-bar:"))
-            .filter_map(|l| map.layer_geometry(l))
-        {
-            if g.size.h <= g.size.w {
-                continue;
-            }
-            if g.loc.x + g.size.w / 2 < geo.size.w / 2 {
-                bar_left = true;
-            } else {
-                bar_right = true;
+        for l in map.layers().filter(|l| is_shell_bar(l.namespace())) {
+            match side_anchor(l) {
+                Some(BarSide::Left) => bar_left = true,
+                Some(BarSide::Right) => bar_right = true,
+                None => {}
             }
         }
         resolve_strip_edge(None, bar_left, bar_right)
     }
 
-    /// Chrome around the overview scene on the layout (primary) output. Top = the
+    /// Chrome around the overview scene on the layout (primary) output; every
+    /// screen's overview follows the primary's bars and strip edge, as the insets
+    /// always have. Top = the
     /// exclusive band (the bar) above the work area, plus any TOP-edge GNOME-dash
     /// layer; bottom = the tallest BOTTOM-edge dash layer (reveal: overview bars are
     /// exclusive -1, so the work area doesn't know about them); left/right = the
@@ -492,18 +517,31 @@ impl TheCore {
         let work = self.work_area_of(&output).unwrap_or(geo);
         let mut top = (work.loc.y - geo.loc.y).max(0);
         let mut bottom = 0;
-        let left = (work.loc.x - geo.loc.x).max(0);
-        let right = ((geo.loc.x + geo.size.w) - (work.loc.x + work.size.w)).max(0);
+        let mut left = (work.loc.x - geo.loc.x).max(0);
+        let mut right = ((geo.loc.x + geo.size.w) - (work.loc.x + work.size.w)).max(0);
         let map = smithay::desktop::layer_map_for_output(&output);
-        for g in map
+        // Side bars and side dashes inset the scene's width whether or not they
+        // reserve space: a dock-mode bar keeps the work area whole, and the strip
+        // would otherwise start underneath it.
+        for l in map.layers().filter(|l| is_shell_bar(l.namespace())) {
+            let Some(g) = map.layer_geometry(l) else {
+                continue;
+            };
+            match side_anchor(l) {
+                Some(BarSide::Left) => left = left.max(g.loc.x + g.size.w),
+                Some(BarSide::Right) => right = right.max(geo.size.w - g.loc.x),
+                None => {}
+            }
+        }
+        for l in map
             .layers()
             .filter(|l| l.namespace().starts_with("theshell-dash:"))
-            .filter_map(|l| map.layer_geometry(l))
         {
-            // A dash on a SIDE edge (vertical: taller than wide) insets the
-            // scene's width, which the layout doesn't model — skip it rather
-            // than corrupt the height math.
-            if g.size.h > g.size.w {
+            let Some(g) = map.layer_geometry(l) else {
+                continue;
+            };
+            // A dash on a SIDE edge was handled above.
+            if side_anchor(l).is_some() {
                 continue;
             }
             // Horizontal dash: classify by which half its center sits in, so a
@@ -1827,6 +1865,9 @@ where
     let e = crate::overlay::ease_out_cubic(p);
     let dir = slide.dir as f64;
     let from = slide.from;
+    // Each screen slides along ITS OWN strip's axis: with per-output bars a side
+    // screen may have a top strip while the primary has a column.
+    let vertical = state.strip_edge_for(output).vertical();
     // New content: enters from dir side, settles at 0. Old: leaves opposite.
     // Window/stash locations are GLOBAL Space coordinates; the overview's
     // composition frame is OUTPUT-LOCAL — subtract the output origin at the
@@ -1836,10 +1877,10 @@ where
     let origin = out_geo.loc;
     // Along the strip's axis: sideways under a top strip, up/down under a side
     // strip, so the desktop moves the way the overview's thumbnails are laid out.
-    let extent = if slide.vertical { full.h } else { full.w } as f64;
+    let extent = if vertical { full.h } else { full.w } as f64;
     let new_off = (dir * extent * (1.0 - e as f64)) as i32;
     let old_off = (-dir * extent * e as f64) as i32;
-    let (dx_new, dy_new, dx_old, dy_old) = if slide.vertical {
+    let (dx_new, dy_new, dx_old, dy_old) = if vertical {
         (0, new_off, 0, old_off)
     } else {
         (new_off, 0, old_off, 0)

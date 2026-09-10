@@ -74,10 +74,8 @@ pub struct WsSlide {
     /// The workspace we switched away from (its `stashed` windows are drawn).
     pub from: usize,
     /// +1 = moved to a higher index (new content enters from the right, or from
-    /// below when the strip is vertical).
+    /// below on a screen whose strip is vertical; the renderer asks per output).
     pub dir: i32,
-    /// The workspace strip is a column, so the slide moves up/down.
-    pub vertical: bool,
     pub since: std::time::Instant,
     /// When set, only this output slides. Under `layout.workspacesOnlyOnPrimary` a
     /// switch changes the primary's window set and nothing else, so animating the
@@ -168,14 +166,9 @@ impl TheCore {
         // Arm the visual slide (desktop only: the overview recomposition has its
         // own presentation, and mixing the two scenes would double-animate).
         if !self.overview.showing && !self.shared.reduced_animations() {
-            let vertical = self
-                .layout_output()
-                .map(|o| self.strip_edge_for(&o).vertical())
-                .unwrap_or(false);
             self.ws_slide = Some(WsSlide {
                 from: self.active_workspace,
                 dir: if target > self.active_workspace { 1 } else { -1 },
-                vertical,
                 since: std::time::Instant::now(),
                 only_output: only_primary.then(|| primary.clone()),
             });
