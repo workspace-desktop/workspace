@@ -1,4 +1,4 @@
-# Runs on every pull request and every push to main.
+# Runs on pull requests, integration branches, and release source commits.
 #
 # Runner: GitHub's hosted Ubuntu by default. Blacksmith only serves organisation
 # accounts, so this repository cannot use it while it lives under a personal account.
@@ -9,13 +9,20 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   push:
-    branches: [main]
+    branches: [develop, preview, main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      source_sha:
+        description: Exact source commit to test before publishing a build
+        required: true
+        type: string
 
 # A new push to the same branch supersedes the run in flight.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -34,6 +41,46 @@ env:
   RUST_TOOLCHAIN: "1.96.0"
 
 jobs:
+  release-tools:
+    name: release workflow tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      - name: Python YAML parser for workflow command fixtures
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml
+      - run: /usr/bin/python3 -B -m unittest discover -s .github/scripts/tests -p 'test_release_flow.py' -v
+
+  pr-target:
+    name: PR target
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check integration and promotion branches
+        env:
+          BASE: ${{ github.base_ref }}
+          HEAD: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          if [ "$BASE" = develop ]; then
+            exit 0
+          fi
+          if [ "$HEAD_REPO" = "$REPO" ]; then
+            case "$BASE:$HEAD" in
+              preview:release/*|main:preview) exit 0 ;;
+            esac
+          fi
+          echo '::error::Feature and fix PRs must target develop. Maintainer promotions use release/* into preview, then preview into main.'
+          exit 1
+
   core:
     name: the-core · test + clippy
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
@@ -41,6 +88,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
 
       - name: System libraries the compositor links
@@ -75,6 +123,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master, 2026-09
@@ -101,6 +150,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
 
       - name: GJS and the GObject introspection data the tests import
@@ -137,6 +187,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master, 2026-09
@@ -162,6 +213,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
 
       # Advisories, licences, duplicate/wildcard bans and registry sources, against

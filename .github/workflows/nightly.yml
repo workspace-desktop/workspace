@@ -1,33 +1,25 @@
-# Builds a nightly tarball of the shell once a day and publishes it as the rolling
-# "nightly" pre-release. The tarball is the source tree plus release binaries, so
-# it installs with the normal installer minus the build step:
-#
-#   tar --zstd -xf workspace-nightly-*.tar.zst
-#   cd workspace-nightly-*/
-#   bash m0/session/install-systemd-session.sh --no-build
-#
-# The compositor is linked against the build runner's libraries (Ubuntu 24.04 and
-# its glibc 2.39 by default; the release notes state what was actually used), so
-# older distributions build from source instead.
-name: Nightly build
+# Nightlies follow develop. Preview pushes and stable tags publish separate releases.
+name: Release builds
 
 on:
   schedule:
-    # 03:30 UTC. GitHub disables scheduled workflows in repositories with no
-    # activity for 60 days; a push re-enables them.
     - cron: "30 3 * * *"
+  push:
+    branches: [preview]
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       force:
-        description: Build even if main has not changed since the last nightly
+        description: Build even if develop has not changed since the last nightly
         type: boolean
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
+# Serialize each channel. Never interrupt an upload or let a nightly replace a preview.
 concurrency:
-  group: nightly
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -36,108 +28,127 @@ env:
   RUST_TOOLCHAIN: "1.96.0"
 
 jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      channel: ${{ steps.source.outputs.channel }}
+      tag: ${{ steps.source.outputs.tag }}
+      tag_oid: ${{ steps.source.outputs.tag_oid }}
+      version: ${{ steps.source.outputs.version }}
+      build: ${{ steps.source.outputs.build }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select and validate source
+        id: source
+        env:
+          FORCE: ${{ inputs.force }}
+        run: python3 .github/scripts/release-source.py
+
+  checks:
+    needs: source
+    if: needs.source.outputs.build == 'true'
+    uses: ./.github/workflows/ci.yml
+    with:
+      source_sha: ${{ needs.source.outputs.sha }}
+
   build:
+    needs: [source, checks]
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 90
     steps:
-      # Always main, whatever branch a manual run was started from: the release
-      # notes say "a build of main" and the rolling tag must not lie.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: main
-          fetch-depth: 0
-          fetch-tags: true
-          # The build runs dependency build scripts; none of them should find a
-          # write-capable token in .git/config. gh gets GH_TOKEN explicitly below.
+          ref: ${{ needs.source.outputs.sha }}
           persist-credentials: false
-
-      # A nightly that is byte-for-byte the previous one is noise in the release
-      # list. Skip unless main moved (or someone asked for it explicitly).
-      - name: Is there anything new since the last nightly?
-        id: changed
-        env:
-          FORCE: ${{ inputs.force }}
-        run: |
-          set -eu
-          last="$(git rev-parse -q --verify 'refs/tags/nightly^{commit}' 2>/dev/null || true)"
-          head="$(git rev-parse HEAD)"
-          if [ "$FORCE" != "true" ] && [ "$last" = "$head" ]; then
-            echo "nightly tag already points at $head; nothing to do"
-            echo "build=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          fi
-          echo "version=nightly-$(date -u +%Y%m%d)-$(git rev-parse --short=10 HEAD)" >> "$GITHUB_OUTPUT"
-
       - name: System libraries the compositor links
-        if: steps.changed.outputs.build == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config zstd \
             libwayland-dev libxkbcommon-dev libpixman-1-dev \
             libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev
-
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master, 2026-09
-        if: steps.changed.outputs.build == 'true'
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: steps.changed.outputs.build == 'true'
         with:
           workspaces: |
             m0/the-core
             m0/the-resolver
-          # Release artefacts, separate from the CI (debug) cache.
-          key: nightly-release
-
-      - name: Build the-core (release)
-        if: steps.changed.outputs.build == 'true'
-        working-directory: m0/the-core
-        run: cargo build --release --locked
-
-      - name: Build the-resolver (release)
-        if: steps.changed.outputs.build == 'true'
-        working-directory: m0/the-resolver
-        run: cargo build --release --locked
-
-      - name: Assemble the tarball
-        if: steps.changed.outputs.build == 'true'
+          key: release
+      - name: Build release binaries
+        run: |
+          cargo build --release --locked --manifest-path m0/the-core/Cargo.toml
+          cargo build --release --locked --manifest-path m0/the-resolver/Cargo.toml
+      - name: Assemble the tarball and notes
         env:
-          VERSION: ${{ steps.changed.outputs.version }}
-        run: bash .github/scripts/package-nightly.sh "$VERSION" dist
-
+          VERSION: ${{ needs.source.outputs.version }}
+          CHANNEL: ${{ needs.source.outputs.channel }}
+        run: |
+          set -eu
+          bash .github/scripts/package-nightly.sh "$VERSION" dist
+          {
+            echo "Workspace $CHANNEL build at $(git rev-parse HEAD)."
+            echo
+            echo 'Install from the unpacked tree with `bash m0/session/install-systemd-session.sh --no-build`.'
+            echo "Built on $(. /etc/os-release && echo "$PRETTY_NAME"), $(ldd --version | head -1), $(uname -m). The binaries need that glibc or newer."
+            echo 'See `m0/RUNNING-AS-A-SESSION.md` for runtime dependencies. CI does not replace desktop testing.'
+          } > dist/notes.md
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: steps.changed.outputs.build == 'true'
         with:
-          name: ${{ steps.changed.outputs.version }}
+          name: release-${{ needs.source.outputs.sha }}
           path: dist/*
           retention-days: 14
           if-no-files-found: error
 
-      # One rolling pre-release: the tag and the release are recreated so the
-      # "nightly" URL always names the newest build and old tarballs do not pile up.
-      - name: Publish as the rolling nightly pre-release
-        if: steps.changed.outputs.build == 'true'
+  # Publication has its own hosted runner and never checks out or runs build code.
+  publish:
+    needs: [source, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-${{ needs.source.outputs.sha }}
+          path: dist
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.changed.outputs.version }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ needs.source.outputs.sha }}
+          CHANNEL: ${{ needs.source.outputs.channel }}
+          TAG: ${{ needs.source.outputs.tag }}
+          TAG_OID: ${{ needs.source.outputs.tag_oid }}
+          VERSION: ${{ needs.source.outputs.version }}
         run: |
-          set -eu
-          gh release delete nightly --cleanup-tag --yes 2>/dev/null || true
-          {
-            echo "Automated build of \`main\` at $(git rev-parse HEAD), $(date -u '+%Y-%m-%d %H:%M UTC')."
-            echo
-            echo "Install with \`bash m0/session/install-systemd-session.sh --no-build\` from the unpacked tree."
-            echo "Built on $(. /etc/os-release && echo "$PRETTY_NAME"), $(ldd --version | head -1 | sed 's/^ldd //'), $(uname -m): the binaries need that glibc or newer. See \`m0/RUNNING-AS-A-SESSION.md\`."
-            echo
-            echo "Last commits:"
-            git log --no-merges -8 --format='- %h %s'
-          } > notes.md
-          gh release create nightly \
-            --prerelease \
-            --target "$(git rev-parse HEAD)" \
-            --title "Nightly $VERSION" \
-            --notes-file notes.md \
-            dist/*
+          set -euo pipefail
+          flags=()
+          if [ "$CHANNEL" = nightly ]; then
+            gh release delete nightly --cleanup-tag --yes 2>/dev/null || true
+            flags+=(--prerelease --latest=false)
+          elif [ "$CHANNEL" = preview ]; then
+            flags+=(--prerelease --latest=false)
+          else
+            current_tag="$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)"
+            if [ "$current_tag" != "$TAG_OID" ]; then
+              echo '::error::Stable tag changed during the build; refusing publication.'
+              exit 1
+            fi
+            main_status="$(gh api "repos/$GH_REPO/compare/$SHA...main" --jq .status)"
+            case "$main_status" in
+              ahead|identical) ;;
+              *) echo '::error::Release commit is no longer on main; refusing publication.'; exit 1 ;;
+            esac
+            flags+=(--verify-tag)
+          fi
+          gh release create "$TAG" --target "$SHA" \
+            --title "Workspace $VERSION" --notes-file dist/notes.md \
+            "${flags[@]}" dist/*.tar.zst dist/*.sha256

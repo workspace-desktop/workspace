@@ -46,6 +46,12 @@ Update [shell-bus-api.md](shell-bus-api.md) when changing D-Bus behavior, and th
 configuration or extension references when changing those contracts. Historical
 plans under `docs/archive/` are not current implementation instructions.
 
+## Release promotion
+
+Maintainers promote selected work from `develop` through `preview` into `main`.
+See [the release guide](docs/releases.md) for candidate builds, promotion steps,
+and publication retries.
+
 ## Writing
 
 Describe behavior, constraints, and reasons. Prefer a concrete explanation such as
