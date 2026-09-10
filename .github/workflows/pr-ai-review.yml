@@ -76,13 +76,15 @@ jobs:
             echo "::notice title=${{ matrix.label }} skipped::No credential for this reviewer is configured (expected on pull requests from forks)."
           fi
 
-      # The script and prompt run from the BASE of the pull request, never from the
-      # pull request itself: a change to .github/scripts in the PR must not be what
-      # reads the credentials. The PR's changes reach the model as data only.
+      # The script and prompt run from the BASE BRANCH of the pull request, never
+      # from the pull request itself: a change to .github/scripts in the PR must not
+      # be what reads the credentials. The PR's changes reach the model as data only.
+      # The branch name, not base.sha: GitHub records base.sha when the PR was last
+      # updated, so on an older PR it can predate the scripts this job needs.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         if: steps.creds.outputs.mode != 'skip'
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event.pull_request.base.ref }}
           persist-credentials: false
 
       # Codex may open files for context while it reads the diff. It gets the merged
