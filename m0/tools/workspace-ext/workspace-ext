@@ -245,7 +245,11 @@ const plain = (text) => `${text}`.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '?')
 const out = (value, human) => print(json ? JSON.stringify(value, null, 2) : plain(human));
 // Exit 1 = the operation failed; 2 = the invocation was wrong (see the header).
 const fail = (message, code = 1) => { printerr(`workspace-ext: ${message}`); imports.system.exit(code); };
-const table = (rows) => rows.map((r) => r.join('  ')).join('\n');
+// A cell is one field: tabs and line feeds in it would forge columns or rows
+// once the table adds its own separators, so every control character becomes
+// a space at the cell, before joining (review).
+const cell = (t) => `${t}`.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
+const table = (rows) => rows.map((r) => r.map(cell).join('  ')).join('\n');
 
 async function main() {
     switch (cmd) {
@@ -287,8 +291,8 @@ async function main() {
             try { offered = (await fetchIndex()).find((e) => e.uuid === uuid) || null; } catch (e) { /* offline is fine for info */ }
             if (!installed && !offered) fail(`${uuid} is neither installed nor in any registry`);
             out({ installed, offered },
-                [installed ? `installed  v${installed.version} (${installed.root}) ${installed.path}` : 'installed  no',
-                 offered ? `registry   v${offered.version} ${offered.registry}` : 'registry   no'].join('\n'));
+                [installed ? cell(`installed  v${installed.version} (${installed.root}) ${installed.path}`) : 'installed  no',
+                 offered ? cell(`registry   v${offered.version} ${offered.registry}`) : 'registry   no'].join('\n'));
             return 0;
         }
         case 'install': {
