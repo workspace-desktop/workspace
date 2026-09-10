@@ -125,8 +125,13 @@ jobs:
           done
           # The log is opened by this shell and inherited by the proxy as descriptors,
           # so it stays owned by the runner user and readable at the end of the job.
+          # nobody cannot traverse the runner's home directory, so the proxy runs
+          # from a world-readable copy under /tmp.
+          proxy="$(mktemp -d /tmp/codex-proxy.XXXXXXXX)"
+          chmod 755 "$proxy"
+          install -m 644 .github/scripts/codex-proxy.mjs "$proxy/codex-proxy.mjs"
           log="$RUNNER_TEMP/codex-proxy.log"
-          printf '%s' "$CODEX_AUTH_JSON" | sudo -u nobody -- setsid nohup "$(command -v node)" .github/scripts/codex-proxy.mjs 8791 >"$log" 2>&1 &
+          printf '%s' "$CODEX_AUTH_JSON" | sudo -u nobody -- setsid nohup "$(command -v node)" "$proxy/codex-proxy.mjs" 8791 >"$log" 2>&1 &
           for i in $(seq 1 50); do grep -q listening "$log" && break; sleep 0.2; done
           grep -q listening "$log" || { echo "codex-proxy did not start:"; cat "$log"; exit 1; }
           home="$(mktemp -d "$RUNNER_TEMP/codex-XXXXXXXXXXXX")"
