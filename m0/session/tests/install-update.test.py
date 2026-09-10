@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Exercise installer/updater behavior without root, real services, or Rust builds."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+REPO = Path(__file__).resolve().parents[3]
+
+# These commands see a temporary home and redirect system destinations into a
+# fixture directory. No sudo or systemctl invocation reaches the host.
+COMMAND = r'''#!/usr/bin/env python3
+import os, pathlib, subprocess, sys
+name = pathlib.Path(sys.argv[0]).name
+args = sys.argv[1:]
+root = pathlib.Path(os.environ['FIXTURE_ROOT'])
+def mapped(arg):
+    return str(root / 'system' / arg.lstrip('/')) if arg.startswith(('/usr/', '/etc/')) else arg
+def real(name, args):
+    return subprocess.call(['/usr/bin/' + name, *args])
+if name == 'sudo':
+    with (root / 'calls').open('a') as f: f.write('sudo ' + ' '.join(args) + '\n')
+    if args == ['-n', 'true']:
+        sys.exit(1 if os.environ.get('DENY_SUDO') == '1' else 0)
+    if os.environ.get('DENY_SUDO') == '1': sys.exit(99)
+    if args[0] == 'install':
+        clean = []; i = 1
+        while i < len(args):
+            if args[i] in ('-o', '-g'): i += 2; continue
+            clean.append(mapped(args[i])); i += 1
+        sys.exit(real('install', clean))
+    if args[:2] == ['systemctl', 'daemon-reload']: sys.exit(0)
+    sys.exit(98)
+if name in ('cmp', 'stat'):
+    if name == 'stat' and args[:2] == ['-c', '%u:%g']:
+        if pathlib.Path(mapped(args[-1])).exists(): print('0:0'); sys.exit(0)
+        sys.exit(1)
+    sys.exit(real(name, [mapped(a) for a in args]))
+if name == 'systemctl':
+    with (root / 'calls').open('a') as f: f.write('systemctl ' + ' '.join(args) + '\n')
+    sys.exit(1 if 'is-active' in args else 0)
+if name == 'cargo':
+    crate = pathlib.Path.cwd().name
+    with (root / 'calls').open('a') as f: f.write(crate + ' cargo ' + ' '.join(args) + '\n')
+    if os.environ.get('FAIL_CRATE') == crate: sys.exit(1)
+    target = pathlib.Path(os.environ.get('CARGO_TARGET_DIR', 'target')) / 'release'
+    target.mkdir(parents=True, exist_ok=True)
+    for binary in ([crate, crate + '-ctl'] if crate == 'the-resolver' else [crate]):
+        p = target / binary; p.write_text('#!/bin/sh\n# freshly built ' + binary + '\n'); p.chmod(0o755)
+    sys.exit(0)
+if name == 'update-desktop-database': sys.exit(0)
+raise SystemExit('Unexpected fixture command: ' + name)
+'''
+
+
+class InstallUpdateTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='workspace-install-test-')
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.tree = self.root / 'checkout with spaces'
+        shutil.copytree(REPO / 'm0', self.tree / 'm0', ignore=shutil.ignore_patterns('target', '__pycache__'))
+        self.home = self.root / 'home'
+        self.home.mkdir()
+        self.bin = self.root / 'bin'
+        self.bin.mkdir()
+        for name in ['sudo', 'cmp', 'stat', 'systemctl', 'cargo', 'update-desktop-database']:
+            p = self.bin / name
+            p.write_text(COMMAND)
+            p.chmod(0o755)
+        self.env = dict(os.environ, HOME=str(self.home), FIXTURE_ROOT=str(self.root),
+                        PATH=str(self.bin) + ':' + os.environ['PATH'])
+        for key in ['CARGO_TARGET_DIR', 'WORKSPACE_INSTALL_LOCK_HELD', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME']:
+            self.env.pop(key, None)
+
+    def run_script(self, name, *args, ok=True):
+        result = subprocess.run(['bash', str(self.tree / 'm0/session' / name), *args],
+                                env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        if ok:
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        else:
+            self.assertNotEqual(result.returncode, 0)
+        return result
+
+    def calls(self):
+        return (self.root / 'calls').read_text() if (self.root / 'calls').exists() else ''
+
+    def clear_calls(self):
+        (self.root / 'calls').write_text('')
+
+    def test_installer_builds_both_and_unchanged_install_needs_no_sudo(self):
+        self.run_script('install-systemd-session.sh')
+        self.assertIn('the-core cargo build --release --locked', self.calls())
+        self.assertIn('the-resolver cargo build --release --locked', self.calls())
+        self.assertIn('sudo systemctl daemon-reload', self.calls())
+        self.clear_calls()
+        self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertNotIn('sudo ', self.calls())
+        self.assertNotIn('cargo ', self.calls())
+
+    def test_updater_rebuilds_and_installs_changed_resolver(self):
+        self.run_script('install-systemd-session.sh')
+        installed = self.root / 'system/usr/lib/workspace/the-resolver'
+        installed.write_text('old resolver')
+        self.clear_calls()
+        self.run_script('workspace-update.sh', str(self.tree), '--no-restart')
+        self.assertIn('the-resolver cargo build --release --locked', self.calls())
+        self.assertIn('freshly built the-resolver', installed.read_text())
+        self.assertNotIn('sudo systemctl daemon-reload', self.calls())
+        self.assertNotIn('systemctl restart', self.calls())
+
+    def test_deferred_root_step_includes_resolver_and_reload(self):
+        self.env['DENY_SUDO'] = '1'
+        self.run_script('install-systemd-session.sh')
+        pending = self.home / '.local/share/workspace/pending-root-step.sh'
+        self.assertIn('/usr/lib/workspace/the-resolver', pending.read_text())
+        self.assertIn('sudo systemctl daemon-reload', pending.read_text())
+        self.assertEqual(self.calls().count('sudo '), 1)  # noninteractive credential probe only
+        self.env.pop('DENY_SUDO')
+        result = subprocess.run(['bash', str(pending)], env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / 'system/usr/lib/workspace/the-resolver').exists())
+
+    def test_resolver_build_failure_does_not_modify_payload(self):
+        self.env['FAIL_CRATE'] = 'the-resolver'
+        self.run_script('install-systemd-session.sh', ok=False)
+        self.assertFalse((self.home / '.local/lib/workspace/the-core').exists())
+        self.assertNotIn('sudo ', self.calls())
+
+    def test_relative_and_absolute_cargo_target_directories(self):
+        for target in ['custom-target', str(self.root / 'shared-target')]:
+            with self.subTest(target=target):
+                self.env['CARGO_TARGET_DIR'] = target
+                self.run_script('workspace-update.sh', str(self.tree), '--no-restart')
+                self.assertTrue((self.root / 'system/usr/lib/workspace/the-resolver-ctl').exists())
+
+    def test_wrong_mode_is_repaired(self):
+        self.run_script('install-systemd-session.sh')
+        installed = self.root / 'system/usr/lib/workspace/the-resolver-ctl'
+        installed.chmod(0o644)
+        self.clear_calls()
+        self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertEqual(installed.stat().st_mode & 0o777, 0o755)
+        self.assertIn('sudo install ', self.calls())
+
+
+class PackagingTests(unittest.TestCase):
+    def test_nightly_archive_without_arch_environment(self):
+        with tempfile.TemporaryDirectory(prefix='workspace-package-test-') as directory:
+            root = Path(directory)
+            for name in ['README.md', 'LICENSE', 'NOTICE.md', 'CONTRIBUTING.md', 'SECURITY.md', 'm0/README.md']:
+                p = root / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text('fixture\n')
+            for args in [['git', 'init', '-q'], ['git', 'add', '.'],
+                         ['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                          '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture']]:
+                subprocess.run(args, cwd=root, check=True, capture_output=True)
+            for crate, binary in [('the-core', 'the-core'), ('the-resolver', 'the-resolver'),
+                                  ('the-resolver', 'the-resolver-ctl')]:
+                p = root / 'm0' / crate / 'target/release' / binary
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text('#!/bin/sh\nexit 0\n')
+                p.chmod(0o755)
+            env = dict(os.environ)
+            env.pop('ARCH', None)
+            result = subprocess.run(['bash', str(REPO / '.github/scripts/package-nightly.sh'),
+                                     'test-fixture', 'dist'], cwd=root, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            archive = next((root / 'dist').glob('*.tar.zst'))
+            info = subprocess.check_output(['tar', '--zstd', '-xOf', str(archive),
+                                            'workspace-test-fixture/m0/BUILD-INFO'], text=True)
+            self.assertIn('arch=' + os.uname().machine + '\n', info)
+            subprocess.run(['sha256sum', '-c', archive.name + '.sha256'],
+                           cwd=root / 'dist', check=True, capture_output=True)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Install the systemd-managed Workspace session, USER-LOCAL (no root except the
-# one wayland-sessions .desktop the display manager reads). Lays the shell out
-# under ~/.local/lib/workspace to match the unit ExecStart paths, installs the
-# systemd user units, and (with sudo) drops the session entry the DM lists.
+# Install the systemd-managed session under ~/.local/lib/workspace and its user
+# units. System-wide session/portal files and the optional DNS resolver need sudo
+# when their contents, permissions, or ownership differ.
 #
 #   bash install-systemd-session.sh          # build (release) + install
 #   bash install-systemd-session.sh --no-build
@@ -17,13 +16,22 @@ DO_BUILD=1
 
 if [ "$DO_BUILD" = 1 ]; then
     echo "==> Building the-core (release)"
-    ( cd "$HERE/the-core" && cargo build --release )
+    ( cd "$HERE/the-core" && cargo build --release --locked )
 fi
 # cargo resolves a RELATIVE CARGO_TARGET_DIR against its own cwd — the-core/ here.
 TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/the-core/target}"
 case "$TARGET_DIR" in /*) ;; *) TARGET_DIR="$HERE/the-core/$TARGET_DIR" ;; esac
 CORE_BIN="$TARGET_DIR/release/the-core"
 [ -x "$CORE_BIN" ] || { echo "the-core release binary missing: $CORE_BIN"; exit 1; }
+
+# Build both crates before changing the installed payload. --no-build accepts a
+# compositor-only tree; the resolver remains optional in that case.
+RESOLVER_TARGET="${CARGO_TARGET_DIR:-$HERE/the-resolver/target}"
+case "$RESOLVER_TARGET" in /*) ;; *) RESOLVER_TARGET="$HERE/the-resolver/$RESOLVER_TARGET" ;; esac
+if [ "$DO_BUILD" = 1 ]; then
+    echo "==> Building the-resolver (release)"
+    ( cd "$HERE/the-resolver" && cargo build --release --locked )
+fi
 
 # ONE installer at a time. Two runs share $PREFIX, and with fixed staging names they
 # also share their scratch and backup trees: the second run's `rm -rf` deletes the tree
@@ -140,7 +148,7 @@ ln -sfn "$PREFIX/workspace-update" "$HOME/.local/bin/workspace-update"
 printf '%s\n' "$(cd "$HERE/.." && pwd)" > "$DATA_DIR/.source-tree.$$" \
     && mv -f "$DATA_DIR/.source-tree.$$" "$DATA_DIR/source-tree"
 
-echo "==> Root-owned files (session entry, portal routing)"
+echo "==> Root-owned files (session entry, portal routing, resolver)"
 # Only touched when they differ from what is installed: a routine update of the
 # shell payload must not ask for a password. When they DO differ and there is no
 # terminal to ask on, the commands are left in a script to run later instead of
@@ -152,17 +160,39 @@ ROOT_FILES=(
     "$HERE/the-portal/theshell.portal|/usr/share/xdg-desktop-portal/portals/theshell.portal|644"
     "$HERE/the-portal/workspace-portals.conf|/usr/share/xdg-desktop-portal/workspace-portals.conf|644"
 )
+# The resolver is installed but never enabled here. Settings → DNS owns activation.
+if [ -x "$RESOLVER_TARGET/release/the-resolver" ] && [ -x "$RESOLVER_TARGET/release/the-resolver-ctl" ]; then
+    ROOT_FILES+=(
+        "$RESOLVER_TARGET/release/the-resolver|/usr/lib/workspace/the-resolver|755"
+        "$RESOLVER_TARGET/release/the-resolver-ctl|/usr/lib/workspace/the-resolver-ctl|755"
+        "$HERE/the-resolver/polkit/org.theshell.resolver.policy|/usr/share/polkit-1/actions/org.theshell.resolver.policy|644"
+        "$HERE/the-resolver/systemd/workspace-resolver.service|/etc/systemd/system/workspace-resolver.service|644"
+    )
+else
+    echo "    NOTE: resolver binaries missing; leaving the system resolver installation unchanged."
+fi
+ROOT_RELOAD=0
+RESOLVER_CHANGED=0
 PENDING="$DATA_DIR/pending-root-step.sh"
 root_todo=()   # the specs that differ
 root_cmds=()   # the same, as shell-quoted command lines (shown, and written to $PENDING)
 for spec in "${ROOT_FILES[@]}"; do
     src="${spec%%|*}"; rest="${spec#*|}"; dest="${rest%%|*}"; mode="${rest#*|}"
     # Content AND mode: a session script that lost its x bit is as broken as a stale one.
-    if ! cmp -s "$src" "$dest" || [ "$(stat -c %a "$dest" 2>/dev/null)" != "$mode" ]; then
+    if ! cmp -s "$src" "$dest" || [ "$(stat -c %a "$dest" 2>/dev/null)" != "$mode" ] \
+       || [ "$(stat -c %u:%g "$dest" 2>/dev/null)" != "0:0" ]; then
         root_todo+=("$spec")
-        root_cmds+=("sudo install -Dm$mode $(printf '%q' "$src") $(printf '%q' "$dest")")
+        root_cmds+=("sudo install -D -o root -g root -m $mode $(printf '%q' "$src") $(printf '%q' "$dest")")
+        [ "$dest" = /etc/systemd/system/workspace-resolver.service ] && ROOT_RELOAD=1
+        case "$dest" in /usr/lib/workspace/the-resolver*) RESOLVER_CHANGED=1 ;; esac
     fi
 done
+if [ "$ROOT_RELOAD" = 1 ]; then
+    root_cmds+=("sudo systemctl daemon-reload")
+fi
+if [ "$RESOLVER_CHANGED" = 1 ]; then
+    root_cmds+=("echo 'Resolver binaries updated. If DNS uses Workspace, run sudo systemctl restart workspace-resolver to load them.'")
+fi
 if [ "${#root_todo[@]}" = 0 ]; then
     echo "    up to date; no sudo needed"
     rm -f "$PENDING"
@@ -170,8 +200,12 @@ elif [ -t 0 ] || sudo -n true 2>/dev/null; then
     for spec in "${root_todo[@]}"; do
         src="${spec%%|*}"; rest="${spec#*|}"; dest="${rest%%|*}"; mode="${rest#*|}"
         echo "    sudo install -Dm$mode $src $dest"
-        sudo install -D -m "$mode" "$src" "$dest"
+        sudo install -D -o root -g root -m "$mode" "$src" "$dest"
     done
+    if [ "$ROOT_RELOAD" = 1 ]; then sudo systemctl daemon-reload; fi
+    if [ "$RESOLVER_CHANGED" = 1 ]; then
+        echo "    Resolver binaries updated. If DNS uses Workspace, run sudo systemctl restart workspace-resolver to load them."
+    fi
     rm -f "$PENDING"
 else
     {
@@ -183,33 +217,6 @@ else
     } > "$PENDING"
     echo "    NO TERMINAL FOR SUDO; the commands are in $PENDING — run it when you can:"
     printf '        %s\n' "${root_cmds[@]}"
-fi
-
-# The DNS resolver: a SYSTEM service, its polkit action, and the root-only control
-# helper the DNS settings page runs under pkexec. Root-owned copies under
-# /usr/lib/workspace, deliberately: pkexec elevates whatever path it is handed, so a
-# helper left in the user's checkout would be one the user (or anything running as
-# them) could replace before typing the password — and the settings page refuses to
-# elevate anything but this path. Installing the unit does NOT enable it; the
-# Settings → DNS switch does that, after a probe.
-RESOLVER_TARGET="${CARGO_TARGET_DIR:-$HERE/the-resolver/target}"
-case "$RESOLVER_TARGET" in /*) ;; *) RESOLVER_TARGET="$HERE/the-resolver/$RESOLVER_TARGET" ;; esac
-if [ "$DO_BUILD" = 1 ]; then
-    echo "==> Building the-resolver (release)"
-    ( cd "$HERE/the-resolver" && cargo build --release )
-fi
-if [ -x "$RESOLVER_TARGET/release/the-resolver" ] && [ -x "$RESOLVER_TARGET/release/the-resolver-ctl" ]; then
-    echo "==> Installing the DNS resolver system-wide (needs sudo)"
-    sudo install -Dm755 "$RESOLVER_TARGET/release/the-resolver" /usr/lib/workspace/the-resolver
-    sudo install -Dm755 "$RESOLVER_TARGET/release/the-resolver-ctl" /usr/lib/workspace/the-resolver-ctl
-    sudo install -Dm644 "$HERE/the-resolver/polkit/org.theshell.resolver.policy" \
-        /usr/share/polkit-1/actions/org.theshell.resolver.policy
-    sudo install -Dm644 "$HERE/the-resolver/systemd/workspace-resolver.service" \
-        /etc/systemd/system/workspace-resolver.service
-    sudo systemctl daemon-reload || echo "    NOTE: systemctl daemon-reload failed; the unit loads at next boot"
-else
-    echo "    NOTE: the-resolver is not built; Settings → DNS keeps its advanced modes off."
-    echo "          cargo build --release --manifest-path $HERE/the-resolver/Cargo.toml, then rerun."
 fi
 
 # The screencast output picker. xdpw's default chooser is slurp — a bare crosshair with
@@ -240,4 +247,4 @@ else
 fi
 
 echo "==> Done. Log out and pick 'Workspace (systemd)' at the greeter."
-echo "    Live test now (nested) with: systemctl --user start workspace-session.target"
+echo "    For a nested test, run: THESHELL_BACKEND=winit bash $HERE/dev-supervisor.sh"
