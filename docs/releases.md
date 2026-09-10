@@ -25,8 +25,8 @@ it does not establish that a desktop works on real hardware.
 1. Test a nightly from `develop` and record its full source commit. Create a
    temporary `release/<version>` branch at that commit and open a maintainer
    promotion PR into `preview`. Using a fixed branch keeps later `develop`
-   changes out of the candidate. A direct `develop` to `preview` PR is also
-   allowed when its current head is the intended candidate.
+   changes out of the candidate. Do not use the moving `develop` branch itself
+   as the promotion PR head.
 2. Merge the promotion after review. Use a merge commit for promotions so branch
    ancestry is preserved. The push to `preview` runs CI and produces a prerelease.
    Test the resulting archive in a disposable VM or a separate test session,
@@ -44,8 +44,8 @@ it does not establish that a desktop works on real hardware.
 
 Agents file ordinary work into `develop`. Release promotion PRs and release tags
 are maintainer actions. No workflow automatically merges a PR. The `PR target`
-check accepts ordinary PRs into `develop`, same-repository `develop` or `release/*`
-PRs into `preview`, and same-repository `preview` PRs into `main`.
+check accepts ordinary PRs into `develop`, same-repository `release/*` PRs
+into `preview`, and same-repository `preview` PRs into `main`.
 
 ## Builds and retries
 
@@ -60,7 +60,10 @@ runtime dependencies from [the session guide](../m0/RUNNING-AS-A-SESSION.md).
 Older distributions may need to build from source.
 
 A failed test or build prevents publication. A failed run can be rerun from
-Actions. Existing preview and stable releases are not overwritten by reruns.
+Actions. The rolling nightly uses separate delete and create operations. If publication
+fails between them, its URL can be unavailable or point to an incomplete release.
+Start a manual run on `develop` with `force` enabled to rebuild and replace it.
+Existing preview and stable releases are not overwritten by reruns.
 If a publication needs repair, inspect its tag, source commit, and assets before
 making a manual correction. Do not move stable tags to different source commits.
 
@@ -71,7 +74,9 @@ feature branches. CodeRabbit is configured to review all three target branches;
 other review apps need equivalent repository access and branch coverage.
 
 Once branch protection is available, protect `develop`, `preview`, and `main`
-against deletion and force pushes. Require passing CI and resolved review
+against deletion and force pushes. Protect `v*` tags against updates and deletion
+as well; workflow checks cannot prevent a maintainer from moving an unprotected
+tag after publication. Require passing CI and resolved review
 conversations, and restrict release promotions to maintainers. The workflow's
 `PR target` check only reports violations until GitHub requires it for merging.
 Protection is currently unavailable under this private repository's GitHub plan.

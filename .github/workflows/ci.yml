@@ -71,10 +71,10 @@ jobs:
           fi
           if [ "$HEAD_REPO" = "$REPO" ]; then
             case "$BASE:$HEAD" in
-              preview:develop|preview:release/*|main:preview) exit 0 ;;
+              preview:release/*|main:preview) exit 0 ;;
             esac
           fi
-          echo '::error::Feature and fix PRs must target develop. Maintainer promotions use develop or release/* into preview, then preview into main.'
+          echo '::error::Feature and fix PRs must target develop. Maintainer promotions use release/* into preview, then preview into main.'
           exit 1
 
   core:
