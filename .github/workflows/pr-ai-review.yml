@@ -76,13 +76,15 @@ jobs:
             echo "::notice title=${{ matrix.label }} skipped::No credential for this reviewer is configured (expected on pull requests from forks)."
           fi
 
-      # The script and prompt run from the BASE of the pull request, never from the
-      # pull request itself: a change to .github/scripts in the PR must not be what
-      # reads the credentials. The PR's changes reach the model as data only.
+      # The script and prompt run from the BASE BRANCH of the pull request, never
+      # from the pull request itself: a change to .github/scripts in the PR must not
+      # be what reads the credentials. The PR's changes reach the model as data only.
+      # The branch name, not base.sha: GitHub records base.sha when the PR was last
+      # updated, so on an older PR it can predate the scripts this job needs.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         if: steps.creds.outputs.mode != 'skip'
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event.pull_request.base.ref }}
           persist-credentials: false
 
       # Codex may open files for context while it reads the diff. It gets the merged
@@ -123,8 +125,13 @@ jobs:
           done
           # The log is opened by this shell and inherited by the proxy as descriptors,
           # so it stays owned by the runner user and readable at the end of the job.
+          # nobody cannot traverse the runner's home directory, so the proxy runs
+          # from a world-readable copy under /tmp.
+          proxy="$(mktemp -d /tmp/codex-proxy.XXXXXXXX)"
+          chmod 755 "$proxy"
+          install -m 644 .github/scripts/codex-proxy.mjs "$proxy/codex-proxy.mjs"
           log="$RUNNER_TEMP/codex-proxy.log"
-          printf '%s' "$CODEX_AUTH_JSON" | sudo -u nobody -- setsid nohup "$(command -v node)" .github/scripts/codex-proxy.mjs 8791 >"$log" 2>&1 &
+          printf '%s' "$CODEX_AUTH_JSON" | sudo -u nobody -- setsid nohup "$(command -v node)" "$proxy/codex-proxy.mjs" 8791 >"$log" 2>&1 &
           for i in $(seq 1 50); do grep -q listening "$log" && break; sleep 0.2; done
           grep -q listening "$log" || { echo "codex-proxy did not start:"; cat "$log"; exit 1; }
           home="$(mktemp -d "$RUNNER_TEMP/codex-XXXXXXXXXXXX")"
