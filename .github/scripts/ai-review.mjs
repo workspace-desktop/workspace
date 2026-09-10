@@ -5,8 +5,9 @@
 // Two ways to reach a model:
 //   MODE=api    any OpenAI-compatible chat completions endpoint (Moonshot, Z.ai,
 //               OpenAI, ...). Needs API_BASE, API_KEY, MODEL.
-//   MODE=codex  the Codex CLI with a ChatGPT sign-in, so a subscription can be used
-//               instead of API billing. Needs CODEX_HOME holding auth.json, MODEL.
+//   MODE=codex  the Codex CLI, so a ChatGPT subscription can be used instead of
+//               API billing. Needs CODEX_HOME (an empty directory: the sign-in lives
+//               in codex-proxy.mjs, and CODEX_CONFIG points the CLI at it), MODEL.
 //
 // Common inputs (environment):
 //   REVIEWER        short name used in the comment marker, e.g. "kimi"
@@ -220,10 +221,10 @@ async function buildPrompt({ pr, diff }) {
 // --- Credential scrubbing ---------------------------------------------------------------
 
 // Codex runs shell commands in a read-only sandbox, which blocks writes and network
-// but not reads, so a prompt-injected command can read its own auth.json. The two
-// ways that content could leave the runner are the review comment and the job log.
-// Both pass through here. The workflow additionally masks the token values in the
-// log, and the API mode never spawns anything, so it has no such path at all.
+// but not reads. The sign-in is therefore kept out of its reach entirely (see
+// codex-proxy.mjs); this scrubber is the second layer, over the two outputs a
+// prompt-injected review could still try to use: the review comment and the job
+// log. The API mode never spawns anything and needs neither.
 const SECRET_SHAPES = [
     /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, // JWTs (ChatGPT access/id tokens)
     /"(?:access_token|refresh_token|id_token|OPENAI_API_KEY)"\s*:\s*"[^"]+"/g,

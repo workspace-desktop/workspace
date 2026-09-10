@@ -2,10 +2,10 @@
 # intent only. They post one sticky comment each, updated on every push. They run
 # next to, not instead of, the general review bots and a human read.
 #
-#   GPT-6 Astra   OpenAI, through the Codex CLI signed in with a ChatGPT
-#                 subscription (secret CODEX_AUTH_JSON = the auth.json that
-#                 `codex login` writes), or through the API (secret OPENAI_API_KEY)
-#                 when no auth.json is set.
+#   GPT-6 Astra   OpenAI, through the Codex CLI with a ChatGPT subscription
+#                 (secret CODEX_AUTH_JSON = the auth.json that `codex login`
+#                 writes; it is held by a proxy process, never by the CLI), or
+#                 through the API (secret OPENAI_API_KEY) when no auth.json is set.
 #   Kimi K3       Moonshot API (secret MOONSHOT_API_KEY).
 #   GLM-5.3-Flash Z.ai API (secret ZAI_API_KEY).
 #
@@ -105,15 +105,14 @@ jobs:
         if: steps.creds.outputs.mode == 'codex'
         run: npm install -g --ignore-scripts @openai/codex@0.154.0
 
-      # Codex's read-only sandbox blocks writes and network for the commands the
-      # model runs, but not reads, so a prompt-injected command could read this
-      # file. What it could do with it is limited to the two outputs of the job:
-      # the token values are masked in the log here, and the review script scrubs
-      # both the transcript and the review text before either is shown. The API
-      # path (OPENAI_API_KEY) spawns nothing and does not have this exposure; the
-      # subscription path trades that for cost. The directory name is random so a
-      # guessed path from this public workflow file does not work either.
-      - name: ChatGPT sign-in for Codex
+      # The sign-in never touches the CLI. It goes, over stdin, to a small proxy
+      # running as a different user, which holds it in memory and adds the
+      # credential headers on the way to the ChatGPT backend. Codex talks to
+      # 127.0.0.1 through a custom provider with no auth of its own, from an empty
+      # CODEX_HOME. Commands the model runs are sandboxed read-only under the
+      # runner user; the proxy's memory and /proc entries belong to another user.
+      # Same shape as the proxy OpenAI's codex-action starts for API keys.
+      - name: Sign-in proxy for Codex
         if: steps.creds.outputs.mode == 'codex'
         env:
           CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
@@ -122,10 +121,14 @@ jobs:
           for v in $(printf '%s' "$CODEX_AUTH_JSON" | jq -r '[.. | strings | select(length > 20)] | .[]'); do
             echo "::add-mask::$v"
           done
+          log="$RUNNER_TEMP/codex-proxy.log"
+          sudo touch "$log" && sudo chown nobody "$log"
+          printf '%s' "$CODEX_AUTH_JSON" | sudo -u nobody -- setsid nohup "$(command -v node)" .github/scripts/codex-proxy.mjs 8791 >"$log" 2>&1 &
+          for i in $(seq 1 50); do grep -q listening "$log" && break; sleep 0.2; done
+          grep -q listening "$log" || { echo "codex-proxy did not start:"; cat "$log"; exit 1; }
           home="$(mktemp -d "$RUNNER_TEMP/codex-XXXXXXXXXXXX")"
-          printf '%s' "$CODEX_AUTH_JSON" > "$home/auth.json"
-          chmod 600 "$home/auth.json"
           echo "CODEX_HOME=$home" >> "$GITHUB_ENV"
+          echo "CODEX_PROXY_LOG=$log" >> "$GITHUB_ENV"
 
       - name: Review
         if: steps.creds.outputs.mode != 'skip'
@@ -139,8 +142,16 @@ jobs:
           API_KEY: ${{ matrix.reviewer == 'astra' && secrets.OPENAI_API_KEY || matrix.reviewer == 'kimi' && secrets.MOONSHOT_API_KEY || secrets.ZAI_API_KEY }}
           CODEX_CONFIG: |
             model_reasoning_effort="high"
+            model_provider="ci-proxy"
+            model_providers.ci-proxy.name="ci-proxy"
+            model_providers.ci-proxy.base_url="http://127.0.0.1:8791"
+            model_providers.ci-proxy.wire_api="responses"
           REPO_DIR: ${{ github.workspace }}/pr-tree
           PR_NUMBER: ${{ github.event.pull_request.number }}
           GITHUB_TOKEN: ${{ github.token }}
           MAX_DIFF_CHARS: ${{ vars.AI_REVIEW_MAX_DIFF_CHARS || '400000' }}
         run: node .github/scripts/ai-review.mjs
+
+      - name: Proxy log
+        if: always() && steps.creds.outputs.mode == 'codex'
+        run: cat "$CODEX_PROXY_LOG" 2>/dev/null || true
