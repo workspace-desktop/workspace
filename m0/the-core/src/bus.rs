@@ -63,6 +63,13 @@ pub enum DbusCmd {
         workspace: u32,
         kind: crate::layout::LayoutKind,
     },
+    /// `Windows1.ReplaceWhenMapped` — window `placeholder` stands in for an app
+    /// launched with xdg-activation `token` (fallback: desktop/app id `app_id`).
+    ReplaceWhenMapped {
+        placeholder: u32,
+        token: String,
+        app_id: String,
+    },
     /// `Overview1.Toggle` — flip HIDDEN <-> WINDOW_PICKER.
     OverviewToggle,
     /// `Core1.OpenScreenshotUI` — spawn the-shot (or activate the resident instance).
@@ -1005,6 +1012,34 @@ impl Windows1 {
     ) -> zbus::fdo::Result<()> {
         authorize_component(&header, conn).await?;
         self.cmd_tx.send(DbusCmd::FocusWindow(id)).map_err(to_fdo)?;
+        Ok(())
+    }
+
+    /// `ReplaceWhenMapped(u placeholder, s token, s app_id)` — the caller's window
+    /// `placeholder` stands in for an app it just launched with xdg-activation
+    /// `token` (and, failing that, the desktop or app id `app_id`). When that app's
+    /// first toplevel maps it takes the placeholder's place in the layout and the
+    /// placeholder is asked to close. Either string may be empty; both are capped.
+    /// PRIVILEGED: shell components only.
+    async fn replace_when_mapped(
+        &self,
+        placeholder: u32,
+        token: &str,
+        app_id: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
+        if token.len() > 256 || app_id.len() > 256 {
+            return Err(zbus::fdo::Error::InvalidArgs("token or app id too long".into()));
+        }
+        self.cmd_tx
+            .send(DbusCmd::ReplaceWhenMapped {
+                placeholder,
+                token: token.to_string(),
+                app_id: app_id.to_string(),
+            })
+            .map_err(to_fdo)?;
         Ok(())
     }
 

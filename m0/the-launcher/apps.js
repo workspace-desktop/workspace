@@ -51,7 +51,7 @@ export function reap(pid) {
 // paths, %u/%U as quoted URIs — so a handler app opens the given files (used by the
 // desktop icons; the launcher itself always launches bare). `uris` (optional) are
 // non-file URIs for %u/%U, for a scheme handler (a browser for https:).
-export function spawnOnCore(info, paths = [], uris = []) {
+export function spawnOnCore(info, paths = [], uris = [], extraEnv = []) {
     // Terminal=true (btop, vim, a game's console launcher): the entry wants a
     // terminal around its command, and only GIO knows the user's terminal and how
     // to wrap for it. Launch through GIO then — with the layer-shell preload
@@ -115,7 +115,7 @@ export function spawnOnCore(info, paths = [], uris = []) {
     }
     // Path= is the directory the entry asked to start in (GIO honoured it too).
     const workDir = typeof info.get_string === 'function' ? info.get_string('Path') : null;
-    spawnArgvOnCore(argv, info.get_id() || '?', workDir || null);
+    spawnArgvOnCore(argv, info.get_id() || '?', workDir || null, extraEnv);
 }
 
 // Spawn an argv the way spawnOnCore does — the layer-shell preload stripped, into
@@ -123,7 +123,16 @@ export function spawnOnCore(info, paths = [], uris = []) {
 // that has a command rather than a .desktop entry (a pinned AppImage, a script
 // widget's action). `label` names the launch in the log line; `workDir` is the
 // working directory (a .desktop entry's Path=), or null for ours.
-export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null) {
+// The child environment with `extraEnv` (`NAME=value` strings) added, replacing
+// any variable of the same name: the placeholder passes the launch's
+// xdg-activation token this way.
+export function withExtraEnv(extraEnv = []) {
+    const extra = Array.isArray(extraEnv) ? extraEnv.filter((e) => typeof e === 'string' && e.includes('=')) : [];
+    const names = new Set(extra.map((e) => e.slice(0, e.indexOf('='))));
+    return [...childEnv().filter((e) => !names.has(e.slice(0, e.indexOf('=')))), ...extra];
+}
+
+export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null, extraEnv = []) {
     // APP SURVIVAL: under a systemd session, launch into a transient app.slice
     // scope so the app lives OUTSIDE the compositor's control-group and a
     // compositor crash+restart can't SIGKILL it (mirrors the-core's launch).
@@ -152,7 +161,7 @@ export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null) {
     GLib.spawn_async(
         workDir,
         launchArgv,
-        childEnv(),
+        withExtraEnv(extraEnv),
         GLib.SpawnFlags.SEARCH_PATH
             | GLib.SpawnFlags.STDOUT_TO_DEV_NULL
             | GLib.SpawnFlags.STDERR_TO_DEV_NULL,
@@ -239,7 +248,8 @@ export function discoverApps() {
             kind: classify(cmd),
             icon: info.get_icon(),
             mtime: mtimeOf(desktopPath),
-            launch: () => spawnOnCore(info),
+            info,
+            launch: (extraEnv = []) => spawnOnCore(info, [], [], extraEnv),
         });
     }
 
@@ -285,7 +295,7 @@ export function scanAppImages(apps) {
                 kind: 'appimage',
                 icon: null, // no icon source without unpacking; callers use a fallback
                 mtime: mtimeOf(path),
-                launch: () => {
+                launch: (extraEnv = []) => {
                     // chmod synchronously and CHECK it, so a failure throws here and
                     // the caller keeps its UI open instead of closing on a no-op.
                     const [, , , status] = GLib.spawn_sync(
@@ -305,7 +315,7 @@ export function scanAppImages(apps) {
                     const [, pid] = GLib.spawn_async(
                         null,
                         appSliceArgv([path]),
-                        childEnv(),
+                        withExtraEnv(extraEnv),
                         // Detached stdio, same reason as the .desktop path above: an
                         // AppImage is a user app wrapped in app.slice, so an inherited
                         // fd on session.log outlives the compositor and grows forever.

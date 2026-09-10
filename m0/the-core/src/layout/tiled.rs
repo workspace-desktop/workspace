@@ -1411,6 +1411,47 @@ impl Layout for Tiled {
         self.tree.leaves.contains_key(&win)
     }
 
+    fn replace_window(
+        &mut self,
+        _space: &mut Space<Window>,
+        _area: LayoutArea,
+        old: &Window,
+        new: &Window,
+    ) -> bool {
+        let (Some(o), Some(n)) = (
+            window_state(old).map(|s| s.id),
+            window_state(new).map(|s| s.id),
+        ) else {
+            return false;
+        };
+        // Drop any tile the new window got on its own before looking the old one
+        // up: removing a leaf can collapse a split around it.
+        self.tree.remove(n);
+        let Some(&leaf) = self.tree.leaves.get(&o) else {
+            return false;
+        };
+        match self.tree.nodes.get_mut(&leaf) {
+            Some(Node::Leaf { win }) => *win = n,
+            Some(Node::Stack { wins, .. }) => {
+                for w in wins.iter_mut() {
+                    if *w == o {
+                        *w = n;
+                    }
+                }
+            }
+            _ => return false,
+        }
+        self.tree.leaves.remove(&o);
+        self.tree.leaves.insert(n, leaf);
+        self.configured.remove(&o);
+        self.configured.remove(&n);
+        if self.last_focus == Some(o) {
+            self.last_focus = Some(n);
+        }
+        set_placement(new, Placement::Tiled(leaf));
+        true
+    }
+
     fn gutters(&self) -> &[Gutter] {
         &self.gutters
     }

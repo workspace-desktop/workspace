@@ -29,6 +29,11 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditM
         margin_end: 4,
     });
 
+    // Press-drag-release: the menu opens on the right button's press, and letting
+    // the button go over an item picks it, the way a context menu does. Each item
+    // reports the pointer entering it; the release that ends the press then fires
+    // the hovered item as if clicked.
+    let hovered = null;
     const item = (label, { enabled = true, onClick = null } = {}) => {
         const btn = new Gtk.Button({ label, has_frame: false });
         btn.get_child().set_halign(Gtk.Align.START);
@@ -39,10 +44,33 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditM
                 onClick();
             });
         }
+        const motion = new Gtk.EventControllerMotion();
+        motion.connect('enter', () => { hovered = btn; });
+        motion.connect('leave', () => { if (hovered === btn) hovered = null; });
+        btn.add_controller(motion);
         return btn;
     };
     const sep = () => new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL });
 
+    // "New window": a placeholder toplevel the layout places like any window,
+    // showing common apps; picking one puts that app where the placeholder is.
+    box.append(item('New Window', {
+        onClick: () => {
+            try {
+                const root = GLib.getenv('THESHELL_ROOT');
+                const script = root
+                    ? GLib.build_filenamev([root, 'the-placeholder', 'run-placeholder.sh'])
+                    : GLib.build_filenamev([
+                        GLib.path_get_dirname(settingsPath || ''),
+                        '..', 'the-placeholder', 'run-placeholder.sh',
+                    ]);
+                Gio.Subprocess.new(['setsid', script], Gio.SubprocessFlags.NONE);
+            } catch (e) {
+                logError(e, 'the-wallpaper: could not open a New window placeholder');
+            }
+        },
+    }));
+    box.append(sep());
     // Placeholders (disabled) until backed by real clipboard / spawn logic.
     box.append(item('Copy', { enabled: false }));
     box.append(item('Cut', { enabled: false }));
@@ -116,6 +144,19 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditM
     };
 
     popover.set_child(box);
+    const release = new Gtk.EventControllerLegacy();
+    release.connect('event', (_c, ev) => {
+        if (ev.get_event_type() !== Gdk.EventType.BUTTON_RELEASE || ev.get_button() !== 3) return false;
+        if (hovered && hovered.get_sensitive()) {
+            const target = hovered;
+            hovered = null;
+            target.activate();
+            return true;
+        }
+        return false;
+    });
+    popover.add_controller(release);
+    popover.connect('closed', () => { hovered = null; });
 
     const click = new Gtk.GestureClick({ button: 3 }); // secondary
     let clickEdge = null;

@@ -643,3 +643,189 @@ impl TheCore {
         }
     }
 }
+
+/// A "New window" placeholder waiting for the app it launched. When a toplevel
+/// arrives that presented the launch's activation token, or failing that carries
+/// the expected app id, it takes the placeholder's place in the layout and the
+/// placeholder is asked to close.
+pub struct PlaceholderWait {
+    /// The placeholder window's id (`Windows1` id, the low bits of its `WinId`).
+    pub placeholder: u32,
+    /// The xdg-activation token the app was launched with (empty: none).
+    pub token: String,
+    /// The desktop or app id the placeholder expects, for apps that never present
+    /// their token (empty: token only).
+    pub app_id: String,
+    /// The surface that presented the token, once one has.
+    pub claimed: Option<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
+    pub since: std::time::Instant,
+}
+
+/// How long a placeholder keeps waiting for its app before the request lapses.
+const PLACEHOLDER_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Bound on concurrent placeholders, so a misbehaving component cannot grow the list.
+const PLACEHOLDER_MAX: usize = 16;
+
+/// Whether a mapped toplevel's `app_id` is the app a placeholder expects, given
+/// the desktop id or name the placeholder launched (`hint`). Desktop ids carry a
+/// `.desktop` suffix and reverse-DNS names may differ in case; the last dotted
+/// component is compared as a fallback (`firefox.desktop` vs `org.mozilla.firefox`).
+pub fn app_id_matches(hint: &str, app_id: &str) -> bool {
+    let hint = hint.trim().trim_end_matches(".desktop").to_ascii_lowercase();
+    let app_id = app_id.trim().to_ascii_lowercase();
+    if hint.is_empty() || app_id.is_empty() {
+        return false;
+    }
+    if hint == app_id {
+        return true;
+    }
+    let last = |s: &str| s.rsplit('.').next().unwrap_or(s).to_string();
+    last(&hint) == last(&app_id)
+}
+
+impl TheCore {
+    /// `Windows1.ReplaceWhenMapped`: remember that window `placeholder` stands in
+    /// for a launch. Unknown windows and empty requests are ignored.
+    pub fn register_placeholder(&mut self, placeholder: u32, token: String, app_id: String) {
+        if self.window_by_id(placeholder).is_none() {
+            tracing::warn!(placeholder, "placeholder: no such window");
+            return;
+        }
+        if token.is_empty() && app_id.is_empty() {
+            return;
+        }
+        self.expire_placeholders();
+        self.placeholders.retain(|p| p.placeholder != placeholder);
+        if self.placeholders.len() >= PLACEHOLDER_MAX {
+            self.placeholders.remove(0);
+        }
+        tracing::info!(
+            placeholder,
+            app_id = %app_id,
+            has_token = !token.is_empty(),
+            "placeholder: waiting for an app"
+        );
+        self.placeholders.push(PlaceholderWait {
+            placeholder,
+            token,
+            app_id,
+            claimed: None,
+            since: std::time::Instant::now(),
+        });
+    }
+
+    fn expire_placeholders(&mut self) {
+        self.placeholders
+            .retain(|p| p.since.elapsed() < PLACEHOLDER_WAIT);
+    }
+
+    /// A surface presented activation `token`. Returns whether a placeholder was
+    /// waiting for it (the surface's window then takes its place when it maps).
+    pub fn placeholder_claimed(
+        &mut self,
+        token: &str,
+        surface: smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    ) -> bool {
+        self.expire_placeholders();
+        if token.is_empty() {
+            return false;
+        }
+        match self
+            .placeholders
+            .iter_mut()
+            .find(|p| !p.token.is_empty() && p.token == token)
+        {
+            Some(p) => {
+                p.claimed = Some(surface);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `window` just mapped (or presented its token): if a placeholder was waiting
+    /// for it, put it where the placeholder is and close the placeholder.
+    pub fn try_replace_placeholder(&mut self, window: &Window) {
+        self.expire_placeholders();
+        if self.placeholders.is_empty() || !window.alive() {
+            return;
+        }
+        let Some(surface) = window.toplevel().map(|t| t.wl_surface().clone()) else {
+            return;
+        };
+        let Some(new_id) = layout::window_state(window).map(|s| s.id as u32) else {
+            return;
+        };
+        let app_id = layout::app_id_of(window).unwrap_or_default();
+        let idx = self
+            .placeholders
+            .iter()
+            .position(|p| p.claimed.as_ref() == Some(&surface))
+            .or_else(|| {
+                self.placeholders
+                    .iter()
+                    .position(|p| p.claimed.is_none() && app_id_matches(&p.app_id, &app_id))
+            });
+        let Some(idx) = idx else {
+            return;
+        };
+        let wait = self.placeholders.remove(idx);
+        if wait.placeholder == new_id {
+            return; // a placeholder cannot replace itself
+        }
+        let Some((placeholder, ws)) = self.window_by_id(wait.placeholder) else {
+            return; // closed meanwhile: the app keeps the place it was given
+        };
+        if ws != self.active_workspace || !placeholder.alive() {
+            // On another workspace (the user switched away): the placeholder has
+            // done its job of naming the app; just let it go.
+            self.close_window_by_id(wait.placeholder);
+            return;
+        }
+        let out = self.output_name_for_window(&placeholder);
+        // The new window was placed on its own when it mapped; every layout lets
+        // go of it before it takes the placeholder's slot.
+        let names: Vec<String> = self.layout_outputs().iter().map(|o| o.name()).collect();
+        for name in &names {
+            self.with_layout_on(name, |layout, _space, _area| layout.forget(window));
+        }
+        let swapped = self.with_layout_on(&out, |layout, space, area| {
+            layout.replace_window(space, area, &placeholder, window)
+        });
+        if !swapped {
+            // The layout could not swap: give the window back a place of its own.
+            let (o, at) = self.new_window_layout_target();
+            let w = window.clone();
+            self.with_layout_in(&o, at, |layout, space, area| layout.adopt(space, area, w, false));
+        }
+        tracing::info!(
+            placeholder = wait.placeholder,
+            window = new_id,
+            app_id = %app_id,
+            swapped,
+            "placeholder: replaced"
+        );
+        self.close_window_by_id(wait.placeholder);
+        self.arrange_all();
+        self.space.raise_element(window, true);
+        self.focus_new_window(window);
+        self.refresh_windows_snapshot();
+        self.queue_redraw();
+    }
+}
+
+#[cfg(test)]
+mod placeholder_tests {
+    use super::app_id_matches;
+
+    #[test]
+    fn app_ids_match_desktop_ids_loosely() {
+        assert!(app_id_matches("org.gnome.Nautilus.desktop", "org.gnome.Nautilus"));
+        assert!(app_id_matches("org.gnome.nautilus", "org.gnome.Nautilus"));
+        assert!(app_id_matches("firefox.desktop", "org.mozilla.firefox"));
+        assert!(app_id_matches("Firefox", "firefox"));
+        assert!(!app_id_matches("org.gnome.Nautilus.desktop", "org.gnome.Console"));
+        assert!(!app_id_matches("", "org.gnome.Console"));
+        assert!(!app_id_matches("org.gnome.Console", ""));
+    }
+}

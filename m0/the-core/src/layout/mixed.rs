@@ -376,6 +376,34 @@ impl Layout for Mixed {
         self.floating.contains(&win) || self.tiled.tracks(win)
     }
 
+    fn replace_window(
+        &mut self,
+        space: &mut Space<Window>,
+        area: LayoutArea,
+        old: &Window,
+        new: &Window,
+    ) -> bool {
+        let (Some(o), Some(n)) = (
+            window_state(old).map(|s| s.id),
+            window_state(new).map(|s| s.id),
+        ) else {
+            return false;
+        };
+        // The placement travels with the slot: a floating placeholder hands over
+        // its rect, a tiled one its tile. The decision counts as made for the new
+        // window, so the per-commit dialog check does not re-float it.
+        self.auto_handled.insert(n);
+        self.needs_recenter.remove(&n);
+        if self.floating.remove(&o) {
+            self.tiled.forget(new);
+            self.floating.insert(n);
+            super::place_like(space, area, old, new);
+            return true;
+        }
+        self.floating.remove(&n);
+        self.tiled.replace_window(space, area, old, new)
+    }
+
     fn gutters(&self) -> &[Gutter] {
         self.tiled.gutters()
     }
