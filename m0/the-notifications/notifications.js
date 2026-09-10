@@ -155,6 +155,41 @@ const ICON_LOAD_TIMEOUT_MS = 3000;
 // built for that one decoder: a loader left to sniff for itself has already
 // chosen (and may already be running) whichever decoder is installed before
 // it says which (review).
+// The image's dimensions from its own header, before any decoder has run:
+// a PNG's IHDR is at a fixed offset; a JPEG's SOFn segment is found by walking
+// the marker segments in the first chunk. A file whose dimensions cannot be
+// read from that chunk is refused. The decoder's size-prepared stays as a
+// second opinion, but a decoder that allocates the full frame before scaling
+// would already have done so by then (review).
+function headerDims(format, bytes) {
+    const b = bytes.get_data();
+    const u16 = (i) => (b[i] << 8) | b[i + 1];
+    const u32 = (i) => ((b[i] << 24) >>> 0) + (b[i + 1] << 16) + (b[i + 2] << 8) + b[i + 3];
+    if (format === 'png') {
+        if (b.length < 24 || String.fromCharCode(b[12], b[13], b[14], b[15]) !== 'IHDR') return null;
+        return [u32(16), u32(20)];
+    }
+    // JPEG: FFD8, then segments FF xx [length(2) data]; SOF0..SOF15 minus the
+    // DHT/JPG/DAC markers carry [precision(1) height(2) width(2)].
+    let i = 2;
+    while (i + 4 <= b.length) {
+        if (b[i] !== 0xff) return null;
+        const marker = b[i + 1];
+        if (marker === 0xff) { i += 1; continue; } // fill byte
+        if (marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) { i += 2; continue; }
+        if (marker === 0xd9 || marker === 0xda) return null; // end, or scan data before any SOF
+        const len = u16(i + 2);
+        if (len < 2) return null;
+        const isSof = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+        if (isSof) {
+            if (i + 9 > b.length) return null;
+            return [u16(i + 7), u16(i + 5)];
+        }
+        i += 2 + len;
+    }
+    return null;
+}
+
 function sniffIconFormat(bytes) {
     const b = bytes.get_data();
     if (b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47
@@ -230,6 +265,11 @@ async function readIconFile(path, size) {
         const first = await stream.read_bytes_async(65536, GLib.PRIORITY_DEFAULT, cancel);
         const format = sniffIconFormat(first);
         if (!format) throw new Error('not a PNG or JPEG');
+        const dims = headerDims(format, first);
+        if (!dims) throw new Error(`${format} header unreadable`);
+        if (dims[0] <= 0 || dims[1] <= 0 || dims[0] > MAX_ICON_FILE_DIM || dims[1] > MAX_ICON_FILE_DIM) {
+            throw new Error(`${dims[0]}x${dims[1]} is larger than an icon should be`);
+        }
         const loader = GdkPixbuf.PixbufLoader.new_with_type(format);
         loader.connect('size-prepared', (l, w, h) => {
             if (w > MAX_ICON_FILE_DIM || h > MAX_ICON_FILE_DIM) {
