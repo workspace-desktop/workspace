@@ -142,6 +142,11 @@ jobs:
               echo '::error::Stable tag changed during the build; refusing publication.'
               exit 1
             fi
+            main_status="$(gh api "repos/$GH_REPO/compare/$SHA...main" --jq .status)"
+            case "$main_status" in
+              ahead|identical) ;;
+              *) echo '::error::Release commit is no longer on main; refusing publication.'; exit 1 ;;
+            esac
             flags+=(--verify-tag)
           fi
           gh release create "$TAG" --target "$SHA" \

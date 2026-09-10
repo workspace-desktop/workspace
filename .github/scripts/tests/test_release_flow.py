@@ -135,7 +135,11 @@ class WorkflowCommandTests(unittest.TestCase):
             gh.write_text("#!/usr/bin/python3\nimport os, sys, json\n"
                           "with open(os.environ['CALLS'], 'a') as f: "
                           "f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-                          "if sys.argv[1] == 'api': print(os.environ['REMOTE_TAG'])\n")
+                          "if sys.argv[1] == 'api':\n"
+                          "    key = 'MAIN_STATUS' if '/compare/' in sys.argv[2] else 'REMOTE_TAG'\n"
+                          "    print(os.environ[key])\n"
+                          "if sys.argv[1:3] == ['release', 'create'] and os.environ.get('EXISTING_RELEASE'):\n"
+                          "    sys.exit(1)\n")
             gh.chmod(0o755)
             for channel in ['nightly', 'preview', 'stable']:
                 with self.subTest(channel=channel):
@@ -145,7 +149,7 @@ class WorkflowCommandTests(unittest.TestCase):
                            'GH_REPO': 'example/repo', 'CHANNEL': channel,
                            'TAG': 'v1.2.3' if channel == 'stable' else channel,
                            'VERSION': 'test', 'SHA': 'a' * 40,
-                           'TAG_OID': 'b' * 40, 'REMOTE_TAG': 'b' * 40}
+                           'TAG_OID': 'b' * 40, 'REMOTE_TAG': 'b' * 40, 'MAIN_STATUS': 'identical'}
                     result = subprocess.run(['bash', '-c', self.publish_script], cwd=root,
                                             env=env, capture_output=True, text=True, check=False)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -162,6 +166,27 @@ class WorkflowCommandTests(unittest.TestCase):
                         self.assertNotEqual(result.returncode, 0)
                         self.assertFalse(any(json.loads(line)[:2] == ['release', 'create']
                                              for line in calls.read_text().splitlines()))
+                        env['REMOTE_TAG'] = 'b' * 40
+                        for status, expected in [('ahead', 0), ('behind', 1), ('diverged', 1), ('unknown', 1)]:
+                            with self.subTest(main_status=status):
+                                calls.write_text('')
+                                env['MAIN_STATUS'] = status
+                                result = subprocess.run(['bash', '-c', self.publish_script], cwd=root,
+                                                        env=env, capture_output=True, text=True, check=False)
+                                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                                if expected:
+                                    self.assertFalse(any(json.loads(line)[:2] == ['release', 'create']
+                                                         for line in calls.read_text().splitlines()))
+                        env['MAIN_STATUS'] = 'identical'
+                    if channel in ('preview', 'stable'):
+                        calls.write_text('')
+                        env['EXISTING_RELEASE'] = '1'
+                        result = subprocess.run(['bash', '-c', self.publish_script], cwd=root,
+                                                env=env, capture_output=True, text=True, check=False)
+                        self.assertNotEqual(result.returncode, 0)
+                        commands = [json.loads(line) for line in calls.read_text().splitlines()]
+                        self.assertFalse(any(command[:2] in (['release', 'edit'], ['release', 'delete'],
+                                                            ['release', 'upload']) for command in commands))
 
 
 if __name__ == '__main__':
