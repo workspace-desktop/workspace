@@ -89,5 +89,11 @@ mkdir -p "$T/data/theshell/bar/extensions/nocode@theshell"
 printf '{ "uuid": "nocode@theshell", "name": "No code", "api-version": 1 }' > "$T/data/theshell/bar/extensions/nocode@theshell/metadata.json"
 check "a copy without extension.js is listed as not active" "false" \
     "$(gjs -m "$CLI" list --json | python3 -c 'import json,sys; print(str([e["active"] for e in json.load(sys.stdin) if e["uuid"]=="nocode@theshell"][0]).lower())')"
+# An extra root another account could write to is not a root at all.
+mkdir -p "$T/loose/ext@theshell"
+cp "$T/src/metadata.json" "$T/loose/ext@theshell/metadata.json"
+chmod 777 "$T/loose"
+check "a group/other-writable extra root is ignored" 0 \
+    "$(THESHELL_EXTENSION_ROOTS="$T/loose" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if "loose" in json.dumps(r)))')"
 [ "$fail" = 0 ] && echo "cli.test.sh: all passed"
 exit $fail

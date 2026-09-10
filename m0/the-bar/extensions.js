@@ -147,6 +147,37 @@ const SYSTEM_DIRS = [
 ];
 // Extra roots for a session (colon-separated): a dev checkout, a distro spin's
 // overlay under /opt — trusted like the user dir (owned by the user).
+// A root is only as trustworthy as the directories above it: an extension
+// directory whose root, or any ancestor of it, another account can write to
+// could be swapped between the trust check and the import (review). So the
+// root and every ancestor must be owned by root or by the user and must not be
+// group/other-writable — except a sticky world-writable directory such as
+// /tmp, where others may create entries but cannot rename or remove ours.
+// Returns the reason a path fails, or null.
+function rootTrustProblem(root) {
+    let p = root;
+    for (;;) {
+        let info;
+        try {
+            info = Gio.File.new_for_path(p).query_info(
+                'unix::mode,owner::user,standard::type',
+                Gio.FileQueryInfoFlags.NONE,
+                null
+            );
+        } catch (e) {
+            return p === root ? null : `${p}: ${e.message}`; // an absent root is merely absent
+        }
+        if (info.get_file_type() !== Gio.FileType.DIRECTORY) return `${p} is not a directory`;
+        const owner = info.get_attribute_string('owner::user');
+        if (owner !== 'root' && owner !== GLib.get_user_name()) return `${p} is owned by ${owner}`;
+        const mode = info.get_attribute_uint32('unix::mode');
+        if (mode & 0o022 && !(mode & 0o1000)) return `${p} is group/other-writable`;
+        const parent = GLib.path_get_dirname(p);
+        if (parent === p) return null;
+        p = parent;
+    }
+}
+
 const EXTRA_ROOTS = (GLib.getenv('THESHELL_EXTENSION_ROOTS') || '')
     .split(':')
     .map((p) => p.trim())
@@ -156,7 +187,12 @@ const EXTRA_ROOTS = (GLib.getenv('THESHELL_EXTENSION_ROOTS') || '')
     // extensions the Settings page happily lists. Duplicates of the fixed roots
     // are dropped so every root keeps exactly one rank.
     .map((p) => GLib.canonicalize_filename(p, null))
-    .filter((p) => p !== BUILTIN_DIR && p !== USER_DIR && !SYSTEM_DIRS.includes(p));
+    .filter((p) => p !== BUILTIN_DIR && p !== USER_DIR && !SYSTEM_DIRS.includes(p))
+    .filter((p) => {
+        const problem = rootTrustProblem(p);
+        if (problem) log(`[bar/host] ignoring extension root ${p}: ${problem}`);
+        return !problem;
+    });
 
 // Every root, LOWEST precedence first: on a uuid collision the later root wins.
 // That preserves the old rule (the user's copy overrides the built-in) and slots

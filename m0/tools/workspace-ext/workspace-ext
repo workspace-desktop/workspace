@@ -38,6 +38,28 @@ const canon = (p) => GLib.canonicalize_filename(p, null);
 // that repeats a fixed one would otherwise appear again after the system roots
 // and win a precedence the bar never gives it (review).
 const fixedCanon = new Set([...FIXED_ROOTS.map((r) => r.path), USER_DIR].map(canon));
+// The bar's rule for a root it will trust at all (the-bar/extensions.js
+// rootTrustProblem): the root and every ancestor owned by root or the user
+// and not group/other-writable, sticky world-writable ancestors excepted.
+function rootTrustProblem(root) {
+    let p = root;
+    for (;;) {
+        let info;
+        try {
+            info = Gio.File.new_for_path(p).query_info('unix::mode,owner::user,standard::type', Gio.FileQueryInfoFlags.NONE, null);
+        } catch (e) {
+            return p === root ? null : `${p}: ${e.message}`;
+        }
+        if (info.get_file_type() !== Gio.FileType.DIRECTORY) return `${p} is not a directory`;
+        const owner = info.get_attribute_string('owner::user');
+        if (owner !== 'root' && owner !== GLib.get_user_name()) return `${p} is owned by ${owner}`;
+        const mode = info.get_attribute_uint32('unix::mode');
+        if (mode & 0o022 && !(mode & 0o1000)) return `${p} is group/other-writable`;
+        const parent = GLib.path_get_dirname(p);
+        if (parent === p) return null;
+        p = parent;
+    }
+}
 const EXTRA_ROOTS = [...new Set(
     (GLib.getenv('THESHELL_EXTENSION_ROOTS') || '')
         .split(':')
@@ -45,7 +67,11 @@ const EXTRA_ROOTS = [...new Set(
         .filter((p) => p && GLib.path_is_absolute(p))
         .map(canon)
         .filter((p) => !fixedCanon.has(p))
-)].map((p) => ({ path: p, kind: 'extra' }));
+)].filter((p) => {
+    const problem = rootTrustProblem(p);
+    if (problem) printerr(`workspace-ext: ignoring extension root ${p}: ${problem}`);
+    return !problem;
+}).map((p) => ({ path: p, kind: 'extra' }));
 const ROOTS = [...FIXED_ROOTS, ...EXTRA_ROOTS, { path: USER_DIR, kind: 'user' }];
 
 // What the bar's trust gate asks before importing a copy (the-bar/extensions.js
