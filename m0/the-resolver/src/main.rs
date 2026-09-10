@@ -178,14 +178,21 @@ async fn run(config: Config) -> ExitCode {
         }
     };
 
-    // SIGHUP reloads; SIGTERM is systemd stopping us.
+    // SIGHUP reloads; SIGTERM is systemd stopping us. No SIGHUP handler is not
+    // fatal: serving is the job, reloading is a convenience — the select below
+    // simply never wakes for it. (This used to retry the identical call and
+    // panic on the second failure, which would have crash-looped a SYSTEM
+    // service into its start limit and taken the machine's DNS with it.) With
+    // the default disposition a `systemctl reload` then terminates the daemon
+    // and Restart=on-failure brings it back, so reload degrades to restart.
     let mut hup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
-        Ok(s) => s,
+        Ok(s) => Some(s),
         Err(e) => {
-            tracing::warn!(error = %e, "the-resolver: no SIGHUP handler; reload unavailable");
-            // Not fatal: serving is the job, reloading is a convenience.
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-                .expect("second attempt at a SIGHUP handler")
+            tracing::warn!(
+                error = %e,
+                "the-resolver: no SIGHUP handler; a reload will restart the daemon instead"
+            );
+            None
         }
     };
     let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
@@ -198,7 +205,12 @@ async fn run(config: Config) -> ExitCode {
 
     loop {
         tokio::select! {
-            _ = hup.recv() => {
+            _ = async {
+                match hup.as_mut() {
+                    Some(hup) => { hup.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
                 // A bad config on reload changes NOTHING. The running upstreams
                 // keep serving: a resolver that fell back to "no upstreams"
                 // because someone fat-fingered a file would take the machine's

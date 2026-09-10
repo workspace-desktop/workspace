@@ -13,6 +13,8 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import system from 'system';
 
+import { fileMtime } from './mtime.js';
+
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
 // [display label, config value] pairs.
 const THEMES = [['Automatic', 'auto'], ['Dark', 'dark'], ['Light', 'light']];
@@ -73,24 +75,48 @@ function loadWallpaper() {
     }
 }
 
+// The page's status line ("Changes apply immediately."), once built: where a
+// refused write is reported, so a control that kept its new value does not lie.
+let _status = null;
+const STATUS_OK = 'Changes apply immediately.';
+
 // Apply a mutation to the wallpaper section + write it back atomically. The mutator edits
 // the wallpaper object in place. Merges into the existing section (keeps per-output config).
+// Returns whether the change was written.
 function update(mutator) {
     const target = ensureUserConfig();
     if (!target) {
         log('wallpaper-settings: no writable config; change not saved');
-        return;
+        _status?.set_label('No writable config; this change was not saved.');
+        return false;
     }
     try {
+        const before = fileMtime(target);
         const [ok, bytes] = GLib.file_get_contents(target);
         const raw = ok ? JSON.parse(new TextDecoder().decode(bytes)) : {};
         if (typeof raw !== 'object' || raw === null) return;
         const wp = typeof raw.wallpaper === 'object' && raw.wallpaper !== null ? raw.wallpaper : {};
         mutator(wp);
         raw.wallpaper = wp;
-        GLib.file_set_contents(target, `${JSON.stringify(raw, null, 2)}\n`);
+        // Another writer got in between our read and this write: nothing is
+        // written, or their change would be gone (see mtime.js).
+        if (fileMtime(target) !== before) {
+            log('wallpaper-settings: config.json changed under us; not overwriting');
+            _status?.set_label('Another program changed the config just now; this change was not saved. Try it again.');
+            return false;
+        }
+        // file_set_contents reports a refused write as false, not as a throw.
+        if (!GLib.file_set_contents(target, `${JSON.stringify(raw, null, 2)}\n`)) {
+            log(`wallpaper-settings: could not write ${target}`);
+            _status?.set_label('This change was not saved: the config file could not be written.');
+            return false;
+        }
+        _status?.set_label(STATUS_OK);
+        return true;
     } catch (e) {
         logError(e, 'wallpaper-settings: write failed');
+        _status?.set_label(`This change was not saved: ${e.message}`);
+        return false;
     }
 }
 
@@ -206,9 +232,10 @@ app.connect('activate', () => {
     box.append(makeDropdownRow('Scaling', MODES, curMode,
         (value) => update((w) => { w.mode = value; })));
 
-    const note = new Gtk.Label({ label: 'Changes apply immediately.', xalign: 0 });
+    const note = new Gtk.Label({ label: STATUS_OK, xalign: 0 });
     note.add_css_class('dim-label');
     box.append(note);
+    _status = note;
 
     // Show only the active source's section.
     function toggleSections(source) {

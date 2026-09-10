@@ -1,0 +1,11 @@
+[Unit]
+Description=Workspace component recovery (a component that hit its start limit gets another try)
+Documentation=file:%h/.local/share/workspace/RUNNING-AS-A-SESSION.md
+PartOf=workspace-session.target
+
+[Service]
+Type=oneshot
+StateDirectory=workspace
+StandardOutput=append:%S/workspace/session.log
+StandardError=append:%S/workspace/session.log
+ExecStart=%h/.local/lib/workspace/recover-components.sh

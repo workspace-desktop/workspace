@@ -1072,9 +1072,7 @@ function buildToggleGrid(ctx, life) {
         const relabel = () => spawn(ctx, life, ['env', 'LC_ALL=C', 'nmcli', '-t', '-f', 'NAME,TYPE,DEVICE', 'connection', 'show', '--active'], (ok, out) => {
             if (!ok || !life.alive()) return;
             const rows = out.trim().split('\n').filter(Boolean).map((line) => {
-                // nmcli -t escapes literal colons in fields as '\:' — split on
-                // UNescaped colons, then unescape (names can contain colons).
-                const parts = line.split(/(?<!\\):/).map((p) => p.replace(/\\:/g, ':'));
+                const parts = nmFields(line);
                 return { name: parts[0], type: parts[1] || '', device: parts[2] || '' };
             }).filter((c) => c.type && !c.type.includes('loopback'));
             // Keep the LAST known connection when nothing is active, so the
@@ -1095,7 +1093,7 @@ function buildToggleGrid(ctx, life) {
                 for (let c = detail.get_first_child(); c; c = detail.get_first_child()) detail.remove(c);
                 const seen = new Set();
                 for (const line of out2.trim().split('\n').filter(Boolean)) {
-                    const [name, type] = line.split(':');
+                    const [name, type] = nmFields(line);
                     if (!type || type.includes('loopback') || seen.has(name)) continue;
                     seen.add(name);
                     const rowBtn = new Gtk.Button();
@@ -1345,6 +1343,24 @@ function openSettingsPage(ctx, page) {
     } catch (e) {
         ctx.logError(e, 'qs: open settings page');
     }
+}
+
+// The fields of one `nmcli -t` line. Terse mode escapes a literal ':' in a
+// value as '\:' and a '\' as '\\', so a split on ':' truncated "VPN: Work" to
+// "VPN\" and its type to " Work". Walk the characters instead of a regex: a
+// value ending in an escaped backslash right before a separator is still one
+// value and one separator.
+function nmFields(line) {
+    const out = [];
+    let cur = '';
+    for (let i = 0; i < line.length; i++) {
+        const c = line[i];
+        if (c === '\\' && i + 1 < line.length) cur += line[++i];
+        else if (c === ':') { out.push(cur); cur = ''; }
+        else cur += c;
+    }
+    out.push(cur);
+    return out;
 }
 
 export function enable(ctx) {

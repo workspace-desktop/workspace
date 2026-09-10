@@ -27,6 +27,7 @@ import system from 'system';
 import { attachDesktopMenu } from './desktop-menu.js';
 import { enterEditMode, resumeEditModeIfActive } from './edit-mode.js';
 import { attachDesktopIcons, closeDesktopPopovers } from './desktop-icons.js';
+import { fileMtime } from './mtime.js';
 
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
 const SETTINGS_PATH = GLib.build_filenamev([SELF_DIR, 'settings.js']);
@@ -321,6 +322,12 @@ function makeImageWidget(path, mode, target) {
 function decodeTile(path, target) {
     const w = target && target.w > 0 ? target.w : 0;
     const h = target && target.h > 0 ? target.h : 0;
+    // No screen size means no monitor has been reported, so nothing is visible
+    // that a tile could cover. Decoding anyway would either hold the whole source
+    // (a valid 100 Mpx file is 400 MB) or guess a crop that is wrong on a large
+    // screen. The caller falls back to the solid colour, and the rebuild that
+    // follows the first monitor decodes at that monitor's size.
+    if (!(w > 0 && h > 0)) return null;
     let mtime = 0;
     try {
         mtime = Gio.File.new_for_path(path)
@@ -338,7 +345,7 @@ function decodeTile(path, target) {
     try {
         if (!imageSizeSane(path)) return null;
         let pb = GdkPixbuf.Pixbuf.new_from_file(path);
-        if (w > 0 && h > 0 && (pb.get_width() > w || pb.get_height() > h)) {
+        if (pb.get_width() > w || pb.get_height() > h) {
             const cw = Math.min(w, pb.get_width());
             const ch = Math.min(h, pb.get_height());
             const cropped = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, pb.get_has_alpha(), 8, cw, ch);
@@ -998,6 +1005,7 @@ function appendBar(edge) {
             }
             GLib.file_set_contents(target, json);
         }
+        const before = fileMtime(target);
         const [ok, bytes] = GLib.file_get_contents(target);
         if (!ok) throw new Error(`cannot read ${target}`);
         const raw = JSON.parse(new TextDecoder().decode(bytes));
@@ -1017,6 +1025,9 @@ function appendBar(edge) {
             autoMount: false, // starts EMPTY — populate via the bar's editor
             items: [],
         });
+        // Another writer got in between the read and this write (the settings
+        // app, the bar's editor): nothing is written, or their change is gone.
+        if (fileMtime(target) !== before) throw new Error('config.json changed under us; not overwriting');
         GLib.file_set_contents(target, `${JSON.stringify(raw, null, 2)}\n`);
         log(`the-wallpaper: added '${id}' (${edge}) to ${target}`);
     } catch (e) {

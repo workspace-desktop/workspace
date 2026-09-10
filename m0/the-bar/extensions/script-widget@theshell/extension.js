@@ -20,11 +20,18 @@ function stripAnsi(s) {
     return s.replace(/\x1b\[[0-9;]*m/g, '');
 }
 
+// Seconds between runs, from the `.Ns.` / `.Nm.` in the file name, clamped to
+// [1 s, 1 day]: `foo.0s.sh` used to mean "again the instant it exits", which
+// spun the bar's main loop; a huge N overflowed the GLib timer argument.
+const MIN_INTERVAL = 1;
+const MAX_INTERVAL = 86_400;
 function intervalFor(basename) {
     const m = basename.match(/\.(\d+)([sm])\./);
     if (!m) return DEFAULT_INTERVAL;
     const n = parseInt(m[1], 10);
-    return m[2] === 'm' ? n * 60 : n;
+    const secs = m[2] === 'm' ? n * 60 : n;
+    if (!Number.isFinite(secs)) return DEFAULT_INTERVAL;
+    return Math.min(MAX_INTERVAL, Math.max(MIN_INTERVAL, secs));
 }
 
 function parseOutput(stdout) {
@@ -140,9 +147,12 @@ export function enable(ctx) {
                 b.add_css_class('flat');
                 b.connect('clicked', () => {
                     pop.popdown();
+                    // Through the host: on the Core, in app.slice, without the
+                    // bar's layer-shell preload (see ctx.launchApp). `bash=` is the
+                    // BitBar contract — the script is trusted, its actions are too.
                     try {
-                        if (entry.params.href) Gio.AppInfo.launch_default_for_uri(entry.params.href, null);
-                        else Gio.Subprocess.new(['sh', '-c', entry.params.bash], Gio.SubprocessFlags.NONE);
+                        if (entry.params.href) ctx.openUri(entry.params.href);
+                        else ctx.spawnDetached(['sh', '-c', entry.params.bash], 'script-widget action');
                     } catch (e) { ctx.logError(e, 'script-widget: menu action failed'); }
                 });
                 v.append(b);
@@ -229,7 +239,7 @@ export function enable(ctx) {
                 label: 'Open Scripts Folder',
                 activate: () => {
                     try {
-                        Gio.AppInfo.launch_default_for_uri(GLib.filename_to_uri(scriptsDir, null), null);
+                        ctx.openUri(GLib.filename_to_uri(scriptsDir, null));
                     } catch (e) { ctx.logError(e, 'script-widget: open folder failed'); }
                 },
             },

@@ -8,7 +8,7 @@
 #   ./m0/vm-bootstrap.sh
 #
 # Then, from a real TTY login (Ctrl+Alt+F3, NOT ssh — libseat needs a logind session):
-#   ./m0/the-core/target/debug/the-core --tty
+#   $CARGO_TARGET_DIR/release/the-core --tty     # ~/.cache/workspace-target by default (see below)
 # or nested in the VM's desktop:
 #   THESHELL_WAYLAND_DISPLAY=wayland-1 ./m0/dev-supervisor.sh
 
@@ -54,7 +54,8 @@ echo "[bootstrap] building the-core into $CARGO_TARGET_DIR (a few minutes the fi
 # --locked: build against the committed Cargo.lock, don't silently update deps.
 ( cd "$HERE/the-core" && cargo build --release --locked )
 
-BIN="$CARGO_TARGET_DIR/debug/the-core"
+BIN="$CARGO_TARGET_DIR/release/the-core"
+[ -x "$BIN" ] || { echo "[bootstrap] the build produced no $BIN" >&2; exit 1; }
 echo
 echo "[bootstrap] done. Binary: $BIN"
 echo "  TTY backend (from a VT login, Ctrl+Alt+F3 — NOT ssh):  $BIN --tty"

@@ -20,6 +20,11 @@ ExecStart=/usr/lib/workspace/the-resolver
 # Swap upstreams and policy in place; the listening sockets are kept.
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
+# Without a SIGHUP handler (the daemon carries on if it cannot install one) a
+# `systemctl reload` kills the process with SIGHUP, which systemd counts as a
+# clean exit and would NOT restart under on-failure. Force it: reload must
+# degrade to restart, never to "no DNS".
+RestartForceExitStatus=SIGHUP
 RestartSec=2
 # A backstop, not a budget: the cache is bounded by config (cacheSize, validated
 # against a hard limit of 100k responses — tens of megabytes even for large

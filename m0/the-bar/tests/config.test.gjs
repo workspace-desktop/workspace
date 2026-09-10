@@ -3,7 +3,7 @@
 
 import GLib from 'gi://GLib';
 
-import { deleteBar, loadConfig } from '../config.js';
+import { deleteBar, fileMtime, loadConfig } from '../config.js';
 
 function assert(condition, message) {
     if (!condition) throw new Error(message);
@@ -45,6 +45,15 @@ try {
 
     GLib.file_set_contents(path, '{"version":1}\n');
     assert(loadConfig(null).bars.length === 1, 'a missing bars array uses the fallback');
+
+    // The write guards compare this before and after; a helper that always
+    // answers null (it did once, for want of an import) makes them blind.
+    const stamp = fileMtime(path);
+    assert(typeof stamp === 'string' && stamp.length > 0, 'fileMtime reads an existing file');
+    assert(fileMtime(`${path}.missing`) === null, 'fileMtime is null for a missing file');
+    GLib.usleep(20_000);
+    GLib.file_set_contents(path, '{"version":1,"touched":true}\n');
+    assert(fileMtime(path) !== stamp, 'fileMtime changes when the file is rewritten');
 } finally {
     if (previous === null) GLib.unsetenv('THESHELL_CONFIG');
     else GLib.setenv('THESHELL_CONFIG', previous, true);

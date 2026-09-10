@@ -9,6 +9,7 @@
 // part with a log and fall back to today's single top bar. An explicit `bars: []` is valid:
 // the editor uses it when the user deliberately deletes their final bar.
 
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
 export const CONFIG_VERSION = 1;
@@ -244,6 +245,23 @@ export function ensureUserConfig(selfDir) {
     }
 }
 
+// mtime of a file to the microsecond, or null when absent: the race guard for the
+// read-modify-write helpers below. Captured before the read and compared just before
+// the write; a mismatch means ANOTHER writer (the settings app, a second editor)
+// landed in between, and writing would silently drop whatever it changed — for a
+// whole-subtree writer that is an unrelated edit gone. The settings app's
+// mutateConfig has had the same guard against THIS editor; this closes the other
+// direction. Exported so the wallpaper's writers can use the same one.
+export function fileMtime(path) {
+    try {
+        const info = Gio.File.new_for_path(path)
+            .query_info('time::modified,time::modified-usec', Gio.FileQueryInfoFlags.NONE, null);
+        return `${info.get_attribute_uint64('time::modified')}.${info.get_attribute_uint32('time::modified-usec')}`;
+    } catch (e) {
+        return null;
+    }
+}
+
 // Apply an edit to one bar in the RAW config file on disk and write it back (atomically,
 // so the FileMonitor sees one clean change and the bar hot-reloads). Edits the raw user
 // config — NOT the resolved one — so only the changed field is touched and the user's
@@ -251,6 +269,7 @@ export function ensureUserConfig(selfDir) {
 export function writeBarEdit(path, barId, changes) {
     if (!path || typeof barId !== 'string') return false;
     try {
+        const before = fileMtime(path);
         const [ok, bytes] = GLib.file_get_contents(path);
         if (!ok) return false;
         const raw = JSON.parse(new TextDecoder().decode(bytes));
@@ -261,6 +280,10 @@ export function writeBarEdit(path, barId, changes) {
             return false;
         }
         Object.assign(bar, changes);
+        if (fileMtime(path) !== before) {
+            log(`[config] writeBarEdit: ${path} changed under us; not overwriting`);
+            return false;
+        }
         // GLib.file_set_contents writes via a temp file + rename, so the write is atomic
         // and the watcher (which keys on the basename, incl. the rename destination) fires.
         return GLib.file_set_contents(path, `${JSON.stringify(raw, null, 2)}\n`);
@@ -275,6 +298,7 @@ export function writeBarEdit(path, barId, changes) {
 export function deleteBar(path, barId) {
     if (!path || typeof barId !== 'string') return false;
     try {
+        const mtime = fileMtime(path);
         const [ok, bytes] = GLib.file_get_contents(path);
         if (!ok) return false;
         const raw = JSON.parse(new TextDecoder().decode(bytes));
@@ -283,6 +307,10 @@ export function deleteBar(path, barId) {
         raw.bars = raw.bars.filter((b) => !(b && typeof b === 'object' && b.id === barId));
         if (raw.bars.length === before) {
             log(`[config] deleteBar: no bar '${barId}' in ${path}`);
+            return false;
+        }
+        if (fileMtime(path) !== mtime) {
+            log(`[config] deleteBar: ${path} changed under us; not overwriting`);
             return false;
         }
         return GLib.file_set_contents(path, `${JSON.stringify(raw, null, 2)}\n`);

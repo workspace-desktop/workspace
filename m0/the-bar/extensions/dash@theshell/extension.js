@@ -223,10 +223,14 @@ export function enable(ctx) {
         }
     };
 
+    // Through the host's launchers, never Gio's launch(): the bar carries the
+    // layer-shell preload (fatal to GTK2/3 apps that inherit it), a DBus
+    // activation can land on the HOST display when nested, and apps belong in
+    // app.slice so a compositor restart cannot take them down.
     const launchApp = (a) => {
         pop.popdown();
         try {
-            a.info.launch([], null);
+            ctx.launchApp(a.info);
         } catch (e) {
             ctx.logError(e, `dash: launch failed for ${a.name}`);
         }
@@ -234,7 +238,7 @@ export function enable(ctx) {
     const openFile = (f) => {
         pop.popdown();
         try {
-            Gio.AppInfo.launch_default_for_uri(f.uri, null);
+            ctx.openUri(f.uri);
         } catch (e) {
             ctx.logError(e, `dash: open failed for ${f.name}`);
         }
