@@ -1,0 +1,367 @@
+#!/usr/bin/env -S gjs -m
+// workspace-ext — manage Workspace bar extensions from a terminal, a script, or
+// an agent. The same trust gates, archive guards and registry client the
+// Settings app uses (imported from it — the shared library home comes with the
+// monorepo restructure), with `--json` on every read command so automation
+// never scrapes human output.
+//
+//   workspace-ext list [--json]            what is installed, from every root
+//   workspace-ext available [--json]       what the registries offer
+//   workspace-ext info <uuid> [--json]     one extension, installed or offered
+//   workspace-ext install <uuid|zip>       from a registry by uuid, or a local zip
+//   workspace-ext remove <uuid>            uninstall from the user root
+//   workspace-ext roots [--json]           the extension roots, in precedence order
+//   workspace-ext registries [--json]      the index URLs consulted, in order
+//
+// Exit codes: 0 done, 1 failed, 2 usage.
+
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+
+import {
+    fetchIndex, installFromRegistry, installZip, readManifest, deleteRecursive, registryUrls,
+} from '../../the-settings/pages/extensions.js';
+
+const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
+// tools/workspace-ext → the shell tree root is two levels up.
+const SHELL_ROOT = GLib.getenv('THESHELL_ROOT') || GLib.build_filenamev([SELF_DIR, '..', '..']);
+const USER_DIR = GLib.build_filenamev([GLib.get_user_data_dir(), 'theshell', 'bar', 'extensions']);
+// Kept in step with the-bar/extensions.js (the authority) until the shared
+// library extraction; the bar is what actually loads these.
+const FIXED_ROOTS = [
+    { path: GLib.build_filenamev([SHELL_ROOT, 'the-bar', 'extensions']), kind: 'built-in' },
+    { path: '/usr/local/share/workspace/extensions', kind: 'system' },
+    { path: '/usr/share/workspace/extensions', kind: 'system' },
+];
+const canon = (p) => GLib.canonicalize_filename(p, null);
+// Extra roots canonicalised and deduplicated exactly as the bar does: a root
+// that repeats a fixed one would otherwise appear again after the system roots
+// and win a precedence the bar never gives it (review).
+const fixedCanon = new Set([...FIXED_ROOTS.map((r) => r.path), USER_DIR].map(canon));
+// The path as the kernel sees it: every symlink component resolved, so the
+// ownership walk below looks at the directories that really hold the files and
+// not at the names that point there . Absent components are kept as
+// given from the first one that does not exist. Every symlink followed on the
+// way is reported too, so its own parents can be judged: an alias sitting in
+// another account's directory can be re-pointed at will, however sound its
+// current target . `null` for a link loop.
+function realPath(path, links = []) {
+    // Components are resolved IN FILESYSTEM ORDER: a `..` applies to whatever the
+    // components before it resolved to, links included, never to the name as
+    // written. Normalising `..` away first (canonicalize_filename does) would
+    // turn `pivot/../checkout` with `pivot -> /srv/shared/sub` into a different
+    // directory than the kernel opens (review).
+    const queue = path.split('/').filter(Boolean);
+    let cur = '/';
+    let hops = 0;
+    while (queue.length) {
+        const part = queue.shift();
+        if (part === '.') continue;
+        if (part === '..') { cur = GLib.path_get_dirname(cur); continue; }
+        const next = GLib.build_filenamev([cur, part]);
+        let info;
+        try {
+            info = Gio.File.new_for_path(next).query_info(
+                'standard::is-symlink,standard::symlink-target',
+                Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
+                null
+            );
+        } catch (e) {
+            return { path: GLib.build_filenamev([next, ...queue]), links }; // absent from here on
+        }
+        if (info.get_is_symlink()) {
+            if (++hops > 40) return null;
+            links.push(next);
+            const target = info.get_symlink_target() || '';
+            if (GLib.path_is_absolute(target)) cur = '/';
+            queue.unshift(...target.split('/').filter(Boolean));
+            continue;
+        }
+        cur = next;
+    }
+    return { path: cur, links };
+}
+
+// One path component and everything above it, NOT following links: owned by
+// root or by the user, and (for a directory) not group/other-writable, except
+// a sticky world-writable directory such as /tmp where others may create
+// entries but cannot rename or remove ours. Absent components are skipped:
+// the ancestors that exist decide. Returns the reason it fails, or null.
+function chainProblem(path, { strictLeaf = false } = {}) {
+    let p = path;
+    let leaf = true;
+    for (;;) {
+        let info;
+        try {
+            info = Gio.File.new_for_path(p).query_info(
+                'unix::mode,owner::user,standard::type,standard::is-symlink',
+                Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
+                null
+            );
+        } catch (e) {
+            info = null;
+        }
+        if (info) {
+            const owner = info.get_attribute_string('owner::user');
+            if (owner !== 'root' && owner !== GLib.get_user_name()) return `${p} is owned by ${owner}`;
+            if (!info.get_is_symlink()) {
+                if (info.get_file_type() !== Gio.FileType.DIRECTORY) return `${p} is not a directory`;
+                const mode = info.get_attribute_uint32('unix::mode');
+                // The sticky exception is for ANCESTORS (/tmp): others may add
+                // entries there but not touch ours. The leaf is where the entries
+                // ARE, so a sticky writable root still lets another account add
+                // an extension of its own to it. No exception there.
+                if (mode & 0o022 && !(mode & 0o1000 && !(strictLeaf && leaf))) return `${p} is group/other-writable`;
+            }
+        }
+        leaf = false;
+        const parent = GLib.path_get_dirname(p);
+        if (parent === p) return null;
+        p = parent;
+    }
+}
+
+// The bar's rule (the-bar/extensions.js trustedRoot). A root is only as trustworthy as the directories above it: an extension
+// directory whose root, or any ancestor of it, another account can write to
+// could be swapped between the trust check and the import . Three
+// chains are judged: the path as written, every symlink followed on the way
+// (each with its own parents), and the resolved path. Returns the resolved
+// path to use as the root, or throws with the reason.
+function trustedRoot(root) {
+    const resolved = realPath(root);
+    if (!resolved) throw new Error(`${root}: symlink loop`);
+    for (const chain of resolved.links) {
+        const problem = chainProblem(chain);
+        if (problem) throw new Error(problem);
+    }
+    for (const chain of [root, resolved.path]) {
+        const problem = chainProblem(chain, { strictLeaf: true });
+        if (problem) throw new Error(problem);
+    }
+    return resolved.path;
+}
+
+const EXTRA_ROOTS = [...new Set(
+    (GLib.getenv('THESHELL_EXTENSION_ROOTS') || '')
+        .split(':')
+        .map((p) => p.trim())
+        .filter((p) => p && GLib.path_is_absolute(p))
+        .flatMap((p) => {
+            try {
+                return [trustedRoot(p)];
+            } catch (e) {
+                printerr(`workspace-ext: ignoring extension root ${p}: ${e.message}`);
+                return [];
+            }
+        })
+        .filter((p) => !fixedCanon.has(p))
+)].map((p) => ({ path: p, kind: 'extra' }));
+const ROOTS = [...FIXED_ROOTS, ...EXTRA_ROOTS, { path: USER_DIR, kind: 'user' }];
+
+// What the bar's trust gate asks before importing a copy (the-bar/extensions.js
+// _assertTrusted): the code file exists; the directory, manifest and code are
+// owned by root under a system root and by the user everywhere else; none is
+// group- or other-writable. A copy that fails is listed, but never `active`:
+// the bar skips it and loads the next root's copy (review).
+function loadProblem(path, kind) {
+    const js = GLib.build_filenamev([path, 'extension.js']);
+    if (!GLib.file_test(js, GLib.FileTest.IS_REGULAR)) return 'no extension.js';
+    const wanted = kind === 'system' ? 'root' : GLib.get_user_name();
+    for (const f of [path, GLib.build_filenamev([path, 'metadata.json']), js]) {
+        try {
+            const info = Gio.File.new_for_path(f)
+                .query_info('unix::mode,owner::user', Gio.FileQueryInfoFlags.NONE, null);
+            const owner = info.get_attribute_string('owner::user');
+            if (owner !== wanted) return `${GLib.path_get_basename(f)} owned by ${owner}, expected ${wanted}`;
+            if (info.get_attribute_uint32('unix::mode') & 0o022) return `${GLib.path_get_basename(f)} is group/other-writable`;
+        } catch (e) {
+            return `cannot inspect ${GLib.path_get_basename(f)}`;
+        }
+    }
+    return null;
+}
+
+function scan() {
+    // ONE record per installed copy, every root — losing a shadowed copy would
+    // defeat "list from every root". Roots are scanned lowest precedence first,
+    // so the last copy of a uuid is the one the bar actually loads: `active`.
+    const copies = [];
+    for (const root of ROOTS) {
+        let en = null;
+        try {
+            // Follow directory symlinks, as the bar's discovery does — a user dir
+            // that symlinks a checkout is loaded there and must be listed here.
+            en = Gio.File.new_for_path(root.path)
+                .enumerate_children('standard::name,standard::type', Gio.FileQueryInfoFlags.NONE, null);
+            let info;
+            while ((info = en.next_file(null))) {
+                if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
+                const path = GLib.build_filenamev([root.path, info.get_name()]);
+                const manifest = readManifest(path);
+                if (!manifest) continue;
+                const problem = loadProblem(path, root.kind);
+                copies.push({
+                    uuid: manifest.uuid,
+                    name: manifest.name || manifest.uuid,
+                    version: `${manifest.version ?? ''}`,
+                    description: manifest.description || '',
+                    root: root.kind,
+                    path,
+                    ...(problem ? { problem } : {}),
+                });
+            }
+        } catch (e) { /* absent root */ } finally {
+            try { en?.close(null); } catch (e) { /* closed */ }
+        }
+    }
+    // The copy the bar loads: the highest-precedence one it would NOT refuse.
+    const winner = new Map();
+    for (const c of copies) if (!c.problem) winner.set(c.uuid, c);
+    for (const c of copies) c.active = winner.get(c.uuid) === c;
+    return copies.sort((a, b) => a.uuid.localeCompare(b.uuid) || (a.active ? 1 : -1));
+}
+
+// A uuid is a directory NAME and nothing more: one path segment, no traversal.
+// `remove .` would otherwise resolve to the user root itself and delete every
+// installed extension in one call.
+const SAFE_UUID = /^[A-Za-z0-9][A-Za-z0-9._@-]*$/;
+function assertSafeUuid(uuid) {
+    if (!SAFE_UUID.test(uuid) || uuid.includes('..')) {
+        fail(`'${uuid}' is not a valid extension uuid`);
+    }
+}
+
+const argv = [...ARGV];
+const json = argv.includes('--json');
+const args = argv.filter((a) => a !== '--json');
+const cmd = args[0] || 'help';
+
+// Human output carries registry- and manifest-controlled strings (names,
+// versions, descriptions). Control characters in them would be terminal
+// escape sequences on the way out — a forged table, or an OSC 52 clipboard
+// write, from nothing more than running `available` (review). JSON output
+// escapes them by construction; the human text has them replaced here.
+const plain = (text) => `${text}`.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '?');
+const out = (value, human) => print(json ? JSON.stringify(value, null, 2) : plain(human));
+// Exit 1 = the operation failed; 2 = the invocation was wrong (see the header).
+const fail = (message, code = 1) => { printerr(`workspace-ext: ${message}`); imports.system.exit(code); };
+const table = (rows) => rows.map((r) => r.join('  ')).join('\n');
+
+async function main() {
+    switch (cmd) {
+        case 'list': {
+            const installed = scan();
+            out(installed, table(installed.map((e) => [
+                e.uuid.padEnd(30), `v${e.version}`.padEnd(6), e.root.padEnd(8),
+                e.active ? e.name : `${e.name} (shadowed)`,
+            ])) || '(no extensions)');
+            return 0;
+        }
+        case 'roots': {
+            const rows = ROOTS.map((r) => ({ ...r, exists: GLib.file_test(r.path, GLib.FileTest.IS_DIR) }));
+            out(rows, table(rows.map((r) => [r.kind.padEnd(8), r.exists ? 'present' : 'absent ', r.path])));
+            return 0;
+        }
+        case 'registries': {
+            const urls = registryUrls();
+            out(urls, urls.join('\n'));
+            return 0;
+        }
+        case 'available': {
+            const installed = new Map(scan().filter((e) => e.active).map((e) => [e.uuid, e]));
+            const entries = (await fetchIndex()).map((e) => ({
+                uuid: e.uuid,
+                name: e.name || e.uuid,
+                version: `${e.version ?? ''}`,
+                registry: e.registry,
+                installed: installed.get(e.uuid)?.version ?? null,
+            }));
+            out(entries, table(entries.map((e) => [e.uuid.padEnd(30), `v${e.version}`.padEnd(6), e.installed ? `installed v${e.installed}` : '', e.name])) || '(empty index)');
+            return 0;
+        }
+        case 'info': {
+            const uuid = args[1] || fail('info needs a uuid', 2);
+            assertSafeUuid(uuid);
+            const installed = scan().find((e) => e.uuid === uuid && e.active) || null;
+            let offered = null;
+            try { offered = (await fetchIndex()).find((e) => e.uuid === uuid) || null; } catch (e) { /* offline is fine for info */ }
+            if (!installed && !offered) fail(`${uuid} is neither installed nor in any registry`);
+            out({ installed, offered },
+                [installed ? `installed  v${installed.version} (${installed.root}) ${installed.path}` : 'installed  no',
+                 offered ? `registry   v${offered.version} ${offered.registry}` : 'registry   no'].join('\n'));
+            return 0;
+        }
+        case 'install': {
+            const what = args[1] || fail('install needs a uuid or a .zip path', 2);
+            // A local archive is named by its PATH: something with a slash in it,
+            // or a .zip. A bare word is a uuid and goes to the registries only,
+            // never to a file of that name that happens to sit in the current
+            // directory, which is whoever's checkout this runs in (review).
+            const isPath = what.includes('/') || what.toLowerCase().endsWith('.zip');
+            let manifest;
+            if (isPath) {
+                if (!GLib.file_test(what, GLib.FileTest.IS_REGULAR)) fail(`${what} is not a file`);
+                manifest = await installZip(what);
+            } else {
+                assertSafeUuid(what);
+                const entry = (await fetchIndex()).find((e) => e.uuid === what);
+                if (!entry) fail(`no registry offers ${what} (a local archive is given as a path or a .zip name)`);
+                manifest = await installFromRegistry(entry);
+            }
+            out({ ok: true, uuid: manifest.uuid }, `installed ${manifest.uuid} — a running bar picks it up live`);
+            return 0;
+        }
+        case 'remove': {
+            const uuid = args[1] || fail('remove needs a uuid', 2);
+            assertSafeUuid(uuid);
+            // Belt and braces on top of the uuid shape check — against the
+            // CANONICAL user root: $XDG_DATA_HOME is taken as given, and a value
+            // spelled with a `..` would otherwise refuse every legitimate remove.
+            const userRoot = GLib.canonicalize_filename(USER_DIR, null);
+            const target = GLib.build_filenamev([userRoot, uuid]);
+            if (GLib.canonicalize_filename(target, null) !== target) {
+                fail(`refusing a path outside the user root: ${target}`);
+            }
+            if (!GLib.file_test(target, GLib.FileTest.IS_DIR)) {
+                const elsewhere = scan().find((e) => e.uuid === uuid && e.active);
+                fail(elsewhere
+                    ? `${uuid} is a ${elsewhere.root} extension (${elsewhere.path}); only user-root extensions can be removed here`
+                    : `${uuid} is not installed`);
+            }
+            if (GLib.file_test(target, GLib.FileTest.IS_SYMLINK)) fail(`refusing to remove a symlinked dir: ${target}`);
+            // The directory's NAME is convention; its manifest is its identity. A
+            // folder called foo holding uuid bar is not "foo", and removing it
+            // as foo would delete the wrong extension and report success (review).
+            const declared = readManifest(target)?.uuid;
+            if (declared !== uuid) {
+                fail(declared
+                    ? `${target} holds ${declared}, not ${uuid}; remove it by that uuid or by hand`
+                    : `${target} has no readable metadata.json; remove it by hand`);
+            }
+            deleteRecursive(target);
+            out({ ok: true, uuid }, `removed ${uuid}`);
+            return 0;
+        }
+        case 'help': case '--help': case '-h':
+            print(['workspace-ext — manage Workspace bar extensions',
+                '',
+                '  list [--json]            what is installed, from every root',
+                '  available [--json]       what the registries offer',
+                '  info <uuid> [--json]     one extension, installed or offered',
+                '  install <uuid|path.zip>  from a registry by uuid, or a local zip given as a path',
+                '  remove <uuid>            uninstall from the user root',
+                '  roots [--json]           the extension roots, in precedence order',
+                '  registries [--json]      the index URLs consulted, in order'].join('\n'));
+            return 0;
+        default:
+            printerr(`workspace-ext: unknown command '${cmd}' (see workspace-ext help)`);
+            return 2;
+    }
+}
+
+const loop = new GLib.MainLoop(null, false);
+let code = 1;
+main().then((c) => { code = c; loop.quit(); })
+    .catch((e) => { printerr(`workspace-ext: ${e.message}`); code = 1; loop.quit(); });
+loop.run();
+imports.system.exit(code);

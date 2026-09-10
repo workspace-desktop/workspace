@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# workspace-ext end to end, against a throwaway XDG_DATA_HOME, an extra root and
+# a loopback registry (the client allows plain http for 127.0.0.1 only):
+# install from a zip, list from every root, install by uuid from the registry,
+# remove — with --json output parsed, which is what agents will do.
+#
+#   bash m0/tools/workspace-ext/tests/cli.test.sh
+set -eu
+HERE="$(cd "$(dirname "$0")" && pwd)"
+CLI="$HERE/../workspace-ext"
+T="$(mktemp -d)"
+SRV=""
+trap '[ -n "$SRV" ] && kill "$SRV" 2>/dev/null; rm -rf "$T"' EXIT
+export XDG_DATA_HOME="$T/data"
+
+# A clean extension zip.
+mkdir -p "$T/src"
+printf '{ "uuid": "cli-test@theshell", "name": "CLI test", "version": "2", "position": "end", "api-version": 1 }' > "$T/src/metadata.json"
+echo "export function enable() {}" > "$T/src/extension.js"
+bsdtar -cf "$T/cli-test.zip" --format zip -C "$T/src" .
+
+# An extension in an EXTRA root (a distro overlay, a dev checkout).
+mkdir -p "$T/extra/from-extra@theshell"
+printf '{ "uuid": "from-extra@theshell", "name": "From extra", "version": "1", "position": "end", "api-version": 1 }' > "$T/extra/from-extra@theshell/metadata.json"
+echo "export function enable() {}" > "$T/extra/from-extra@theshell/extension.js"
+export THESHELL_EXTENSION_ROOTS="$T/extra"
+
+# A loopback registry offering the same zip under another uuid.
+mkdir -p "$T/www"
+cp "$T/src/metadata.json" "$T/reg-meta.json"
+mkdir -p "$T/regsrc"
+printf '{ "uuid": "from-registry@theshell", "name": "From registry", "version": "3", "position": "end", "api-version": 1 }' > "$T/regsrc/metadata.json"
+echo "export function enable() {}" > "$T/regsrc/extension.js"
+bsdtar -cf "$T/www/from-registry@theshell-3.zip" --format zip -C "$T/regsrc" .
+SUM="$(sha256sum "$T/www/from-registry@theshell-3.zip" | cut -d' ' -f1)"
+# A free loopback port, not a fixed one: two test runs, or another local
+# service, must not share it.
+PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+cat > "$T/www/index.json" <<JSON
+{ "version": 1, "extensions": [ { "uuid": "from-registry@theshell", "name": "From registry",
+  "version": "3", "api-version": 1,
+  "url": "http://127.0.0.1:$PORT/from-registry@theshell-3.zip", "sha256": "$SUM" } ] }
+JSON
+( cd "$T/www" && exec python3 -m http.server "$PORT" --bind 127.0.0.1 ) >/dev/null 2>&1 &
+SRV=$!
+export THESHELL_EXTENSION_INDEX="http://127.0.0.1:$PORT/index.json"
+for _ in $(seq 1 20); do curl -fs "http://127.0.0.1:$PORT/index.json" >/dev/null 2>&1 && break; sleep 0.2; done
+
+fail=0
+check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected [$2] got [$3]"; fail=1; fi; }
+
+gjs -m "$CLI" install "$T/cli-test.zip" >/dev/null
+check "zip install lands in the user root" cli-test@theshell \
+    "$(gjs -m "$CLI" list --json | python3 -c 'import json,sys; print(next(e["uuid"] for e in json.load(sys.stdin) if e["root"]=="user"))')"
+check "the extra root is listed" from-extra@theshell \
+    "$(gjs -m "$CLI" list --json | python3 -c 'import json,sys; print(next(e["uuid"] for e in json.load(sys.stdin) if e["root"]=="extra"))')"
+check "roots include the extra root" "$T/extra" \
+    "$(gjs -m "$CLI" roots --json | python3 -c 'import json,sys; print(next(r["path"] for r in json.load(sys.stdin) if r["kind"]=="extra"))')"
+check "registries prints the loopback index" "$THESHELL_EXTENSION_INDEX" "$(gjs -m "$CLI" registries)"
+check "the registry offer is listed" from-registry@theshell \
+    "$(gjs -m "$CLI" available --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["uuid"])')"
+gjs -m "$CLI" install from-registry@theshell >/dev/null
+check "registry install verifies and lands" 3 \
+    "$(gjs -m "$CLI" list --json | python3 -c 'import json,sys; print(next(e["version"] for e in json.load(sys.stdin) if e["uuid"]=="from-registry@theshell"))')"
+gjs -m "$CLI" remove cli-test@theshell >/dev/null
+check "remove empties the user copy" 0 \
+    "$(gjs -m "$CLI" list --json | python3 -c 'import json,sys; print(sum(1 for e in json.load(sys.stdin) if e["uuid"]=="cli-test@theshell"))')"
+if gjs -m "$CLI" remove from-extra@theshell >/dev/null 2>&1; then echo "FAIL removing an extra-root extension must refuse"; fail=1; else echo "ok   removing an extra-root extension refuses"; fi
+if gjs -m "$CLI" remove . >/dev/null 2>&1; then echo "FAIL remove . must refuse"; fail=1; else echo "ok   remove . refuses (and the user root survives)"; fi
+[ -d "$XDG_DATA_HOME/theshell/bar/extensions" ] && echo "ok   the user root still exists" || { echo "FAIL user root deleted"; fail=1; }
+if THESHELL_EXTENSION_INDEX="http://registry.example/index.json" gjs -m "$CLI" available >/dev/null 2>&1; then echo "FAIL a plain-http registry must be rejected"; fail=1; else echo "ok   a plain-http registry is rejected"; fi
+rc=0; gjs -m "$CLI" remove >/dev/null 2>&1 || rc=$?
+check "a missing operand exits 2 (usage)" 2 "$rc"
+# A non-canonical XDG_DATA_HOME must not refuse legitimate removes.
+mkdir -p "$T/x"
+XDG_DATA_HOME="$T/x/../data" gjs -m "$CLI" install "$T/cli-test.zip" >/dev/null
+XDG_DATA_HOME="$T/x/../data" gjs -m "$CLI" remove cli-test@theshell >/dev/null
+check "remove works under a non-canonical XDG_DATA_HOME" 0 \
+    "$(gjs -m "$CLI" list --json | python3 -c 'import json,sys; print(sum(1 for e in json.load(sys.stdin) if e["uuid"]=="cli-test@theshell"))')"
+# A directory whose NAME is not its manifest's uuid must not be removable by
+# that name: the wrong extension would go and the tool would report success.
+mkdir -p "$T/data/theshell/bar/extensions/misnamed"
+printf '{ "uuid": "actual@theshell", "name": "Actual", "api-version": 1 }' > "$T/data/theshell/bar/extensions/misnamed/metadata.json"
+echo "export function enable() {}" > "$T/data/theshell/bar/extensions/misnamed/extension.js"
+if gjs -m "$CLI" remove misnamed >/dev/null 2>&1; then echo "FAIL remove by a directory name that is not the uuid must refuse"; fail=1; else echo "ok   remove refuses a directory whose manifest names another uuid"; fi
+check "and the directory is still there" 1 "$([ -d "$T/data/theshell/bar/extensions/misnamed" ] && echo 1 || echo 0)"
+# A copy the bar would refuse (no extension.js) is listed but never active.
+mkdir -p "$T/data/theshell/bar/extensions/nocode@theshell"
+printf '{ "uuid": "nocode@theshell", "name": "No code", "api-version": 1 }' > "$T/data/theshell/bar/extensions/nocode@theshell/metadata.json"
+check "a copy without extension.js is listed as not active" "false" \
+    "$(gjs -m "$CLI" list --json | python3 -c 'import json,sys; print(str([e["active"] for e in json.load(sys.stdin) if e["uuid"]=="nocode@theshell"][0]).lower())')"
+# An extra root another account could write to is not a root at all.
+mkdir -p "$T/loose/ext@theshell"
+cp "$T/src/metadata.json" "$T/loose/ext@theshell/metadata.json"
+chmod 777 "$T/loose"
+check "a group/other-writable extra root is ignored" 0 \
+    "$(THESHELL_EXTENSION_ROOTS="$T/loose" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if "loose" in json.dumps(r)))')"
+# ...and a symlink to such a root is judged by where it leads, not by its name.
+ln -s "$T/loose" "$T/tidy-name"
+check "a symlink into a loose root is ignored too" 0 \
+    "$(THESHELL_EXTENSION_ROOTS="$T/tidy-name" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if "tidy-name" in json.dumps(r) or "loose" in json.dumps(r)))')"
+# An absent root under a sound parent is fine (it may be created later)...
+check "an absent root under a sound parent is kept" 1 \
+    "$(THESHELL_EXTENSION_ROOTS="$T/not-yet" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if "not-yet" in json.dumps(r)))')"
+# ...but not under a loose one.
+check "an absent root under a loose parent is ignored" 0 \
+    "$(THESHELL_EXTENSION_ROOTS="$T/loose/not-yet" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if "not-yet" in json.dumps(r)))')"
+# An alias that lives in a loose directory can be re-pointed by whoever owns that
+# directory, however sound its target: ignored.
+mkdir -p "$T/tidy"
+ln -s "$T/tidy" "$T/loose/alias"
+check "an alias inside a loose directory is ignored" 0 \
+    "$(THESHELL_EXTENSION_ROOTS="$T/loose/alias" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if "tidy" in json.dumps(r) or "alias" in json.dumps(r)))')"
+# A sound alias is listed as the directory it resolves to.
+ln -s "$T/tidy" "$T/sound-alias"
+check "a sound alias is listed by its resolved path" 1 \
+    "$(THESHELL_EXTENSION_ROOTS="$T/sound-alias" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if json.dumps(r).count("/tidy") and not json.dumps(r).count("sound-alias")))')"
+# Sticky does not rescue the root itself: others could still add entries to it.
+mkdir -p "$T/sticky-root"; chmod 1777 "$T/sticky-root"
+check "a sticky world-writable root is still ignored" 0 \
+    "$(THESHELL_EXTENSION_ROOTS="$T/sticky-root" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if "sticky-root" in json.dumps(r)))')"
+# `..` after a symlink applies to where the link LEADS: tidy/pivot -> loose/shared/sub,
+# so tidy/pivot/../checkout is loose/shared/checkout, whose parent is loose.
+mkdir -p "$T/loose/shared/sub" "$T/loose/shared/checkout"
+ln -s "$T/loose/shared/sub" "$T/tidy/pivot"
+check "dot-dot after a link is applied to the link's target" 0 \
+    "$(THESHELL_EXTENSION_ROOTS="$T/tidy/pivot/../checkout" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if "checkout" in json.dumps(r)))')"
+# A file in the current directory named like a uuid must not hijack a registry install.
+mkdir -p "$T/cwd"; printf 'not a zip' > "$T/cwd/from-registry@theshell"
+gjs -m "$CLI" remove from-registry@theshell >/dev/null 2>&1 || true
+( cd "$T/cwd" && gjs -m "$CLI" install from-registry@theshell >/dev/null )
+check "a bare uuid installs from the registry, not from a same-named local file" 3 \
+    "$(gjs -m "$CLI" info from-registry@theshell --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["installed"]["version"])')"
+# Control characters from a manifest never reach the terminal as such.
+mkdir -p "$T/data/theshell/bar/extensions/esc@theshell"
+printf '{ "uuid": "esc@theshell", "name": "Evil\u001b]52;c;aGVsbG8=\u0007name", "api-version": 1 }' > "$T/data/theshell/bar/extensions/esc@theshell/metadata.json"
+echo "export function enable() {}" > "$T/data/theshell/bar/extensions/esc@theshell/extension.js"
+check "control characters are stripped from human output" 0 \
+    "$(gjs -m "$CLI" list | grep -c $'\x1b')"
+[ "$fail" = 0 ] && echo "cli.test.sh: all passed"
+exit $fail

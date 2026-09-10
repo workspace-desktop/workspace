@@ -376,6 +376,26 @@ Nobody edits this file by hand in the normal flow. The **Displays** panel in
 profile. The Core never overwrites an unparseable file (same never-clobber rule as the
 config writer), and a hand-edited file is picked up at the next boot/hotplug.
 
+## `extensions`
+
+```jsonc
+"extensions": {
+  "registries": [
+    "https://example-distro.org/workspace/index.json",
+    "https://raw.githubusercontent.com/SilasVogt/workspace-extensions/main/index.json"
+  ]
+}
+```
+
+- `registries`: the extension index URLs the Settings page and `workspace-ext`
+  consult, in priority order (the first registry to offer a uuid wins). Unset →
+  the project registry alone. Set → exactly this list: a distribution that wants
+  the project registry as a fallback lists it last, as above; one that wants
+  only its own leaves it out. `$THESHELL_EXTENSION_INDEX` is a dev
+  override consulted first; with no `registries` configured it is the ONLY
+  registry (the project registry is not appended behind it). The index format
+  is docs/extension-registry.md.
+
 ## Layout (`layout`) — maximise
 
 ```jsonc

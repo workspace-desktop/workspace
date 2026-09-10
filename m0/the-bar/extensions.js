@@ -141,6 +141,152 @@ const USER_DIR = GLib.build_filenamev([
     'bar',
     'extensions',
 ]);
+// Where a DISTRIBUTION or an administrator ships extensions: root-owned, so a
+// spin can add its own set without touching the shell tree or the user's home.
+const SYSTEM_DIRS = [
+    '/usr/local/share/workspace/extensions',
+    '/usr/share/workspace/extensions',
+];
+// Extra roots for a session (colon-separated): a dev checkout, a distro spin's
+// overlay under /opt — trusted like the user dir (owned by the user).
+// The path as the kernel sees it: every symlink component resolved, so the
+// ownership walk below looks at the directories that really hold the files and
+// not at the names that point there (review). Absent components are kept as
+// given from the first one that does not exist. Every symlink followed on the
+// way is reported too, so its own parents can be judged: an alias sitting in
+// another account's directory can be re-pointed at will, however sound its
+// current target (review). `null` for a link loop.
+function realPath(path, links = []) {
+    // Components are resolved IN FILESYSTEM ORDER: a `..` applies to whatever the
+    // components before it resolved to, links included, never to the name as
+    // written. Normalising `..` away first (canonicalize_filename does) would
+    // turn `pivot/../checkout` with `pivot -> /srv/shared/sub` into a different
+    // directory than the kernel opens (review).
+    const queue = path.split('/').filter(Boolean);
+    let cur = '/';
+    let hops = 0;
+    while (queue.length) {
+        const part = queue.shift();
+        if (part === '.') continue;
+        if (part === '..') { cur = GLib.path_get_dirname(cur); continue; }
+        const next = GLib.build_filenamev([cur, part]);
+        let info;
+        try {
+            info = Gio.File.new_for_path(next).query_info(
+                'standard::is-symlink,standard::symlink-target',
+                Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
+                null
+            );
+        } catch (e) {
+            return { path: GLib.build_filenamev([next, ...queue]), links }; // absent from here on
+        }
+        if (info.get_is_symlink()) {
+            if (++hops > 40) return null;
+            links.push(next);
+            const target = info.get_symlink_target() || '';
+            if (GLib.path_is_absolute(target)) cur = '/';
+            queue.unshift(...target.split('/').filter(Boolean));
+            continue;
+        }
+        cur = next;
+    }
+    return { path: cur, links };
+}
+
+// One path component and everything above it, NOT following links: owned by
+// root or by the user, and (for a directory) not group/other-writable, except
+// a sticky world-writable directory such as /tmp where others may create
+// entries but cannot rename or remove ours. Absent components are skipped:
+// the ancestors that exist decide. Returns the reason it fails, or null.
+function chainProblem(path, { strictLeaf = false } = {}) {
+    let p = path;
+    let leaf = true;
+    for (;;) {
+        let info;
+        try {
+            info = Gio.File.new_for_path(p).query_info(
+                'unix::mode,owner::user,standard::type,standard::is-symlink',
+                Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
+                null
+            );
+        } catch (e) {
+            info = null;
+        }
+        if (info) {
+            const owner = info.get_attribute_string('owner::user');
+            if (owner !== 'root' && owner !== GLib.get_user_name()) return `${p} is owned by ${owner}`;
+            if (!info.get_is_symlink()) {
+                if (info.get_file_type() !== Gio.FileType.DIRECTORY) return `${p} is not a directory`;
+                const mode = info.get_attribute_uint32('unix::mode');
+                // The sticky exception is for ANCESTORS (/tmp): others may add
+                // entries there but not touch ours. The leaf is where the entries
+                // ARE, so a sticky writable root still lets another account add
+                // an extension of its own to it. No exception there.
+                if (mode & 0o022 && !(mode & 0o1000 && !(strictLeaf && leaf))) return `${p} is group/other-writable`;
+            }
+        }
+        leaf = false;
+        const parent = GLib.path_get_dirname(p);
+        if (parent === p) return null;
+        p = parent;
+    }
+}
+
+// A root is only as trustworthy as the directories above it: an extension
+// directory whose root, or any ancestor of it, another account can write to
+// could be swapped between the trust check and the import (review). Three
+// chains are judged: the path as written, every symlink followed on the way
+// (each with its own parents), and the resolved path. Returns the resolved
+// path to use as the root, or throws with the reason.
+function trustedRoot(root) {
+    const resolved = realPath(root);
+    if (!resolved) throw new Error(`${root}: symlink loop`);
+    for (const chain of resolved.links) {
+        const problem = chainProblem(chain);
+        if (problem) throw new Error(problem);
+    }
+    for (const chain of [root, resolved.path]) {
+        const problem = chainProblem(chain, { strictLeaf: true });
+        if (problem) throw new Error(problem);
+    }
+    return resolved.path;
+}
+
+const EXTRA_ROOTS = (GLib.getenv('THESHELL_EXTENSION_ROOTS') || '')
+    .split(':')
+    .map((p) => p.trim())
+    .filter((p) => p && GLib.path_is_absolute(p))
+    // RESOLVED, not merely normalised: the root the bar loads from is the
+    // directory the files really live in, with every link followed and every
+    // `..` applied to what came before it, never an alias someone else could
+    // re-point (review). A root spelled with a trailing slash or a `..` would
+    // otherwise rank its own children as outside itself. Duplicates of the
+    // fixed roots are dropped so every root keeps exactly one rank.
+    .flatMap((p) => {
+        try {
+            return [trustedRoot(p)];
+        } catch (e) {
+            log(`[bar/host] ignoring extension root ${p}: ${e.message}`);
+            return [];
+        }
+    })
+    .filter((p) => p !== BUILTIN_DIR && p !== USER_DIR && !SYSTEM_DIRS.includes(p));
+
+// Every root, LOWEST precedence first: on a uuid collision the later root wins.
+// That preserves the old rule (the user's copy overrides the built-in) and slots
+// the system and extra roots between: built-in < system < extra < user.
+const ROOTS = [BUILTIN_DIR, ...SYSTEM_DIRS, ...EXTRA_ROOTS, USER_DIR];
+
+// The precedence rank of the root claiming `dir` (highest match wins so nested
+// roots resolve to the more specific one), or -1 for a path under no root.
+function rootRank(dir) {
+    for (let i = ROOTS.length - 1; i >= 0; i--) {
+        if (dir === ROOTS[i] || dir.startsWith(ROOTS[i] + '/')) return i;
+    }
+    return -1;
+}
+const rootOf = (dir) => ROOTS[rootRank(dir)] ?? null;
+const isSystemDir = (dir) => SYSTEM_DIRS.some((r) => dir === r || dir.startsWith(r + '/'));
 
 // Wrap an extension callback so a THROW is logged and contained instead of escaping
 // into the GTK main loop. For GLib sources, returning SOURCE_REMOVE on throw kills only
@@ -244,7 +390,6 @@ export class ExtensionHost {
 
         this._exts = new Map(); // uuid -> entry
         this._byDir = new Map(); // dir  -> uuid
-        this._builtinDirs = new Map(); // uuid -> built-in dir (even when shadowed)
         this._pendingRootAdds = new Map(); // dir  -> debounce source id
         this._loadSeq = 0; // monotonic, guarantees a unique import URL per (re)load
         _hosts.add(this); // for process-wide runtime-quarantine teardown
@@ -325,9 +470,23 @@ export class ExtensionHost {
 
     async _discoverAll() {
         if (this._disposed) return; // the bar was destroyed while discovery was queued
-        for (const root of [BUILTIN_DIR, USER_DIR]) await this._discoverRoot(root);
+        // Lowest-precedence root first, so an override resolves deterministically
+        // against what it overrides (the skip in _loadExtensionInner keys on rank).
+        for (const root of ROOTS) await this._discoverRoot(root);
         if (this._disposed) return;
-        for (const root of [BUILTIN_DIR, USER_DIR]) this._watchRoot(root);
+        // Watch the roots that exist. One that is absent gets its PARENT watched
+        // instead, so a system root created after the bar started (a package
+        // installed mid-session) is discovered without a reload; if the parent is
+        // absent too (/usr/share/workspace never created) there is nothing to
+        // watch, and the next reload picks it up — not worth a poll on every
+        // distro that ships no extensions.
+        for (const root of ROOTS) {
+            if (GLib.file_test(root, GLib.FileTest.IS_DIR) || root === USER_DIR) {
+                this._watchRoot(root);
+            } else {
+                this._watchParent(root);
+            }
+        }
     }
 
     // Tear the WHOLE host down — its bar is being destroyed (multi-bar reconcile).
@@ -398,6 +557,19 @@ export class ExtensionHost {
     // --- discovery -----------------------------------------------------------------
 
     async _discoverRoot(root) {
+        // An extra root is judged again every time it is discovered, not only
+        // at startup: the one that was absent then and has arrived now must be
+        // held to the same rule, on the path it resolves to now (review).
+        if (EXTRA_ROOTS.includes(root)) {
+            try {
+                // Already resolved at startup; a root that has since become an
+                // alias, or grown a loose ancestor, fails here.
+                if (trustedRoot(root) !== root) throw new Error('the root is no longer the directory it resolved to at startup');
+            } catch (e) {
+                log(`[bar/host] not loading from extension root ${root}: ${e.message}`);
+                return;
+            }
+        }
         const dir = Gio.File.new_for_path(root);
         let en;
         try {
@@ -458,21 +630,53 @@ export class ExtensionHost {
     // ownership + non-group/other-writable on the DIR, the manifest, AND extension.js,
     // and require all to sit under a known root (no symlink/.. escape).
     _assertTrusted(dir, jsPath) {
+        // The entry may be a symlink (a user dir that links a checkout). Then
+        // the link, every link it leads through, and the directory it resolves
+        // to are held to the root rule: owned by root or the user all the way
+        // up, nothing writable by others (review).
+        const entry = realPath(dir);
+        if (!entry) throw new Error(`symlink loop under ${dir}`);
+        for (const chain of entry.links) {
+            const problem = chainProblem(chain);
+            if (problem) throw new Error(`refusing ${dir}: ${problem}`);
+        }
+        // ...and the owning ROOT is re-judged on EVERY load, whichever path led
+        // here (discovery, a live change, the fallback after a removal): a root
+        // accepted while absent may have been created since by another account,
+        // and only a check at import time sees that (review). An extra root
+        // must still resolve to itself and pass the chain rule; the fixed roots
+        // are root's (/usr) or the user's own (the shell tree, the user dir).
+        const owningRoot = rootOf(entry.path) ?? rootOf(GLib.canonicalize_filename(dir, null));
+        if (EXTRA_ROOTS.includes(owningRoot)) {
+            let resolvedRoot;
+            try {
+                resolvedRoot = trustedRoot(owningRoot);
+            } catch (e) {
+                throw new Error(`refusing ${dir}: its root ${owningRoot} is no longer trusted: ${e.message}`);
+            }
+            if (resolvedRoot !== owningRoot) throw new Error(`refusing ${dir}: its root ${owningRoot} now resolves elsewhere`);
+        }
+        {
+            const problem = chainProblem(entry.path, { strictLeaf: true });
+            if (problem) throw new Error(`refusing ${dir}: ${problem}`);
+        }
         const manifest = GLib.build_filenamev([dir, 'metadata.json']);
         for (const p of [dir, manifest, jsPath]) {
             const canon = GLib.canonicalize_filename(p, null);
-            const underRoot = [BUILTIN_DIR, USER_DIR].some(
-                (r) => canon === r || canon.startsWith(r + '/')
-            );
-            if (!underRoot) throw new Error(`refusing path outside trusted roots: ${canon}`);
+            if (rootRank(canon) < 0) throw new Error(`refusing path outside trusted roots: ${canon}`);
             const info = Gio.File.new_for_path(p).query_info(
                 'unix::mode,owner::user',
                 Gio.FileQueryInfoFlags.NONE,
                 null
             );
-            // GJS has no GLib.get_user_id(); compare the owner USERNAME instead.
-            if (info.get_attribute_string('owner::user') !== GLib.get_user_name())
-                throw new Error(`not owned by you: ${p}`);
+            // A SYSTEM root is the distribution's: its files are root's, like the
+            // rest of /usr — a user-owned file THERE would be the anomaly. Every
+            // other root is the user's own. (GJS has no GLib.get_user_id();
+            // compare the owner USERNAME instead.)
+            const owner = info.get_attribute_string('owner::user');
+            const wanted = isSystemDir(canon) ? 'root' : GLib.get_user_name();
+            if (owner !== wanted)
+                throw new Error(`owned by ${owner}, expected ${wanted}: ${p}`);
             if (info.get_attribute_uint32('unix::mode') & 0o022)
                 throw new Error(`group/other-writable, refusing: ${p}`);
         }
@@ -517,10 +721,11 @@ export class ExtensionHost {
         const manifest = this._readManifest(dir); // throws on bad/incompatible manifest
         const uuid = manifest.uuid;
 
-        // USER overrides BUILTIN: if this uuid is already live from a higher-priority
-        // root, don't let the lower one clobber it during discovery.
+        // Root precedence (built-in < system < extra < user): if this uuid is
+        // already live from a higher-precedence root, don't let the lower one
+        // clobber it during discovery.
         const existing = this._exts.get(uuid);
-        if (existing && existing.dir !== dir && existing.root === USER_DIR && dir.startsWith(BUILTIN_DIR)) {
+        if (existing && existing.dir !== dir && rootRank(existing.dir) > rootRank(dir)) {
             return;
         }
 
@@ -530,11 +735,11 @@ export class ExtensionHost {
         const jsPath = GLib.build_filenamev([dir, 'extension.js']);
         this._assertTrusted(dir, jsPath);
 
-        // Remember the winning dir (USER > BUILTIN) for this uuid — even when hidden/unloaded — so
-        // the editor palette can offer it and re-enable resolves the right dir.
-        const isBuiltin = dir.startsWith(BUILTIN_DIR);
+        // Remember the winning dir (highest root rank) for this uuid — even when
+        // hidden/unloaded — so the editor palette can offer it and re-enable
+        // resolves the right dir.
         const prevKnown = this._knownDirs.get(uuid);
-        if (!(isBuiltin && prevKnown && prevKnown.startsWith(USER_DIR))) {
+        if (!(prevKnown && prevKnown !== dir && rootRank(prevKnown) > rootRank(dir))) {
             this._knownDirs.set(uuid, dir);
             this._names.set(uuid, manifest.name); // survives teardown for the palette
         }
@@ -563,10 +768,6 @@ export class ExtensionHost {
             announceQuarantine(uuid);
             return;
         }
-
-        // Remember a built-in's dir even if a USER copy shadows it, so deleting the
-        // override can restore the built-in without a restart.
-        if (dir.startsWith(BUILTIN_DIR)) this._builtinDirs.set(uuid, dir);
 
         // STAGING: import the new module, then build the new instance, all BEFORE
         // retiring the old one. If the import throws (syntax error mid-edit) OR enable()
@@ -649,7 +850,7 @@ export class ExtensionHost {
         const monitor = sameDir ? existing.monitor : this._watchExtensionDir(dir, uuid);
         this._exts.set(uuid, {
             dir,
-            root: dir.startsWith(USER_DIR) ? USER_DIR : BUILTIN_DIR,
+            root: rootOf(dir) ?? BUILTIN_DIR,
             manifest,
             mod,
             ctx,
@@ -1274,7 +1475,13 @@ export class ExtensionHost {
             }
         });
         this._rootMonitors.push(monitor);
+        this._watchParent(root);
+    }
 
+    /// Watch `root`'s parent directory for the root itself leaving or arriving.
+    /// Called for every root that exists (from `_watchRoot`) and for every
+    /// configured root that does not exist yet.
+    _watchParent(root) {
         // The root's own disappearance is watched from its PARENT.
         //
         // A directory monitor reports what happens to a directory's CHILDREN. Whether it
@@ -1291,13 +1498,19 @@ export class ExtensionHost {
         const parent = GLib.path_get_dirname(root);
         const base = GLib.path_get_basename(root);
         if (!parent || parent === root) return;
-        // ONCE per parent. `_watchRoot` runs again every time a vanished root comes
-        // back, and unlike the root's own monitor the parent's survives that — the
-        // parent never went anywhere. Re-arming would stack a second live monitor on
-        // each recovery, so a root that came and went a few times would rediscover
-        // itself several times over for one event.
-        this._parentMonitors ??= new Set();
-        if (this._parentMonitors.has(parent)) return;
+        // ONE monitor per parent, DISPATCHING per basename. `_watchRoot` runs again
+        // every time a vanished root comes back, and unlike the root's own monitor
+        // the parent's survives that — the parent never went anywhere; re-arming
+        // would stack a second live monitor per recovery. And two roots can share a
+        // parent (THESHELL_EXTENSION_ROOTS=/opt/a:/opt/b): the one monitor answers
+        // for every root registered under it, or the second root's replacement
+        // would go unseen entirely.
+        this._parentWatch ??= new Map(); // parent -> Map(basename -> root)
+        const entries = this._parentWatch.get(parent);
+        if (entries) {
+            entries.set(base, root);
+            return;
+        }
         let parentMonitor;
         try {
             parentMonitor = Gio.File.new_for_path(parent).monitor_directory(
@@ -1307,25 +1520,43 @@ export class ExtensionHost {
         } catch (e) {
             return; // no parent to watch (or unreadable): the poll still covers us
         }
+        const registered = new Map([[base, root]]);
+        this._parentWatch.set(parent, registered);
         parentMonitor.connect('changed', (_m, file, other, event) => {
             const E = Gio.FileMonitorEvent;
-            const hit = [file, other].some(
-                (f) => f && GLib.path_get_basename(f.get_path() || '') === base
-            );
-            if (!hit) return;
-            if (event === E.DELETED || event === E.MOVED_OUT) {
+            const rootOfFile = (f) => {
+                const name = f && GLib.path_get_basename(f.get_path() || '');
+                return (name && registered.get(name)) || null;
+            };
+            const gone = (hitRoot) => {
                 // The whole tree went, so every extension in it went with it. No
                 // per-directory event will arrive to say so.
-                this._unloadUnderRoot(root);
-                this._scheduleRootRecovery(root);
-            } else if (event === E.CREATED || event === E.MOVED_IN) {
-                // The tree is back. Rediscover the ROOT — not _scheduleRootAdd, which
-                // takes a single extension directory — and re-arm its watcher, then
-                // stand the poll down.
-                this._rediscoverRoot(root);
+                this._unloadUnderRoot(hitRoot);
+                this._scheduleRootRecovery(hitRoot);
+            };
+            const back = (hitRoot) => {
+                // The tree is back. Rediscover the ROOT — not _scheduleRootAdd,
+                // which takes a single extension directory — and re-arm its
+                // watcher, then stand the poll down.
+                this._rediscoverRoot(hitRoot);
+            };
+            // With WATCH_MOVES a rename inside the parent arrives as ONE event:
+            // `file` is the old name, `other` the new. `extensions` renamed away
+            // is a root leaving; something renamed to `extensions` is a root
+            // arriving; an installer swapping `extensions.new` into place is
+            // both at once, for two registered names if both are roots (review).
+            if (event === E.RENAMED) {
+                const from = rootOfFile(file);
+                const to = rootOfFile(other);
+                if (from) gone(from);
+                if (to) back(to);
+                return;
             }
+            const hitRoot = rootOfFile(file);
+            if (!hitRoot) return;
+            if (event === E.DELETED || event === E.MOVED_OUT) gone(hitRoot);
+            else if (event === E.CREATED || event === E.MOVED_IN) back(hitRoot);
         });
-        this._parentMonitors.add(parent);
         this._rootMonitors.push(parentMonitor);
     }
 
@@ -1471,29 +1702,74 @@ export class ExtensionHost {
 
     _unloadByDir(dir) {
         const uuid = this._byDir.get(dir);
-        if (uuid) {
-            this._teardown(uuid, /*keepMonitor=*/ false);
-            this._restoreBuiltin(uuid, dir);
-        }
+        if (uuid) this._teardown(uuid, /*keepMonitor=*/ false);
         // Prune any known-dir entry pointing at the removed dir (covers a HIDDEN ext whose _byDir
         // was already cleared by teardown) so its palette entry doesn't ghost after a live delete.
+        // BEFORE the fallback loads: _loadExtensionInner records the fallback's dir only when
+        // _knownDirs does not still name the removed, higher-ranked one, and a fallback that
+        // went unrecorded could not be re-enabled from the palette until rediscovery (review).
         for (const [u, d] of this._knownDirs) {
             if (d === dir) {
                 this._knownDirs.delete(u);
                 this._names.delete(u);
             }
         }
+        if (uuid) this._restoreBuiltin(uuid, dir);
     }
 
-    // When a USER override is removed, fall back to the built-in it was shadowing (so
-    // deleting an override doesn't require a restart to get the built-in back).
-    _restoreBuiltin(uuid, removedDir) {
-        if (!removedDir.startsWith(USER_DIR)) return;
-        const builtinDir = this._builtinDirs.get(uuid);
-        if (builtinDir && !this._exts.has(uuid)) {
-            this._loadExtension(builtinDir).catch((err) =>
-                logError(err, `[bar/host] failed to restore built-in ${uuid}`)
-            );
+    // When the WINNING copy of a uuid is removed live, fall back to the highest
+    // remaining root that still ships it — whichever pair of roots the override
+    // and the shadowed copy live in — so deleting an override never needs a
+    // restart to get the shadowed copy back.
+    async _restoreBuiltin(uuid, removedDir) {
+        if (rootRank(removedDir) < 0 || this._exts.has(uuid)) return;
+        if (uuid.includes('/') || uuid.includes('..')) return; // a uuid is a name, not a path
+        for (let i = ROOTS.length - 1; i >= 0; i--) {
+            const candidate = this._candidateDirFor(uuid, ROOTS[i]);
+            if (!candidate || candidate === removedDir) continue;
+            try {
+                await this._loadExtension(candidate);
+                return;
+            } catch (err) {
+                // This root's copy would not load (trust, manifest, syntax): the
+                // NEXT root down may still ship a good one.
+                logError(err, `[bar/host] restore of ${uuid} from ${candidate} failed; trying the next root`);
+            }
         }
+    }
+
+    // The directory under `root` shipping `uuid`, if any: the conventional name
+    // first (extension dirs are named by their uuid), then a manifest scan for
+    // the exceptions. Only walked on a live removal — rare.
+    _candidateDirFor(uuid, root) {
+        // A candidate counts only when it stays under its root AND its manifest
+        // really names this uuid — a directory's name is convention, not identity,
+        // and restoring uuid A from a folder whose manifest says B would both load
+        // the wrong thing and end the search early.
+        const check = (dir) => {
+            try {
+                const canon = GLib.canonicalize_filename(dir, null);
+                if (!(canon === root || canon.startsWith(root + '/'))) return null;
+                return this._readManifest(canon).uuid === uuid ? canon : null;
+            } catch (e) {
+                return null;
+            }
+        };
+        const direct = check(GLib.build_filenamev([root, uuid]));
+        if (direct) return direct;
+        let en = null;
+        try {
+            en = Gio.File.new_for_path(root).enumerate_children(
+                'standard::name,standard::type', Gio.FileQueryInfoFlags.NONE, null);
+            let info;
+            while ((info = en.next_file(null))) {
+                if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
+                const hit = check(GLib.build_filenamev([root, info.get_name()]));
+                if (hit) return hit;
+            }
+        } catch (e) { /* absent root */ } finally {
+            try { en?.close(null); } catch (e) { /* closed */ }
+        }
+        return null;
     }
 }

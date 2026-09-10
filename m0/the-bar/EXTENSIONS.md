@@ -6,13 +6,21 @@ and it appears live; edit it and it reloads with no bar restart.
 
 ## Where extensions live
 
-Two roots, searched in order:
+Four kinds of root, lowest precedence first — on a uuid collision the later
+root wins (your copy beats everything):
 
-1. **Built-in:** `m0/the-bar/extensions/` (next to the bar).
-2. **User:** `~/.local/share/theshell/bar/extensions/` (created on startup).
+1. **Built-in** — `the-bar/extensions/`, shipped with the shell.
+2. **System** — `/usr/local/share/workspace/extensions` and
+   `/usr/share/workspace/extensions`: where a distribution or an administrator
+   ships extensions. Files there must be root-owned (like the rest of /usr) and
+   not group/other-writable.
+3. **Extra** — `$THESHELL_EXTENSION_ROOTS`, colon-separated absolute paths (a
+   dev checkout, a spin's overlay under /opt), owned by you.
+4. **User** — `~/.local/share/theshell/bar/extensions`: what you install from
+   the Settings page, the registry, or `workspace-ext`.
 
-On a `uuid` collision the **user** copy wins, so you can override a built-in by
-shipping the same `uuid` in your user dir.
+All four go through the same manifest and trust gate before any code is
+imported. `workspace-ext roots` prints the effective list.
 
 ## Shape
 

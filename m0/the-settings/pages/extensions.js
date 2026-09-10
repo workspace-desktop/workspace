@@ -8,13 +8,24 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 import {
-    page, group, row, dim, readFile, readConfig, writeConfigPatch, runCmd, addRow, ROOT,
+    page, group, row, dim, readFile, readConfig, defaultConfig, writeConfigPatch, runCmd, addRow, ROOT,
     READ_TIMEOUT_MS, MUTATE_TIMEOUT_MS,
 } from '../lib/widgets.js';
 
 const USER_DIR = GLib.build_filenamev([GLib.get_user_data_dir(), 'theshell', 'bar', 'extensions']);
 const BUILTIN_DIR = GLib.build_filenamev([ROOT, 'the-bar', 'extensions']);
 const TEMPLATE_DIR = GLib.build_filenamev([ROOT, 'the-bar', 'extension-template']);
+// The other roots the bar loads from (the-bar/extensions.js is the authority on
+// these until the shared-library extraction): where a DISTRIBUTION ships
+// extensions, and extra per-session roots. Shown read-only here.
+const SYSTEM_DIRS = [
+    '/usr/local/share/workspace/extensions',
+    '/usr/share/workspace/extensions',
+];
+const EXTRA_ROOTS = (GLib.getenv('THESHELL_EXTENSION_ROOTS') || '')
+    .split(':')
+    .map((p) => p.trim())
+    .filter((p) => p && GLib.path_is_absolute(p));
 
 // --- fs helpers (small, throwing; callers catch and surface) ----------------------------
 
@@ -368,29 +379,126 @@ async function installFolder(srcPath) {
 
 // --- registry client (see docs/extension-registry.md) -----------------------------------
 
-const INDEX_URL = GLib.getenv('THESHELL_EXTENSION_INDEX') ||
+const MAX_INDEX_BYTES = 4 * 1024 * 1024;
+const MAX_INDEX_ENTRIES = 5000;
+const DEFAULT_INDEX =
     'https://raw.githubusercontent.com/SilasVogt/workspace-extensions/main/index.json';
 
+// The index URLs consulted, in order: `$THESHELL_EXTENSION_INDEX` first when set
+// (a dev override), then `extensions.registries` from config.json — how a distro
+// or a team points the shell at THEIR extension set alongside (or instead of)
+// the project's — falling back to the project registry. First registry to offer
+// a uuid wins, so the order is a priority.
+export function registryUrls() {
+    const urls = [];
+    const env = GLib.getenv('THESHELL_EXTENSION_INDEX');
+    if (env) urls.push(env);
+    // The user's config first; a machine with none (or none saying `extensions`)
+    // falls back to the EFFECTIVE document the shell itself would run on — the
+    // system-wide /etc/xdg file, then the in-tree default — so a distro's
+    // registries apply before the user ever writes a config of their own.
+    const user = readConfig();
+    let list = user && typeof user === 'object' ? user.extensions?.registries : null;
+    if (!Array.isArray(list)) {
+        const sys = defaultConfig();
+        list = sys && typeof sys === 'object' ? sys.extensions?.registries : null;
+    }
+    // A configured list is exactly the list, even when it is empty: an
+    // administrator who wrote `"registries": []` wants no registry, not the
+    // project's (review). Only an ABSENT setting falls back to it.
+    if (Array.isArray(list)) {
+        for (const u of list) if (typeof u === 'string' && u) urls.push(u);
+    } else if (!urls.length) {
+        urls.push(DEFAULT_INDEX);
+    }
+    return [...new Set(urls)];
+}
+
+// A registry URL is trusted only over https, or over plain http to THIS
+// machine. Parsed, not prefix-matched: `http://127.0.0.1:80@evil/index.json`
+// starts with the loopback prefix and goes to evil (review). Userinfo is
+// refused outright; nothing legitimate here carries credentials in the URL.
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
+export function registryUrlAllowed(url) {
+    let uri;
+    try {
+        uri = GLib.Uri.parse(url, GLib.UriFlags.NONE);
+    } catch (e) {
+        return false;
+    }
+    if (uri.get_userinfo() !== null) return false;
+    const scheme = uri.get_scheme();
+    const host = (uri.get_host() || '').toLowerCase();
+    if (scheme === 'https') return host.length > 0;
+    if (scheme === 'http') return LOOPBACK_HOSTS.has(host);
+    return false;
+}
+
 export async function fetchIndex() {
-    // curl over GVfs http: universally present, HTTPS handled by the system.
-    const res = await runCmd(['curl', '-fsSL', '--max-time', '15', INDEX_URL]);
-    if (!res.ok) throw new Error('The extension registry is unreachable.');
-    const idx = JSON.parse(res.stdout);
-    if (!idx || !Array.isArray(idx.extensions)) throw new Error('Malformed registry index.');
-    return idx.extensions;
+    // curl over each index: universally present, HTTPS handled by the system.
+    // One unreachable registry must not hide the others; ALL unreachable is an
+    // error worth showing.
+    const entries = [];
+    const seen = new Set();
+    const errors = [];
+    let reachable = 0;
+    for (const url of registryUrls()) {
+        // The INDEX must be as trustworthy as the downloads it points at: it
+        // carries the url AND the checksum, so a plain-http index hands both to
+        // whoever owns the network. Same rule as installFromRegistry — https,
+        // with the loopback exception for a local dev registry.
+        if (!registryUrlAllowed(url)) {
+            errors.push(`${url}: registry indexes must be https (or http to this machine)`);
+            continue;
+        }
+        try {
+            // -L follows redirects, and curl follows them to plain http by
+            // default; that would hand the index to whoever owns the network
+            // after all (review). Redirects may only land on https.
+            // Bounded in bytes as well as in time: an index is a few KB per
+            // extension, so a registry answering with more than this is not one,
+            // and a list longer than this would only be a way to fill memory.
+            const res = await runCmd(['curl', '-fsSL', '--proto-redir', '=https', '--max-time', '15',
+                '--max-filesize', String(MAX_INDEX_BYTES), url]);
+            if (!res.ok) throw new Error('unreachable');
+            if (res.stdout.length > MAX_INDEX_BYTES) throw new Error('index too large');
+            const idx = JSON.parse(res.stdout);
+            if (!idx || !Array.isArray(idx.extensions)) throw new Error('malformed index');
+            reachable += 1;
+            for (const e of idx.extensions.slice(0, MAX_INDEX_ENTRIES)) {
+                if (!e || typeof e !== 'object' || typeof e.uuid !== 'string') continue;
+                // Only an INSTALLABLE entry may claim a uuid: one without a url
+                // and checksum can never install, and letting it occupy the slot
+                // would hide a later registry's complete offer of the same uuid.
+                if (typeof e.url !== 'string' || typeof e.sha256 !== 'string') continue;
+                if (seen.has(e.uuid)) continue; // the earlier registry wins
+                seen.add(e.uuid);
+                entries.push({ ...e, registry: url });
+            }
+        } catch (e) {
+            errors.push(`${url}: ${e.message}`);
+        }
+    }
+    // An empty-but-reachable registry is a valid answer; NO reachable registry is
+    // the error (with every reason).
+    if (!reachable && errors.length) {
+        throw new Error(`No extension registry was reachable.\n${errors.join('\n')}`);
+    }
+    return entries;
 }
 
 export async function installFromRegistry(entry) {
     if (!entry.url || !entry.sha256) throw new Error('Registry entry is missing url/sha256.');
     // https only — except loopback, so a local dev registry works.
-    if (!/^https:\/\//.test(entry.url) && !/^http:\/\/127\.0\.0\.1[:/]/.test(entry.url)) {
-        throw new Error('Registry downloads must be https.');
+    if (!registryUrlAllowed(entry.url)) {
+        throw new Error('Registry downloads must be https (or http to this machine).');
     }
     const tmp = GLib.build_filenamev([GLib.get_tmp_dir(), `theshell-registry-${GLib.uuid_string_random()}.zip`]);
     try {
         // Same cap as the unpacked size: an index that points at something
         // larger than an extension is wrong, or hostile, either way not for /tmp.
-        const res = await runCmd(['curl', '-fsSL', '--max-time', '60',
+        // Same rule for the download: a redirect may only land on https.
+        const res = await runCmd(['curl', '-fsSL', '--proto-redir', '=https', '--max-time', '60',
             '--max-filesize', String(MAX_UNPACKED_BYTES), '-o', tmp, entry.url]);
         if (!res.ok) throw new Error('Download failed.');
         const [ok, bytes] = GLib.file_get_contents(tmp);
@@ -429,7 +537,13 @@ function build(ctx) {
         }
         const user = scanRoot(USER_DIR, 'user');
         const builtin = scanRoot(BUILTIN_DIR, 'built-in');
-        const userUuids = new Set(user.map((e) => e.uuid));
+        const system = [
+            ...SYSTEM_DIRS.flatMap((r) => scanRoot(r, 'system')),
+            ...EXTRA_ROOTS.flatMap((r) => scanRoot(r, 'extra')),
+        ];
+        // A broken user directory overrides nothing: the bar skips it and loads
+        // the copy below, so it must not be reported as "overridden by your copy".
+        const userUuids = new Set(user.filter((e) => !e.broken).map((e) => e.uuid));
         const placed = placements();
 
         const entryRow = (e) => {
@@ -473,7 +587,8 @@ function build(ctx) {
             const where = placed.get(e.uuid);
             const bits = [e.version ? `v${e.version}` : null,
                 where?.length ? `on ${where.join(', ')}` : null,
-                e.origin === 'built-in' && userUuids.has(e.uuid) ? 'overridden by your copy' : null]
+                e.origin !== 'user' && userUuids.has(e.uuid) ? 'overridden by your copy' : null,
+                e.origin === 'system' || e.origin === 'extra' ? `${e.origin}: ${GLib.path_get_dirname(e.path)}` : null]
                 .filter(Boolean).join(' · ');
             const subtitle = `${e.description}${bits ? `\n${bits}` : ''}`;
             const r = row(e.name, subtitle, controls);
@@ -485,6 +600,12 @@ function build(ctx) {
             const g = group('Your Extensions', []);
             for (const e of user.sort((a, b) => a.name.localeCompare(b.name))) addRow(g._card, entryRow(e));
             listHolder.append(g);
+        }
+        if (system.length) {
+            // What the distribution (or an extra root) ships: read-only here.
+            const g3 = group('System-wide', []);
+            for (const e of system.sort((a, b) => a.name.localeCompare(b.name))) addRow(g3._card, entryRow(e));
+            listHolder.append(g3);
         }
         const g2 = group('Built-in', []);
         for (const e of builtin.sort((a, b) => a.name.localeCompare(b.name))) addRow(g2._card, entryRow(e));
@@ -618,6 +739,8 @@ function build(ctx) {
                     ? 'Installing runs the extension inside your bar. Only install from authors you trust.'
                     : 'The registry is empty.');
                 const installed = new Set(scanRoot(USER_DIR, 'user').map((e) => e.uuid));
+                // Say which registry an entry came from once there are several.
+                const multiRegistry = new Set(entries.map((e) => e.registry)).size > 1;
                 for (const entry of entries) {
                     // A malformed (null/primitive) entry must not abort the loop
                     // and hide every valid extension after it.
@@ -644,6 +767,10 @@ function build(ctx) {
                     const bits = [entry.version ? `v${entry.version}` : null,
                         Number.isFinite(entry.downloads) ? `${entry.downloads.toLocaleString()} downloads` : null,
                         entry.author || null,
+                        // Host AND path: two registries on one host (a mirror
+                        // serving several indexes) must read as two.
+                        multiRegistry && entry.registry
+                            ? entry.registry.replace(/^https?:\/\//, '').replace(/\/[^/]*$/, '') : null,
                         compatible ? null : 'needs a newer shell']
                         .filter(Boolean).join(' · ');
                     const r = row(entry.name || entry.uuid,
@@ -654,7 +781,7 @@ function build(ctx) {
                     listBox.append(card);
                 }
             } catch (e) {
-                note.set_label(`${e.message} (registry: ${INDEX_URL})`);
+                note.set_label(e.message);
             }
         })();
     });
@@ -689,5 +816,9 @@ export default {
     build,
 };
 
-// For tests: the archive path with no UI around it (tests/extensions-install.test.sh).
-export { listArchive, installZip };
+// For the workspace-ext CLI (tools/workspace-ext), which manages the same user
+// root with the same guards, and for tests (tests/extensions-install.test.sh),
+// which take the archive path with no UI around it. The shared-library home for
+// all of this comes with the monorepo restructure; until then the page is the
+// library.
+export { listArchive, installZip, readManifest, deleteRecursive };
