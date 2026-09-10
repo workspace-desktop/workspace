@@ -318,9 +318,17 @@ function makeImageWidget(path, mode, target) {
 // a tile drawn from (0, 0) with REPEAT only ever shows its top-left screen's
 // worth, so anything beyond that is pixels held for nothing. It used to be the
 // whole file, every rebuild, per monitor. `null` when the file does not decode.
+// With no monitor reported yet there is no screen size to crop to. The tile is
+// still bounded: a REPEAT pattern never shows more than the widget, and no
+// single screen is wider or taller than this. The cache key keeps the real
+// 0x0 target, so the decode is redone at the screen's size once it is known.
+const TILE_FALLBACK = { w: 4096, h: 4096 };
+
 function decodeTile(path, target) {
     const w = target && target.w > 0 ? target.w : 0;
     const h = target && target.h > 0 ? target.h : 0;
+    const cropW = w > 0 ? w : TILE_FALLBACK.w;
+    const cropH = h > 0 ? h : TILE_FALLBACK.h;
     let mtime = 0;
     try {
         mtime = Gio.File.new_for_path(path)
@@ -338,9 +346,9 @@ function decodeTile(path, target) {
     try {
         if (!imageSizeSane(path)) return null;
         let pb = GdkPixbuf.Pixbuf.new_from_file(path);
-        if (w > 0 && h > 0 && (pb.get_width() > w || pb.get_height() > h)) {
-            const cw = Math.min(w, pb.get_width());
-            const ch = Math.min(h, pb.get_height());
+        if (pb.get_width() > cropW || pb.get_height() > cropH) {
+            const cw = Math.min(cropW, pb.get_width());
+            const ch = Math.min(cropH, pb.get_height());
             const cropped = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, pb.get_has_alpha(), 8, cw, ch);
             pb.copy_area(0, 0, cw, ch, cropped, 0, 0); // a fresh buffer, not a view
             pb = cropped;
