@@ -112,7 +112,7 @@ enum BarSide {
 /// to one corner (top and left) is a horizontal bar sitting at that corner, not
 /// a side bar. Anything else (top, bottom, all edges, none) is not a side bar.
 fn side_anchor(layer: &smithay::desktop::LayerSurface) -> Option<BarSide> {
-    use smithay::wayland::shell::wlr_layer::{Anchor, LayerSurfaceCachedState};
+    use smithay::wayland::shell::wlr_layer::LayerSurfaceCachedState;
     let anchor = smithay::wayland::compositor::with_states(layer.wl_surface(), |states| {
         states
             .cached_state
