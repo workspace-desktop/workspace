@@ -39,8 +39,11 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 90
     steps:
+      # Always main, whatever branch a manual run was started from: the release
+      # notes say "a build of main" and the rolling tag must not lie.
       - uses: actions/checkout@v5
         with:
+          ref: main
           fetch-depth: 0
           fetch-tags: true
 

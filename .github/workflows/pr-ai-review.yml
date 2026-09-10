@@ -12,8 +12,9 @@
 # A reviewer whose secret is missing is skipped with a notice, so the workflow is
 # green on forks, where secrets are never available. The event is pull_request,
 # never pull_request_target: the reviewed code is untrusted and must not run with
-# access to secrets. The script only reads the diff over the GitHub API and sends
-# it to the model; nothing from the pull request is executed.
+# access to secrets. The script and prompt are checked out from the PR's base, the
+# diff is fetched over the GitHub API as data, and nothing from the pull request
+# is executed by this job.
 name: AI security review
 
 on:
@@ -75,8 +76,21 @@ jobs:
             echo "::notice title=${{ matrix.label }} skipped::No credential for this reviewer is configured (expected on pull requests from forks)."
           fi
 
+      # The script and prompt run from the BASE of the pull request, never from the
+      # pull request itself: a change to .github/scripts in the PR must not be what
+      # reads the credentials. The PR's changes reach the model as data only.
       - uses: actions/checkout@v5
         if: steps.creds.outputs.mode != 'skip'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+
+      # Codex may open files for context while it reads the diff. It gets the merged
+      # tree in a separate directory, in a read-only sandbox, with none of this job's
+      # credentials in its environment.
+      - uses: actions/checkout@v5
+        if: steps.creds.outputs.mode == 'codex'
+        with:
+          path: pr-tree
 
       - uses: actions/setup-node@v4
         if: steps.creds.outputs.mode != 'skip'
@@ -106,6 +120,7 @@ jobs:
           API_KEY: ${{ matrix.reviewer == 'astra' && secrets.OPENAI_API_KEY || matrix.reviewer == 'kimi' && secrets.MOONSHOT_API_KEY || secrets.ZAI_API_KEY }}
           CODEX_CONFIG: |
             model_reasoning_effort="high"
+          REPO_DIR: ${{ github.workspace }}/pr-tree
           PR_NUMBER: ${{ github.event.pull_request.number }}
           GITHUB_TOKEN: ${{ github.token }}
           MAX_DIFF_CHARS: ${{ vars.AI_REVIEW_MAX_DIFF_CHARS || '400000' }}

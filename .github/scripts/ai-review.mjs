@@ -101,16 +101,38 @@ function splitPerFile(diff) {
 }
 
 function lockSummary(text) {
-    // Cargo.lock: [[package]] blocks; name then version on consecutive lines.
+    // Cargo.lock: [[package]] blocks of name / version / source / checksum lines. A
+    // bumped package keeps its name line as context, so the name is tracked from any
+    // line and the changes are attributed to it. Added and removed packages have +/-
+    // on the name line itself.
     const lines = text.split('\n');
-    const changes = [];
-    for (let i = 0; i < lines.length; i++) {
-        const m = /^([+-])name = "(.+)"$/.exec(lines[i]);
-        if (!m) continue;
-        const v = /^[+-]version = "(.+)"$/.exec(lines[i + 1] || '');
-        changes.push(`${m[1] === '+' ? 'added' : 'removed'} ${m[2]}${v ? ' ' + v[1] : ''}`);
+    const pkgs = new Map();
+    const at = (name) => { if (!pkgs.has(name)) pkgs.set(name, { added: false, removed: false, version: {}, source: {}, checksum: {} }); return pkgs.get(name); };
+    let current = null;
+    for (const line of lines) {
+        let m = /^([ +-])name = "(.+)"$/.exec(line);
+        if (m) {
+            current = m[2];
+            if (m[1] === '+') at(current).added = true;
+            if (m[1] === '-') at(current).removed = true;
+            continue;
+        }
+        m = /^([+-])(version|source|checksum) = "(.*)"$/.exec(line);
+        if (m && current) at(current)[m[2]][m[1] === '-' ? 'old' : 'new'] = m[3];
     }
-    return changes;
+    const out = [];
+    for (const [name, p] of pkgs) {
+        if (p.added && !p.removed) { out.push(`added ${name} ${p.version.new || ''}`.trim()); continue; }
+        if (p.removed && !p.added) { out.push(`removed ${name} ${p.version.old || ''}`.trim()); continue; }
+        const bits = [];
+        if (p.version.old || p.version.new) bits.push(`${p.version.old || '?'} -> ${p.version.new || '?'}`);
+        if (p.source.old || p.source.new) bits.push(`source ${p.source.old || '?'} -> ${p.source.new || '?'}`);
+        // A new checksum under the same version is the interesting case; under a
+        // new version it is expected and would only be noise.
+        if (!(p.version.old || p.version.new) && (p.checksum.old || p.checksum.new)) bits.push('checksum changed without a version change');
+        if (bits.length) out.push(`${name}: ${bits.join(', ')}`);
+    }
+    return out;
 }
 
 function prepareDiff(rawDiff) {
@@ -120,7 +142,7 @@ function prepareDiff(rawDiff) {
     for (const f of files) {
         if (LOCK_FILES.test(f.path)) {
             const s = lockSummary(f.text);
-            notes.push(`${f.path}: ${s.length ? s.join('; ') : 'versions changed, no packages added or removed'}`);
+            notes.push(`${f.path}: ${s.length ? s.join('; ') : 'reordered only, no package changed'}`);
         } else if (BINARY_EXT.test(f.path) || /^Binary files/m.test(f.text)) {
             notes.push(`${f.path}: binary, not shown`);
         } else {
@@ -218,8 +240,10 @@ async function viaCodex(prompt) {
     for (const kv of (env.CODEX_CONFIG || '').split('\n').map((s) => s.trim()).filter(Boolean)) args.push('-c', kv);
     args.push('-');
     const code = await new Promise((resolve, reject) => {
+        // Only what the CLI needs. The job's GitHub token and API keys stay out of
+        // the model's reach, sandbox or not.
         const child = spawn('codex', args, {
-            env: { ...env, CODEX_HOME: codexHome },
+            env: { PATH: env.PATH, HOME: env.HOME, TMPDIR: env.TMPDIR, LANG: 'C.UTF-8', CODEX_HOME: codexHome },
             stdio: ['pipe', 'inherit', 'inherit'],
         });
         child.on('error', reject);
