@@ -129,8 +129,8 @@ live in `src/displays.rs`.
 optional `mode` (`width`, `height`, `refresh_mhz`), `position: [x,y]`, `orientation`,
 `enabled`, `mirror_of`, `primary`, and `scale`. Omitted outputs retain their settings.
 With `confirm:true`, the compositor reverts after 30 seconds unless Confirm arrives;
-without it, a successful change is persisted immediately. The Settings UI uses a
-shorter confirmation countdown. Applying output changes is unsupported on winit.
+without it, a successful change is persisted immediately. The Settings UI also uses a
+30-second confirmation countdown. Applying output changes is unsupported on winit.
 See [display configuration](m0/CONFIG.md) for persistence and validation details.
 
 ## Diagnostics1

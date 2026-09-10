@@ -59,7 +59,8 @@ ordinary desktop terminal expecting a nested window.
 Ctrl+C stops the supervisor and its supervised processes. Logs normally appear in
 that terminal. Nested components use your normal shell configuration, and the host
 and nested desktop can share D-Bus services. Single-instance applications already
-running on the host may open their windows there.
+running on the host may open their windows there. The host may also intercept
+Super shortcuts; use the Workspace bar’s overview/app-grid buttons when that happens.
 
 ## Install a hardware login session
 
