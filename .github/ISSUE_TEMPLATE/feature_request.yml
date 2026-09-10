@@ -7,8 +7,7 @@ body:
     attributes:
       label: What you are trying to do
       description: >
-        Describe the situation, not the solution. Knowing what you are actually
-        trying to achieve often turns up a better answer than the one being asked for.
+        Describe what you are trying to do and what prevents it today.
     validations:
       required: true
 
@@ -24,7 +23,6 @@ body:
     attributes:
       label: How other desktops do it
       description: >
-        This project follows GNOME closely on purpose. If GNOME, KDE or macOS already
-        solve this, saying how is the fastest way to agree on a design.
+        Describe relevant behavior in GNOME, KDE, macOS, or another desktop.
     validations:
       required: false

@@ -5,9 +5,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        The session log makes almost every bug here diagnosable. It is at
-        `~/.local/state/workspace/session.log`, because the compositor and every
-        component write there rather than to the journal.
+        Installed sessions normally log to `~/.local/state/workspace/session.log`.
+        Nested development normally logs to the supervisor terminal. Redact
+        personal paths, window titles, and other private information before sharing.
 
   - type: textarea
     id: what
@@ -36,8 +36,8 @@ body:
     attributes:
       label: Monitors
       description: >
-        A large share of the bugs found so far only appear with more than one screen,
-        or with one rotated. Paste the output of the command below.
+        For display or layout problems, describe your monitor arrangement.
+        If the shell responds, paste the output of the command below.
       placeholder: |
         busctl --user call org.theshell.Core /org/theshell/Outputs \
           org.theshell.Outputs1 GetState
