@@ -35,8 +35,8 @@ THESHELL_BACKEND=winit bash m0/dev-supervisor.sh
 
 The supervisor builds the compositor and starts the shell in a window. Press
 Super for the overview, double-tap Super for the app grid, or Super+Space for the
-launcher. The host desktop may intercept Super shortcuts when nested; use the
-Workspace bar’s overview/app-grid buttons in that case. Stop the supervisor with Ctrl+C. Nested shell components share your
+launcher. The host desktop may intercept Super shortcuts when nested; add **Overview** or **App grid** through the bar’s right-click **Add here**
+menu and use that button instead. Stop the supervisor with Ctrl+C. Nested shell components share your
 user configuration with an installed Workspace session.
 
 For a hardware login session, follow [installation and recovery](m0/RUNNING-AS-A-SESSION.md).
