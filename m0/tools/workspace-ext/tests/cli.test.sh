@@ -115,5 +115,9 @@ check "an alias inside a loose directory is ignored" 0 \
 ln -s "$T/tidy" "$T/sound-alias"
 check "a sound alias is listed by its resolved path" 1 \
     "$(THESHELL_EXTENSION_ROOTS="$T/sound-alias" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if json.dumps(r).count("/tidy") and not json.dumps(r).count("sound-alias")))')"
+# Sticky does not rescue the root itself: others could still add entries to it.
+mkdir -p "$T/sticky-root"; chmod 1777 "$T/sticky-root"
+check "a sticky world-writable root is still ignored" 0 \
+    "$(THESHELL_EXTENSION_ROOTS="$T/sticky-root" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if "sticky-root" in json.dumps(r)))')"
 [ "$fail" = 0 ] && echo "cli.test.sh: all passed"
 exit $fail

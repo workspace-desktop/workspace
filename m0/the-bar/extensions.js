@@ -188,8 +188,9 @@ function realPath(path, links = [], depth = 0) {
 // a sticky world-writable directory such as /tmp where others may create
 // entries but cannot rename or remove ours. Absent components are skipped:
 // the ancestors that exist decide. Returns the reason it fails, or null.
-function chainProblem(path) {
+function chainProblem(path, { strictLeaf = false } = {}) {
     let p = path;
+    let leaf = true;
     for (;;) {
         let info;
         try {
@@ -207,9 +208,14 @@ function chainProblem(path) {
             if (!info.get_is_symlink()) {
                 if (info.get_file_type() !== Gio.FileType.DIRECTORY) return `${p} is not a directory`;
                 const mode = info.get_attribute_uint32('unix::mode');
-                if (mode & 0o022 && !(mode & 0o1000)) return `${p} is group/other-writable`;
+                // The sticky exception is for ANCESTORS (/tmp): others may add
+                // entries there but not touch ours. The leaf is where the entries
+                // ARE, so a sticky writable root still lets another account add
+                // an extension of its own to it. No exception there.
+                if (mode & 0o022 && !(mode & 0o1000 && !(strictLeaf && leaf))) return `${p} is group/other-writable`;
             }
         }
+        leaf = false;
         const parent = GLib.path_get_dirname(p);
         if (parent === p) return null;
         p = parent;
@@ -225,8 +231,12 @@ function chainProblem(path) {
 function trustedRoot(root) {
     const resolved = realPath(root);
     if (!resolved) throw new Error(`${root}: symlink loop`);
-    for (const chain of [root, ...resolved.links, resolved.path]) {
+    for (const chain of resolved.links) {
         const problem = chainProblem(chain);
+        if (problem) throw new Error(problem);
+    }
+    for (const chain of [root, resolved.path]) {
+        const problem = chainProblem(chain, { strictLeaf: true });
         if (problem) throw new Error(problem);
     }
     return resolved.path;
@@ -611,6 +621,20 @@ export class ExtensionHost {
     // ownership + non-group/other-writable on the DIR, the manifest, AND extension.js,
     // and require all to sit under a known root (no symlink/.. escape).
     _assertTrusted(dir, jsPath) {
+        // The entry may be a symlink (a user dir that links a checkout). Then
+        // the link, every link it leads through, and the directory it resolves
+        // to are held to the root rule: owned by root or the user all the way
+        // up, nothing writable by others (review).
+        const entry = realPath(dir);
+        if (!entry) throw new Error(`symlink loop under ${dir}`);
+        for (const chain of entry.links) {
+            const problem = chainProblem(chain);
+            if (problem) throw new Error(`refusing ${dir}: ${problem}`);
+        }
+        if (entry.links.length) {
+            const problem = chainProblem(entry.path, { strictLeaf: true });
+            if (problem) throw new Error(`refusing ${dir}: ${problem}`);
+        }
         const manifest = GLib.build_filenamev([dir, 'metadata.json']);
         for (const p of [dir, manifest, jsPath]) {
             const canon = GLib.canonicalize_filename(p, null);
