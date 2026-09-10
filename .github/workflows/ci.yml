@@ -1,0 +1,142 @@
+# Runs on every pull request and every push to main.
+#
+# Runner: GitHub's hosted Ubuntu by default. Blacksmith only serves organisation
+# accounts, so this repository cannot use it while it lives under a personal account.
+# The label is read from a repository variable so that switching is one setting, not
+# a workflow edit: set CI_RUNNER to e.g. "blacksmith-4vcpu-ubuntu-2404" once the
+# repository moves into an organisation and Blacksmith is installed there.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# A new push to the same branch supersedes the run in flight.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Pinned rather than "stable": each clippy release adds lints, and a toolchain bump
+  # should be a deliberate commit that also fixes what the new lints find, not a
+  # surprise on an unrelated pull request. Keep in step with rust-version in the
+  # two Cargo.toml files when raising it.
+  RUST_TOOLCHAIN: "1.96.0"
+
+jobs:
+  core:
+    name: the-core · test + clippy
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: System libraries the compositor links
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libwayland-dev libxkbcommon-dev libpixman-1-dev \
+            libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: m0/the-core
+
+      - name: Tests
+        working-directory: m0/the-core
+        run: cargo test --locked
+
+      - name: Clippy
+        working-directory: m0/the-core
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+  resolver:
+    name: the-resolver · test + clippy
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: m0/the-resolver
+
+      - name: Tests
+        working-directory: m0/the-resolver
+        run: cargo test --locked
+
+      - name: Clippy
+        working-directory: m0/the-resolver
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+  components:
+    name: GJS components · headless tests
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: GJS and the GObject introspection data the tests import
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gjs gir1.2-glib-2.0 gir1.2-gtk-4.0 dbus
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Pure logic under node
+        run: |
+          node m0/the-bar/tests/homes.test.js
+          node m0/the-bar/tests/items.test.js
+          node m0/the-bar/tests/surface.test.js
+
+      # Every GJS test runs on a private bus. notify.test.gjs claims the
+      # org.freedesktop.Notifications name, which on a real session bus would hijack
+      # the user's daemon; the others do not need a bus, and one rule is easier to
+      # keep than two.
+      - name: GJS modules on a private bus
+        run: |
+          dbus-run-session -- gjs -m m0/the-bar/tests/config.test.gjs
+          dbus-run-session -- gjs -m m0/the-bar/tests/notify.test.gjs
+          dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
+          dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
+
+  deny:
+    name: cargo-deny · ${{ matrix.crate }}
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [the-core, the-resolver]
+    steps:
+      - uses: actions/checkout@v5
+
+      # Advisories, licences, duplicate/wildcard bans and registry sources, against
+      # the allow list in deny.toml at the repository root.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          rust-version: ${{ env.RUST_TOOLCHAIN }}
+          manifest-path: m0/${{ matrix.crate }}/Cargo.toml
+          arguments: --config deny.toml
+          command: check

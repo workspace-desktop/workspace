@@ -1,0 +1,271 @@
+#!/usr/bin/env node
+// Security and maliciousness review of a pull request by one AI model, posted as a
+// single sticky comment (updated in place on every push, one comment per reviewer).
+//
+// Two ways to reach a model:
+//   MODE=api    any OpenAI-compatible chat completions endpoint (Moonshot, Z.ai,
+//               OpenAI, ...). Needs API_BASE, API_KEY, MODEL.
+//   MODE=codex  the Codex CLI with a ChatGPT sign-in, so a subscription can be used
+//               instead of API billing. Needs CODEX_HOME holding auth.json, MODEL.
+//
+// Common inputs (environment):
+//   REVIEWER        short name used in the comment marker, e.g. "kimi"
+//   LABEL           human name shown in the comment header, e.g. "Kimi K3"
+//   GITHUB_REPOSITORY, PR_NUMBER, GITHUB_TOKEN   which PR, and how to talk to GitHub
+//   API_EXTRA_BODY  optional JSON merged into the request body (reasoning knobs)
+//   MAX_DIFF_CHARS  cap on the diff sent to the model (default 400000)
+//   DRY_RUN=1       print the comment instead of posting it
+//
+// Exit status: 0 when a review was posted (any verdict), 1 when the reviewer could
+// not run. Failure is also written into the sticky comment, so a missing review is
+// never mistaken for a clean one.
+
+import { readFile, writeFile, mkdtemp } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const env = process.env;
+const REVIEWER = need('REVIEWER');
+const LABEL = env.LABEL || REVIEWER;
+const MODE = env.MODE || 'api';
+const MODEL = need('MODEL');
+const REPO = need('GITHUB_REPOSITORY');
+const PR = Number(need('PR_NUMBER'));
+const TOKEN = need('GITHUB_TOKEN');
+const MAX_DIFF_CHARS = Number(env.MAX_DIFF_CHARS || 400_000);
+const DRY_RUN = env.DRY_RUN === '1';
+const MARKER = `<!-- ai-security-review:${REVIEWER} -->`;
+const HERE = dirname(fileURLToPath(import.meta.url));
+
+function need(name) {
+    const v = env[name];
+    if (!v) { console.error(`ai-review: ${name} is not set`); process.exit(1); }
+    return v;
+}
+
+// --- GitHub ------------------------------------------------------------------------
+
+async function gh(path, init = {}, accept = 'application/vnd.github+json') {
+    const res = await fetch(`https://api.github.com${path}`, {
+        ...init,
+        headers: {
+            Authorization: `Bearer ${TOKEN}`,
+            Accept: accept,
+            'X-GitHub-Api-Version': '2022-11-28',
+            'User-Agent': 'workspace-ai-review',
+            ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+            ...(init.headers || {}),
+        },
+    });
+    if (!res.ok) throw new Error(`GitHub ${init.method || 'GET'} ${path}: ${res.status} ${await res.text()}`);
+    return accept.includes('json') ? res.json() : res.text();
+}
+
+async function pullRequest() {
+    const pr = await gh(`/repos/${REPO}/pulls/${PR}`);
+    const diff = await gh(`/repos/${REPO}/pulls/${PR}`, {}, 'application/vnd.github.diff');
+    return { pr, diff };
+}
+
+async function upsertComment(body) {
+    if (DRY_RUN) { console.log(body); return; }
+    const mine = [];
+    for (let page = 1; page <= 20; page++) {
+        const batch = await gh(`/repos/${REPO}/issues/${PR}/comments?per_page=100&page=${page}`);
+        mine.push(...batch.filter((c) => typeof c.body === 'string' && c.body.includes(MARKER)));
+        if (batch.length < 100) break;
+    }
+    if (mine.length) {
+        await gh(`/repos/${REPO}/issues/comments/${mine[0].id}`, { method: 'PATCH', body: JSON.stringify({ body }) });
+    } else {
+        await gh(`/repos/${REPO}/issues/${PR}/comments`, { method: 'POST', body: JSON.stringify({ body }) });
+    }
+}
+
+// --- The diff, trimmed to what a security read needs ---------------------------------
+
+// Lock files are huge and mostly noise, but the one thing in them that matters (which
+// packages appeared or vanished) is exactly what a supply-chain read wants. So they
+// are dropped from the diff and summarised separately. Binary files carry no text.
+const LOCK_FILES = /(^|\/)(Cargo\.lock|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|flake\.lock)$/;
+const BINARY_EXT = /\.(png|jpe?g|gif|webp|ico|svgz|woff2?|ttf|otf|zst|gz|zip|rgba|bin)$/i;
+
+function splitPerFile(diff) {
+    const parts = diff.split(/^(?=diff --git )/m).filter(Boolean);
+    return parts.map((text) => {
+        const m = /^diff --git a\/(.+?) b\/(.+)$/m.exec(text);
+        return { path: m ? m[2] : '?', text };
+    });
+}
+
+function lockSummary(text) {
+    // Cargo.lock: [[package]] blocks; name then version on consecutive lines.
+    const lines = text.split('\n');
+    const changes = [];
+    for (let i = 0; i < lines.length; i++) {
+        const m = /^([+-])name = "(.+)"$/.exec(lines[i]);
+        if (!m) continue;
+        const v = /^[+-]version = "(.+)"$/.exec(lines[i + 1] || '');
+        changes.push(`${m[1] === '+' ? 'added' : 'removed'} ${m[2]}${v ? ' ' + v[1] : ''}`);
+    }
+    return changes;
+}
+
+function prepareDiff(rawDiff) {
+    const files = splitPerFile(rawDiff);
+    const kept = [];
+    const notes = [];
+    for (const f of files) {
+        if (LOCK_FILES.test(f.path)) {
+            const s = lockSummary(f.text);
+            notes.push(`${f.path}: ${s.length ? s.join('; ') : 'versions changed, no packages added or removed'}`);
+        } else if (BINARY_EXT.test(f.path) || /^Binary files/m.test(f.text)) {
+            notes.push(`${f.path}: binary, not shown`);
+        } else {
+            kept.push(f);
+        }
+    }
+    let body = kept.map((f) => f.text).join('');
+    let truncated = false;
+    if (body.length > MAX_DIFF_CHARS) {
+        // Cut at a file boundary so the model never sees half a hunk.
+        let acc = '';
+        for (const f of kept) {
+            if (acc.length + f.text.length > MAX_DIFF_CHARS) { truncated = true; break; }
+            acc += f.text;
+        }
+        body = acc;
+    }
+    const shown = truncated ? splitPerFile(body).map((f) => f.path) : kept.map((f) => f.path);
+    const omitted = kept.map((f) => f.path).filter((p) => !shown.includes(p));
+    return { body, notes, truncated, omitted, fileCount: files.length };
+}
+
+// --- Prompt --------------------------------------------------------------------------
+
+async function buildPrompt({ pr, diff }) {
+    const rules = await readFile(join(HERE, 'ai-review-prompt.md'), 'utf8');
+    const d = prepareDiff(diff);
+    const head = [
+        `# Pull request #${PR}: ${pr.title}`,
+        `Author: ${pr.user?.login}  Base: ${pr.base?.ref}  Head: ${pr.head?.sha}`,
+        `Files changed: ${d.fileCount}`,
+        '',
+        '## Description',
+        pr.body?.trim() || '(none)',
+        '',
+    ];
+    if (d.notes.length) head.push('## Files summarised instead of shown', ...d.notes.map((n) => `- ${n}`), '');
+    if (d.truncated) {
+        head.push(
+            `## Truncated`,
+            `The diff exceeded ${MAX_DIFF_CHARS} characters. These files were NOT shown; say so in your verdict:`,
+            ...d.omitted.map((p) => `- ${p}`),
+            '',
+        );
+    }
+    head.push('## Diff', '```diff', d.body, '```');
+    return { text: `${rules}\n\n---\n\n${head.join('\n')}`, meta: d };
+}
+
+// --- Model calls ---------------------------------------------------------------------
+
+async function viaApi(prompt) {
+    const base = need('API_BASE').replace(/\/+$/, '');
+    const key = need('API_KEY');
+    const extra = env.API_EXTRA_BODY ? JSON.parse(env.API_EXTRA_BODY) : {};
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), Number(env.API_TIMEOUT_MS || 25 * 60_000));
+    try {
+        const res = await fetch(`${base}/chat/completions`, {
+            method: 'POST',
+            signal: ctrl.signal,
+            headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                model: MODEL,
+                messages: [{ role: 'user', content: prompt }],
+                temperature: 0,
+                ...extra,
+            }),
+        });
+        if (!res.ok) throw new Error(`${base}: ${res.status} ${(await res.text()).slice(0, 500)}`);
+        const json = await res.json();
+        const text = json.choices?.[0]?.message?.content;
+        if (typeof text !== 'string' || !text.trim()) throw new Error(`empty completion: ${JSON.stringify(json).slice(0, 300)}`);
+        return { text, usage: json.usage };
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function viaCodex(prompt) {
+    const codexHome = need('CODEX_HOME');
+    const dir = await mkdtemp(join(tmpdir(), 'ai-review-'));
+    const out = join(dir, 'review.md');
+    const args = [
+        'exec',
+        '--model', MODEL,
+        '--sandbox', 'read-only',
+        '--cd', env.REPO_DIR || process.cwd(),
+        '--skip-git-repo-check',
+        '--ephemeral',
+        '--ignore-user-config',
+        '--color', 'never',
+        '--output-last-message', out,
+    ];
+    for (const kv of (env.CODEX_CONFIG || '').split('\n').map((s) => s.trim()).filter(Boolean)) args.push('-c', kv);
+    args.push('-');
+    const code = await new Promise((resolve, reject) => {
+        const child = spawn('codex', args, {
+            env: { ...env, CODEX_HOME: codexHome },
+            stdio: ['pipe', 'inherit', 'inherit'],
+        });
+        child.on('error', reject);
+        child.on('close', resolve);
+        child.stdin.end(prompt);
+    });
+    if (code !== 0) throw new Error(`codex exec exited ${code}`);
+    const text = await readFile(out, 'utf8').catch(() => '');
+    if (!text.trim()) throw new Error('codex produced no final message');
+    return { text, usage: null };
+}
+
+// --- Main ----------------------------------------------------------------------------
+
+function verdictOf(text) {
+    const m = /^##\s*Verdict:\s*(CLEAN|CONCERNS|BLOCK)/im.exec(text);
+    return m ? m[1].toUpperCase() : 'UNPARSED';
+}
+
+function render({ pr, review, meta, error }) {
+    const lines = [MARKER, `### Security review · ${LABEL} (\`${MODEL}\`)`, ''];
+    lines.push(`Head \`${pr.head?.sha?.slice(0, 10)}\` · ${meta.fileCount} files · ${new Date().toISOString().replace(/\.\d+Z$/, 'Z')}`);
+    if (meta.truncated) lines.push('', `> Diff truncated at ${MAX_DIFF_CHARS} characters; ${meta.omitted.length} file(s) were not reviewed (listed in the model's input).`);
+    lines.push('');
+    if (error) {
+        lines.push(`**Reviewer did not run.** ${error}`, '', '_Re-run the workflow, or review by hand. Absence of a review is not a clean review._');
+    } else {
+        lines.push(review.text.trim());
+        if (review.usage) lines.push('', `<sub>tokens: ${review.usage.prompt_tokens ?? '?'} in / ${review.usage.completion_tokens ?? '?'} out</sub>`);
+    }
+    return lines.join('\n');
+}
+
+const ctx = await pullRequest().catch((e) => { console.error(`ai-review: ${e.message}`); process.exit(1); });
+const { text: prompt, meta } = await buildPrompt(ctx);
+console.error(`ai-review: ${LABEL} via ${MODE}, ${prompt.length} chars of prompt, ${meta.fileCount} files${meta.truncated ? ' (truncated)' : ''}`);
+if (env.PROMPT_OUT) await writeFile(env.PROMPT_OUT, prompt);
+
+let review = null;
+let error = null;
+try {
+    review = MODE === 'codex' ? await viaCodex(prompt) : await viaApi(prompt);
+} catch (e) {
+    error = e.message;
+    console.error(`ai-review: ${error}`);
+}
+await upsertComment(render({ pr: ctx.pr, review, meta, error }));
+if (error) process.exit(1);
+console.error(`ai-review: posted, verdict ${verdictOf(review.text)}`);

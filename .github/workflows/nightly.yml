@@ -1,0 +1,136 @@
+# Builds a nightly tarball of the shell once a day and publishes it as the rolling
+# "nightly" pre-release. The tarball is the source tree plus release binaries, so
+# it installs with the normal installer minus the build step:
+#
+#   tar --zstd -xf workspace-nightly-*.tar.zst
+#   cd workspace-nightly-*/
+#   bash m0/session/install-systemd-session.sh --no-build
+#
+# The compositor is linked against the runner's Ubuntu 24.04 libraries, so the
+# binaries want glibc 2.39 or newer. Older distributions build from source instead.
+name: Nightly build
+
+on:
+  schedule:
+    # 03:30 UTC. GitHub disables scheduled workflows in repositories with no
+    # activity for 60 days; a push re-enables them.
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if main has not changed since the last nightly
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_TOOLCHAIN: "1.96.0"
+
+jobs:
+  build:
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      # A nightly that is byte-for-byte the previous one is noise in the release
+      # list. Skip unless main moved (or someone asked for it explicitly).
+      - name: Is there anything new since the last nightly?
+        id: changed
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -eu
+          last="$(git rev-parse -q --verify 'refs/tags/nightly^{commit}' 2>/dev/null || true)"
+          head="$(git rev-parse HEAD)"
+          if [ "$FORCE" != "true" ] && [ "$last" = "$head" ]; then
+            echo "nightly tag already points at $head; nothing to do"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=nightly-$(date -u +%Y%m%d)-$(git rev-parse --short=10 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: System libraries the compositor links
+        if: steps.changed.outputs.build == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config zstd \
+            libwayland-dev libxkbcommon-dev libpixman-1-dev \
+            libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev
+
+      - uses: dtolnay/rust-toolchain@master
+        if: steps.changed.outputs.build == 'true'
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.changed.outputs.build == 'true'
+        with:
+          workspaces: |
+            m0/the-core
+            m0/the-resolver
+          # Release artefacts, separate from the CI (debug) cache.
+          key: nightly-release
+
+      - name: Build the-core (release)
+        if: steps.changed.outputs.build == 'true'
+        working-directory: m0/the-core
+        run: cargo build --release --locked
+
+      - name: Build the-resolver (release)
+        if: steps.changed.outputs.build == 'true'
+        working-directory: m0/the-resolver
+        run: cargo build --release --locked
+
+      - name: Assemble the tarball
+        if: steps.changed.outputs.build == 'true'
+        env:
+          VERSION: ${{ steps.changed.outputs.version }}
+        run: bash .github/scripts/package-nightly.sh "$VERSION" dist
+
+      - uses: actions/upload-artifact@v4
+        if: steps.changed.outputs.build == 'true'
+        with:
+          name: ${{ steps.changed.outputs.version }}
+          path: dist/*
+          retention-days: 14
+          if-no-files-found: error
+
+      # One rolling pre-release: the tag and the release are recreated so the
+      # "nightly" URL always names the newest build and old tarballs do not pile up.
+      - name: Publish as the rolling nightly pre-release
+        if: steps.changed.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.changed.outputs.version }}
+        run: |
+          set -eu
+          gh release delete nightly --cleanup-tag --yes 2>/dev/null || true
+          {
+            echo "Automated build of \`main\` at $(git rev-parse HEAD), $(date -u '+%Y-%m-%d %H:%M UTC')."
+            echo
+            echo "Install with \`bash m0/session/install-systemd-session.sh --no-build\` from the unpacked tree."
+            echo "Binaries are linked against Ubuntu 24.04 (glibc 2.39). See \`m0/RUNNING-AS-A-SESSION.md\`."
+            echo
+            echo "Last commits:"
+            git log --no-merges -8 --format='- %h %s'
+          } > notes.md
+          gh release create nightly \
+            --prerelease \
+            --target "$(git rev-parse HEAD)" \
+            --title "Nightly $VERSION" \
+            --notes-file notes.md \
+            dist/*

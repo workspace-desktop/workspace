@@ -1,0 +1,112 @@
+# Three AI reviewers read every pull request for security problems and malicious
+# intent only. They post one sticky comment each, updated on every push. They run
+# next to, not instead of, the general review bots and a human read.
+#
+#   GPT-6 Astra   OpenAI, through the Codex CLI signed in with a ChatGPT
+#                 subscription (secret CODEX_AUTH_JSON = the auth.json that
+#                 `codex login` writes), or through the API (secret OPENAI_API_KEY)
+#                 when no auth.json is set.
+#   Kimi K3       Moonshot API (secret MOONSHOT_API_KEY).
+#   GLM-5.3-Flash Z.ai API (secret ZAI_API_KEY).
+#
+# A reviewer whose secret is missing is skipped with a notice, so the workflow is
+# green on forks, where secrets are never available. The event is pull_request,
+# never pull_request_target: the reviewed code is untrusted and must not run with
+# access to secrets. The script only reads the diff over the GitHub API and sends
+# it to the model; nothing from the pull request is executed.
+name: AI security review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: ai-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: ${{ matrix.label }}
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - reviewer: astra
+            label: GPT-6 Astra
+            model: gpt-6-astra
+            api_base: https://api.openai.com/v1
+            # reasoning_effort is the chat-completions spelling; Codex gets the
+            # same setting through CODEX_CONFIG below.
+            extra: '{"reasoning_effort":"high"}'
+          - reviewer: kimi
+            label: Kimi K3
+            model: kimi-k3
+            api_base: https://api.moonshot.ai/v1
+            extra: '{"reasoning_effort":"high"}'
+          - reviewer: glm
+            label: GLM-5.3-Flash
+            model: glm-5.3-flash
+            api_base: https://api.z.ai/api/paas/v4
+            extra: '{"thinking":{"type":"enabled"}}'
+    steps:
+      # Secrets cannot be read in a job-level `if`, so the decision is made here and
+      # every later step keys off it.
+      - name: Which credential is available?
+        id: creds
+        env:
+          CODEX_AUTH_JSON: ${{ matrix.reviewer == 'astra' && secrets.CODEX_AUTH_JSON || '' }}
+          OPENAI_API_KEY: ${{ matrix.reviewer == 'astra' && secrets.OPENAI_API_KEY || '' }}
+          MOONSHOT_API_KEY: ${{ matrix.reviewer == 'kimi' && secrets.MOONSHOT_API_KEY || '' }}
+          ZAI_API_KEY: ${{ matrix.reviewer == 'glm' && secrets.ZAI_API_KEY || '' }}
+        run: |
+          mode=skip
+          if [ -n "$CODEX_AUTH_JSON" ]; then mode=codex
+          elif [ -n "$OPENAI_API_KEY$MOONSHOT_API_KEY$ZAI_API_KEY" ]; then mode=api
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          if [ "$mode" = skip ]; then
+            echo "::notice title=${{ matrix.label }} skipped::No credential for this reviewer is configured (expected on pull requests from forks)."
+          fi
+
+      - uses: actions/checkout@v5
+        if: steps.creds.outputs.mode != 'skip'
+
+      - uses: actions/setup-node@v4
+        if: steps.creds.outputs.mode != 'skip'
+        with:
+          node-version: 22
+
+      - name: Codex CLI with the ChatGPT sign-in
+        if: steps.creds.outputs.mode == 'codex'
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          npm install -g @openai/codex
+          mkdir -p "$RUNNER_TEMP/codex-home"
+          printf '%s' "$CODEX_AUTH_JSON" > "$RUNNER_TEMP/codex-home/auth.json"
+          chmod 600 "$RUNNER_TEMP/codex-home/auth.json"
+          echo "CODEX_HOME=$RUNNER_TEMP/codex-home" >> "$GITHUB_ENV"
+
+      - name: Review
+        if: steps.creds.outputs.mode != 'skip'
+        env:
+          MODE: ${{ steps.creds.outputs.mode }}
+          REVIEWER: ${{ matrix.reviewer }}
+          LABEL: ${{ matrix.label }}
+          MODEL: ${{ matrix.model }}
+          API_BASE: ${{ matrix.api_base }}
+          API_EXTRA_BODY: ${{ matrix.extra }}
+          API_KEY: ${{ matrix.reviewer == 'astra' && secrets.OPENAI_API_KEY || matrix.reviewer == 'kimi' && secrets.MOONSHOT_API_KEY || secrets.ZAI_API_KEY }}
+          CODEX_CONFIG: |
+            model_reasoning_effort="high"
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_TOKEN: ${{ github.token }}
+          MAX_DIFF_CHARS: ${{ vars.AI_REVIEW_MAX_DIFF_CHARS || '400000' }}
+        run: node .github/scripts/ai-review.mjs
