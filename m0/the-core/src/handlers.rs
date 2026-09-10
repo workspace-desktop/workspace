@@ -136,7 +136,7 @@ impl CompositorHandler for TheCore {
                 // The drop's reconcile exemption ends once the client has shed the
                 // pre-drop size: from here its centre is the truth again.
                 if let Some((id, size)) = self.reconcile_exempt {
-                    if crate::layout::window_state(&window).is_some_and(|s| s.id == id)
+                    if crate::layout::window_state(window).is_some_and(|s| s.id == id)
                         && window.geometry().size != size
                     {
                         self.reconcile_exempt = None;
