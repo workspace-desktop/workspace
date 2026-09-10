@@ -130,6 +130,27 @@ jobs:
           dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
           dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
 
+  install-package:
+    name: Installer and nightly packaging fixtures
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master, 2026-09
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Fixture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3 git zstd
+
+      - name: Isolated installer and packaging tests
+        run: python3 m0/session/tests/install-update.test.py
+
   deny:
     name: cargo-deny · ${{ matrix.crate }}
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
