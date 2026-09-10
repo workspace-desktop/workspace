@@ -125,5 +125,11 @@ mkdir -p "$T/loose/shared/sub" "$T/loose/shared/checkout"
 ln -s "$T/loose/shared/sub" "$T/tidy/pivot"
 check "dot-dot after a link is applied to the link's target" 0 \
     "$(THESHELL_EXTENSION_ROOTS="$T/tidy/pivot/../checkout" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if "checkout" in json.dumps(r)))')"
+# A file in the current directory named like a uuid must not hijack a registry install.
+mkdir -p "$T/cwd"; printf 'not a zip' > "$T/cwd/from-registry@theshell"
+gjs -m "$CLI" remove from-registry@theshell >/dev/null 2>&1 || true
+( cd "$T/cwd" && gjs -m "$CLI" install from-registry@theshell >/dev/null )
+check "a bare uuid installs from the registry, not from a same-named local file" 3 \
+    "$(gjs -m "$CLI" info from-registry@theshell --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["installed"]["version"])')"
 [ "$fail" = 0 ] && echo "cli.test.sh: all passed"
 exit $fail

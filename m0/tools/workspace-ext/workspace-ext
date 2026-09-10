@@ -287,12 +287,19 @@ async function main() {
         }
         case 'install': {
             const what = args[1] || fail('install needs a uuid or a .zip path', 2);
+            // A local archive is named by its PATH: something with a slash in it,
+            // or a .zip. A bare word is a uuid and goes to the registries only,
+            // never to a file of that name that happens to sit in the current
+            // directory, which is whoever's checkout this runs in (review).
+            const isPath = what.includes('/') || what.toLowerCase().endsWith('.zip');
             let manifest;
-            if (GLib.file_test(what, GLib.FileTest.IS_REGULAR)) {
+            if (isPath) {
+                if (!GLib.file_test(what, GLib.FileTest.IS_REGULAR)) fail(`${what} is not a file`);
                 manifest = await installZip(what);
             } else {
+                assertSafeUuid(what);
                 const entry = (await fetchIndex()).find((e) => e.uuid === what);
-                if (!entry) fail(`${what} is not a file and no registry offers it`);
+                if (!entry) fail(`no registry offers ${what} (a local archive is given as a path or a .zip name)`);
                 manifest = await installFromRegistry(entry);
             }
             out({ ok: true, uuid: manifest.uuid }, `installed ${manifest.uuid} — a running bar picks it up live`);
@@ -335,7 +342,7 @@ async function main() {
                 '  list [--json]            what is installed, from every root',
                 '  available [--json]       what the registries offer',
                 '  info <uuid> [--json]     one extension, installed or offered',
-                '  install <uuid|zip>       from a registry by uuid, or a local zip',
+                '  install <uuid|path.zip>  from a registry by uuid, or a local zip given as a path',
                 '  remove <uuid>            uninstall from the user root',
                 '  roots [--json]           the extension roots, in precedence order',
                 '  registries [--json]      the index URLs consulted, in order'].join('\n'));
