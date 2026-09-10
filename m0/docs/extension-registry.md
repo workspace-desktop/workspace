@@ -1,24 +1,14 @@
 # Extension registry index format and marketplace design
 
-The shell's Extensions page can browse and install from a remote registry.
-The registry contract is deliberately dumb, **one JSON index + zip downloads
-over HTTPS**, so it can be served three ways with the same client:
+The Extensions page and `workspace-ext` can browse JSON indexes and install the
+ZIP archives they list. A registry can be served as static files over HTTPS.
+This document describes the client format, not a deployed marketplace service.
 
-1. **Now**: a plain git repo (e.g. `workspace-extensions`) with zips committed
-   and `index.json` at a raw URL. Zero infrastructure, works today.
-2. **Later**: a static site generator that builds `index.json` from submitted
-   extensions (CI validates manifests, computes hashes).
-3. **Eventually**: the real marketplace service (separate project) with the
-   same index endpoint, plus download counting, search, ratings, moderation,
-   and a web UI. The `downloads` field lights up in the client automatically.
-
-The client consults a LIST of indexes, in priority order:
-`$THESHELL_EXTENSION_INDEX` first when set (a dev override), then every URL in
-`extensions.registries` from config.json — how a distribution or a team points
-the shell at THEIR extension set alongside (or instead of) the project's —
-falling back to the project registry. The first registry to offer a uuid wins;
-one unreachable registry hides nothing from the others. The same list drives
-the Settings page and `workspace-ext` (tools/workspace-ext).
+Registries are consulted in priority order. `$THESHELL_EXTENSION_INDEX` comes
+first when set, followed by configured `extensions.registries`. When the setting is absent, the override replaces the default registry; the
+default is used only if neither an override nor a configured list is supplied.
+An explicit empty list disables configured registries but still permits the override. The first registry offering a UUID wins.
+See [CONFIG.md](../CONFIG.md) and `the-settings/pages/extensions.js` (`registryUrls`) for registry resolution.
 
 ## index.json
 
@@ -48,17 +38,6 @@ intact. The client ignores unknown fields (additive evolution). It greys out
 entries whose `api-version` doesn't match the bar's, with a "needs a newer
 shell" note.
 
-## What the marketplace project (separate repo) needs to provide
-
-- `GET /index.json`: exactly the shape above (paginate later via `next` URL).
-- `GET /dl/<uuid>/<version>`: a counting redirect to the zip (this is where
-  download numbers come from; the static tiers just serve files directly).
-- Submission: upload zip → CI validation (manifest parses, uuid matches dir,
-  api-version sane, no symlinks in the archive) → moderation queue → index.
-- Web UI: browse/search, per-extension page (readme, screenshots, downloads).
-- Later: author accounts, signing (index-level signature covers the hashes,
-  so one signature protects every download), report/takedown flow.
-
 ## Security model (client side, implemented)
 
 - HTTPS-only index and downloads (curl, no custom TLS handling). The one
@@ -70,5 +49,4 @@ shell" note.
 - Extraction is staged and re-keyed by the zip's OWN metadata uuid (the index
   can't place files at arbitrary paths).
 - Install remains the same trust decision as today; extensions run in the
-  bar's process. The browser says so, and the marketplace's moderation is a
-  filter, not a sandbox.
+  bar's process. The browser says so, and registry review does not sandbox downloaded code.

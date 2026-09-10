@@ -1,5 +1,5 @@
 # Left out of `git archive`, and so out of the nightly tarball. Design notes and
 # screenshots are for people reading the repository, not for an install tree.
-m0/.notes export-ignore
+docs/archive export-ignore
 m0/docs/screenshots export-ignore
 m0/tools/workspace-monitor/docs export-ignore

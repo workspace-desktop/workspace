@@ -268,10 +268,11 @@ class PackagingTests(unittest.TestCase):
     def test_nightly_archive_without_arch_environment(self):
         with tempfile.TemporaryDirectory(prefix='workspace-package-test-') as directory:
             root = Path(directory)
-            for name in ['README.md', 'LICENSE', 'NOTICE.md', 'CONTRIBUTING.md', 'SECURITY.md', 'm0/README.md']:
+            for name in ['README.md', 'LICENSE', 'NOTICE.md', 'CONTRIBUTING.md', 'SECURITY.md', 'AGENTS.md', 'docs/development.md', 'docs/archive/old.md', 'm0/README.md']:
                 p = root / name
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text('fixture\n')
+            (root / '.gitattributes').write_text('docs/archive export-ignore\n')
             for args in [['git', 'init', '-q'], ['git', 'add', '.'],
                          ['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
                           '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture']]:
@@ -282,6 +283,7 @@ class PackagingTests(unittest.TestCase):
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text('#!/bin/sh\nexit 0\n')
                 p.chmod(0o755)
+            (root / 'private-untracked.log').write_text('must not ship\n')
             for arch in [None, 'not-the-native-architecture']:
                 with self.subTest(arch=arch):
                     env = dict(os.environ)
@@ -296,6 +298,11 @@ class PackagingTests(unittest.TestCase):
                     info = subprocess.check_output(['tar', '--zstd', '-xOf', str(archive),
                                                     'workspace-test-fixture/m0/BUILD-INFO'], text=True)
                     self.assertIn('arch=' + os.uname().machine + '\n', info)
+                    members = subprocess.check_output(['tar', '--zstd', '-tf', str(archive)], text=True).splitlines()
+                    self.assertIn('workspace-test-fixture/docs/development.md', members)
+                    self.assertIn('workspace-test-fixture/AGENTS.md', members)
+                    self.assertNotIn('workspace-test-fixture/docs/archive/old.md', members)
+                    self.assertNotIn('workspace-test-fixture/private-untracked.log', members)
                     subprocess.run(['sha256sum', '-c', archive.name + '.sha256'],
                                    cwd=root / 'dist', check=True, capture_output=True)
                     shutil.rmtree(root / 'dist')

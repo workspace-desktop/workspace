@@ -3,7 +3,7 @@
 A debugging window for the shell itself — the thing btop cannot tell you, because
 to btop every component is just `gjs`.
 
-    tools/workspace-monitor/run-monitor.sh [--page processes|logs|state] [--compact]
+    m0/tools/workspace-monitor/run-monitor.sh [--page processes|logs|state] [--compact]
 
 It is installed with the payload and appears in the app grid as **Workspace Monitor**.
 
@@ -37,9 +37,9 @@ rule, so no compositor changes are involved.
 
 ## Development
 
-- `gjs -m tools/workspace-monitor/tests/procs.test.js` — headless tests for
+- `dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js` — headless tests for
   discovery, classification and `/proc` parsing (fixtures captured live).
-- `run-monitor.sh --page logs --screenshot out.png` renders the window to a PNG
-  after 3.5 s and quits (the screenshots in `docs/` come from this).
+- `bash m0/tools/workspace-monitor/run-monitor.sh --page logs --screenshot out.png` renders the window to a PNG
+  after 3.5 s and quits (review generated images for personal data before sharing).
 - Sampling is 1 Hz; PSS (`smaps_rollup`) is read every other tick because it costs
   a few milliseconds per process.

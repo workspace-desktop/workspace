@@ -1,56 +1,29 @@
-# `the-resolver` — DNS with a choice of policy
+# DNS resolver
 
-A stub DNS resolver that listens on loopback, forwards to the upstreams you
-configure, and lets you say **how** they should be used. Upstreams may be plain
-UDP/TCP, DNS-over-TLS or DNS-over-HTTPS.
+`the-resolver` forwards DNS queries from loopback to configured upstreams over
+UDP, TCP, DNS-over-TLS, or DNS-over-HTTPS. It uses hickory-dns for transport.
+The service stays off until you enable it in **Settings → DNS**.
 
-It is **off by default and opt-in.** A desktop shell taking over the machine's
-name resolution is a real claim to make, so nothing happens until you ask for it
-in Settings, and there is always a visible way to hand it back.
+## Upstream selection
 
-## Why it exists
+| Strategy | Behaviour |
+|---|---|
+| `failover` (default) | Try servers in the listed order, moving on after failure. |
+| `round-robin` | Rotate the first server used for each query. |
+| `adaptive` | Prefer servers based on measured response times. |
+| `race` | Query several servers concurrently and use the first answer. Each queried server receives the name. |
 
-Nothing in the standard Linux stack does what people actually want here, and the
-gaps don't overlap:
-
-| | multiple servers | failover | round-robin | race, fastest wins | DoT | DoH |
-|---|---|---|---|---|---|---|
-| systemd-resolved | ✅ | ✅ sticky | ❌ | ❌ | ✅ | ❌ |
-| glibc + `resolv.conf` | ✅ | ✅ | ✅ `options rotate` | ❌ | ❌ | ❌ |
-| dnsmasq | ✅ | ✅ `strict-order` | ~ | ✅ `all-servers` | ❌ | ❌ |
-| NetworkManager | ✅ | (delegates) | (delegates) | ❌ | ✅ via resolved | ❌ |
-| **the-resolver** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-
-systemd-resolved's own manual is explicit that it "will continuously talk to the
-same server for all queries in a particular lookup scope until some form of
-error is seen, at which point it will switch to the next server" — that is
-failover, and it is the only policy it has. NetworkManager rejects a
-`dns+https://` server outright; its documented schemes are `dns+udp://` and
-`dns+tls://` only. dnsmasq can race its upstreams but speaks no encryption.
-
-The policy is the feature, and the policy is what lives here. The protocol
-itself — wire format, EDNS, TCP framing, TLS, HTTP/2 — is
-[hickory-dns](https://github.com/hickory-dns/hickory-dns)', because a
-hand-rolled DNS implementation on the path of every connection would be a
-liability rather than a feature.
-
-## Strategies
-
-| `strategy` | Behaviour | Good for |
-|---|---|---|
-| `failover` *(default)* | Strictly in the order listed; move on only when one fails. | A backup server that really is a backup. Predictable. |
-| `round-robin` | Rotate through the list, one query each. | Spreading load, and splitting your query history across providers. |
-| `adaptive` | Continuously prefer whichever is answering fastest. | Usually fastest in practice; least predictable. |
-| `race` | Ask several at once, take the first answer. | Lowest latency, immune to one server stalling. Costs you the query being visible to every server asked. |
-
-`race` queries every server by default; `raceCount` bounds it. A race of one
-would just be failover under another name, so it is floored at two.
+For `race`, `raceCount: 0` means all configured servers. Other values set the
+concurrency limit, clamped between two and the server count (or two when only
+one server is configured).
 
 ## Configuration
 
-`/etc/theshell/resolver.json` (override with `$THESHELL_RESOLVER_CONFIG`). It is
-a **system** file because this is a system service: DNS has to keep working when
-nobody is logged in.
+The daemon reads `/etc/theshell/resolver.json`. Set `THESHELL_RESOLVER_CONFIG`
+to use another file for development or a probe. The file must exist before the
+daemon starts. Settings writes it when enabling the service.
+
+Remove the comments from this example before saving: the parser requires JSON.
 
 ```jsonc
 {
@@ -69,121 +42,103 @@ nobody is logged in.
 }
 ```
 
-`address` is always an **IP**, including for DoH. Resolving an upstream's
-hostname would need a resolver, and we are the resolver; a bootstrap path is a
-real feature with its own failure modes, not something to imply by accepting a
-URL. Providers publish their IPs, and Settings ships the well-known ones
-(`config/dns-providers.json`) as one-click presets.
+`address` must be an IP address, including for HTTPS. Hostname bootstrap is not
+implemented. `name` is required for TLS and HTTPS and supplies the certificate
+name. `port` is optional and defaults to the protocol's standard port; `path`
+defaults to `/dns-query` for HTTPS. Settings offers presets from
+[config/dns-providers.json](config/dns-providers.json).
 
-`name` is the certificate name TLS and HTTPS validate against, and is
-**required** for both — an encrypted transport that doesn't check who it is
-talking to buys nothing.
+Invalid configuration exits with code 78 (`EX_CONFIG`) and an explanation.
+Validation rejects non-loopback listeners, upstreams that point back to a
+listener, missing TLS/HTTPS names, an empty upstream list, and unknown keys,
+among other checks in [config.rs](the-resolver/src/config.rs).
 
-### What the config will refuse
+## Installation and commands
 
-Each of these fails startup with exit code 78 (`EX_CONFIG`) and a reason,
-because starting anyway would be worse than not starting:
+From the repository root, `m0/session/install-systemd-session.sh` builds and
+installs the resolver and its control helper under `/usr/lib/workspace/`. It
+also installs the polkit action and system unit. Installation does not enable
+the resolver or change DNS settings. See [the session guide](RUNNING-AS-A-SESSION.md)
+for prerequisites and the full installation procedure.
 
-- **A non-loopback listen address.** That would make this an open resolver on
-  your network — free amplification for whoever finds it. There is no legitimate
-  reason for a desktop's own resolver to answer anyone else.
-- **An upstream that is one of our own listen addresses.** Every query would
-  loop back here forever.
-- **`tls` or `https` without a `name`.**
-- **No upstreams at all** — every lookup would fail.
-- **An unknown key**, so a typo can't look like it applied.
-
-## Running it
+After installation and configuration:
 
 ```sh
-the-resolver                 # run
-the-resolver --check         # validate the config and exit
-the-resolver --probe NAME    # resolve NAME through the configured upstreams,
-                             # WITHOUT binding; prints JSON
+/usr/lib/workspace/the-resolver --check
+/usr/lib/workspace/the-resolver --probe example.com
 ```
 
-`--probe` is the safety interlock for the whole feature. Settings runs it
-**before** pointing the system's DNS here, so a configuration that cannot
-actually resolve is caught while your old resolver is still in charge.
+`--check` validates the file without contacting upstreams. `--probe` queries the
+configured upstreams without binding a listening socket and prints JSON.
+A development build provides the same commands at
+`m0/the-resolver/target/release/the-resolver` with the default Cargo target directory.
 
-`SIGHUP` (`systemctl reload workspace-resolver`) re-reads the config and swaps
-the upstreams and policy **in place** — the listening sockets are never dropped,
-so changing a DNS setting doesn't interrupt name resolution. A config that fails
-to load on reload changes nothing and the running one keeps serving: a
-fat-fingered setting must not be able to take the machine's DNS down.
+Enable the service through Settings so the configuration is probed and the
+connection DNS settings are saved first. Running the daemon directly on port 53
+requires permission to bind that port.
 
-## The service
+After editing an active service's configuration, `sudo systemctl reload
+workspace-resolver` sends `SIGHUP`. When the daemon accepts the configuration,
+it replaces the upstreams and policy while retaining the listening sockets;
+listener changes require a restart. Invalid configuration leaves the running
+configuration in place. The command's exit status only confirms signal delivery.
+Check `journalctl -u workspace-resolver -n 20` for `the-resolver: reloaded` or
+`the-resolver: reload refused`.
 
-`systemd/workspace-resolver.service` runs it as a system unit. The only thing it
-needs privilege for is binding port 53, so it gets `CAP_NET_BIND_SERVICE` and
-nothing else, under `DynamicUser=yes` — no account is created. Everything else
-is sandboxed off: read-only filesystem, no home, `AF_INET`/`AF_INET6` only, a
-`@system-service` syscall filter, and no writable-executable memory.
+## Service permissions
 
-The default listen address is `127.0.0.60`, chosen to stay clear of
-systemd-resolved's `127.0.0.53` and `127.0.0.54` so both can coexist while you
-switch over.
+The [system unit](the-resolver/systemd/workspace-resolver.service) uses a
+transient identity through `DynamicUser=yes` and grants `CAP_NET_BIND_SERVICE`
+for port 53. Restrictions include a read-only filesystem, inaccessible home
+directories, `AF_INET`/`AF_INET6` sockets, a system-service syscall filter, and
+no writable-executable memory. The unit file lists the complete settings.
 
-## How it gets used
+The default listener is `127.0.0.60:53`, separate from systemd-resolved's
+usual `127.0.0.53` and `127.0.0.54` listeners.
 
-**Settings → DNS.** The page always shows what is resolving names right now,
-whether or not this resolver is involved, and offers the server list, the
-provider presets, the strategy, and one switch to hand DNS over.
+Privileged changes go through `/usr/lib/workspace/the-resolver-ctl` under
+`pkexec`, using the polkit action `org.theshell.resolver.manage`. The helper
+accepts no caller-supplied file paths, validates configuration before writing,
+and installs it by atomic rename. It refuses privileged operation from a
+user's build directory. A checkout can still run unprivileged probes and
+status checks.
 
-Writing `/etc/theshell/resolver.json` and starting the unit both need root, so
-they go through `the-resolver-ctl` under `pkexec`, gated by the polkit action
-`org.theshell.resolver.manage` — the prompt lands on the shell's own
-un-spoofable modal. The helper takes no paths from its caller, validates with
-exactly the rules the daemon enforces before writing anything, and installs the
-file with an atomic rename.
+## Switching DNS
 
-**Installing.** `m0/session/install-systemd-session.sh` builds the resolver and
-installs both binaries under `/usr/lib/workspace/`, the polkit action under
-`/usr/share/polkit-1/actions/`, and the unit under `/etc/systemd/system/` —
-root-owned, and nothing is enabled until the switch is flipped. The settings
-page only ever elevates `/usr/lib/workspace/the-resolver-ctl`, and the helper
-itself refuses to do root work from anywhere else: pkexec elevates whatever
-path it is given, and a copy in a user's build tree is a copy that user could
-replace before typing the password. A checkout build still serves the
-unprivileged half (the probe, `status`), so the page works in a dev tree; the
-switch stays off until the system copy exists.
+Settings shows the current DNS configuration and controls NetworkManager
+connection profiles. Enabling the resolver follows this sequence:
 
-Switching over is the dangerous moment: point the machine at a resolver that
-cannot answer and you lose name resolution, including whatever you would use to
-fix it. So the order is fixed:
+1. Probe the proposed upstreams. If they cannot resolve the test name, stop
+   before changing the system configuration.
+2. Write the resolver configuration and start the service.
+3. Record the active connections' DNS properties in
+   `$XDG_STATE_HOME/theshell/dns-previous.json` (normally
+   `~/.local/state/theshell/dns-previous.json`). Set their IPv4 DNS server to
+   the resolver address, clear IPv6 DNS servers, and disable automatic DNS
+   for both families. Reactivate the changed connections.
+4. Check system name resolution with `getent hosts example.com`. On failure,
+   attempt to restore the saved DNS properties before stopping the service.
 
-1. **Probe** the proposed upstreams (`--probe`, no binding) while the *current*
-   resolver is still in charge. If they can't resolve, nothing is changed.
-2. Write the config, start the unit.
-3. Point NetworkManager's per-connection DNS at the listen address, **IPv4 and
-   IPv6 both**. A connection that gets nameservers over DHCPv6 or a router
-   advertisement would otherwise keep resolving through them, so repointing IPv4
-   alone leaves every AAAA-capable lookup escaping the resolver — silently, while
-   the page reports everything is encrypted. IPv6 is given no servers at all
-   rather than a second address to listen on, so there is nothing to leak to.
-   NM is the persistent store; `resolvectl` writes are runtime-only.
+The system lookup checks whether name resolution works; it does not prove
+that every query uses this resolver. Settings reports profiles it could not
+redirect. Applications with their own DNS transport can bypass these settings.
 
-   The connection's **previous** DNS settings are recorded first, in
-   `$XDG_STATE_HOME/theshell/dns-previous.json`. They live nowhere else — we are
-   about to overwrite them — so without that record, turning the resolver off
-   would "restore" a hand-configured connection to automatic DNS and lose the
-   user's servers permanently.
-4. **Verify through the real path** (`getent hosts`), not the probe. If that
-   fails, the previous DNS settings are restored and the unit stopped, before
-   the user is told.
+Disabling restores saved properties before stopping the service. A connection
+without a saved record falls back to automatic DNS, with a warning in Settings.
+If restoration fails, Settings leaves the resolver running and retains the
+saved properties so the operation can be retried. Service-control failures are
+also reported. Keep the state file until the connections have been restored.
 
-Turning it off restores each connection's recorded settings exactly, *first*,
-and stops the unit second — so there is never a moment pointing at something
-that isn't running. A connection with no record falls back to automatic DNS,
-and the page says so rather than presenting a guess as a clean restore. That path
-is deliberately as well-tested as turning it on — a DNS feature you can't back
-out of is a trap.
+## Tests
 
-## Testing
+From the repository root:
 
-`cargo test` is hermetic: `tests/forwarding.rs` stands up a real authoritative
-server on loopback and queries through the resolver over both UDP and TCP,
-covering every strategy and proving a reload keeps answering. Nothing in the
-suite touches the internet — a test that needed 1.1.1.1 would be testing
-Cloudflare's uptime, not ours, and would be the first thing to fail in a
-packaging build.
+```sh
+(cd m0/the-resolver && cargo test --locked)
+```
+
+[tests/forwarding.rs](the-resolver/tests/forwarding.rs) starts a local DNS server
+and exercises UDP/TCP forwarding, all four strategies, and reloads. These tests
+use loopback and do not require public upstreams. They do not exercise Settings
+or NetworkManager switching; test that integration manually on a disposable
+system before relying on it.
