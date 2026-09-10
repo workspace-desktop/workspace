@@ -146,17 +146,21 @@ function maybeDropToastWindow() {
 const MAX_ICON_FILE_DIM = 4096;
 const MAX_ICON_FILE_BYTES = 32 * 1024 * 1024;
 const ICON_LOAD_TIMEOUT_MS = 3000;
-// Single-frame formats only. An animated GIF or WebP decodes EVERY frame into
-// memory behind get_pixbuf(), so the dimension cap bounds one frame and not
-// the file (review); a notification icon has no use for animation anyway.
-const ICON_FORMATS = new Set(['png', 'jpeg', 'svg']);
-// Opens whose worker thread has not come back yet. A blocked open(2) cannot be
-// cancelled, so each one a caller manages to provoke (a regular file swapped
-// for a FIFO between the type check and the open) pins a GIO worker for good.
-// Above this many, images are skipped outright: the daemon keeps its threads,
-// the notification shows the generic icon (review).
-const MAX_PENDING_OPENS = 4;
-let pendingOpens = 0;
+// Raster, single-frame formats only. An animated GIF or WebP decodes EVERY
+// frame into memory behind get_pixbuf(), so the dimension cap would bound one
+// frame and not the file; an SVG's outer size says nothing about the rasters
+// it embeds or the work it takes to render, and the render runs synchronously
+// in write_bytes (review). A notification icon has no use for either.
+const ICON_FORMATS = new Set(['png', 'jpeg']);
+// Loads in flight, counted from the first stat to the end of the decode. Above
+// this many, images are skipped outright and the notification keeps its
+// generic icon. This is what bounds a flood of hostile image hints: GIO
+// workers (a blocked open(2) cannot be cancelled, so a FIFO swapped in between
+// the type check and the open pins one for good, and it keeps its slot), file
+// descriptors, decode memory and I/O all stay within four loads' worth
+// (review).
+const MAX_PENDING_LOADS = 4;
+let pendingLoads = 0;
 Gio._promisify(Gio.File.prototype, 'query_info_async', 'query_info_finish');
 Gio._promisify(Gio.File.prototype, 'read_async', 'read_finish');
 Gio._promisify(Gio.FileInputStream.prototype, 'query_info_async', 'query_info_finish');
@@ -166,6 +170,7 @@ Gio._promisify(Gio.InputStream.prototype, 'read_bytes_async', 'read_bytes_finish
 // unable to fire (review). The deadline settles the promise; the worker that
 // is stuck stays stuck, which the pending-opens cap keeps bounded.
 function loadIconFile(path, size) {
+    if (pendingLoads >= MAX_PENDING_LOADS) return Promise.reject(new Error(`${pendingLoads} image loads still in flight; skipping`));
     let timer = 0;
     const timeout = new Promise((_, reject) => {
         timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ICON_LOAD_TIMEOUT_MS, () => {
@@ -179,6 +184,7 @@ function loadIconFile(path, size) {
     });
 }
 async function readIconFile(path, size) {
+    pendingLoads += 1;
     const cancel = new Gio.Cancellable();
     const deadline = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ICON_LOAD_TIMEOUT_MS, () => {
         cancel.cancel();
@@ -191,15 +197,7 @@ async function readIconFile(path, size) {
         // By name first, WITHOUT opening: a FIFO named here would block the open.
         const pre = await file.query_info_async('standard::type', Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_DEFAULT, cancel);
         if (pre.get_file_type() !== Gio.FileType.REGULAR) throw new Error('not a regular file');
-        if (pendingOpens >= MAX_PENDING_OPENS) throw new Error(`${pendingOpens} image opens still pending; skipping`);
-        pendingOpens += 1;
-        try {
-            stream = await file.read_async(GLib.PRIORITY_DEFAULT, cancel);
-        } finally {
-            // Counted down when the OPEN returns, not when the deadline fires: a
-            // thread still sitting in open(2) is still a thread.
-            pendingOpens -= 1;
-        }
+        stream = await file.read_async(GLib.PRIORITY_DEFAULT, cancel);
         // And again on the descriptor the decode reads from: what was opened is
         // what is checked.
         const info = await stream.query_info_async('standard::type,standard::size', GLib.PRIORITY_DEFAULT, cancel);
@@ -237,6 +235,9 @@ async function readIconFile(path, size) {
         if (!pixbuf) throw new Error('nothing decoded');
         return pixbuf;
     } finally {
+        // Released when the whole load is over, decode included, not when the
+        // deadline gave up on it: a load still stuck in a worker still counts.
+        pendingLoads -= 1;
         if (!cancel.is_cancelled()) GLib.source_remove(deadline);
         try { stream?.close(null); } catch (e) { /* closed */ }
     }
