@@ -133,36 +133,39 @@ function maybeDropToastWindow() {
 
 // An image-path hint (or an absolute app_icon) is any caller's file. The
 // decode is bounded before it starts: new_from_file_at_size scales JPEG while
-// decoding, but PNG, WebP, BMP and GIF are decoded at full size first and
-// scaled after — a 16k×16k PNG is a gigabyte of transient for a 32 px icon.
-// Bigger than a 4K screenshot, or bigger than this on disk, is not an icon.
+// decoding, but PNG and the rest are decoded at full size first and scaled
+// after — a 16k×16k PNG is a gigabyte of transient for a 32 px icon. Bigger
+// than a 4K screenshot, or bigger than this on disk, is not an icon.
 //
 // Everything is checked on the ONE descriptor the decode then reads from: a
 // path checked and then reopened by name could be swapped in between for a
 // FIFO, a device node or a huge image (review). The type and size come from
-// the open stream; the dimensions come from the decoder's own header parse,
-// where set_size also asks it to produce the icon size rather than the full
-// image. The open itself happens off the main loop with a deadline: open(2) on
-// a FIFO blocks until a writer shows up, which on the main loop hung the daemon
-// (tested), and GIO cannot cancel a blocked open — so a FIFO is also refused by
-// name first, and the deadline settles the promise while the worker thread
-// waits it out. Swapping a regular file for a FIFO between the name check and
-// the open costs the attacker's own file a thread, not the daemon its loop.
+// the open stream; the dimensions and the format come from the decoder's own
+// header parse, where set_size also asks it to produce the icon size rather
+// than the full image.
 const MAX_ICON_FILE_DIM = 4096;
 const MAX_ICON_FILE_BYTES = 32 * 1024 * 1024;
 const ICON_LOAD_TIMEOUT_MS = 3000;
+// Single-frame formats only. An animated GIF or WebP decodes EVERY frame into
+// memory behind get_pixbuf(), so the dimension cap bounds one frame and not
+// the file (review); a notification icon has no use for animation anyway.
+const ICON_FORMATS = new Set(['png', 'jpeg', 'svg']);
 // Opens whose worker thread has not come back yet. A blocked open(2) cannot be
 // cancelled, so each one a caller manages to provoke (a regular file swapped
-// for a FIFO between the name check and the open) pins a GIO worker for good.
+// for a FIFO between the type check and the open) pins a GIO worker for good.
 // Above this many, images are skipped outright: the daemon keeps its threads,
 // the notification shows the generic icon (review).
 const MAX_PENDING_OPENS = 4;
 let pendingOpens = 0;
+Gio._promisify(Gio.File.prototype, 'query_info_async', 'query_info_finish');
 Gio._promisify(Gio.File.prototype, 'read_async', 'read_finish');
+Gio._promisify(Gio.FileInputStream.prototype, 'query_info_async', 'query_info_finish');
 Gio._promisify(Gio.InputStream.prototype, 'read_bytes_async', 'read_bytes_finish');
+// Nothing here touches the file on the main loop: a stat, an open or a read on
+// a stalled network mount would otherwise hang the daemon with the deadline
+// unable to fire (review). The deadline settles the promise; the worker that
+// is stuck stays stuck, which the pending-opens cap keeps bounded.
 function loadIconFile(path, size) {
-    if (!GLib.file_test(path, GLib.FileTest.IS_REGULAR)) return Promise.reject(new Error('not a regular file'));
-    if (pendingOpens >= MAX_PENDING_OPENS) return Promise.reject(new Error(`${pendingOpens} image opens still pending; skipping`));
     let timer = 0;
     const timeout = new Promise((_, reject) => {
         timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ICON_LOAD_TIMEOUT_MS, () => {
@@ -184,19 +187,32 @@ async function readIconFile(path, size) {
     let stream = null;
     let rejected = null;
     try {
+        const file = Gio.File.new_for_path(path);
+        // By name first, WITHOUT opening: a FIFO named here would block the open.
+        const pre = await file.query_info_async('standard::type', Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_DEFAULT, cancel);
+        if (pre.get_file_type() !== Gio.FileType.REGULAR) throw new Error('not a regular file');
+        if (pendingOpens >= MAX_PENDING_OPENS) throw new Error(`${pendingOpens} image opens still pending; skipping`);
         pendingOpens += 1;
         try {
-            stream = await Gio.File.new_for_path(path).read_async(GLib.PRIORITY_DEFAULT, cancel);
+            stream = await file.read_async(GLib.PRIORITY_DEFAULT, cancel);
         } finally {
             // Counted down when the OPEN returns, not when the deadline fires: a
             // thread still sitting in open(2) is still a thread.
             pendingOpens -= 1;
         }
-        const info = stream.query_info('standard::type,standard::size', cancel);
+        // And again on the descriptor the decode reads from: what was opened is
+        // what is checked.
+        const info = await stream.query_info_async('standard::type,standard::size', GLib.PRIORITY_DEFAULT, cancel);
         if (info.get_file_type() !== Gio.FileType.REGULAR) throw new Error('not a regular file');
         if (info.get_size() > MAX_ICON_FILE_BYTES) throw new Error('larger than an icon should be');
         const loader = new GdkPixbuf.PixbufLoader();
         loader.connect('size-prepared', (l, w, h) => {
+            const format = l.get_format()?.get_name() ?? '?';
+            if (!ICON_FORMATS.has(format)) {
+                rejected = `${format} is not an icon format`;
+                l.set_size(1, 1);
+                return;
+            }
             if (w > MAX_ICON_FILE_DIM || h > MAX_ICON_FILE_DIM) {
                 rejected = `${w}x${h} is larger than an icon should be`;
                 l.set_size(1, 1); // decode as little as the loader allows before we stop
