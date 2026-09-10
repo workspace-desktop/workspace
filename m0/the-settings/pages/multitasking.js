@@ -145,6 +145,81 @@ function build(ctx) {
             (v) => patchLayout({ gap: v }), { min: 0, max: 64, step: 1 }),
     ]));
 
+    // Which layout the OTHER screens run: one setting for all of them (`secondary`),
+    // and, behind "Choose per screen", one per connector. The main screen always
+    // runs the workspace's own mode. Stored in `layout.outputs`.
+    const outputModes = () => {
+        const c = readConfig();
+        const l = (c !== 'corrupt' && c.layout) || {};
+        return l.outputs && typeof l.outputs === 'object' && !Array.isArray(l.outputs) ? { ...l.outputs } : {};
+    };
+    const patchOutputs = (patch) => {
+        const next = outputModes();
+        for (const [k, v] of Object.entries(patch)) {
+            if (v === undefined) delete next[k];
+            else next[k] = v;
+        }
+        patchLayout({ outputs: next });
+    };
+    const modeIndex = (mode) => (typeof mode === 'string' && LAYOUTS.includes(mode) ? LAYOUTS.indexOf(mode) + 1 : 0);
+    const otherScreensRow = comboRow(
+        'Other screens',
+        'The layout every screen beside the main one runs, on every workspace',
+        ['Same as the main screen', ...LAYOUT_LABELS],
+        modeIndex(outputModes().secondary),
+        (i) => patchOutputs({ secondary: i === 0 ? undefined : LAYOUTS[i - 1] }),
+    );
+    // Per-screen overrides: the connected screens come from Outputs1.GetState.
+    const perScreen = new Gtk.Expander({ label: 'Choose per screen' });
+    perScreen.add_css_class('settings-row');
+    const perScreenBox = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 4, margin_top: 6 });
+    perScreenBox.append(dim('Reading the screen list…'));
+    perScreen.set_child(perScreenBox);
+    const fillPerScreen = (outputs) => {
+        let child = perScreenBox.get_first_child();
+        while (child) {
+            const next = child.get_next_sibling();
+            perScreenBox.remove(child);
+            child = next;
+        }
+        const others = outputs.filter((o) => o && typeof o.name === 'string' && !o.primary && o.enabled !== false);
+        if (!others.length) {
+            perScreenBox.append(dim('Only the main screen is connected.'));
+            return;
+        }
+        for (const o of others) {
+            const name = o.name;
+            perScreenBox.append(comboRow(
+                name,
+                'Overrides "Other screens" for this screen',
+                ['Follow "Other screens"', ...LAYOUT_LABELS],
+                modeIndex(outputModes()[name]),
+                (i) => patchOutputs({ [name]: i === 0 ? undefined : LAYOUTS[i - 1] }),
+            ));
+        }
+    };
+    try {
+        const OUTPUTS_IFACE = `
+<node><interface name="org.theshell.Outputs1">
+  <method name="GetState"><arg type="s" direction="out"/></method>
+</interface></node>`;
+        const OutputsProxy = Gio.DBusProxy.makeProxyWrapper(OUTPUTS_IFACE);
+        OutputsProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Outputs', (p, error) => {
+            if (error || !p) { fillPerScreen([]); return; }
+            p.call('GetState', null, Gio.DBusCallFlags.NONE, -1, null, (pr, res) => {
+                try {
+                    const [json] = pr.call_finish(res).deep_unpack();
+                    const st = JSON.parse(json);
+                    fillPerScreen(Array.isArray(st?.outputs) ? st.outputs : []);
+                } catch (e) {
+                    fillPerScreen([]);
+                }
+            });
+        });
+    } catch (e) {
+        fillPerScreen([]);
+    }
+
     // Multi-monitor: confine workspace switching to the main screen, so a reference
     // monitor keeps what is on it while you flip through workspaces on the primary.
     // Mirrors GNOME's `workspaces-only-on-primary`.
@@ -155,6 +230,8 @@ function build(ctx) {
             layoutCfg.workspacesOnlyOnPrimary === true,
             (on) => patchLayout({ workspacesOnlyOnPrimary: on }),
         ),
+        otherScreensRow,
+        perScreen,
         (() => {
             // `layout.maximize`: the older boolean `maximizeToNewWorkspace` is read as
             // the mode it meant, and rewritten as the new key on the first change.

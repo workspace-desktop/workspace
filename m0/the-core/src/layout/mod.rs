@@ -496,6 +496,10 @@ pub struct Workspace {
     /// never been laid out on has no entry, and a monitor that is unplugged keeps
     /// its layout until [`Self::retain_outputs`] drops it.
     pub layouts: BTreeMap<String, Box<dyn Layout>>,
+    /// The kind each entry of `layouts` was built in. A screen other than the main
+    /// one may run a different kind (`layout.outputs`), and a layout whose kind no
+    /// longer matches the setting is rebuilt on its next use.
+    pub kinds: BTreeMap<String, LayoutKind>,
     /// Windows of this workspace while it is INACTIVE, with last-known location.
     pub stashed: Vec<(Window, Point<i32, Logical>)>,
     /// Stable identity, unique for the session. Dynamic workspaces insert and
@@ -516,6 +520,7 @@ impl Workspace {
     pub fn new_floating() -> Self {
         Self {
             layouts: BTreeMap::new(),
+            kinds: BTreeMap::new(),
             stashed: Vec::new(),
             stable_id: next_workspace_id(),
             fullscreen_home: false,
@@ -529,6 +534,7 @@ impl Workspace {
     pub fn new_of(kind: LayoutKind) -> Self {
         Self {
             layouts: BTreeMap::new(),
+            kinds: BTreeMap::new(),
             stashed: Vec::new(),
             stable_id: next_workspace_id(),
             fullscreen_home: false,
@@ -541,6 +547,7 @@ impl Workspace {
     pub fn new_mixed() -> Self {
         Self {
             layouts: BTreeMap::new(),
+            kinds: BTreeMap::new(),
             stashed: Vec::new(),
             stable_id: next_workspace_id(),
             fullscreen_home: false,
@@ -564,9 +571,29 @@ impl Workspace {
     /// current [`kind`](Self::kind).
     pub fn layout_mut(&mut self, output: &str) -> &mut Box<dyn Layout> {
         let kind = self.kind;
+        self.layout_mut_with(output, kind)
+    }
+
+    /// This workspace's layout for `output`, created on demand in `kind` (the
+    /// screen's own kind, which may differ from the workspace's; see
+    /// [`mode_for_output`]).
+    pub fn layout_mut_with(&mut self, output: &str, kind: LayoutKind) -> &mut Box<dyn Layout> {
+        self.kinds.entry(output.to_string()).or_insert(kind);
         self.layouts.entry(output.to_string()).or_insert_with(|| {
             build(kind, LayoutSnapshot { items: Vec::new() }, Self::seed_area())
         })
+    }
+
+    /// Put a freshly built layout of `kind` in place for `output`.
+    pub fn install_layout(&mut self, output: &str, kind: LayoutKind, layout: Box<dyn Layout>) {
+        self.kinds.insert(output.to_string(), kind);
+        self.layouts.insert(output.to_string(), layout);
+    }
+
+    /// Drop every screen's layout (a mode change rebuilds them).
+    pub fn clear_layouts(&mut self) {
+        self.layouts.clear();
+        self.kinds.clear();
     }
 
     /// This workspace's layout for `output`, if one has been built.
@@ -578,6 +605,7 @@ impl Workspace {
     /// them would leak one layout per connector name ever seen.
     pub fn retain_outputs(&mut self, live: &std::collections::HashSet<String>) {
         self.layouts.retain(|name, _| live.contains(name));
+        self.kinds.retain(|name, _| live.contains(name));
     }
 }
 
@@ -603,6 +631,35 @@ pub fn place_like(space: &mut Space<Window>, area: LayoutArea, old: &Window, new
 #[cfg(test)]
 mod workspace_layout_tests {
     use super::*;
+
+    /// The main screen keeps the workspace's kind; other screens follow their
+    /// connector entry, then `secondary`, then the workspace.
+    #[test]
+    fn other_screens_take_their_own_mode() {
+        let modes = vec![
+            ("secondary".to_string(), LayoutKind::Floating),
+            ("DP-3".to_string(), LayoutKind::Tiled),
+        ];
+        let ws = LayoutKind::Mixed(tiled::TilingStrategy::Bsp);
+        assert_eq!(mode_for_output(ws, true, "DP-1", &modes), ws, "the main screen");
+        assert_eq!(mode_for_output(ws, true, "DP-3", &modes), ws, "the main screen, even if named");
+        assert_eq!(mode_for_output(ws, false, "DP-2", &modes), LayoutKind::Floating, "secondary");
+        assert_eq!(mode_for_output(ws, false, "DP-3", &modes), LayoutKind::Tiled, "its own entry");
+        assert_eq!(mode_for_output(ws, false, "DP-2", &[]), ws, "no entries: the workspace's kind");
+    }
+
+    /// A screen's layout remembers the kind it was built in.
+    #[test]
+    fn layouts_remember_the_kind_they_were_built_in() {
+        let mut ws = Workspace::new_mixed();
+        ws.layout_mut_with("DP-2", LayoutKind::Floating);
+        assert_eq!(ws.kinds.get("DP-2"), Some(&LayoutKind::Floating));
+        assert_eq!(ws.layout_mut("DP-2").name(), "floating", "an existing layout keeps its kind");
+        ws.install_layout("DP-2", LayoutKind::Tiled, build(LayoutKind::Tiled, LayoutSnapshot { items: Vec::new() }, Workspace::seed_area()));
+        assert_eq!(ws.kinds.get("DP-2"), Some(&LayoutKind::Tiled));
+        ws.clear_layouts();
+        assert!(ws.kinds.is_empty() && ws.layouts.is_empty());
+    }
 
     /// Each screen gets its OWN layout, created on demand in the workspace's mode.
     /// Tiling used to be one layout over one rect, so only one monitor ever tiled.
@@ -709,6 +766,28 @@ impl LayoutKind {
             _ => None,
         }
     }
+}
+
+/// The layout kind screen `output` runs for a workspace of kind `ws_kind`. The main
+/// screen always runs the workspace's own kind. Another screen runs the entry
+/// `layout.outputs` names for its connector, else the `secondary` entry, else the
+/// workspace's kind. Pure.
+pub fn mode_for_output(
+    ws_kind: LayoutKind,
+    is_primary: bool,
+    output: &str,
+    modes: &[(String, LayoutKind)],
+) -> LayoutKind {
+    if is_primary {
+        return ws_kind;
+    }
+    if let Some((_, k)) = modes.iter().find(|(n, _)| n == output) {
+        return *k;
+    }
+    if let Some((_, k)) = modes.iter().find(|(n, _)| n == "secondary") {
+        return *k;
+    }
+    ws_kind
 }
 
 /// Build a boxed layout of `kind`, re-absorbing the windows described by `snap`

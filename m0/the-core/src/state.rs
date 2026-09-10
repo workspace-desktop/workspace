@@ -2497,12 +2497,33 @@ impl TheCore {
         // seconds without a config-watch thread.
         crate::layout::tiled::set_gap(layout_config().gap);
         let idx = self.active_workspace;
+        // Which kind this SCREEN uses: the workspace's own on the main screen, the
+        // `layout.outputs` entry on the others. A layout already built in another
+        // kind (the setting changed under it) is rebuilt around its windows.
+        let want = self.kind_for_output(self.workspaces[idx].kind, output_name);
+        let have = self.workspaces[idx].kinds.get(output_name).copied();
+        if have.is_some_and(|k| k != want) {
+            let snap = {
+                let space = &mut self.space;
+                let layout = self.workspaces[idx].layout_mut(output_name);
+                layout.snapshot(space)
+            };
+            self.workspaces[idx].install_layout(output_name, want, crate::layout::build(want, snap, area));
+        }
         // Disjoint field borrows: `workspaces` and `space` are sibling fields, so both
         // can be borrowed mutably at once. The layout is created on demand for an
         // output that has not been laid out on yet.
         let space = &mut self.space;
-        let layout = self.workspaces[idx].layout_mut(output_name);
+        let layout = self.workspaces[idx].layout_mut_with(output_name, want);
         f(layout.as_mut(), space, area)
+    }
+
+    /// The layout kind screen `output` uses for a workspace whose own kind is
+    /// `ws_kind`: the workspace's kind on the main screen, else `layout.outputs`.
+    pub fn kind_for_output(&self, ws_kind: crate::layout::LayoutKind, output: &str) -> crate::layout::LayoutKind {
+        let primary = self.layout_output_name();
+        let cfg = layout_config();
+        crate::layout::mode_for_output(ws_kind, output == primary, output, &cfg.output_modes)
     }
 
     /// Show/hide the app launcher (bound to `Super+Space`; see [`crate::input`]).
@@ -4019,7 +4040,7 @@ mod tests {
 /// `layout` config section (`config.json`): tile gap + the mode NEW workspaces
 /// start in. TTL-cached like the alert-sound lookup — the compositor must
 /// never sync-read a file per layout pass.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct LayoutCfg {
     pub gap: i32,
     pub new_workspaces: crate::layout::LayoutKind,
@@ -4032,6 +4053,10 @@ pub struct LayoutCfg {
     /// Only ever a workspace of its own on screens that HAVE workspaces: with
     /// `workspaces_only_on_primary` that is the primary alone.
     pub maximize: MaximizeMode,
+    /// `layout.outputs`: the layout mode a screen other than the main one uses,
+    /// keyed by connector name, with `secondary` standing for every other screen.
+    /// See [`crate::layout::mode_for_output`].
+    pub output_modes: std::sync::Arc<Vec<(String, crate::layout::LayoutKind)>>,
 }
 
 /// What maximising a window does.
@@ -4077,7 +4102,7 @@ pub fn layout_config() -> LayoutCfg {
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, v)) = guard.as_ref() {
         if at.elapsed() < Duration::from_secs(2) {
-            return *v;
+            return v.clone();
         }
     }
     let cfg = (|| {
@@ -4097,6 +4122,19 @@ pub fn layout_config() -> LayoutCfg {
                 .and_then(|b| b.as_bool())
                 .unwrap_or(false),
             maximize: MaximizeMode::from_layout(l),
+            output_modes: std::sync::Arc::new(
+                l.get("outputs")
+                    .and_then(|o| o.as_object())
+                    .map(|o| {
+                        o.iter()
+                            .filter_map(|(name, v)| {
+                                let kind = crate::layout::LayoutKind::from_mode(v.as_str()?)?;
+                                Some((name.clone(), kind))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            ),
         })
     })()
     .unwrap_or(LayoutCfg {
@@ -4104,8 +4142,9 @@ pub fn layout_config() -> LayoutCfg {
         new_workspaces: crate::layout::LayoutKind::Mixed(crate::layout::tiled::TilingStrategy::Bsp),
         workspaces_only_on_primary: false,
         maximize: MaximizeMode::Auto,
+        output_modes: std::sync::Arc::new(Vec::new()),
     });
-    *guard = Some((Instant::now(), cfg));
+    *guard = Some((Instant::now(), cfg.clone()));
     cfg
 }
 

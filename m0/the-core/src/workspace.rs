@@ -206,6 +206,7 @@ impl TheCore {
                 .cloned()
                 .collect();
             for name in moving {
+                let moved_kind = self.workspaces[self.active_workspace].kinds.remove(&name);
                 if let Some(layout) = self.workspaces[self.active_workspace].layouts.remove(&name) {
                     // The ACTIVE side layout is the authoritative one: it tracks the
                     // windows currently mapped on that screen, which a switch never
@@ -222,7 +223,13 @@ impl TheCore {
                             "workspaces-only-on-primary: replacing the target's stale side layout"
                         );
                     }
-                    self.workspaces[target].layouts.insert(name, layout);
+                    match moved_kind {
+                        Some(kind) => self.workspaces[target].install_layout(&name, kind, layout),
+                        None => {
+                            self.workspaces[target].layouts.insert(name.clone(), layout);
+                            self.workspaces[target].kinds.remove(&name);
+                        }
+                    }
                 }
             }
         }
@@ -421,13 +428,16 @@ impl TheCore {
             // partition_by_output has already handed to a screen that still exists. Two
             // layouts claiming the same window is how one of them silently stops
             // arranging it.
-            self.workspaces[idx].layouts.clear();
+            self.workspaces[idx].clear_layouts();
             for name in outputs {
                 let items = per_output.remove(&name).unwrap_or_default();
                 let out_area = self.work_area_for(&name);
-                self.workspaces[idx]
-                    .layouts
-                    .insert(name, layout::build(kind, LayoutSnapshot { items }, out_area));
+                let screen_kind = self.kind_for_output(kind, &name);
+                self.workspaces[idx].install_layout(
+                    &name,
+                    screen_kind,
+                    layout::build(screen_kind, LayoutSnapshot { items }, out_area),
+                );
             }
             self.arrange_all();
             self.queue_redraw();
@@ -461,13 +471,16 @@ impl TheCore {
             }
             let outputs: Vec<String> =
                 self.layout_outputs().iter().map(|o| o.name()).collect();
-            self.workspaces[idx].layouts.clear();
+            self.workspaces[idx].clear_layouts();
             for name in outputs {
                 let items = per_output.remove(&name).unwrap_or_default();
                 let out_area = self.work_area_for(&name);
-                self.workspaces[idx]
-                    .layouts
-                    .insert(name, layout::build(kind, LayoutSnapshot { items }, out_area));
+                let screen_kind = self.kind_for_output(kind, &name);
+                self.workspaces[idx].install_layout(
+                    &name,
+                    screen_kind,
+                    layout::build(screen_kind, LayoutSnapshot { items }, out_area),
+                );
             }
             // No arrange now: activate_workspace arranges the target on entry.
         }

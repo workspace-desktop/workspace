@@ -401,6 +401,25 @@ config writer), and a hand-edited file is picked up at the next boot/hotplug.
   registry (the project registry is not appended behind it). The index format
   is docs/extension-registry.md.
 
+## Layout (`layout`): one mode per screen
+
+```jsonc
+"layout": {
+  "outputs": {
+    "secondary": "floating",   // every screen beside the main one
+    "DP-3": "smeary"           // one screen, by connector name
+  }
+}
+```
+
+The main screen always runs the workspace's own mode (`newWorkspaces`, or what
+`Workspaces1.SetLayout` set for that workspace). Any other screen runs the entry named
+after its connector, else the `secondary` entry, else the workspace's mode. This is
+the "main screen for arranging, other screens for what I always want to see" split:
+tiling on the main screen, floating on the side ones. Changing an entry rebuilds that
+screen's layout around its windows within a couple of seconds. The Multitasking page
+has the setting; per-screen rows are behind "Choose per screen".
+
 ## Layout (`layout`): Rio mode
 
 `"newWorkspaces": "rio"`, also per workspace through `Workspaces1.SetLayout` and the
