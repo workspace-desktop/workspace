@@ -408,6 +408,26 @@ export function registryUrls() {
     return [...new Set(urls)];
 }
 
+// A registry URL is trusted only over https, or over plain http to THIS
+// machine. Parsed, not prefix-matched: `http://127.0.0.1:80@evil/index.json`
+// starts with the loopback prefix and goes to evil (review). Userinfo is
+// refused outright; nothing legitimate here carries credentials in the URL.
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
+export function registryUrlAllowed(url) {
+    let uri;
+    try {
+        uri = GLib.Uri.parse(url, GLib.UriFlags.NONE);
+    } catch (e) {
+        return false;
+    }
+    if (uri.get_userinfo() !== null) return false;
+    const scheme = uri.get_scheme();
+    const host = (uri.get_host() || '').toLowerCase();
+    if (scheme === 'https') return host.length > 0;
+    if (scheme === 'http') return LOOPBACK_HOSTS.has(host);
+    return false;
+}
+
 export async function fetchIndex() {
     // curl over each index: universally present, HTTPS handled by the system.
     // One unreachable registry must not hide the others; ALL unreachable is an
@@ -421,8 +441,8 @@ export async function fetchIndex() {
         // carries the url AND the checksum, so a plain-http index hands both to
         // whoever owns the network. Same rule as installFromRegistry — https,
         // with the loopback exception for a local dev registry.
-        if (!/^https:\/\//.test(url) && !/^http:\/\/127\.0\.0\.1[:/]/.test(url)) {
-            errors.push(`${url}: registry indexes must be https`);
+        if (!registryUrlAllowed(url)) {
+            errors.push(`${url}: registry indexes must be https (or http to this machine)`);
             continue;
         }
         try {
@@ -456,8 +476,8 @@ export async function fetchIndex() {
 export async function installFromRegistry(entry) {
     if (!entry.url || !entry.sha256) throw new Error('Registry entry is missing url/sha256.');
     // https only — except loopback, so a local dev registry works.
-    if (!/^https:\/\//.test(entry.url) && !/^http:\/\/127\.0\.0\.1[:/]/.test(entry.url)) {
-        throw new Error('Registry downloads must be https.');
+    if (!registryUrlAllowed(entry.url)) {
+        throw new Error('Registry downloads must be https (or http to this machine).');
     }
     const tmp = GLib.build_filenamev([GLib.get_tmp_dir(), `theshell-registry-${GLib.uuid_string_random()}.zip`]);
     try {
@@ -506,7 +526,9 @@ function build(ctx) {
             ...SYSTEM_DIRS.flatMap((r) => scanRoot(r, 'system')),
             ...EXTRA_ROOTS.flatMap((r) => scanRoot(r, 'extra')),
         ];
-        const userUuids = new Set(user.map((e) => e.uuid));
+        // A broken user directory overrides nothing: the bar skips it and loads
+        // the copy below, so it must not be reported as "overridden by your copy".
+        const userUuids = new Set(user.filter((e) => !e.broken).map((e) => e.uuid));
         const placed = placements();
 
         const entryRow = (e) => {
@@ -730,8 +752,10 @@ function build(ctx) {
                     const bits = [entry.version ? `v${entry.version}` : null,
                         Number.isFinite(entry.downloads) ? `${entry.downloads.toLocaleString()} downloads` : null,
                         entry.author || null,
+                        // Host AND path: two registries on one host (a mirror
+                        // serving several indexes) must read as two.
                         multiRegistry && entry.registry
-                            ? entry.registry.replace(/^https?:\/\//, '').split('/')[0] : null,
+                            ? entry.registry.replace(/^https?:\/\//, '').replace(/\/[^/]*$/, '') : null,
                         compatible ? null : 'needs a newer shell']
                         .filter(Boolean).join(' · ');
                     const r = row(entry.name || entry.uuid,

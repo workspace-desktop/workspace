@@ -360,12 +360,17 @@ export class ExtensionHost {
         // against what it overrides (the skip in _loadExtensionInner keys on rank).
         for (const root of ROOTS) await this._discoverRoot(root);
         if (this._disposed) return;
-        // Watch the roots that exist. A system root created after the bar started
-        // is picked up at the next reload — not worth a poll on every distro that
-        // ships no extensions.
+        // Watch the roots that exist. One that is absent gets its PARENT watched
+        // instead, so a system root created after the bar started (a package
+        // installed mid-session) is discovered without a reload; if the parent is
+        // absent too (/usr/share/workspace never created) there is nothing to
+        // watch, and the next reload picks it up — not worth a poll on every
+        // distro that ships no extensions.
         for (const root of ROOTS) {
             if (GLib.file_test(root, GLib.FileTest.IS_DIR) || root === USER_DIR) {
                 this._watchRoot(root);
+            } else {
+                this._watchParent(root);
             }
         }
     }
@@ -1300,7 +1305,13 @@ export class ExtensionHost {
             }
         });
         this._rootMonitors.push(monitor);
+        this._watchParent(root);
+    }
 
+    /// Watch `root`'s parent directory for the root itself leaving or arriving.
+    /// Called for every root that exists (from `_watchRoot`) and for every
+    /// configured root that does not exist yet.
+    _watchParent(root) {
         // The root's own disappearance is watched from its PARENT.
         //
         // A directory monitor reports what happens to a directory's CHILDREN. Whether it
@@ -1343,23 +1354,38 @@ export class ExtensionHost {
         this._parentWatch.set(parent, registered);
         parentMonitor.connect('changed', (_m, file, other, event) => {
             const E = Gio.FileMonitorEvent;
-            for (const f of [file, other]) {
+            const rootOfFile = (f) => {
                 const name = f && GLib.path_get_basename(f.get_path() || '');
-                const hitRoot = name && registered.get(name);
-                if (!hitRoot) continue;
-                if (event === E.DELETED || event === E.MOVED_OUT) {
-                    // The whole tree went, so every extension in it went with it. No
-                    // per-directory event will arrive to say so.
-                    this._unloadUnderRoot(hitRoot);
-                    this._scheduleRootRecovery(hitRoot);
-                } else if (event === E.CREATED || event === E.MOVED_IN) {
-                    // The tree is back. Rediscover the ROOT — not _scheduleRootAdd,
-                    // which takes a single extension directory — and re-arm its
-                    // watcher, then stand the poll down.
-                    this._rediscoverRoot(hitRoot);
-                }
+                return (name && registered.get(name)) || null;
+            };
+            const gone = (hitRoot) => {
+                // The whole tree went, so every extension in it went with it. No
+                // per-directory event will arrive to say so.
+                this._unloadUnderRoot(hitRoot);
+                this._scheduleRootRecovery(hitRoot);
+            };
+            const back = (hitRoot) => {
+                // The tree is back. Rediscover the ROOT — not _scheduleRootAdd,
+                // which takes a single extension directory — and re-arm its
+                // watcher, then stand the poll down.
+                this._rediscoverRoot(hitRoot);
+            };
+            // With WATCH_MOVES a rename inside the parent arrives as ONE event:
+            // `file` is the old name, `other` the new. `extensions` renamed away
+            // is a root leaving; something renamed to `extensions` is a root
+            // arriving; an installer swapping `extensions.new` into place is
+            // both at once, for two registered names if both are roots (review).
+            if (event === E.RENAMED) {
+                const from = rootOfFile(file);
+                const to = rootOfFile(other);
+                if (from) gone(from);
+                if (to) back(to);
                 return;
             }
+            const hitRoot = rootOfFile(file);
+            if (!hitRoot) return;
+            if (event === E.DELETED || event === E.MOVED_OUT) gone(hitRoot);
+            else if (event === E.CREATED || event === E.MOVED_IN) back(hitRoot);
         });
         this._rootMonitors.push(parentMonitor);
     }
@@ -1506,18 +1532,19 @@ export class ExtensionHost {
 
     _unloadByDir(dir) {
         const uuid = this._byDir.get(dir);
-        if (uuid) {
-            this._teardown(uuid, /*keepMonitor=*/ false);
-            this._restoreBuiltin(uuid, dir);
-        }
+        if (uuid) this._teardown(uuid, /*keepMonitor=*/ false);
         // Prune any known-dir entry pointing at the removed dir (covers a HIDDEN ext whose _byDir
         // was already cleared by teardown) so its palette entry doesn't ghost after a live delete.
+        // BEFORE the fallback loads: _loadExtensionInner records the fallback's dir only when
+        // _knownDirs does not still name the removed, higher-ranked one, and a fallback that
+        // went unrecorded could not be re-enabled from the palette until rediscovery (review).
         for (const [u, d] of this._knownDirs) {
             if (d === dir) {
                 this._knownDirs.delete(u);
                 this._names.delete(u);
             }
         }
+        if (uuid) this._restoreBuiltin(uuid, dir);
     }
 
     // When the WINNING copy of a uuid is removed live, fall back to the highest

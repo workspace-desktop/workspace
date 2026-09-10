@@ -61,7 +61,11 @@ shell" note.
 
 ## Security model (client side, implemented)
 
-- HTTPS-only index and downloads (curl, no custom TLS handling).
+- HTTPS-only index and downloads (curl, no custom TLS handling). The one
+  exception is plain `http://` to a loopback host (`127.0.0.1`, `::1`,
+  `localhost`), so a registry served from the same machine works for
+  development and for the end-to-end test; the URL is parsed, not
+  prefix-matched, and userinfo (`http://127.0.0.1@evil/`) is refused.
 - sha256 verification of every download against the index before extraction.
 - Extraction is staged and re-keyed by the zip's OWN metadata uuid (the index
   can't place files at arbitrary paths).

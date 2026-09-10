@@ -28,17 +28,48 @@ const SHELL_ROOT = GLib.getenv('THESHELL_ROOT') || GLib.build_filenamev([SELF_DI
 const USER_DIR = GLib.build_filenamev([GLib.get_user_data_dir(), 'theshell', 'bar', 'extensions']);
 // Kept in step with the-bar/extensions.js (the authority) until the shared
 // library extraction; the bar is what actually loads these.
-const ROOTS = [
+const FIXED_ROOTS = [
     { path: GLib.build_filenamev([SHELL_ROOT, 'the-bar', 'extensions']), kind: 'built-in' },
     { path: '/usr/local/share/workspace/extensions', kind: 'system' },
     { path: '/usr/share/workspace/extensions', kind: 'system' },
-    ...(GLib.getenv('THESHELL_EXTENSION_ROOTS') || '')
+];
+const canon = (p) => GLib.canonicalize_filename(p, null);
+// Extra roots canonicalised and deduplicated exactly as the bar does: a root
+// that repeats a fixed one would otherwise appear again after the system roots
+// and win a precedence the bar never gives it (review).
+const fixedCanon = new Set([...FIXED_ROOTS.map((r) => r.path), USER_DIR].map(canon));
+const EXTRA_ROOTS = [...new Set(
+    (GLib.getenv('THESHELL_EXTENSION_ROOTS') || '')
         .split(':')
         .map((p) => p.trim())
         .filter((p) => p && GLib.path_is_absolute(p))
-        .map((p) => ({ path: p, kind: 'extra' })),
-    { path: USER_DIR, kind: 'user' },
-];
+        .map(canon)
+        .filter((p) => !fixedCanon.has(p))
+)].map((p) => ({ path: p, kind: 'extra' }));
+const ROOTS = [...FIXED_ROOTS, ...EXTRA_ROOTS, { path: USER_DIR, kind: 'user' }];
+
+// What the bar's trust gate asks before importing a copy (the-bar/extensions.js
+// _assertTrusted): the code file exists; the directory, manifest and code are
+// owned by root under a system root and by the user everywhere else; none is
+// group- or other-writable. A copy that fails is listed, but never `active`:
+// the bar skips it and loads the next root's copy (review).
+function loadProblem(path, kind) {
+    const js = GLib.build_filenamev([path, 'extension.js']);
+    if (!GLib.file_test(js, GLib.FileTest.IS_REGULAR)) return 'no extension.js';
+    const wanted = kind === 'system' ? 'root' : GLib.get_user_name();
+    for (const f of [path, GLib.build_filenamev([path, 'metadata.json']), js]) {
+        try {
+            const info = Gio.File.new_for_path(f)
+                .query_info('unix::mode,owner::user', Gio.FileQueryInfoFlags.NONE, null);
+            const owner = info.get_attribute_string('owner::user');
+            if (owner !== wanted) return `${GLib.path_get_basename(f)} owned by ${owner}, expected ${wanted}`;
+            if (info.get_attribute_uint32('unix::mode') & 0o022) return `${GLib.path_get_basename(f)} is group/other-writable`;
+        } catch (e) {
+            return `cannot inspect ${GLib.path_get_basename(f)}`;
+        }
+    }
+    return null;
+}
 
 function scan() {
     // ONE record per installed copy, every root — losing a shadowed copy would
@@ -58,6 +89,7 @@ function scan() {
                 const path = GLib.build_filenamev([root.path, info.get_name()]);
                 const manifest = readManifest(path);
                 if (!manifest) continue;
+                const problem = loadProblem(path, root.kind);
                 copies.push({
                     uuid: manifest.uuid,
                     name: manifest.name || manifest.uuid,
@@ -65,14 +97,16 @@ function scan() {
                     description: manifest.description || '',
                     root: root.kind,
                     path,
+                    ...(problem ? { problem } : {}),
                 });
             }
         } catch (e) { /* absent root */ } finally {
             try { en?.close(null); } catch (e) { /* closed */ }
         }
     }
+    // The copy the bar loads: the highest-precedence one it would NOT refuse.
     const winner = new Map();
-    for (const c of copies) winner.set(c.uuid, c);
+    for (const c of copies) if (!c.problem) winner.set(c.uuid, c);
     for (const c of copies) c.active = winner.get(c.uuid) === c;
     return copies.sort((a, b) => a.uuid.localeCompare(b.uuid) || (a.active ? 1 : -1));
 }
@@ -172,6 +206,15 @@ async function main() {
                     : `${uuid} is not installed`);
             }
             if (GLib.file_test(target, GLib.FileTest.IS_SYMLINK)) fail(`refusing to remove a symlinked dir: ${target}`);
+            // The directory's NAME is convention; its manifest is its identity. A
+            // folder called foo holding uuid bar is not "foo", and removing it
+            // as foo would delete the wrong extension and report success (review).
+            const declared = readManifest(target)?.uuid;
+            if (declared !== uuid) {
+                fail(declared
+                    ? `${target} holds ${declared}, not ${uuid}; remove it by that uuid or by hand`
+                    : `${target} has no readable metadata.json; remove it by hand`);
+            }
             deleteRecursive(target);
             out({ ok: true, uuid }, `removed ${uuid}`);
             return 0;

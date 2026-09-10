@@ -33,7 +33,9 @@ printf '{ "uuid": "from-registry@theshell", "name": "From registry", "version": 
 echo "export function enable() {}" > "$T/regsrc/extension.js"
 bsdtar -cf "$T/www/from-registry@theshell-3.zip" --format zip -C "$T/regsrc" .
 SUM="$(sha256sum "$T/www/from-registry@theshell-3.zip" | cut -d' ' -f1)"
-PORT=8931
+# A free loopback port, not a fixed one: two test runs, or another local
+# service, must not share it.
+PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 cat > "$T/www/index.json" <<JSON
 { "version": 1, "extensions": [ { "uuid": "from-registry@theshell", "name": "From registry",
   "version": "3", "api-version": 1,
@@ -75,5 +77,17 @@ XDG_DATA_HOME="$T/x/../data" gjs -m "$CLI" install "$T/cli-test.zip" >/dev/null
 XDG_DATA_HOME="$T/x/../data" gjs -m "$CLI" remove cli-test@theshell >/dev/null
 check "remove works under a non-canonical XDG_DATA_HOME" 0 \
     "$(gjs -m "$CLI" list --json | python3 -c 'import json,sys; print(sum(1 for e in json.load(sys.stdin) if e["uuid"]=="cli-test@theshell"))')"
+# A directory whose NAME is not its manifest's uuid must not be removable by
+# that name: the wrong extension would go and the tool would report success.
+mkdir -p "$T/data/theshell/bar/extensions/misnamed"
+printf '{ "uuid": "actual@theshell", "name": "Actual", "api-version": 1 }' > "$T/data/theshell/bar/extensions/misnamed/metadata.json"
+echo "export function enable() {}" > "$T/data/theshell/bar/extensions/misnamed/extension.js"
+if gjs -m "$CLI" remove misnamed >/dev/null 2>&1; then echo "FAIL remove by a directory name that is not the uuid must refuse"; fail=1; else echo "ok   remove refuses a directory whose manifest names another uuid"; fi
+check "and the directory is still there" 1 "$([ -d "$T/data/theshell/bar/extensions/misnamed" ] && echo 1 || echo 0)"
+# A copy the bar would refuse (no extension.js) is listed but never active.
+mkdir -p "$T/data/theshell/bar/extensions/nocode@theshell"
+printf '{ "uuid": "nocode@theshell", "name": "No code", "api-version": 1 }' > "$T/data/theshell/bar/extensions/nocode@theshell/metadata.json"
+check "a copy without extension.js is listed as not active" "false" \
+    "$(gjs -m "$CLI" list --json | python3 -c 'import json,sys; print(str([e["active"] for e in json.load(sys.stdin) if e["uuid"]=="nocode@theshell"][0]).lower())')"
 [ "$fail" = 0 ] && echo "cli.test.sh: all passed"
 exit $fail
