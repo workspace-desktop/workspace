@@ -2075,6 +2075,7 @@ impl TheCore {
             crate::layout::set_covered(window, false);
         }
         self.reclaim_side_screen_stashes();
+        self.refresh_screen_kinds();
         for output in self.layout_outputs() {
             let name = output.name();
             self.with_layout_on(&name, |layout, space, area| layout.arrange(space, area));
@@ -2499,41 +2500,65 @@ impl TheCore {
         let idx = self.active_workspace;
         // Which kind this SCREEN uses: the workspace's own on the main screen, the
         // `layout.outputs` entry on the others. A layout already built in another
-        // kind (the setting changed under it) is rebuilt around its windows.
+        // kind is left alone here and rebuilt by `arrange_all` (see
+        // `refresh_screen_kinds`): this is called from render passes and grabs too,
+        // where tearing a layout down under the caller is not an option.
         let want = self.kind_for_output(self.workspaces[idx].kind, output_name);
-        let have = self.workspaces[idx].kinds.get(output_name).copied();
-        if have.is_some_and(|k| k != want) {
-            // Only THIS screen's windows go into the new layout: a floating layout's
-            // snapshot lists every window in the Space, and a tree built from all of
-            // them would pull the other monitors' windows onto this one.
-            let geo = self
-                .space
-                .outputs()
-                .find(|o| o.name() == output_name)
-                .and_then(|o| self.space.output_geometry(o));
-            let mut snap = {
-                let space = &mut self.space;
-                let layout = self.workspaces[idx].layout_mut(output_name);
-                layout.snapshot(space)
-            };
-            if let Some(geo) = geo {
-                snap.items.retain(|(_, r, _)| {
-                    geo.contains((r.loc.x + r.size.w / 2, r.loc.y + r.size.h / 2))
-                });
-            }
-            self.workspaces[idx].install_layout(output_name, want, crate::layout::build(want, snap, area));
-            // Lay it out now: a read-only caller (a render pass) may be the first to
-            // notice the change, and its windows must not keep the old geometry.
-            let space = &mut self.space;
-            self.workspaces[idx].layout_mut(output_name).arrange(space, area);
-            self.queue_redraw();
-        }
         // Disjoint field borrows: `workspaces` and `space` are sibling fields, so both
         // can be borrowed mutably at once. The layout is created on demand for an
         // output that has not been laid out on yet.
         let space = &mut self.space;
         let layout = self.workspaces[idx].layout_mut_with(output_name, want);
         f(layout.as_mut(), space, area)
+    }
+
+    /// Rebuild every screen layout of the active workspace whose kind no longer
+    /// matches `layout.outputs`, around that screen's own windows. Runs at the
+    /// start of [`Self::arrange_all`], never from a render pass or inside a grab;
+    /// a grab in flight is cancelled first, since its gutter would point into the
+    /// tree being replaced.
+    fn refresh_screen_kinds(&mut self) {
+        let idx = self.active_workspace;
+        let Some(ws_kind) = self.workspaces.get(idx).map(|w| w.kind) else {
+            return;
+        };
+        let stale: Vec<(String, crate::layout::LayoutKind)> = self.workspaces[idx]
+            .kinds
+            .iter()
+            .filter_map(|(name, have)| {
+                let want = self.kind_for_output(ws_kind, name);
+                (*have != want).then(|| (name.clone(), want))
+            })
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        self.cancel_pointer_grab();
+        for (name, want) in stale {
+            // Only THIS screen's windows go into the new layout: a floating layout's
+            // snapshot lists every window in the Space, and a tree built from all of
+            // them would pull the other monitors' windows onto this one. A screen
+            // whose geometry is gone keeps its old layout until it is pruned.
+            let Some(geo) = self
+                .space
+                .outputs()
+                .find(|o| o.name() == name)
+                .and_then(|o| self.space.output_geometry(o))
+            else {
+                continue;
+            };
+            let area = self.work_area_for(&name);
+            let mut snap = {
+                let space = &mut self.space;
+                let layout = self.workspaces[idx].layout_mut(&name);
+                layout.snapshot(space)
+            };
+            snap.items.retain(|(_, r, _)| {
+                geo.contains((r.loc.x + r.size.w / 2, r.loc.y + r.size.h / 2))
+            });
+            tracing::info!(output = %name, kind = want.mode_str(), "layout: screen switches mode");
+            self.workspaces[idx].install_layout(&name, want, crate::layout::build(want, snap, area));
+        }
     }
 
     /// The layout kind screen `output` uses for a workspace whose own kind is
@@ -4146,8 +4171,12 @@ pub fn layout_config() -> LayoutCfg {
                     .map(|o| {
                         o.iter()
                             .filter_map(|(name, v)| {
-                                let kind = crate::layout::LayoutKind::from_mode(v.as_str()?)?;
-                                Some((name.clone(), kind))
+                                let mode = v.as_str()?;
+                                let kind = crate::layout::LayoutKind::from_mode(mode);
+                                if kind.is_none() {
+                                    tracing::warn!(output = %name, mode, "layout.outputs: unknown mode, ignored");
+                                }
+                                Some((name.clone(), kind?))
                             })
                             .collect()
                     })

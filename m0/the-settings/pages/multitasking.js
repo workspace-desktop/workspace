@@ -175,7 +175,10 @@ function build(ctx) {
     const perScreenBox = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 4, margin_top: 6 });
     perScreenBox.append(dim('Reading the screen list…'));
     perScreen.set_child(perScreenBox);
-    const fillPerScreen = (outputs) => {
+    let perScreenGone = false;
+    ctx.onTeardown?.(() => { perScreenGone = true; });
+    const fillPerScreen = (outputs, failed = false) => {
+        if (perScreenGone) return;
         let child = perScreenBox.get_first_child();
         while (child) {
             const next = child.get_next_sibling();
@@ -184,6 +187,10 @@ function build(ctx) {
         }
         // Mirrors only show their source's pixels and run no layout of their own.
         const others = outputs.filter((o) => o && typeof o.name === 'string' && !o.primary && o.enabled !== false && !o.mirror_of);
+        if (failed) {
+            perScreenBox.append(dim('Could not read the screen list from the compositor.'));
+            return;
+        }
         if (!others.length) {
             perScreenBox.append(dim('Only the main screen is connected.'));
             return;
@@ -203,22 +210,27 @@ function build(ctx) {
         const OUTPUTS_IFACE = `
 <node><interface name="org.theshell.Outputs1">
   <method name="GetState"><arg type="s" direction="out"/></method>
+  <signal name="Changed"/>
 </interface></node>`;
         const OutputsProxy = Gio.DBusProxy.makeProxyWrapper(OUTPUTS_IFACE);
         OutputsProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Outputs', (p, error) => {
-            if (error || !p) { fillPerScreen([]); return; }
-            p.call('GetState', null, Gio.DBusCallFlags.NONE, -1, null, (pr, res) => {
+            if (error || !p) { fillPerScreen([], true); return; }
+            const readScreens = () => p.call('GetState', null, Gio.DBusCallFlags.NONE, -1, null, (pr, res) => {
                 try {
                     const [json] = pr.call_finish(res).deep_unpack();
                     const st = JSON.parse(json);
                     fillPerScreen(Array.isArray(st?.outputs) ? st.outputs : []);
                 } catch (e) {
-                    fillPerScreen([]);
+                    fillPerScreen([], true);
                 }
             });
+            // A hotplug while the page is open refreshes the rows.
+            const sig = p.connectSignal('Changed', () => readScreens());
+            ctx.onTeardown?.(() => { try { p.disconnectSignal(sig); } catch (e) { /* gone */ } });
+            readScreens();
         });
     } catch (e) {
-        fillPerScreen([]);
+        fillPerScreen([], true);
     }
 
     // Multi-monitor: confine workspace switching to the main screen, so a reference

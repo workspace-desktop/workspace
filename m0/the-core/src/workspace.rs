@@ -223,13 +223,9 @@ impl TheCore {
                             "workspaces-only-on-primary: replacing the target's stale side layout"
                         );
                     }
-                    match moved_kind {
-                        Some(kind) => self.workspaces[target].install_layout(&name, kind, layout),
-                        None => {
-                            self.workspaces[target].layouts.insert(name.clone(), layout);
-                            self.workspaces[target].kinds.remove(&name);
-                        }
-                    }
+                    // A layout without a recorded kind was built in the workspace's own.
+                    let kind = moved_kind.unwrap_or(self.workspaces[self.active_workspace].kind);
+                    self.workspaces[target].install_layout(&name, kind, layout);
                 }
             }
         }
