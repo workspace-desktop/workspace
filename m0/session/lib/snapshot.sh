@@ -59,10 +59,15 @@ snapshot_take() {
     dir="$SNAP_ROOT/$(date -u +%Y%m%d-%H%M%S)-$reason"
     mkdir -p "$dir" 2>/dev/null || return 1
     copied=0
+    : > "$dir/.absent" 2>/dev/null || true
     while IFS= read -r f; do
         src="$(snap_target "$f")"
         if [ -f "$src" ]; then
             cp -p "$src" "$dir/$f" 2>/dev/null && copied=$((copied + 1))
+        else
+            # A file that did not exist is part of the arrangement too (a stock
+            # theme is no theme.css): a restore takes a created one away again.
+            printf '%s\n' "$f" >> "$dir/.absent" 2>/dev/null || true
         fi
     done <<EOF
 $(snap_files)
@@ -140,6 +145,10 @@ snapshot_restore() {
             mkdir -p "$(dirname "$dest")" 2>/dev/null || true
             cp -p "$dir/$f" "$dest.restore-tmp" 2>/dev/null || continue
             mv -f "$dest.restore-tmp" "$dest" 2>/dev/null && restored=$((restored + 1))
+        elif [ -f "$dir/.absent" ] && grep -qx "$f" "$dir/.absent" 2>/dev/null; then
+            # Absent when the point was taken: remove what was created since.
+            dest="$(snap_target "$f")"
+            if [ ! -e "$dest" ] || rm -f "$dest" 2>/dev/null; then restored=$((restored + 1)); fi
         fi
     done <<EOF
 $(snap_files)

@@ -10,7 +10,7 @@
 import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 
-import { applySnapshot, takeSnapshot } from './snapshots.js';
+import { applySnapshot, snapshotPossible, takeSnapshot } from './snapshots.js';
 
 export const TRIAL_SECONDS = 30;
 
@@ -26,17 +26,22 @@ let activeTrial = null;
  * empty config directory) the change is applied without the countdown: there
  * is nothing to go back to.
  */
-export function trialApply(ctx, { reason, what, apply, onRevert = null }) {
+export function trialApply(ctx, { reason, what, apply, onRevert = null, files = null }) {
     if (activeTrial) return 'Decide on the change you just made first (Keep or Revert).';
     const dir = takeSnapshot(reason);
+    if (!dir && snapshotPossible()) {
+        // There was something to keep and it could not be kept: applying now would
+        // be a change with no way back.
+        return 'Could not save a restore point, so nothing was changed. Check ~/.local/state/workspace.';
+    }
     const err = apply();
     if (err) return err;
     if (!dir) return null;
-    showKeepDialog(ctx, { what, dir, onRevert });
+    showKeepDialog(ctx, { what, dir, onRevert, files });
     return null;
 }
 
-function showKeepDialog(ctx, { what, dir, onRevert }) {
+function showKeepDialog(ctx, { what, dir, onRevert, files }) {
     const parent = typeof ctx?.getWindow === 'function' ? ctx.getWindow() : null;
     // Modal over Settings: nothing else changes the arrangement until this is
     // answered, so the revert restores exactly what the trial replaced.
@@ -91,7 +96,7 @@ function showKeepDialog(ctx, { what, dir, onRevert }) {
     };
     const revert = () => {
         stop();
-        const err = applySnapshot({ dir });
+        const err = applySnapshot({ dir }, files);
         if (err && typeof ctx?.oops === 'function') ctx.oops(err);
         win.close();
         if (typeof onRevert === 'function') {
@@ -110,6 +115,14 @@ function showKeepDialog(ctx, { what, dir, onRevert }) {
         if (activeTrial === win) activeTrial = null;
         return false;
     });
+    // Settings tearing down (page switch, quit) must not leave the timer ticking
+    // on disposed widgets or the trial guard set forever.
+    if (typeof ctx?.onTeardown === 'function') {
+        ctx.onTeardown(() => {
+            stop();
+            if (activeTrial === win) activeTrial = null;
+        });
+    }
     win.present();
     keepBtn.grab_focus();
 }

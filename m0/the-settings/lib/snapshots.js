@@ -39,13 +39,17 @@ export function listSnapshots() {
     try {
         const e = Gio.File.new_for_path(SNAP_ROOT).enumerate_children(
             'standard::name,standard::type', Gio.FileQueryInfoFlags.NONE, null);
-        let info;
-        while ((info = e.next_file(null)) !== null) {
-            if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
-            const name = info.get_name();
-            const dir = GLib.build_filenamev([SNAP_ROOT, name]);
-            const reason = (readFile(GLib.build_filenamev([dir, '.reason'])) || '').trim();
-            out.push({ name, dir, reason });
+        try {
+            let info;
+            while ((info = e.next_file(null)) !== null) {
+                if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
+                const name = info.get_name();
+                const dir = GLib.build_filenamev([SNAP_ROOT, name]);
+                const reason = (readFile(GLib.build_filenamev([dir, '.reason'])) || '').trim();
+                out.push({ name, dir, reason });
+            }
+        } finally {
+            e.close(null);
         }
     } catch (err) {
         // No snapshots directory yet: the first is taken once a session has stayed up.
@@ -76,7 +80,12 @@ export function snapshotLabel(snap) {
 }
 
 /** Copy a snapshot's files back over the live config. Returns an error string or null. */
-export function applySnapshot(snap) {
+/**
+ * Put a restore point back. `only` limits it to those files (a theme trial touched
+ * theme.css alone, and a revert must not clobber what the bar or the compositor
+ * wrote to config.json meanwhile); null restores every file the point holds.
+ */
+export function applySnapshot(snap, only = null) {
     // Keep what is about to be replaced. Restoring the wrong point should not be the
     // step there is no way back from — the shell script does the same before it writes.
     takeSnapshot('pre-restore');
@@ -84,6 +93,7 @@ export function applySnapshot(snap) {
     const absent = (readFile(GLib.build_filenamev([snap.dir, '.absent'])) || '')
         .split('\n').map((l) => l.trim()).filter(Boolean);
     for (const f of SNAP_FILES) {
+        if (Array.isArray(only) && !only.includes(f)) continue;
         const src = GLib.build_filenamev([snap.dir, f]);
         if (absent.includes(f)) {
             // Absent when the point was taken: remove what was created since.
@@ -136,4 +146,10 @@ export function takeSnapshot(reason) {
         logError(err, 'the-settings: could not save a restore point');
         return null;
     }
+}
+
+/** Whether any arrangement file exists: then a restore point can be taken, and a
+ * failure to take one is an error rather than "nothing to keep". */
+export function snapshotPossible() {
+    return SNAP_FILES.some((f) => GLib.file_test(snapTarget(f), GLib.FileTest.EXISTS));
 }

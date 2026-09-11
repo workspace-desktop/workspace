@@ -42,6 +42,7 @@ function offerPlan9Look(ctx) {
                 reason: 'pre-plan9',
                 what: 'The Plan 9 look',
                 apply: () => (applyTheme(plan9) ? null : 'Writing the theme failed. Check permissions and disk space.'),
+                files: ['theme.css'],
             });
             if (err) ctx.oops(err);
         } catch (e) { /* dismissed */ }
