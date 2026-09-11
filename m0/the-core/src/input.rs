@@ -487,16 +487,18 @@ impl TheCore {
                             // Escape leaves a rio menu, pick or sweep. The grab is
                             // dropped after this filter returns (see below), not from
                             // inside it.
-                            // Repeats of that Escape while its release is still owed
-                            // stay ours too; the client saw no key-down to match.
-                            if is_esc && state.pending_esc_release {
-                                return FilterResult::Intercept(());
-                            }
+                            // A rio interaction is checked before the stale-release guard
+                            // below: a lost release must never leave rio without Escape.
                             if is_esc && state.rio_interaction_active() {
                                 state.rio_cancel_pending = true;
                                 // The matching release is swallowed too (below), or the
                                 // focused client gets a key-up it never saw go down.
                                 state.pending_esc_release = true;
+                                return FilterResult::Intercept(());
+                            }
+                            // Repeats of an Escape whose release is still owed stay ours
+                            // too; the client saw no key-down to match.
+                            if is_esc && state.pending_esc_release {
                                 return FilterResult::Intercept(());
                             }
                             if mods.logo && is_t {

@@ -450,12 +450,17 @@ impl TheCore {
         }
     }
 
-    /// Put a floating window exactly into `rect`.
+    /// Put a floating window exactly into `rect`. A maximised or fullscreen window
+    /// drops that state first: under it a client ignores the configure's size.
     fn place_window_at(&mut self, window: &Window, rect: Rectangle<i32, Logical>) {
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
         self.space.map_element(window.clone(), rect.loc, true);
+        crate::layout::set_premaximize_geometry(window, None);
         if let Some(t) = window.toplevel() {
             t.with_pending_state(|state| {
                 crate::layout::set_tiled_states(state, false);
+                state.states.unset(XdgState::Maximized);
+                state.states.unset(XdgState::Fullscreen);
                 state.size = Some(rect.size);
             });
             t.send_pending_configure();
@@ -491,7 +496,10 @@ impl TheCore {
         let rect = pending.rect;
         // Float it wherever the workspace's layout put it, then place it.
         let out = self.output_name_for_window(window);
-        let floats = self.workspaces[self.active_workspace]
+        let Some(ws) = self.workspaces.get(self.active_workspace) else {
+            return;
+        };
+        let floats = ws
             .layout(&out)
             .zip(crate::layout::window_state(window))
             .is_some_and(|(l, s)| l.floats(s.id));
@@ -568,20 +576,24 @@ impl TheCore {
                 let pid = child.id();
                 // Its own list: the launcher's list is what `toggle_launcher` signals
                 // and what stops a second launcher from spawning.
+                let first = self.placeholder_children.is_empty();
                 self.placeholder_children.push(child);
-                // Reap on a slow repeat while any placeholder is alive, so one that
-                // exits later is never left a zombie until the next sweep.
-                let timer = smithay::reexports::calloop::timer::Timer::from_duration(
-                    Duration::from_millis(800),
-                );
-                let _ = self.loop_handle.insert_source(timer, |_, _, data| {
-                    data.state.reap_placeholders();
-                    if data.state.placeholder_children.is_empty() {
-                        smithay::reexports::calloop::timer::TimeoutAction::Drop
-                    } else {
-                        smithay::reexports::calloop::timer::TimeoutAction::ToDuration(Duration::from_secs(5))
-                    }
-                });
+                // One slow repeating reaper while any placeholder is alive, so one
+                // that exits later is never left a zombie until the next sweep. A
+                // second placeholder joins the timer that is already running.
+                if first {
+                    let timer = smithay::reexports::calloop::timer::Timer::from_duration(
+                        Duration::from_millis(800),
+                    );
+                    let _ = self.loop_handle.insert_source(timer, |_, _, data| {
+                        data.state.reap_placeholders();
+                        if data.state.placeholder_children.is_empty() {
+                            smithay::reexports::calloop::timer::TimeoutAction::Drop
+                        } else {
+                            smithay::reexports::calloop::timer::TimeoutAction::ToDuration(Duration::from_secs(5))
+                        }
+                    });
+                }
                 Some(pid)
             }
             Err(e) => {

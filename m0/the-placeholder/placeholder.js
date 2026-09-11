@@ -135,7 +135,7 @@ function ownWindowId(proxy) {
             'org.freedesktop.DBus.Properties.Get',
             new GLib.Variant('(ss)', ['org.theshell.Windows1', 'Windows']),
             Gio.DBusCallFlags.NONE,
-            2000,
+            500,
             null,
         );
         const [v] = reply.deep_unpack();
