@@ -218,7 +218,7 @@ impl CompositorHandler for TheCore {
             // or a rio sweep for this placeholder. Outside the commit dispatch,
             // like the focus below: the swap sends configures and a close to
             // other clients.
-            if !self.placeholders.is_empty() || self.rio.pending_sweep.is_some() {
+            if !self.placeholders.is_empty() || !self.rio.pending_sweeps.is_empty() {
                 let handle = self.loop_handle.clone();
                 let w = win.clone();
                 handle.insert_idle(move |data| {

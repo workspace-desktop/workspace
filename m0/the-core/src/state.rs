@@ -521,6 +521,9 @@ pub struct TheCore {
     /// Escape asked to end the rio interaction; acted on once the keyboard
     /// filter has returned, where dropping a pointer grab is safe.
     pub rio_cancel_pending: bool,
+    /// "New window" placeholders the compositor spawned (rio sweeps), reaped by
+    /// [`TheCore::reap_placeholders`].
+    pub placeholder_children: Vec<std::process::Child>,
     /// "New window" placeholders waiting for the app they launched (see
     /// [`crate::windows::PlaceholderWait`]).
     pub placeholders: Vec<crate::windows::PlaceholderWait>,
@@ -897,6 +900,7 @@ impl TheCore {
             xdg_activation_state,
             rio: crate::rio::RioState::default(),
             rio_cancel_pending: false,
+            placeholder_children: Vec::new(),
             placeholders: Vec::new(),
             layer_shell_state,
             shm_state,

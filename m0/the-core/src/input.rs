@@ -489,6 +489,9 @@ impl TheCore {
                             // inside it.
                             if is_esc && state.rio_interaction_active() {
                                 state.rio_cancel_pending = true;
+                                // The matching release is swallowed too (below), or the
+                                // focused client gets a key-up it never saw go down.
+                                state.pending_esc_release = true;
                                 return FilterResult::Intercept(());
                             }
                             if mods.logo && is_t {

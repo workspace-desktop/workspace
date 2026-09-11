@@ -395,9 +395,16 @@ app.connect('activate', () => {
         if (!target) {
             setBusy(false, `No app for "${wanted}" is installed. Pick one instead.`);
         } else {
+            // Wait until the compositor lists this window (bounded), so the launch
+            // has a placeholder to replace; a slow session must not lose the hand-over.
+            let tries = 0;
             GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
-                launch(target);
-                return GLib.SOURCE_REMOVE;
+                tries += 1;
+                if ((proxy && ownWindowId(proxy) > 0) || tries >= 16) {
+                    launch(target);
+                    return GLib.SOURCE_REMOVE;
+                }
+                return GLib.SOURCE_CONTINUE;
             });
         }
     }
