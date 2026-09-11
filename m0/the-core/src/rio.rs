@@ -210,11 +210,15 @@ fn short_label(s: &str) -> String {
 }
 
 impl TheCore {
-    /// Whether the active workspace is in Rio mode.
-    pub fn rio_active(&self) -> bool {
-        self.workspaces
-            .get(self.active_workspace)
-            .is_some_and(|w| w.kind == LayoutKind::Rio)
+    /// Whether the screen under `pos` runs Rio mode on the active workspace: the
+    /// workspace's own kind on the main screen, the `layout.outputs` entry on
+    /// another (a side screen may run Rio while the main one tiles, or the reverse).
+    pub fn rio_active_at(&self, pos: Point<f64, Logical>) -> bool {
+        let Some(ws) = self.workspaces.get(self.active_workspace) else {
+            return false;
+        };
+        let out = self.output_name_at(pos);
+        self.kind_for_output(ws.kind, &out) == LayoutKind::Rio
     }
 
     pub fn rio_interaction_active(&self) -> bool {

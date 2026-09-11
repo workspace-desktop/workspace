@@ -1048,7 +1048,7 @@ impl TheCore {
                         && !self.focused_layer_is_chrome()
                         && keyboard.modifier_state().logo
                         && button == BTN_RIGHT
-                        && self.rio_active()
+                        && self.rio_active_at(loc)
                         && !self.overview_showing()
                     {
                         self.rio_open_menu(loc);

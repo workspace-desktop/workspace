@@ -182,7 +182,8 @@ function build(ctx) {
             perScreenBox.remove(child);
             child = next;
         }
-        const others = outputs.filter((o) => o && typeof o.name === 'string' && !o.primary && o.enabled !== false);
+        // Mirrors only show their source's pixels and run no layout of their own.
+        const others = outputs.filter((o) => o && typeof o.name === 'string' && !o.primary && o.enabled !== false && !o.mirror_of);
         if (!others.length) {
             perScreenBox.append(dim('Only the main screen is connected.'));
             return;

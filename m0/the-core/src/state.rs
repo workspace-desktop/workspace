@@ -2503,12 +2503,30 @@ impl TheCore {
         let want = self.kind_for_output(self.workspaces[idx].kind, output_name);
         let have = self.workspaces[idx].kinds.get(output_name).copied();
         if have.is_some_and(|k| k != want) {
-            let snap = {
+            // Only THIS screen's windows go into the new layout: a floating layout's
+            // snapshot lists every window in the Space, and a tree built from all of
+            // them would pull the other monitors' windows onto this one.
+            let geo = self
+                .space
+                .outputs()
+                .find(|o| o.name() == output_name)
+                .and_then(|o| self.space.output_geometry(o));
+            let mut snap = {
                 let space = &mut self.space;
                 let layout = self.workspaces[idx].layout_mut(output_name);
                 layout.snapshot(space)
             };
+            if let Some(geo) = geo {
+                snap.items.retain(|(_, r, _)| {
+                    geo.contains((r.loc.x + r.size.w / 2, r.loc.y + r.size.h / 2))
+                });
+            }
             self.workspaces[idx].install_layout(output_name, want, crate::layout::build(want, snap, area));
+            // Lay it out now: a read-only caller (a render pass) may be the first to
+            // notice the change, and its windows must not keep the old geometry.
+            let space = &mut self.space;
+            self.workspaces[idx].layout_mut(output_name).arrange(space, area);
+            self.queue_redraw();
         }
         // Disjoint field borrows: `workspaces` and `space` are sibling fields, so both
         // can be borrowed mutably at once. The layout is created on demand for an
