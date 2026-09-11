@@ -14,6 +14,10 @@ import { applySnapshot, takeSnapshot } from './snapshots.js';
 
 export const TRIAL_SECONDS = 30;
 
+// One trial at a time: a second snapshot taken mid-countdown would make the first
+// countdown's revert discard whatever the second changed.
+let activeTrial = null;
+
 /**
  * Snapshot, apply, then offer to keep or revert.
  *
@@ -22,23 +26,28 @@ export const TRIAL_SECONDS = 30;
  * empty config directory) the change is applied without the countdown: there
  * is nothing to go back to.
  */
-export function trialApply(ctx, { reason, what, apply }) {
+export function trialApply(ctx, { reason, what, apply, onRevert = null }) {
+    if (activeTrial) return 'Decide on the change you just made first (Keep or Revert).';
     const dir = takeSnapshot(reason);
     const err = apply();
     if (err) return err;
     if (!dir) return null;
-    showKeepDialog(ctx, { what, dir });
+    showKeepDialog(ctx, { what, dir, onRevert });
     return null;
 }
 
-function showKeepDialog(ctx, { what, dir }) {
+function showKeepDialog(ctx, { what, dir, onRevert }) {
     const parent = typeof ctx?.getWindow === 'function' ? ctx.getWindow() : null;
+    // Modal over Settings: nothing else changes the arrangement until this is
+    // answered, so the revert restores exactly what the trial replaced.
     const win = new Gtk.Window({
         title: 'Keep the changes?',
         transient_for: parent,
+        modal: parent !== null,
         resizable: false,
         default_width: 400,
     });
+    activeTrial = win;
     win.add_css_class('theshell-trial');
 
     const box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 12 });
@@ -85,6 +94,9 @@ function showKeepDialog(ctx, { what, dir }) {
         const err = applySnapshot({ dir });
         if (err && typeof ctx?.oops === 'function') ctx.oops(err);
         win.close();
+        if (typeof onRevert === 'function') {
+            try { onRevert(); } catch (e) { logError(e, 'the-settings: onRevert threw'); }
+        }
     };
     const keep = () => {
         stop();
@@ -95,6 +107,7 @@ function showKeepDialog(ctx, { what, dir }) {
     // Closing the window is keeping: nothing surprising happens behind the user's back.
     win.connect('close-request', () => {
         stop();
+        if (activeTrial === win) activeTrial = null;
         return false;
     });
     win.present();

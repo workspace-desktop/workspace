@@ -14,7 +14,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 import { page, group, row, dim, readFile, readConfig, replaceConfig, addRow, ROOT } from '../lib/widgets.js';
-import { listSnapshots, applySnapshot, takeSnapshot } from '../lib/snapshots.js';
+import { listSnapshots, applySnapshot, takeSnapshot, snapshotLabel } from '../lib/snapshots.js';
 import { trialApply } from '../lib/trial.js';
 
 const PROFILES_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'profiles']);

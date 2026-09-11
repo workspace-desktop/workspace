@@ -57,7 +57,7 @@ export function listSnapshots() {
  * How a snapshot's name reads to a person. The directory is `YYYYMMDD-HHMMSS-reason`,
  * in UTC, because that sorts — but nobody thinks in UTC stamps.
  */
-function snapshotLabel(snap) {
+export function snapshotLabel(snap) {
     const m = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/.exec(snap.name);
     let when = snap.name;
     if (m) {
@@ -81,8 +81,16 @@ export function applySnapshot(snap) {
     // step there is no way back from — the shell script does the same before it writes.
     takeSnapshot('pre-restore');
     let restored = 0;
+    const absent = (readFile(GLib.build_filenamev([snap.dir, '.absent'])) || '')
+        .split('\n').map((l) => l.trim()).filter(Boolean);
     for (const f of SNAP_FILES) {
         const src = GLib.build_filenamev([snap.dir, f]);
+        if (absent.includes(f)) {
+            // Absent when the point was taken: remove what was created since.
+            const dest = snapTarget(f);
+            if (!GLib.file_test(dest, GLib.FileTest.EXISTS) || GLib.unlink(dest) === 0) restored += 1;
+            continue;
+        }
         if (!GLib.file_test(src, GLib.FileTest.EXISTS)) continue;
         const body = readFile(src);
         if (body === null) continue;
@@ -107,11 +115,18 @@ export function takeSnapshot(reason) {
     let copied = 0;
     try {
         GLib.mkdir_with_parents(dir, 0o755);
+        const absent = [];
         for (const f of SNAP_FILES) {
             const body = readFile(snapTarget(f));
-            if (body === null) continue;
+            if (body === null) {
+                absent.push(f);
+                continue;
+            }
             if (GLib.file_set_contents(GLib.build_filenamev([dir, f]), body)) copied += 1;
         }
+        // A file that did not exist is part of the arrangement too: a stock theme is
+        // no theme.css, and a restore must take a created one away again.
+        if (absent.length) GLib.file_set_contents(GLib.build_filenamev([dir, '.absent']), `${absent.join('\n')}\n`);
         // A restore point holding nothing is not a restore point; it is something that
         // would wipe the config it claims to protect.
         if (!copied) return null;

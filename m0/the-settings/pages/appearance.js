@@ -274,6 +274,7 @@ function build(ctx) {
                     what: `The ${picked.name} theme`,
                     apply: () => (applyTheme(picked) ? null
                         : `Writing ${THEME_TARGET} failed. Check permissions and disk space.`),
+                    onRevert: () => rebuildCards(),
                 });
                 if (err) ctx.oops(err);
                 else rebuildCards();
