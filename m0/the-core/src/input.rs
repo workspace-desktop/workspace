@@ -487,6 +487,11 @@ impl TheCore {
                             // Escape leaves a rio menu, pick or sweep. The grab is
                             // dropped after this filter returns (see below), not from
                             // inside it.
+                            // Repeats of that Escape while its release is still owed
+                            // stay ours too; the client saw no key-down to match.
+                            if is_esc && state.pending_esc_release {
+                                return FilterResult::Intercept(());
+                            }
                             if is_esc && state.rio_interaction_active() {
                                 state.rio_cancel_pending = true;
                                 // The matching release is swallowed too (below), or the

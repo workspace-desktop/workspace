@@ -23,6 +23,7 @@ use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRen
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::desktop::Window;
+use smithay::reexports::wayland_server::Resource;
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::utils::{IsAlive, Logical, Point, Rectangle, Scale, Transform};
 
@@ -133,6 +134,10 @@ pub enum RioPhase {
 pub struct PendingSweep {
     pub rect: Rectangle<i32, Logical>,
     pub since: Instant,
+    /// The placeholder process this sweep spawned: the run script execs gjs, so
+    /// the window's client pid is this pid, and no other placeholder can take
+    /// the rectangle.
+    pub pid: u32,
 }
 
 pub struct RioState {
@@ -288,9 +293,10 @@ impl TheCore {
         }
     }
 
-    /// A button changed while the Rio grab is held. Ends the interaction (the
-    /// grab checks `phase` afterwards) once it is complete or cancelled.
-    pub fn rio_button(&mut self, pressed: bool, pos: Point<f64, Logical>) {
+    /// A button changed while the Rio grab is held; `any_down` says whether any
+    /// button is still held after it. Ends the interaction (the grab checks
+    /// `phase` afterwards) once it is complete or cancelled.
+    pub fn rio_button(&mut self, pressed: bool, any_down: bool, pos: Point<f64, Logical>) {
         let Some(phase) = self.rio.phase.take() else {
             return;
         };
@@ -363,7 +369,7 @@ impl TheCore {
                         // The release of the picking click: keep waiting for the sweep.
                         self.rio.phase = Some(RioPhase::Sweep { purpose, anchor, current });
                     }
-                    Some(a) if !pressed => {
+                    Some(a) if !pressed && !any_down => {
                         let rect = sweep_rect(a, pos);
                         if sweep_is_big_enough(rect) {
                             self.rio_sweep_done(purpose, rect);
@@ -375,10 +381,11 @@ impl TheCore {
                 }
             }
             RioPhase::Moving { .. } => {
-                if pressed {
+                // A second button going up and down mid-drag changes nothing; the
+                // drag ends when the last button lifts, and the window stays put.
+                if pressed || any_down {
                     self.rio.phase = Some(phase);
                 }
-                // Released: the window stays where it was dragged.
             }
         }
         if self.rio.phase.is_none() {
@@ -411,13 +418,14 @@ impl TheCore {
 
     fn rio_sweep_done(&mut self, purpose: SweepPurpose, rect: Rectangle<i32, Logical>) {
         match purpose {
-            SweepPurpose::New => {
-                self.rio.pending_sweeps.push_back(PendingSweep { rect, since: Instant::now() });
-                self.spawn_placeholder(None);
-            }
-            SweepPurpose::NewTerminal => {
-                self.rio.pending_sweeps.push_back(PendingSweep { rect, since: Instant::now() });
-                self.spawn_placeholder(Some("terminal"));
+            SweepPurpose::New | SweepPurpose::NewTerminal => {
+                let launch = matches!(purpose, SweepPurpose::NewTerminal).then_some("terminal");
+                // Only a placeholder that really started can claim the rectangle.
+                if let Some(pid) = self.spawn_placeholder(launch) {
+                    self.rio
+                        .pending_sweeps
+                        .push_back(PendingSweep { rect, since: Instant::now(), pid });
+                }
             }
             SweepPurpose::Resize(window) => {
                 if window.alive() {
@@ -446,13 +454,23 @@ impl TheCore {
         self.rio
             .pending_sweeps
             .retain(|p| p.since.elapsed() <= SWEEP_WAIT);
-        if self.rio.pending_sweeps.is_empty() {
+        if self.rio.pending_sweeps.is_empty() || !window.alive() {
             return;
         }
         if crate::layout::app_id_of(window).as_deref() != Some("org.theshell.Placeholder") {
             return;
         }
-        let Some(pending) = self.rio.pending_sweeps.pop_front() else {
+        // The rectangle belongs to the placeholder process that was spawned for it.
+        let dh = self.display_handle.clone();
+        let pid = window
+            .toplevel()
+            .and_then(|t| dh.get_client(t.wl_surface().id()).ok())
+            .and_then(|c| c.get_credentials(&dh).ok())
+            .map(|c| c.pid as u32);
+        let Some(idx) = self.rio.pending_sweeps.iter().position(|p| Some(p.pid) == pid) else {
+            return;
+        };
+        let Some(pending) = self.rio.pending_sweeps.remove(idx) else {
             return;
         };
         let rect = pending.rect;
@@ -502,10 +520,11 @@ impl TheCore {
     }
 
     /// Spawn the "New window" placeholder; `launch` names an app to open right
-    /// away (`terminal`).
-    pub fn spawn_placeholder(&mut self, launch: Option<&str>) {
+    /// away (`terminal`). Returns the child's pid, which is also the pid of the
+    /// window it will map (the run script execs gjs).
+    pub fn spawn_placeholder(&mut self, launch: Option<&str>) -> Option<u32> {
         if self.shutdown_fade_started.is_some() {
-            return;
+            return None;
         }
         let script = crate::state::component_script(
             "THESHELL_PLACEHOLDER",
@@ -516,11 +535,11 @@ impl TheCore {
             Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {}
             Ok(_) => {
                 tracing::warn!(?script, "placeholder is not an executable file; not spawning");
-                return;
+                return None;
             }
             Err(e) => {
                 tracing::warn!(?script, error = %e, "placeholder not found; not spawning");
-                return;
+                return None;
             }
         }
         let mut command = std::process::Command::new(&script);
@@ -531,18 +550,29 @@ impl TheCore {
         self.reap_placeholders();
         match command.spawn() {
             Ok(child) => {
+                let pid = child.id();
                 // Its own list: the launcher's list is what `toggle_launcher` signals
                 // and what stops a second launcher from spawning.
                 self.placeholder_children.push(child);
+                // Reap on a slow repeat while any placeholder is alive, so one that
+                // exits later is never left a zombie until the next sweep.
                 let timer = smithay::reexports::calloop::timer::Timer::from_duration(
                     Duration::from_millis(800),
                 );
                 let _ = self.loop_handle.insert_source(timer, |_, _, data| {
                     data.state.reap_placeholders();
-                    smithay::reexports::calloop::timer::TimeoutAction::Drop
+                    if data.state.placeholder_children.is_empty() {
+                        smithay::reexports::calloop::timer::TimeoutAction::Drop
+                    } else {
+                        smithay::reexports::calloop::timer::TimeoutAction::ToDuration(Duration::from_secs(5))
+                    }
                 });
+                Some(pid)
             }
-            Err(e) => tracing::warn!(?script, error = %e, "failed to spawn the placeholder"),
+            Err(e) => {
+                tracing::warn!(?script, error = %e, "failed to spawn the placeholder");
+                None
+            }
         }
     }
 

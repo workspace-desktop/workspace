@@ -233,6 +233,7 @@ app.connect('activate', () => {
 
     let launching = false;
     let waitTimer = 0;
+    let launchTimer = 0;
 
     const tile = (a) => {
         const btn = new Gtk.Button({ has_frame: false });
@@ -382,6 +383,9 @@ app.connect('activate', () => {
     win.set_child(root);
     win.connect('close-request', () => {
         if (waitTimer) GLib.source_remove(waitTimer);
+        if (launchTimer) GLib.source_remove(launchTimer);
+        waitTimer = 0;
+        launchTimer = 0;
         return false;
     });
     win.present();
@@ -398,9 +402,10 @@ app.connect('activate', () => {
             // Wait until the compositor lists this window (bounded), so the launch
             // has a placeholder to replace; a slow session must not lose the hand-over.
             let tries = 0;
-            GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
+            launchTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
                 tries += 1;
                 if ((proxy && ownWindowId(proxy) > 0) || tries >= 16) {
+                    launchTimer = 0;
                     launch(target);
                     return GLib.SOURCE_REMOVE;
                 }

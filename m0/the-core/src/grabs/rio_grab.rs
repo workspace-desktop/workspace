@@ -61,8 +61,9 @@ impl PointerGrab<TheCore> for RioGrab {
     ) {
         handle.button(data, event);
         let pressed = event.state == ButtonState::Pressed;
+        let any_down = !handle.current_pressed().is_empty();
         let pos = handle.current_location();
-        data.rio_button(pressed, pos);
+        data.rio_button(pressed, any_down, pos);
         if !data.rio_interaction_active() {
             handle.unset_grab(self, data, event.serial, event.time, true);
         }
