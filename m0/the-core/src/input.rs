@@ -1041,16 +1041,13 @@ impl TheCore {
                     // FIRST, before Super-drag, a stack tab or a gutter under it could
                     // act on the window beneath. It gets the keyboard non-modally: the
                     // next window click takes it back.
-                    let on_demand = self.on_demand_layer_under(loc);
-                    if let Some(layer) = on_demand.clone() {
-                        self.focus_on_demand_layer(layer, serial);
-                    }
-
                     // Rio mode: Super + right button opens rio's menu where the
                     // pointer is, over a window or the desktop alike. The press
-                    // starts the grab that carries the whole interaction.
-                    if on_demand.is_none()
-                        && keyboard.modifier_state().logo
+                    // starts the grab that carries the whole interaction. A Super
+                    // chord is the compositor's, so the wallpaper's on-demand layer
+                    // under the pointer does not take it (VM finding: no menu on
+                    // the desktop).
+                    if keyboard.modifier_state().logo
                         && button == BTN_RIGHT
                         && button_state == ButtonState::Pressed
                         && self.rio_active()
@@ -1075,6 +1072,11 @@ impl TheCore {
                         );
                         pointer.frame(self);
                         return;
+                    }
+
+                    let on_demand = self.on_demand_layer_under(loc);
+                    if let Some(layer) = on_demand.clone() {
+                        self.focus_on_demand_layer(layer, serial);
                     }
 
                     // Super+drag a window from anywhere on it: LEFT moves (free-move if
