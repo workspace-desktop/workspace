@@ -221,6 +221,21 @@ impl TheCore {
         self.rio.phase.is_some()
     }
 
+    /// Whether the layer surface holding keyboard focus sits in the Top or Overlay
+    /// layer (the launcher, a bar's popover): those own the pointer's press. The
+    /// wallpaper and other background layers do not.
+    pub fn focused_layer_is_chrome(&self) -> bool {
+        use smithay::wayland::shell::wlr_layer::Layer;
+        let Some(surface) = self.focused_layer.as_ref().filter(|s| s.alive()) else {
+            return false;
+        };
+        self.space.outputs().any(|o| {
+            let map = smithay::desktop::layer_map_for_output(o);
+            map.layer_for_surface(surface, smithay::desktop::WindowSurfaceType::ALL)
+                .is_some_and(|l| matches!(l.layer(), Layer::Top | Layer::Overlay))
+        })
+    }
+
     /// Open the menu at `at`. The caller sets the [`crate::grabs::RioGrab`].
     pub fn rio_open_menu(&mut self, at: Point<f64, Logical>) {
         let mut items = vec![

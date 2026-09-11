@@ -1030,29 +1030,24 @@ impl TheCore {
                 // keyboard focus from the launcher, breaking Up/Down/Enter). Let the
                 // press fall straight through to pointer.button so the layer still gets
                 // it. Without this guard the launcher loses focus the moment it's clicked.
-                if ButtonState::Pressed == button_state
-                    && !pointer.is_grabbed()
-                    && self.focused_layer.is_none()
                 {
                     let loc = pointer.current_location();
-
-                    // An ON-DEMAND layer under the pointer (a bar set to keyboard:
-                    // on-demand, the wallpaper's edit HUD) takes the press — checked
-                    // FIRST, before Super-drag, a stack tab or a gutter under it could
-                    // act on the window beneath. It gets the keyboard non-modally: the
-                    // next window click takes it back.
                     // Rio mode: Super + right button opens rio's menu where the
                     // pointer is, over a window or the desktop alike. The press
                     // starts the grab that carries the whole interaction. A Super
                     // chord is the compositor's, so the wallpaper's on-demand layer
                     // under the pointer does not take it (VM finding: no menu on
                     // the desktop).
-                    if keyboard.modifier_state().logo
+                    // A click on the desktop hands the keyboard to the wallpaper's
+                    // on-demand layer; that must not silence the chord, while a Top or
+                    // Overlay layer holding it (the launcher) still does.
+                    if ButtonState::Pressed == button_state
+                        && !pointer.is_grabbed()
+                        && !self.focused_layer_is_chrome()
+                        && keyboard.modifier_state().logo
                         && button == BTN_RIGHT
-                        && button_state == ButtonState::Pressed
                         && self.rio_active()
                         && !self.overview_showing()
-                        && !pointer.is_grabbed()
                     {
                         self.rio_open_menu(loc);
                         let start_data = PointerGrabStartData {
@@ -1074,6 +1069,19 @@ impl TheCore {
                         return;
                     }
 
+                }
+
+                if ButtonState::Pressed == button_state
+                    && !pointer.is_grabbed()
+                    && self.focused_layer.is_none()
+                {
+                    let loc = pointer.current_location();
+
+                    // An ON-DEMAND layer under the pointer (a bar set to keyboard:
+                    // on-demand, the wallpaper's edit HUD) takes the press — checked
+                    // FIRST, before Super-drag, a stack tab or a gutter under it could
+                    // act on the window beneath. It gets the keyboard non-modally: the
+                    // next window click takes it back.
                     let on_demand = self.on_demand_layer_under(loc);
                     if let Some(layer) = on_demand.clone() {
                         self.focus_on_demand_layer(layer, serial);
