@@ -148,12 +148,6 @@ const EDGE_SHARE: f64 = 0.25;
 const INSERT_BAR: i32 = 6;
 /// The size a brand-new lane starts with.
 const DEFAULT_LANE: LaneSize = LaneSize::Proportion(0.5);
-/// The lane sizes a preset cycle walks through.
-pub const PRESETS: [LaneSize; 3] = [
-    LaneSize::Proportion(1.0 / 3.0),
-    LaneSize::Proportion(0.5),
-    LaneSize::Proportion(2.0 / 3.0),
-];
 
 /// One lane of the strip: its windows across the strip, in order, and its length.
 #[derive(Clone, Debug)]
@@ -372,24 +366,33 @@ impl Smeary {
             }
             let in_view = pos + len > view_pos && *pos < view_pos + view_len;
             let avail = (cross_len - gap() * (n - 1)).max(n * MIN_TILE.min(cross_len.max(1) / n.max(1)).max(1));
-            // Fixed windows take their size (clamped), the rest share what is left.
-            let fixed: Vec<Option<i32>> = lane
-                .wins
-                .iter()
-                .map(|w| self.fixed_cross.get(w).copied())
-                .collect();
-            let fixed_sum: i32 = fixed.iter().flatten().sum();
-            let auto_n = fixed.iter().filter(|f| f.is_none()).count() as i32;
+            // Fixed windows take their size, each clamped against what is still free
+            // after the fixed windows before it and a minimum for every window after
+            // it; the rest share what is left. Two oversized fixed windows in one lane
+            // then shrink in order instead of pushing the last window off the edge.
+            let mut extents: Vec<Option<i32>> = Vec::with_capacity(lane.wins.len());
+            let mut used = 0;
+            for (j, win) in lane.wins.iter().enumerate() {
+                let after = (n - 1 - j as i32).max(0);
+                match self.fixed_cross.get(win).copied() {
+                    Some(px) => {
+                        let room = (avail - used - after * MIN_TILE).max(MIN_TILE);
+                        let e = px.clamp(MIN_TILE, room);
+                        used += e;
+                        extents.push(Some(e));
+                    }
+                    None => {
+                        used += MIN_TILE;
+                        extents.push(None);
+                    }
+                }
+            }
+            let fixed_sum: i32 = extents.iter().flatten().sum();
+            let auto_n = extents.iter().filter(|e| e.is_none()).count() as i32;
             let auto_each = if auto_n > 0 { ((avail - fixed_sum).max(auto_n * MIN_TILE)) / auto_n } else { 0 };
             let mut cross = cross0;
             for (j, win) in lane.wins.iter().enumerate() {
-                // A fixed window keeps room for every window after it.
-                let after = (n - 1 - j as i32).max(0);
-                let room = (avail - after * MIN_TILE).max(MIN_TILE);
-                let mut extent = match fixed[j] {
-                    Some(px) => px.clamp(MIN_TILE, room),
-                    None => auto_each,
-                };
+                let mut extent = extents[j].unwrap_or(auto_each);
                 if j as i32 == n - 1 {
                     // The last window absorbs rounding so the lane ends on the edge.
                     extent = (cross0 + cross_len - cross).max(MIN_TILE);
@@ -631,18 +634,6 @@ impl Smeary {
             }
             _ => {}
         }
-    }
-
-    /// Cycle the lane holding `win` through the preset sizes.
-    pub fn cycle_preset(&mut self, win: WinId) -> bool {
-        let Some((i, _)) = self.lane_of(win) else { return false };
-        let cur = self.lanes[i].size;
-        let next = match PRESETS.iter().position(|p| *p == cur) {
-            Some(k) => PRESETS[(k + 1) % PRESETS.len()],
-            None => PRESETS[1],
-        };
-        self.lanes[i].size = next;
-        true
     }
 
     /// Insert `win` as a lane of its own after the active lane and bring it into view.
@@ -1114,6 +1105,21 @@ mod tests {
         let last = geo.tiles.iter().find(|(w, _)| *w == 2).unwrap().1;
         assert!(last.loc.y + last.size.h <= 600 - gap(), "last tile stays inside: {last:?}");
         assert!(last.size.h >= MIN_TILE);
+        // Two oversized fixed windows in a three-window lane shrink in order; the
+        // third still fits inside the lane (CodeRabbit).
+        let mut t = strip(Axis::Horizontal, &[&[1, 2, 3]]);
+        t.view_len = 1000 - 2 * gap();
+        t.fixed_cross.insert(1, 100_000);
+        t.fixed_cross.insert(2, 100_000);
+        let geo = t.geometry(a);
+        let lane_end = 600 - gap();
+        for (w, r) in &geo.tiles {
+            assert!(r.loc.y >= gap() && r.loc.y + r.size.h <= lane_end, "window {w} inside the lane: {r:?}");
+            assert!(r.size.h >= MIN_TILE, "window {w} keeps its minimum: {r:?}");
+        }
+        let (_, r2) = geo.tiles.iter().find(|(w, _)| *w == 2).unwrap();
+        let (_, r3) = geo.tiles.iter().find(|(w, _)| *w == 3).unwrap();
+        assert!(r2.loc.y + r2.size.h + gap() <= r3.loc.y, "windows 2 and 3 do not overlap");
         // A drag through the whole span cannot push a lane past the view.
         s.resize_gutter(&lane_gutter, 5.0);
         assert_eq!(Smeary::lane_len(s.lanes[0].size, s.view_len), s.view_len);
