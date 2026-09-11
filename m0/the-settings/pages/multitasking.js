@@ -9,7 +9,7 @@ import Gio from 'gi://Gio';
 
 import { page, group, comboRow, row, dim, plannedRow, spinRow, switchRow, readConfig, writeConfigPatch } from '../lib/widgets.js';
 import { trialApply } from '../lib/trial.js';
-import { THEMES, applyTheme } from './appearance.js';
+import { THEMES, applyTheme, currentThemeId } from './appearance.js';
 
 const LAYOUTS = ['mixed', 'tiled', 'rows', 'monocle', 'spiral', 'dwindle', 'rio', 'floating'];
 const LAYOUT_LABELS = [
@@ -25,9 +25,10 @@ const LAYOUT_LABELS = [
 
 // Rio mode was just chosen: offer the Plan 9 look with it. The theme goes on
 // through the trial countdown, so a look that does not suit reverts on its own.
+let plan9Declined = false; // asked once per Settings run; a "Not now" is remembered
 function offerPlan9Look(ctx) {
     const plan9 = THEMES.find((t) => t.id === 'plan9');
-    if (!plan9) return;
+    if (!plan9 || plan9Declined || currentThemeId() === 'plan9') return;
     const dialog = new Gtk.AlertDialog({
         message: 'Switch to the Plan 9 look too?',
         detail: 'Rio mode works with any theme. The Plan 9 theme gives bars and menus rio\'s pale yellow and greygreen. It can be kept or reverted within 30 seconds, and Appearance has it later too.',
@@ -37,7 +38,10 @@ function offerPlan9Look(ctx) {
     });
     dialog.choose(ctx.getWindow(), null, (d, res) => {
         try {
-            if (d.choose_finish(res) !== 1) return;
+            if (d.choose_finish(res) !== 1) {
+                plan9Declined = true;
+                return;
+            }
             const err = trialApply(ctx, {
                 reason: 'pre-plan9',
                 what: 'The Plan 9 look',

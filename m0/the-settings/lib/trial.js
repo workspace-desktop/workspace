@@ -10,7 +10,7 @@
 import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 
-import { applySnapshot, snapshotPossible, takeSnapshot } from './snapshots.js';
+import { applySnapshot, removeSnapshotDir, snapshotPossible, takeSnapshot } from './snapshots.js';
 
 export const TRIAL_SECONDS = 30;
 
@@ -35,7 +35,11 @@ export function trialApply(ctx, { reason, what, apply, onRevert = null, files = 
         return 'Could not save a restore point, so nothing was changed. Check ~/.local/state/workspace.';
     }
     const err = apply();
-    if (err) return err;
+    if (err) {
+        // Nothing changed, so the point taken for it would only be clutter.
+        if (dir) removeSnapshotDir(dir);
+        return err;
+    }
     if (!dir) return null;
     showKeepDialog(ctx, { what, dir, onRevert, files });
     return null;

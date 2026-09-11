@@ -176,7 +176,7 @@ export const THEMES = [
 ];
 const themeSource = (t) => (t.file ? readFile(GLib.build_filenamev([ROOT, t.file])) : '');
 
-function currentThemeId() {
+export function currentThemeId() {
     const cur = readFile(THEME_TARGET);
     if (cur === null || cur.trim() === '') return 'stock';
     for (const t of THEMES) {
@@ -269,6 +269,7 @@ function build(ctx) {
         for (const t of THEMES) {
             if (t.file && themeSource(t) === null) continue; // not shipped here
             cards.append(themeCard(t, t.id === cur, (picked) => {
+                if (picked.id === currentThemeId()) return; // already on it: nothing to try
                 const err = trialApply(ctx, {
                     reason: 'pre-theme',
                     what: `The ${picked.name} theme`,

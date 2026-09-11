@@ -7,6 +7,7 @@ import Gio from 'gi://Gio';
 
 import { readFile } from './widgets.js';
 
+
 export const CONFIG_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell']);
 /**
  * Where each snapshotted file actually LIVES.
@@ -75,6 +76,9 @@ export function snapshotLabel(snap) {
         good: 'after a session that stayed up',
         manual: 'saved by hand',
         'pre-restore': 'replaced by a restore',
+        'pre-profile': 'before a pre-made workspace',
+        'pre-theme': 'before a theme',
+        'pre-plan9': 'before the Plan 9 look',
     }[snap.reason] || snap.reason || '';
     return why ? `${when} — ${why}` : when;
 }
@@ -105,7 +109,9 @@ export function applySnapshot(snap, only = null) {
         const body = readFile(src);
         if (body === null) continue;
         try {
-            const dest = snapTarget(f);
+            // Write through a symlinked dotfile (stow, chezmoi) rather than replacing
+            // the link, the way the shell's `cp -p` does.
+            const dest = resolveLink(snapTarget(f));
             GLib.mkdir_with_parents(GLib.path_get_dirname(dest), 0o755);
             const tmp = `${dest}.restore-tmp`;
             if (!GLib.file_set_contents(tmp, body)) continue;
@@ -138,8 +144,13 @@ export function takeSnapshot(reason) {
         // no theme.css, and a restore must take a created one away again.
         if (absent.length) GLib.file_set_contents(GLib.build_filenamev([dir, '.absent']), `${absent.join('\n')}\n`);
         // A restore point holding nothing is not a restore point; it is something that
-        // would wipe the config it claims to protect.
-        if (!copied) return null;
+        // would wipe the config it claims to protect. Its directory goes too, or the
+        // `.absent` list alone would make it one.
+        if (!copied) {
+            removeSnapshotDir(dir);
+            return null;
+        }
+        pruneSnapshots(dir);
         GLib.file_set_contents(GLib.build_filenamev([dir, '.reason']), `${reason}\n`);
         return dir;
     } catch (err) {
@@ -152,4 +163,46 @@ export function takeSnapshot(reason) {
  * failure to take one is an error rather than "nothing to keep". */
 export function snapshotPossible() {
     return SNAP_FILES.some((f) => GLib.file_test(snapTarget(f), GLib.FileTest.EXISTS));
+}
+
+/** Follow a symlink at `path` (one level, relative links resolved) so a restore
+ * writes through it; a plain file or a missing one is returned as is. */
+export function resolveLink(path) {
+    try {
+        if (!GLib.file_test(path, GLib.FileTest.IS_SYMLINK)) return path;
+        const target = GLib.file_read_link(path);
+        return GLib.path_is_absolute(target) ? target : GLib.build_filenamev([GLib.path_get_dirname(path), target]);
+    } catch (e) {
+        return path;
+    }
+}
+
+/** Remove a restore point directory and its files. */
+export function removeSnapshotDir(dir) {
+    try {
+        const d = Gio.File.new_for_path(dir);
+        const e = d.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+        try {
+            let info;
+            while ((info = e.next_file(null)) !== null) {
+                GLib.unlink(GLib.build_filenamev([dir, info.get_name()]));
+            }
+        } finally {
+            e.close(null);
+        }
+        GLib.rmdir(dir);
+    } catch (e) {
+        // Best effort: an undeletable directory is the file system's problem, not a crash.
+    }
+}
+
+/** Keep the newest KEEP restore points, as session/lib/snapshot.sh does; `protect` is
+ * never removed (the point a restore is about to put back). */
+export const KEEP_SNAPSHOTS = 10;
+export function pruneSnapshots(protect = null) {
+    const all = listSnapshots().sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
+    for (const snap of all.slice(KEEP_SNAPSHOTS)) {
+        if (protect && snap.dir === protect) continue;
+        removeSnapshotDir(snap.dir);
+    }
 }
