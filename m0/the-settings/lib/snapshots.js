@@ -143,10 +143,18 @@ export function takeSnapshot(reason, { protect = null, allowEmpty = false } = {}
         if (GLib.mkdir_with_parents(dir, 0o755) !== 0) return null;
         const absent = [];
         for (const f of SNAP_FILES) {
-            const body = readFile(snapTarget(f));
-            if (body === null) {
+            const path = snapTarget(f);
+            // Absent means the file is not there. A file that is there but cannot
+            // be read is not "absent": a restore would delete it, so no point is
+            // taken at all.
+            if (!GLib.file_test(path, GLib.FileTest.EXISTS)) {
                 absent.push(f);
                 continue;
+            }
+            const body = readFile(path);
+            if (body === null) {
+                removeSnapshotDir(dir);
+                return null;
             }
             if (GLib.file_set_contents(GLib.build_filenamev([dir, f]), body)) copied += 1;
         }
