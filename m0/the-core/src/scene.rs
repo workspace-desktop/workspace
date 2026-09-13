@@ -156,6 +156,9 @@ pub struct Tween {
 /// can shrink away after its surface is gone; the elements hold the textures.
 pub struct Snapshot {
     pub output: String,
+    /// The GL context that imported the textures: only a renderer sharing it
+    /// may draw them, since a texture name means nothing to another context.
+    pub context: smithay::backend::renderer::ContextId<smithay::backend::renderer::gles::GlesTexture>,
     pub rect: Rectangle<i32, Logical>,
     /// How many windows were above it in the stack when it was drawn: a covered
     /// window that closes shrinks away behind what covered it.
@@ -658,8 +661,14 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
     // Closing pictures go back in at the depth they had: a covered window that
     // closes shrinks away behind what covered it, a top one above everything.
     state.polish.closing.retain(|c| progress(c.since, CLOSE_MS, now) < 1.0);
+    let context = smithay::backend::renderer::Renderer::context_id(renderer);
     let mut closing: Vec<(usize, Vec<SceneElement>)> = Vec::new();
-    for c in state.polish.closing.iter().filter(|c| c.snap.output == out_name) {
+    for c in state
+        .polish
+        .closing
+        .iter()
+        .filter(|c| c.snap.output == out_name && c.snap.context == context)
+    {
         let t = ease_out(progress(c.since, CLOSE_MS, now));
         let fade = (1.0 - t) as f32;
         let k = 1.0 - (1.0 - END_SCALE) * t;
@@ -742,6 +751,7 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
                         (id, out_name.clone()),
                         Snapshot {
                             output: out_name.clone(),
+                            context: context.clone(),
                             rect: Rectangle::new(actual.loc - output_geo.loc, actual.size),
                             depth: depth - 1,
                             elements: elements.iter().map(Rc::clone).collect(),
