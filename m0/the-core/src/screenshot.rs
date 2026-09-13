@@ -326,7 +326,7 @@ pub fn capture_offscreen(
                 .map(Into::into),
         );
         elements.extend(
-            crate::scene::scene_elements(state, renderer, output)
+            crate::scene::scene_elements(state, renderer, output, false)
                 .into_iter()
                 .map(Into::into),
         );

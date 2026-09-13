@@ -1716,7 +1716,7 @@ fn paint_surface(
         // The 1:1 scene: layers and windows as space_render_elements ordered them,
         // with rounded corners and the window animations (crate::scene).
         elements.extend(
-            crate::scene::scene_elements(state, renderer, mirror_src.as_ref().unwrap_or(output))
+            crate::scene::scene_elements(state, renderer, mirror_src.as_ref().unwrap_or(output), mirror_src.is_none())
                 .into_iter()
                 .map(Into::into),
         );

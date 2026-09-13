@@ -407,7 +407,9 @@ config writer), and a hand-edited file is picked up at the next boot/hotplug.
 
 The compositor rounds every app window's corners with a texture shader; popups and
 a window's own shadow outside its geometry are not touched, and a rounded window
-does not go on a hardware plane. `radius` is clamped to 0..64 and read live within
+does not go on a hardware plane. A fullscreen or maximised window stays square (and
+free to go on a plane), as does the rare window with a rotated or flipped buffer,
+and a subsurface that is a single-pixel buffer (a solid fill) is drawn plain. `radius` is clamped to 0..64 and read live within
 two seconds, like `layout.gap`. With `animations` on, a new window grows in over
 160 ms, a closed window's last picture shrinks away over 130 ms, and a window the
 layout moves or resizes glides there over 180 ms while input already goes by its

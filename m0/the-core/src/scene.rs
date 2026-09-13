@@ -322,9 +322,11 @@ uniform sampler2D tex;
 uniform float alpha;
 varying vec2 v_coords;
 
-// The drawn size in pixels, the rounded rectangle relative to it (x, y, w, h),
-// the corner radius, and an extra fade for an opening or closing window.
+// The drawn size in pixels, the source crop in texture units (x, y, w, h), the
+// rounded rectangle relative to the drawn rectangle (x, y, w, h), the corner
+// radius, and an extra fade for an opening or closing window.
 uniform vec2 size;
+uniform vec4 src_uv;
 uniform vec4 clip;
 uniform float radius;
 uniform float fade;
@@ -343,7 +345,8 @@ void main() {
     // Only the corner squares of the rectangle are touched: a popup or a
     // shadow drawn outside it keeps every pixel.
     float keep = 1.0;
-    vec2 p = v_coords * size - clip.xy;
+    // v_coords are texture units over the source crop; back to drawn pixels.
+    vec2 p = (v_coords - src_uv.xy) / src_uv.zw * size - clip.xy;
     // A radius larger than half the rectangle would turn clamp's bounds around.
     float r = min(radius, 0.5 * min(clip.z, clip.w));
     if (r > 0.0 && p.x >= 0.0 && p.y >= 0.0 && p.x <= clip.z && p.y <= clip.w) {
@@ -375,6 +378,7 @@ fn clip_program(renderer: &mut GlesRenderer) -> Option<GlesTexProgram> {
             CLIP_FRAG,
             &[
                 UniformName::new("size", UniformType::_2f),
+                UniformName::new("src_uv", UniformType::_4f),
                 UniformName::new("clip", UniformType::_4f),
                 UniformName::new("radius", UniformType::_1f),
                 UniformName::new("fade", UniformType::_1f),
@@ -498,15 +502,31 @@ impl RenderElement<GlesRenderer> for Clipped {
         damage: &[Rectangle<i32, Physical>],
         opaque_regions: &[Rectangle<i32, Physical>],
     ) -> Result<(), GlesError> {
-        let Some(program) = self.program.as_ref() else {
+        // A rotated or flipped buffer maps texture units to another corner of
+        // the drawn rectangle; those (rare) windows are drawn square.
+        let Some(program) = self.program.as_ref().filter(|_| self.inner.transform() == Transform::Normal) else {
             return self.inner.draw(frame, src, dst, damage, opaque_regions);
         };
+        let tex = match self.inner.texture() {
+            smithay::backend::renderer::element::surface::WaylandSurfaceTexture::Texture(t) => {
+                smithay::backend::renderer::Texture::size(t)
+            }
+            _ => return self.inner.draw(frame, src, dst, damage, opaque_regions),
+        };
+        let (tw, th) = (tex.w.max(1) as f32, tex.h.max(1) as f32);
+        let src_uv = (
+            src.loc.x as f32 / tw,
+            src.loc.y as f32 / th,
+            (src.size.w as f32 / tw).max(1e-6),
+            (src.size.h as f32 / th).max(1e-6),
+        );
         // `dst` is the natural geometry, or a scaled copy of it under a rescale
         // wrapper: the clip follows the same scaling.
         let rx = dst.size.w as f64 / self.natural.size.w.max(1) as f64;
         let ry = dst.size.h as f64 / self.natural.size.h.max(1) as f64;
         let uniforms = vec![
             Uniform::new("size", (dst.size.w as f32, dst.size.h as f32)),
+            Uniform::new("src_uv", src_uv),
             Uniform::new(
                 "clip",
                 (
@@ -600,8 +620,11 @@ fn layer_elements(
 
 /// The 1:1 scene for `output`, front to back: overlay and top layers, the closing
 /// pictures, the window stack (top-most first), then bottom and background
-/// layers. What `space_render_elements` gave, with the polish.
-pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output) -> Vec<SceneElement> {
+/// layers. What `space_render_elements` gave, with the polish. `record` keeps the
+/// windows' pictures for the close animation: only the output's own render pass
+/// on its own renderer passes true, since a texture belongs to the GL context
+/// that imported it and a mirror or a screenshot may run on another.
+pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output, record: bool) -> Vec<SceneElement> {
     let scale = output.current_scale().fractional_scale();
     let Some(output_geo) = state.space.output_geometry(output) else {
         return Vec::new();
@@ -675,6 +698,13 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
         };
         let surface = toplevel.wl_surface().clone();
         let id = crate::layout::window_state(&window).map(|s| s.id);
+        // A fullscreen or maximised window fills its screen edge to edge: square,
+        // and free to go on a hardware plane.
+        let radius = {
+            use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
+            let states = toplevel.current_state().states;
+            if states.contains(XdgState::Fullscreen) || states.contains(XdgState::Maximized) { 0.0 } else { radius }
+        };
 
         // Popups first (in front), never clipped: a menu hangs outside the window.
         for (popup, offset) in PopupManager::popups_for_surface(&surface) {
@@ -699,7 +729,7 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
 
         let (presented, opening) = match id {
             Some(id) if animate => {
-                if !elements.is_empty() {
+                if record && !elements.is_empty() {
                     // The picture for a later close: the same elements, shared.
                     state.polish.snapshots.insert(
                         (id, out_name.clone()),

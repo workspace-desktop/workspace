@@ -318,7 +318,7 @@ pub fn init_winit(
                             .map(WinitSceneElements::Chrome)
                             .collect();
                         elements.extend(
-                            crate::scene::scene_elements(state, renderer, &output)
+                            crate::scene::scene_elements(state, renderer, &output, true)
                                 .into_iter()
                                 .map(WinitSceneElements::Scene),
                         );
