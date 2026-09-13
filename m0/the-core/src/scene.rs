@@ -203,19 +203,36 @@ impl Polish {
         }
     }
 
-    /// The open animation's progress for a window drawn now: starts it on the
-    /// first draw, ends it (and forgets it) once done. None when not opening.
-    fn opening(&mut self, id: WinId, now: Instant) -> Option<f64> {
+    /// The open animation's progress for a window drawn now: a live pass starts
+    /// it on the first draw and forgets it once done; a capture (`live` false)
+    /// only reads what is under way. None when not opening.
+    fn opening(&mut self, id: WinId, now: Instant, live: bool) -> Option<f64> {
         let since = match self.opened.get_mut(&id) {
             None => return None,
-            Some(slot) => *slot.get_or_insert(now),
+            Some(Some(since)) => *since,
+            Some(slot) if live => *slot.insert(now),
+            Some(_) => return None,
         };
         let t = progress(since, OPEN_MS, now);
         if t >= 1.0 {
-            self.opened.remove(&id);
+            if live {
+                self.opened.remove(&id);
+            }
             return None;
         }
         Some(ease_out(t))
+    }
+
+    /// Where window `id` is drawn, without changing anything: what a capture
+    /// uses, so a screenshot neither starts a glide nor moves its baseline.
+    fn peek_rect(&self, id: WinId, actual: Rectangle<i32, Logical>, now: Instant) -> Rectangle<i32, Logical> {
+        match self.tweens.get(&id) {
+            Some(tw) if tw.to == actual => {
+                let t = progress(tw.since, MOVE_MS, now);
+                if t >= 1.0 { actual } else { lerp_rect(tw.from, tw.to, ease_out(t)) }
+            }
+            _ => actual,
+        }
     }
 
     /// A layout pass finished: windows no longer placed are forgotten. The
@@ -758,8 +775,12 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
                         },
                     );
                 }
-                let presented = state.polish.presented_rect(id, actual, now, !grabbed);
-                let opening = if elements.is_empty() { None } else { state.polish.opening(id, now) };
+                let presented = if record {
+                    state.polish.presented_rect(id, actual, now, !grabbed)
+                } else {
+                    state.polish.peek_rect(id, actual, now)
+                };
+                let opening = if elements.is_empty() { None } else { state.polish.opening(id, now, record) };
                 (presented, opening)
             }
             _ => (actual, None),
