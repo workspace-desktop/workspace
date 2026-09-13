@@ -53,7 +53,10 @@ export function reap(pid) {
 // non-file URIs for %u/%U, for a scheme handler (a browser for https:).
 // Returns the launched process's pid when the launch gave one (a direct spawn, or a
 // GIO launch that forked), else 0: a DBus activation hands the app to the session.
-export function spawnOnCore(info, paths = [], uris = [], extraEnv = []) {
+// `ctx`, when given, is the caller's launch context (a GdkAppLaunchContext from the
+// placeholder): the GIO paths launch through it, so a DBus activation carries the
+// token that context minted rather than none.
+export function spawnOnCore(info, paths = [], uris = [], extraEnv = [], launchCtx = null) {
     // Terminal=true (btop, vim, a game's console launcher): the entry wants a
     // terminal around its command, and only GIO knows the user's terminal and how
     // to wrap for it. Launch through GIO then — with the layer-shell preload
@@ -62,7 +65,7 @@ export function spawnOnCore(info, paths = [], uris = [], extraEnv = []) {
     // so the host-display half does not apply; app.slice is the one thing this
     // path forgoes.
     if (typeof info.get_boolean === 'function' && info.get_boolean('Terminal')) {
-        const ctx = launchContext(extraEnv);
+        const ctx = launchContext(extraEnv, launchCtx);
         const files = paths.map((p) => Gio.File.new_for_path(p));
         log(`spawnOnCore: ${info.get_id() || '?'} -> a terminal (Terminal=true)`);
         const ok = uris.length ? info.launch_uris(uris, ctx) : info.launch(files, ctx);
@@ -74,7 +77,7 @@ export function spawnOnCore(info, paths = [], uris = [], extraEnv = []) {
     // (may open on the host, but launching beats refusing).
     if (!cmd) {
         const files = paths.map((p) => Gio.File.new_for_path(p));
-        const ctx = launchContext(extraEnv);
+        const ctx = launchContext(extraEnv, launchCtx);
         if (uris.length) {
             if (!info.launch_uris(uris, ctx)) throw new Error(`launch failed for ${info.get_id()}`);
             return ctx._launchedPid || 0;
@@ -125,9 +128,10 @@ export function spawnOnCore(info, paths = [], uris = [], extraEnv = []) {
 // working directory (a .desktop entry's Path=), or null for ours. Returns the
 // spawned pid (under app.slice that is systemd-run, the app's parent), or 0.
 // A GIO launch context carrying the same environment the direct spawn uses: the
-// layer-shell preload stripped and `extraEnv` applied.
-function launchContext(extraEnv = []) {
-    const ctx = new Gio.AppLaunchContext();
+// layer-shell preload stripped and `extraEnv` applied. `base` is a caller's own
+// context to prepare instead of a fresh one.
+function launchContext(extraEnv = [], base = null) {
+    const ctx = base instanceof Gio.AppLaunchContext ? base : new Gio.AppLaunchContext();
     // GIO reports the pid of a process it forked itself; a DBus activation
     // reports none. The placeholder ties its app id fallback to this pid.
     ctx._launchedPid = 0;
@@ -277,7 +281,7 @@ export function discoverApps() {
             icon: info.get_icon(),
             mtime: mtimeOf(desktopPath),
             info,
-            launch: (extraEnv = []) => spawnOnCore(info, [], [], extraEnv),
+            launch: (extraEnv = [], ctx = null) => spawnOnCore(info, [], [], extraEnv, ctx),
         });
     }
 

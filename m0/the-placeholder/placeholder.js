@@ -151,16 +151,18 @@ function ownWindowId(proxy) {
     return 0;
 }
 
-// An xdg-activation token for launching `info` from this window, or null when the
-// compositor offers none. GDK asks the compositor and round-trips.
-function activationToken(win, info) {
+// A launch context from this window's display and an xdg-activation token minted
+// through it for launching `info`, or a null token when the compositor offers
+// none. GDK asks the compositor and round-trips. The same context goes into the
+// launch, so a DBus activation carries a token from the same source.
+function activationContext(win, info) {
     try {
         const display = win.get_display();
         const ctx = display.get_app_launch_context();
         const token = ctx.get_startup_notify_id(info, []);
-        return typeof token === 'string' && token.length > 0 ? token : null;
+        return { ctx, token: typeof token === 'string' && token.length > 0 ? token : null };
     } catch (e) {
-        return null;
+        return { ctx: null, token: null };
     }
 }
 
@@ -288,7 +290,8 @@ app.connect('activate', () => {
         const id = proxy ? ownWindowId(proxy) : 0;
         const info = a.info
             ?? (a.exec ? Gio.AppInfo.create_from_commandline(a.exec, a.name, Gio.AppInfoCreateFlags.NONE) : null);
-        const token = info ? activationToken(win, info) : null;
+        const { ctx, token: minted } = info ? activationContext(win, info) : { ctx: null, token: null };
+        let token = minted;
         const hint = a.info?.get_id?.() || a.name || '';
         // Registered before the launch, so a window that maps at once is not
         // missed, and again after it with the launched pid: the compositor lets
@@ -302,10 +305,26 @@ app.connect('activate', () => {
             }
         };
         register(0);
+        // A GIO launch through the context mints a token of its own for a DBus
+        // activation; it is announced before the launch goes out, so the
+        // registration follows it.
+        if (ctx) {
+            ctx.connect('launch-started', (_c, _info, platformData) => {
+                try {
+                    const pd = platformData?.deep_unpack?.() || {};
+                    const raw = pd['activation-token'] ?? pd['startup-notification-id'];
+                    const t = raw && typeof raw.deep_unpack === 'function' ? raw.deep_unpack() : raw;
+                    if (typeof t === 'string' && t.length > 0 && t !== token) {
+                        token = t;
+                        register(0);
+                    }
+                } catch (e) { /* no token in the launch data */ }
+            });
+        }
         const env = token ? [`XDG_ACTIVATION_TOKEN=${token}`, `DESKTOP_STARTUP_ID=${token}`] : [];
         let pid = 0;
         try {
-            const r = a.launch(env);
+            const r = a.launch(env, ctx);
             if (Number.isInteger(r) && r > 0) pid = r;
         } catch (e) {
             logError(e, `the-placeholder: could not launch ${a.name}`);
