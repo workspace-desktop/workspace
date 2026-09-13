@@ -2124,12 +2124,9 @@ impl TheCore {
             .elements()
             .filter_map(|w| Some((crate::layout::window_state(w)?.id, self.space.element_geometry(w)?)))
             .collect();
-        // No glide while a pointer grab is moving things (a gutter drag arranges
-        // on every motion): the tiles follow the hand at once.
-        let grabbed = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
-        let animate = self.window_animations() && !grabbed;
-        self.polish.note_arranged(&placed, animate);
-        if animate && self.polish.anim_active(std::time::Instant::now()) {
+        self.polish.note_arranged(&placed);
+        if self.window_animations() {
+            // The next frame notices the moves and starts the glides.
             self.queue_redraw();
         }
     }

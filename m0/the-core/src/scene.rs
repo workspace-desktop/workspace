@@ -213,56 +213,55 @@ impl Polish {
         Some(ease_out(t))
     }
 
-    /// A layout pass finished. Every window whose rectangle moved glides there
-    /// from where it was drawn last; a window placed for the first time just
-    /// takes its place. Windows no longer placed are forgotten.
-    pub fn note_arranged(&mut self, placed: &[(WinId, Rectangle<i32, Logical>)], animate: bool) {
-        let now = Instant::now();
+    /// A layout pass finished: windows no longer placed are forgotten. The
+    /// glides themselves start at frame time (see [`Self::presented_rect`]),
+    /// since geometry changes on more paths than the layout pass.
+    pub fn note_arranged(&mut self, placed: &[(WinId, Rectangle<i32, Logical>)]) {
         let seen: HashSet<WinId> = placed.iter().map(|(id, _)| *id).collect();
-        for (id, rect) in placed {
-            match self.last_arranged.insert(*id, *rect) {
-                Some(prev) if prev != *rect && animate => {
-                    let from = self.presented_rect(*id, prev, now);
-                    self.tweens.insert(*id, Tween { from, to: *rect, since: now });
-                }
-                _ => {}
-            }
-        }
         self.last_arranged.retain(|id, _| seen.contains(id));
         self.tweens.retain(|id, _| seen.contains(id));
         self.opened.retain(|id, _| seen.contains(id));
         self.snapshots.retain(|(id, _), _| seen.contains(id));
     }
 
-    /// A frame found the window somewhere other than where the last arrangement
-    /// put it, with no glide under way: a drag or a resize moved it directly.
-    /// The baseline follows, so the next arrangement glides from where the window
-    /// really is instead of from where it was last laid out.
-    fn sync_baseline(&mut self, id: WinId, actual: Rectangle<i32, Logical>) {
-        if !self.tweens.contains_key(&id) {
-            if let Some(prev) = self.last_arranged.get_mut(&id) {
-                *prev = actual;
+    /// Where window `id` is drawn this frame, given the rectangle the layout has
+    /// for it now. The first time a window is seen it takes its place. A window
+    /// found somewhere else than last frame starts a glide from there, unless
+    /// `glide` is off (animations off, or a pointer grab moving things, whose
+    /// windows follow the hand at once). A glide whose target moved again is
+    /// re-aimed from where the picture is.
+    pub fn presented_rect(&mut self, id: WinId, actual: Rectangle<i32, Logical>, now: Instant, glide: bool) -> Rectangle<i32, Logical> {
+        let prev = self.last_arranged.insert(id, actual);
+        if !glide {
+            self.tweens.remove(&id);
+            return actual;
+        }
+        let shown = match self.tweens.get(&id).copied() {
+            Some(tw) if tw.to == actual => {
+                let t = progress(tw.since, MOVE_MS, now);
+                if t >= 1.0 {
+                    self.tweens.remove(&id);
+                    actual
+                } else {
+                    lerp_rect(tw.from, tw.to, ease_out(t))
+                }
             }
-        }
-    }
-
-    /// Where window `id` is drawn right now, given the rectangle the layout has
-    /// for it. A tween whose target the window has since left (a drag moved it)
-    /// is dropped: the picture follows the hand, not the last arrangement.
-    pub fn presented_rect(&mut self, id: WinId, actual: Rectangle<i32, Logical>, now: Instant) -> Rectangle<i32, Logical> {
-        let Some(tw) = self.tweens.get(&id).copied() else {
-            return actual;
+            Some(tw) => {
+                // Re-aimed: from where the picture is right now.
+                let t = progress(tw.since, MOVE_MS, now);
+                let from = if t >= 1.0 { tw.to } else { lerp_rect(tw.from, tw.to, ease_out(t)) };
+                self.tweens.insert(id, Tween { from, to: actual, since: now });
+                from
+            }
+            None => match prev {
+                Some(p) if p != actual => {
+                    self.tweens.insert(id, Tween { from: p, to: actual, since: now });
+                    p
+                }
+                _ => actual,
+            },
         };
-        if tw.to != actual {
-            self.tweens.remove(&id);
-            return actual;
-        }
-        let t = progress(tw.since, MOVE_MS, now);
-        if t >= 1.0 {
-            self.tweens.remove(&id);
-            return actual;
-        }
-        lerp_rect(tw.from, tw.to, ease_out(t))
+        shown
     }
 
     /// The window is going: its last pictures shrink away, when `animate` and it
@@ -631,6 +630,9 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
     };
     let cfg = windows_config();
     let animate = cfg.animations && !state.reduced_animations;
+    // No glide while a pointer grab is moving things (a drag, a gutter): the
+    // windows follow the hand at once.
+    let grabbed = state.seat.get_pointer().is_some_and(|p| p.is_grabbed());
     let radius = cfg.radius as f32 * scale as f32;
     let program = if cfg.radius > 0 || animate { clip_program(renderer) } else { None };
     let now = Instant::now();
@@ -741,8 +743,7 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
                         },
                     );
                 }
-                state.polish.sync_baseline(id, actual);
-                let presented = state.polish.presented_rect(id, actual, now);
+                let presented = state.polish.presented_rect(id, actual, now, !grabbed);
                 let opening = if elements.is_empty() { None } else { state.polish.opening(id, now) };
                 (presented, opening)
             }
@@ -800,24 +801,33 @@ mod tests {
     }
 
     #[test]
-    fn a_move_tweens_and_a_drag_cancels_it() {
+    fn a_move_glides_and_a_grab_does_not() {
         let mut p = Polish::default();
         let a = Rectangle::<i32, Logical>::new((0, 0).into(), (100, 100).into());
         let b = Rectangle::<i32, Logical>::new((300, 0).into(), (100, 100).into());
-        p.note_arranged(&[(1, a)], true);
-        assert!(p.tweens.is_empty(), "a first placement is not a move");
-        p.note_arranged(&[(1, b)], true);
-        assert_eq!(p.tweens.get(&1).map(|t| (t.from, t.to)), Some((a, b)));
         let now = Instant::now();
-        let shown = p.presented_rect(1, b, now);
-        assert!(shown.loc.x < b.loc.x, "mid-glide the picture lags the target");
-        assert!(p.anim_active(now));
-        // The window was dragged somewhere else meanwhile: no glide to a stale target.
-        let c = Rectangle::<i32, Logical>::new((50, 50).into(), (100, 100).into());
-        assert_eq!(p.presented_rect(1, c, now), c);
+        assert_eq!(p.presented_rect(1, a, now, true), a, "a first placement is not a move");
         assert!(p.tweens.is_empty());
-        // Animations off: a move is instant.
-        p.note_arranged(&[(1, a)], false);
+        // Moved by the layout: the picture starts where it was and lags the target.
+        assert_eq!(p.presented_rect(1, b, now, true), a);
+        assert_eq!(p.tweens.get(&1).map(|t| (t.from, t.to)), Some((a, b)));
+        let later = now + Duration::from_millis(MOVE_MS / 2);
+        let shown = p.presented_rect(1, b, later, true);
+        assert!(shown.loc.x > a.loc.x && shown.loc.x < b.loc.x, "mid-glide");
+        assert!(p.anim_active(later));
+        // Moved again mid-glide: re-aimed from where the picture is.
+        let c = Rectangle::<i32, Logical>::new((50, 50).into(), (100, 100).into());
+        let shown2 = p.presented_rect(1, c, later, true);
+        assert_eq!(shown2, shown);
+        assert_eq!(p.tweens.get(&1).map(|t| t.to), Some(c));
+        // A grab moving the window: it follows the hand at once, no tween.
+        let d = Rectangle::<i32, Logical>::new((70, 70).into(), (100, 100).into());
+        assert_eq!(p.presented_rect(1, d, later, false), d);
+        assert!(p.tweens.is_empty());
+        // Done gliding: the picture is at the target and the tween is gone.
+        let done = later + Duration::from_millis(MOVE_MS * 2);
+        assert_eq!(p.presented_rect(1, b, done, true), d, "a new move starts from the last place");
+        assert_eq!(p.presented_rect(1, b, done + Duration::from_millis(MOVE_MS * 2), true), b);
         assert!(p.tweens.is_empty());
     }
 
@@ -827,8 +837,11 @@ mod tests {
         let a = Rectangle::<i32, Logical>::new((0, 0).into(), (10, 10).into());
         p.note_opened(1, true);
         p.note_opened(2, true);
-        p.note_arranged(&[(1, a), (2, a)], true);
-        p.note_arranged(&[(1, a)], true);
+        let now = Instant::now();
+        p.presented_rect(1, a, now, true);
+        p.presented_rect(2, a, now, true);
+        p.note_arranged(&[(1, a), (2, a)]);
+        p.note_arranged(&[(1, a)]);
         assert!(!p.opened.contains_key(&2));
         assert!(!p.last_arranged.contains_key(&2));
         p.note_closed(1, true);
