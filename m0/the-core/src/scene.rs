@@ -109,10 +109,26 @@ pub fn ease_out(t: f64) -> f64 {
     1.0 - u * u * u
 }
 
+/// `THESHELL_ANIMATION_SCALE`: every duration here is multiplied by it. A
+/// debugging and accessibility aid (10 slows the animations ten times so a
+/// screenshot can catch them); read once, 1 when unset or not a number.
+fn animation_scale() -> f64 {
+    use std::sync::OnceLock;
+    static SCALE: OnceLock<f64> = OnceLock::new();
+    *SCALE.get_or_init(|| {
+        std::env::var("THESHELL_ANIMATION_SCALE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(0.1, 100.0))
+            .unwrap_or(1.0)
+    })
+}
+
 /// Progress of an animation `len` ms long that started at `since`, in `[0, 1]`.
 fn progress(since: Instant, len: u64, now: Instant) -> f64 {
     let ms = now.saturating_duration_since(since).as_secs_f64() * 1000.0;
-    (ms / len as f64).clamp(0.0, 1.0)
+    (ms / (len as f64 * animation_scale())).clamp(0.0, 1.0)
 }
 
 /// The rectangle `t` of the way from `a` to `b`.

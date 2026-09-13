@@ -412,8 +412,10 @@ two seconds, like `layout.gap`. With `animations` on, a new window grows in over
 160 ms, a closed window's last picture shrinks away over 130 ms, and a window the
 layout moves or resizes glides there over 180 ms while input already goes by its
 final rectangle. The session's reduced-animations flag (a virtual GPU, or
-`THESHELL_REDUCED_ANIMATIONS=1`) turns the animations off regardless. The Appearance
-page has both settings under "Windows".
+`THESHELL_REDUCED_ANIMATIONS=1`) turns the animations off regardless, and
+`THESHELL_ANIMATION_SCALE=10` in the compositor's environment slows every one of them
+ten times, for a screenshot or a closer look. The Appearance page has both settings
+under "Windows".
 
 ## Layout (`layout`) — maximise
 
