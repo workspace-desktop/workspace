@@ -31,7 +31,7 @@ const WINDOWS_IFACE = `
 <node><interface name="org.theshell.Windows1">
   <property name="Windows" type="aa{sv}" access="read"/>
   <method name="ReplaceWhenMapped">
-    <arg type="u" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/>
+    <arg type="u" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="u" direction="in"/>
   </method>
 </interface></node>`;
 
@@ -290,21 +290,29 @@ app.connect('activate', () => {
             ?? (a.exec ? Gio.AppInfo.create_from_commandline(a.exec, a.name, Gio.AppInfoCreateFlags.NONE) : null);
         const token = info ? activationToken(win, info) : null;
         const hint = a.info?.get_id?.() || a.name || '';
-        if (proxy && id > 0) {
+        // Registered before the launch, so a window that maps at once is not
+        // missed, and again after it with the launched pid: the compositor lets
+        // an app that never presents its token in only from that process.
+        const register = (pid) => {
+            if (!proxy || id <= 0) return;
             try {
-                proxy.ReplaceWhenMappedSync(id, token || '', hint);
+                proxy.ReplaceWhenMappedSync(id, token || '', hint, pid);
             } catch (e) {
                 logError(e, 'the-placeholder: ReplaceWhenMapped failed; the app opens on its own');
             }
-        }
+        };
+        register(0);
         const env = token ? [`XDG_ACTIVATION_TOKEN=${token}`, `DESKTOP_STARTUP_ID=${token}`] : [];
+        let pid = 0;
         try {
-            a.launch(env);
+            const r = a.launch(env);
+            if (Number.isInteger(r) && r > 0) pid = r;
         } catch (e) {
             logError(e, `the-placeholder: could not launch ${a.name}`);
             setBusy(false, `${a.name} could not be started.`);
             return;
         }
+        if (pid > 0) register(pid);
         noteRecent(bareId(a));
         setBusy(true, `Opening ${a.name}…`);
         if (waitTimer) GLib.source_remove(waitTimer);

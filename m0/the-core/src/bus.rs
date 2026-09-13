@@ -69,6 +69,8 @@ pub enum DbusCmd {
         placeholder: u32,
         token: String,
         app_id: String,
+        /// The process the placeholder launched (0: unknown), for the app id fallback.
+        launched_pid: u32,
         /// The caller's pid: the placeholder window must be the caller's own.
         caller_pid: u32,
     },
@@ -1017,7 +1019,7 @@ impl Windows1 {
         Ok(())
     }
 
-    /// `ReplaceWhenMapped(u placeholder, s token, s app_id)`: the caller's window
+    /// `ReplaceWhenMapped(u placeholder, s token, s app_id, u pid)`: the caller's window
     /// `placeholder` stands in for an app it just launched with xdg-activation
     /// `token` (and, failing that, the desktop or app id `app_id`). When that app's
     /// first toplevel maps it takes the placeholder's place in the layout and the
@@ -1028,6 +1030,7 @@ impl Windows1 {
         placeholder: u32,
         token: &str,
         app_id: &str,
+        launched_pid: u32,
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> zbus::fdo::Result<()> {
@@ -1040,6 +1043,7 @@ impl Windows1 {
                 placeholder,
                 token: token.to_string(),
                 app_id: app_id.to_string(),
+                launched_pid,
                 caller_pid,
             })
             .map_err(to_fdo)?;

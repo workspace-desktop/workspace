@@ -102,7 +102,7 @@ through this interface, not a second owner of the service name.
 | `Activate` | `(u id, u timestamp) → ()` | Authorized; timestamp is currently unused |
 | `Close` | `(u id) → ()` | Authorized; request close, not process termination |
 | `MoveToWorkspace` | `(u id, u ws) → ()` | Authorized; compositor validates current workspace state |
-| `ReplaceWhenMapped` | `(u placeholder, s token, s app_id) → ()` | Authorized; the caller's window `placeholder` stands in for an app launched with xdg-activation `token` (fallback: desktop or app id `app_id`; either may be empty, both capped at 256 bytes). The app's first toplevel takes the placeholder's place and the placeholder is asked to close; the request lapses after 60 s |
+| `ReplaceWhenMapped` | `(u placeholder, s token, s app_id, u pid) → ()` | Authorized; the caller's window `placeholder` stands in for an app launched with xdg-activation `token` (fallback: desktop or app id `app_id`, accepted only from process `pid` or a descendant of it; `pid` 0 means token only; strings capped at 256 bytes). Calling again for the same placeholder updates the entry. The app's first toplevel takes the placeholder's place and the placeholder is asked to close; the request lapses after 60 s |
 | `SetState` | `(u id, s state, b value) → ()` | Authorized; minimized, maximized, or fullscreen |
 | signal `Changed` | `()` | Re-read Windows |
 | signal `FocusChanged` | `(u id)` | Focus changed; 0 means none |

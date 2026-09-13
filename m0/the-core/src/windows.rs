@@ -656,6 +656,11 @@ pub struct PlaceholderWait {
     /// The desktop or app id the placeholder expects, for apps that never present
     /// their token (empty: token only).
     pub app_id: String,
+    /// The process the placeholder launched, for the app id fallback: only a window
+    /// from that process or one of its descendants may take the placeholder's place
+    /// on an app id match. 0 when the launch gave no pid (a DBus activation), and
+    /// then the token is the only way in.
+    pub launched_pid: u32,
     /// The surface that presented the token, once one has.
     pub claimed: Option<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
     pub since: std::time::Instant,
@@ -670,6 +675,39 @@ const PLACEHOLDER_MAX: usize = 16;
 /// the desktop id or name the placeholder launched (`hint`). Desktop ids carry a
 /// `.desktop` suffix and reverse-DNS names may differ in case; the last dotted
 /// component is compared as a fallback (`firefox.desktop` vs `org.mozilla.firefox`).
+/// Whether `pid` is `ancestor` or a descendant of it, by walking the parent chain
+/// in `/proc`. Fails closed: an unreadable entry, a pid of 0, or a chain longer
+/// than any real process tree is "no". A process that re-parented itself to init
+/// (a daemonising app) is not a descendant any more and keeps the place it was
+/// given on its own.
+pub fn pid_descends_from(pid: u32, ancestor: u32) -> bool {
+    if pid == 0 || ancestor == 0 {
+        return false;
+    }
+    let mut cur = pid;
+    for _ in 0..64 {
+        if cur == ancestor {
+            return true;
+        }
+        if cur <= 1 {
+            return false;
+        }
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{cur}/stat")) else {
+            return false;
+        };
+        // `pid (comm) state ppid ...`: the comm may hold spaces and parentheses, so
+        // the fields start after the last ')'.
+        let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else {
+            return false;
+        };
+        let Some(ppid) = rest.split_whitespace().nth(1).and_then(|p| p.parse::<u32>().ok()) else {
+            return false;
+        };
+        cur = ppid;
+    }
+    false
+}
+
 pub fn app_id_matches(hint: &str, app_id: &str) -> bool {
     let hint = hint.trim().trim_end_matches(".desktop").to_ascii_lowercase();
     let app_id = app_id.trim().to_ascii_lowercase();
@@ -693,6 +731,7 @@ impl TheCore {
         placeholder: u32,
         token: String,
         app_id: String,
+        launched_pid: u32,
         caller_pid: u32,
     ) {
         let Some((window, _)) = self.window_by_id(placeholder) else {
@@ -713,7 +752,15 @@ impl TheCore {
             return;
         }
         self.expire_placeholders();
-        self.placeholders.retain(|p| p.placeholder != placeholder);
+        // The placeholder registers before the launch (token and app id) and again
+        // right after it, once the launched pid is known. The second call updates the
+        // first entry in place: a token the app presented in between stays claimed.
+        if let Some(p) = self.placeholders.iter_mut().find(|p| p.placeholder == placeholder) {
+            p.token = token;
+            p.app_id = app_id;
+            p.launched_pid = launched_pid;
+            return;
+        }
         if self.placeholders.len() >= PLACEHOLDER_MAX {
             self.placeholders.remove(0);
         }
@@ -721,12 +768,14 @@ impl TheCore {
             placeholder,
             app_id = %app_id,
             has_token = !token.is_empty(),
+            launched_pid,
             "placeholder: waiting for an app"
         );
         self.placeholders.push(PlaceholderWait {
             placeholder,
             token,
             app_id,
+            launched_pid,
             claimed: None,
             since: std::time::Instant::now(),
         });
@@ -775,14 +824,28 @@ impl TheCore {
             return;
         };
         let app_id = layout::app_id_of(window).unwrap_or_default();
+        // The app id fallback is for apps that never present their token. Any client
+        // can call itself by any app id, so a match alone proves nothing: the window
+        // must also come from the process the placeholder launched, or a descendant
+        // of it. A placeholder launched without a pid takes the token or nothing.
+        let dh = self.display_handle.clone();
+        let client_pid = dh
+            .get_client(surface.id())
+            .ok()
+            .and_then(|c| c.get_credentials(&dh).ok())
+            .map(|c| c.pid as u32)
+            .unwrap_or(0);
         let idx = self
             .placeholders
             .iter()
             .position(|p| p.claimed.as_ref() == Some(&surface))
             .or_else(|| {
-                self.placeholders
-                    .iter()
-                    .position(|p| p.claimed.is_none() && app_id_matches(&p.app_id, &app_id))
+                self.placeholders.iter().position(|p| {
+                    p.claimed.is_none()
+                        && p.launched_pid != 0
+                        && app_id_matches(&p.app_id, &app_id)
+                        && pid_descends_from(client_pid, p.launched_pid)
+                })
             });
         let Some(idx) = idx else {
             return;

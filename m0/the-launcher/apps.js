@@ -51,6 +51,8 @@ export function reap(pid) {
 // paths, %u/%U as quoted URIs — so a handler app opens the given files (used by the
 // desktop icons; the launcher itself always launches bare). `uris` (optional) are
 // non-file URIs for %u/%U, for a scheme handler (a browser for https:).
+// Returns the launched process's pid when the launch gave one (a direct spawn, or a
+// GIO launch that forked), else 0: a DBus activation hands the app to the session.
 export function spawnOnCore(info, paths = [], uris = [], extraEnv = []) {
     // Terminal=true (btop, vim, a game's console launcher): the entry wants a
     // terminal around its command, and only GIO knows the user's terminal and how
@@ -65,7 +67,7 @@ export function spawnOnCore(info, paths = [], uris = [], extraEnv = []) {
         log(`spawnOnCore: ${info.get_id() || '?'} -> a terminal (Terminal=true)`);
         const ok = uris.length ? info.launch_uris(uris, ctx) : info.launch(files, ctx);
         if (!ok) throw new Error(`launch failed for ${info.get_id()}`);
-        return;
+        return ctx._launchedPid || 0;
     }
     const cmd = info.get_commandline();
     // DBusActivatable entries may legitimately omit Exec — fall back to launch()
@@ -75,10 +77,10 @@ export function spawnOnCore(info, paths = [], uris = [], extraEnv = []) {
         const ctx = launchContext(extraEnv);
         if (uris.length) {
             if (!info.launch_uris(uris, ctx)) throw new Error(`launch failed for ${info.get_id()}`);
-            return;
+            return ctx._launchedPid || 0;
         }
         if (!info.launch(files, ctx)) throw new Error(`launch failed for ${info.get_id()}`);
-        return;
+        return ctx._launchedPid || 0;
     }
     // Exec field codes per the Desktop Entry spec: file/URL ones are stripped (we
     // launch with no files); %i %c %k expand; %% is a literal %.
@@ -113,18 +115,30 @@ export function spawnOnCore(info, paths = [], uris = [], extraEnv = []) {
     }
     // Path= is the directory the entry asked to start in (GIO honoured it too).
     const workDir = typeof info.get_string === 'function' ? info.get_string('Path') : null;
-    spawnArgvOnCore(argv, info.get_id() || '?', workDir || null, extraEnv);
+    return spawnArgvOnCore(argv, info.get_id() || '?', workDir || null, extraEnv);
 }
 
 // Spawn an argv the way spawnOnCore does — the layer-shell preload stripped, into
 // app.slice under a systemd session, stdio detached, one log line — for a caller
 // that has a command rather than a .desktop entry (a pinned AppImage, a script
 // widget's action). `label` names the launch in the log line; `workDir` is the
-// working directory (a .desktop entry's Path=), or null for ours.
+// working directory (a .desktop entry's Path=), or null for ours. Returns the
+// spawned pid (under app.slice that is systemd-run, the app's parent), or 0.
 // A GIO launch context carrying the same environment the direct spawn uses: the
 // layer-shell preload stripped and `extraEnv` applied.
 function launchContext(extraEnv = []) {
     const ctx = new Gio.AppLaunchContext();
+    // GIO reports the pid of a process it forked itself; a DBus activation
+    // reports none. The placeholder ties its app id fallback to this pid.
+    ctx._launchedPid = 0;
+    ctx.connect('launched', (c, _info, platformData) => {
+        try {
+            const pd = platformData.deep_unpack();
+            const raw = pd.pid;
+            const pid = raw && typeof raw.deep_unpack === 'function' ? raw.deep_unpack() : raw;
+            if (Number.isInteger(pid) && pid > 0) c._launchedPid = pid;
+        } catch (e) { /* no pid in the launch data */ }
+    });
     const preload = childEnv().find((e) => e.startsWith('LD_PRELOAD='));
     if (preload) ctx.setenv('LD_PRELOAD', preload.slice('LD_PRELOAD='.length));
     else ctx.unsetenv('LD_PRELOAD');
@@ -171,7 +185,7 @@ export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null, ex
     // our stdout/stderr logs into it for its whole life — and under app.slice that
     // outlives the compositor. One chatty app can fill the disk (OBS wrote 5.0 GB of
     // v4l2 errors there in an evening), and a full disk is a session that won't start.
-    GLib.spawn_async(
+    const [ok, pid] = GLib.spawn_async(
         workDir,
         launchArgv,
         withExtraEnv(extraEnv),
@@ -180,6 +194,7 @@ export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null, ex
             | GLib.SpawnFlags.STDERR_TO_DEV_NULL,
         null
     );
+    return ok && Number.isInteger(pid) && pid > 0 ? pid : 0;
 }
 
 // Open a file or URI with its default handler, ON the Core: the handler is
@@ -339,7 +354,7 @@ export function scanAppImages(apps) {
                         null
                     );
                     reap(pid); // no zombies in a resident process
-                    return true;
+                    return Number.isInteger(pid) && pid > 0 ? pid : 0;
                 },
             });
         }
