@@ -3854,6 +3854,10 @@ impl Drop for TheCore {
             let _ = child.kill();
             let _ = child.wait();
         }
+        for child in &mut self.placeholder_children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
