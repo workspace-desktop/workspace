@@ -10,7 +10,7 @@
 import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 
-import { applySnapshot, removeSnapshotDir, snapshotPossible, takeSnapshot } from './snapshots.js';
+import { applySnapshot, removeSnapshotDir, takeSnapshot } from './snapshots.js';
 
 export const TRIAL_SECONDS = 30;
 
@@ -22,25 +22,23 @@ let activeTrial = null;
  * Snapshot, apply, then offer to keep or revert.
  *
  * `apply` returns an error string or null, like applyProfile. Returns that error
- * (nothing else happens on failure), or null. With no restore point to save (an
- * empty config directory) the change is applied without the countdown: there
- * is nothing to go back to.
+ * (nothing else happens on failure), or null. On a fresh setup the restore point
+ * records that none of the files existed, so a revert takes the created ones
+ * away again.
  */
 export function trialApply(ctx, { reason, what, apply, onRevert = null, files = null }) {
     if (activeTrial) return 'Decide on the change you just made first (Keep or Revert).';
-    const dir = takeSnapshot(reason);
-    if (!dir && snapshotPossible()) {
-        // There was something to keep and it could not be kept: applying now would
-        // be a change with no way back.
+    const dir = takeSnapshot(reason, { allowEmpty: true });
+    if (!dir) {
+        // Applying without a way back is the one thing this must never do.
         return 'Could not save a restore point, so nothing was changed. Check ~/.local/state/workspace.';
     }
     const err = apply();
     if (err) {
         // Nothing changed, so the point taken for it would only be clutter.
-        if (dir) removeSnapshotDir(dir);
+        removeSnapshotDir(dir);
         return err;
     }
-    if (!dir) return null;
     showKeepDialog(ctx, { what, dir, onRevert, files });
     return null;
 }

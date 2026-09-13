@@ -38,8 +38,11 @@ export const SNAP_FILES = ['config.json', 'displays.json', 'theme.css', 'workspa
 export function listSnapshots() {
     const out = [];
     try {
+        // Symlinks are not followed: a link dropped into the snapshot directory must
+        // not make some other directory look like a restore point, and the pruning
+        // that removes old points must never reach through one.
         const e = Gio.File.new_for_path(SNAP_ROOT).enumerate_children(
-            'standard::name,standard::type', Gio.FileQueryInfoFlags.NONE, null);
+            'standard::name,standard::type', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
         try {
             let info;
             while ((info = e.next_file(null)) !== null) {
@@ -92,7 +95,9 @@ export function snapshotLabel(snap) {
 export function applySnapshot(snap, only = null) {
     // Keep what is about to be replaced. Restoring the wrong point should not be the
     // step there is no way back from. The shell script does the same before it writes.
-    takeSnapshot('pre-restore');
+    // The point being restored is protected from the pruning that this new point
+    // triggers: at the limit it would be the oldest, and gone before it was read.
+    takeSnapshot('pre-restore', { protect: snap.dir });
     let restored = 0;
     const absent = (readFile(GLib.build_filenamev([snap.dir, '.absent'])) || '')
         .split('\n').map((l) => l.trim()).filter(Boolean);
@@ -124,8 +129,13 @@ export function applySnapshot(snap, only = null) {
     return restored ? null : 'Nothing could be restored. Check permissions on ~/.config/theshell.';
 }
 
-/** Take a restore point now. Mirrors session/lib/snapshot.sh, minus the pruning. */
-export function takeSnapshot(reason) {
+/**
+ * Take a restore point now. Mirrors session/lib/snapshot.sh. `protect` is a point
+ * the pruning must leave alone (the one a restore is about to put back).
+ * `allowEmpty` keeps a point even when none of the four files exists: a trial on a
+ * fresh setup needs one, so that reverting takes the created files away again.
+ */
+export function takeSnapshot(reason, { protect = null, allowEmpty = false } = {}) {
     const now = GLib.DateTime.new_now_utc();
     const dir = GLib.build_filenamev([SNAP_ROOT, `${now.format('%Y%m%d-%H%M%S')}-${reason}`]);
     let copied = 0;
@@ -146,11 +156,11 @@ export function takeSnapshot(reason) {
         // A restore point holding nothing is not a restore point; it is something that
         // would wipe the config it claims to protect. Its directory goes too, or the
         // `.absent` list alone would make it one.
-        if (!copied) {
+        if (!copied && !allowEmpty) {
             removeSnapshotDir(dir);
             return null;
         }
-        pruneSnapshots(dir);
+        pruneSnapshots([dir, protect].filter(Boolean));
         GLib.file_set_contents(GLib.build_filenamev([dir, '.reason']), `${reason}\n`);
         return dir;
     } catch (err) {
@@ -177,14 +187,20 @@ export function resolveLink(path) {
     }
 }
 
-/** Remove a restore point directory and its files. */
+/** Remove a restore point directory and its files. Only a real directory right
+ * under the snapshot root qualifies; a symlink there is left as it is. */
 export function removeSnapshotDir(dir) {
     try {
+        if (GLib.path_get_dirname(dir) !== SNAP_ROOT) return;
+        if (GLib.file_test(dir, GLib.FileTest.IS_SYMLINK) || !GLib.file_test(dir, GLib.FileTest.IS_DIR)) return;
         const d = Gio.File.new_for_path(dir);
-        const e = d.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+        const e = d.enumerate_children('standard::name,standard::type', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
         try {
             let info;
             while ((info = e.next_file(null)) !== null) {
+                // A point holds plain files only; unlink removes a stray link itself,
+                // never what it points at, and a directory inside is not ours.
+                if (info.get_file_type() === Gio.FileType.DIRECTORY) continue;
                 GLib.unlink(GLib.build_filenamev([dir, info.get_name()]));
             }
         } finally {
@@ -196,13 +212,15 @@ export function removeSnapshotDir(dir) {
     }
 }
 
-/** Keep the newest KEEP restore points, as session/lib/snapshot.sh does; `protect` is
- * never removed (the point a restore is about to put back). */
+/** Keep the newest KEEP restore points, as session/lib/snapshot.sh does; the
+ * `protect` directories are never removed (the point just taken, and the one a
+ * restore is about to put back). */
 export const KEEP_SNAPSHOTS = 10;
-export function pruneSnapshots(protect = null) {
+export function pruneSnapshots(protect = []) {
+    const keep = new Set(Array.isArray(protect) ? protect : [protect]);
     const all = listSnapshots().sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
     for (const snap of all.slice(KEEP_SNAPSHOTS)) {
-        if (protect && snap.dir === protect) continue;
+        if (keep.has(snap.dir)) continue;
         removeSnapshotDir(snap.dir);
     }
 }

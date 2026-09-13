@@ -59,7 +59,6 @@ snapshot_take() {
     dir="$SNAP_ROOT/$(date -u +%Y%m%d-%H%M%S)-$reason"
     mkdir -p "$dir" 2>/dev/null || return 1
     copied=0
-    : > "$dir/.absent" 2>/dev/null || true
     while IFS= read -r f; do
         src="$(snap_target "$f")"
         if [ -f "$src" ]; then
@@ -75,6 +74,7 @@ EOF
     # A snapshot of nothing is not a restore point; it is a trap that would wipe the
     # config it claims to protect.
     if [ "$copied" = 0 ]; then
+        rm -f "$dir/.absent" 2>/dev/null
         rmdir "$dir" 2>/dev/null
         return 1
     fi

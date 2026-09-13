@@ -184,20 +184,59 @@ const WS_IFACE = `
   <property name="WorkspaceCount" type="u" access="read"/>
   <method name="SetLayout"><arg type="u" direction="in"/><arg type="s" direction="in"/></method>
 </interface></node>`;
-function switchWorkspacesTo(mode) {
-    if (typeof mode !== 'string' || !mode) return;
+function setWorkspaceLayouts(modes) {
     try {
         const Proxy = Gio.DBusProxy.makeProxyWrapper(WS_IFACE);
         const proxy = Proxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Workspaces');
-        const count = Number(proxy.WorkspaceCount) || 0;
-        for (let ws = 0; ws < count; ws++) {
+        modes.forEach((mode, ws) => {
+            if (typeof mode !== 'string' || !mode) return;
             proxy.call('SetLayout', new GLib.Variant('(us)', [ws, mode]), Gio.DBusCallFlags.NONE, -1, null, (pr, res) => {
                 try { pr.call_finish(res); } catch (e) { logError(e, `the-settings: SetLayout ${ws} ${mode}`); }
             });
-        }
+        });
     } catch (e) {
-        logError(e, 'the-settings: could not switch the workspaces to the profile\'s layout');
+        logError(e, 'the-settings: could not switch the workspaces\' layout');
     }
+}
+
+function switchWorkspacesTo(mode) {
+    if (typeof mode !== 'string' || !mode) return;
+    const count = readWorkspaceLayouts().length;
+    setWorkspaceLayouts(Array.from({ length: count }, () => mode));
+}
+
+// The layout mode of every workspace right now, oldest first (`Workspaces1.Layouts`),
+// or [] without the Core. What a revert puts back after a profile switched them.
+function readWorkspaceLayouts() {
+    try {
+        const r = Gio.DBus.session.call_sync('org.theshell.Core', '/org/theshell/Workspaces',
+            'org.freedesktop.DBus.Properties', 'Get',
+            new GLib.Variant('(ss)', ['org.theshell.Workspaces1', 'Layouts']),
+            new GLib.VariantType('(v)'), Gio.DBusCallFlags.NONE, 3000, null);
+        const [v] = r.deep_unpack();
+        const list = JSON.parse(v.deep_unpack());
+        return Array.isArray(list) ? list.filter((m) => typeof m === 'string') : [];
+    } catch (e) {
+        return [];
+    }
+}
+
+// Apply a profile behind the keep-or-revert countdown. The per-workspace layout
+// switch is part of the trial: a revert puts every workspace's previous mode back,
+// since config.json only decides the mode of workspaces made later.
+function applyProfileOnTrial(ctx, p) {
+    const mode = p.data?.config?.layout?.newWorkspaces;
+    const before = readWorkspaceLayouts();
+    return trialApply(ctx, {
+        reason: 'pre-profile',
+        what: `The "${p.name}" workspace`,
+        apply: () => {
+            const err = applyProfile(p);
+            if (!err) switchWorkspacesTo(mode);
+            return err;
+        },
+        onRevert: () => setWorkspaceLayouts(before),
+    });
 }
 
 function applyProfile(profile) {
@@ -299,13 +338,8 @@ function build(ctx) {
                 dialog.choose(ctx.getWindow(), null, (d, res) => {
                     try {
                         if (d.choose_finish(res) !== 1) return;
-                        const err = trialApply(ctx, {
-                            reason: 'pre-profile',
-                            what: `The "${p.name}" workspace`,
-                            apply: () => applyProfile(p),
-                        });
+                        const err = applyProfileOnTrial(ctx, p);
                         if (err) ctx.oops(err);
-                        else switchWorkspacesTo(p.data?.config?.layout?.newWorkspaces);
                     } catch (e) { /* dismissed */ }
                 });
             });
@@ -347,13 +381,8 @@ function build(ctx) {
                 dialog.choose(ctx.getWindow(), null, (d, res) => {
                     try {
                         if (d.choose_finish(res) !== 1) return;
-                        const err = trialApply(ctx, {
-                            reason: 'pre-profile',
-                            what: `The "${p.name}" workspace`,
-                            apply: () => applyProfile(p),
-                        });
+                        const err = applyProfileOnTrial(ctx, p);
                         if (err) ctx.oops(err);
-                        else switchWorkspacesTo(p.data?.config?.layout?.newWorkspaces);
                     } catch (e) { /* dismissed */ }
                 });
             });
