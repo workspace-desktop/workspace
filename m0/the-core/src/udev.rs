@@ -43,13 +43,12 @@ use smithay::{
         egl::{EGLContext, EGLDisplay},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
-            element::surface::WaylandSurfaceRenderElement, gles::GlesRenderer, ImportAll,
-            ImportDma, ImportMem,
+            gles::GlesRenderer, ImportDma,
         },
         session::{libseat::LibSeatSession, Event as SessionEvent, Session},
         udev::{self, UdevBackend, UdevEvent},
     },
-    desktop::{layer_map_for_output, space::SpaceRenderElements},
+    desktop::layer_map_for_output,
     output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::{EventLoop, RegistrationToken},
@@ -92,11 +91,11 @@ render_elements! {
     /// the overview's recomposed scene OR the shell chrome over the 1:1 space
     /// composition. The chrome is built in GLOBAL space coordinates (shared with the
     /// single-output winit path) and relocated into each output's local frame.
-    UdevOutputElements<R, E> where R: ImportAll + ImportMem;
-    Space=SpaceRenderElements<R, E>,
-    Cursor=crate::cursor::CursorElements<R>,
-    Chrome=smithay::backend::renderer::element::utils::RelocateRenderElement<crate::overlay::OverlayElement<R>>,
-    Overview=crate::overview::OverviewElement<R>,
+    UdevOutputElements<=GlesRenderer>;
+    Scene=crate::scene::SceneElement,
+    Cursor=crate::cursor::CursorElements<GlesRenderer>,
+    Chrome=smithay::backend::renderer::element::utils::RelocateRenderElement<crate::overlay::OverlayElement<GlesRenderer>>,
+    Overview=crate::overview::OverviewElement<GlesRenderer>,
 }
 
 render_elements! {
@@ -105,10 +104,10 @@ render_elements! {
     /// scaled to fit and centered (letterboxed) on this CRTC (`Scaled`). A separate
     /// wrapper union because the scaled arm nests the base union and a type can't
     /// contain itself.
-    MirrorFrameElements<R, E> where R: ImportAll + ImportMem;
-    Direct=UdevOutputElements<R, E>,
+    MirrorFrameElements<=GlesRenderer>;
+    Direct=UdevOutputElements,
     Scaled=smithay::backend::renderer::element::utils::RelocateRenderElement<
-        smithay::backend::renderer::element::utils::RescaleRenderElement<UdevOutputElements<R, E>>,
+        smithay::backend::renderer::element::utils::RescaleRenderElement<UdevOutputElements>,
     >,
 }
 
@@ -1633,9 +1632,7 @@ fn paint_surface(
     // mirror: the source's), at ITS scale; the mirror wrapper below rescales
     // the finished scene into this CRTC's physical frame.
     let view_scale = view_output.current_scale().fractional_scale();
-    let mut elements: Vec<
-        UdevOutputElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>,
-    > = crate::cursor::cursor_elements(
+    let mut elements: Vec<UdevOutputElements> = crate::cursor::cursor_elements(
         renderer,
         &state.cursor_status,
         &mut state.cursor_fallback,
@@ -1716,23 +1713,13 @@ fn paint_surface(
                 })
                 .map(Into::into),
         );
-        // NOTE: space_render_elements (the free fn, also used by the winit path's
-        // render_output), NOT Space::render_elements_for_output — the latter positions
-        // layer surfaces at the output ORIGIN, ignoring the arranged layer geometry
-        // (state.location), which renders centered/docked layers top-left while
-        // hit-testing and the overview use the correct arranged position.
-        match smithay::desktop::space::space_render_elements(
-            renderer,
-            [&state.space],
-            mirror_src.as_ref().unwrap_or(output),
-            1.0,
-        ) {
-            Ok(e) => elements.extend(e.into_iter().map(Into::into)),
-            Err(e) => {
-                tracing::warn!(error = %e, "udev: gathering render elements failed");
-                return;
-            }
-        }
+        // The 1:1 scene: layers and windows as space_render_elements ordered them,
+        // with rounded corners and the window animations (crate::scene).
+        elements.extend(
+            crate::scene::scene_elements(state, renderer, mirror_src.as_ref().unwrap_or(output))
+                .into_iter()
+                .map(Into::into),
+        );
     }
 
     // vmwgfx ONLY: force FULL-FRAME damage. VirtualBox's emulated VMSVGA
@@ -1771,7 +1758,7 @@ fn paint_surface(
     // mirror fit when this CRTC mirrors another.
     let pulse = state.hotplug_pulse_scale();
     let frame_elements: Vec<
-        MirrorFrameElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>,
+        MirrorFrameElements,
     > = if mirror_src.is_some() || pulse.is_some() {
         // PHYSICAL sizes on both sides: the composed source scene is in
         // source-physical pixels (logical × source scale) and this CRTC's frame
@@ -2105,6 +2092,7 @@ fn paint_surface(
         || state.ws_slide_anim_active()
         || state.session_anim_active()
         || state.hotplug_pulse_active()
+        || state.polish.anim_active(std::time::Instant::now())
     {
         state.queue_redraw();
     }

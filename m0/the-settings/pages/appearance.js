@@ -10,7 +10,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 import {
-    page, group, row, comboRow, switchRow, dim, readFile, readConfig, writeConfigPatch, ROOT,
+    page, group, row, comboRow, switchRow, spinRow, dim, readFile, readConfig, writeConfigPatch, mutateConfig, ROOT,
 } from '../lib/widgets.js';
 
 const THEME_TARGET =
@@ -843,6 +843,30 @@ function build(ctx) {
         });
     stacksR._switch.set_sensitive(desk().icons === true);
     box.append(group('Desktop', [iconsR, stacksR]));
+
+    // Windows (config `windows`): corner rounding and the open, close and move
+    // animations the compositor draws. Merged inside the config write's race
+    // guard, since `windows` is written as one object.
+    const windowsCfg = () => {
+        const c = readConfig();
+        const w = c !== 'corrupt' && c.windows && typeof c.windows === 'object' && !Array.isArray(c.windows) ? c.windows : {};
+        return {
+            radius: Number.isInteger(w.radius) ? Math.max(0, Math.min(64, w.radius)) : 12,
+            animations: w.animations !== false,
+        };
+    };
+    const patchWindows = (patch) => mutateConfig((cfg) => {
+        const base = cfg.windows && typeof cfg.windows === 'object' && !Array.isArray(cfg.windows) ? cfg.windows : {};
+        cfg.windows = { ...base, ...patch };
+    });
+    const radiusR = spinRow('Rounded corners', 'Corner radius of app windows in pixels; 0 keeps them square',
+        windowsCfg().radius, (v) => patchWindows({ radius: v }), { min: 0, max: 64, step: 1 });
+    const animR = switchRow('Animate windows', 'Windows grow in, shrink away, and glide when the layout moves them',
+        windowsCfg().animations, (on, sw) => {
+            if (reverting) return;
+            if (!patchWindows({ animations: on })) revert(sw, windowsCfg().animations);
+        });
+    box.append(group('Windows', [radiusR, animR]));
 
     box.append(dim('Per-monitor and per-workspace wallpapers are supported in config.json (see CONFIG.md); UI for them is planned.'));
 

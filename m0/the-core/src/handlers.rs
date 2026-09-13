@@ -347,6 +347,8 @@ impl XdgShellHandler for TheCore {
         );
         let (out, at) = self.new_window_layout_target();
         self.with_layout_in(&out, at, |layout, space, area| layout.map_new(space, area, window));
+        let animate = self.window_animations();
+        self.polish.note_opened(id, animate);
         self.refresh_windows_snapshot(); // a window appeared (Windows1)
     }
 

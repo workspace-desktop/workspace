@@ -396,6 +396,25 @@ config writer), and a hand-edited file is picked up at the next boot/hotplug.
   registry (the project registry is not appended behind it). The index format
   is docs/extension-registry.md.
 
+## Windows (`windows`): corners and animations
+
+```jsonc
+"windows": {
+  "radius": 12,          // corner radius of app windows in logical pixels; 0 = square
+  "animations": true     // grow in on open, shrink away on close, glide on a layout move
+}
+```
+
+The compositor rounds every app window's corners with a texture shader; popups and
+a window's own shadow outside its geometry are not touched, and a rounded window
+does not go on a hardware plane. `radius` is clamped to 0..64 and read live within
+two seconds, like `layout.gap`. With `animations` on, a new window grows in over
+160 ms, a closed window's last picture shrinks away over 130 ms, and a window the
+layout moves or resizes glides there over 180 ms while input already goes by its
+final rectangle. The session's reduced-animations flag (a virtual GPU, or
+`THESHELL_REDUCED_ANIMATIONS=1`) turns the animations off regardless. The Appearance
+page has both settings under "Windows".
+
 ## Layout (`layout`) — maximise
 
 ```jsonc
