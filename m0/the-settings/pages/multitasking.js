@@ -206,18 +206,24 @@ function build(ctx) {
             ));
         }
     };
-    try {
-        const OUTPUTS_IFACE = `
-<node><interface name="org.theshell.Outputs1">
-  <method name="GetState"><arg type="s" direction="out"/></method>
-  <signal name="Changed"/>
-</interface></node>`;
-        const OutputsProxy = Gio.DBusProxy.makeProxyWrapper(OUTPUTS_IFACE);
-        OutputsProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Outputs', (p, error) => {
-            if (error || !p) { fillPerScreen([], true); return; }
-            const readScreens = () => p.call('GetState', null, Gio.DBusCallFlags.NONE, -1, null, (pr, res) => {
+    // A plain async proxy, like the Workspaces1 one below. The generated wrapper
+    // (makeProxyWrapper) finishes its init through a promise, and in the VM that
+    // promise only settled on the next unrelated JS callback, which left the
+    // rows on "Reading the screen list" for good.
+    Gio.DBusProxy.new_for_bus(
+        Gio.BusType.SESSION, Gio.DBusProxyFlags.NONE, null,
+        'org.theshell.Core', '/org/theshell/Outputs', 'org.theshell.Outputs1', null,
+        (_src, res) => {
+            let p;
+            try {
+                p = Gio.DBusProxy.new_for_bus_finish(res);
+            } catch (e) {
+                fillPerScreen([], true);
+                return;
+            }
+            const readScreens = () => p.call('GetState', null, Gio.DBusCallFlags.NONE, -1, null, (pr, r) => {
                 try {
-                    const [json] = pr.call_finish(res).deep_unpack();
+                    const [json] = pr.call_finish(r).deep_unpack();
                     const st = JSON.parse(json);
                     fillPerScreen(Array.isArray(st?.outputs) ? st.outputs : []);
                 } catch (e) {
@@ -225,13 +231,13 @@ function build(ctx) {
                 }
             });
             // A hotplug while the page is open refreshes the rows.
-            const sig = p.connectSignal('Changed', () => readScreens());
-            ctx.onTeardown?.(() => { try { p.disconnectSignal(sig); } catch (e) { /* gone */ } });
+            const sig = p.connect('g-signal', (_p, _sender, name) => {
+                if (name === 'Changed') readScreens();
+            });
+            ctx.onTeardown?.(() => { try { p.disconnect(sig); } catch (e) { /* gone */ } });
             readScreens();
-        });
-    } catch (e) {
-        fillPerScreen([], true);
-    }
+        },
+    );
 
     // Multi-monitor: confine workspace switching to the main screen, so a reference
     // monitor keeps what is on it while you flip through workspaces on the primary.
