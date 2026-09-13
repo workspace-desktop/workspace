@@ -175,6 +175,31 @@ export function arrangementToApply(current, cfg, profileName) {
     return applied;
 }
 
+// A profile that names a layout mode (the Plan 9 preset says `rio`) means it for
+// the workspaces that already exist too, not only the next ones: ask the
+// compositor to switch each of them. Best effort; a nested session without the
+// Core just keeps the config.
+const WS_IFACE = `
+<node><interface name="org.theshell.Workspaces1">
+  <property name="WorkspaceCount" type="u" access="read"/>
+  <method name="SetLayout"><arg type="u" direction="in"/><arg type="s" direction="in"/></method>
+</interface></node>`;
+function switchWorkspacesTo(mode) {
+    if (typeof mode !== 'string' || !mode) return;
+    try {
+        const Proxy = Gio.DBusProxy.makeProxyWrapper(WS_IFACE);
+        const proxy = Proxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Workspaces');
+        const count = Number(proxy.WorkspaceCount) || 0;
+        for (let ws = 0; ws < count; ws++) {
+            proxy.call('SetLayout', new GLib.Variant('(us)', [ws, mode]), Gio.DBusCallFlags.NONE, -1, null, (pr, res) => {
+                try { pr.call_finish(res); } catch (e) { logError(e, `the-settings: SetLayout ${ws} ${mode}`); }
+            });
+        }
+    } catch (e) {
+        logError(e, 'the-settings: could not switch the workspaces to the profile\'s layout');
+    }
+}
+
 function applyProfile(profile) {
     // Validate BEFORE touching any file: a hand-edited profile must not be
     // able to corrupt config.json or wipe the theme.
@@ -280,6 +305,7 @@ function build(ctx) {
                             apply: () => applyProfile(p),
                         });
                         if (err) ctx.oops(err);
+                        else switchWorkspacesTo(p.data?.config?.layout?.newWorkspaces);
                     } catch (e) { /* dismissed */ }
                 });
             });
@@ -327,6 +353,7 @@ function build(ctx) {
                             apply: () => applyProfile(p),
                         });
                         if (err) ctx.oops(err);
+                        else switchWorkspacesTo(p.data?.config?.layout?.newWorkspaces);
                     } catch (e) { /* dismissed */ }
                 });
             });
@@ -449,7 +476,7 @@ export default {
     sections: [
         { title: 'Save current setup', keywords: ['snapshot', 'backup'] },
         { title: 'Apply a saved profile', keywords: ['restore', 'switch setup'] },
-        { title: 'Pre-made workspaces', keywords: ['preset', 'garden', 'asthma', 'united', 'headcanon', 'gnome', 'plasma', 'unity', 'ubuntu', 'layout'] },
+        { title: 'Pre-made workspaces', keywords: ['preset', 'garden', 'asthma', 'united', 'headcanon', 'plan9', 'rio', 'gnome', 'plasma', 'unity', 'ubuntu', 'layout'] },
         { title: 'Restore points', keywords: ['restore', 'recover', 'undo', 'rollback', 'broken', 'stuck', 'snapshot', 'backup'] },
     ],
     build,
