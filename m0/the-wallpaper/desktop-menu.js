@@ -54,17 +54,23 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditM
 
     // "New window": a placeholder toplevel the layout places like any window,
     // showing common apps; picking one puts that app where the placeholder is.
+    // The placeholder component, installed beside this one; the item is greyed
+    // out when it (or setsid) is not there, rather than failing on the click.
+    const placeholderScript = (() => {
+        const root = GLib.getenv('THESHELL_ROOT');
+        return root
+            ? GLib.build_filenamev([root, 'the-placeholder', 'run-placeholder.sh'])
+            : GLib.build_filenamev([
+                GLib.path_get_dirname(settingsPath || ''),
+                '..', 'the-placeholder', 'run-placeholder.sh',
+            ]);
+    })();
     box.append(item('New Window', {
+        enabled: GLib.file_test(placeholderScript, GLib.FileTest.EXISTS)
+            && GLib.find_program_in_path('setsid') !== null,
         onClick: () => {
             try {
-                const root = GLib.getenv('THESHELL_ROOT');
-                const script = root
-                    ? GLib.build_filenamev([root, 'the-placeholder', 'run-placeholder.sh'])
-                    : GLib.build_filenamev([
-                        GLib.path_get_dirname(settingsPath || ''),
-                        '..', 'the-placeholder', 'run-placeholder.sh',
-                    ]);
-                Gio.Subprocess.new(['setsid', script], Gio.SubprocessFlags.NONE);
+                Gio.Subprocess.new(['setsid', placeholderScript], Gio.SubprocessFlags.NONE);
             } catch (e) {
                 logError(e, 'the-wallpaper: could not open a New window placeholder');
             }
