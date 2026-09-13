@@ -15,7 +15,7 @@ export const CONFIG_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'the
  * $THESHELL_CONFIG and $THESHELL_THEME redirect the config and the theme, and every
  * other component honours them. Reading and writing the XDG paths regardless would
  * snapshot a file the session is not using and "restore" without touching the broken
- * one — reporting success either way. Mirrors snap_target in session/lib/snapshot.sh.
+ * one, reporting success either way. Mirrors snap_target in session/lib/snapshot.sh.
  */
 const SNAP_ENV = {
     'config.json': 'THESHELL_CONFIG',
@@ -31,7 +31,7 @@ export const snapTarget = (f) => {
 export const SNAP_ROOT = GLib.build_filenamev([
     GLib.get_user_state_dir(), 'workspace', 'snapshots',
 ]);
-/** The four files that ARE the arrangement — the same set session/lib/snapshot.sh keeps. */
+/** The four files that ARE the arrangement, the same set session/lib/snapshot.sh keeps. */
 export const SNAP_FILES = ['config.json', 'displays.json', 'theme.css', 'workspaces.json'];
 
 /** Restore points on disk, newest first. */
@@ -60,7 +60,7 @@ export function listSnapshots() {
 
 /**
  * How a snapshot's name reads to a person. The directory is `YYYYMMDD-HHMMSS-reason`,
- * in UTC, because that sorts — but nobody thinks in UTC stamps.
+ * in UTC, because that sorts, but nobody thinks in UTC stamps.
  */
 export function snapshotLabel(snap) {
     const m = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/.exec(snap.name);
@@ -80,7 +80,7 @@ export function snapshotLabel(snap) {
         'pre-theme': 'before a theme',
         'pre-plan9': 'before the Plan 9 look',
     }[snap.reason] || snap.reason || '';
-    return why ? `${when} — ${why}` : when;
+    return why ? `${when}, ${why}` : when;
 }
 
 /** Copy a snapshot's files back over the live config. Returns an error string or null. */
@@ -91,7 +91,7 @@ export function snapshotLabel(snap) {
  */
 export function applySnapshot(snap, only = null) {
     // Keep what is about to be replaced. Restoring the wrong point should not be the
-    // step there is no way back from — the shell script does the same before it writes.
+    // step there is no way back from. The shell script does the same before it writes.
     takeSnapshot('pre-restore');
     let restored = 0;
     const absent = (readFile(GLib.build_filenamev([snap.dir, '.absent'])) || '')
@@ -121,7 +121,7 @@ export function applySnapshot(snap, only = null) {
             logError(err, `the-settings: could not restore ${f}`);
         }
     }
-    return restored ? null : 'Nothing could be restored — check permissions on ~/.config/theshell.';
+    return restored ? null : 'Nothing could be restored. Check permissions on ~/.config/theshell.';
 }
 
 /** Take a restore point now. Mirrors session/lib/snapshot.sh, minus the pruning. */
