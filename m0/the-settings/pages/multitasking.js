@@ -7,7 +7,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import { page, group, comboRow, row, dim, plannedRow, spinRow, switchRow, readConfig, writeConfigPatch } from '../lib/widgets.js';
+import { page, group, comboRow, row, dim, plannedRow, spinRow, switchRow, readConfig, mutateConfig } from '../lib/widgets.js';
 import { trialApply } from '../lib/trial.js';
 import { THEMES, applyTheme, currentThemeId } from './appearance.js';
 
@@ -98,11 +98,13 @@ function build(ctx) {
     // --- tiling defaults (config `layout`) ------------------------------------
     const cfg0 = readConfig();
     const layoutCfg = (cfg0 !== 'corrupt' && cfg0.layout && typeof cfg0.layout === 'object') ? cfg0.layout : {};
-    const patchLayout = (patch) => {
-        const cur = readConfig();
-        const base = (cur !== 'corrupt' && cur.layout && typeof cur.layout === 'object') ? cur.layout : {};
-        writeConfigPatch({ layout: { ...base, ...patch } });
-    };
+    // Merged inside mutateConfig's race guard: `layout` is written as a whole
+    // object, so a read taken before the guard could drop a key another Settings
+    // window saved a moment earlier.
+    const layoutOf = (cfg) => (cfg.layout && typeof cfg.layout === 'object' && !Array.isArray(cfg.layout) ? cfg.layout : {});
+    const patchLayout = (patch) => mutateConfig((cfg) => {
+        cfg.layout = { ...layoutOf(cfg), ...patch };
+    });
     const curMode = typeof layoutCfg.newWorkspaces === 'string' ? layoutCfg.newWorkspaces : 'mixed';
     // While tiling is OFF (newWorkspaces=floating) the combo must show the
     // REMEMBERED tiling mode, not clamp into Dwindle (Sol review).
@@ -153,14 +155,15 @@ function build(ctx) {
         const l = (c !== 'corrupt' && c.layout) || {};
         return l.outputs && typeof l.outputs === 'object' && !Array.isArray(l.outputs) ? { ...l.outputs } : {};
     };
-    const patchOutputs = (patch) => {
-        const next = outputModes();
+    const patchOutputs = (patch) => mutateConfig((cfg) => {
+        const base = layoutOf(cfg);
+        const next = base.outputs && typeof base.outputs === 'object' && !Array.isArray(base.outputs) ? { ...base.outputs } : {};
         for (const [k, v] of Object.entries(patch)) {
             if (v === undefined) delete next[k];
             else next[k] = v;
         }
-        patchLayout({ outputs: next });
-    };
+        cfg.layout = { ...base, outputs: next };
+    });
     const modeIndex = (mode) => (typeof mode === 'string' && LAYOUTS.includes(mode) ? LAYOUTS.indexOf(mode) + 1 : 0);
     const otherScreensRow = comboRow(
         'Other screens',

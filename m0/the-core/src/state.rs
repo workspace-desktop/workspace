@@ -2522,9 +2522,13 @@ impl TheCore {
         let Some(ws_kind) = self.workspaces.get(idx).map(|w| w.kind) else {
             return;
         };
+        // Only screens that run a layout of their own: a mirror shows its source's
+        // pixels and must not be rebuilt around the source's windows.
+        let laid_out: Vec<String> = self.layout_outputs().iter().map(|o| o.name()).collect();
         let stale: Vec<(String, crate::layout::LayoutKind)> = self.workspaces[idx]
             .kinds
             .iter()
+            .filter(|(name, _)| laid_out.iter().any(|n| n == *name))
             .filter_map(|(name, have)| {
                 let want = self.kind_for_output(ws_kind, name);
                 (*have != want).then(|| (name.clone(), want))
@@ -2559,6 +2563,9 @@ impl TheCore {
             tracing::info!(output = %name, kind = want.mode_str(), "layout: screen switches mode");
             self.workspaces[idx].install_layout(&name, want, crate::layout::build(want, snap, area));
         }
+        // Windows moved under a pointer that did not: the next click must go to
+        // what is under it now, as after a layout swap.
+        self.refresh_pointer_focus();
     }
 
     /// The layout kind screen `output` uses for a workspace whose own kind is
@@ -3812,6 +3819,33 @@ exit 0"#;
         }
     }
 
+    /// Re-arrange when `layout.gap` or `layout.outputs` change on disk, so a
+    /// Settings change lands within a couple of seconds on an idle desktop too,
+    /// not only on the next window or screen event. Polls the TTL-cached config,
+    /// which is one small JSON read every two seconds.
+    pub fn arm_layout_config_watch(&mut self) {
+        let timer = Timer::from_duration(Duration::from_secs(2));
+        if let Err(e) = self.loop_handle.insert_source(timer, |_, _, data| {
+            static SEEN: std::sync::Mutex<Option<SeenLayoutCfg>> = std::sync::Mutex::new(None);
+            let cfg = layout_config();
+            let now = (cfg.gap, cfg.output_modes.as_ref().clone());
+            let changed = {
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                let changed = seen.as_ref().is_some_and(|s| *s != now);
+                *seen = Some(now);
+                changed
+            };
+            if changed {
+                tracing::info!("layout: config changed on disk, re-arranging");
+                data.state.arrange_all();
+                data.state.queue_redraw();
+            }
+            TimeoutAction::ToDuration(Duration::from_secs(2))
+        }) {
+            tracing::warn!(error = ?e, "layout: config watch failed to arm");
+        }
+    }
+
     /// Push every mapped surface's preferred FRACTIONAL scale (windows by the
     /// output they sit on, layer surfaces by their output). Called after
     /// output (re)configuration so a scale change reaches fractional-scale
@@ -4136,6 +4170,10 @@ impl MaximizeMode {
         }
     }
 }
+
+/// What the layout config watch compares between polls: the gap and the
+/// per-screen modes, the two values a change of which re-arranges.
+type SeenLayoutCfg = (i32, Vec<(String, crate::layout::LayoutKind)>);
 
 pub fn layout_config() -> LayoutCfg {
     use std::sync::{Mutex, OnceLock};

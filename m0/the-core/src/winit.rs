@@ -31,6 +31,7 @@ pub fn init_winit(
     state.perf.backend = "winit";
     state.shared.set_stats_json(state.perf.stats_json());
     state.arm_hud_timer();
+    state.arm_layout_config_watch();
     // Nested runs on the host GPU (no auto-detection here), but the env
     // override must still reach clients via Core1.ReducedAnimations.
     state

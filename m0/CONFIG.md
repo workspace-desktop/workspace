@@ -407,7 +407,7 @@ config writer), and a hand-edited file is picked up at the next boot/hotplug.
 "layout": {
   "outputs": {
     "secondary": "floating",   // every screen beside the main one
-    "DP-3": "smeary"           // one screen, by connector name
+    "DP-3": "floating"         // one screen, by connector name
   }
 }
 ```

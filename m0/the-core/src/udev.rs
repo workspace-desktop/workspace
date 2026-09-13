@@ -262,6 +262,7 @@ pub fn init_udev(
     data.state.perf.backend = "drm";
     data.state.shared.set_stats_json(data.state.perf.stats_json());
     data.state.arm_hud_timer();
+    data.state.arm_layout_config_watch();
     // Virtual-GPU policy is decided in TheCore::new (before the bus name is
     // acquired — clients read ReducedAnimations exactly once at startup, so
     // it must be correct before they can exist). Nothing to do here.
