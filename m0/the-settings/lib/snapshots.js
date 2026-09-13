@@ -140,7 +140,7 @@ export function takeSnapshot(reason, { protect = null, allowEmpty = false } = {}
     const dir = GLib.build_filenamev([SNAP_ROOT, `${now.format('%Y%m%d-%H%M%S')}-${reason}`]);
     let copied = 0;
     try {
-        GLib.mkdir_with_parents(dir, 0o755);
+        if (GLib.mkdir_with_parents(dir, 0o755) !== 0) return null;
         const absent = [];
         for (const f of SNAP_FILES) {
             const body = readFile(snapTarget(f));
@@ -152,11 +152,20 @@ export function takeSnapshot(reason, { protect = null, allowEmpty = false } = {}
         }
         // A file that did not exist is part of the arrangement too: a stock theme is
         // no theme.css, and a restore must take a created one away again.
-        if (absent.length) GLib.file_set_contents(GLib.build_filenamev([dir, '.absent']), `${absent.join('\n')}\n`);
+        let absentWritten = true;
+        if (absent.length) {
+            absentWritten = GLib.file_set_contents(GLib.build_filenamev([dir, '.absent']), `${absent.join('\n')}\n`);
+        }
         // A restore point holding nothing is not a restore point; it is something that
         // would wipe the config it claims to protect. Its directory goes too, or the
-        // `.absent` list alone would make it one.
-        if (!copied && !allowEmpty) {
+        // `.absent` list alone would make it one. A point that could not record what
+        // was absent is no way back either.
+        if (!copied && (!allowEmpty || !absentWritten)) {
+            removeSnapshotDir(dir);
+            return null;
+        }
+        if (copied < SNAP_FILES.length - absent.length) {
+            // A file that could not be copied would come back wrong on restore.
             removeSnapshotDir(dir);
             return null;
         }
