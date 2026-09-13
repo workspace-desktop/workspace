@@ -859,8 +859,17 @@ function build(ctx) {
         const base = cfg.windows && typeof cfg.windows === 'object' && !Array.isArray(cfg.windows) ? cfg.windows : {};
         cfg.windows = { ...base, ...patch };
     });
+    let revertingRadius = false;
     const radiusR = spinRow('Rounded corners', 'Corner radius of app windows in pixels; 0 keeps them square',
-        windowsCfg().radius, (v) => patchWindows({ radius: v }), { min: 0, max: 64, step: 1 });
+        windowsCfg().radius, (v, spin) => {
+            if (revertingRadius) return;
+            if (patchWindows({ radius: v })) return;
+            // The write did not land: the control shows what is saved, not the wish.
+            revertingRadius = true;
+            spin.set_value(windowsCfg().radius);
+            revertingRadius = false;
+            ctx.oops('Saving failed. The config may be corrupt, changed under you, or unwritable.');
+        }, { min: 0, max: 64, step: 1 });
     const animR = switchRow('Animate windows', 'Windows grow in, shrink away, and glide when the layout moves them',
         windowsCfg().animations, (on, sw) => {
             if (reverting) return;

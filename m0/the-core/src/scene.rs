@@ -183,9 +183,11 @@ pub struct Polish {
     /// on (a window across two screens shrinks away on both), for the close
     /// animation.
     pub snapshots: HashMap<(WinId, String), Snapshot>,
-    /// The corner radius the last frame was drawn with: a change repaints every
-    /// window once, since a window at rest reports no damage of its own.
-    pub radius_seen: Option<f32>,
+    /// The corner radius each output's last live frame was drawn with: a change
+    /// repaints every window on that output once, since a window at rest reports
+    /// no damage of its own. Per output, because each has its own damage tracker;
+    /// a screenshot pass neither reads nor updates it.
+    pub radius_seen: HashMap<String, f32>,
     /// Windows shrinking away.
     pub closing: Vec<Closing>,
 }
@@ -647,8 +649,11 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
     layer_elements(renderer, &map, &upper, scale, &mut out);
 
     // A radius change repaints every window once: at rest they report no damage.
-    let fresh = state.polish.radius_seen != Some(radius);
-    state.polish.radius_seen = Some(radius);
+    // Only a live pass consumes the change, for its own output's tracker.
+    let fresh = record && state.polish.radius_seen.get(&out_name) != Some(&radius);
+    if record {
+        state.polish.radius_seen.insert(out_name.clone(), radius);
+    }
 
     // Closing pictures go back in at the depth they had: a covered window that
     // closes shrinks away behind what covered it, a top one above everything.
