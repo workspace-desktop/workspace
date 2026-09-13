@@ -261,9 +261,12 @@ impl TheCore {
                 .unwrap_or_else(|| "Window".to_string());
             items.push(RioMenuItem { label: short_label(&label), action: RioAction::Unhide(id) });
         }
-        // Keep the menu inside the screen it opened on.
+        // Keep the menu inside the screen it opened on. The origin floors the
+        // pointer position exactly as `hit` and the press test do: rounding up
+        // put an opening press at y.6 one pixel above its own menu, and the grab
+        // ended on the spot (VM finding).
         let h = items.len() as i32 * ITEM_H + 2 * PAD;
-        let mut origin: Point<i32, Logical> = (at.x.round() as i32, at.y.round() as i32).into();
+        let mut origin: Point<i32, Logical> = (at.x.floor() as i32, at.y.floor() as i32).into();
         if let Some(geo) = self
             .space
             .outputs()
@@ -318,9 +321,10 @@ impl TheCore {
         match phase {
             RioPhase::Menu(menu) => {
                 if pressed {
-                    // A press outside the menu dismisses it; inside, wait for the release.
+                    // The opening press itself always keeps the menu; afterwards a
+                    // press outside dismisses it and one inside waits for the release.
                     let p: Point<i32, Logical> = (pos.x.floor() as i32, pos.y.floor() as i32).into();
-                    if menu.rect().contains(p) {
+                    if !menu.armed || menu.rect().contains(p) {
                         self.rio.phase = Some(RioPhase::Menu(menu));
                     }
                     return;
