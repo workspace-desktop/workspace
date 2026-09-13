@@ -1432,11 +1432,18 @@ impl Layout for Tiled {
         };
         match self.tree.nodes.get_mut(&leaf) {
             Some(Node::Leaf { win }) => *win = n,
-            Some(Node::Stack { wins, .. }) => {
-                for w in wins.iter_mut() {
-                    if *w == o {
-                        *w = n;
-                    }
+            Some(Node::Stack { wins, active }) => {
+                // The newcomer takes the old member's tab and becomes the active
+                // one: the caller raises and focuses it, and the stack's own idea
+                // of who is on top must agree. Every member is re-configured, so
+                // the arrange pass restacks them active-last.
+                let Some(i) = wins.iter().position(|w| *w == o) else {
+                    return false;
+                };
+                wins[i] = n;
+                *active = i;
+                for w in wins.iter() {
+                    self.configured.remove(w);
                 }
             }
             _ => return false,

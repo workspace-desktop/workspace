@@ -25,7 +25,7 @@ const APP_ID = 'org.theshell.Placeholder';
 const COMMON_MAX = 12;
 const RECENT_MAX = 12;
 // How long to wait for the launched app's window before saying so.
-const WAIT_MS = 45_000;
+const WAIT_MS = 60_000;
 
 const WINDOWS_IFACE = `
 <node><interface name="org.theshell.Windows1">
