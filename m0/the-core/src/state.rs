@@ -2111,8 +2111,14 @@ impl TheCore {
         // where their preferred fractional scale has to follow, now that the
         // per-commit snapshot refresh no longer walks every surface each frame.
         self.update_preferred_scales();
-        // Where this pass put every window: a window whose rectangle moved glides
-        // there over the next frames instead of snapping.
+        self.note_windows_placed();
+    }
+
+    /// Where the layouts have every window now: a window whose rectangle moved
+    /// since the last pass glides there over the next frames instead of
+    /// snapping. Called after every arrangement, and after a new window's map,
+    /// which reflows its neighbours without a full pass.
+    pub fn note_windows_placed(&mut self) {
         let placed: Vec<(crate::layout::WinId, smithay::utils::Rectangle<i32, smithay::utils::Logical>)> = self
             .space
             .elements()

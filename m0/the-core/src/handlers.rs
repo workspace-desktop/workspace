@@ -349,6 +349,8 @@ impl XdgShellHandler for TheCore {
         self.with_layout_in(&out, at, |layout, space, area| layout.map_new(space, area, window));
         let animate = self.window_animations();
         self.polish.note_opened(id, animate);
+        // The neighbours a tiled map just reflowed glide to their new tiles.
+        self.note_windows_placed();
         self.refresh_windows_snapshot(); // a window appeared (Windows1)
     }
 
