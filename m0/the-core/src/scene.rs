@@ -157,6 +157,9 @@ pub struct Tween {
 pub struct Snapshot {
     pub output: String,
     pub rect: Rectangle<i32, Logical>,
+    /// How many windows were above it in the stack when it was drawn: a covered
+    /// window that closes shrinks away behind what covered it.
+    pub depth: usize,
     pub elements: Vec<Rc<WaylandSurfaceRenderElement<GlesRenderer>>>,
 }
 
@@ -168,24 +171,46 @@ pub struct Closing {
 /// Everything the scene keeps between frames.
 #[derive(Default)]
 pub struct Polish {
-    /// When each window mapped, for the open animation; dropped once it is done.
-    pub opened: HashMap<WinId, Instant>,
+    /// The open animation per window: None until the first frame draws it (a
+    /// client may take a while between its toplevel and its first buffer), then
+    /// the moment it was first drawn; dropped once the animation is done.
+    pub opened: HashMap<WinId, Option<Instant>>,
     /// Windows gliding between two arrangements.
     pub tweens: HashMap<WinId, Tween>,
     /// Where the last layout pass put each window, to notice a move.
     pub last_arranged: HashMap<WinId, Rectangle<i32, Logical>>,
-    /// Each drawn window's picture from the last frame, for the close animation.
-    pub snapshots: HashMap<WinId, Snapshot>,
+    /// Each drawn window's picture from the last frame, per output it was drawn
+    /// on (a window across two screens shrinks away on both), for the close
+    /// animation.
+    pub snapshots: HashMap<(WinId, String), Snapshot>,
+    /// The corner radius the last frame was drawn with: a change repaints every
+    /// window once, since a window at rest reports no damage of its own.
+    pub radius_seen: Option<f32>,
     /// Windows shrinking away.
     pub closing: Vec<Closing>,
 }
 
 impl Polish {
-    /// A window mapped: it grows in from now.
+    /// A window mapped: it grows in from the first frame that draws it.
     pub fn note_opened(&mut self, id: WinId, animate: bool) {
         if animate {
-            self.opened.insert(id, Instant::now());
+            self.opened.insert(id, None);
         }
+    }
+
+    /// The open animation's progress for a window drawn now: starts it on the
+    /// first draw, ends it (and forgets it) once done. None when not opening.
+    fn opening(&mut self, id: WinId, now: Instant) -> Option<f64> {
+        let since = match self.opened.get_mut(&id) {
+            None => return None,
+            Some(slot) => *slot.get_or_insert(now),
+        };
+        let t = progress(since, OPEN_MS, now);
+        if t >= 1.0 {
+            self.opened.remove(&id);
+            return None;
+        }
+        Some(ease_out(t))
     }
 
     /// A layout pass finished. Every window whose rectangle moved glides there
@@ -206,7 +231,19 @@ impl Polish {
         self.last_arranged.retain(|id, _| seen.contains(id));
         self.tweens.retain(|id, _| seen.contains(id));
         self.opened.retain(|id, _| seen.contains(id));
-        self.snapshots.retain(|id, _| seen.contains(id));
+        self.snapshots.retain(|(id, _), _| seen.contains(id));
+    }
+
+    /// A frame found the window somewhere other than where the last arrangement
+    /// put it, with no glide under way: a drag or a resize moved it directly.
+    /// The baseline follows, so the next arrangement glides from where the window
+    /// really is instead of from where it was last laid out.
+    fn sync_baseline(&mut self, id: WinId, actual: Rectangle<i32, Logical>) {
+        if !self.tweens.contains_key(&id) {
+            if let Some(prev) = self.last_arranged.get_mut(&id) {
+                *prev = actual;
+            }
+        }
     }
 
     /// Where window `id` is drawn right now, given the rectangle the layout has
@@ -228,15 +265,19 @@ impl Polish {
         lerp_rect(tw.from, tw.to, ease_out(t))
     }
 
-    /// The window is going: its last picture shrinks away, when `animate` and it
+    /// The window is going: its last pictures shrink away, when `animate` and it
     /// was drawn recently.
     pub fn note_closed(&mut self, id: WinId, animate: bool) {
         self.opened.remove(&id);
         self.tweens.remove(&id);
         self.last_arranged.remove(&id);
-        if let Some(snap) = self.snapshots.remove(&id) {
-            if animate {
-                self.closing.push(Closing { snap, since: Instant::now() });
+        let gone: Vec<(WinId, String)> = self.snapshots.keys().filter(|(w, _)| *w == id).cloned().collect();
+        let now = Instant::now();
+        for key in gone {
+            if let Some(snap) = self.snapshots.remove(&key) {
+                if animate {
+                    self.closing.push(Closing { snap, since: now });
+                }
             }
         }
     }
@@ -247,12 +288,13 @@ impl Polish {
         self.opened.remove(&id);
         self.tweens.remove(&id);
         self.last_arranged.remove(&id);
-        self.snapshots.remove(&id);
+        self.snapshots.retain(|(w, _), _| *w != id);
     }
 
-    /// Whether anything here still needs frames.
+    /// Whether anything here still needs frames. A window waiting for its first
+    /// buffer needs none: its first commit brings a frame by itself.
     pub fn anim_active(&self, now: Instant) -> bool {
-        self.opened.values().any(|s| progress(*s, OPEN_MS, now) < 1.0)
+        self.opened.values().any(|s| s.is_some_and(|s| progress(s, OPEN_MS, now) < 1.0))
             || self.tweens.values().any(|t| progress(t.since, MOVE_MS, now) < 1.0)
             || self.closing.iter().any(|c| progress(c.since, CLOSE_MS, now) < 1.0)
     }
@@ -302,9 +344,11 @@ void main() {
     // shadow drawn outside it keeps every pixel.
     float keep = 1.0;
     vec2 p = v_coords * size - clip.xy;
-    if (radius > 0.0 && p.x >= 0.0 && p.y >= 0.0 && p.x <= clip.z && p.y <= clip.w) {
-        vec2 c = vec2(clamp(p.x, radius, clip.z - radius), clamp(p.y, radius, clip.w - radius));
-        float d = length(p - c) - radius;
+    // A radius larger than half the rectangle would turn clamp's bounds around.
+    float r = min(radius, 0.5 * min(clip.z, clip.w));
+    if (r > 0.0 && p.x >= 0.0 && p.y >= 0.0 && p.x <= clip.z && p.y <= clip.w) {
+        vec2 c = vec2(clamp(p.x, r, clip.z - r), clamp(p.y, r, clip.w - r));
+        float d = length(p - c) - r;
         keep = 1.0 - smoothstep(-0.5, 0.5, d);
     }
     color = color * alpha * fade * keep;
@@ -352,8 +396,9 @@ fn clip_program(renderer: &mut GlesRenderer) -> Option<GlesTexProgram> {
 /// rounded by `radius`, the whole picture multiplied by `fade`.
 ///
 /// A window at rest keeps the inner element's id and damage, so the damage
-/// tracker repaints only what changed in it. A fading window gets an id of its
-/// own for the frame, which repaints its whole area.
+/// tracker repaints only what changed in it. A fading window, or any window on
+/// a frame after the radius changed, gets an id of its own for the frame, which
+/// repaints its whole area.
 pub struct Clipped {
     /// Shared with the snapshot kept for the close animation.
     inner: Rc<WaylandSurfaceRenderElement<GlesRenderer>>,
@@ -375,9 +420,10 @@ impl Clipped {
         clip: Rectangle<i32, Physical>,
         radius: f32,
         fade: f32,
+        fresh: bool,
     ) -> Self {
         let natural = inner.geometry(Scale::from(scale));
-        let own_id = (fade < 1.0).then(Id::new);
+        let own_id = (fade < 1.0 || fresh).then(Id::new);
         Self { inner, program, natural, clip, radius, fade, own_id }
     }
 }
@@ -470,7 +516,11 @@ impl RenderElement<GlesRenderer> for Clipped {
                     (self.clip.size.h as f64 * ry) as f32,
                 ),
             ),
-            Uniform::new("radius", (self.radius as f64 * rx.min(ry)) as f32),
+            Uniform::new(
+                "radius",
+                ((self.radius as f64 * rx.min(ry)) as f32)
+                    .min(0.5 * (self.clip.size.w as f64 * rx).min(self.clip.size.h as f64 * ry) as f32),
+            ),
             Uniform::new("fade", self.fade),
         ];
         frame.override_default_tex_program(program.clone(), uniforms);
@@ -571,29 +621,45 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
         .partition(|s| matches!(s.layer(), Layer::Background | Layer::Bottom));
     layer_elements(renderer, &map, &upper, scale, &mut out);
 
-    // Closing pictures ride above the stack: they were on top a frame ago and
-    // must not vanish behind the window that takes their place.
+    // A radius change repaints every window once: at rest they report no damage.
+    let fresh = state.polish.radius_seen != Some(radius);
+    state.polish.radius_seen = Some(radius);
+
+    // Closing pictures go back in at the depth they had: a covered window that
+    // closes shrinks away behind what covered it, a top one above everything.
     state.polish.closing.retain(|c| progress(c.since, CLOSE_MS, now) < 1.0);
+    let mut closing: Vec<(usize, Vec<SceneElement>)> = Vec::new();
     for c in state.polish.closing.iter().filter(|c| c.snap.output == out_name) {
         let t = ease_out(progress(c.since, CLOSE_MS, now));
         let fade = (1.0 - t) as f32;
         let k = 1.0 - (1.0 - END_SCALE) * t;
         let rect = c.snap.rect.to_physical_precise_round(scale);
+        let mut els = Vec::with_capacity(c.snap.elements.len());
         for e in &c.snap.elements {
-            let clipped = Clipped::new(Rc::clone(e), program.clone(), scale, rect, radius, fade);
-            out.push(in_flight(clipped, rect, rect, k));
+            let clipped = Clipped::new(Rc::clone(e), program.clone(), scale, rect, radius, fade, true);
+            els.push(in_flight(clipped, rect, rect, k));
         }
+        closing.push((c.snap.depth, els));
     }
+    closing.sort_by_key(|(d, _)| *d);
+    let mut closing = closing.into_iter().peekable();
 
     // The stack, top-most first, windows on this output only.
     let windows: Vec<Window> = state.space.elements().rev().cloned().collect();
+    let mut depth = 0usize;
     for window in windows {
+        while closing.peek().is_some_and(|(d, _)| *d <= depth) {
+            let (_, els) = closing.next().unwrap();
+            out.extend(els);
+        }
         let Some(actual) = state.space.element_geometry(&window) else { continue };
-        let mut placed_bbox = window.bbox();
+        // Popups count: one may reach this output while its window does not.
+        let mut placed_bbox = window.bbox_with_popups();
         placed_bbox.loc += actual.loc - window.geometry().loc;
         if !output_geo.overlaps(placed_bbox) {
             continue;
         }
+        depth += 1;
         // Render location: the surface's origin, output-local physical.
         let loc = (actual.loc - window.geometry().loc - output_geo.loc).to_physical_precise_round(scale);
         let Some(toplevel) = window.toplevel() else {
@@ -633,21 +699,22 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
 
         let (presented, opening) = match id {
             Some(id) if animate => {
-                // The picture for a later close: the same elements, shared.
-                state.polish.snapshots.insert(
-                    id,
-                    Snapshot {
-                        output: out_name.clone(),
-                        rect: Rectangle::new(actual.loc - output_geo.loc, actual.size),
-                        elements: elements.iter().map(Rc::clone).collect(),
-                    },
-                );
-                let presented = state.polish.presented_rect(id, actual, now);
-                let opening = state.polish.opened.get(&id).map(|s| progress(*s, OPEN_MS, now));
-                if opening.is_some_and(|t| t >= 1.0) {
-                    state.polish.opened.remove(&id);
+                if !elements.is_empty() {
+                    // The picture for a later close: the same elements, shared.
+                    state.polish.snapshots.insert(
+                        (id, out_name.clone()),
+                        Snapshot {
+                            output: out_name.clone(),
+                            rect: Rectangle::new(actual.loc - output_geo.loc, actual.size),
+                            depth: depth - 1,
+                            elements: elements.iter().map(Rc::clone).collect(),
+                        },
+                    );
                 }
-                (presented, opening.filter(|t| *t < 1.0).map(ease_out))
+                state.polish.sync_baseline(id, actual);
+                let presented = state.polish.presented_rect(id, actual, now);
+                let opening = if elements.is_empty() { None } else { state.polish.opening(id, now) };
+                (presented, opening)
             }
             _ => (actual, None),
         };
@@ -655,7 +722,7 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
         let fade = opening.map_or(1.0, |t| t as f32);
         let moving = presented != actual || opening.is_some();
         for e in elements {
-            let clipped = Clipped::new(e, program.clone(), scale, rect, radius, fade);
+            let clipped = Clipped::new(e, program.clone(), scale, rect, radius, fade, fresh);
             if !moving {
                 out.push(SceneElement::Clipped(clipped));
                 continue;
@@ -664,6 +731,9 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
             let k = opening.map_or(1.0, |t| END_SCALE + (1.0 - END_SCALE) * t);
             out.push(in_flight(clipped, rect, shown, k));
         }
+    }
+    for (_, els) in closing {
+        out.extend(els);
     }
 
     layer_elements(renderer, &map, &lower, scale, &mut out);
