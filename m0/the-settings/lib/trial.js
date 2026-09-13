@@ -69,8 +69,11 @@ function showKeepDialog(ctx, { what, dir, onRevert, files }) {
     title.add_css_class('heading');
     box.append(title);
 
-    let remaining = TRIAL_SECONDS;
-    const text = () => `It goes back to how it was in ${remaining} seconds unless you keep it.`;
+    // The deadline is a point in time, not a count of ticks: a page busy loading
+    // thumbnails delays the ticks, and the countdown must not stretch with it.
+    const deadline = GLib.get_monotonic_time() + TRIAL_SECONDS * GLib.USEC_PER_SEC;
+    const secondsLeft = () => Math.max(0, Math.ceil((deadline - GLib.get_monotonic_time()) / GLib.USEC_PER_SEC));
+    const text = () => `It goes back to how it was in ${secondsLeft()} seconds unless you keep it.`;
     const body = new Gtk.Label({ label: text(), xalign: 0, wrap: true });
     box.append(body);
 
@@ -84,9 +87,8 @@ function showKeepDialog(ctx, { what, dir, onRevert, files }) {
     box.append(buttons);
     win.set_child(box);
 
-    let timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => {
-        remaining -= 1;
-        if (remaining <= 0) {
+    let timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+        if (secondsLeft() <= 0) {
             timer = 0;
             revert();
             return GLib.SOURCE_REMOVE;
