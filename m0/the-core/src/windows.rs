@@ -661,6 +661,9 @@ pub struct PlaceholderWait {
     /// on an app id match. 0 when the launch gave no pid (a DBus activation), and
     /// then the token is the only way in.
     pub launched_pid: u32,
+    /// When `launched_pid` started (`/proc/<pid>/stat` starttime), so a pid the
+    /// kernel handed out again after that process exited does not count.
+    pub launched_start: u64,
     /// The surface that presented the token, once one has.
     pub claimed: Option<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
     pub since: std::time::Instant,
@@ -675,32 +678,48 @@ const PLACEHOLDER_MAX: usize = 16;
 /// the desktop id or name the placeholder launched (`hint`). Desktop ids carry a
 /// `.desktop` suffix and reverse-DNS names may differ in case; the last dotted
 /// component is compared as a fallback (`firefox.desktop` vs `org.mozilla.firefox`).
+/// The fields of `/proc/<pid>/stat` after the command name: `state ppid ...`. The
+/// name may hold spaces and parentheses, so the fields start after the last ')'.
+fn proc_stat_fields(pid: u32) -> Option<Vec<String>> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(')')?;
+    Some(rest.split_whitespace().map(str::to_string).collect())
+}
+
+/// When `pid` started, in clock ticks since boot (field 22 of `/proc/<pid>/stat`),
+/// or None when there is no such process. Together with the pid this names one
+/// process for good: a reused pid starts at a different tick.
+pub fn proc_start_time(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    // Field 22 counting from the pid at 1; the first two fields (pid, comm) are
+    // gone, so it is index 19 here.
+    proc_stat_fields(pid)?.get(19)?.parse().ok()
+}
+
 /// Whether `pid` is `ancestor` or a descendant of it, by walking the parent chain
-/// in `/proc`. Fails closed: an unreadable entry, a pid of 0, or a chain longer
-/// than any real process tree is "no". A process that re-parented itself to init
-/// (a daemonising app) is not a descendant any more and keeps the place it was
-/// given on its own.
-pub fn pid_descends_from(pid: u32, ancestor: u32) -> bool {
-    if pid == 0 || ancestor == 0 {
+/// in `/proc`, where `ancestor_start` is the start time recorded for `ancestor`
+/// when it was launched. Fails closed: an unreadable entry, a pid of 0, a chain
+/// longer than any real process tree, or an ancestor pid that now names a process
+/// started at another time (the kernel reused it) is "no". A process that
+/// re-parented itself to init (a daemonising app) is not a descendant any more
+/// and keeps the place it was given on its own.
+pub fn pid_descends_from(pid: u32, ancestor: u32, ancestor_start: u64) -> bool {
+    if pid == 0 || ancestor == 0 || ancestor_start == 0 {
         return false;
     }
     let mut cur = pid;
     for _ in 0..64 {
         if cur == ancestor {
-            return true;
+            return proc_start_time(cur) == Some(ancestor_start);
         }
         if cur <= 1 {
             return false;
         }
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{cur}/stat")) else {
-            return false;
-        };
-        // `pid (comm) state ppid ...`: the comm may hold spaces and parentheses, so
-        // the fields start after the last ')'.
-        let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else {
-            return false;
-        };
-        let Some(ppid) = rest.split_whitespace().nth(1).and_then(|p| p.parse::<u32>().ok()) else {
+        let Some(ppid) = proc_stat_fields(cur)
+            .and_then(|f| f.get(1).and_then(|p| p.parse::<u32>().ok()))
+        else {
             return false;
         };
         cur = ppid;
@@ -755,10 +774,12 @@ impl TheCore {
         // The placeholder registers before the launch (token and app id) and again
         // right after it, once the launched pid is known. The second call updates the
         // first entry in place: a token the app presented in between stays claimed.
+        let launched_start = proc_start_time(launched_pid).unwrap_or(0);
         if let Some(p) = self.placeholders.iter_mut().find(|p| p.placeholder == placeholder) {
             p.token = token;
             p.app_id = app_id;
             p.launched_pid = launched_pid;
+            p.launched_start = launched_start;
             return;
         }
         if self.placeholders.len() >= PLACEHOLDER_MAX {
@@ -776,6 +797,7 @@ impl TheCore {
             token,
             app_id,
             launched_pid,
+            launched_start,
             claimed: None,
             since: std::time::Instant::now(),
         });
@@ -844,7 +866,7 @@ impl TheCore {
                     p.claimed.is_none()
                         && p.launched_pid != 0
                         && app_id_matches(&p.app_id, &app_id)
-                        && pid_descends_from(client_pid, p.launched_pid)
+                        && pid_descends_from(client_pid, p.launched_pid, p.launched_start)
                 })
             });
         let Some(idx) = idx else {
