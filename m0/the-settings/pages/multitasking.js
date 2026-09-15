@@ -217,7 +217,9 @@ function build(ctx) {
                     Gio.DBusCallFlags.NONE, -1, null, (p, res) => {
                         try {
                             p.call_finish(res);
-                            if (LAYOUTS[idx - 1] === 'rio') offerPlan9Look(ctx);
+                            // Only for the pick still shown: a later pick may have
+                            // moved the workspace on before this reply came back.
+                            if (LAYOUTS[idx - 1] === 'rio' && dd.get_selected() === idx) offerPlan9Look(ctx);
                         } catch (e) {
                             status.set_label(`Could not set layout: ${e.message}`);
                         }
