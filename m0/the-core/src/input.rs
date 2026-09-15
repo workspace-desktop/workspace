@@ -1302,6 +1302,10 @@ impl TheCore {
                 let scroll_mult = self.scroll_multiplier_for(&dev_id);
                 let horizontal_amount = horizontal_amount * scroll_mult;
                 let vertical_amount = vertical_amount * scroll_mult;
+                // A pointer grab (a rio menu or sweep, a drag) owns the wheel: the
+                // shell's own wheel bindings below step aside and the event goes to
+                // the grab, which may use or drop it.
+                let pointer_grabbed = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
 
                 // GNOME: while the overview picker owns the screen, the wheel
                 // walks workspaces instead of scrolling any client. One step per
@@ -1361,6 +1365,7 @@ impl TheCore {
                     let over_desktop = self.space.element_under(pointer_loc).is_none()
                         && self.chrome_surface_under(pointer_loc).is_none();
                     if !self.overview_showing()
+                        && !pointer_grabbed
                         && self.focused_layer.is_none()
                         && ((logo && shift) || (!logo && !shift && !ctrl && !alt && over_desktop))
                     {
@@ -1389,7 +1394,7 @@ impl TheCore {
                     .unwrap_or(false);
                 // Desktop only: with the APP_GRID stage or a keyboard-interactive
                 // layer focused, the axis event belongs to that client (bot review).
-                if logo_held && !self.overview_showing() && self.focused_layer.is_none() {
+                if logo_held && !pointer_grabbed && !self.overview_showing() && self.focused_layer.is_none() {
                     let amount = if vertical_amount != 0.0 {
                         vertical_amount
                     } else {
