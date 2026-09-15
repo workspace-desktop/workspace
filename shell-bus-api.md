@@ -19,7 +19,7 @@ not implemented.
 
 Properties and normal read methods are available to session-bus peers. Mutating
 methods marked **authorized** check the caller through `src/authz.rs`: a recognized
-GJS interpreter must execute an allowlisted bar, grid, or settings module. Runtime
+GJS interpreter must execute an allowlisted bar, grid, settings, or placeholder module. Runtime
 roots and explicit launcher-provided development exceptions affect this allowlist.
 A normal `busctl` process cannot call these methods in a production session.
 
@@ -78,8 +78,8 @@ failure. Production applications should use desktop portals.
 Workspace indices can change when dynamic workspaces collapse. Do not retain an
 index as a permanent identity. `SetLayout` accepts the modes and aliases defined
 by `LayoutKind::from_mode` in `src/layout/mod.rs`, including `floating`, `tiled`,
-`rows`, `monocle`, `spiral`, `dwindle`, `mixed`, `mixed-rows`, `smeary`, and
-`smeary-vertical`.
+`rows`, `monocle`, `spiral`, `dwindle`, `mixed`, `mixed-rows`, `smeary`, `smeary-vertical`,
+and `rio`.
 
 ## Overview1
 
@@ -103,6 +103,7 @@ through this interface, not a second owner of the service name.
 | `Activate` | `(u id, u timestamp) → ()` | Authorized; timestamp is currently unused |
 | `Close` | `(u id) → ()` | Authorized; request close, not process termination |
 | `MoveToWorkspace` | `(u id, u ws) → ()` | Authorized; compositor validates current workspace state |
+| `ReplaceWhenMapped` | `(u placeholder, s token, s app_id, u pid) → ()` | Authorized; the caller's window `placeholder` stands in for an app launched with xdg-activation `token` (fallback: desktop or app id `app_id`, accepted only from process `pid` or a descendant of it; `pid` 0 means token only; strings capped at 256 bytes). Calling again for the same placeholder updates the entry. The app's first toplevel takes the placeholder's place and the placeholder is asked to close; the request lapses after 60 s |
 | `SetState` | `(u id, s state, b value) → ()` | Authorized; minimized, maximized, or fullscreen |
 | signal `Changed` | `()` | Re-read Windows |
 | signal `FocusChanged` | `(u id)` | Focus changed; 0 means none |

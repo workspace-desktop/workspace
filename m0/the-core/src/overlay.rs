@@ -455,6 +455,8 @@ pub fn chrome_elements(
         oscale,
         progress,
     );
+    // Rio's menu or sweep rectangle, above everything else the scene draws.
+    overlays.extend(crate::rio::rio_elements(state, renderer, oscale));
     let tab_bars = state.all_tab_bars();
 
     // Snapshot each window's title + app_id for the tab labels/icons (built below,

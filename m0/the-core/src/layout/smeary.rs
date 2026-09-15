@@ -723,6 +723,53 @@ impl Layout for Smeary {
         }
     }
 
+    fn replace_window(
+        &mut self,
+        space: &mut Space<Window>,
+        area: LayoutArea,
+        old: &Window,
+        new: &Window,
+    ) -> bool {
+        let (Some(o), Some(n)) = (window_state(old).map(|s| s.id), window_state(new).map(|s| s.id)) else {
+            return false;
+        };
+        // The placement travels with the slot, as in Mixed: a floating placeholder
+        // hands over its rect, a lane member its place in the lane. Either way the
+        // decision counts as made for the newcomer.
+        if self.floating.remove(&o) {
+            self.remove_tile(n);
+            self.auto_handled.remove(&o);
+            self.needs_recenter.remove(&o);
+            self.floating.insert(n);
+            self.auto_handled.insert(n);
+            self.needs_recenter.remove(&n);
+            super::place_like(space, area, old, new);
+            return true;
+        }
+        // Drop whatever lane the newcomer got on its own before looking the old
+        // one up: removing it can drop an empty lane and shift the indices.
+        let was_floating = self.floating.remove(&n);
+        self.remove_tile(n);
+        let Some((i, j)) = self.lane_of(o) else {
+            if was_floating {
+                self.floating.insert(n);
+            }
+            return false;
+        };
+        self.lanes[i].wins[j] = n;
+        if let Some(cross) = self.fixed_cross.remove(&o) {
+            self.fixed_cross.insert(n, cross);
+        }
+        self.configured.remove(&o);
+        self.configured.remove(&n);
+        self.auto_handled.remove(&o);
+        self.needs_recenter.remove(&o);
+        self.auto_handled.insert(n);
+        self.needs_recenter.remove(&n);
+        set_placement(new, Placement::Tiled(i as NodeId));
+        true
+    }
+
     fn arrange(&mut self, space: &mut Space<Window>, area: LayoutArea) {
         // Drop tiles whose window is gone, so a vanished window keeps no lane.
         let live: HashSet<WinId> = space.elements().filter_map(|w| Some(window_state(w)?.id)).collect();

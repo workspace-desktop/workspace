@@ -440,6 +440,25 @@ Mouse controls:
 - Dialogs and fixed-size windows float above the strip, and Super + F toggles any
   window between a lane and floating, as in the Mixed layout.
 
+## Layout (`layout`): Rio mode
+
+`"newWorkspaces": "rio"`, also per workspace through `Workspaces1.SetLayout` and the
+Multitasking page. Windows float, and Super + right button opens Plan 9 rio's menu
+where the pointer is, over a window or the desktop alike. Hold the button and let go
+over an item, or click one:
+
+- New: press, drag and release to sweep a rectangle. A "New window" placeholder opens
+  in it showing common apps; the app you pick takes the rectangle. A sweep smaller
+  than 100 by 60 pixels creates nothing, as in rio.
+- New Terminal: the same sweep, with the first installed terminal opened in it.
+- Resize: click the window, then sweep its new rectangle.
+- Move: press on the window and drag it; it stays where you let go.
+- Delete: click the window to close it. Hide: click the window to hide it; each
+  hidden window is listed at the end of the menu and comes back when picked.
+
+Escape leaves the menu, a pick or a sweep. The desktop's own right-click menu keeps
+working in Rio mode.
+
 ## Windows (`windows`): corners and animations
 
 ```jsonc

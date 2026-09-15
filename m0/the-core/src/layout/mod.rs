@@ -463,6 +463,20 @@ pub trait Layout {
         false
     }
 
+    /// `new` takes `old`'s place: its tile, its stack slot, or its floating rect.
+    /// The caller has already made every layout forget `new`, and closes `old`
+    /// afterwards. Returns false when `old` is not this layout's to give away.
+    /// Default: not supported.
+    fn replace_window(
+        &mut self,
+        _space: &mut Space<Window>,
+        _area: LayoutArea,
+        _old: &Window,
+        _new: &Window,
+    ) -> bool {
+        false
+    }
+
     /// Whether the layout is mid-animation (a Smeary view glide) and wants another
     /// arrange and frame. Default: never.
     fn anim_active(&self) -> bool {
@@ -591,6 +605,25 @@ impl Workspace {
     }
 }
 
+/// Map `new` floating exactly where `old` is, at `old`'s size (the "New window"
+/// placeholder hand-over on a floating placement).
+pub fn place_like(space: &mut Space<Window>, area: LayoutArea, old: &Window, new: &Window) {
+    let loc = space.element_location(old).unwrap_or(area.rect.loc);
+    let size = old.geometry().size;
+    set_placement(new, Placement::Floating);
+    if let Some(toplevel) = new.toplevel() {
+        toplevel.with_pending_state(|state| {
+            set_tiled_states(state, false);
+            state.bounds = Some(area.rect.size);
+            if size.w > 0 && size.h > 0 {
+                state.size = Some(size);
+            }
+        });
+        toplevel.send_pending_configure();
+    }
+    space.map_element(new.clone(), loc, true);
+}
+
 #[cfg(test)]
 mod workspace_layout_tests {
     use super::*;
@@ -661,6 +694,9 @@ pub enum LayoutKind {
     Mixed(tiled::TilingStrategy),
     /// niri-style scrollable strip of lanes along `Axis`; dialogs float above it.
     Smeary(smeary::Axis),
+    /// Plan 9 rio: floating placement plus the Super + right-button menu that
+    /// sweeps new windows into place (see [`crate::rio`]).
+    Rio,
 }
 
 impl LayoutKind {
@@ -683,6 +719,7 @@ impl LayoutKind {
             Self::Mixed(_) => "mixed",
             Self::Smeary(smeary::Axis::Horizontal) => "smeary",
             Self::Smeary(smeary::Axis::Vertical) => "smeary-vertical",
+            Self::Rio => "rio",
         }
     }
 
@@ -698,6 +735,7 @@ impl LayoutKind {
             "mixed-rows" | "mixed-row" => Some(Self::Mixed(tiled::TilingStrategy::Rows)),
             "smeary" | "smeary-horizontal" => Some(Self::Smeary(smeary::Axis::Horizontal)),
             "smeary-vertical" => Some(Self::Smeary(smeary::Axis::Vertical)),
+            "rio" => Some(Self::Rio),
             _ => None,
         }
     }
@@ -721,7 +759,7 @@ pub fn build(kind: LayoutKind, snap: LayoutSnapshot, _area: LayoutArea) -> Box<d
         LayoutKind::Monocle => Some(S::Monocle),
         LayoutKind::Spiral => Some(S::Spiral),
         LayoutKind::Dwindle => Some(S::Dwindle),
-        LayoutKind::Floating | LayoutKind::Mixed(_) | LayoutKind::Smeary(_) => None,
+        LayoutKind::Floating | LayoutKind::Mixed(_) | LayoutKind::Rio | LayoutKind::Smeary(_) => None,
     };
     match strategy {
         Some(strategy) => Box::new(tiled::Tiled::from_snapshot_with(&snap, strategy)),

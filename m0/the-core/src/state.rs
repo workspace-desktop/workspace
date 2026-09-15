@@ -517,6 +517,18 @@ pub struct TheCore {
     pub input_cfg: crate::inputcfg::InputCfg,
     pub viewporter_state: smithay::wayland::viewporter::ViewporterState,
     pub xdg_shell_state: XdgShellState,
+    pub xdg_activation_state: smithay::wayland::xdg_activation::XdgActivationState,
+    /// Rio mode's menu, sweep and pending swept rectangle (see [`crate::rio`]).
+    pub rio: crate::rio::RioState,
+    /// Escape asked to end the rio interaction; acted on once the keyboard
+    /// filter has returned, where dropping a pointer grab is safe.
+    pub rio_cancel_pending: bool,
+    /// "New window" placeholders the compositor spawned (rio sweeps), reaped by
+    /// [`TheCore::reap_placeholders`].
+    pub placeholder_children: Vec<std::process::Child>,
+    /// "New window" placeholders waiting for the app they launched (see
+    /// [`crate::windows::PlaceholderWait`]).
+    pub placeholders: Vec<crate::windows::PlaceholderWait>,
     pub layer_shell_state: WlrLayerShellState,
     pub shm_state: ShmState,
     pub output_manager_state: OutputManagerState,
@@ -649,6 +661,8 @@ impl TheCore {
             smithay::wayland::xdg_system_bell::XdgSystemBellState::new::<Self>(&dh);
         let viewporter_state = smithay::wayland::viewporter::ViewporterState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
+        let xdg_activation_state =
+            smithay::wayland::xdg_activation::XdgActivationState::new::<Self>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
         // Keep Abgr8888 available for the dormant, future portal-authorized screencopy
         // path so it can accept the GL read-back without a swizzle.
@@ -886,6 +900,11 @@ impl TheCore {
             input_cfg: input_cfg_at_start,
             viewporter_state,
             xdg_shell_state,
+            xdg_activation_state,
+            rio: crate::rio::RioState::default(),
+            rio_cancel_pending: false,
+            placeholder_children: Vec::new(),
+            placeholders: Vec::new(),
             layer_shell_state,
             shm_state,
             output_manager_state,
@@ -1012,6 +1031,13 @@ impl TheCore {
                             let _ = reply.send_blocking(msg);
                         }
                         DbusCmd::FocusWindow(id) => data.state.focus_window_by_id(id),
+                        DbusCmd::ReplaceWhenMapped {
+                            placeholder,
+                            token,
+                            app_id,
+                            launched_pid,
+                            caller_pid,
+                        } => data.state.register_placeholder(placeholder, token, app_id, launched_pid, caller_pid),
                         DbusCmd::CloseWindow(id) => data.state.close_window_by_id(id),
                         DbusCmd::SetWindowState { id, state, value } => {
                             data.state.set_window_state_by_id(id, &state, value)
@@ -3896,6 +3922,10 @@ impl Drop for TheCore {
             let _ = child.kill();
             let _ = child.wait();
         }
+        for child in &mut self.placeholder_children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -4161,7 +4191,7 @@ pub fn layout_config() -> LayoutCfg {
 /// override wins; else `$THESHELL_ROOT/<rel>` (the installed prefix — the fix
 /// for the pre-release audit's "five components vanish on install"); else the
 /// in-tree dev path baked at build time.
-fn component_script(env_var: &str, rel: &str) -> OsString {
+pub(crate) fn component_script(env_var: &str, rel: &str) -> OsString {
     if let Some(explicit) = std::env::var_os(env_var) {
         if !explicit.is_empty() {
             return explicit;

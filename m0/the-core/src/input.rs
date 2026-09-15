@@ -484,6 +484,23 @@ impl TheCore {
                                 state.set_overview(false, true);
                                 return FilterResult::Intercept(());
                             }
+                            // Escape leaves a rio menu, pick or sweep. The grab is
+                            // dropped after this filter returns (see below), not from
+                            // inside it.
+                            // A rio interaction is checked before the stale-release guard
+                            // below: a lost release must never leave rio without Escape.
+                            if is_esc && state.rio_interaction_active() {
+                                state.rio_cancel_pending = true;
+                                // The matching release is swallowed too (below), or the
+                                // focused client gets a key-up it never saw go down.
+                                state.pending_esc_release = true;
+                                return FilterResult::Intercept(());
+                            }
+                            // Repeats of an Escape whose release is still owed stay ours
+                            // too; the client saw no key-down to match.
+                            if is_esc && state.pending_esc_release {
+                                return FilterResult::Intercept(());
+                            }
                             if mods.logo && is_t {
                                 state.pending_super_t_release = true;
                                 state.set_active_mode(crate::layout::LayoutKind::Tiled);
@@ -575,6 +592,12 @@ impl TheCore {
                         FilterResult::Forward
                     },
                 );
+                // Escape asked to end a rio interaction: drop its pointer grab here,
+                // with the keyboard filter off the stack.
+                if self.rio_cancel_pending {
+                    self.rio_cancel_pending = false;
+                    self.rio_cancel();
+                }
             }
             InputEvent::PointerMotion { event, .. } => {
                 // Relative motion (libinput mice on the TTY backend; winit only ever
@@ -1009,6 +1032,47 @@ impl TheCore {
                 // keyboard focus from the launcher, breaking Up/Down/Enter). Let the
                 // press fall straight through to pointer.button so the layer still gets
                 // it. Without this guard the launcher loses focus the moment it's clicked.
+                {
+                    let loc = pointer.current_location();
+                    // Rio mode: Super + right button opens rio's menu where the
+                    // pointer is, over a window or the desktop alike. The press
+                    // starts the grab that carries the whole interaction. A Super
+                    // chord is the compositor's, so the wallpaper's on-demand layer
+                    // under the pointer does not take it (VM finding: no menu on
+                    // the desktop).
+                    // A click on the desktop hands the keyboard to the wallpaper's
+                    // on-demand layer; that must not silence the chord, while a Top or
+                    // Overlay layer holding it (the launcher) still does.
+                    if ButtonState::Pressed == button_state
+                        && !pointer.is_grabbed()
+                        && !self.focused_layer_is_chrome()
+                        && keyboard.modifier_state().logo
+                        && button == BTN_RIGHT
+                        && self.rio_active()
+                        && !self.overview_showing()
+                    {
+                        self.rio_open_menu(loc);
+                        let start_data = PointerGrabStartData {
+                            focus: None,
+                            button,
+                            location: loc,
+                        };
+                        pointer.set_grab(self, crate::grabs::RioGrab::new(start_data), serial, Focus::Clear);
+                        pointer.button(
+                            self,
+                            &ButtonEvent {
+                                button,
+                                state: button_state,
+                                serial,
+                                time: event.time_msec(),
+                            },
+                        );
+                        pointer.frame(self);
+                        return;
+                    }
+
+                }
+
                 if ButtonState::Pressed == button_state
                     && !pointer.is_grabbed()
                     && self.focused_layer.is_none()
@@ -1267,14 +1331,14 @@ impl TheCore {
                 // Super+wheel alone keeps walking workspaces below. A static layout
                 // consumes nothing, so the event carries on to the client.
                 {
-                    let (logo, shift) = self
+                    let (logo, shift, ctrl, alt) = self
                         .seat
                         .get_keyboard()
                         .map(|k| {
                             let m = k.modifier_state();
-                            (m.logo, m.shift)
+                            (m.logo, m.shift, m.ctrl, m.alt)
                         })
-                        .unwrap_or((false, false));
+                        .unwrap_or((false, false, false, false));
                     let pointer_loc = self
                         .seat
                         .get_pointer()
@@ -1286,7 +1350,7 @@ impl TheCore {
                         && self.chrome_surface_under(pointer_loc).is_none();
                     if !self.overview_showing()
                         && self.focused_layer.is_none()
-                        && ((logo && shift) || (!logo && over_desktop))
+                        && ((logo && shift) || (!logo && !shift && !ctrl && !alt && over_desktop))
                     {
                         let amount = if vertical_amount != 0.0 {
                             vertical_amount
