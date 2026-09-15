@@ -214,13 +214,17 @@ impl CompositorHandler for TheCore {
             if let Some(f) = win.user_data().get::<FocusOnMap>() {
                 f.0.set(false); // one shot — later commits are ordinary
             }
-            // A "New window" placeholder may be waiting for exactly this window.
-            // Outside the commit dispatch, like the focus below: the swap sends
-            // configures and a close to other clients.
-            if !self.placeholders.is_empty() {
+            // A "New window" placeholder may be waiting for exactly this window,
+            // or a rio sweep for this placeholder. Outside the commit dispatch,
+            // like the focus below: the swap sends configures and a close to
+            // other clients.
+            if !self.placeholders.is_empty() || !self.rio.pending_sweeps.is_empty() {
                 let handle = self.loop_handle.clone();
                 let w = win.clone();
-                handle.insert_idle(move |data| data.state.try_replace_placeholder(&w));
+                handle.insert_idle(move |data| {
+                    data.state.try_place_swept(&w);
+                    data.state.try_replace_placeholder(&w);
+                });
             }
             if self.overview_showing() || self.focused_layer.as_ref().is_some_and(|l| l.alive()) {
                 // A window mapping BEHIND the overview/app-grid — or while a

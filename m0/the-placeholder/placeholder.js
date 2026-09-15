@@ -135,7 +135,7 @@ function ownWindowId(proxy) {
             'org.freedesktop.DBus.Properties.Get',
             new GLib.Variant('(ss)', ['org.theshell.Windows1', 'Windows']),
             Gio.DBusCallFlags.NONE,
-            2000,
+            500,
             null,
         );
         const [v] = reply.deep_unpack();
@@ -164,6 +164,33 @@ function activationContext(win, info) {
     } catch (e) {
         return { ctx: null, token: null };
     }
+}
+
+// Terminals, in preference order, for `--launch terminal` (rio's New Terminal:
+// the sweep happens first, then the terminal opens in it).
+const TERMINAL_IDS = [
+    'org.gnome.Ptyxis', 'org.gnome.Console', 'org.gnome.Terminal', 'foot',
+    'org.kde.konsole', 'Alacritty', 'com.mitchellh.ghostty', 'kitty', 'xterm',
+];
+
+// `--launch <what>`: open an app right away instead of showing the grid.
+// `terminal` picks the first installed terminal; anything else is a desktop id.
+function launchArg() {
+    const args = ARGV ?? [];
+    const i = args.indexOf('--launch');
+    return i >= 0 && typeof args[i + 1] === 'string' ? args[i + 1] : null;
+}
+
+function findLaunchTarget(apps, what) {
+    const byId = new Map(apps.map((a) => [bareId(a), a]));
+    if (what === 'terminal') {
+        for (const id of TERMINAL_IDS) {
+            const app = byId.get(id.toLowerCase());
+            if (app) return app;
+        }
+        return null;
+    }
+    return byId.get(what.replace(/\.desktop$/, '').toLowerCase()) ?? null;
 }
 
 const app = new Gtk.Application({ application_id: APP_ID, flags: Gio.ApplicationFlags.NON_UNIQUE });
@@ -206,6 +233,7 @@ app.connect('activate', () => {
 
     let launching = false;
     let waitTimer = 0;
+    let launchTimer = 0;
 
     const tile = (a) => {
         const btn = new Gtk.Button({ has_frame: false });
@@ -355,10 +383,44 @@ app.connect('activate', () => {
     win.set_child(root);
     win.connect('close-request', () => {
         if (waitTimer) GLib.source_remove(waitTimer);
+        if (launchTimer) GLib.source_remove(launchTimer);
+        waitTimer = 0;
+        launchTimer = 0;
         return false;
     });
     win.present();
     search.grab_focus();
+
+    // A launch asked for on the command line runs once the window is up and the
+    // compositor lists it, so the hand-over has a placeholder to replace.
+    const wanted = launchArg();
+    if (wanted) {
+        const target = findLaunchTarget(apps, wanted);
+        if (!target) {
+            setBusy(false, `No app for "${wanted}" is installed. Pick one instead.`);
+        } else {
+            // Wait until the compositor lists this window (bounded), so the launch
+            // has a placeholder to replace. Without a window id there is nothing to
+            // hand over, and an app launched anyway would open beside a placeholder
+            // that stays; the grid stays up for a pick instead, which registers the
+            // hand-over once the id is there.
+            let tries = 0;
+            launchTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
+                tries += 1;
+                if (proxy && ownWindowId(proxy) > 0) {
+                    launchTimer = 0;
+                    launch(target);
+                    return GLib.SOURCE_REMOVE;
+                }
+                if (tries >= 16) {
+                    launchTimer = 0;
+                    setBusy(false, `The compositor has not listed this window yet. Pick "${target.name}" to open it here.`);
+                    return GLib.SOURCE_REMOVE;
+                }
+                return GLib.SOURCE_CONTINUE;
+            });
+        }
+    }
 });
 
 app.run([]);

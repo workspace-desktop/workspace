@@ -12,3 +12,6 @@ pub use gutter_grab::GutterResizeGrab;
 
 pub mod drag_tile_grab;
 pub use drag_tile_grab::DragTileGrab;
+
+pub mod rio_grab;
+pub use rio_grab::RioGrab;
