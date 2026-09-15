@@ -66,7 +66,7 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditM
             ]);
     })();
     box.append(item('New Window', {
-        enabled: GLib.file_test(placeholderScript, GLib.FileTest.EXISTS)
+        enabled: GLib.file_test(placeholderScript, GLib.FileTest.IS_EXECUTABLE)
             && GLib.find_program_in_path('setsid') !== null,
         onClick: () => {
             try {
