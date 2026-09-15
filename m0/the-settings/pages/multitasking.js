@@ -60,11 +60,7 @@ function build(ctx) {
     const policyControls = new Gtk.Box({ spacing: 8 });
     policyControls.append(policyDd);
     policyControls.append(countSpin);
-    box.append(group('Workspace behaviour', [
-        row('Workspaces', 'Dynamic grows as you use them, with one always empty at the end', policyControls),
-    ]));
-
-    // --- tiling defaults (config `layout`) ------------------------------------
+    // --- config `layout` (tiling defaults, strip edge) ------------------------------------
     const cfg0 = readConfig();
     const layoutCfg = (cfg0 !== 'corrupt' && cfg0.layout && typeof cfg0.layout === 'object') ? cfg0.layout : {};
     const patchLayout = (patch) => {
@@ -72,6 +68,21 @@ function build(ctx) {
         const base = (cur !== 'corrupt' && cur.layout && typeof cur.layout === 'object') ? cur.layout : {};
         writeConfigPatch({ layout: { ...base, ...patch } });
     };
+    // Where the overview's workspace strip sits, and so which way workspaces
+    // slide. `auto` follows the bar: a side bar gets a column beside it.
+    const STRIPS = ['auto', 'top', 'left', 'right'];
+    const stripRow = comboRow(
+        'Workspace strip',
+        'A column beside a side bar switches workspaces up and down; a row on top switches sideways',
+        ['Follow the bar', 'Top', 'Left', 'Right'],
+        Math.max(0, STRIPS.indexOf(typeof layoutCfg.workspaceStrip === 'string' ? layoutCfg.workspaceStrip : 'auto')),
+        (i) => patchLayout({ workspaceStrip: STRIPS[i] }),
+    );
+    box.append(group('Workspace behaviour', [
+        row('Workspaces', 'Dynamic grows as you use them, with one always empty at the end', policyControls),
+        stripRow,
+    ]));
+
     const curMode = typeof layoutCfg.newWorkspaces === 'string' ? layoutCfg.newWorkspaces : 'mixed';
     // While tiling is OFF (newWorkspaces=floating) the combo must show the
     // REMEMBERED tiling mode, not clamp into Dwindle (Sol review).

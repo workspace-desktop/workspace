@@ -812,7 +812,7 @@ impl TheCore {
                                             loc,
                                             drop_ws_count,
                                             self.active_workspace,
-                                            self.overview_insets(),
+                                            self.overview_chrome(),
                                             !self.overview.app_grid && !self.overview.exit_from_grid,
                                         )
                                     {
@@ -922,7 +922,7 @@ impl TheCore {
                                 loc,
                                 ws_count,
                                 self.active_workspace,
-                                self.overview_insets(),
+                                self.overview_chrome(),
                                 !self.overview.app_grid && !self.overview.exit_from_grid,
                             );
                             // A press ON a window miniature arms a potential drag; the
