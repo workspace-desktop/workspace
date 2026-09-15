@@ -400,13 +400,21 @@ app.connect('activate', () => {
             setBusy(false, `No app for "${wanted}" is installed. Pick one instead.`);
         } else {
             // Wait until the compositor lists this window (bounded), so the launch
-            // has a placeholder to replace; a slow session must not lose the hand-over.
+            // has a placeholder to replace. Without a window id there is nothing to
+            // hand over, and an app launched anyway would open beside a placeholder
+            // that stays; the grid stays up for a pick instead, which registers the
+            // hand-over once the id is there.
             let tries = 0;
             launchTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
                 tries += 1;
-                if ((proxy && ownWindowId(proxy) > 0) || tries >= 16) {
+                if (proxy && ownWindowId(proxy) > 0) {
                     launchTimer = 0;
                     launch(target);
+                    return GLib.SOURCE_REMOVE;
+                }
+                if (tries >= 16) {
+                    launchTimer = 0;
+                    setBusy(false, `The compositor has not listed this window yet. Pick "${target.name}" to open it here.`);
                     return GLib.SOURCE_REMOVE;
                 }
                 return GLib.SOURCE_CONTINUE;
