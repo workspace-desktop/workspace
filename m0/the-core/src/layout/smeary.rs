@@ -203,6 +203,11 @@ pub struct Smeary {
     /// The last view length seen by `arrange`, so a focus change between arranges
     /// can run the fit rule.
     view_len: i32,
+    /// The working area `arrange` last laid the strip out in. A snapshot pulls
+    /// every tile back inside it: a parked or scrolled-out lane sits outside every
+    /// screen, and the workspace's mode swap keeps only windows whose centre is on
+    /// a live screen.
+    working: Rectangle<i32, Logical>,
 }
 
 impl Smeary {
@@ -220,6 +225,7 @@ impl Smeary {
             configured: HashMap::new(),
             gutters: Vec::new(),
             tiles: Vec::new(),
+            working: Rectangle::default(),
             view_len: 0,
         }
     }
@@ -273,6 +279,18 @@ impl Smeary {
         }
         self.fixed_cross.remove(&win);
         self.configured.remove(&win);
+    }
+
+    /// `rect` moved the shortest way to lie inside `area` (aligned to the area's
+    /// origin when it does not fit). An empty area, before the first arrange, leaves
+    /// the rect where it is.
+    fn inside(rect: Rectangle<i32, Logical>, area: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+        if area.size.w <= 0 || area.size.h <= 0 {
+            return rect;
+        }
+        let x = rect.loc.x.clamp(area.loc.x, (area.loc.x + area.size.w - rect.size.w).max(area.loc.x));
+        let y = rect.loc.y.clamp(area.loc.y, (area.loc.y + area.size.h - rect.size.h).max(area.loc.y));
+        Rectangle::new((x, y).into(), rect.size)
     }
 
     /// The working area: the layout rect inset by one gap all round.
@@ -720,6 +738,7 @@ impl Layout for Smeary {
         self.floating.retain(|w| live.contains(w));
 
         let working = Self::working(area);
+        self.working = working;
         self.view_len = self.axis.main_len(working.size);
         if self.active >= self.lanes.len() {
             self.active = self.lanes.len().saturating_sub(1);
@@ -956,10 +975,23 @@ impl Layout for Smeary {
                 .map(|w| Rectangle::new(space.element_location(w).unwrap_or_default(), w.geometry().size))
                 .unwrap_or_default()
         };
+        // A tile's rect is the one the strip chose for it, not where the Space has
+        // it: a hidden lane is parked far off-screen. Either can lie outside the
+        // screen once the strip has scrolled, so the rect is moved back inside the
+        // working area, which is what the next layout needs from it anyway.
+        let tile_of = |win: WinId| {
+            let rect = self
+                .tiles
+                .iter()
+                .find(|(w, _)| *w == win)
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| geo_of(win));
+            Self::inside(rect, self.working)
+        };
         let mut items = Vec::new();
         for (i, lane) in self.lanes.iter().enumerate() {
             for win in &lane.wins {
-                items.push((*win, geo_of(*win), Placement::Tiled(i as NodeId)));
+                items.push((*win, tile_of(*win), Placement::Tiled(i as NodeId)));
             }
         }
         for w in space.elements() {
@@ -1169,6 +1201,33 @@ mod tests {
         assert_eq!(back.lanes.iter().map(|l| l.wins.clone()).collect::<Vec<_>>(), vec![vec![1, 2], vec![3]]);
         assert!(back.floats(4));
         assert!(back.tracks(3) && back.tracks(4) && !back.tracks(5));
+    }
+
+    #[test]
+    fn snapshot_pulls_parked_and_scrolled_tiles_back_on_screen() {
+        let mut s = strip(Axis::Horizontal, &[&[1], &[2]]);
+        s.working = Rectangle::new((0, 0).into(), (1000, 600).into());
+        // Lane 1 scrolled past the right edge, lane 2 parked far above the screen.
+        s.tiles = vec![
+            (1, Rectangle::new((1400, 0).into(), (500, 600).into())),
+            (2, Rectangle::new((200, PARK_Y).into(), (500, 600).into())),
+        ];
+        let snap = s.snapshot(&Space::default());
+        for (id, rect, _) in &snap.items {
+            let centre = (rect.loc.x + rect.size.w / 2, rect.loc.y + rect.size.h / 2);
+            assert!(s.working.contains(centre), "window {id} snapshotted at {rect:?}");
+        }
+        assert_eq!(snap.items[0].1.loc.x, 500);
+        assert_eq!(snap.items[1].1.loc, (200, 0).into());
+    }
+
+    #[test]
+    fn a_rect_bigger_than_the_area_sits_at_its_origin() {
+        let area = Rectangle::new((10, 20).into(), (100, 100).into());
+        let big = Smeary::inside(Rectangle::new((-50, 500).into(), (300, 300).into()), area);
+        assert_eq!(big.loc, (10, 20).into());
+        let untouched = Smeary::inside(Rectangle::new((5, 5).into(), (10, 10).into()), Rectangle::default());
+        assert_eq!(untouched.loc, (5, 5).into());
     }
 
     #[test]
