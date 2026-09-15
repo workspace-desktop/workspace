@@ -190,13 +190,11 @@ export function applyTheme(t) {
         GLib.mkdir_with_parents(GLib.path_get_dirname(THEME_TARGET), 0o755);
         if (t.id === 'stock') {
             // An empty theme file IS stock: keeps the watch + the user's place.
-            GLib.file_set_contents(THEME_TARGET, '');
-        } else {
-            const src = themeSource(t);
-            if (src === null) return false;
-            GLib.file_set_contents(THEME_TARGET, src);
+            return GLib.file_set_contents(THEME_TARGET, '');
         }
-        return true;
+        const src = themeSource(t);
+        if (src === null) return false;
+        return GLib.file_set_contents(THEME_TARGET, src);
     } catch (e) {
         logError(e, 'the-settings: could not write theme.css');
         return false;

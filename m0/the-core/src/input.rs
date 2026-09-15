@@ -1052,6 +1052,8 @@ impl TheCore {
                         && !self.overview_showing()
                     {
                         self.rio_open_menu(loc);
+                        self.rio.press_device = Some(smithay::backend::input::Device::id(&event.device()));
+                        self.rio.held.clear();
                         let start_data = PointerGrabStartData {
                             focus: None,
                             button,

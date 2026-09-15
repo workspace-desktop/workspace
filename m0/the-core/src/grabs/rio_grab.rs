@@ -61,6 +61,11 @@ impl PointerGrab<TheCore> for RioGrab {
     ) {
         handle.button(data, event);
         let pressed = event.state == ButtonState::Pressed;
+        if pressed {
+            data.rio.held.push(event.button);
+        } else {
+            data.rio.held.retain(|b| *b != event.button);
+        }
         let any_down = !handle.current_pressed().is_empty();
         let pos = handle.current_location();
         data.rio_button(pressed, any_down, pos);
