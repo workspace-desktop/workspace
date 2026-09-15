@@ -97,7 +97,9 @@ export function applySnapshot(snap, only = null) {
     // step there is no way back from. The shell script does the same before it writes.
     // The point being restored is protected from the pruning that this new point
     // triggers: at the limit it would be the oldest, and gone before it was read.
-    takeSnapshot('pre-restore', { protect: snap.dir });
+    // With nothing saved there is no way back from this restore, so it does not run.
+    const kept = takeSnapshot('pre-restore', { protect: snap.dir, allowEmpty: true });
+    if (!kept) return 'The current arrangement could not be saved first, so nothing was restored.';
     let restored = 0;
     const absent = (readFile(GLib.build_filenamev([snap.dir, '.absent'])) || '')
         .split('\n').map((l) => l.trim()).filter(Boolean);
@@ -137,10 +139,19 @@ export function applySnapshot(snap, only = null) {
  */
 export function takeSnapshot(reason, { protect = null, allowEmpty = false } = {}) {
     const now = GLib.DateTime.new_now_utc();
-    const dir = GLib.build_filenamev([SNAP_ROOT, `${now.format('%Y%m%d-%H%M%S')}-${reason}`]);
+    const stamp = `${now.format('%Y%m%d-%H%M%S')}-${reason}`;
     let copied = 0;
     try {
-        if (GLib.mkdir_with_parents(dir, 0o755) !== 0) return null;
+        // The name has one-second precision: a second point with the same reason in
+        // the same second gets its own directory rather than mixing into the first.
+        if (GLib.mkdir_with_parents(SNAP_ROOT, 0o755) !== 0) return null;
+        let dir = null;
+        for (let n = 0; n < 100 && dir === null; n += 1) {
+            const candidate = GLib.build_filenamev([SNAP_ROOT, n === 0 ? stamp : `${stamp}-${n + 1}`]);
+            if (GLib.file_test(candidate, GLib.FileTest.EXISTS)) continue;
+            if (GLib.mkdir(candidate, 0o755) === 0) dir = candidate;
+        }
+        if (dir === null) return null;
         const absent = [];
         for (const f of SNAP_FILES) {
             const path = snapTarget(f);
@@ -168,7 +179,7 @@ export function takeSnapshot(reason, { protect = null, allowEmpty = false } = {}
         // would wipe the config it claims to protect. Its directory goes too, or the
         // `.absent` list alone would make it one. A point that could not record what
         // was absent is no way back either.
-        if (!copied && (!allowEmpty || !absentWritten)) {
+        if (!absentWritten || (!copied && !allowEmpty)) {
             removeSnapshotDir(dir);
             return null;
         }
