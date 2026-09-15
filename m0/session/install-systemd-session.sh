@@ -78,7 +78,8 @@ install -m755 "$HERE/session/workspace-restore.sh" "$PREFIX/workspace-restore"
 # wide instead of a whole recursive copy, and a component that reloads mid-swap
 # still finds a complete tree.
 for d in the-bar the-wallpaper the-notifications the-launcher the-settings \
-         the-grid the-shot the-prompt the-portal the-theme the-setup the-intro config tools; do
+         the-grid the-shot the-prompt the-portal the-theme the-setup the-intro \
+         the-placeholder config tools; do
     # Per-process names as well as the lock: the lock covers concurrent runs of THIS
     # script, and a stale `.the-bar.new` left by a run that was killed mid-copy would
     # otherwise be adopted as if it were ours.

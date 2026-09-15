@@ -515,6 +515,10 @@ pub struct TheCore {
     pub input_cfg: crate::inputcfg::InputCfg,
     pub viewporter_state: smithay::wayland::viewporter::ViewporterState,
     pub xdg_shell_state: XdgShellState,
+    pub xdg_activation_state: smithay::wayland::xdg_activation::XdgActivationState,
+    /// "New window" placeholders waiting for the app they launched (see
+    /// [`crate::windows::PlaceholderWait`]).
+    pub placeholders: Vec<crate::windows::PlaceholderWait>,
     pub layer_shell_state: WlrLayerShellState,
     pub shm_state: ShmState,
     pub output_manager_state: OutputManagerState,
@@ -647,6 +651,8 @@ impl TheCore {
             smithay::wayland::xdg_system_bell::XdgSystemBellState::new::<Self>(&dh);
         let viewporter_state = smithay::wayland::viewporter::ViewporterState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
+        let xdg_activation_state =
+            smithay::wayland::xdg_activation::XdgActivationState::new::<Self>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
         // Keep Abgr8888 available for the dormant, future portal-authorized screencopy
         // path so it can accept the GL read-back without a swizzle.
@@ -883,6 +889,8 @@ impl TheCore {
             input_cfg: input_cfg_at_start,
             viewporter_state,
             xdg_shell_state,
+            xdg_activation_state,
+            placeholders: Vec::new(),
             layer_shell_state,
             shm_state,
             output_manager_state,
@@ -1009,6 +1017,13 @@ impl TheCore {
                             let _ = reply.send_blocking(msg);
                         }
                         DbusCmd::FocusWindow(id) => data.state.focus_window_by_id(id),
+                        DbusCmd::ReplaceWhenMapped {
+                            placeholder,
+                            token,
+                            app_id,
+                            launched_pid,
+                            caller_pid,
+                        } => data.state.register_placeholder(placeholder, token, app_id, launched_pid, caller_pid),
                         DbusCmd::CloseWindow(id) => data.state.close_window_by_id(id),
                         DbusCmd::SetWindowState { id, state, value } => {
                             data.state.set_window_state_by_id(id, &state, value)

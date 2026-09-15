@@ -214,6 +214,14 @@ impl CompositorHandler for TheCore {
             if let Some(f) = win.user_data().get::<FocusOnMap>() {
                 f.0.set(false); // one shot — later commits are ordinary
             }
+            // A "New window" placeholder may be waiting for exactly this window.
+            // Outside the commit dispatch, like the focus below: the swap sends
+            // configures and a close to other clients.
+            if !self.placeholders.is_empty() {
+                let handle = self.loop_handle.clone();
+                let w = win.clone();
+                handle.insert_idle(move |data| data.state.try_replace_placeholder(&w));
+            }
             if self.overview_showing() || self.focused_layer.as_ref().is_some_and(|l| l.alive()) {
                 // A window mapping BEHIND the overview/app-grid — or while a
                 // keyboard-interactive LAYER (the launcher) holds focus — must
@@ -927,6 +935,55 @@ impl XdgShellHandler for TheCore {
 }
 
 delegate_xdg_shell!(TheCore);
+
+impl smithay::wayland::xdg_activation::XdgActivationHandler for TheCore {
+    fn activation_state(&mut self) -> &mut smithay::wayland::xdg_activation::XdgActivationState {
+        &mut self.xdg_activation_state
+    }
+
+    /// Any client may mint tokens. Ones nobody presents are dropped after a
+    /// minute and the pool is capped, so minting tokens cannot grow the
+    /// compositor without bound.
+    fn token_created(
+        &mut self,
+        _token: smithay::wayland::xdg_activation::XdgActivationToken,
+        _data: smithay::wayland::xdg_activation::XdgActivationTokenData,
+    ) -> bool {
+        const TOKEN_MAX: usize = 64;
+        const TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+        self.xdg_activation_state.retain_tokens(|_, data| data.timestamp.elapsed() < TOKEN_TTL);
+        self.xdg_activation_state.tokens().count() < TOKEN_MAX
+    }
+
+    /// A client presented a token on one of its surfaces. The only tokens the shell
+    /// acts on are the ones a "New window" placeholder launched an app with: that
+    /// surface's window takes the placeholder's place. Anything else is ignored;
+    /// focus stealing through activation is not offered.
+    fn request_activation(
+        &mut self,
+        token: smithay::wayland::xdg_activation::XdgActivationToken,
+        _token_data: smithay::wayland::xdg_activation::XdgActivationTokenData,
+        surface: WlSurface,
+    ) {
+        let claimed = self.placeholder_claimed(token.as_str(), surface.clone());
+        self.xdg_activation_state.remove_token(&token);
+        if !claimed {
+            return;
+        }
+        // Already mapped (the token arrived after the first buffer): replace now,
+        // outside this dispatch.
+        let mapped = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| *t.wl_surface() == surface))
+            .cloned();
+        if let Some(window) = mapped {
+            let handle = self.loop_handle.clone();
+            handle.insert_idle(move |data| data.state.try_replace_placeholder(&window));
+        }
+    }
+}
+smithay::delegate_xdg_activation!(TheCore);
 
 /// Only allow a move/resize grab if the client has a current pointer grab from a
 /// matching click (mirrors smallvil).

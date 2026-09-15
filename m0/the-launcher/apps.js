@@ -51,7 +51,12 @@ export function reap(pid) {
 // paths, %u/%U as quoted URIs — so a handler app opens the given files (used by the
 // desktop icons; the launcher itself always launches bare). `uris` (optional) are
 // non-file URIs for %u/%U, for a scheme handler (a browser for https:).
-export function spawnOnCore(info, paths = [], uris = []) {
+// Returns the launched process's pid when the launch gave one (a direct spawn, or a
+// GIO launch that forked), else 0: a DBus activation hands the app to the session.
+// `ctx`, when given, is the caller's launch context (a GdkAppLaunchContext from the
+// placeholder): the GIO paths launch through it, so a DBus activation carries the
+// token that context minted rather than none.
+export function spawnOnCore(info, paths = [], uris = [], extraEnv = [], launchCtx = null) {
     // Terminal=true (btop, vim, a game's console launcher): the entry wants a
     // terminal around its command, and only GIO knows the user's terminal and how
     // to wrap for it. Launch through GIO then — with the layer-shell preload
@@ -60,27 +65,25 @@ export function spawnOnCore(info, paths = [], uris = []) {
     // so the host-display half does not apply; app.slice is the one thing this
     // path forgoes.
     if (typeof info.get_boolean === 'function' && info.get_boolean('Terminal')) {
-        const ctx = new Gio.AppLaunchContext();
-        const preload = childEnv().find((e) => e.startsWith('LD_PRELOAD='));
-        if (preload) ctx.setenv('LD_PRELOAD', preload.slice('LD_PRELOAD='.length));
-        else ctx.unsetenv('LD_PRELOAD');
+        const ctx = launchContext(extraEnv, launchCtx);
         const files = paths.map((p) => Gio.File.new_for_path(p));
         log(`spawnOnCore: ${info.get_id() || '?'} -> a terminal (Terminal=true)`);
         const ok = uris.length ? info.launch_uris(uris, ctx) : info.launch(files, ctx);
         if (!ok) throw new Error(`launch failed for ${info.get_id()}`);
-        return;
+        return ctx._launchedPid || 0;
     }
     const cmd = info.get_commandline();
     // DBusActivatable entries may legitimately omit Exec — fall back to launch()
     // (may open on the host, but launching beats refusing).
     if (!cmd) {
         const files = paths.map((p) => Gio.File.new_for_path(p));
+        const ctx = launchContext(extraEnv, launchCtx);
         if (uris.length) {
-            if (!info.launch_uris(uris, null)) throw new Error(`launch failed for ${info.get_id()}`);
-            return;
+            if (!info.launch_uris(uris, ctx)) throw new Error(`launch failed for ${info.get_id()}`);
+            return ctx._launchedPid || 0;
         }
-        if (!info.launch(files, null)) throw new Error(`launch failed for ${info.get_id()}`);
-        return;
+        if (!info.launch(files, ctx)) throw new Error(`launch failed for ${info.get_id()}`);
+        return ctx._launchedPid || 0;
     }
     // Exec field codes per the Desktop Entry spec: file/URL ones are stripped (we
     // launch with no files); %i %c %k expand; %% is a literal %.
@@ -115,15 +118,52 @@ export function spawnOnCore(info, paths = [], uris = []) {
     }
     // Path= is the directory the entry asked to start in (GIO honoured it too).
     const workDir = typeof info.get_string === 'function' ? info.get_string('Path') : null;
-    spawnArgvOnCore(argv, info.get_id() || '?', workDir || null);
+    return spawnArgvOnCore(argv, info.get_id() || '?', workDir || null, extraEnv);
 }
 
 // Spawn an argv the way spawnOnCore does — the layer-shell preload stripped, into
 // app.slice under a systemd session, stdio detached, one log line — for a caller
 // that has a command rather than a .desktop entry (a pinned AppImage, a script
 // widget's action). `label` names the launch in the log line; `workDir` is the
-// working directory (a .desktop entry's Path=), or null for ours.
-export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null) {
+// working directory (a .desktop entry's Path=), or null for ours. Returns the
+// spawned pid (under app.slice that is systemd-run, the app's parent), or 0.
+// A GIO launch context carrying the same environment the direct spawn uses: the
+// layer-shell preload stripped and `extraEnv` applied. `base` is a caller's own
+// context to prepare instead of a fresh one.
+function launchContext(extraEnv = [], base = null) {
+    const ctx = base instanceof Gio.AppLaunchContext ? base : new Gio.AppLaunchContext();
+    // GIO reports the pid of a process it forked itself; a DBus activation
+    // reports none. The placeholder ties its app id fallback to this pid.
+    ctx._launchedPid = 0;
+    ctx.connect('launched', (c, _info, platformData) => {
+        try {
+            const pd = platformData.deep_unpack();
+            const raw = pd.pid;
+            const pid = raw && typeof raw.deep_unpack === 'function' ? raw.deep_unpack() : raw;
+            if (Number.isInteger(pid) && pid > 0) c._launchedPid = pid;
+        } catch (e) { /* no pid in the launch data */ }
+    });
+    const preload = childEnv().find((e) => e.startsWith('LD_PRELOAD='));
+    if (preload) ctx.setenv('LD_PRELOAD', preload.slice('LD_PRELOAD='.length));
+    else ctx.unsetenv('LD_PRELOAD');
+    for (const e of Array.isArray(extraEnv) ? extraEnv : []) {
+        if (typeof e !== 'string' || !e.includes('=')) continue;
+        const i = e.indexOf('=');
+        ctx.setenv(e.slice(0, i), e.slice(i + 1));
+    }
+    return ctx;
+}
+
+// The child environment with `extraEnv` (`NAME=value` strings) added, replacing
+// any variable of the same name: the placeholder passes the launch's
+// xdg-activation token this way.
+export function withExtraEnv(extraEnv = []) {
+    const extra = Array.isArray(extraEnv) ? extraEnv.filter((e) => typeof e === 'string' && e.includes('=')) : [];
+    const names = new Set(extra.map((e) => e.slice(0, e.indexOf('='))));
+    return [...childEnv().filter((e) => !names.has(e.slice(0, e.indexOf('=')))), ...extra];
+}
+
+export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null, extraEnv = []) {
     // APP SURVIVAL: under a systemd session, launch into a transient app.slice
     // scope so the app lives OUTSIDE the compositor's control-group and a
     // compositor crash+restart can't SIGKILL it (mirrors the-core's launch).
@@ -149,15 +189,16 @@ export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null) {
     // our stdout/stderr logs into it for its whole life — and under app.slice that
     // outlives the compositor. One chatty app can fill the disk (OBS wrote 5.0 GB of
     // v4l2 errors there in an evening), and a full disk is a session that won't start.
-    GLib.spawn_async(
+    const [ok, pid] = GLib.spawn_async(
         workDir,
         launchArgv,
-        childEnv(),
+        withExtraEnv(extraEnv),
         GLib.SpawnFlags.SEARCH_PATH
             | GLib.SpawnFlags.STDOUT_TO_DEV_NULL
             | GLib.SpawnFlags.STDERR_TO_DEV_NULL,
         null
     );
+    return ok && Number.isInteger(pid) && pid > 0 ? pid : 0;
 }
 
 // Open a file or URI with its default handler, ON the Core: the handler is
@@ -239,7 +280,8 @@ export function discoverApps() {
             kind: classify(cmd),
             icon: info.get_icon(),
             mtime: mtimeOf(desktopPath),
-            launch: () => spawnOnCore(info),
+            info,
+            launch: (extraEnv = [], ctx = null) => spawnOnCore(info, [], [], extraEnv, ctx),
         });
     }
 
@@ -285,7 +327,7 @@ export function scanAppImages(apps) {
                 kind: 'appimage',
                 icon: null, // no icon source without unpacking; callers use a fallback
                 mtime: mtimeOf(path),
-                launch: () => {
+                launch: (extraEnv = []) => {
                     // chmod synchronously and CHECK it, so a failure throws here and
                     // the caller keeps its UI open instead of closing on a no-op.
                     const [, , , status] = GLib.spawn_sync(
@@ -305,7 +347,7 @@ export function scanAppImages(apps) {
                     const [, pid] = GLib.spawn_async(
                         null,
                         appSliceArgv([path]),
-                        childEnv(),
+                        withExtraEnv(extraEnv),
                         // Detached stdio, same reason as the .desktop path above: an
                         // AppImage is a user app wrapped in app.slice, so an inherited
                         // fd on session.log outlives the compositor and grows forever.
@@ -316,7 +358,7 @@ export function scanAppImages(apps) {
                         null
                     );
                     reap(pid); // no zombies in a resident process
-                    return true;
+                    return Number.isInteger(pid) && pid > 0 ? pid : 0;
                 },
             });
         }

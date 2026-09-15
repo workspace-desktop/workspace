@@ -63,6 +63,17 @@ pub enum DbusCmd {
         workspace: u32,
         kind: crate::layout::LayoutKind,
     },
+    /// `Windows1.ReplaceWhenMapped`: window `placeholder` stands in for an app
+    /// launched with xdg-activation `token` (fallback: desktop/app id `app_id`).
+    ReplaceWhenMapped {
+        placeholder: u32,
+        token: String,
+        app_id: String,
+        /// The process the placeholder launched (0: unknown), for the app id fallback.
+        launched_pid: u32,
+        /// The caller's pid: the placeholder window must be the caller's own.
+        caller_pid: u32,
+    },
     /// `Overview1.Toggle` — flip HIDDEN <-> WINDOW_PICKER.
     OverviewToggle,
     /// `Core1.OpenScreenshotUI` — spawn the-shot (or activate the resident instance).
@@ -438,7 +449,7 @@ fn to_fdo<E: std::fmt::Display>(e: E) -> zbus::fdo::Error {
 async fn authorize_component(
     header: &zbus::message::Header<'_>,
     conn: &zbus::Connection,
-) -> zbus::fdo::Result<()> {
+) -> zbus::fdo::Result<u32> {
     let sender = header
         .sender()
         .ok_or_else(|| zbus::fdo::Error::AccessDenied("privileged call: missing sender".into()))?;
@@ -448,7 +459,7 @@ async fn authorize_component(
         .await
         .map_err(to_fdo)?;
     if crate::authz::pid_allowed(pid) {
-        Ok(())
+        Ok(pid)
     } else {
         tracing::warn!(%sender, pid, "shell bus: privileged call refused — not a shell component");
         Err(zbus::fdo::Error::AccessDenied(
@@ -1005,6 +1016,37 @@ impl Windows1 {
     ) -> zbus::fdo::Result<()> {
         authorize_component(&header, conn).await?;
         self.cmd_tx.send(DbusCmd::FocusWindow(id)).map_err(to_fdo)?;
+        Ok(())
+    }
+
+    /// `ReplaceWhenMapped(u placeholder, s token, s app_id, u pid)`: the caller's window
+    /// `placeholder` stands in for an app it just launched with xdg-activation
+    /// `token` (and, failing that, the desktop or app id `app_id`). When that app's
+    /// first toplevel maps it takes the placeholder's place in the layout and the
+    /// placeholder is asked to close. Either string may be empty; both are capped.
+    /// PRIVILEGED: shell components only.
+    async fn replace_when_mapped(
+        &self,
+        placeholder: u32,
+        token: &str,
+        app_id: &str,
+        launched_pid: u32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        let caller_pid = authorize_component(&header, conn).await?;
+        if token.len() > 256 || app_id.len() > 256 {
+            return Err(zbus::fdo::Error::InvalidArgs("token or app id too long".into()));
+        }
+        self.cmd_tx
+            .send(DbusCmd::ReplaceWhenMapped {
+                placeholder,
+                token: token.to_string(),
+                app_id: app_id.to_string(),
+                launched_pid,
+                caller_pid,
+            })
+            .map_err(to_fdo)?;
         Ok(())
     }
 

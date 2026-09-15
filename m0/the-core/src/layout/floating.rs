@@ -30,6 +30,17 @@ impl Layout for Floating {
         "floating"
     }
 
+    fn replace_window(
+        &mut self,
+        space: &mut Space<Window>,
+        area: LayoutArea,
+        old: &Window,
+        new: &Window,
+    ) -> bool {
+        super::place_like(space, area, old, new);
+        true
+    }
+
     fn adopt(
         &mut self,
         space: &mut Space<Window>,

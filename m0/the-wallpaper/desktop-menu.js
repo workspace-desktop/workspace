@@ -29,6 +29,11 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditM
         margin_end: 4,
     });
 
+    // Press-drag-release: the menu opens on the right button's press, and letting
+    // the button go over an item picks it, the way a context menu does. Each item
+    // reports the pointer entering it; the release that ends the press then fires
+    // the hovered item as if clicked.
+    let hovered = null;
     const item = (label, { enabled = true, onClick = null } = {}) => {
         const btn = new Gtk.Button({ label, has_frame: false });
         btn.get_child().set_halign(Gtk.Align.START);
@@ -39,10 +44,39 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditM
                 onClick();
             });
         }
+        const motion = new Gtk.EventControllerMotion();
+        motion.connect('enter', () => { hovered = btn; });
+        motion.connect('leave', () => { if (hovered === btn) hovered = null; });
+        btn.add_controller(motion);
         return btn;
     };
     const sep = () => new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL });
 
+    // "New window": a placeholder toplevel the layout places like any window,
+    // showing common apps; picking one puts that app where the placeholder is.
+    // The placeholder component, installed beside this one; the item is greyed
+    // out when it (or setsid) is not there, rather than failing on the click.
+    const placeholderScript = (() => {
+        const root = GLib.getenv('THESHELL_ROOT');
+        return root
+            ? GLib.build_filenamev([root, 'the-placeholder', 'run-placeholder.sh'])
+            : GLib.build_filenamev([
+                GLib.path_get_dirname(settingsPath || ''),
+                '..', 'the-placeholder', 'run-placeholder.sh',
+            ]);
+    })();
+    box.append(item('New Window', {
+        enabled: GLib.file_test(placeholderScript, GLib.FileTest.IS_EXECUTABLE)
+            && GLib.find_program_in_path('setsid') !== null,
+        onClick: () => {
+            try {
+                Gio.Subprocess.new(['setsid', placeholderScript], Gio.SubprocessFlags.NONE);
+            } catch (e) {
+                logError(e, 'the-wallpaper: could not open a New window placeholder');
+            }
+        },
+    }));
+    box.append(sep());
     // Placeholders (disabled) until backed by real clipboard / spawn logic.
     box.append(item('Copy', { enabled: false }));
     box.append(item('Cut', { enabled: false }));
@@ -116,6 +150,7 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditM
     };
 
     popover.set_child(box);
+    popover.connect('closed', () => { hovered = null; });
 
     const click = new Gtk.GestureClick({ button: 3 }); // secondary
     let clickEdge = null;
@@ -125,6 +160,16 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditM
             if (clickEdge) onNewBar(clickEdge);
         });
     }
+    // The release of the opening press arrives here, on the wallpaper, because the
+    // press started here: GTK keeps the implicit grab on the pressing widget. An
+    // item the pointer is over at that moment is picked, as a context menu does.
+    click.connect('released', () => {
+        if (hovered && hovered.get_sensitive()) {
+            const target = hovered;
+            hovered = null;
+            target.activate();
+        }
+    });
     click.connect('pressed', (_gesture, _nPress, x, y) => {
         clickEdge = onNewBar ? edgeAt(x, y) : null;
         if (newBarBtn) {

@@ -57,6 +57,8 @@ fn allowlist() -> &'static Allowlist {
             concat!(env!("CARGO_MANIFEST_DIR"), "/../the-grid/grid.js"),
             // The settings app calls Outputs1.Apply (display configuration).
             concat!(env!("CARGO_MANIFEST_DIR"), "/../the-settings/settings.js"),
+            // The New-window placeholder calls Windows1.ReplaceWhenMapped.
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../the-placeholder/placeholder.js"),
         ] {
             if let Ok(real) = std::fs::canonicalize(path) {
                 scripts.insert(real);
@@ -80,6 +82,7 @@ fn allowlist() -> &'static Allowlist {
                     "the-bar/bar.js",
                     "the-grid/grid.js",
                     "the-settings/settings.js",
+                    "the-placeholder/placeholder.js",
                 ] {
                     if let Ok(real) = std::fs::canonicalize(root.join(rel)) {
                         scripts.insert(real);

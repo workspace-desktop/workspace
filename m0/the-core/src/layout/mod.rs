@@ -463,6 +463,20 @@ pub trait Layout {
         false
     }
 
+    /// `new` takes `old`'s place: its tile, its stack slot, or its floating rect.
+    /// The caller has already made every layout forget `new`, and closes `old`
+    /// afterwards. Returns false when `old` is not this layout's to give away.
+    /// Default: not supported.
+    fn replace_window(
+        &mut self,
+        _space: &mut Space<Window>,
+        _area: LayoutArea,
+        _old: &Window,
+        _new: &Window,
+    ) -> bool {
+        false
+    }
+
     /// Whether the layout is mid-animation (a Smeary view glide) and wants another
     /// arrange and frame. Default: never.
     fn anim_active(&self) -> bool {
@@ -589,6 +603,25 @@ impl Workspace {
     pub fn retain_outputs(&mut self, live: &std::collections::HashSet<String>) {
         self.layouts.retain(|name, _| live.contains(name));
     }
+}
+
+/// Map `new` floating exactly where `old` is, at `old`'s size (the "New window"
+/// placeholder hand-over on a floating placement).
+pub fn place_like(space: &mut Space<Window>, area: LayoutArea, old: &Window, new: &Window) {
+    let loc = space.element_location(old).unwrap_or(area.rect.loc);
+    let size = old.geometry().size;
+    set_placement(new, Placement::Floating);
+    if let Some(toplevel) = new.toplevel() {
+        toplevel.with_pending_state(|state| {
+            set_tiled_states(state, false);
+            state.bounds = Some(area.rect.size);
+            if size.w > 0 && size.h > 0 {
+                state.size = Some(size);
+            }
+        });
+        toplevel.send_pending_configure();
+    }
+    space.map_element(new.clone(), loc, true);
 }
 
 #[cfg(test)]
