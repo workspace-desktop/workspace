@@ -1930,6 +1930,17 @@ impl SeatHandler for TheCore {
         let dh = &self.display_handle;
         let client = focused.and_then(|s| dh.get_client(s.id()).ok());
         set_data_device_focus(dh, seat, client);
+        // A toplevel gaining focus may need bringing into view (a Smeary lane that
+        // is scrolled off screen).
+        let window = focused.and_then(|s| {
+            self.space
+                .elements()
+                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == s))
+                .cloned()
+        });
+        if let Some(window) = window {
+            self.layout_note_focus(&window);
+        }
     }
 }
 

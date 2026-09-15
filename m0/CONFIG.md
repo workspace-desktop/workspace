@@ -396,6 +396,50 @@ config writer), and a hand-edited file is picked up at the next boot/hotplug.
   registry (the project registry is not appended behind it). The index format
   is docs/extension-registry.md.
 
+## Layout (`layout`): workspace strip
+
+```jsonc
+"layout": {
+  "workspaceStrip": "auto"   // "auto" (follow the bar), "top", "left", "right"
+}
+```
+
+Where the overview's workspace strip sits, and so which way workspaces move. `top` is
+the GNOME row of thumbnails; a workspace switch slides sideways. `left` and `right`
+stack the thumbnails into a column on that side, the neighbour peeks hang above and
+below the scene, and a switch slides up and down. `auto` (the default) follows the bar:
+a bar on a side edge, reserving space or not, puts the strip beside it, left winning
+over right; any other arrangement keeps the strip on top. The bar's own workspace
+switcher extension follows the same rule on its own: a row on a top or bottom bar, a
+column on a side bar. Super + wheel walks workspaces either way.
+
+## Layout (`layout`): Smeary
+
+`"newWorkspaces": "smeary"` (or `"smeary-vertical"`), also per workspace through
+`Workspaces1.SetLayout` and the Multitasking page. A Smeary workspace is an endless
+strip of lanes, the way niri lays windows out. Each lane takes a share of the screen
+along the strip (a new lane starts at half) and its windows split the screen across
+it. Opening a window adds a lane after the active one; nothing else shrinks, the view
+scrolls instead. `smeary` runs the strip left to right; `smeary-vertical` stacks the
+lanes top to bottom with the same rules turned on their side.
+
+Mouse controls:
+
+- Focusing a window (a click, a taskbar activation) glides its lane into view with
+  the least motion.
+- Super + Shift + wheel pans the strip anywhere; a plain wheel over empty desktop, with
+  no window under the pointer, pans too. Super + wheel alone still walks workspaces.
+- Dragging a window (Super + drag or its title bar) shows a bar where it will land:
+  a new lane near a lane's edge or in a gap, or into the lane before the window the
+  pointer is over.
+- The gap between two lanes is a resize handle: dragging it fixes the lane's length
+  in pixels. The gap between two windows of a lane fixes the upper window's height.
+  `layout.gap` sets the gap size, as for the tiled layouts.
+- Lanes scrolled fully out of view are kept off every screen until they return, so
+  a second monitor never shows them.
+- Dialogs and fixed-size windows float above the strip, and Super + F toggles any
+  window between a lane and floating, as in the Mixed layout.
+
 ## Layout (`layout`): Rio mode
 
 `"newWorkspaces": "rio"`, also per workspace through `Workspaces1.SetLayout` and the

@@ -51,6 +51,109 @@ pub const ANIM: Duration = Duration::from_millis(220);
 
 /// Outer margin around everything, and the gap between workspace thumbnails.
 const MARGIN: i32 = 24;
+
+/// Which edge of the overview the workspace strip takes. `Top` is the GNOME row of
+/// thumbnails. `Left` and `Right` stack them into a column beside a side bar, and the
+/// workspace-switch slide then moves vertically so the motion matches the strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum StripEdge {
+    #[default]
+    Top,
+    Left,
+    Right,
+}
+
+impl StripEdge {
+    pub fn vertical(self) -> bool {
+        !matches!(self, StripEdge::Top)
+    }
+
+    /// `layout.workspaceStrip` values. `auto` (and anything unknown) is `None`:
+    /// follow the bar.
+    pub fn from_config(s: &str) -> Option<Self> {
+        match s {
+            "top" => Some(Self::Top),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+}
+
+/// `layout.workspaceStrip: "auto"`: a bar on a side edge puts the strip beside it
+/// (left wins when both sides have one); otherwise the strip stays on top. Pure.
+pub fn resolve_strip_edge(configured: Option<StripEdge>, bar_left: bool, bar_right: bool) -> StripEdge {
+    if let Some(edge) = configured {
+        return edge;
+    }
+    if bar_left {
+        StripEdge::Left
+    } else if bar_right {
+        StripEdge::Right
+    } else {
+        StripEdge::Top
+    }
+}
+
+/// A bar or dash surface of the shell (`theshell-bar:*`, `theshell-dash:*`).
+fn is_shell_bar(namespace: &str) -> bool {
+    namespace.starts_with("theshell-bar:") || namespace.starts_with("theshell-dash:")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarSide {
+    Left,
+    Right,
+}
+
+/// Which side edge a layer surface hangs on, from its anchor: left without right
+/// is a left bar, right without left a right bar, provided the surface either
+/// spans the height (top and bottom too) or floats free of both. A bar anchored
+/// to one corner (top and left) is a horizontal bar sitting at that corner, not
+/// a side bar. Anything else (top, bottom, all edges, none) is not a side bar.
+fn side_anchor(layer: &smithay::desktop::LayerSurface) -> Option<BarSide> {
+    use smithay::wayland::shell::wlr_layer::LayerSurfaceCachedState;
+    let anchor = smithay::wayland::compositor::with_states(layer.wl_surface(), |states| {
+        states
+            .cached_state
+            .get::<LayerSurfaceCachedState>()
+            .current()
+            .anchor
+    });
+    side_of_anchor(anchor)
+}
+
+/// The anchor rule behind [`side_anchor`], on the raw anchor so it can be tested.
+fn side_of_anchor(anchor: smithay::wayland::shell::wlr_layer::Anchor) -> Option<BarSide> {
+    use smithay::wayland::shell::wlr_layer::Anchor;
+    let vertical_ok = anchor.contains(Anchor::TOP) == anchor.contains(Anchor::BOTTOM);
+    if !vertical_ok {
+        return None;
+    }
+    match (anchor.contains(Anchor::LEFT), anchor.contains(Anchor::RIGHT)) {
+        (true, false) => Some(BarSide::Left),
+        (false, true) => Some(BarSide::Right),
+        _ => None,
+    }
+}
+
+/// The chrome around one output's overview scene: how far each edge is covered by
+/// a bar or dash the scene must stay clear of, and which edge the strip takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Chrome {
+    pub top: i32,
+    pub bottom: i32,
+    pub left: i32,
+    pub right: i32,
+    pub strip: StripEdge,
+}
+
+impl Chrome {
+    /// A strip on `edge` with nothing else in the way (tests).
+    pub fn on(edge: StripEdge) -> Self {
+        Self { strip: edge, ..Self::default() }
+    }
+}
 const THUMB_GAP: i32 = 16;
 /// Gap between spread windows (and to the spread area's edges).
 const SPREAD_GAP: i32 = 24;
@@ -342,7 +445,7 @@ pub struct OverviewMode {
     /// would snap the layout to no-dash geometry while the zoom-out still runs —
     /// exit frames read this cache instead (interior mutability: the render path
     /// computes insets through `&TheCore`).
-    pub insets: std::cell::Cell<(i32, i32)>,
+    pub scene_chrome: std::cell::Cell<Chrome>,
 }
 
 impl Default for OverviewMode {
@@ -363,7 +466,7 @@ impl Default for OverviewMode {
             search_apps: Vec::new(),
             app_icon_cache: std::collections::HashMap::new(),
             app_label_cache: std::collections::HashMap::new(),
-            insets: std::cell::Cell::new((0, 0)),
+            scene_chrome: std::cell::Cell::new(Chrome::default()),
         }
     }
 }
@@ -374,17 +477,44 @@ impl TheCore {
         self.overview.showing
     }
 
-    /// Chrome insets for the overview scene on the FIRST output: (top, bottom).
-    /// Top = the exclusive band (the bar) above the work area, plus any TOP-edge
-    /// GNOME-dash layer; bottom = the tallest BOTTOM-edge dash layer (reveal:
-    /// overview bars are exclusive -1, so the work area doesn't know about them).
-    /// While the overview is showing this computes live (dash layers map a beat
-    /// after entry) and caches; exit frames return the cache — `set_overview`
-    /// unmapped the dash before the first exit frame, and a live read would snap
-    /// the zoom-out to no-dash geometry.
-    pub fn overview_insets(&self) -> (i32, i32) {
+    /// Which edge the workspace strip takes on `output`, and so which axis the
+    /// switch slide moves along. Computed live (unlike [`Self::overview_chrome`]):
+    /// the slide runs on the desktop, where no overview cache exists.
+    pub fn strip_edge_for(&self, output: &smithay::output::Output) -> StripEdge {
+        let configured = crate::state::layout_config().workspace_strip;
+        if let Some(edge) = configured {
+            return edge;
+        }
+        let geo = self.space.output_geometry(output).unwrap_or_default();
+        let work = self.work_area_of(output).unwrap_or(geo);
+        let mut bar_left = work.loc.x - geo.loc.x > 0;
+        let mut bar_right = (geo.loc.x + geo.size.w) - (work.loc.x + work.size.w) > 0;
+        // A side bar that reserves nothing (dock and floating modes) still says
+        // where it is through its anchor; so does a `reveal: overview` dash.
+        let map = smithay::desktop::layer_map_for_output(output);
+        for l in map.layers().filter(|l| is_shell_bar(l.namespace())) {
+            match side_anchor(l) {
+                Some(BarSide::Left) => bar_left = true,
+                Some(BarSide::Right) => bar_right = true,
+                None => {}
+            }
+        }
+        resolve_strip_edge(None, bar_left, bar_right)
+    }
+
+    /// Chrome around the overview scene on the layout (primary) output; every
+    /// screen's overview follows the primary's bars and strip edge, as the insets
+    /// always have. Top = the
+    /// exclusive band (the bar) above the work area, plus any TOP-edge GNOME-dash
+    /// layer; bottom = the tallest BOTTOM-edge dash layer (reveal: overview bars are
+    /// exclusive -1, so the work area doesn't know about them); left/right = the
+    /// exclusive bands of side bars. While the overview is showing this computes
+    /// live (dash layers map a beat after entry) and caches; exit frames return the
+    /// cache: `set_overview` unmapped the dash before the first exit frame, and a
+    /// live read would snap the zoom-out to no-dash geometry.
+    pub fn overview_chrome(&self) -> Chrome {
         if !self.overview.showing {
-            return self.overview.insets.get();
+            return self.overview.scene_chrome.get();
         }
         // The geometry and the work area MUST come from the SAME output. Both used to
         // be "the first output"; once the layout moved to the configured PRIMARY,
@@ -393,22 +523,41 @@ impl TheCore {
         // on a desk whose primary monitor does not sit at y=0 (user report: "too much
         // space above the overview").
         let Some(output) = self.layout_output() else {
-            return (0, 0);
+            return Chrome::default();
         };
         let geo = self.space.output_geometry(&output).unwrap_or_default();
         let work = self.work_area_of(&output).unwrap_or(geo);
         let mut top = (work.loc.y - geo.loc.y).max(0);
         let mut bottom = 0;
+        let mut left = (work.loc.x - geo.loc.x).max(0);
+        let mut right = ((geo.loc.x + geo.size.w) - (work.loc.x + work.size.w)).max(0);
+        // Resolved BEFORE the layer map is locked below: `layer_map_for_output` is
+        // a mutex, and `strip_edge_for` takes it too. Taking it twice on one
+        // thread wedged the compositor on the first overview frame (VM finding).
+        let strip = self.strip_edge_for(&output);
         let map = smithay::desktop::layer_map_for_output(&output);
-        for g in map
+        // Side bars and side dashes inset the scene's width whether or not they
+        // reserve space: a dock-mode bar keeps the work area whole, and the strip
+        // would otherwise start underneath it.
+        for l in map.layers().filter(|l| is_shell_bar(l.namespace())) {
+            let Some(g) = map.layer_geometry(l) else {
+                continue;
+            };
+            match side_anchor(l) {
+                Some(BarSide::Left) => left = left.max(g.loc.x + g.size.w),
+                Some(BarSide::Right) => right = right.max(geo.size.w - g.loc.x),
+                None => {}
+            }
+        }
+        for l in map
             .layers()
             .filter(|l| l.namespace().starts_with("theshell-dash:"))
-            .filter_map(|l| map.layer_geometry(l))
         {
-            // A dash on a SIDE edge (vertical: taller than wide) insets the
-            // scene's width, which the layout doesn't model — skip it rather
-            // than corrupt the height math.
-            if g.size.h > g.size.w {
+            let Some(g) = map.layer_geometry(l) else {
+                continue;
+            };
+            // A dash on a SIDE edge was handled above.
+            if side_anchor(l).is_some() {
                 continue;
             }
             // Horizontal dash: classify by which half its center sits in, so a
@@ -420,9 +569,10 @@ impl TheCore {
                 top = top.max(g.loc.y + g.size.h);
             }
         }
-        let insets = (top, bottom);
-        self.overview.insets.set(insets);
-        insets
+        drop(map);
+        let chrome = Chrome { top, bottom, left, right, strip };
+        self.overview.scene_chrome.set(chrome);
+        chrome
     }
 
     /// Raw transition progress in `[0, 1]`; `1.0` = settled.
@@ -787,7 +937,8 @@ impl TheCore {
 pub struct OverviewLayout {
     /// The shrunken workspace scene (morphs from the full output at t=0).
     pub tile: Rectangle<i32, Logical>,
-    /// One thumbnail per workspace, left to right (slide in from above the edge).
+    /// One thumbnail per workspace, in index order along the strip (they slide in
+    /// from beyond the strip's edge).
     pub thumbs: Vec<Rectangle<i32, Logical>>,
 }
 
@@ -810,7 +961,7 @@ pub fn layout(
     full: Size<i32, Logical>,
     t: f32,
     workspaces: usize,
-    insets: (i32, i32),
+    chrome: Chrome,
 ) -> OverviewLayout {
     // `workspaces == 0` means THIS SCREEN has no workspace strip: under
     // `layout.workspacesOnlyOnPrimary` a switch never changes the side monitors, so
@@ -820,8 +971,10 @@ pub fn layout(
     let no_strip = workspaces == 0;
     let workspaces = workspaces.max(1);
     // Chrome insets: the top bar overlays the strip band and the GNOME dash
-    // overlays the bottom — the scene must fit BETWEEN them, like GNOME.
-    let (top_inset, bottom_inset) = (insets.0.max(0), insets.1.max(0));
+    // overlays the bottom, so the scene must fit BETWEEN them, like GNOME. Side bars
+    // that reserve space inset the scene's width the same way.
+    let (top_inset, bottom_inset) = (chrome.top.max(0), chrome.bottom.max(0));
+    let (left_inset, right_inset) = (chrome.left.max(0), chrome.right.max(0));
     // A degenerate output (mid-resize, tests) collapses everything to the full rect —
     // guards every division below.
     if full.w <= 0 || full.h <= 0 {
@@ -830,63 +983,111 @@ pub fn layout(
             thumbs: vec![Rectangle::default(); workspaces],
         };
     }
-
-    // Final (t = 1) geometry first. The strip claims the top band; the tile scales to
-    // the largest size that fits below it while KEEPING THE OUTPUT'S ASPECT (one
-    // uniform scale on both axes, so the tile is a true miniature of the screen).
-    // GNOME's workspace minimap is small — ~6% of the screen — so the scene
-    // tile below stays the visual protagonist (live finding: 13% read as a
-    // top-heavy, unbalanced overview).
-    let strip_h = if no_strip {
-        0
-    } else {
-        ((full.h as f32) * 0.06).clamp(40.0, 88.0) as i32
-    };
+    let full_rect = Rectangle::new((0, 0).into(), full);
+    let n = workspaces as i32;
     // GNOME order top-down: search field band, workspace strip, the scene.
     // The search field is still drawn on a strip-less screen, so its band stays
     // reserved. Only the STRIP goes away; zeroing this put the scene tile under the
     // search pill.
     let search_band = SEARCH_PILL_H + MARGIN;
-    let top = top_inset + MARGIN + search_band + strip_h + MARGIN;
-    let avail_w = (full.w - 2 * MARGIN).max(1);
-    let avail_h = (full.h - top - MARGIN - bottom_inset).max(1);
-    let s = (avail_w as f32 / full.w as f32).min(avail_h as f32 / full.h as f32);
-    let tw = ((full.w as f32 * s).round() as i32).max(1);
-    let th = ((full.h as f32 * s).round() as i32).max(1);
-    let tile_end = Rectangle::new(
-        ((full.w - tw) / 2, top + (avail_h - th) / 2).into(),
-        (tw, th).into(),
-    );
+    // GNOME's workspace minimap is small, about 6% of the screen, so the scene
+    // tile stays the visual protagonist (live finding: 13% read as a
+    // top-heavy, unbalanced overview). A vertical strip takes the same share
+    // of the width.
+    let band = |extent: i32| {
+        if no_strip {
+            0
+        } else {
+            ((extent as f32) * 0.06).clamp(40.0, 88.0) as i32
+        }
+    };
+    // The largest miniature of the screen that fits `avail`, KEEPING THE OUTPUT'S
+    // ASPECT (one uniform scale on both axes), centred in it.
+    let fit_tile = |avail: Rectangle<i32, Logical>| {
+        let s = (avail.size.w as f32 / full.w as f32).min(avail.size.h as f32 / full.h as f32);
+        let tw = ((full.w as f32 * s).round() as i32).max(1);
+        let th = ((full.h as f32 * s).round() as i32).max(1);
+        Rectangle::new(
+            (avail.loc.x + (avail.size.w - tw) / 2, avail.loc.y + (avail.size.h - th) / 2).into(),
+            (tw, th).into(),
+        )
+    };
 
-    // Thumbnails: the output's aspect at strip height, shrunk if four don't fit.
-    let mut thh = strip_h;
-    let mut thw = ((thh as f32 * full.w as f32 / full.h as f32).round() as i32).max(1);
-    let n = workspaces as i32;
-    let fit_w = ((avail_w - (n - 1) * THUMB_GAP) / n).max(1);
-    if thw > fit_w {
-        thw = fit_w;
-        thh = ((thw as f32 * full.h as f32 / full.w as f32).round() as i32).max(1);
+    if !chrome.strip.vertical() {
+        // Final (t = 1) geometry first. The strip claims the top band; the tile
+        // scales to the largest size that fits below it.
+        let strip_h = band(full.h);
+        let top = top_inset + MARGIN + search_band + strip_h + MARGIN;
+        let avail_x = left_inset + MARGIN;
+        let avail_w = (full.w - left_inset - right_inset - 2 * MARGIN).max(1);
+        let avail_h = (full.h - top - MARGIN - bottom_inset).max(1);
+        let tile_end = fit_tile(Rectangle::new((avail_x, top).into(), (avail_w, avail_h).into()));
+
+        // Thumbnails: the output's aspect at strip height, shrunk if they don't fit.
+        let mut thh = strip_h;
+        let mut thw = ((thh as f32 * full.w as f32 / full.h as f32).round() as i32).max(1);
+        let fit_w = ((avail_w - (n - 1) * THUMB_GAP) / n).max(1);
+        if thw > fit_w {
+            thw = fit_w;
+            thh = ((thw as f32 * full.h as f32 / full.w as f32).round() as i32).max(1);
+        }
+        let total = n * thw + (n - 1) * THUMB_GAP;
+        let x0 = avail_x + (avail_w - total) / 2;
+        // The strip slides down from just above the screen edge as t goes 0 → 1.
+        let ty = lerp_i(
+            -(thh + RING_W),
+            top_inset + MARGIN + search_band + (strip_h - thh) / 2,
+            t,
+        );
+        let thumbs: Vec<Rectangle<i32, Logical>> = if no_strip {
+            Vec::new()
+        } else {
+            (0..n)
+                .map(|i| Rectangle::new((x0 + i * (thw + THUMB_GAP), ty).into(), (thw, thh).into()))
+                .collect()
+        };
+        return OverviewLayout { tile: lerp_rect(full_rect, tile_end, t), thumbs };
     }
-    let total = n * thw + (n - 1) * THUMB_GAP;
-    let x0 = (full.w - total) / 2;
-    // The strip slides down from just above the screen edge as t goes 0 → 1.
-    let ty = lerp_i(
-        -(thh + RING_W),
-        top_inset + MARGIN + search_band + (strip_h - thh) / 2,
-        t,
-    );
+
+    // A vertical strip: a column of thumbnails beside the side bar, the scene in
+    // the rest of the width. The search field keeps its band at the top.
+    let strip_w = band(full.w);
+    let top = top_inset + MARGIN + search_band;
+    let avail_h = (full.h - top - MARGIN - bottom_inset).max(1);
+    let strip_share = if no_strip { 0 } else { strip_w + MARGIN };
+    let on_left = chrome.strip == StripEdge::Left;
+    let strip_x = if on_left {
+        left_inset + MARGIN
+    } else {
+        full.w - right_inset - MARGIN - strip_w
+    };
+    let avail_x = left_inset + MARGIN + if on_left { strip_share } else { 0 };
+    let avail_w = (full.w - left_inset - right_inset - 2 * MARGIN - strip_share).max(1);
+    let tile_end = fit_tile(Rectangle::new((avail_x, top).into(), (avail_w, avail_h).into()));
+
+    // Thumbnails: the output's aspect at strip width, shrunk if they don't fit
+    // the column.
+    let mut thw = strip_w;
+    let mut thh = ((thw as f32 * full.h as f32 / full.w as f32).round() as i32).max(1);
+    let fit_h = ((avail_h - (n - 1) * THUMB_GAP) / n).max(1);
+    if thh > fit_h {
+        thh = fit_h;
+        thw = ((thh as f32 * full.w as f32 / full.h as f32).round() as i32).max(1);
+    }
+    let total = n * thh + (n - 1) * THUMB_GAP;
+    let y0 = top + (avail_h - total) / 2;
+    // The column slides in from just beyond its screen edge as t goes 0 → 1.
+    let x_end = strip_x + (strip_w - thw) / 2;
+    let x_start = if on_left { -(thw + RING_W) } else { full.w + RING_W };
+    let tx = lerp_i(x_start, x_end, t);
     let thumbs: Vec<Rectangle<i32, Logical>> = if no_strip {
         Vec::new()
     } else {
         (0..n)
-            .map(|i| Rectangle::new((x0 + i * (thw + THUMB_GAP), ty).into(), (thw, thh).into()))
+            .map(|i| Rectangle::new((tx, y0 + i * (thh + THUMB_GAP)).into(), (thw, thh).into()))
             .collect()
     };
-
-    OverviewLayout {
-        tile: lerp_rect(Rectangle::new((0, 0).into(), full), tile_end, t),
-        thumbs,
-    }
+    OverviewLayout { tile: lerp_rect(full_rect, tile_end, t), thumbs }
 }
 
 /// Justified exposé cells: place `sizes` windows inside `avail` in a near-square
@@ -1000,7 +1201,7 @@ pub fn spread_windows(
     let ws_count = output
         .map(|o| state.workspaces_for_output(o))
         .unwrap_or_else(|| state.workspaces.len());
-    let avail = layout(full, 1.0, ws_count, state.overview_insets()).tile;
+    let avail = layout(full, 1.0, ws_count, state.overview_chrome()).tile;
     // ONLY this output's windows. The overview is drawn once per output, so
     // spreading the whole space here put a miniature of every window on every
     // screen — one terminal became three, one per monitor (triple-head report).
@@ -1159,14 +1360,27 @@ pub enum OverviewHit {
 const PEEK_GAP: i32 = 14;
 
 /// The neighbor-workspace PEEK rects (GNOME's carousel edges): full-size
-/// workspace rects hanging mostly off-screen left/right of the tile, so only a
-/// sliver shows. Pure — shared by the renderer and the hit-test; clicking a
-/// sliver switches, dropping a window on one moves it there.
+/// workspace rects hanging mostly off-screen beside the tile, so only a sliver
+/// shows. Left/right of it for a horizontal strip, above/below for a vertical one
+/// (`vertical`), so the peeks sit on the axis workspaces move along. Pure, shared
+/// by the renderer and the hit-test; clicking a sliver switches, dropping a window
+/// on one moves it there.
 pub fn peek_rects(
     tile: Rectangle<i32, Logical>,
     active: usize,
     count: usize,
+    vertical: bool,
 ) -> Vec<(usize, Rectangle<i32, Logical>)> {
+    let before: Point<i32, Logical> = if vertical {
+        (tile.loc.x, tile.loc.y - PEEK_GAP - tile.size.h).into()
+    } else {
+        (tile.loc.x - PEEK_GAP - tile.size.w, tile.loc.y).into()
+    };
+    let after: Point<i32, Logical> = if vertical {
+        (tile.loc.x, tile.loc.y + tile.size.h + PEEK_GAP).into()
+    } else {
+        (tile.loc.x + tile.size.w + PEEK_GAP, tile.loc.y).into()
+    };
     let mut out = Vec::new();
     // A screen that follows no workspaces has no neighbours to peek at. Without this
     // the LEFT peek still appeared for any active > 0 (only the right one is bounded by
@@ -1176,19 +1390,10 @@ pub fn peek_rects(
         return out;
     }
     if active > 0 {
-        out.push((
-            active - 1,
-            Rectangle::new(
-                (tile.loc.x - PEEK_GAP - tile.size.w, tile.loc.y).into(),
-                tile.size,
-            ),
-        ));
+        out.push((active - 1, Rectangle::new(before, tile.size)));
     }
     if active + 1 < count {
-        out.push((
-            active + 1,
-            Rectangle::new((tile.loc.x + tile.size.w + PEEK_GAP, tile.loc.y).into(), tile.size),
-        ));
+        out.push((active + 1, Rectangle::new(after, tile.size)));
     }
     out
 }
@@ -1198,10 +1403,10 @@ pub fn hit(
     pos: Point<f64, Logical>,
     workspaces: usize,
     active: usize,
-    insets: (i32, i32),
+    chrome: Chrome,
     include_peeks: bool,
 ) -> OverviewHit {
-    let lay = layout(full, 1.0, workspaces, insets);
+    let lay = layout(full, 1.0, workspaces, chrome);
     let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
     for (i, r) in lay.thumbs.iter().enumerate() {
         if r.contains(p) {
@@ -1211,7 +1416,7 @@ pub fn hit(
     // Side peeks are click/drop targets ONLY while they are actually rendered
     // (settled picker stage); otherwise a hit maps to an invisible workspace.
     if include_peeks {
-        for (i, r) in peek_rects(lay.tile, active, workspaces) {
+        for (i, r) in peek_rects(lay.tile, active, workspaces, chrome.strip.vertical()) {
             if r.contains(p) {
                 return OverviewHit::Thumb(i);
             }
@@ -1268,7 +1473,7 @@ pub fn window_at(
     let ws_count = output
         .map(|o| state.workspaces_for_output(o))
         .unwrap_or_else(|| state.workspaces.len());
-    let lay = layout(full, 1.0, ws_count, state.overview_insets());
+    let lay = layout(full, 1.0, ws_count, state.overview_chrome());
 
     // Thumbnails first (they sit above the spread in z, though they never overlap).
     for (i, th) in lay.thumbs.iter().enumerate() {
@@ -1533,11 +1738,11 @@ impl TheCore {
         if self.overview_t() <= 0.35 {
             return None;
         }
-        let insets = self.overview_insets();
+        let chrome = self.overview_chrome();
         let ws_count = output
             .map(|o| self.workspaces_for_output(o))
             .unwrap_or_else(|| self.workspaces.len());
-        let lay = layout(full, 1.0, ws_count, insets);
+        let lay = layout(full, 1.0, ws_count, chrome);
         let rects = app_row_rects(full, lay.tile.loc.y + 12, self.overview.search_apps.len());
         let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
         rects.iter().position(|r| r.contains(p))
@@ -1677,6 +1882,9 @@ where
     let e = crate::overlay::ease_out_cubic(p);
     let dir = slide.dir as f64;
     let from = slide.from;
+    // Each screen slides along ITS OWN strip's axis: with per-output bars a side
+    // screen may have a top strip while the primary has a column.
+    let vertical = state.strip_edge_for(output).vertical();
     // New content: enters from dir side, settles at 0. Old: leaves opposite.
     // Window/stash locations are GLOBAL Space coordinates; the overview's
     // composition frame is OUTPUT-LOCAL — subtract the output origin at the
@@ -1684,9 +1892,16 @@ where
     // doubles as wrap_into's crop target, and a shifted dest mis-clips the
     // scene on any output with a nonzero global position.
     let origin = out_geo.loc;
-    let dx_new = (dir * full.w as f64 * (1.0 - e as f64)) as i32;
-    let dx_old = (-dir * full.w as f64 * e as f64) as i32;
-    let dy = 0;
+    // Along the strip's axis: sideways under a top strip, up/down under a side
+    // strip, so the desktop moves the way the overview's thumbnails are laid out.
+    let extent = if vertical { full.h } else { full.w } as f64;
+    let new_off = (dir * extent * (1.0 - e as f64)) as i32;
+    let old_off = (-dir * extent * e as f64) as i32;
+    let (dx_new, dy_new, dx_old, dy_old) = if vertical {
+        (0, new_off, 0, old_off)
+    } else {
+        (new_off, 0, old_off, 0)
+    };
     let from_valid = from < state.workspaces.len();
     if p >= 1.0 {
         state.ws_slide = None;
@@ -1728,7 +1943,7 @@ where
         wrap_into(
             elems,
             full,
-            Rectangle::new((dx_new, dy).into(), full),
+            Rectangle::new((dx_new, dy_new).into(), full),
             oscale,
             &mut out,
         );
@@ -1750,7 +1965,7 @@ where
         wrap_into(
             elems,
             full,
-            Rectangle::new((dx_old, dy).into(), full),
+            Rectangle::new((dx_old, dy_old).into(), full),
             oscale,
             &mut out,
         );
@@ -1791,7 +2006,8 @@ where
     // (strip, peeks, drop hit-test) agrees; a strip drawn from one number and
     // hit-tested with another leaves invisible click targets behind.
     let ws_count = state.workspaces_for_output(output);
-    let lay = layout(full, t, ws_count, state.overview_insets());
+    let chrome = state.overview_chrome();
+    let lay = layout(full, t, ws_count, chrome);
     let alpha = t; // overview chrome fades in with the zoom
     let dark = state.overview.dark;
     let bg = if dark { BACKDROP_DARK } else { BACKDROP_LIGHT };
@@ -1837,7 +2053,7 @@ where
         .drag
         .as_ref()
         .filter(|d| d.started && d.output == own_name)
-        .and_then(|d| match hit(full, d.pos, ws_count, state.active_workspace, state.overview_insets(), !state.overview.app_grid && !state.overview.exit_from_grid) {
+        .and_then(|d| match hit(full, d.pos, ws_count, state.active_workspace, chrome, !state.overview.app_grid && !state.overview.exit_from_grid) {
             OverviewHit::Thumb(i) => Some(i),
             _ => None,
         });
@@ -1876,8 +2092,7 @@ where
         let pill_w = SEARCH_PILL_W.min((full.w - 2 * MARGIN).max(1));
         let px = (full.w - pill_w) / 2;
         // The field owns the TOP band (GNOME order): above the workspace strip.
-        let (top_inset, _) = state.overview_insets();
-        let py = top_inset + MARGIN;
+        let py = chrome.top + MARGIN;
         let text_w = (pill_w - 2 * SEARCH_PILL_PAD).max(1);
         // (Re)rasterize the query only when it (or the pill width) actually changed.
         let placeholder = state.overview.search.is_empty();
@@ -2225,7 +2440,7 @@ where
     //     the active tile stays the protagonist; skipped while the app grid
     //     owns the scene and until the zoom has mostly settled.
     if !state.overview.app_grid && !state.overview.exit_from_grid && t > 0.6 {
-        let peeks = peek_rects(lay.tile, state.active_workspace, ws_count);
+        let peeks = peek_rects(lay.tile, state.active_workspace, ws_count, chrome.strip.vertical());
         for (idx, (i, dest)) in peeks.iter().enumerate() {
             let scene = stashed_scene(
                 renderer,
@@ -2451,8 +2666,8 @@ mod tests {
     #[test]
     fn a_screen_without_workspaces_has_no_strip() {
         let full = Size::<i32, Logical>::from((2560, 1440));
-        let with_strip = layout(full, 1.0, WORKSPACE_COUNT, (0, 0));
-        let none = layout(full, 1.0, 0, (0, 0));
+        let with_strip = layout(full, 1.0, WORKSPACE_COUNT, Chrome::default());
+        let none = layout(full, 1.0, 0, Chrome::default());
 
         assert!(!with_strip.thumbs.is_empty(), "control: a normal screen has thumbs");
         assert!(none.thumbs.is_empty(), "no workspaces on this screen means no thumbnails");
@@ -2541,7 +2756,7 @@ mod tests {
     fn settled_tile_keeps_aspect_and_fits() {
         for (w, h) in [(1920, 1080), (1072, 800), (2560, 1440), (800, 1280)] {
             let full = size(w, h);
-            let lay = layout(full, 1.0, WORKSPACE_COUNT, (0, 0));
+            let lay = layout(full, 1.0, WORKSPACE_COUNT, Chrome::default());
             // aspect held (uniform scale, ±1px rounding)
             let sx = lay.tile.size.w as f64 / w as f64;
             let sy = lay.tile.size.h as f64 / h as f64;
@@ -2560,7 +2775,7 @@ mod tests {
     #[test]
     fn thumbs_hold_aspect_fit_and_dont_overlap_tile() {
         let full = size(1920, 1080);
-        let lay = layout(full, 1.0, WORKSPACE_COUNT, (0, 0));
+        let lay = layout(full, 1.0, WORKSPACE_COUNT, Chrome::default());
         assert_eq!(lay.thumbs.len(), WORKSPACE_COUNT);
         for (i, th) in lay.thumbs.iter().enumerate() {
             let sx = th.size.w as f64 / 1920.0;
@@ -2578,16 +2793,115 @@ mod tests {
     #[test]
     fn zoom_interpolates_from_full_output() {
         let full = size(1920, 1080);
-        let start = layout(full, 0.0, WORKSPACE_COUNT, (0, 0));
+        let start = layout(full, 0.0, WORKSPACE_COUNT, Chrome::default());
         assert_eq!(start.tile, Rectangle::new((0, 0).into(), full));
         // thumbs start fully above the screen edge
         for th in &start.thumbs {
             assert!(th.loc.y + th.size.h <= 0);
         }
         // monotonic-ish shrink
-        let a = layout(full, 0.5, WORKSPACE_COUNT, (0, 0)).tile;
-        let b = layout(full, 1.0, WORKSPACE_COUNT, (0, 0)).tile;
+        let a = layout(full, 0.5, WORKSPACE_COUNT, Chrome::default()).tile;
+        let b = layout(full, 1.0, WORKSPACE_COUNT, Chrome::default()).tile;
         assert!(a.size.w > b.size.w && a.size.w < full.w);
+    }
+
+    /// A side-bar layout: the strip becomes a column beside the bar, thumbnails keep
+    /// the screen's aspect, never overlap each other or the scene, and slide in from
+    /// beyond their own edge rather than from above.
+    #[test]
+    fn vertical_strip_is_a_column_beside_the_scene() {
+        let full = size(1920, 1080);
+        for edge in [StripEdge::Left, StripEdge::Right] {
+            let lay = layout(full, 1.0, WORKSPACE_COUNT, Chrome::on(edge));
+            assert_eq!(lay.thumbs.len(), WORKSPACE_COUNT);
+            for (i, th) in lay.thumbs.iter().enumerate() {
+                let sx = th.size.w as f64 / 1920.0;
+                let sy = th.size.h as f64 / 1080.0;
+                assert!((sx - sy).abs() < 0.02, "{edge:?} thumb {i} aspect broken");
+                assert!(th.loc.y >= 0 && th.loc.y + th.size.h <= 1080);
+                assert!(th.loc.x >= 0 && th.loc.x + th.size.w <= 1920);
+                match edge {
+                    StripEdge::Left => assert!(th.loc.x + th.size.w <= lay.tile.loc.x, "{edge:?} thumb {i} overlaps tile"),
+                    _ => assert!(th.loc.x >= lay.tile.loc.x + lay.tile.size.w, "{edge:?} thumb {i} overlaps tile"),
+                }
+                if i > 0 {
+                    let prev = lay.thumbs[i - 1];
+                    assert_eq!(prev.loc.x, th.loc.x, "{edge:?} column drifts");
+                    assert!(prev.loc.y + prev.size.h < th.loc.y, "{edge:?} thumbs {i} overlap");
+                }
+            }
+            // The scene is still a true miniature, inside the screen.
+            let ar = lay.tile.size.w as f32 / lay.tile.size.h as f32;
+            assert!((ar - 1920.0 / 1080.0).abs() < 0.01);
+            assert!(lay.tile.loc.x >= 0 && lay.tile.loc.x + lay.tile.size.w <= 1920);
+            // At t = 0 the column waits fully beyond its own edge.
+            let start = layout(full, 0.0, WORKSPACE_COUNT, Chrome::on(edge));
+            for th in &start.thumbs {
+                match edge {
+                    StripEdge::Left => assert!(th.loc.x + th.size.w <= 0),
+                    _ => assert!(th.loc.x >= 1920),
+                }
+            }
+        }
+    }
+
+    /// Side insets (an exclusive left bar) move the scene over instead of letting
+    /// it sit under the bar, on both strip orientations.
+    #[test]
+    fn side_insets_keep_the_scene_clear_of_side_bars() {
+        let full = size(1920, 1080);
+        for edge in [StripEdge::Top, StripEdge::Left, StripEdge::Right] {
+            let chrome = Chrome { left: 64, right: 0, top: 0, bottom: 0, strip: edge };
+            let lay = layout(full, 1.0, WORKSPACE_COUNT, chrome);
+            assert!(lay.tile.loc.x >= 64, "{edge:?}: tile under the left bar");
+            for th in &lay.thumbs {
+                assert!(th.loc.x >= 64, "{edge:?}: thumb under the left bar");
+            }
+        }
+    }
+
+    /// Vertical peeks hang above/below the tile; horizontal ones beside it.
+    #[test]
+    fn peeks_follow_the_strip_axis() {
+        let tile = Rectangle::<i32, Logical>::new((300, 200).into(), (1200, 675).into());
+        let h = peek_rects(tile, 1, 3, false);
+        assert_eq!(h.len(), 2);
+        assert!(h[0].1.loc.x + h[0].1.size.w < tile.loc.x && h[0].1.loc.y == tile.loc.y);
+        assert!(h[1].1.loc.x > tile.loc.x + tile.size.w && h[1].1.loc.y == tile.loc.y);
+        let v = peek_rects(tile, 1, 3, true);
+        assert_eq!(v.len(), 2);
+        assert!(v[0].1.loc.y + v[0].1.size.h < tile.loc.y && v[0].1.loc.x == tile.loc.x);
+        assert!(v[1].1.loc.y > tile.loc.y + tile.size.h && v[1].1.loc.x == tile.loc.x);
+        assert!(peek_rects(tile, 0, 0, true).is_empty());
+    }
+
+    /// A side bar spans the height or floats free of top and bottom; a bar in a
+    /// corner is a horizontal bar there.
+    #[test]
+    fn side_bars_are_told_from_corner_bars_by_anchor() {
+        use smithay::wayland::shell::wlr_layer::Anchor;
+        assert_eq!(side_of_anchor(Anchor::LEFT), Some(BarSide::Left));
+        assert_eq!(side_of_anchor(Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM), Some(BarSide::Left));
+        assert_eq!(side_of_anchor(Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM), Some(BarSide::Right));
+        assert_eq!(side_of_anchor(Anchor::TOP | Anchor::LEFT), None, "a top-left corner bar");
+        assert_eq!(side_of_anchor(Anchor::BOTTOM | Anchor::RIGHT), None, "a bottom-right corner bar");
+        assert_eq!(side_of_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT), None, "a top bar");
+        assert_eq!(side_of_anchor(Anchor::all()), None, "a free bar");
+        assert_eq!(side_of_anchor(Anchor::empty()), None);
+    }
+
+    /// `auto` follows the bar; an explicit edge is taken as is.
+    #[test]
+    fn strip_edge_follows_the_bar_unless_configured() {
+        assert_eq!(resolve_strip_edge(None, false, false), StripEdge::Top);
+        assert_eq!(resolve_strip_edge(None, true, false), StripEdge::Left);
+        assert_eq!(resolve_strip_edge(None, false, true), StripEdge::Right);
+        assert_eq!(resolve_strip_edge(None, true, true), StripEdge::Left);
+        assert_eq!(resolve_strip_edge(Some(StripEdge::Top), true, true), StripEdge::Top);
+        assert_eq!(resolve_strip_edge(Some(StripEdge::Right), true, false), StripEdge::Right);
+        assert_eq!(StripEdge::from_config("auto"), None);
+        assert_eq!(StripEdge::from_config("bottom"), None);
+        assert_eq!(StripEdge::from_config("left"), Some(StripEdge::Left));
     }
 
     #[test]
@@ -2641,20 +2955,20 @@ mod tests {
     #[test]
     fn hit_maps_thumbs_tile_backdrop() {
         let full = size(1920, 1080);
-        let lay = layout(full, 1.0, WORKSPACE_COUNT, (0, 0));
+        let lay = layout(full, 1.0, WORKSPACE_COUNT, Chrome::default());
         for (i, th) in lay.thumbs.iter().enumerate() {
             let c = (
                 (th.loc.x + th.size.w / 2) as f64,
                 (th.loc.y + th.size.h / 2) as f64,
             );
-            assert_eq!(hit(full, c.into(), WORKSPACE_COUNT, 0, (0, 0), true), OverviewHit::Thumb(i));
+            assert_eq!(hit(full, c.into(), WORKSPACE_COUNT, 0, Chrome::default(), true), OverviewHit::Thumb(i));
         }
         let tc = (
             (lay.tile.loc.x + lay.tile.size.w / 2) as f64,
             (lay.tile.loc.y + lay.tile.size.h / 2) as f64,
         );
-        assert_eq!(hit(full, tc.into(), WORKSPACE_COUNT, 0, (0, 0), true), OverviewHit::Tile);
-        assert_eq!(hit(full, (1.0, (1080 - 2) as f64).into(), WORKSPACE_COUNT, 0, (0, 0), true), OverviewHit::Backdrop);
+        assert_eq!(hit(full, tc.into(), WORKSPACE_COUNT, 0, Chrome::default(), true), OverviewHit::Tile);
+        assert_eq!(hit(full, (1.0, (1080 - 2) as f64).into(), WORKSPACE_COUNT, 0, Chrome::default(), true), OverviewHit::Backdrop);
     }
 
     #[test]
@@ -2662,10 +2976,10 @@ mod tests {
         // (Smithay's Size asserts non-negative at construction, so negative axes can't
         // reach layout(); zero-size is the real mid-resize hazard.)
         for full in [size(0, 0), size(100, 0), size(0, 100), size(1, 1), size(30, 30)] {
-            let lay = layout(full, 1.0, WORKSPACE_COUNT, (0, 0));
-            let _ = layout(full, 0.5, WORKSPACE_COUNT, (0, 0));
+            let lay = layout(full, 1.0, WORKSPACE_COUNT, Chrome::default());
+            let _ = layout(full, 0.5, WORKSPACE_COUNT, Chrome::default());
             assert_eq!(lay.thumbs.len(), WORKSPACE_COUNT);
-            let _ = hit(full, (0.0, 0.0).into(), WORKSPACE_COUNT, 0, (0, 0), true);
+            let _ = hit(full, (0.0, 0.0).into(), WORKSPACE_COUNT, 0, Chrome::default(), true);
         }
     }
 
@@ -2686,7 +3000,7 @@ mod tests {
     #[test]
     fn unmap_point_inverts_the_miniature_mapping() {
         let full = size(1920, 1080);
-        let lay = layout(full, 1.0, WORKSPACE_COUNT, (0, 0));
+        let lay = layout(full, 1.0, WORKSPACE_COUNT, Chrome::default());
         // The centre of the tile unmaps to the centre of the scene.
         let c = (
             lay.tile.loc.x as f64 + lay.tile.size.w as f64 / 2.0,
