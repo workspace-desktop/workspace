@@ -790,7 +790,16 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
                 let opening = if elements.is_empty() { None } else { state.polish.opening(id, now, record) };
                 (presented, opening)
             }
-            _ => (actual, None),
+            Some(id) => {
+                // Animations are off for this frame: a window registered for an
+                // open animation is shown as it is, and stays so should they come
+                // back on before it would have finished.
+                if record {
+                    state.polish.opened.remove(&id);
+                }
+                (actual, None)
+            }
+            None => (actual, None),
         };
 
         let fade = opening.map_or(1.0, |t| t as f32);
