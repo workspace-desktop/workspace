@@ -103,35 +103,64 @@ function build(ctx) {
     const patchLayout = (patch) => mutateConfig((cfg) => {
         cfg.layout = { ...layoutOf(cfg), ...patch };
     });
+    // mutateConfig writes nothing when config.json is unreadable, was changed by
+    // another program between the read and the write, or cannot be written. The
+    // control would then keep showing a value the file does not hold, so a failed
+    // write puts the control back to the saved value and reports once. `reverting`
+    // keeps that restore from running the control's own callback.
+    let reverting = false;
+    const layoutNow = () => {
+        const c = readConfig();
+        return c !== 'corrupt' ? layoutOf(c) : {};
+    };
+    const saved = (ok, restore) => {
+        if (ok) return true;
+        reverting = true;
+        try {
+            restore();
+        } catch (e) {
+            logError(e, 'the-settings: could not put a control back');
+        } finally {
+            reverting = false;
+        }
+        ctx.oops('That change was not saved: config.json is unreadable, was changed by another program, or could not be written.');
+        return false;
+    };
     // Where the overview's workspace strip sits, and so which way workspaces
     // slide. `auto` follows the bar: a side bar gets a column beside it.
     const STRIPS = ['auto', 'top', 'left', 'right'];
+    const stripIndex = (l) => Math.max(0, STRIPS.indexOf(typeof l.workspaceStrip === 'string' ? l.workspaceStrip : 'auto'));
     const stripRow = comboRow(
         'Workspace strip',
         'A column beside a side bar switches workspaces up and down; a row on top switches sideways',
         ['Follow the bar', 'Top', 'Left', 'Right'],
-        Math.max(0, STRIPS.indexOf(typeof layoutCfg.workspaceStrip === 'string' ? layoutCfg.workspaceStrip : 'auto')),
-        (i) => patchLayout({ workspaceStrip: STRIPS[i] }),
+        stripIndex(layoutCfg),
+        (i, dd) => {
+            if (reverting) return;
+            saved(patchLayout({ workspaceStrip: STRIPS[i] }), () => dd.set_selected(stripIndex(layoutNow())));
+        },
     );
     box.append(group('Workspace behaviour', [
         row('Workspaces', 'Dynamic grows as you use them, with one always empty at the end', policyControls),
         stripRow,
     ]));
 
-    const curMode = typeof layoutCfg.newWorkspaces === 'string' ? layoutCfg.newWorkspaces : 'mixed';
     // While tiling is OFF (newWorkspaces=floating) the combo must show the
     // REMEMBERED tiling mode, not clamp into Dwindle (Sol review).
-    const shownMode = curMode === 'floating'
-        ? (typeof layoutCfg.tilingMode === 'string' ? layoutCfg.tilingMode : 'mixed')
-        : curMode;
-    const modeIdx = Math.max(0, LAYOUTS.indexOf(shownMode));
+    const shownModeIndex = (l) => {
+        const cur = typeof l.newWorkspaces === 'string' ? l.newWorkspaces : 'mixed';
+        const shown = cur === 'floating' ? (typeof l.tilingMode === 'string' ? l.tilingMode : 'mixed') : cur;
+        return Math.min(Math.max(0, LAYOUTS.indexOf(shown)), LAYOUTS.length - 2);
+    };
     let tilingSwitchSync = null;
     const modeRow = comboRow('Tiling mode', 'How windows arrange when tiling is on',
         LAYOUT_LABELS.slice(0, LAYOUTS.length - 1), // all tiling modes (floating excluded)
-        Math.min(modeIdx, LAYOUTS.length - 2),
-        (idx) => {
+        shownModeIndex(layoutCfg),
+        (idx, dd) => {
+            if (reverting) return;
             // Only meaningful while "new workspaces tile" is ON; remembered either way.
-            patchLayout({ newWorkspaces: tilingDefaultOn() ? LAYOUTS[idx] : 'floating', tilingMode: LAYOUTS[idx] });
+            const ok = patchLayout({ newWorkspaces: tilingDefaultOn() ? LAYOUTS[idx] : 'floating', tilingMode: LAYOUTS[idx] });
+            if (!saved(ok, () => dd.set_selected(shownModeIndex(layoutNow())))) return;
             if (LAYOUTS[idx] === 'rio' && tilingDefaultOn()) offerPlan9Look(ctx);
         });
     // The stored preference for WHICH tiling mode, independent of the on/off switch.
@@ -150,14 +179,24 @@ function build(ctx) {
     tileSwitch.set_valign(Gtk.Align.CENTER);
     tileSwitch.set_active(tilingDefaultOn());
     tileSwitch.connect('notify::active', () => {
-        patchLayout({ newWorkspaces: tileSwitch.get_active() ? storedTilingMode() : 'floating' });
+        if (reverting) return;
+        saved(
+            patchLayout({ newWorkspaces: tileSwitch.get_active() ? storedTilingMode() : 'floating' }),
+            () => tileSwitch.set_active(tilingDefaultOn()),
+        );
     });
     tilingSwitchSync = tileSwitch;
     box.append(group('Tiling', [
         row('New workspaces start tiled', 'Off: new workspaces are floating; per-workspace toggles below and in Quick Settings', tileSwitch),
         modeRow,
         spinRow('Window gaps', 'Pixels between tiled windows', Number.isInteger(layoutCfg.gap) ? layoutCfg.gap : 4,
-            (v) => patchLayout({ gap: v }), { min: 0, max: 64, step: 1 }),
+            (v, spin) => {
+                if (reverting) return;
+                saved(patchLayout({ gap: v }), () => {
+                    const g = layoutNow().gap;
+                    spin.set_value(Number.isInteger(g) ? g : 4);
+                });
+            }, { min: 0, max: 64, step: 1 }),
     ]));
 
     // Which layout the OTHER screens run: one setting for all of them (`secondary`),
@@ -183,7 +222,13 @@ function build(ctx) {
         'The layout every screen beside the main one runs, on every workspace',
         ['Same as the main screen', ...LAYOUT_LABELS],
         modeIndex(outputModes().secondary),
-        (i) => patchOutputs({ secondary: i === 0 ? undefined : LAYOUTS[i - 1] }),
+        (i, dd) => {
+            if (reverting) return;
+            saved(
+                patchOutputs({ secondary: i === 0 ? undefined : LAYOUTS[i - 1] }),
+                () => dd.set_selected(modeIndex(outputModes().secondary)),
+            );
+        },
     );
     // Per-screen overrides: the connected screens come from Outputs1.GetState.
     const perScreen = new Gtk.Expander({ label: 'Choose per screen' });
@@ -218,7 +263,13 @@ function build(ctx) {
                 'Overrides "Other screens" for this screen',
                 ['Follow "Other screens"', ...LAYOUT_LABELS],
                 modeIndex(outputModes()[name]),
-                (i) => patchOutputs({ [name]: i === 0 ? undefined : LAYOUTS[i - 1] }),
+                (i, dd) => {
+                    if (reverting) return;
+                    saved(
+                        patchOutputs({ [name]: i === 0 ? undefined : LAYOUTS[i - 1] }),
+                        () => dd.set_selected(modeIndex(outputModes()[name])),
+                    );
+                },
             ));
         }
     };
@@ -263,7 +314,13 @@ function build(ctx) {
             'Only use multiple workspaces on the main monitor',
             'Other screens keep their windows on every workspace',
             layoutCfg.workspacesOnlyOnPrimary === true,
-            (on) => patchLayout({ workspacesOnlyOnPrimary: on }),
+            (on, sw) => {
+                if (reverting) return;
+                saved(
+                    patchLayout({ workspacesOnlyOnPrimary: on }),
+                    () => sw.set_active(layoutNow().workspacesOnlyOnPrimary === true),
+                );
+            },
         ),
         otherScreensRow,
         perScreen,
@@ -271,10 +328,11 @@ function build(ctx) {
             // `layout.maximize`: the older boolean `maximizeToNewWorkspace` is read as
             // the mode it meant, and rewritten as the new key on the first change.
             const MODES = ['auto', 'inPlace', 'ownWorkspace'];
-            const current = MODES.includes(layoutCfg.maximize)
-                ? layoutCfg.maximize
-                : layoutCfg.maximizeToNewWorkspace === true ? 'ownWorkspace'
-                    : layoutCfg.maximizeToNewWorkspace === false ? 'inPlace' : 'auto';
+            const maximiseMode = (l) => (MODES.includes(l.maximize)
+                ? l.maximize
+                : l.maximizeToNewWorkspace === true ? 'ownWorkspace'
+                    : l.maximizeToNewWorkspace === false ? 'inPlace' : 'auto');
+            const current = maximiseMode(layoutCfg);
             return comboRow(
                 'Maximise',
                 'A workspace of its own is created on the fly and closed again when the window is restored — only on screens that have workspaces',
@@ -284,7 +342,13 @@ function build(ctx) {
                     'A workspace of its own',
                 ],
                 MODES.indexOf(current),
-                (i) => patchLayout({ maximize: MODES[i], maximizeToNewWorkspace: undefined }),
+                (i, dd) => {
+                    if (reverting) return;
+                    saved(
+                        patchLayout({ maximize: MODES[i], maximizeToNewWorkspace: undefined }),
+                        () => dd.set_selected(MODES.indexOf(maximiseMode(layoutNow()))),
+                    );
+                },
             );
         })(),
     ]));
