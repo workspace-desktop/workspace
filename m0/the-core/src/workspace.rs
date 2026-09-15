@@ -436,6 +436,12 @@ impl TheCore {
                     layout::build(screen_kind, LayoutSnapshot { items }, out_area),
                 );
             }
+            // The kind goes in before the arrange: `arrange_all` runs the per-screen
+            // refresh, which compares each screen's layout with the kind the
+            // workspace asks for. With the old kind still in place it rebuilt the
+            // main screen straight back, and the config watch redid the switch
+            // later from a snapshot in which every window floated.
+            self.workspaces[idx].kind = kind;
             self.arrange_all();
             self.queue_redraw();
             // Tiles moved under a possibly-stationary cursor — refresh focus.
