@@ -11,7 +11,7 @@ import { page, group, comboRow, row, dim, plannedRow, spinRow, switchRow, readCo
 import { trialApply } from '../lib/trial.js';
 import { THEMES, applyTheme, currentThemeId } from './appearance.js';
 
-const LAYOUTS = ['mixed', 'tiled', 'rows', 'monocle', 'spiral', 'dwindle', 'rio', 'floating'];
+const LAYOUTS = ['mixed', 'tiled', 'rows', 'monocle', 'spiral', 'dwindle', 'smeary', 'smeary-vertical', 'rio', 'floating'];
 const LAYOUT_LABELS = [
     'Mixed (float + tile zones)',
     'Tiled (BSP)',
@@ -19,6 +19,8 @@ const LAYOUT_LABELS = [
     'Monocle (one at a time)',
     'Spiral',
     'Dwindle',
+    'Smeary (lanes side by side, scrolls sideways)',
+    'Smeary (lanes stacked, scrolls up and down)',
     'Rio (Plan 9: sweep windows into place)',
     'Floating',
 ];
@@ -91,11 +93,7 @@ function build(ctx) {
     const policyControls = new Gtk.Box({ spacing: 8 });
     policyControls.append(policyDd);
     policyControls.append(countSpin);
-    box.append(group('Workspace behaviour', [
-        row('Workspaces', 'Dynamic grows as you use them, with one always empty at the end', policyControls),
-    ]));
-
-    // --- tiling defaults (config `layout`) ------------------------------------
+    // --- config `layout` (tiling defaults, strip edge) ------------------------------------
     const cfg0 = readConfig();
     const layoutCfg = (cfg0 !== 'corrupt' && cfg0.layout && typeof cfg0.layout === 'object') ? cfg0.layout : {};
     // Merged inside mutateConfig's race guard: `layout` is written as a whole
@@ -105,6 +103,21 @@ function build(ctx) {
     const patchLayout = (patch) => mutateConfig((cfg) => {
         cfg.layout = { ...layoutOf(cfg), ...patch };
     });
+    // Where the overview's workspace strip sits, and so which way workspaces
+    // slide. `auto` follows the bar: a side bar gets a column beside it.
+    const STRIPS = ['auto', 'top', 'left', 'right'];
+    const stripRow = comboRow(
+        'Workspace strip',
+        'A column beside a side bar switches workspaces up and down; a row on top switches sideways',
+        ['Follow the bar', 'Top', 'Left', 'Right'],
+        Math.max(0, STRIPS.indexOf(typeof layoutCfg.workspaceStrip === 'string' ? layoutCfg.workspaceStrip : 'auto')),
+        (i) => patchLayout({ workspaceStrip: STRIPS[i] }),
+    );
+    box.append(group('Workspace behaviour', [
+        row('Workspaces', 'Dynamic grows as you use them, with one always empty at the end', policyControls),
+        stripRow,
+    ]));
+
     const curMode = typeof layoutCfg.newWorkspaces === 'string' ? layoutCfg.newWorkspaces : 'mixed';
     // While tiling is OFF (newWorkspaces=floating) the combo must show the
     // REMEMBERED tiling mode, not clamp into Dwindle (Sol review).

@@ -73,7 +73,8 @@ impl WorkspacePolicy {
 pub struct WsSlide {
     /// The workspace we switched away from (its `stashed` windows are drawn).
     pub from: usize,
-    /// +1 = moved to a higher index (new content enters from the right).
+    /// +1 = moved to a higher index (new content enters from the right, or from
+    /// below on a screen whose strip is vertical; the renderer asks per output).
     pub dir: i32,
     pub since: std::time::Instant,
     /// When set, only this output slides. Under `layout.workspacesOnlyOnPrimary` a

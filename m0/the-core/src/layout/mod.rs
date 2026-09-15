@@ -19,6 +19,7 @@
 
 pub mod floating;
 pub mod mixed;
+pub mod smeary;
 pub mod tiled;
 
 use std::cell::RefCell;
@@ -160,6 +161,10 @@ pub enum DropZone {
     Float,
     /// First tiled window into an empty tree.
     IntoEmpty,
+    /// Smeary: a new lane at `index` (before the lane now at that index).
+    NewLane { index: usize },
+    /// Smeary: into lane `lane`, before its window at `index`.
+    InLane { lane: usize, index: usize },
 }
 
 /// Where the layout wants a window to be this frame. The integration layer turns
@@ -472,6 +477,25 @@ pub trait Layout {
         false
     }
 
+    /// Whether the layout is mid-animation (a Smeary view glide) and wants another
+    /// arrange and frame. Default: never.
+    fn anim_active(&self) -> bool {
+        false
+    }
+
+    /// Keyboard focus moved to `win`. Returns true when the layout changed its view
+    /// in response, so the caller re-arranges. Default: nothing to do.
+    fn focus(&mut self, _win: WinId) -> bool {
+        false
+    }
+
+    /// Pan the layout by `delta` logical pixels along its scroll axis (Smeary).
+    /// Returns whether the scroll was consumed. Default: not scrollable.
+    fn scroll(&mut self, _delta: f64) -> bool {
+        false
+    }
+
+
     fn is_user_decided(&self, _id: WinId) -> bool {
         false
     }
@@ -725,6 +749,8 @@ pub enum LayoutKind {
     Dwindle,
     /// Float + tile coexistence; the inner strategy tiles its tiled subset (BSP or Rows).
     Mixed(tiled::TilingStrategy),
+    /// niri-style scrollable strip of lanes along `Axis`; dialogs float above it.
+    Smeary(smeary::Axis),
     /// Plan 9 rio: floating placement plus the Super + right-button menu that
     /// sweeps new windows into place (see [`crate::rio`]).
     Rio,
@@ -748,6 +774,8 @@ impl LayoutKind {
             Self::Dwindle => "dwindle",
             Self::Mixed(tiled::TilingStrategy::Rows) => "mixed-rows",
             Self::Mixed(_) => "mixed",
+            Self::Smeary(smeary::Axis::Horizontal) => "smeary",
+            Self::Smeary(smeary::Axis::Vertical) => "smeary-vertical",
             Self::Rio => "rio",
         }
     }
@@ -762,6 +790,8 @@ impl LayoutKind {
             "dwindle" => Some(Self::Dwindle),
             "mixed" | "mixed-bsp" => Some(Self::Mixed(tiled::TilingStrategy::Bsp)),
             "mixed-rows" | "mixed-row" => Some(Self::Mixed(tiled::TilingStrategy::Rows)),
+            "smeary" | "smeary-horizontal" => Some(Self::Smeary(smeary::Axis::Horizontal)),
+            "smeary-vertical" => Some(Self::Smeary(smeary::Axis::Vertical)),
             "rio" => Some(Self::Rio),
             _ => None,
         }
@@ -799,13 +829,16 @@ pub fn build(kind: LayoutKind, snap: LayoutSnapshot, _area: LayoutArea) -> Box<d
     if let LayoutKind::Mixed(strategy) = kind {
         return Box::new(mixed::Mixed::from_snapshot(&snap, strategy));
     }
+    if let LayoutKind::Smeary(axis) = kind {
+        return Box::new(smeary::Smeary::from_snapshot(&snap, axis));
+    }
     let strategy = match kind {
         LayoutKind::Tiled => Some(S::Bsp),
         LayoutKind::Rows => Some(S::Rows),
         LayoutKind::Monocle => Some(S::Monocle),
         LayoutKind::Spiral => Some(S::Spiral),
         LayoutKind::Dwindle => Some(S::Dwindle),
-        LayoutKind::Floating | LayoutKind::Mixed(_) | LayoutKind::Rio => None,
+        LayoutKind::Floating | LayoutKind::Mixed(_) | LayoutKind::Rio | LayoutKind::Smeary(_) => None,
     };
     match strategy {
         Some(strategy) => Box::new(tiled::Tiled::from_snapshot_with(&snap, strategy)),
