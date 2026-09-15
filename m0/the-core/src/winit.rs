@@ -420,11 +420,16 @@ pub fn init_winit(
                     });
                     if (overlay_anim_active && state.drag_preview.is_some())
                         || state.overview_anim_active()
-        || state.ws_slide_anim_active()
+                        || state.ws_slide_anim_active()
                         || state.session_anim_active()
                         || state.hotplug_pulse_active()
                         || state.polish.anim_active(std::time::Instant::now())
+                        || state.layout_anim_active()
                     {
+                        // A layout glide (Smeary) moves windows each frame: re-arrange first.
+                        if state.layout_anim_active() {
+                            state.arrange_all();
+                        }
                         state.queue_redraw();
                     }
                 }
