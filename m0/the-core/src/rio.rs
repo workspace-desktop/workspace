@@ -142,11 +142,10 @@ pub struct PendingSweep {
 
 pub struct RioState {
     pub phase: Option<RioPhase>,
-    /// The device the grab's presses come from, and the buttons held inside the
-    /// grab. The grab took those presses with a cleared focus, so no client saw
-    /// them; when Escape drops the grab, their releases must not reach one.
-    pub press_device: Option<String>,
-    pub held: Vec<u32>,
+    /// The buttons held inside the grab, each with the device it came from. The
+    /// grab took those presses with a cleared focus, so no client saw them; when
+    /// Escape drops the grab, their releases must not reach one.
+    pub held: Vec<(String, u32)>,
     /// Swept rectangles whose placeholders have not mapped yet, oldest first: each
     /// placeholder maps in the order it was spawned and takes the oldest one.
     pub pending_sweeps: VecDeque<PendingSweep>,
@@ -162,7 +161,6 @@ impl Default for RioState {
     fn default() -> Self {
         Self {
             phase: None,
-            press_device: None,
             held: Vec::new(),
             pending_sweeps: VecDeque::new(),
             labels: HashMap::new(),
@@ -539,7 +537,6 @@ impl TheCore {
     /// The grab ended (done or cancelled): clear everything the menu showed.
     pub fn rio_end(&mut self) {
         self.rio.phase = None;
-        self.rio.press_device = None;
         self.rio.held.clear();
         self.rio.labels.clear();
         self.cursor_status = CursorImageStatus::default_named();
@@ -553,10 +550,8 @@ impl TheCore {
         }
         // A button still down inside the grab: its release would arrive after the
         // grab is gone and reach a client that never saw the press.
-        if let Some(dev) = self.rio.press_device.take() {
-            for b in std::mem::take(&mut self.rio.held) {
-                self.swallowed_buttons.insert((dev.clone(), b));
-            }
+        for held in std::mem::take(&mut self.rio.held) {
+            self.swallowed_buttons.insert(held);
         }
         self.cancel_pointer_grab();
         self.rio_end();

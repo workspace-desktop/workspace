@@ -726,6 +726,16 @@ impl TheCore {
                 ) {
                     return;
                 }
+                // Inside a rio grab every press is the compositor's, whichever
+                // device it comes from: kept with its device, so that a grab Escape
+                // drops can swallow exactly the releases that are still to come.
+                if self.rio.phase.is_some() {
+                    let dev = smithay::backend::input::Device::id(&event.device());
+                    match button_state {
+                        ButtonState::Pressed => self.rio.held.push((dev, button)),
+                        ButtonState::Released => self.rio.held.retain(|(d, b)| !(*d == dev && *b == button)),
+                    }
+                }
 
                 // Swallow the left-release that matches a press we consumed as a tab /
                 // detach-button click, so the client never sees a bare mouse-up.
@@ -1052,8 +1062,8 @@ impl TheCore {
                         && !self.overview_showing()
                     {
                         self.rio_open_menu(loc);
-                        self.rio.press_device = Some(smithay::backend::input::Device::id(&event.device()));
                         self.rio.held.clear();
+                        self.rio.held.push((smithay::backend::input::Device::id(&event.device()), button));
                         let start_data = PointerGrabStartData {
                             focus: None,
                             button,

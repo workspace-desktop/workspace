@@ -13,6 +13,7 @@ import {
     page, group, row, comboRow, switchRow, dim, readFile, readConfig, writeConfigPatch, ROOT,
 } from '../lib/widgets.js';
 import { trialApply } from '../lib/trial.js';
+import { resolveLink } from '../lib/snapshots.js';
 
 const THEME_TARGET =
     GLib.getenv('THESHELL_THEME') ||
@@ -187,14 +188,17 @@ export function currentThemeId() {
 
 export function applyTheme(t) {
     try {
-        GLib.mkdir_with_parents(GLib.path_get_dirname(THEME_TARGET), 0o755);
+        // Written through a symlinked dotfile (stow, chezmoi) rather than replacing
+        // the link, as a restore point does.
+        const dest = resolveLink(THEME_TARGET);
+        GLib.mkdir_with_parents(GLib.path_get_dirname(dest), 0o755);
         if (t.id === 'stock') {
             // An empty theme file IS stock: keeps the watch + the user's place.
-            return GLib.file_set_contents(THEME_TARGET, '');
+            return GLib.file_set_contents(dest, '');
         }
         const src = themeSource(t);
         if (src === null) return false;
-        return GLib.file_set_contents(THEME_TARGET, src);
+        return GLib.file_set_contents(dest, src);
     } catch (e) {
         logError(e, 'the-settings: could not write theme.css');
         return false;
