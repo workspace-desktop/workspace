@@ -163,6 +163,9 @@ pub struct Snapshot {
     /// How many windows were above it in the stack when it was drawn: a covered
     /// window that closes shrinks away behind what covered it.
     pub depth: usize,
+    /// The corner radius it was drawn with (physical pixels): a maximised window
+    /// is square and stays square while it shrinks away.
+    pub radius: f32,
     pub elements: Vec<Rc<WaylandSurfaceRenderElement<GlesRenderer>>>,
 }
 
@@ -692,7 +695,7 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
         let rect = c.snap.rect.to_physical_precise_round(scale);
         let mut els = Vec::with_capacity(c.snap.elements.len());
         for e in &c.snap.elements {
-            let clipped = Clipped::new(Rc::clone(e), program.clone(), scale, rect, radius, fade, true);
+            let clipped = Clipped::new(Rc::clone(e), program.clone(), scale, rect, c.snap.radius, fade, true);
             els.push(in_flight(clipped, rect, rect, k));
         }
         closing.push((c.snap.depth, els));
@@ -712,7 +715,11 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
         // Popups count: one may reach this output while its window does not.
         let mut placed_bbox = window.bbox_with_popups();
         placed_bbox.loc += actual.loc - window.geometry().loc;
-        if !output_geo.overlaps(placed_bbox) {
+        // A window gliding over from another screen is still drawn where its
+        // picture is, so the animated rect counts for the cull as well.
+        let id = crate::layout::window_state(&window).map(|s| s.id);
+        let gliding = id.filter(|_| animate).map(|id| state.polish.peek_rect(id, actual, now));
+        if !output_geo.overlaps(placed_bbox) && !gliding.is_some_and(|g| output_geo.overlaps(g)) {
             continue;
         }
         depth += 1;
@@ -730,7 +737,6 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
             continue;
         };
         let surface = toplevel.wl_surface().clone();
-        let id = crate::layout::window_state(&window).map(|s| s.id);
         // A fullscreen or maximised window fills its screen edge to edge: square,
         // and free to go on a hardware plane.
         let radius = {
@@ -771,6 +777,7 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
                             context: context.clone(),
                             rect: Rectangle::new(actual.loc - output_geo.loc, actual.size),
                             depth: depth - 1,
+                            radius,
                             elements: elements.iter().map(Rc::clone).collect(),
                         },
                     );
