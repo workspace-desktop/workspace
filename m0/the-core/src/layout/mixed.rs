@@ -100,7 +100,7 @@ impl Mixed {
     /// Centre a floating `dialog` over its parent window (or, with no parent, over the
     /// work `area`), using the dialog's current size. Transient dialogs follow their
     /// parent; free-floated windows (no parent) are left where the user put them.
-    fn center_over_parent(space: &mut Space<Window>, area: LayoutArea, dialog: &Window) {
+    pub(super) fn center_over_parent(space: &mut Space<Window>, area: LayoutArea, dialog: &Window) {
         let over = match Self::parent_window(space, dialog) {
             Some(p) => Rectangle::new(
                 space.element_location(p).unwrap_or(area.rect.loc),
@@ -124,7 +124,7 @@ impl Mixed {
     /// Whether a freshly mapped `window` should float rather than tile: it has a
     /// parent (a dialog/file-picker), or it advertises a fixed size (min == max,
     /// both set) so it can never be resized into a tile.
-    fn should_float(window: &Window) -> bool {
+    pub(super) fn should_float(window: &Window) -> bool {
         let Some(toplevel) = window.toplevel() else {
             return false;
         };
@@ -158,7 +158,7 @@ impl Mixed {
 
     /// Map `window` as floating (client owns its geometry): advertise the work area
     /// as bounds and map at its origin, exactly as [`Floating`](super::floating) does.
-    fn map_floating(space: &mut Space<Window>, area: LayoutArea, window: Window) {
+    pub(super) fn map_floating(space: &mut Space<Window>, area: LayoutArea, window: Window) {
         // A window arriving from another screen carries that screen's size, and screens
         // are not the same size. Landing a 1276px-wide window on a 1080px monitor and
         // calling it floating is not the client owning its geometry, it is us handing

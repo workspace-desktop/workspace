@@ -1800,6 +1800,46 @@ impl TheCore {
         }
     }
 
+    /// Whether a layout on the active workspace is mid-animation (a Smeary view
+    /// glide): the render loops then re-arrange and keep painting until it settles.
+    pub fn layout_anim_active(&self) -> bool {
+        self.workspaces
+            .get(self.active_workspace)
+            .is_some_and(|ws| ws.layouts.values().any(|l| l.anim_active()))
+    }
+
+    /// Keyboard focus landed on `window`: tell its screen's layout, which may bring
+    /// the window into view (Smeary scrolls its lane on screen).
+    pub fn layout_note_focus(&mut self, window: &Window) {
+        let Some(id) = crate::layout::window_state(window).map(|s| s.id) else {
+            return;
+        };
+        let idx = self.active_workspace;
+        let out = self.workspaces[idx]
+            .layouts
+            .iter()
+            .find(|(_, l)| l.tracks(id))
+            .map(|(name, _)| name.clone())
+            .unwrap_or_else(|| self.output_name_for_window(window));
+        let moved = self.with_layout_on(&out, |layout, _space, _area| layout.focus(id));
+        if moved {
+            self.arrange_all();
+            self.queue_redraw();
+        }
+    }
+
+    /// Pan the layout under `pos` by `delta` logical pixels (Smeary). Returns
+    /// whether a layout consumed it; a static layout leaves the event alone.
+    pub fn layout_scroll_at(&mut self, pos: Point<f64, Logical>, delta: f64) -> bool {
+        let out = self.output_name_at(pos);
+        let consumed = self.with_layout_on(&out, |layout, _space, _area| layout.scroll(delta));
+        if consumed {
+            self.arrange_all();
+            self.queue_redraw();
+        }
+        consumed
+    }
+
     /// Recompute the drag-to-tile preview for a cursor at `pos` (the active layout's
     /// [`drop_target`](crate::layout::Layout::drop_target)) and request a repaint.
     /// Driven by [`DragTileGrab`](crate::grabs::DragTileGrab) on each motion.
@@ -2485,6 +2525,7 @@ impl TheCore {
         // TTL-cached read keeps a Settings change (`layout.gap`) live within
         // seconds without a config-watch thread.
         crate::layout::tiled::set_gap(layout_config().gap);
+        crate::layout::smeary::set_gap(layout_config().gap);
         let idx = self.active_workspace;
         // Disjoint field borrows: `workspaces` and `space` are sibling fields, so both
         // can be borrowed mutably at once. The layout is created on demand for an
@@ -4017,6 +4058,10 @@ pub struct LayoutCfg {
     /// Only ever a workspace of its own on screens that HAVE workspaces: with
     /// `workspaces_only_on_primary` that is the primary alone.
     pub maximize: MaximizeMode,
+    /// `layout.workspaceStrip`: where the overview's workspace strip sits and so
+    /// which way workspaces slide. `None` = `auto`: follow the bar (a side bar puts
+    /// the strip beside it; otherwise on top).
+    pub workspace_strip: Option<crate::overview::StripEdge>,
 }
 
 /// What maximising a window does.
@@ -4082,6 +4127,10 @@ pub fn layout_config() -> LayoutCfg {
                 .and_then(|b| b.as_bool())
                 .unwrap_or(false),
             maximize: MaximizeMode::from_layout(l),
+            workspace_strip: l
+                .get("workspaceStrip")
+                .and_then(|s| s.as_str())
+                .and_then(crate::overview::StripEdge::from_config),
         })
     })()
     .unwrap_or(LayoutCfg {
@@ -4089,6 +4138,7 @@ pub fn layout_config() -> LayoutCfg {
         new_workspaces: crate::layout::LayoutKind::Mixed(crate::layout::tiled::TilingStrategy::Bsp),
         workspaces_only_on_primary: false,
         maximize: MaximizeMode::Auto,
+        workspace_strip: None,
     });
     *guard = Some((Instant::now(), cfg));
     cfg
