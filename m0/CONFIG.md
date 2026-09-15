@@ -346,6 +346,11 @@ desktop is the thing that is broken:
 Restoring always saves what it is about to replace first, so picking the wrong point is
 not a one-way door.
 
+Applying a pre-made workspace, a theme, or the Plan 9 look that Rio mode offers goes the
+same way: a restore point is saved first, the change is applied, and a small window asks
+whether to keep it. Revert, or 30 seconds without an answer, puts the restore point back.
+Closing that window keeps the change.
+
 ## Workspaces (`workspaces.json`)
 
 `~/.config/theshell/workspaces.json` (override: `$THESHELL_WORKSPACES`) stores the
