@@ -857,7 +857,7 @@ function build(ctx) {
     stacksR._switch.set_sensitive(desk().icons === true);
     box.append(group('Desktop', [iconsR, stacksR]));
 
-    box.append(dim('Per-monitor and per-workspace wallpapers are supported in config.json (see CONFIG.md); UI for them is planned.'));
+    box.append(dim('A wallpaper picked for one screen or one workspace with the choosers above is written to config.json (see CONFIG.md).'));
 
     // Which screen this window is on is only knowable once it is on one, so the
     // screen-shaped things are built against the largest monitor and corrected here.
