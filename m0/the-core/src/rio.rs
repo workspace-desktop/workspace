@@ -552,11 +552,7 @@ impl TheCore {
         if self.rio.phase.is_none() {
             return;
         }
-        // A button still down inside the grab: its release would arrive after the
-        // grab is gone and reach a client that never saw the press.
-        for held in std::mem::take(&mut self.rio.held) {
-            self.swallowed_buttons.insert(held);
-        }
+        // The grab's `unset` moves the buttons still held into the swallowed set.
         self.cancel_pointer_grab();
         self.rio_end();
     }
