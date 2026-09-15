@@ -396,6 +396,23 @@ config writer), and a hand-edited file is picked up at the next boot/hotplug.
   registry (the project registry is not appended behind it). The index format
   is docs/extension-registry.md.
 
+## Layout (`layout`): workspace strip
+
+```jsonc
+"layout": {
+  "workspaceStrip": "auto"   // "auto" (follow the bar), "top", "left", "right"
+}
+```
+
+Where the overview's workspace strip sits, and so which way workspaces move. `top` is
+the GNOME row of thumbnails; a workspace switch slides sideways. `left` and `right`
+stack the thumbnails into a column on that side, the neighbour peeks hang above and
+below the scene, and a switch slides up and down. `auto` (the default) follows the bar:
+a bar on a side edge, reserving space or not, puts the strip beside it, left winning
+over right; any other arrangement keeps the strip on top. The bar's own workspace
+switcher extension follows the same rule on its own: a row on a top or bottom bar, a
+column on a side bar. Super + wheel walks workspaces either way.
+
 ## Layout (`layout`) — maximise
 
 ```jsonc
