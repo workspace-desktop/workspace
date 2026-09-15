@@ -1315,6 +1315,7 @@ impl TheCore {
                 if self.overview_showing()
                     && !self.overview.app_grid
                     && self.focused_layer.is_none()
+                    && !pointer_grabbed
                 {
                     let amount = if vertical_amount != 0.0 {
                         vertical_amount
