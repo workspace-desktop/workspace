@@ -746,14 +746,16 @@ impl Layout for Smeary {
             super::place_like(space, area, old, new);
             return true;
         }
+        // A placeholder this layout does not hold (handed to another screen
+        // meanwhile) changes nothing here, the newcomer keeps its own lane.
+        if self.lane_of(o).is_none() {
+            return false;
+        }
         // Drop whatever lane the newcomer got on its own before looking the old
-        // one up: removing it can drop an empty lane and shift the indices.
-        let was_floating = self.floating.remove(&n);
+        // one up again: removing it can drop an empty lane and shift the indices.
+        self.floating.remove(&n);
         self.remove_tile(n);
         let Some((i, j)) = self.lane_of(o) else {
-            if was_floating {
-                self.floating.insert(n);
-            }
             return false;
         };
         self.lanes[i].wins[j] = n;
