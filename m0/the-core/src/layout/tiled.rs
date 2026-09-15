@@ -1092,6 +1092,8 @@ impl Tiled {
             }
             // Float-out belongs to Mixed mode; in pure tiling it snaps back.
             DropZone::Float => {}
+            // Smeary zones never reach a BSP tree.
+            DropZone::NewLane { .. } | DropZone::InLane { .. } => {}
         }
     }
 

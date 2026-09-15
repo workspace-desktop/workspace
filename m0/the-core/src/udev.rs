@@ -2105,7 +2105,12 @@ fn paint_surface(
         || state.ws_slide_anim_active()
         || state.session_anim_active()
         || state.hotplug_pulse_active()
+        || state.layout_anim_active()
     {
+        // A layout glide (Smeary) moves windows each frame: re-arrange first.
+        if state.layout_anim_active() {
+            state.arrange_all();
+        }
         state.queue_redraw();
     }
 }
