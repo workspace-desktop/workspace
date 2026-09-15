@@ -2118,6 +2118,7 @@ impl TheCore {
             crate::layout::set_covered(window, false);
         }
         self.reclaim_side_screen_stashes();
+        self.refresh_screen_kinds();
         for output in self.layout_outputs() {
             let name = output.name();
             self.with_layout_on(&name, |layout, space, area| layout.arrange(space, area));
@@ -2565,12 +2566,82 @@ impl TheCore {
         crate::layout::tiled::set_gap(layout_config().gap);
         crate::layout::smeary::set_gap(layout_config().gap);
         let idx = self.active_workspace;
+        // Which kind this SCREEN uses: the workspace's own on the main screen, the
+        // `layout.outputs` entry on the others. A layout already built in another
+        // kind is left alone here and rebuilt by `arrange_all` (see
+        // `refresh_screen_kinds`): this is called from render passes and grabs too,
+        // where tearing a layout down under the caller is not an option.
+        let want = self.kind_for_output(self.workspaces[idx].kind, output_name);
         // Disjoint field borrows: `workspaces` and `space` are sibling fields, so both
         // can be borrowed mutably at once. The layout is created on demand for an
         // output that has not been laid out on yet.
         let space = &mut self.space;
-        let layout = self.workspaces[idx].layout_mut(output_name);
+        let layout = self.workspaces[idx].layout_mut_with(output_name, want);
         f(layout.as_mut(), space, area)
+    }
+
+    /// Rebuild every screen layout of the active workspace whose kind no longer
+    /// matches `layout.outputs`, around that screen's own windows. Runs at the
+    /// start of [`Self::arrange_all`], never from a render pass or inside a grab;
+    /// a grab in flight is cancelled first, since its gutter would point into the
+    /// tree being replaced.
+    fn refresh_screen_kinds(&mut self) {
+        let idx = self.active_workspace;
+        let Some(ws_kind) = self.workspaces.get(idx).map(|w| w.kind) else {
+            return;
+        };
+        // Only screens that run a layout of their own: a mirror shows its source's
+        // pixels and must not be rebuilt around the source's windows.
+        let laid_out: Vec<String> = self.layout_outputs().iter().map(|o| o.name()).collect();
+        let stale: Vec<(String, crate::layout::LayoutKind)> = self.workspaces[idx]
+            .kinds
+            .iter()
+            .filter(|(name, _)| laid_out.iter().any(|n| n == *name))
+            .filter_map(|(name, have)| {
+                let want = self.kind_for_output(ws_kind, name);
+                (*have != want).then(|| (name.clone(), want))
+            })
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        self.cancel_pointer_grab();
+        for (name, want) in stale {
+            // Only THIS screen's windows go into the new layout: a floating layout's
+            // snapshot lists every window in the Space, and a tree built from all of
+            // them would pull the other monitors' windows onto this one. A screen
+            // whose geometry is gone keeps its old layout until it is pruned.
+            let Some(geo) = self
+                .space
+                .outputs()
+                .find(|o| o.name() == name)
+                .and_then(|o| self.space.output_geometry(o))
+            else {
+                continue;
+            };
+            let area = self.work_area_for(&name);
+            let mut snap = {
+                let space = &mut self.space;
+                let layout = self.workspaces[idx].layout_mut(&name);
+                layout.snapshot(space)
+            };
+            snap.items.retain(|(_, r, _)| {
+                geo.contains((r.loc.x + r.size.w / 2, r.loc.y + r.size.h / 2))
+            });
+            tracing::info!(output = %name, kind = want.mode_str(), "layout: screen switches mode");
+            self.workspaces[idx].install_layout(&name, want, crate::layout::build(want, snap, area));
+        }
+        // Windows moved under a pointer that did not: the next click must go to
+        // what is under it now, as after a layout swap.
+        self.refresh_pointer_focus();
+    }
+
+    /// The layout kind screen `output` uses for a workspace whose own kind is
+    /// `ws_kind`: the workspace's kind on the main screen, else `layout.outputs`.
+    pub fn kind_for_output(&self, ws_kind: crate::layout::LayoutKind, output: &str) -> crate::layout::LayoutKind {
+        let primary = self.layout_output_name();
+        let cfg = layout_config();
+        crate::layout::mode_for_output(ws_kind, output == primary, output, &cfg.output_modes)
     }
 
     /// Show/hide the app launcher (bound to `Super+Space`; see [`crate::input`]).
@@ -3816,6 +3887,33 @@ exit 0"#;
         }
     }
 
+    /// Re-arrange when `layout.gap` or `layout.outputs` change on disk, so a
+    /// Settings change lands within a couple of seconds on an idle desktop too,
+    /// not only on the next window or screen event. Polls the TTL-cached config,
+    /// which is one small JSON read every two seconds.
+    pub fn arm_layout_config_watch(&mut self) {
+        let timer = Timer::from_duration(Duration::from_secs(2));
+        if let Err(e) = self.loop_handle.insert_source(timer, |_, _, data| {
+            static SEEN: std::sync::Mutex<Option<SeenLayoutCfg>> = std::sync::Mutex::new(None);
+            let cfg = layout_config();
+            let now = (cfg.gap, cfg.output_modes.as_ref().clone());
+            let changed = {
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                let changed = seen.as_ref().is_some_and(|s| *s != now);
+                *seen = Some(now);
+                changed
+            };
+            if changed {
+                tracing::info!("layout: config changed on disk, re-arranging");
+                data.state.arrange_all();
+                data.state.queue_redraw();
+            }
+            TimeoutAction::ToDuration(Duration::from_secs(2))
+        }) {
+            tracing::warn!(error = ?e, "layout: config watch failed to arm");
+        }
+    }
+
     /// Push every mapped surface's preferred FRACTIONAL scale (windows by the
     /// output they sit on, layer surfaces by their output). Called after
     /// output (re)configuration so a scale change reaches fractional-scale
@@ -4087,7 +4185,7 @@ mod tests {
 /// `layout` config section (`config.json`): tile gap + the mode NEW workspaces
 /// start in. TTL-cached like the alert-sound lookup — the compositor must
 /// never sync-read a file per layout pass.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct LayoutCfg {
     pub gap: i32,
     pub new_workspaces: crate::layout::LayoutKind,
@@ -4100,6 +4198,10 @@ pub struct LayoutCfg {
     /// Only ever a workspace of its own on screens that HAVE workspaces: with
     /// `workspaces_only_on_primary` that is the primary alone.
     pub maximize: MaximizeMode,
+    /// `layout.outputs`: the layout mode a screen other than the main one uses,
+    /// keyed by connector name, with `secondary` standing for every other screen.
+    /// See [`crate::layout::mode_for_output`].
+    pub output_modes: std::sync::Arc<Vec<(String, crate::layout::LayoutKind)>>,
     /// `layout.workspaceStrip`: where the overview's workspace strip sits and so
     /// which way workspaces slide. `None` = `auto`: follow the bar (a side bar puts
     /// the strip beside it; otherwise on top).
@@ -4141,6 +4243,10 @@ impl MaximizeMode {
     }
 }
 
+/// What the layout config watch compares between polls: the gap and the
+/// per-screen modes, the two values a change of which re-arranges.
+type SeenLayoutCfg = (i32, Vec<(String, crate::layout::LayoutKind)>);
+
 pub fn layout_config() -> LayoutCfg {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -4149,7 +4255,7 @@ pub fn layout_config() -> LayoutCfg {
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, v)) = guard.as_ref() {
         if at.elapsed() < Duration::from_secs(2) {
-            return *v;
+            return v.clone();
         }
     }
     let cfg = (|| {
@@ -4169,6 +4275,23 @@ pub fn layout_config() -> LayoutCfg {
                 .and_then(|b| b.as_bool())
                 .unwrap_or(false),
             maximize: MaximizeMode::from_layout(l),
+            output_modes: std::sync::Arc::new(
+                l.get("outputs")
+                    .and_then(|o| o.as_object())
+                    .map(|o| {
+                        o.iter()
+                            .filter_map(|(name, v)| {
+                                let mode = v.as_str()?;
+                                let kind = crate::layout::LayoutKind::from_mode(mode);
+                                if kind.is_none() {
+                                    tracing::warn!(output = %name, mode, "layout.outputs: unknown mode, ignored");
+                                }
+                                Some((name.clone(), kind?))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            ),
             workspace_strip: l
                 .get("workspaceStrip")
                 .and_then(|s| s.as_str())
@@ -4180,9 +4303,10 @@ pub fn layout_config() -> LayoutCfg {
         new_workspaces: crate::layout::LayoutKind::Mixed(crate::layout::tiled::TilingStrategy::Bsp),
         workspaces_only_on_primary: false,
         maximize: MaximizeMode::Auto,
+        output_modes: std::sync::Arc::new(Vec::new()),
         workspace_strip: None,
     });
-    *guard = Some((Instant::now(), cfg));
+    *guard = Some((Instant::now(), cfg.clone()));
     cfg
 }
 

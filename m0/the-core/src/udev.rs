@@ -261,6 +261,7 @@ pub fn init_udev(
     data.state.perf.backend = "drm";
     data.state.shared.set_stats_json(data.state.perf.stats_json());
     data.state.arm_hud_timer();
+    data.state.arm_layout_config_watch();
     // Virtual-GPU policy is decided in TheCore::new (before the bus name is
     // acquired — clients read ReducedAnimations exactly once at startup, so
     // it must be correct before they can exist). Nothing to do here.
@@ -1528,21 +1529,28 @@ pub(crate) fn render(state: &mut TheCore) {
     state.space.refresh();
     state.popups.cleanup();
 
-    let Some(udev) = state.udev.as_ref() else {
-        return;
+    let targets: Vec<(DrmNode, crtc::Handle)> = {
+        let Some(udev) = state.udev.as_ref() else {
+            return;
+        };
+        // VT switched away (session paused): every submit is rejected with "Device
+        // is currently paused" — don't spam a failed render per redraw request for
+        // as long as the greeter/other-VT holds the seat (observed: hours of 2 Hz
+        // warn lines). ActivateSession repaints when the VT comes back.
+        if !udev.session.is_active() {
+            return;
+        }
+        udev.backends
+            .iter()
+            .flat_map(|(node, b)| b.surfaces.keys().map(move |crtc| (*node, *crtc)))
+            .collect()
     };
-    // VT switched away (session paused): every submit is rejected with "Device
-    // is currently paused" — don't spam a failed render per redraw request for
-    // as long as the greeter/other-VT holds the seat (observed: hours of 2 Hz
-    // warn lines). ActivateSession repaints when the VT comes back.
-    if !udev.session.is_active() {
-        return;
+    // A layout glide (Smeary) moves windows each frame: arrange once, before any
+    // screen is painted, so every CRTC draws the same positions and the work is not
+    // repeated per screen.
+    if state.layout_anim_active() {
+        state.arrange_all();
     }
-    let targets: Vec<(DrmNode, crtc::Handle)> = udev
-        .backends
-        .iter()
-        .flat_map(|(node, b)| b.surfaces.keys().map(move |crtc| (*node, *crtc)))
-        .collect();
     for (node, crtc) in targets {
         render_surface(state, node, crtc);
     }
@@ -2095,10 +2103,8 @@ fn paint_surface(
         || state.polish.anim_active(std::time::Instant::now())
         || state.layout_anim_active()
     {
-        // A layout glide (Smeary) moves windows each frame: re-arrange first.
-        if state.layout_anim_active() {
-            state.arrange_all();
-        }
+        // The glide's per-frame arrange happens once in `render`, before the
+        // screens are painted; here only the next frame is requested.
         state.queue_redraw();
     }
 }

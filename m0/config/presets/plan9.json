@@ -1,0 +1,88 @@
+{
+  "version": 1,
+  "name": "Plan 9",
+  "description": "Rio's way. Windows float; Super + right button opens rio's menu: New sweeps a rectangle and you pick what opens in it, then Resize, Move, Delete and Hide. One bottom bar keeps the tray and the clock.",
+  "config": {
+    "version": 1,
+    "layout": {
+      "newWorkspaces": "rio"
+    },
+    "bars": [
+      {
+        "id": "plan9-bar",
+        "name": "Bar",
+        "enabled": true,
+        "output": "primary",
+        "mode": "bar",
+        "edge": "bottom",
+        "size": 36,
+        "radius": 0,
+        "exclusive": "auto",
+        "autoMount": false,
+        "items": [
+          {
+            "type": "extension",
+            "uuid": "app-menu@theshell",
+            "slot": "start",
+            "order": 10,
+            "enabled": true,
+            "instanceId": "plan9-bar::app-menu@theshell",
+            "settings": {}
+          },
+          {
+            "type": "extension",
+            "uuid": "workspace-switcher@theshell",
+            "slot": "start",
+            "order": 20,
+            "enabled": true,
+            "instanceId": "plan9-bar::workspace-switcher@theshell",
+            "settings": {
+              "style": "pager"
+            }
+          },
+          {
+            "type": "extension",
+            "uuid": "taskbar@theshell",
+            "slot": "start",
+            "order": 30,
+            "enabled": true,
+            "instanceId": "plan9-bar::taskbar@theshell",
+            "settings": {}
+          },
+          {
+            "type": "extension",
+            "uuid": "tray@theshell",
+            "slot": "end",
+            "order": 30,
+            "enabled": true,
+            "instanceId": "plan9-bar::tray@theshell",
+            "settings": {}
+          },
+          {
+            "type": "extension",
+            "uuid": "system-control@theshell",
+            "slot": "end",
+            "order": 35,
+            "enabled": true,
+            "instanceId": "plan9-bar::system-control@theshell",
+            "settings": {}
+          },
+          {
+            "type": "extension",
+            "uuid": "clock@theshell",
+            "slot": "end",
+            "order": 40,
+            "enabled": true,
+            "instanceId": "plan9-bar::clock@theshell",
+            "settings": {}
+          }
+        ]
+      }
+    ],
+    "wallpaper": {
+      "mode": "cover",
+      "theme": "auto"
+    }
+  },
+  "theme_css": "/* Plan 9: rio and acme's palette. Pale yellow surfaces, the greygreen that marks\n   rio's current window, grey ground. Copy to ~/.config/theshell/theme.css (or\n   merge), or accept it when Rio mode offers it. */\n\n.bar-surface {\n  background: #ffffea;\n  color: #000000;\n}\n.taskbar-item:hover { background-color: rgba(85, 170, 170, 0.25); border-radius: 0; }\n.taskbar-active { border-bottom: 3px solid #55aaaa; }\n.taskbar-active-v { border-left: 3px solid #55aaaa; }\n.bar-insert-point { color: #000000; background-color: rgba(85, 170, 170, 0.2); }\n.bar-insert-point:hover { background-color: #55aaaa; color: #000000; }\n\n.theshell-menu > contents {\n  background: #eaffff;\n  color: #000000;\n  border: 2px solid #55aaaa;\n  border-radius: 0;\n}\n.theshell-menu button { background: transparent; border: none; box-shadow: none; color: #000000; border-radius: 0; }\n.theshell-menu button:hover { background: #55aaaa; color: #000000; }\n.theshell-menu button.suggested-action { background: #55aaaa; color: #000000; }\n.theshell-menu button.destructive-action { background: #ffaaaa; color: #000000; }\n\n.theshell-launcher, .theshell-grid { background: #ffffea; color: #000000; }\n.ws-card.active { border: 2px solid #55aaaa; }\n.sort-bar button.suggested-action { background: #55aaaa; color: #000000; }\n.grid-label { color: #000000; }\n\n.wp-dark, .wp-light { background: #777777; }\n"
+}

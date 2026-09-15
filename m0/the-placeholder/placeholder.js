@@ -316,6 +316,12 @@ app.connect('activate', () => {
     function launch(a) {
         if (launching) return;
         const id = proxy ? ownWindowId(proxy) : 0;
+        // Without the compositor's id for this window there is nothing to hand
+        // over, and the app would open beside a placeholder that stays.
+        if (id <= 0) {
+            setBusy(false, 'This window is not listed by the compositor yet. Pick the app again in a moment.');
+            return;
+        }
         const info = a.info
             ?? (a.exec ? Gio.AppInfo.create_from_commandline(a.exec, a.name, Gio.AppInfoCreateFlags.NONE) : null);
         const { ctx, token: minted } = info ? activationContext(win, info) : { ctx: null, token: null };

@@ -726,6 +726,16 @@ impl TheCore {
                 ) {
                     return;
                 }
+                // Inside a rio grab every press is the compositor's, whichever
+                // device it comes from: kept with its device, so that a grab Escape
+                // drops can swallow exactly the releases that are still to come.
+                if self.rio.phase.is_some() {
+                    let dev = smithay::backend::input::Device::id(&event.device());
+                    match button_state {
+                        ButtonState::Pressed => self.rio.held.push((dev, button)),
+                        ButtonState::Released => self.rio.held.retain(|(d, b)| !(*d == dev && *b == button)),
+                    }
+                }
 
                 // Swallow the left-release that matches a press we consumed as a tab /
                 // detach-button click, so the client never sees a bare mouse-up.
@@ -1048,10 +1058,12 @@ impl TheCore {
                         && !self.focused_layer_is_chrome()
                         && keyboard.modifier_state().logo
                         && button == BTN_RIGHT
-                        && self.rio_active()
+                        && self.rio_active_at(loc)
                         && !self.overview_showing()
                     {
                         self.rio_open_menu(loc);
+                        self.rio.held.clear();
+                        self.rio.held.push((smithay::backend::input::Device::id(&event.device()), button));
                         let start_data = PointerGrabStartData {
                             focus: None,
                             button,
@@ -1290,6 +1302,10 @@ impl TheCore {
                 let scroll_mult = self.scroll_multiplier_for(&dev_id);
                 let horizontal_amount = horizontal_amount * scroll_mult;
                 let vertical_amount = vertical_amount * scroll_mult;
+                // A pointer grab (a rio menu or sweep, a drag) owns the wheel: the
+                // shell's own wheel bindings below step aside and the event goes to
+                // the grab, which may use or drop it.
+                let pointer_grabbed = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
 
                 // GNOME: while the overview picker owns the screen, the wheel
                 // walks workspaces instead of scrolling any client. One step per
@@ -1299,6 +1315,7 @@ impl TheCore {
                 if self.overview_showing()
                     && !self.overview.app_grid
                     && self.focused_layer.is_none()
+                    && !pointer_grabbed
                 {
                     let amount = if vertical_amount != 0.0 {
                         vertical_amount
@@ -1349,6 +1366,7 @@ impl TheCore {
                     let over_desktop = self.space.element_under(pointer_loc).is_none()
                         && self.chrome_surface_under(pointer_loc).is_none();
                     if !self.overview_showing()
+                        && !pointer_grabbed
                         && self.focused_layer.is_none()
                         && ((logo && shift) || (!logo && !shift && !ctrl && !alt && over_desktop))
                     {
@@ -1377,7 +1395,7 @@ impl TheCore {
                     .unwrap_or(false);
                 // Desktop only: with the APP_GRID stage or a keyboard-interactive
                 // layer focused, the axis event belongs to that client (bot review).
-                if logo_held && !self.overview_showing() && self.focused_layer.is_none() {
+                if logo_held && !pointer_grabbed && !self.overview_showing() && self.focused_layer.is_none() {
                     let amount = if vertical_amount != 0.0 {
                         vertical_amount
                     } else {

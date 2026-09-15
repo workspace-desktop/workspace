@@ -142,6 +142,10 @@ pub struct PendingSweep {
 
 pub struct RioState {
     pub phase: Option<RioPhase>,
+    /// The buttons held inside the grab, each with the device it came from. The
+    /// grab took those presses with a cleared focus, so no client saw them; when
+    /// Escape drops the grab, their releases must not reach one.
+    pub held: Vec<(String, u32)>,
     /// Swept rectangles whose placeholders have not mapped yet, oldest first: each
     /// placeholder maps in the order it was spawned and takes the oldest one.
     pub pending_sweeps: VecDeque<PendingSweep>,
@@ -157,6 +161,7 @@ impl Default for RioState {
     fn default() -> Self {
         Self {
             phase: None,
+            held: Vec::new(),
             pending_sweeps: VecDeque::new(),
             labels: HashMap::new(),
             bg: SolidColorBuffer::new((0, 0), MENU_BG),
@@ -210,11 +215,15 @@ fn short_label(s: &str) -> String {
 }
 
 impl TheCore {
-    /// Whether the active workspace is in Rio mode.
-    pub fn rio_active(&self) -> bool {
-        self.workspaces
-            .get(self.active_workspace)
-            .is_some_and(|w| w.kind == LayoutKind::Rio)
+    /// Whether the screen under `pos` runs Rio mode on the active workspace: the
+    /// workspace's own kind on the main screen, the `layout.outputs` entry on
+    /// another (a side screen may run Rio while the main one tiles, or the reverse).
+    pub fn rio_active_at(&self, pos: Point<f64, Logical>) -> bool {
+        let Some(ws) = self.workspaces.get(self.active_workspace) else {
+            return false;
+        };
+        let out = self.output_name_at(pos);
+        self.kind_for_output(ws.kind, &out) == LayoutKind::Rio
     }
 
     pub fn rio_interaction_active(&self) -> bool {
@@ -532,6 +541,7 @@ impl TheCore {
     /// The grab ended (done or cancelled): clear everything the menu showed.
     pub fn rio_end(&mut self) {
         self.rio.phase = None;
+        self.rio.held.clear();
         self.rio.labels.clear();
         self.cursor_status = CursorImageStatus::default_named();
         self.queue_redraw();
@@ -542,6 +552,7 @@ impl TheCore {
         if self.rio.phase.is_none() {
             return;
         }
+        // The grab's `unset` moves the buttons still held into the swallowed set.
         self.cancel_pointer_grab();
         self.rio_end();
     }

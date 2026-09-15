@@ -61,7 +61,10 @@ impl PointerGrab<TheCore> for RioGrab {
     ) {
         handle.button(data, event);
         let pressed = event.state == ButtonState::Pressed;
-        let any_down = !handle.current_pressed().is_empty();
+        // `rio.held` keeps (device, button) pairs, kept up to date by the input
+        // handler before this runs; the handle's own list holds bare codes, so
+        // two devices holding the same button would count as one there.
+        let any_down = !data.rio.held.is_empty();
         let pos = handle.current_location();
         data.rio_button(pressed, any_down, pos);
         if !data.rio_interaction_active() {
@@ -159,6 +162,13 @@ impl PointerGrab<TheCore> for RioGrab {
     }
 
     fn unset(&mut self, data: &mut TheCore) {
+        // Whatever the grab still holds was pressed with a cleared focus: no
+        // client saw the press, so none may see the release. This covers Escape
+        // and every other way a grab is cancelled (a workspace switch, a layout
+        // change, an output going away); a normal end has already released it.
+        for held in std::mem::take(&mut data.rio.held) {
+            data.swallowed_buttons.insert(held);
+        }
         data.rio_end();
     }
 }

@@ -7,7 +7,9 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import { page, group, comboRow, row, dim, plannedRow, spinRow, switchRow, readConfig, writeConfigPatch } from '../lib/widgets.js';
+import { page, group, comboRow, row, dim, plannedRow, spinRow, switchRow, readConfig, mutateConfig } from '../lib/widgets.js';
+import { trialApply } from '../lib/trial.js';
+import { THEMES, applyTheme, currentThemeId } from './appearance.js';
 
 const LAYOUTS = ['mixed', 'tiled', 'rows', 'monocle', 'spiral', 'dwindle', 'smeary', 'smeary-vertical', 'rio', 'floating'];
 const LAYOUT_LABELS = [
@@ -22,6 +24,36 @@ const LAYOUT_LABELS = [
     'Rio (Plan 9: sweep windows into place)',
     'Floating',
 ];
+
+// Rio mode was just chosen: offer the Plan 9 look with it. The theme goes on
+// through the trial countdown, so a look that does not suit reverts on its own.
+let plan9Declined = false; // asked once per Settings run; a "Not now" is remembered
+function offerPlan9Look(ctx) {
+    const plan9 = THEMES.find((t) => t.id === 'plan9');
+    if (!plan9 || plan9Declined || currentThemeId() === 'plan9') return;
+    const dialog = new Gtk.AlertDialog({
+        message: 'Switch to the Plan 9 look too?',
+        detail: 'Rio mode works with any theme. The Plan 9 theme gives bars and menus rio\'s pale yellow and greygreen. It can be kept or reverted within 30 seconds, and Appearance has it later too.',
+        buttons: ['Not now', 'Switch'],
+        cancel_button: 0,
+        default_button: 1,
+    });
+    dialog.choose(ctx.getWindow(), null, (d, res) => {
+        try {
+            if (d.choose_finish(res) !== 1) {
+                plan9Declined = true;
+                return;
+            }
+            const err = trialApply(ctx, {
+                reason: 'pre-plan9',
+                what: 'The Plan 9 look',
+                apply: () => (applyTheme(plan9) ? null : 'Writing the theme failed. Check permissions and disk space.'),
+                files: ['theme.css'],
+            });
+            if (err) ctx.oops(err);
+        } catch (e) { /* dismissed */ }
+    });
+}
 
 function build(ctx) {
     const { widget, box } = page('Multitasking',
@@ -64,40 +96,72 @@ function build(ctx) {
     // --- config `layout` (tiling defaults, strip edge) ------------------------------------
     const cfg0 = readConfig();
     const layoutCfg = (cfg0 !== 'corrupt' && cfg0.layout && typeof cfg0.layout === 'object') ? cfg0.layout : {};
-    const patchLayout = (patch) => {
-        const cur = readConfig();
-        const base = (cur !== 'corrupt' && cur.layout && typeof cur.layout === 'object') ? cur.layout : {};
-        writeConfigPatch({ layout: { ...base, ...patch } });
+    // Merged inside mutateConfig's race guard: `layout` is written as a whole
+    // object, so a read taken before the guard could drop a key another Settings
+    // window saved a moment earlier.
+    const layoutOf = (cfg) => (cfg.layout && typeof cfg.layout === 'object' && !Array.isArray(cfg.layout) ? cfg.layout : {});
+    const patchLayout = (patch) => mutateConfig((cfg) => {
+        cfg.layout = { ...layoutOf(cfg), ...patch };
+    });
+    // mutateConfig writes nothing when config.json is unreadable, was changed by
+    // another program between the read and the write, or cannot be written. The
+    // control would then keep showing a value the file does not hold, so a failed
+    // write puts the control back to the saved value and reports once. `reverting`
+    // keeps that restore from running the control's own callback.
+    let reverting = false;
+    const layoutNow = () => {
+        const c = readConfig();
+        return c !== 'corrupt' ? layoutOf(c) : {};
+    };
+    const saved = (ok, restore) => {
+        if (ok) return true;
+        reverting = true;
+        try {
+            restore();
+        } catch (e) {
+            logError(e, 'the-settings: could not put a control back');
+        } finally {
+            reverting = false;
+        }
+        ctx.oops('That change was not saved: config.json is unreadable, was changed by another program, or could not be written.');
+        return false;
     };
     // Where the overview's workspace strip sits, and so which way workspaces
     // slide. `auto` follows the bar: a side bar gets a column beside it.
     const STRIPS = ['auto', 'top', 'left', 'right'];
+    const stripIndex = (l) => Math.max(0, STRIPS.indexOf(typeof l.workspaceStrip === 'string' ? l.workspaceStrip : 'auto'));
     const stripRow = comboRow(
         'Workspace strip',
         'A column beside a side bar switches workspaces up and down; a row on top switches sideways',
         ['Follow the bar', 'Top', 'Left', 'Right'],
-        Math.max(0, STRIPS.indexOf(typeof layoutCfg.workspaceStrip === 'string' ? layoutCfg.workspaceStrip : 'auto')),
-        (i) => patchLayout({ workspaceStrip: STRIPS[i] }),
+        stripIndex(layoutCfg),
+        (i, dd) => {
+            if (reverting) return;
+            saved(patchLayout({ workspaceStrip: STRIPS[i] }), () => dd.set_selected(stripIndex(layoutNow())));
+        },
     );
     box.append(group('Workspace behaviour', [
         row('Workspaces', 'Dynamic grows as you use them, with one always empty at the end', policyControls),
         stripRow,
     ]));
 
-    const curMode = typeof layoutCfg.newWorkspaces === 'string' ? layoutCfg.newWorkspaces : 'mixed';
     // While tiling is OFF (newWorkspaces=floating) the combo must show the
     // REMEMBERED tiling mode, not clamp into Dwindle (Sol review).
-    const shownMode = curMode === 'floating'
-        ? (typeof layoutCfg.tilingMode === 'string' ? layoutCfg.tilingMode : 'mixed')
-        : curMode;
-    const modeIdx = Math.max(0, LAYOUTS.indexOf(shownMode));
+    const shownModeIndex = (l) => {
+        const cur = typeof l.newWorkspaces === 'string' ? l.newWorkspaces : 'mixed';
+        const shown = cur === 'floating' ? (typeof l.tilingMode === 'string' ? l.tilingMode : 'mixed') : cur;
+        return Math.min(Math.max(0, LAYOUTS.indexOf(shown)), LAYOUTS.length - 2);
+    };
     let tilingSwitchSync = null;
     const modeRow = comboRow('Tiling mode', 'How windows arrange when tiling is on',
         LAYOUT_LABELS.slice(0, LAYOUTS.length - 1), // all tiling modes (floating excluded)
-        Math.min(modeIdx, LAYOUTS.length - 2),
-        (idx) => {
+        shownModeIndex(layoutCfg),
+        (idx, dd) => {
+            if (reverting) return;
             // Only meaningful while "new workspaces tile" is ON; remembered either way.
-            patchLayout({ newWorkspaces: tilingDefaultOn() ? LAYOUTS[idx] : 'floating', tilingMode: LAYOUTS[idx] });
+            const ok = patchLayout({ newWorkspaces: tilingDefaultOn() ? LAYOUTS[idx] : 'floating', tilingMode: LAYOUTS[idx] });
+            if (!saved(ok, () => dd.set_selected(shownModeIndex(layoutNow())))) return;
+            if (LAYOUTS[idx] === 'rio' && tilingDefaultOn()) offerPlan9Look(ctx);
         });
     // The stored preference for WHICH tiling mode, independent of the on/off switch.
     const storedTilingMode = () => {
@@ -115,15 +179,132 @@ function build(ctx) {
     tileSwitch.set_valign(Gtk.Align.CENTER);
     tileSwitch.set_active(tilingDefaultOn());
     tileSwitch.connect('notify::active', () => {
-        patchLayout({ newWorkspaces: tileSwitch.get_active() ? storedTilingMode() : 'floating' });
+        if (reverting) return;
+        saved(
+            patchLayout({ newWorkspaces: tileSwitch.get_active() ? storedTilingMode() : 'floating' }),
+            () => tileSwitch.set_active(tilingDefaultOn()),
+        );
     });
     tilingSwitchSync = tileSwitch;
     box.append(group('Tiling', [
         row('New workspaces start tiled', 'Off: new workspaces are floating; per-workspace toggles below and in Quick Settings', tileSwitch),
         modeRow,
         spinRow('Window gaps', 'Pixels between tiled windows', Number.isInteger(layoutCfg.gap) ? layoutCfg.gap : 4,
-            (v) => patchLayout({ gap: v }), { min: 0, max: 64, step: 1 }),
+            (v, spin) => {
+                if (reverting) return;
+                saved(patchLayout({ gap: v }), () => {
+                    const g = layoutNow().gap;
+                    spin.set_value(Number.isInteger(g) ? g : 4);
+                });
+            }, { min: 0, max: 64, step: 1 }),
     ]));
+
+    // Which layout the OTHER screens run: one setting for all of them (`secondary`),
+    // and, behind "Choose per screen", one per connector. The main screen always
+    // runs the workspace's own mode. Stored in `layout.outputs`.
+    const outputModes = () => {
+        const c = readConfig();
+        const l = (c !== 'corrupt' && c.layout) || {};
+        return l.outputs && typeof l.outputs === 'object' && !Array.isArray(l.outputs) ? { ...l.outputs } : {};
+    };
+    const patchOutputs = (patch) => mutateConfig((cfg) => {
+        const base = layoutOf(cfg);
+        const next = base.outputs && typeof base.outputs === 'object' && !Array.isArray(base.outputs) ? { ...base.outputs } : {};
+        for (const [k, v] of Object.entries(patch)) {
+            if (v === undefined) delete next[k];
+            else next[k] = v;
+        }
+        cfg.layout = { ...base, outputs: next };
+    });
+    const modeIndex = (mode) => (typeof mode === 'string' && LAYOUTS.includes(mode) ? LAYOUTS.indexOf(mode) + 1 : 0);
+    const otherScreensRow = comboRow(
+        'Other screens',
+        'The layout every screen beside the main one runs, on every workspace',
+        ['Same as the main screen', ...LAYOUT_LABELS],
+        modeIndex(outputModes().secondary),
+        (i, dd) => {
+            if (reverting) return;
+            saved(
+                patchOutputs({ secondary: i === 0 ? undefined : LAYOUTS[i - 1] }),
+                () => dd.set_selected(modeIndex(outputModes().secondary)),
+            );
+        },
+    );
+    // Per-screen overrides: the connected screens come from Outputs1.GetState.
+    const perScreen = new Gtk.Expander({ label: 'Choose per screen' });
+    perScreen.add_css_class('settings-row');
+    const perScreenBox = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 4, margin_top: 6 });
+    perScreenBox.append(dim('Reading the screen list…'));
+    perScreen.set_child(perScreenBox);
+    let perScreenGone = false;
+    ctx.onTeardown?.(() => { perScreenGone = true; });
+    const fillPerScreen = (outputs, failed = false) => {
+        if (perScreenGone) return;
+        let child = perScreenBox.get_first_child();
+        while (child) {
+            const next = child.get_next_sibling();
+            perScreenBox.remove(child);
+            child = next;
+        }
+        // Mirrors only show their source's pixels and run no layout of their own.
+        const others = outputs.filter((o) => o && typeof o.name === 'string' && !o.primary && o.enabled !== false && !o.mirror_of);
+        if (failed) {
+            perScreenBox.append(dim('Could not read the screen list from the compositor.'));
+            return;
+        }
+        if (!others.length) {
+            perScreenBox.append(dim('Only the main screen is connected.'));
+            return;
+        }
+        for (const o of others) {
+            const name = o.name;
+            perScreenBox.append(comboRow(
+                name,
+                'Overrides "Other screens" for this screen',
+                ['Follow "Other screens"', ...LAYOUT_LABELS],
+                modeIndex(outputModes()[name]),
+                (i, dd) => {
+                    if (reverting) return;
+                    saved(
+                        patchOutputs({ [name]: i === 0 ? undefined : LAYOUTS[i - 1] }),
+                        () => dd.set_selected(modeIndex(outputModes()[name])),
+                    );
+                },
+            ));
+        }
+    };
+    // A plain async proxy, like the Workspaces1 one below. The generated wrapper
+    // (makeProxyWrapper) finishes its init through a promise, and in the VM that
+    // promise only settled on the next unrelated JS callback, which left the
+    // rows on "Reading the screen list" for good.
+    Gio.DBusProxy.new_for_bus(
+        Gio.BusType.SESSION, Gio.DBusProxyFlags.NONE, null,
+        'org.theshell.Core', '/org/theshell/Outputs', 'org.theshell.Outputs1', null,
+        (_src, res) => {
+            let p;
+            try {
+                p = Gio.DBusProxy.new_for_bus_finish(res);
+            } catch (e) {
+                fillPerScreen([], true);
+                return;
+            }
+            const readScreens = () => p.call('GetState', null, Gio.DBusCallFlags.NONE, -1, null, (pr, r) => {
+                try {
+                    const [json] = pr.call_finish(r).deep_unpack();
+                    const st = JSON.parse(json);
+                    fillPerScreen(Array.isArray(st?.outputs) ? st.outputs : []);
+                } catch (e) {
+                    fillPerScreen([], true);
+                }
+            });
+            // A hotplug while the page is open refreshes the rows.
+            const sig = p.connect('g-signal', (_p, _sender, name) => {
+                if (name === 'Changed') readScreens();
+            });
+            ctx.onTeardown?.(() => { try { p.disconnect(sig); } catch (e) { /* gone */ } });
+            readScreens();
+        },
+    );
 
     // Multi-monitor: confine workspace switching to the main screen, so a reference
     // monitor keeps what is on it while you flip through workspaces on the primary.
@@ -133,16 +314,25 @@ function build(ctx) {
             'Only use multiple workspaces on the main monitor',
             'Other screens keep their windows on every workspace',
             layoutCfg.workspacesOnlyOnPrimary === true,
-            (on) => patchLayout({ workspacesOnlyOnPrimary: on }),
+            (on, sw) => {
+                if (reverting) return;
+                saved(
+                    patchLayout({ workspacesOnlyOnPrimary: on }),
+                    () => sw.set_active(layoutNow().workspacesOnlyOnPrimary === true),
+                );
+            },
         ),
+        otherScreensRow,
+        perScreen,
         (() => {
             // `layout.maximize`: the older boolean `maximizeToNewWorkspace` is read as
             // the mode it meant, and rewritten as the new key on the first change.
             const MODES = ['auto', 'inPlace', 'ownWorkspace'];
-            const current = MODES.includes(layoutCfg.maximize)
-                ? layoutCfg.maximize
-                : layoutCfg.maximizeToNewWorkspace === true ? 'ownWorkspace'
-                    : layoutCfg.maximizeToNewWorkspace === false ? 'inPlace' : 'auto';
+            const maximiseMode = (l) => (MODES.includes(l.maximize)
+                ? l.maximize
+                : l.maximizeToNewWorkspace === true ? 'ownWorkspace'
+                    : l.maximizeToNewWorkspace === false ? 'inPlace' : 'auto');
+            const current = maximiseMode(layoutCfg);
             return comboRow(
                 'Maximise',
                 'A workspace of its own is created on the fly and closed again when the window is restored — only on screens that have workspaces',
@@ -152,7 +342,13 @@ function build(ctx) {
                     'A workspace of its own',
                 ],
                 MODES.indexOf(current),
-                (i) => patchLayout({ maximize: MODES[i], maximizeToNewWorkspace: undefined }),
+                (i, dd) => {
+                    if (reverting) return;
+                    saved(
+                        patchLayout({ maximize: MODES[i], maximizeToNewWorkspace: undefined }),
+                        () => dd.set_selected(MODES.indexOf(maximiseMode(layoutNow()))),
+                    );
+                },
             );
         })(),
     ]));
@@ -182,7 +378,12 @@ function build(ctx) {
                 if (idx === 0 || !proxy) return;
                 proxy.call('SetLayout', new GLib.Variant('(us)', [ws, LAYOUTS[idx - 1]]),
                     Gio.DBusCallFlags.NONE, -1, null, (p, res) => {
-                        try { p.call_finish(res); } catch (e) {
+                        try {
+                            p.call_finish(res);
+                            // Only for the pick still shown: a later pick may have
+                            // moved the workspace on before this reply came back.
+                            if (LAYOUTS[idx - 1] === 'rio' && dd.get_selected() === idx) offerPlan9Look(ctx);
+                        } catch (e) {
                             status.set_label(`Could not set layout: ${e.message}`);
                         }
                     });

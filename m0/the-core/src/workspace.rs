@@ -207,6 +207,7 @@ impl TheCore {
                 .cloned()
                 .collect();
             for name in moving {
+                let moved_kind = self.workspaces[self.active_workspace].kinds.remove(&name);
                 if let Some(layout) = self.workspaces[self.active_workspace].layouts.remove(&name) {
                     // The ACTIVE side layout is the authoritative one: it tracks the
                     // windows currently mapped on that screen, which a switch never
@@ -223,7 +224,9 @@ impl TheCore {
                             "workspaces-only-on-primary: replacing the target's stale side layout"
                         );
                     }
-                    self.workspaces[target].layouts.insert(name, layout);
+                    // A layout without a recorded kind was built in the workspace's own.
+                    let kind = moved_kind.unwrap_or(self.workspaces[self.active_workspace].kind);
+                    self.workspaces[target].install_layout(&name, kind, layout);
                 }
             }
         }
@@ -422,14 +425,23 @@ impl TheCore {
             // partition_by_output has already handed to a screen that still exists. Two
             // layouts claiming the same window is how one of them silently stops
             // arranging it.
-            self.workspaces[idx].layouts.clear();
+            self.workspaces[idx].clear_layouts();
             for name in outputs {
                 let items = per_output.remove(&name).unwrap_or_default();
                 let out_area = self.work_area_for(&name);
-                self.workspaces[idx]
-                    .layouts
-                    .insert(name, layout::build(kind, LayoutSnapshot { items }, out_area));
+                let screen_kind = self.kind_for_output(kind, &name);
+                self.workspaces[idx].install_layout(
+                    &name,
+                    screen_kind,
+                    layout::build(screen_kind, LayoutSnapshot { items }, out_area),
+                );
             }
+            // The kind goes in before the arrange: `arrange_all` runs the per-screen
+            // refresh, which compares each screen's layout with the kind the
+            // workspace asks for. With the old kind still in place it rebuilt the
+            // main screen straight back, and the config watch redid the switch
+            // later from a snapshot in which every window floated.
+            self.workspaces[idx].kind = kind;
             self.arrange_all();
             self.queue_redraw();
             // Tiles moved under a possibly-stationary cursor — refresh focus.
@@ -462,13 +474,16 @@ impl TheCore {
             }
             let outputs: Vec<String> =
                 self.layout_outputs().iter().map(|o| o.name()).collect();
-            self.workspaces[idx].layouts.clear();
+            self.workspaces[idx].clear_layouts();
             for name in outputs {
                 let items = per_output.remove(&name).unwrap_or_default();
                 let out_area = self.work_area_for(&name);
-                self.workspaces[idx]
-                    .layouts
-                    .insert(name, layout::build(kind, LayoutSnapshot { items }, out_area));
+                let screen_kind = self.kind_for_output(kind, &name);
+                self.workspaces[idx].install_layout(
+                    &name,
+                    screen_kind,
+                    layout::build(screen_kind, LayoutSnapshot { items }, out_area),
+                );
             }
             // No arrange now: activate_workspace arranges the target on entry.
         }
