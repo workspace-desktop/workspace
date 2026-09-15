@@ -1267,14 +1267,14 @@ impl TheCore {
                 // Super+wheel alone keeps walking workspaces below. A static layout
                 // consumes nothing, so the event carries on to the client.
                 {
-                    let (logo, shift) = self
+                    let (logo, shift, ctrl, alt) = self
                         .seat
                         .get_keyboard()
                         .map(|k| {
                             let m = k.modifier_state();
-                            (m.logo, m.shift)
+                            (m.logo, m.shift, m.ctrl, m.alt)
                         })
-                        .unwrap_or((false, false));
+                        .unwrap_or((false, false, false, false));
                     let pointer_loc = self
                         .seat
                         .get_pointer()
@@ -1286,7 +1286,7 @@ impl TheCore {
                         && self.chrome_surface_under(pointer_loc).is_none();
                     if !self.overview_showing()
                         && self.focused_layer.is_none()
-                        && ((logo && shift) || (!logo && over_desktop))
+                        && ((logo && shift) || (!logo && !shift && !ctrl && !alt && over_desktop))
                     {
                         let amount = if vertical_amount != 0.0 {
                             vertical_amount
