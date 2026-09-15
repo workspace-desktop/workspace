@@ -19,7 +19,7 @@ not implemented.
 
 Properties and normal read methods are available to session-bus peers. Mutating
 methods marked **authorized** check the caller through `src/authz.rs`: a recognized
-GJS interpreter must execute an allowlisted bar, grid, or settings module. Runtime
+GJS interpreter must execute an allowlisted bar, grid, settings, or placeholder module. Runtime
 roots and explicit launcher-provided development exceptions affect this allowlist.
 A normal `busctl` process cannot call these methods in a production session.
 
