@@ -944,6 +944,9 @@ impl XdgShellHandler for TheCore {
 
 delegate_xdg_shell!(TheCore);
 
+/// Activation tokens older than this claim nothing and are swept away.
+const TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl smithay::wayland::xdg_activation::XdgActivationHandler for TheCore {
     fn activation_state(&mut self) -> &mut smithay::wayland::xdg_activation::XdgActivationState {
         &mut self.xdg_activation_state
@@ -958,7 +961,6 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for TheCore {
         _data: smithay::wayland::xdg_activation::XdgActivationTokenData,
     ) -> bool {
         const TOKEN_MAX: usize = 64;
-        const TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(60);
         self.xdg_activation_state.retain_tokens(|_, data| data.timestamp.elapsed() < TOKEN_TTL);
         self.xdg_activation_state.tokens().count() < TOKEN_MAX
     }
@@ -970,12 +972,17 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for TheCore {
     fn request_activation(
         &mut self,
         token: smithay::wayland::xdg_activation::XdgActivationToken,
-        _token_data: smithay::wayland::xdg_activation::XdgActivationTokenData,
+        token_data: smithay::wayland::xdg_activation::XdgActivationTokenData,
         surface: WlSurface,
     ) {
-        let claimed = self.placeholder_claimed(token.as_str(), surface.clone());
+        // One shot: the token goes whatever happens next. Stale tokens are only
+        // swept when a new one is minted, so the age is checked here as well; a
+        // token older than the sweep's limit claims nothing.
         self.xdg_activation_state.remove_token(&token);
-        if !claimed {
+        if token_data.timestamp.elapsed() >= TOKEN_TTL {
+            return;
+        }
+        if !self.placeholder_claimed(token.as_str(), surface.clone()) {
             return;
         }
         // Already mapped (the token arrived after the first buffer): replace now,
