@@ -10,7 +10,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 import {
-    page, group, row, comboRow, switchRow, dim, readFile, readConfig, writeConfigPatch, ROOT,
+    page, group, row, comboRow, switchRow, spinRow, dim, readFile, readConfig, writeConfigPatch, mutateConfig, ROOT,
 } from '../lib/widgets.js';
 import { trialApply } from '../lib/trial.js';
 import { resolveLink } from '../lib/snapshots.js';
@@ -856,6 +856,39 @@ function build(ctx) {
         });
     stacksR._switch.set_sensitive(desk().icons === true);
     box.append(group('Desktop', [iconsR, stacksR]));
+
+    // Windows (config `windows`): corner rounding and the open, close and move
+    // animations the compositor draws. Merged inside the config write's race
+    // guard, since `windows` is written as one object.
+    const windowsCfg = () => {
+        const c = readConfig();
+        const w = c !== 'corrupt' && c.windows && typeof c.windows === 'object' && !Array.isArray(c.windows) ? c.windows : {};
+        return {
+            radius: Number.isInteger(w.radius) ? Math.max(0, Math.min(64, w.radius)) : 12,
+            animations: w.animations !== false,
+        };
+    };
+    const patchWindows = (patch) => mutateConfig((cfg) => {
+        const base = cfg.windows && typeof cfg.windows === 'object' && !Array.isArray(cfg.windows) ? cfg.windows : {};
+        cfg.windows = { ...base, ...patch };
+    });
+    let revertingRadius = false;
+    const radiusR = spinRow('Rounded corners', 'Corner radius of app windows in pixels; 0 keeps them square',
+        windowsCfg().radius, (v, spin) => {
+            if (revertingRadius) return;
+            if (patchWindows({ radius: v })) return;
+            // The write did not land: the control shows what is saved, not the wish.
+            revertingRadius = true;
+            spin.set_value(windowsCfg().radius);
+            revertingRadius = false;
+            ctx.oops('Saving failed. The config may be corrupt, changed under you, or unwritable.');
+        }, { min: 0, max: 64, step: 1 });
+    const animR = switchRow('Animate windows', 'Windows grow in, shrink away, and glide when the layout moves them',
+        windowsCfg().animations, (on, sw) => {
+            if (reverting) return;
+            if (!patchWindows({ animations: on })) revert(sw, windowsCfg().animations);
+        });
+    box.append(group('Windows', [radiusR, animR]));
 
     box.append(dim('A wallpaper picked for one screen or one workspace with the choosers above is written to config.json (see CONFIG.md).'));
 

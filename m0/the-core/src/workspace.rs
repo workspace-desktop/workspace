@@ -940,6 +940,20 @@ impl TheCore {
     /// Remove a destroyed toplevel's window from the active space and from every
     /// inactive-workspace stash, matched by its surface.
     pub fn remove_window(&mut self, surface: &WlSurface) {
+        // The window's last picture shrinks away, when it was on screen: a window
+        // closed on another workspace has no picture worth showing here.
+        let mapped = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+            .cloned();
+        if let Some(id) = mapped.as_ref().and_then(|w| crate::layout::window_state(w).map(|s| s.id)) {
+            let animate = self.window_animations();
+            self.polish.note_closed(id, animate);
+            if animate {
+                self.queue_redraw();
+            }
+        }
         // Cancel the in-flight pointer grab ONLY when it holds THIS window: grab
         // teardown re-maps its window into the authoritative Space
         // (DragTileGrab::unset), which would resurrect a dead window into

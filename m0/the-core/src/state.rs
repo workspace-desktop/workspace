@@ -235,6 +235,8 @@ pub struct TheCore {
     /// that starves input. Stage changes jump, fades run very short. Override
     /// with THESHELL_REDUCED_ANIMATIONS=1/0.
     pub reduced_animations: bool,
+    /// Rounded corners and the open, close and move animations (see `scene`).
+    pub polish: crate::scene::Polish,
     /// True when the primary GPU is a virtual one (vmwgfx & friends). Beyond
     /// reduced animations, this disables DRM plane offloads: virtual cursor/
     /// overlay planes are notoriously broken (the classic "black squares
@@ -833,6 +835,7 @@ impl TheCore {
                 Ok(v) => v == "1",
                 Err(_) => virtual_gpu_detected,
             },
+            polish: crate::scene::Polish::default(),
             virtual_gpu: virtual_gpu_detected,
             vmwgfx: vmwgfx_detected,
             hot_corner_inside: false,
@@ -2175,6 +2178,30 @@ impl TheCore {
         // where their preferred fractional scale has to follow, now that the
         // per-commit snapshot refresh no longer walks every surface each frame.
         self.update_preferred_scales();
+        self.note_windows_placed();
+    }
+
+    /// Where the layouts have every window now: a window whose rectangle moved
+    /// since the last pass glides there over the next frames instead of
+    /// snapping. Called after every arrangement, and after a new window's map,
+    /// which reflows its neighbours without a full pass.
+    pub fn note_windows_placed(&mut self) {
+        let placed: Vec<(crate::layout::WinId, smithay::utils::Rectangle<i32, smithay::utils::Logical>)> = self
+            .space
+            .elements()
+            .filter_map(|w| Some((crate::layout::window_state(w)?.id, self.space.element_geometry(w)?)))
+            .collect();
+        self.polish.note_arranged(&placed);
+        if self.window_animations() {
+            // The next frame notices the moves and starts the glides.
+            self.queue_redraw();
+        }
+    }
+
+    /// Whether windows animate: the `windows.animations` setting, unless the
+    /// session runs with reduced animations.
+    pub fn window_animations(&self) -> bool {
+        crate::scene::windows_config().animations && !self.reduced_animations
     }
 
     /// The work area of the output named `output_name`, falling back to the layout

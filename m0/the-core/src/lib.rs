@@ -34,6 +34,7 @@ pub mod overlay;
 pub mod overview;
 pub mod perf;
 pub mod rio;
+pub mod scene;
 pub mod screencopy;
 pub mod screenshot;
 pub mod shellcfg;

@@ -14,13 +14,19 @@ use smithay::{
         renderer::{damage::OutputDamageTracker, gles::GlesRenderer},
         winit::{self, WinitEvent},
     },
-    desktop::space::render_output,
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::calloop::EventLoop,
     utils::{Transform, SERIAL_COUNTER},
 };
 
 use crate::{CalloopData, TheCore};
+
+smithay::backend::renderer::element::render_elements! {
+    /// The winit frame: the shell chrome over the 1:1 scene.
+    WinitSceneElements<=GlesRenderer>;
+    Chrome=crate::overlay::OverlayElement<GlesRenderer>,
+    Scene=crate::scene::SceneElement,
+}
 
 pub fn init_winit(
     event_loop: &mut EventLoop<'static, CalloopData>,
@@ -305,18 +311,23 @@ pub fn init_winit(
                             }
                         } else {
                         // The 1:1 scene + the shell chrome on top (shared with the
-                        // udev render path — see crate::overlay::chrome_elements).
+                        // udev render path — see crate::overlay::chrome_elements and
+                        // crate::scene::scene_elements).
                         let oscale = output.current_scale().fractional_scale();
-                        let overlays = crate::overlay::chrome_elements(state, renderer, oscale);
-                        match render_output::<_, crate::overlay::OverlayElement<GlesRenderer>, _, _>(
-                            &output,
+                        let mut elements: Vec<WinitSceneElements> = crate::overlay::chrome_elements(state, renderer, oscale)
+                            .into_iter()
+                            .map(WinitSceneElements::Chrome)
+                            .collect();
+                        elements.extend(
+                            crate::scene::scene_elements(state, renderer, &output, true)
+                                .into_iter()
+                                .map(WinitSceneElements::Scene),
+                        );
+                        match damage_tracker.render_output(
                             renderer,
                             &mut framebuffer,
-                            1.0,
                             age,
-                            [&state.space],
-                            &overlays,
-                            &mut damage_tracker,
+                            &elements,
                             [0.1, 0.1, 0.1, 1.0],
                         ) {
                             Ok(r) => Some(r),
@@ -413,6 +424,7 @@ pub fn init_winit(
                         || state.ws_slide_anim_active()
                         || state.session_anim_active()
                         || state.hotplug_pulse_active()
+                        || state.polish.anim_active(std::time::Instant::now())
                         || state.layout_anim_active()
                     {
                         // A layout glide (Smeary) moves windows each frame: re-arrange first.

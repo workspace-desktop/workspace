@@ -19,11 +19,10 @@ use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::element::{
     render_elements,
-    surface::WaylandSurfaceRenderElement,
     utils::{Relocate, RelocateRenderElement},
 };
-use smithay::backend::renderer::{Bind, ExportMem, ImportAll, ImportMem, Offscreen};
-use smithay::desktop::space::{space_render_elements, SpaceRenderElements};
+use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
+// (space elements now come from crate::scene)
 use smithay::output::Output;
 use smithay::utils::{Buffer as BufferCoord, Logical, Physical, Rectangle, Size, Transform};
 
@@ -184,11 +183,11 @@ render_elements! {
     /// recording that showed the desktop background where the tab strip is, and
     /// no slide, no drop tints and no cursor, was rendering a different scene than
     /// the screen (report).
-    pub CaptureElements<R, E> where R: ImportAll + ImportMem;
-    Space=SpaceRenderElements<R, E>,
-    Cursor=crate::cursor::CursorElements<R>,
-    Chrome=RelocateRenderElement<crate::overlay::OverlayElement<R>>,
-    Overview=crate::overview::OverviewElement<R>,
+    pub CaptureElements<=GlesRenderer>;
+    Scene=crate::scene::SceneElement,
+    Cursor=crate::cursor::CursorElements<GlesRenderer>,
+    Chrome=RelocateRenderElement<crate::overlay::OverlayElement<GlesRenderer>>,
+    Overview=crate::overview::OverviewElement<GlesRenderer>,
 }
 
 pub fn capture_offscreen(
@@ -255,7 +254,7 @@ pub fn capture_offscreen(
     // screen shows: cursor first when asked for, then the overview or the slide,
     // else the chrome over the 1:1 space.
     let output_geo = state.space.output_geometry(output).unwrap_or_default();
-    let mut elements: Vec<CaptureElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>> =
+    let mut elements: Vec<CaptureElements> =
         Vec::new();
     if scene.cursor {
         let pointer_location = state
@@ -326,13 +325,11 @@ pub fn capture_offscreen(
                 .map(|e| RelocateRenderElement::from_element(e, shift, Relocate::Relative))
                 .map(Into::into),
         );
-        match space_render_elements(renderer, [&state.space], output, 1.0) {
-            Ok(e) => elements.extend(e.into_iter().map(Into::into)),
-            Err(e) => {
-                tracing::warn!(error = ?e, "screenshot: gathering render elements failed");
-                return None;
-            }
-        }
+        elements.extend(
+            crate::scene::scene_elements(state, renderer, output, false)
+                .into_iter()
+                .map(Into::into),
+        );
     }
     let rendered = tracker
         .render_output(renderer, &mut fb, 0, &elements, [0.1, 0.1, 0.1, 1.0])
