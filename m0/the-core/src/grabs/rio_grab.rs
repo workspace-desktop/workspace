@@ -162,6 +162,13 @@ impl PointerGrab<TheCore> for RioGrab {
     }
 
     fn unset(&mut self, data: &mut TheCore) {
+        // Whatever the grab still holds was pressed with a cleared focus: no
+        // client saw the press, so none may see the release. This covers Escape
+        // and every other way a grab is cancelled (a workspace switch, a layout
+        // change, an output going away); a normal end has already released it.
+        for held in std::mem::take(&mut data.rio.held) {
+            data.swallowed_buttons.insert(held);
+        }
         data.rio_end();
     }
 }
