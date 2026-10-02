@@ -112,7 +112,7 @@ XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT XDG_RUNTIME_DIR WAYLAND_DISPLAY THESHELL_
 systemctl --user import-environment $vars 2>/dev/null || true
 if command -v dbus-update-activation-environment >/dev/null 2>&1; then
     # shellcheck disable=SC2086  # word-splitting $vars into args is intentional
-    dbus-update-activation-environment --systemd $vars 2>/dev/null || true
+    timeout 5 dbus-update-activation-environment --systemd $vars 2>/dev/null || true
 fi
 
 # Teardown must be armed BEFORE anything starts: the failed-start exit below is
