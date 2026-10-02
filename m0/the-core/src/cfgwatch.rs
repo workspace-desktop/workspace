@@ -8,15 +8,22 @@
 //! [`generation`]; the Core's config caches compare against it, so an idle
 //! session reads the file once and then never again until it changes.
 //!
-//! When no watch can be set up (no config directory yet, a symlinked config,
-//! inotify limits reached), the Core falls back to the old two-second poll and
-//! tries to set the watch up again on each tick.
+//! Deleting the config, or moving it away, reloads defaults after [`GRACE`] when
+//! no new file has taken its place by then. A save that moves the old file
+//! aside before writing the new one is done well inside that.
+//!
+//! When no watch can be set up (no config directory yet, a config path through
+//! a symlink its owner can repoint, inotify limits reached), the Core falls back
+//! to a two-second poll. The poll compares the file's inode, size and times and
+//! re-reads it only when they change, and it tries to set the watch up again on
+//! each tick.
 
 use std::cell::Cell;
 use std::ffi::CString;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -33,11 +40,17 @@ use crate::CalloopData;
 /// replace and most editors finish a save well inside this.
 pub const DEBOUNCE: Duration = Duration::from_millis(150);
 
-/// The fallback poll interval, and the cache lifetime while polling.
+/// How long after the config was deleted or moved away defaults are loaded,
+/// unless a new file arrived first.
+pub const GRACE: Duration = Duration::from_secs(1);
+
+/// The fallback poll interval.
 pub const POLL: Duration = Duration::from_secs(2);
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-static WATCHING: AtomicBool = AtomicBool::new(false);
+/// True once a watch or the stat poll runs: from then on every change of the
+/// file bumps [`GENERATION`], and caches hold until it moves.
+static TRACKING: AtomicBool = AtomicBool::new(false);
 
 /// Bumped on every observed change of the config file.
 pub fn generation() -> u64 {
@@ -49,24 +62,26 @@ fn bump() {
 }
 
 /// Whether a config value read at `read_at`, when [`generation`] was
-/// `read_gen`, is still current. With a live watch it is until the file
-/// changes; while polling it is for [`POLL`].
+/// `read_gen`, is still current: until the file changes, once a watch or the
+/// stat poll runs, and for [`POLL`] before either started.
 pub fn cache_fresh(read_gen: u64, read_at: Instant) -> bool {
-    if WATCHING.load(Ordering::Acquire) {
+    if TRACKING.load(Ordering::Acquire) {
         read_gen == generation()
     } else {
         read_at.elapsed() < POLL
     }
 }
 
-/// Events that put new content at the config's name. Deleting or moving the
-/// file away is not watched: a save that moves the old file aside before
-/// writing the new one would otherwise reload defaults in between and jump
-/// every window to the default gap. A deleted config is noticed at the next
-/// write instead.
+/// Events that put new content at the config's name.
 const CONTENT_EVENTS: u32 = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE;
 
+/// Events that take the config away. They reload only after [`GRACE`]: a save
+/// that moves the old file aside before writing the new one would otherwise
+/// reload defaults in between and jump every window to the default gap.
+const REMOVAL_EVENTS: u32 = libc::IN_DELETE | libc::IN_MOVED_FROM;
+
 const WATCH_MASK: u32 = CONTENT_EVENTS
+    | REMOVAL_EVENTS
     | libc::IN_DELETE_SELF
     | libc::IN_MOVE_SELF
     | libc::IN_ONLYDIR;
@@ -79,6 +94,8 @@ const EVENT_HEADER: usize = 16;
 pub struct Outcome {
     /// The config file may have changed: reload it.
     pub changed: bool,
+    /// The config file was deleted or moved away: reload after [`GRACE`].
+    pub removed: bool,
     /// The watch is gone (the directory was removed or moved, or the queue
     /// overflowed): fall back to polling.
     pub lost: bool,
@@ -109,8 +126,13 @@ pub fn classify(buf: &[u8], file_name: &[u8]) -> Outcome {
             out.changed = true;
             out.lost = true;
         }
-        if mask & CONTENT_EVENTS != 0 && !name.is_empty() && name == file_name {
-            out.changed = true;
+        if !name.is_empty() && name == file_name {
+            if mask & CONTENT_EVENTS != 0 {
+                out.changed = true;
+            }
+            if mask & REMOVAL_EVENTS != 0 {
+                out.removed = true;
+            }
         }
         off += EVENT_HEADER + len;
     }
@@ -136,19 +158,52 @@ impl Debounce {
     }
 }
 
+/// Whether reaching `config` goes through a symlink that can be repointed
+/// without the watch noticing. `config` itself being a symlink always counts
+/// (dotfile managers). A symlinked directory on the way counts unless only
+/// root can change it: its parent directory is owned by root and not group or
+/// world writable, like `/home -> var/home` on image-based systems. Anything
+/// else, such as `~/.config` linked into a dotfiles repository, is polled.
+pub fn has_repointable_symlink(config: &Path) -> bool {
+    if std::fs::symlink_metadata(config).is_ok_and(|m| m.file_type().is_symlink()) {
+        return true;
+    }
+    for dir in config.ancestors().skip(1) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(dir) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        let parent = match dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let root_only = std::fs::metadata(parent).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0);
+        if !root_only {
+            return true;
+        }
+    }
+    false
+}
+
 /// An inotify watch on the directory holding the config file.
 pub struct Watch {
     fd: OwnedFd,
+    path: PathBuf,
     file_name: Vec<u8>,
 }
 
 impl Watch {
     pub fn open(config: &Path) -> std::io::Result<Self> {
         use std::io::{Error, ErrorKind};
-        // A symlinked config (dotfile managers) changes where the link points,
-        // which a watch on the link's directory does not see. Poll those.
-        if std::fs::symlink_metadata(config).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(Error::new(ErrorKind::Unsupported, "config.json is a symlink"));
+        // A watch sees the directory the path pointed into when it was set up.
+        // A symlink repointed later moves reads elsewhere unseen. Poll those.
+        if has_repointable_symlink(config) {
+            return Err(Error::new(ErrorKind::Unsupported, "config path goes through a symlink"));
         }
         let file_name = config
             .file_name()
@@ -173,7 +228,7 @@ impl Watch {
         if wd < 0 {
             return Err(Error::last_os_error());
         }
-        Ok(Self { fd, file_name })
+        Ok(Self { fd, path: config.to_path_buf(), file_name })
     }
 
     /// Read every queued event and fold them. Bounded per call: the source is
@@ -199,7 +254,13 @@ impl Watch {
             let bytes = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), n as usize) };
             let o = classify(bytes, &self.file_name);
             out.changed |= o.changed;
+            out.removed |= o.removed;
             out.lost |= o.lost;
+        }
+        // A symlink put in the config's place: changes to its target would go
+        // unseen, so hand over to the poll.
+        if out.changed && std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_symlink()) {
+            out.lost = true;
         }
         out
     }
@@ -231,39 +292,32 @@ fn try_watch(handle: &LoopHandle<'static, CalloopData>) -> bool {
         }
     };
     let debounce = Rc::new(Cell::new(Debounce::default()));
+    let grace = Rc::new(Cell::new(Debounce::default()));
     let loop_handle = handle.clone();
     let source = Generic::new(watch, Interest::READ, Mode::Level);
     let inserted = handle.insert_source(source, move |_, watch, data| {
         let o = watch.drain();
-        if o.changed {
-            let mut d = debounce.get();
-            let arm = d.note();
-            debounce.set(d);
-            if arm {
-                let timer_debounce = Rc::clone(&debounce);
-                let armed = loop_handle.insert_source(Timer::from_duration(DEBOUNCE), move |_, _, data| {
-                    reload(&timer_debounce, data);
-                    TimeoutAction::Drop
-                });
-                if armed.is_err() {
-                    // No timer: reload now rather than miss the change.
-                    reload(&debounce, data);
-                }
-            }
-        }
         if o.lost {
-            tracing::info!("config watch lost (directory moved or queue overflow); polling");
-            WATCHING.store(false, Ordering::Release);
+            tracing::info!("config watch lost (directory moved, symlink, or queue overflow); polling");
             bump();
             data.state.config_file_changed(true);
             arm_poll(&loop_handle);
             return Ok(PostAction::Remove);
         }
+        if o.changed {
+            schedule(&loop_handle, &debounce, DEBOUNCE, data);
+        }
+        if o.removed {
+            // Reloads whatever is there after the grace: defaults if the file
+            // is still gone, the new file if one arrived (then a second, cheap
+            // reload of the same content).
+            schedule(&loop_handle, &grace, GRACE, data);
+        }
         Ok(PostAction::Continue)
     });
     match inserted {
         Ok(_) => {
-            WATCHING.store(true, Ordering::Release);
+            TRACKING.store(true, Ordering::Release);
             // Anything cached before the watch existed may predate a change.
             bump();
             tracing::info!(?path, "watching config.json for changes");
@@ -276,27 +330,71 @@ fn try_watch(handle: &LoopHandle<'static, CalloopData>) -> bool {
     }
 }
 
-/// The debounce timer fired: count a new generation and let the Core react.
-fn reload(debounce: &Cell<Debounce>, data: &mut CalloopData) {
-    let mut d = debounce.get();
+/// Arm a reload `delay` from now unless `pending` already has one armed. With
+/// no timer available, reload at once rather than miss the change.
+fn schedule(
+    handle: &LoopHandle<'static, CalloopData>,
+    pending: &Rc<Cell<Debounce>>,
+    delay: Duration,
+    data: &mut CalloopData,
+) {
+    let mut d = pending.get();
+    let arm = d.note();
+    pending.set(d);
+    if !arm {
+        return;
+    }
+    let timer_pending = Rc::clone(pending);
+    let armed = handle.insert_source(Timer::from_duration(delay), move |_, _, data| {
+        reload(&timer_pending, data);
+        TimeoutAction::Drop
+    });
+    if armed.is_err() {
+        reload(pending, data);
+    }
+}
+
+/// A reload timer fired: count a new generation and let the Core react.
+fn reload(pending: &Cell<Debounce>, data: &mut CalloopData) {
+    let mut d = pending.get();
     d.fired();
-    debounce.set(d);
+    pending.set(d);
     bump();
     data.state.config_file_changed(true);
 }
 
-/// The fallback: every [`POLL`], try to set the watch up again and otherwise
-/// compare the (TTL-cached) config with what was last seen.
+/// What the stat poll compares: device, inode, size, and modification and
+/// change times. `None` while the file is missing. `metadata` follows
+/// symlinks, so a repointed link changes the inode.
+type Stamp = Option<(u64, u64, u64, i64, i64, i64, i64)>;
+
+fn stamp(path: Option<&Path>) -> Stamp {
+    let m = std::fs::metadata(path?).ok()?;
+    Some((m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
+}
+
+/// The fallback: every [`POLL`], try to set the watch up again, and otherwise
+/// stat the config and reload only when the stat changed. No read, no parse
+/// while the file stays as it was.
 fn arm_poll(handle: &LoopHandle<'static, CalloopData>) {
+    TRACKING.store(true, Ordering::Release);
     let loop_handle = handle.clone();
+    let mut last = stamp(crate::shellcfg::config_path().as_deref());
     if let Err(e) = handle.insert_source(Timer::from_duration(POLL), move |_, _, data| {
         if try_watch(&loop_handle) {
             data.state.config_file_changed(true);
             return TimeoutAction::Drop;
         }
-        data.state.config_file_changed(false);
+        let now = stamp(crate::shellcfg::config_path().as_deref());
+        if now != last {
+            last = now;
+            bump();
+            data.state.config_file_changed(true);
+        }
         TimeoutAction::ToDuration(POLL)
     }) {
+        // Neither watch nor poll: back to time-limited caches.
+        TRACKING.store(false, Ordering::Release);
         tracing::warn!(error = ?e, "config poll failed to arm");
     }
 }
@@ -328,12 +426,18 @@ mod tests {
         let mut buf = event(libc::IN_CLOSE_WRITE, "other.json");
         buf.extend(event(libc::IN_CREATE, "config.json.XYZ123"));
         assert_eq!(classify(&buf, b"config.json"), Outcome::default());
-        // Moving the old file aside is not a change yet; the new file arriving is.
-        buf.extend(event(libc::IN_MOVED_FROM, "config.json"));
-        buf.extend(event(libc::IN_DELETE, "config.json"));
-        assert_eq!(classify(&buf, b"config.json"), Outcome::default());
+        // Moving the old file aside is a removal (reloaded after the grace), not
+        // a change; the new file arriving is a change.
+        let mut gone = buf.clone();
+        gone.extend(event(libc::IN_MOVED_FROM, "config.json"));
+        assert_eq!(classify(&gone, b"config.json"), Outcome { removed: true, ..Default::default() });
+        let mut deleted = buf.clone();
+        deleted.extend(event(libc::IN_DELETE, "config.json"));
+        assert_eq!(classify(&deleted, b"config.json"), Outcome { removed: true, ..Default::default() });
         buf.extend(event(libc::IN_MOVED_TO, "config.json"));
-        assert_eq!(classify(&buf, b"config.json"), Outcome { changed: true, lost: false });
+        assert_eq!(classify(&buf, b"config.json"), Outcome { changed: true, ..Default::default() });
+        buf.extend(event(libc::IN_DELETE, "other.json"));
+        assert!(!classify(&buf, b"config.json").removed, "other files going away do not count");
     }
 
     #[test]
@@ -341,7 +445,7 @@ mod tests {
         for mask in [libc::IN_DELETE_SELF, libc::IN_MOVE_SELF, libc::IN_IGNORED, libc::IN_Q_OVERFLOW] {
             assert_eq!(
                 classify(&event(mask, ""), b"config.json"),
-                Outcome { changed: true, lost: true },
+                Outcome { changed: true, lost: true, removed: false },
                 "mask {mask:#x}"
             );
         }
@@ -386,6 +490,12 @@ mod tests {
         std::fs::write(&tmp, b"{\"layout\":{}}").unwrap();
         std::fs::rename(&tmp, &config).unwrap();
         assert!(watch.drain().changed);
+        std::fs::remove_file(&config).unwrap();
+        assert!(watch.drain().removed, "deleting the config is seen");
+        // A symlink put in its place hands over to the poll.
+        std::fs::write(&tmp, b"{}").unwrap();
+        std::os::unix::fs::symlink(&tmp, &config).unwrap();
+        assert!(watch.drain().lost, "a symlinked config drops the watch");
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(watch.drain().lost, "removing the directory drops the watch");
     }
@@ -401,6 +511,35 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         assert!(Watch::open(&link).is_err());
         assert!(Watch::open(&dir.join("missing").join("config.json")).is_err());
+        // A directory on the way that its (non-root) owner can repoint.
+        let real_dir = dir.join("real-dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::write(real_dir.join("config.json"), b"{}").unwrap();
+        let link_dir = dir.join("link-dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        assert!(has_repointable_symlink(&link_dir.join("config.json")));
+        assert!(Watch::open(&link_dir.join("config.json")).is_err());
+        assert!(!has_repointable_symlink(&real_dir.join("config.json")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_poll_stamp_sees_rewrites_and_removal() {
+        let dir = std::env::temp_dir().join(format!("cfgwatch-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.json");
+        assert_eq!(stamp(Some(&config)), None);
+        std::fs::write(&config, b"{}").unwrap();
+        let a = stamp(Some(&config));
+        assert!(a.is_some());
+        assert_eq!(stamp(Some(&config)), a, "unchanged file, same stamp");
+        let tmp = dir.join("tmp.json");
+        std::fs::write(&tmp, b"{\"layout\":{}}").unwrap();
+        std::fs::rename(&tmp, &config).unwrap();
+        assert_ne!(stamp(Some(&config)), a, "a rename over it is a new inode");
+        std::fs::remove_file(&config).unwrap();
+        assert_eq!(stamp(Some(&config)), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
