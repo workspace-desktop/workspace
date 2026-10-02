@@ -84,16 +84,46 @@ function crumbFile() {
 // Every guarded callback writes the breadcrumb twice (mark, then clear), and the
 // bar runs many callbacks a second. Replacing the file each time cost a temp-file
 // create, a write, a close and a rename. Instead the file stays open and each
-// record is written over it in place, in ONE write() at offset 0, padded with
-// spaces to the longest record so far: a process killed at any point leaves
-// either the old record or the new one, never a mix, and crumbReadStale trims
-// the padding. `false` after an in-place write failed: back to replacing.
+// record is written over it in place at offset 0, padded with spaces to the
+// longest record so far, and crumbReadStale trims the padding. A record is a few
+// hundred bytes at most, which one write() to the runtime tmpfs lands whole, so a
+// killed process leaves the old record or the new one. (A split write, which
+// write_all would retry, could leave a mix that names no installed extension:
+// the crash then goes unattributed, never blamed on the wrong one.)
+// `_crumbInPlace` turns false after an in-place write failed: back to replacing.
 let _crumbStream = null;
 let _crumbInPlace = true;
 let _crumbHigh = 0; // bytes in the file, at least as long as any record written
+// Something else may delete or replace the file while it is open (a cleaner, an
+// older bar mid-update writing it the old way), and writes would then go to an
+// inode nobody reads. Compare inodes at most this often and reopen on a mismatch.
+const CRUMB_RECHECK_US = 30 * 1000 * 1000;
+let _crumbCheckedAt = 0;
+
+function crumbInode(info) {
+    return info.get_attribute_uint64('unix::inode');
+}
+
+// Tests only: make the next record check the inode instead of waiting 30 s.
+export function crumbRecheckNow() {
+    _crumbCheckedAt = -CRUMB_RECHECK_US;
+}
 
 function crumbStream() {
-    if (_crumbStream) return _crumbStream;
+    if (_crumbStream) {
+        const now = GLib.get_monotonic_time();
+        if (now - _crumbCheckedAt < CRUMB_RECHECK_US) return _crumbStream;
+        _crumbCheckedAt = now;
+        let same = false;
+        try {
+            same = crumbInode(crumbFile().query_info('unix::inode', Gio.FileQueryInfoFlags.NONE, null))
+                === crumbInode(_crumbStream.query_info('unix::inode', null));
+        } catch (e) { /* gone: reopen */ }
+        if (same) return _crumbStream;
+        try { _crumbStream.close(null); } catch (e) { /* already gone */ }
+        _crumbStream = null;
+    }
+    _crumbCheckedAt = GLib.get_monotonic_time();
     const f = crumbFile();
     if (!f.query_exists(null)) {
         f.replace_contents(new TextEncoder().encode('\n'), null, false,

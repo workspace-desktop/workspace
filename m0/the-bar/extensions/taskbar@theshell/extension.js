@@ -455,7 +455,7 @@ export function enable(ctx) {
         if (pins.some((p) => p && p.kind === 'app' && p.app === appId)) return;
         const entry = { kind: 'app', app: appId };
         // Only for apps the desktop database can't launch on its own.
-        if (exec && !desktopAppInfo(appId)) entry.exec = exec;
+        if (exec && !desktopAppInfo(appId, { fresh: true })) entry.exec = exec;
         pins.push(entry);
         writePins(pins);
     };

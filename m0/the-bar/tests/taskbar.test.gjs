@@ -22,11 +22,22 @@ if (!GLib.getenv(CHILD)) {
         print('taskbar.test.gjs: SKIPPED (gtk4-broadwayd not installed)');
     } else {
         const scratch = GLib.dir_make_tmp('theshell-taskbar-test-XXXXXX');
-        const display = `:${40 + Math.floor(Math.random() * 400)}`;
-        const server = Gio.Subprocess.new([broadwayd, display],
-            Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
-        try {
+        // A display number another broadwayd already holds makes ours exit at once:
+        // try a few.
+        let display = null;
+        let server = null;
+        for (let i = 0; i < 5 && !server; i++) {
+            display = `:${40 + Math.floor(Math.random() * 400)}`;
+            const s = Gio.Subprocess.new([broadwayd, display],
+                Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
             GLib.usleep(300 * 1000); // broadwayd listens within a few ms
+            // Let GSubprocess notice an exit (its child watch runs on the main context).
+            while (GLib.MainContext.default().iteration(false)) { /* drain */ }
+            if (s.get_identifier() !== null) server = s; // still running
+            else s.wait(null);
+        }
+        if (!server) throw new Error('could not start gtk4-broadwayd');
+        try {
             let env = GLib.get_environ();
             for (const [k, v] of [
                 [CHILD, '1'], ['XDG_STATE_HOME', scratch], ['GIO_USE_VFS', 'local'],

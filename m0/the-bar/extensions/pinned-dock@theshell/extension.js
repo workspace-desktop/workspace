@@ -205,7 +205,7 @@ export function enable(ctx) {
     const launch = (p) => {
         try {
             if (p.kind === 'app') {
-                const info = desktopAppInfo(p.app);
+                const info = desktopAppInfo(p.app, { fresh: true });
                 if (info) {
                     ctx.launchApp(info);
                     markLaunching(p);

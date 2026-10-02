@@ -103,6 +103,9 @@ export function enable(ctx) {
                 // title change without a focus change, which a 3 s poll used to.
                 ctx.subscribeSignal(proxy, 'FocusChanged', () => refresher.request());
                 ctx.subscribeSignal(proxy, 'Changed', () => refresher.request());
+                // A Core that restarts with no windows sends neither signal: the
+                // owner change is the cue to drop a title that is gone.
+                ctx.connect(proxy, 'notify::g-name-owner', () => refresher.request());
                 refresher.request();
             });
     } catch (e) {
@@ -130,7 +133,9 @@ export function enable(ctx) {
                     }
                     sync();
                 } catch (e) {
-                    /* Core absent: keep idle label */
+                    // Core absent: GDBusProxy drops its cached properties when the
+                    // owner vanishes, so this falls back to the idle label.
+                    if (!disposed) sync();
                 } finally {
                     done();
                 }

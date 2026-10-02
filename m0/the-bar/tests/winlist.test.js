@@ -175,6 +175,10 @@ const W = (id, app_id, extra = {}) => ({ id, app_id, title: `t${id}`, focused: f
     assert.equal(lru.size, 2);
     get('a');
     assert.equal(computed, 4);
+    // set() replaces and counts as a use.
+    lru.set('a', 'A2');
+    assert.equal(get('a'), 'A2');
+    assert.equal(lru.size, 2);
     lru.clear();
     assert.equal(lru.size, 0);
 }

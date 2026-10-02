@@ -165,6 +165,12 @@ export function makeLru(limit) {
             if (map.size > limit) map.delete(map.keys().next().value);
             return v;
         },
+        // Store `value` under `key` as the most recently used entry.
+        set(key, value) {
+            map.delete(key);
+            map.set(key, value);
+            if (map.size > limit) map.delete(map.keys().next().value);
+        },
         clear: () => map.clear(),
         get size() {
             return map.size;

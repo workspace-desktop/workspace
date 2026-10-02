@@ -160,10 +160,10 @@ fn classify(old: Option<&SnapshotKey>, new: &SnapshotKey) -> Option<WindowsChang
 /// and broadcast `Changed` once per commit, and every bar on every screen
 /// re-read the window list each time.
 ///
-/// A change is published at once if the last publish is old enough (the leading
-/// edge), so a single title change or a click is not delayed. Changes inside the
-/// interval wait for one trailing publish at its end, which carries all of them.
-/// Focus always goes out at once.
+/// A change is published at once if the last commit-driven publish is old enough
+/// (the leading edge), so a single title change or a click is not delayed. Changes
+/// inside the interval wait for one trailing publish at its end, which carries all
+/// of them. Focus always goes out at once.
 #[derive(Debug, Default)]
 pub struct WindowsThrottle {
     last_publish: Option<std::time::Instant>,
@@ -208,9 +208,17 @@ impl WindowsThrottle {
         )
     }
 
-    /// A publish happened at `now`; it carried everything that was waiting.
+    /// A commit-driven publish happened at `now`; it carried everything waiting.
     pub fn published(&mut self, now: std::time::Instant) {
         self.last_publish = Some(now);
+        self.pending = None;
+    }
+
+    /// Some other refresh (a map, a workspace switch) carried what was waiting.
+    /// It does not count against the rate: those are one per user action, and
+    /// counting a map would hold back the title the new window sets on its next
+    /// commit.
+    pub fn carried(&mut self) {
         self.pending = None;
     }
 }
@@ -293,10 +301,17 @@ impl TheCore {
     /// Publish a commit-driven change through the [`WindowsThrottle`]: now if the
     /// last publish is old enough, else from a timer at the end of the interval.
     pub fn note_windows_change(&mut self, change: WindowsChange) {
-        match self.windows_throttle.note(change, std::time::Instant::now()) {
-            ThrottleStep::PublishNow => self.refresh_windows_snapshot(),
+        let now = std::time::Instant::now();
+        match self.windows_throttle.note(change, now) {
+            ThrottleStep::PublishNow => self.publish_throttled(now),
             ThrottleStep::PublishAt(at) => self.arm_windows_publish(at),
         }
+    }
+
+    /// A publish the throttle asked for: it counts against the rate.
+    fn publish_throttled(&mut self, now: std::time::Instant) {
+        self.refresh_windows_snapshot();
+        self.windows_throttle.published(now);
     }
 
     /// Make sure a timer fires at `at` or earlier to publish what is waiting.
@@ -314,7 +329,7 @@ impl TheCore {
             data.state.windows_publish_timer = None;
             let now = std::time::Instant::now();
             match data.state.windows_throttle.due(now) {
-                Some(due) if due <= now => data.state.refresh_windows_snapshot(),
+                Some(due) if due <= now => data.state.publish_throttled(now),
                 // Armed for an earlier deadline than the one now waiting (a publish
                 // in between moved it): wait for the right one.
                 Some(due) => data.state.arm_windows_publish(due),
@@ -327,7 +342,7 @@ impl TheCore {
             Err(e) => {
                 // No timer means no trailing publish: send it now instead of losing it.
                 tracing::warn!(error = %e, "could not arm the Windows1 publish timer");
-                self.refresh_windows_snapshot();
+                self.publish_throttled(std::time::Instant::now());
             }
         }
     }
@@ -404,7 +419,7 @@ impl TheCore {
             }
         }
         // Everything waiting in the throttle went out with this rebuild.
-        self.windows_throttle.published(std::time::Instant::now());
+        self.windows_throttle.carried();
         // Windows move outputs through commits (map, tiling, drags): keep
         // each surface's preferred fractional scale current. Dedup'd sends —
         // smithay only emits on an actual change, so this is cheap.
@@ -1165,6 +1180,21 @@ mod throttle_tests {
         let now = t0 + Duration::from_millis(1);
         assert!(matches!(th.note(WindowsChange::Geometry, now), ThrottleStep::PublishAt(_)));
         assert_eq!(th.note(WindowsChange::Focus, now), ThrottleStep::PublishNow);
+    }
+
+    #[test]
+    fn a_refresh_outside_the_throttle_clears_the_wait_but_not_the_rate() {
+        let t0 = Instant::now();
+        let mut th = WindowsThrottle::default();
+        // A window maps (a direct refresh), then sets its title on the next commit.
+        th.carried();
+        assert_eq!(th.note(WindowsChange::Metadata, t0), ThrottleStep::PublishNow);
+        th.published(t0);
+        let now = t0 + Duration::from_millis(5);
+        assert!(matches!(th.note(WindowsChange::Metadata, now), ThrottleStep::PublishAt(_)));
+        // A workspace switch carries it: nothing waits any more.
+        th.carried();
+        assert_eq!(th.due(now), None);
     }
 
     #[test]

@@ -29,17 +29,30 @@ function watch() {
     }
 }
 
+function lookup(appId) {
+    try {
+        return Gio.DesktopAppInfo.new(`${appId}.desktop`) || null;
+    } catch (e) {
+        return null;
+    }
+}
+
 // The Gio.DesktopAppInfo for `<appId>.desktop`, or null when there is none.
-export function desktopAppInfo(appId) {
+// `fresh` skips a cached miss and looks again: for a launch, where a stale "not
+// installed" would refuse to start an app installed since (if the monitor missed
+// it), and one disk read per click costs nothing.
+export function desktopAppInfo(appId, { fresh = false } = {}) {
     if (!appId || typeof appId !== 'string') return null;
     watch();
-    return cache.get(appId, () => {
-        try {
-            return Gio.DesktopAppInfo.new(`${appId}.desktop`) || null;
-        } catch (e) {
-            return null;
-        }
+    let looked = false;
+    const info = cache.get(appId, () => {
+        looked = true;
+        return lookup(appId);
     });
+    if (info || !fresh || looked) return info;
+    const again = lookup(appId);
+    cache.set(appId, again);
+    return again;
 }
 
 // The icon for a window or pin with this app_id: the .desktop entry's icon, else
