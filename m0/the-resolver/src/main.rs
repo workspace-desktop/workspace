@@ -83,6 +83,23 @@ fn main() -> ExitCode {
         }
     }
 
+    // --probe tests a config Settings is about to save with set-config, so it
+    // applies the same strict rules. Probing a repaired copy could pass a
+    // config that set-config then refuses.
+    if let Some(name) = probe {
+        let config = match load_strict() {
+            Ok(c) => c,
+            Err(e) => {
+                print_probe_failure(0, &e);
+                return ExitCode::from(exit::BAD_CONFIG);
+            }
+        };
+        return match runtime() {
+            Ok(runtime) => runtime.block_on(run_probe(&config, &name)),
+            Err(code) => code,
+        };
+    }
+
     let (config, repairs) = match load() {
         Ok(loaded) => loaded,
         Err(e) => {
@@ -111,18 +128,38 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("could not start the async runtime: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    if let Some(name) = probe {
-        return runtime.block_on(run_probe(&config, &name));
+    match runtime() {
+        Ok(runtime) => runtime.block_on(run(config, repairs)),
+        Err(code) => code,
     }
-    runtime.block_on(run(config, repairs))
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, ExitCode> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| {
+            eprintln!("could not start the async runtime: {e}");
+            ExitCode::FAILURE
+        })
+}
+
+/// Read the config with the strict rules set-config applies. The error leaves
+/// out the path: the probe's file is a temporary copy the user never sees.
+fn load_strict() -> Result<Config, String> {
+    let path = config_path();
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Config::parse(&text)
+}
+
+/// The probe's answer on failure. JSON on stdout either way: the caller is a
+/// settings page, not a person reading a terminal.
+fn print_probe_failure(ms: u128, error: &str) {
+    println!(
+        "{{\"ok\":false,\"ms\":{ms},\"error\":{}}}",
+        serde_json::to_string(error).unwrap_or_else(|_| "\"unknown\"".into())
+    );
 }
 
 /// Read the config for running, with the repairs it needed. See
@@ -143,7 +180,7 @@ async fn run_probe(config: &Config, name: &str) -> ExitCode {
     let resolver = match server::probe_resolver(config) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("could not build a resolver from this config: {e}");
+            print_probe_failure(0, &format!("could not build a resolver from this config: {e}"));
             return ExitCode::from(exit::BAD_CONFIG);
         }
     };
@@ -159,13 +196,7 @@ async fn run_probe(config: &Config, name: &str) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            // JSON on stdout either way: the caller is a settings page, not a
-            // person reading a terminal.
-            println!(
-                "{{\"ok\":false,\"ms\":{},\"error\":{}}}",
-                started.elapsed().as_millis(),
-                serde_json::to_string(&e.to_string()).unwrap_or_else(|_| "\"unknown\"".into())
-            );
+            print_probe_failure(started.elapsed().as_millis(), &e.to_string());
             ExitCode::from(exit::PROBE_FAILED)
         }
     }

@@ -61,8 +61,8 @@ Validation rejects non-loopback listeners, upstreams that point back to a
 listener, missing TLS/HTTPS names, an empty upstream list, and unknown keys,
 among other checks in [config.rs](the-resolver/src/config.rs).
 
-Settings and `the-resolver-ctl set-config` apply every rule strictly and write
-nothing that fails one. The daemon and `--check` are more lenient with a file
+Settings, `--probe` and `the-resolver-ctl set-config` apply every rule
+strictly, and nothing that fails one is probed or written. The daemon and `--check` are more lenient with a file
 that is already on disk. They lower a `cacheSize` above 4096 to 4096 and skip
 any upstream that would loop back here, printing or logging a warning for
 each. If no upstream is left, they refuse the file as before.
