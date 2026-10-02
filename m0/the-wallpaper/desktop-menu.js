@@ -5,8 +5,9 @@
 
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
-import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+
+import { spawnArgvOnCore } from '../the-launcher/apps.js';
 
 // How close to a screen edge (px) a right-click must land for the menu to offer
 // creating a bar on that edge.
@@ -52,10 +53,17 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditM
     };
     const sep = () => new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL });
 
+    // Everything this menu opens starts through spawnArgvOnCore, not a plain
+    // subprocess: that would put it in the wallpaper's cgroup, where a wallpaper
+    // restart kills it, and hand it our gtk4-layer-shell LD_PRELOAD. The helper
+    // strips the preload and starts it in app.slice under a systemd session.
+    // Shell components that need layer-shell (the settings app) preload it in
+    // their own run script.
+    //
     // "New window": a placeholder toplevel the layout places like any window,
     // showing common apps; picking one puts that app where the placeholder is.
     // The placeholder component, installed beside this one; the item is greyed
-    // out when it (or setsid) is not there, rather than failing on the click.
+    // out when it is not there, rather than failing on the click.
     const placeholderScript = (() => {
         const root = GLib.getenv('THESHELL_ROOT');
         return root
@@ -66,11 +74,10 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditM
             ]);
     })();
     box.append(item('New Window', {
-        enabled: GLib.file_test(placeholderScript, GLib.FileTest.IS_EXECUTABLE)
-            && GLib.find_program_in_path('setsid') !== null,
+        enabled: GLib.file_test(placeholderScript, GLib.FileTest.IS_EXECUTABLE),
         onClick: () => {
             try {
-                Gio.Subprocess.new(['setsid', placeholderScript], Gio.SubprocessFlags.NONE);
+                spawnArgvOnCore([placeholderScript], 'desktop menu: New Window');
             } catch (e) {
                 logError(e, 'the-wallpaper: could not open a New window placeholder');
             }
@@ -88,7 +95,7 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditM
         enabled: !!term,
         onClick: () => {
             try {
-                Gio.Subprocess.new(['setsid', term], Gio.SubprocessFlags.NONE);
+                spawnArgvOnCore([term], 'desktop menu: New Terminal');
             } catch (e) {
                 logError(e, 'the-wallpaper: terminal spawn failed');
             }
@@ -106,8 +113,8 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditM
             onClick: () => {
                 try {
                     // The REAL settings app, Appearance page — not the legacy
-                    // mini-editor (live finding). setsid → its own group, so it
-                    // isn't tied to the wallpaper's lifecycle (the wallpaper
+                    // mini-editor (live finding). Started outside our cgroup, so
+                    // it isn't tied to the wallpaper's lifecycle (the wallpaper
                     // respawns on config reload).
                     const root = GLib.getenv('THESHELL_ROOT');
                     const script = root
@@ -116,7 +123,7 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditM
                             GLib.path_get_dirname(settingsPath || ''),
                             '..', 'the-settings', 'run-settings.sh',
                         ]);
-                    Gio.Subprocess.new(['setsid', script, 'appearance'], Gio.SubprocessFlags.NONE);
+                    spawnArgvOnCore([script, 'appearance'], 'desktop menu: Change Wallpaper');
                 } catch (e) {
                     logError(e, 'the-wallpaper: could not launch Settings');
                 }

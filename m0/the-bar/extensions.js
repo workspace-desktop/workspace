@@ -1359,7 +1359,7 @@ export class ExtensionHost {
             // restart cannot take them down. All three throw on failure.
             launchApp: (info, paths = []) => spawnOnCore(info, paths),
             openUri: (uri) => openUriOnCore(uri),
-            spawnDetached: (argv, label) => spawnArgvOnCore(argv, label),
+            spawnDetached: (argv, label, extraEnv = []) => spawnArgvOnCore(argv, label, null, extraEnv),
             timeoutAddSeconds: (s, cb) => {
                 let id = 0;
                 const g = guard(uuid, cb);
