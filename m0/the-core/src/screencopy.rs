@@ -10,14 +10,14 @@
 //!
 //! - `copy` is served at the next drain tick (about 7 ms later).
 //! - `copy_with_damage` is served at the next drain tick only if the frame changed since
-//!   this client's previous copy of the same shape. Otherwise it waits until a render of
+//!   its buffer was last filled from the same shape. Otherwise it waits until a render of
 //!   its output has damage ([`TheCore::screencopy_output_damaged`]) and the drain checks
 //!   again. Recording a static screen costs no read-backs.
 //!
 //! Each shape (output, region, cursor setting) keeps its offscreen texture and damage
 //! tracker between captures ([`Shape`]), so a repeat capture allocates nothing and
-//! redraws only what changed. A [`Ledger`] per shape holds the damage each client has
-//! not received yet. Served frames get the pixels blitted into the client's buffer
+//! redraws only what changed. A [`Ledger`] per shape holds the damage each client
+//! buffer has not received yet. Served frames get the pixels blitted into the client's buffer
 //! (honouring its stride) and `ready`. Any failure is a clean `failed`, never a panic.
 
 use std::time::{Duration, Instant};
@@ -27,7 +27,7 @@ use smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::{
     zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
     zwlr_screencopy_manager_v1::{self, ZwlrScreencopyManagerV1},
 };
-use smithay::reexports::wayland_server::backend::ClientId;
+use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
 use smithay::reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_shm};
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
@@ -51,9 +51,10 @@ const MAX_SHAPES: usize = 8;
 const SHAPE_IDLE: Duration = Duration::from_secs(10);
 /// Past this many rectangles, a client's owed damage collapses into their bounding box.
 const MAX_OWED_RECTS: usize = 32;
-/// Clients tracked per shape. The least recently served beyond this is forgotten,
-/// which only means its next copy reports the whole frame as damaged.
-const MAX_LEDGER_CLIENTS: usize = 8;
+/// Buffers tracked per shape: enough for several streams that each rotate a few
+/// buffers. The least recently filled beyond this is forgotten, which only means its
+/// next copy reports the whole frame as damaged.
+const MAX_LEDGER_BUFFERS: usize = 32;
 
 /// Per-frame state: the requested region (`None` = whole output). A frame is single-use —
 /// created, one `copy`, gone.
@@ -88,7 +89,6 @@ pub struct PendingCopy {
     data: FrameState,
     /// `copy_with_damage`: wait for a change, and send damage events before `ready`.
     with_damage: bool,
-    client: ClientId,
 }
 
 impl PendingCopy {
@@ -99,22 +99,32 @@ impl PendingCopy {
             cursor: self.data.overlay_cursor,
         }
     }
+
+    /// The ledger tracks damage per client BUFFER, not per client: the
+    /// xdg-desktop-portal-wlr runs every screencast session over one Wayland
+    /// connection, so per-client history let one stream's copy clear another's
+    /// damage (review). A stream rotates several buffers, so per-buffer history can
+    /// report more damage than the stream's last frame needs, never less.
+    fn ledger_key(&self) -> ObjectId {
+        self.buffer.id()
+    }
 }
 
-/// The kept state of one capture shape: its render target and which client has not
-/// seen which damage yet.
+/// The kept state of one capture shape: its render target and which client buffer
+/// has not received which damage yet.
 pub struct Shape {
     key: ShapeKey,
     output: Option<WeakOutput>,
     target: Option<CaptureTarget>,
-    ledger: Ledger<ClientId>,
+    ledger: Ledger<ObjectId>,
     last_used: Instant,
 }
 
-/// Damage a client has not received yet, in frame coordinates.
+/// Damage a buffer has not received yet, in frame coordinates.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Owed {
-    /// The whole frame: the client never copied this shape, or its last copy failed.
+    /// The whole frame: the buffer was never filled from this shape, or its last
+    /// copy failed.
     full: bool,
     rects: Vec<Rectangle<i32, BufferCoord>>,
 }
@@ -161,8 +171,8 @@ impl Owed {
     }
 }
 
-/// Per-client damage for one shape. Every capture's damage goes to every client,
-/// and a copy takes that client's share. A client the ledger does not know is owed
+/// Per-buffer damage for one shape. Every capture's damage goes to every buffer,
+/// and a copy takes that buffer's share. A buffer the ledger does not know is owed
 /// the whole frame.
 #[derive(Debug)]
 pub struct Ledger<K> {
@@ -186,45 +196,45 @@ impl<K: PartialEq + Clone> Ledger<K> {
         }
     }
 
-    /// Does `client` have anything to receive?
-    fn owes(&self, client: &K) -> bool {
+    /// Does `key` have anything to receive?
+    fn owes(&self, key: &K) -> bool {
         self.entries
             .iter()
-            .find(|(k, _)| k == client)
+            .find(|(k, _)| k == key)
             .is_none_or(|(_, owed)| !owed.is_empty())
     }
 
-    /// `client` got a frame: return what it was owed and start collecting anew.
-    /// The entries stay in the order clients were last served, oldest first.
-    fn take(&mut self, client: &K) -> Owed {
-        let owed = match self.entries.iter().position(|(k, _)| k == client) {
+    /// `key` got a frame: return what it was owed and start collecting anew.
+    /// The entries stay in the order they were last served, oldest first.
+    fn take(&mut self, key: &K) -> Owed {
+        let owed = match self.entries.iter().position(|(k, _)| k == key) {
             Some(i) => self.entries.remove(i).1,
             None => {
-                if self.entries.len() >= MAX_LEDGER_CLIENTS {
+                if self.entries.len() >= MAX_LEDGER_BUFFERS {
                     self.entries.remove(0);
                 }
                 Owed::whole()
             }
         };
-        self.entries.push((client.clone(), Owed::default()));
+        self.entries.push((key.clone(), Owed::default()));
         owed
     }
 
-    /// `client`'s copy failed after its damage was decided: owe it everything.
-    fn mark_full(&mut self, client: &K) {
-        if let Some((_, owed)) = self.entries.iter_mut().find(|(k, _)| k == client) {
+    /// `key`'s copy failed after its damage was decided: owe it everything.
+    fn mark_full(&mut self, key: &K) {
+        if let Some((_, owed)) = self.entries.iter_mut().find(|(k, _)| k == key) {
             *owed = Owed::whole();
         }
     }
 
-    fn forget(&mut self, client: &K) {
-        self.entries.retain(|(k, _)| k != client);
+    fn forget(&mut self, key: &K) {
+        self.entries.retain(|(k, _)| k != key);
     }
 }
 
 /// Note a capture's damage, then split the waiters: plain copies and copies whose
-/// client is owed something are served, the rest wait for the next change.
-/// `info` gives a waiter's `(with_damage, client)`.
+/// buffer is owed something are served, the rest wait for the next change.
+/// `info` gives a waiter's `(with_damage, ledger key)`.
 fn split_ready<T, K: PartialEq + Clone>(
     ledger: &mut Ledger<K>,
     damage: &[Rectangle<i32, BufferCoord>],
@@ -233,8 +243,8 @@ fn split_ready<T, K: PartialEq + Clone>(
 ) -> (Vec<T>, Vec<T>) {
     ledger.note(damage);
     waiters.into_iter().partition(|w| {
-        let (with_damage, client) = info(w);
-        !with_damage || ledger.owes(&client)
+        let (with_damage, key) = info(w);
+        !with_damage || ledger.owes(&key)
     })
 }
 
@@ -327,20 +337,12 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for TheCore {
             _ => {}
         }
     }
-
-    /// Also runs when the client disconnects. Its damage history goes with it; if it
-    /// still holds another manager, its next copy just reports the whole frame.
-    fn destroyed(state: &mut Self, client: ClientId, _manager: &ZwlrScreencopyManagerV1, _data: &()) {
-        for shape in &mut state.screencopy_shapes {
-            shape.ledger.forget(&client);
-        }
-    }
 }
 
 impl Dispatch<ZwlrScreencopyFrameV1, FrameState> for TheCore {
     fn request(
         state: &mut Self,
-        client: &Client,
+        _client: &Client,
         frame: &ZwlrScreencopyFrameV1,
         request: zwlr_screencopy_frame_v1::Request,
         data: &FrameState,
@@ -350,16 +352,16 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameState> for TheCore {
         use zwlr_screencopy_frame_v1::Request;
         match request {
             Request::Copy { buffer } => {
-                state.screencopy_enqueue(frame.clone(), buffer, data.clone(), false, client.id());
+                state.screencopy_enqueue(frame.clone(), buffer, data.clone(), false);
             }
             // copy_with_damage waits for a change, and OWES a damage event right
             // before ready (the protocol is not optional about it). An empty damage
             // union reads as "nothing changed" and freezes the consumer's stream
             // (review), so a served one always reports at least one rectangle: what
-            // changed since this client's last copy, or the whole frame when that is
+            // changed since this buffer was last filled, or the whole frame when that is
             // unknown (see `Owed::events`).
             Request::CopyWithDamage { buffer } => {
-                state.screencopy_enqueue(frame.clone(), buffer, data.clone(), true, client.id());
+                state.screencopy_enqueue(frame.clone(), buffer, data.clone(), true);
             }
             Request::Destroy => {}
             _ => {}
@@ -447,7 +449,6 @@ impl TheCore {
         buffer: WlBuffer,
         data: FrameState,
         with_damage: bool,
-        client: ClientId,
     ) {
         if self.screencopy_pending.len() + self.screencopy_held.len() >= MAX_QUEUED {
             // The queue is the flood surface the inline path did not have (review).
@@ -465,7 +466,6 @@ impl TheCore {
             buffer,
             data,
             with_damage,
-            client,
         });
         self.screencopy_arm_drain(true);
     }
@@ -526,6 +526,19 @@ impl TheCore {
         let woken = take_where(&mut self.screencopy_held, pred);
         self.screencopy_pending.extend(woken);
         self.screencopy_arm_drain(false);
+    }
+
+    /// A client buffer is gone: its damage history goes with it. A later buffer
+    /// with a reused protocol id has a new `ObjectId`, and starts owed the whole
+    /// frame either way.
+    pub(crate) fn screencopy_buffer_destroyed(&mut self, buffer: &WlBuffer) {
+        if self.screencopy_shapes.is_empty() {
+            return;
+        }
+        let id = buffer.id();
+        for shape in &mut self.screencopy_shapes {
+            shape.ledger.forget(&id);
+        }
     }
 
     /// Fail the copies whose screen went away or moved, and free its targets. Runs
@@ -600,7 +613,7 @@ impl TheCore {
     }
 
     /// Render the shape once into its kept target, then blit the result into every
-    /// waiter that is due (`ready`, or `failed` on any problem). Waiters whose client
+    /// waiter that is due (`ready`, or `failed` on any problem). Waiters whose buffer
     /// has seen everything go back to the held list. Forces opaque alpha
     /// (post-composite alpha is meaningless).
     fn screencopy_serve_group(&mut self, key: ShapeKey, waiters: Vec<PendingCopy>) {
@@ -704,7 +717,7 @@ struct ServeSink<'a> {
     serve: Vec<PendingCopy>,
     /// Nothing new for them; they wait for the next damaged render.
     hold: Vec<PendingCopy>,
-    ledger: &'a mut Ledger<ClientId>,
+    ledger: &'a mut Ledger<ObjectId>,
 }
 
 impl CaptureSink for ServeSink<'_> {
@@ -715,7 +728,7 @@ impl CaptureSink for ServeSink<'_> {
     ) -> bool {
         let waiters = std::mem::take(&mut self.waiters);
         let (serve, hold) = split_ready(self.ledger, damage, waiters, |p| {
-            (p.with_damage, p.client.clone())
+            (p.with_damage, p.ledger_key())
         });
         self.serve = serve;
         self.hold = hold;
@@ -744,18 +757,18 @@ impl ServeSink<'_> {
 /// never got this one.
 fn serve_one(
     p: &PendingCopy,
-    ledger: &mut Ledger<ClientId>,
+    ledger: &mut Ledger<ObjectId>,
     pixels: &[u8],
     size: Size<i32, BufferCoord>,
 ) {
     let (sw, sh) = (size.w.max(0) as usize, size.h.max(0) as usize);
     if let Err(reason) = blit_into_shm(&p.buffer, pixels, sw, sh) {
         tracing::warn!(reason, "screencopy: blit rejected");
-        ledger.mark_full(&p.client);
+        ledger.mark_full(&p.ledger_key());
         p.frame.failed();
         return;
     }
-    let owed = ledger.take(&p.client);
+    let owed = ledger.take(&p.ledger_key());
     // The blit un-flipped the read-back, so the buffer really is top-down now and
     // no y_invert is owed.
     p.frame.flags(zwlr_screencopy_frame_v1::Flags::empty());
@@ -887,7 +900,7 @@ fn blit_bottom_up(
 
 #[cfg(test)]
 mod tests {
-    use super::{blit_bottom_up, split_ready, take_where, Ledger, Owed, MAX_LEDGER_CLIENTS, MAX_OWED_RECTS};
+    use super::{blit_bottom_up, split_ready, take_where, Ledger, Owed, MAX_LEDGER_BUFFERS, MAX_OWED_RECTS};
     use smithay::utils::{Buffer as BufferCoord, Rectangle, Size};
 
     fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, BufferCoord> {
@@ -962,7 +975,7 @@ mod tests {
         ledger.forget(&1);
         assert_eq!(ledger.take(&1), Owed::whole());
         // Filling the ledger pushes the oldest client out.
-        for c in 2..=MAX_LEDGER_CLIENTS as u32 {
+        for c in 2..=MAX_LEDGER_BUFFERS as u32 {
             ledger.take(&c);
         }
         ledger.take(&100);
@@ -973,7 +986,7 @@ mod tests {
     #[test]
     fn the_least_recently_served_client_is_evicted_first() {
         let mut ledger: Ledger<u32> = Ledger::default();
-        for c in 1..=MAX_LEDGER_CLIENTS as u32 {
+        for c in 1..=MAX_LEDGER_BUFFERS as u32 {
             ledger.take(&c);
         }
         // Client 1 copies again, so client 2 is now the stalest.
@@ -1070,6 +1083,29 @@ mod tests {
         // Nor one whose screen is unknown.
         let lost = FrameState { overlay_cursor: true, ..Default::default() };
         assert!(!cursor_wakes(&lost, p(10.0, 10.0), p(20.0, 20.0)));
+    }
+
+    #[test]
+    fn two_streams_on_one_connection_keep_separate_damage() {
+        // The portal runs every screencast over one connection; the ledger is keyed
+        // by buffer, so stream A's copies (buffers 10, 11) never clear stream B's
+        // (buffer 20).
+        let mut ledger: Ledger<u32> = Ledger::default();
+        let (serve, _) = split(&mut ledger, &[rect(0, 0, 100, 50)], vec![(true, 10)]);
+        assert_eq!(serve.len(), 1);
+        assert_eq!(ledger.take(&10), Owed::whole());
+        // Static screen, B's first copy_with_damage: still served, in full.
+        let (serve, hold) = split(&mut ledger, &[], vec![(true, 20)]);
+        assert_eq!((serve, hold), (vec![(true, 20)], vec![]));
+        assert_eq!(ledger.take(&20).events(frame()), vec![rect(0, 0, 100, 50)]);
+        // Damage, then A fills buffer 10 again: B is still owed that damage.
+        ledger.note(&[rect(5, 5, 5, 5)]);
+        ledger.take(&10);
+        assert!(ledger.owes(&20));
+        assert_eq!(ledger.take(&20).events(frame()), vec![rect(5, 5, 5, 5)]);
+        // A's second buffer was never filled: owed the whole frame. Per-buffer
+        // history can over-report for a stream, never under-report.
+        assert_eq!(ledger.take(&11), Owed::whole());
     }
 
     #[test]

@@ -267,7 +267,9 @@ impl CompositorHandler for TheCore {
 }
 
 impl BufferHandler for TheCore {
-    fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {}
+    fn buffer_destroyed(&mut self, buffer: &wl_buffer::WlBuffer) {
+        self.screencopy_buffer_destroyed(buffer);
+    }
 }
 
 impl ShmHandler for TheCore {
