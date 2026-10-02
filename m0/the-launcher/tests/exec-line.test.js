@@ -7,7 +7,12 @@ import Gio from 'gi://Gio';
 import system from 'system';
 
 import { ExecError, execArgv, parseExec, unescapeStringValue } from '../exec-line.js';
-import { appSliceArgv, spawnArgvOnCore, spawnOnCore } from '../apps.js';
+import {
+    appSliceArgv, procStartTime, recordLaunchedApp, spawnArgvOnCore, spawnOnCore,
+} from '../apps.js';
+
+// Launches below must not land in a record file from the environment.
+GLib.unsetenv('THESHELL_APP_PIDS_FILE');
 
 let failures = 0;
 function check(name, fn) {
@@ -249,6 +254,71 @@ check('spawnArgvOnCore fallback: own session, same pid', () => {
     GLib.unlink(out);
     GLib.rmdir(dir);
 });
+
+// The dev supervisor's record of launched apps: spawnArgvOnCore writes
+// "<pid> <starttime>" when app.slice is off, and the supervisor's shell helper
+// (m0/session/lib/dev-app-pids.sh) agrees the entry is alive and stops it.
+check('fallback launches are recorded for the dev supervisor', () => {
+    if (!GLib.find_program_in_path('setsid')) return;
+    GLib.unsetenv('THESHELL_APP_SLICE');
+    const dir = GLib.dir_make_tmp('exec-line-XXXXXX');
+    const file = GLib.build_filenamev([dir, 'dev-apps']);
+    eq(recordLaunchedApp(1, null), false, 'no file, no record');
+    eq(recordLaunchedApp(1, 'relative/path'), false, 'relative file refused');
+    eq(procStartTime(0), null, 'pid 0');
+    eq(procStartTime(2 ** 30), null, 'missing pid');
+    GLib.setenv('THESHELL_APP_PIDS_FILE', file, true);
+    let pid = 0;
+    try {
+        pid = spawnArgvOnCore(['sleep', '60'], 'test');
+    } finally {
+        GLib.unsetenv('THESHELL_APP_PIDS_FILE');
+    }
+    if (!pid) throw new Error('spawn failed');
+    const ourStart = procStartTime(pid);
+    try {
+        checkRecord(pid, file);
+    } finally {
+        // Our own sleep, by the pid we got back, only while it is still ours.
+        if (ourStart !== null && procStartTime(pid) === ourStart) GLib.spawn_command_line_sync(`kill ${pid}`);
+        if (GLib.file_test(file, GLib.FileTest.EXISTS)) GLib.unlink(file);
+        GLib.rmdir(dir);
+    }
+});
+
+function checkRecord(pid, file) {
+    const text = new TextDecoder().decode(GLib.file_get_contents(file)[1]);
+    const start = procStartTime(pid);
+    eq(text, `${pid} ${start}\n`, 'record line');
+    const mode = Gio.File.new_for_path(file)
+        .query_info('unix::mode', Gio.FileQueryInfoFlags.NONE, null)
+        .get_attribute_uint32('unix::mode') & 0o777;
+    eq(mode.toString(8), '600', 'record file mode');
+    const lib = GLib.build_filenamev([GLib.path_get_dirname(import.meta.url.replace('file://', '')),
+        '..', '..', 'session', 'lib', 'dev-app-pids.sh']);
+    const sh = (script) => {
+        const [, , , status] = GLib.spawn_sync(null,
+            ['bash', '-c', `. "$1" && ${script}`, 'bash', lib, String(pid), start, file],
+            null, GLib.SpawnFlags.SEARCH_PATH, null);
+        return GLib.spawn_check_wait_status(status) ? 0 : 1;
+    };
+    const shOk = (script) => {
+        try {
+            return sh(script) === 0;
+        } catch (e) {
+            return false;
+        }
+    };
+    eq(shOk('dev_app_alive "$2" "$3"'), true, 'shell agrees the entry is alive');
+    eq(shOk('dev_app_alive "$2" "$(( $3 + 1 ))"'), false, 'shell rejects a wrong start time');
+    shOk('dev_app_pids_stop "$4"');
+    const deadline = GLib.get_monotonic_time() + 3_000_000;
+    while (procStartTime(pid) === start && GLib.get_monotonic_time() < deadline) {
+        GLib.MainContext.default().iteration(false);
+        GLib.usleep(20_000);
+    }
+    eq(procStartTime(pid) === start, false, 'stopped by the supervisor helper');
+}
 
 if (failures) {
     printerr(`${failures} exec-line check(s) failed`);

@@ -208,7 +208,9 @@ export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null, ex
             | GLib.SpawnFlags.STDERR_TO_DEV_NULL,
         null
     );
-    return ok && Number.isInteger(pid) && pid > 0 ? pid : 0;
+    if (!ok || !Number.isInteger(pid) || pid <= 0) return 0;
+    if (!usesAppSlice()) recordLaunchedApp(pid);
+    return pid;
 }
 
 // Open a file or URI with its default handler, ON the Core: the handler is
@@ -252,8 +254,9 @@ export function openUriOnCore(uri) {
 // an app left in the bar's or wallpaper's group would die with it. A freshly
 // spawned child is never a group leader, so setsid execs in place and the pid
 // the caller gets back is still the app's.
+// The dev supervisor still stops these apps at shutdown: see recordLaunchedApp.
 export function appSliceArgv(argv) {
-    if (GLib.getenv('THESHELL_APP_SLICE') !== '1' || !GLib.find_program_in_path('systemd-run')) {
+    if (!usesAppSlice()) {
         return GLib.find_program_in_path('setsid') ? ['setsid', '--', ...argv] : argv;
     }
     return ['systemd-run', '--user', '--scope', '--quiet', '--collect',
@@ -263,6 +266,53 @@ export function appSliceArgv(argv) {
         '--property=After=workspace-session.target',
         '--property=BindsTo=workspace-session.target',
         '--', ...argv];
+}
+
+// Whether launches go into app.slice (a systemd session with systemd-run).
+export function usesAppSlice() {
+    return GLib.getenv('THESHELL_APP_SLICE') === '1' && GLib.find_program_in_path('systemd-run') !== null;
+}
+
+// Field 22 of /proc/<pid>/stat: the start time in clock ticks since boot, as a
+// string, or null when the process is gone. Fields are counted after the last
+// ')', because the command name may hold spaces and parentheses.
+export function procStartTime(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return null;
+    try {
+        const [ok, bytes] = GLib.file_get_contents(`/proc/${pid}/stat`);
+        if (!ok) return null;
+        const text = new TextDecoder().decode(bytes);
+        const fields = text.slice(text.lastIndexOf(')') + 2).trim().split(' ');
+        const start = fields[19]; // fields[0] is field 3
+        return start && /^[0-9]+$/.test(start) ? start : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+// Record a launched app for the dev supervisor, which exports
+// THESHELL_APP_PIDS_FILE. Without app.slice the app runs in a session of its
+// own, outside the process groups the supervisor kills at shutdown, so the
+// supervisor reads "<pid> <starttime>" lines from this file and stops each app
+// whose start time still matches (m0/session/lib/dev-app-pids.sh). The file is
+// created private (0600); each record is one short append. Returns whether a
+// line was written. Never throws: a launch must not fail over bookkeeping.
+export function recordLaunchedApp(pid, file = GLib.getenv('THESHELL_APP_PIDS_FILE')) {
+    if (!file || !GLib.path_is_absolute(file)) return false;
+    const start = procStartTime(pid);
+    if (start === null) return false; // already gone: nothing to stop later
+    try {
+        const stream = Gio.File.new_for_path(file).append_to(Gio.FileCreateFlags.PRIVATE, null);
+        try {
+            stream.write_all(new TextEncoder().encode(`${pid} ${start}\n`), null);
+        } finally {
+            stream.close(null);
+        }
+        return true;
+    } catch (e) {
+        logError(e, 'apps: could not record a launched app for the supervisor');
+        return false;
+    }
 }
 
 // mtime (unix seconds) of a path, or 0 when unreadable — sorts degrade, never throw.
@@ -373,6 +423,7 @@ export function scanAppImages(apps) {
                         null
                     );
                     reap(pid); // no zombies in a resident process
+                    if (!usesAppSlice()) recordLaunchedApp(pid);
                     return Number.isInteger(pid) && pid > 0 ? pid : 0;
                 },
             });
