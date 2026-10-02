@@ -22,7 +22,7 @@
 //! `SIGHUP` re-reads the config and swaps the upstreams and policy in place,
 //! without dropping the listening sockets.
 
-use the_resolver::{config, handler, server};
+use the_resolver::{config, handler, server, DEFAULT_LOG_FILTER};
 
 use std::process::ExitCode;
 use std::time::Instant;
@@ -41,10 +41,13 @@ mod exit {
 }
 
 fn main() -> ExitCode {
+    // RUST_LOG, when set and valid, replaces the default filter entirely, so
+    // `RUST_LOG=hickory_server=info` brings the per-query lines back for
+    // debugging.
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER)),
         )
         .init();
 
@@ -89,6 +92,9 @@ fn main() -> ExitCode {
     };
 
     if check_only {
+        for warning in config.warnings() {
+            eprintln!("warning: {warning}");
+        }
         println!(
             "config OK: {} upstream(s), strategy {:?}, listening on {}",
             config.servers.len(),
@@ -162,6 +168,9 @@ async fn run_probe(config: &Config, name: &str) -> ExitCode {
 }
 
 async fn run(config: Config) -> ExitCode {
+    for warning in config.warnings() {
+        tracing::warn!("the-resolver: {warning}");
+    }
     let handler = handler::Reloadable::new(match handler::build_catalog(&config) {
         Ok(c) => c,
         Err(e) => {
@@ -218,6 +227,9 @@ async fn run(config: Config) -> ExitCode {
                 match load().and_then(|c| handler::build_catalog(&c).map(|cat| (c, cat))) {
                     Ok((new_config, catalog)) => {
                         handler.replace(catalog);
+                        for warning in new_config.warnings() {
+                            tracing::warn!("the-resolver: {warning}");
+                        }
                         tracing::info!(
                             servers = new_config.servers.len(),
                             strategy = ?new_config.strategy,

@@ -36,7 +36,7 @@ Remove the comments from this example before saving: the parser requires JSON.
       "path": "/dns-query" },
     { "address": "192.168.1.1", "protocol": "udp" }
   ],
-  "cacheSize": 1024,                // responses
+  "cacheSize": 1024,                // responses, at most 4096
   "timeoutMs": 3000,                // per attempt, clamped 200..30000
   "attempts": 2                     // clamped 1..5
 }
@@ -48,10 +48,33 @@ name. `port` is optional and defaults to the protocol's standard port; `path`
 defaults to `/dns-query` for HTTPS. Settings offers presets from
 [config/dns-providers.json](config/dns-providers.json).
 
+A `udp` upstream also gets a TCP connection on the same port. When an answer
+is too big for a datagram, the upstream sets the truncation bit, and the
+resolver asks again over TCP. A `tcp` upstream uses TCP only.
+
+`cacheSize` counts cached answers, not bytes, and may be at most 4096. The
+cache has no way to weigh answers, so this cap keeps large answers from
+pushing the service past its memory limit.
+
 Invalid configuration exits with code 78 (`EX_CONFIG`) and an explanation.
 Validation rejects non-loopback listeners, upstreams that point back to a
 listener, missing TLS/HTTPS names, an empty upstream list, and unknown keys,
 among other checks in [config.rs](the-resolver/src/config.rs).
+
+### Loopback upstreams
+
+Validation refuses `127.0.0.53` and `127.0.0.54` on port 53, which are
+systemd-resolved's local listeners. Once the resolver is on, NetworkManager
+gives its address to systemd-resolved as the DNS server, so resolved forwards
+to this resolver. An upstream pointing back at resolved would send every query
+around that loop until it times out. Validation also refuses `0.0.0.0` and
+`::` as upstreams.
+
+Other loopback upstreams, such as a local unbound or dnscrypt-proxy on
+`127.0.0.1:5353`, are allowed. `--check` prints a warning for each one, and
+the daemon logs it on start and reload. Such a server must have its own
+upstreams. A local cache that forwards to the system's DNS settings, such as
+NetworkManager's dnsmasq, loops the same way resolved would.
 
 ## Installation and commands
 
@@ -84,6 +107,26 @@ listener changes require a restart. Invalid configuration leaves the running
 configuration in place. The command's exit status only confirms signal delivery.
 Check `journalctl -u workspace-resolver -n 20` for `the-resolver: reloaded` or
 `the-resolver: reload refused`.
+
+## Limits and logging
+
+The resolver answers at most 512 lookups at once, across UDP and TCP. Lookups
+past that get an immediate SERVFAIL, and the journal gets one warning per 10
+seconds while that lasts. At most 128 TCP connections can be open at once.
+Past that the resolver stops accepting, and new connections wait in the
+kernel's queue until one closes. A TCP connection closes after 10 seconds
+without a query. These limits keep a flood from a local process, including a
+Flatpak app, from pushing the service past its 512 MB memory limit.
+
+The default log level hides hickory's per-query lines, which name the client
+address and the name looked up. Set `RUST_LOG` in a unit drop-in to change
+that, for example `Environment=RUST_LOG=info` to see every query while
+debugging.
+
+If the process exits with an error or the kernel kills it, systemd restarts it
+after 1 second. Each further automatic restart waits longer, up to 10 seconds,
+until someone starts the unit by hand. The unit never stops retrying, because
+the machine has no DNS while the resolver is down.
 
 ## Service permissions
 

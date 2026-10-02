@@ -8,8 +8,11 @@ After=network.target
 Before=nss-lookup.target
 Wants=nss-lookup.target
 
-StartLimitIntervalSec=60
-StartLimitBurst=5
+# Never give up restarting. While the resolver is on, NetworkManager points
+# the machine's DNS at 127.0.0.60, so a unit that hit a start limit and stayed
+# failed would leave the machine with no DNS until someone ran
+# `systemctl reset-failed`. RestartSteps below spaces the retries out instead.
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec
@@ -25,12 +28,27 @@ Restart=on-failure
 # clean exit and would NOT restart under on-failure. Force it: reload must
 # degrade to restart, never to "no DNS".
 RestartForceExitStatus=SIGHUP
-RestartSec=2
-# A backstop, not a budget: the cache is bounded by config (cacheSize, validated
-# against a hard limit of 100k responses — tens of megabytes even for large
-# answers), so a resolver anywhere near this is a bug — and a restart with an
+# Back-off: the first automatic restart comes after 1 s, and the delay grows
+# over 3 steps to 10 s, where it stays. systemd counts automatic restarts until
+# someone starts the unit by hand, so a resolver that has crashed many times
+# loses up to 10 s of DNS per crash, never more. A config that keeps failing
+# retries six times a minute and comes back on its own once the file is fixed.
+# RestartSteps and RestartMaxDelaySec need systemd 254 or newer, which every
+# distro we test ships. Older systemd ignores both keys with a warning and
+# retries every second.
+RestartSec=1
+RestartSteps=3
+RestartMaxDelaySec=10
+# A backstop, not a budget. The process caps lookups in flight (512), open TCP
+# connections (128), and cached answers (cacheSize, at most 4096). Normal
+# answers keep all of that in the tens of megabytes. A local process that asks
+# for many huge answers on purpose can still get here, and a restart with an
 # empty cache beats a machine with no memory.
 MemoryMax=512M
+# Every lookup in flight can hold one upstream socket per raced server, on top
+# of the client TCP connections. The default soft limit of 1024 is too close to
+# those caps; this leaves room.
+LimitNOFILE=8192
 
 # --- privilege -----------------------------------------------------------
 # The only thing this needs root for is binding port 53. It gets that one
