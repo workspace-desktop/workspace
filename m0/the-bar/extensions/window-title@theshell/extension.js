@@ -75,14 +75,11 @@ export function enable(ctx) {
                 if (disposed) return;
                 if (error) { showIdle(); return; }
                 proxy = p;
-                // The properties are EmitsChangedSignal=false, so the cache never
-                // updates by itself. The core sends Changed for any window list or
-                // title change and FocusChanged for focus moves: each one re-reads
-                // the properties, instead of a GetAll every few seconds.
-                ctx.subscribeSignal(proxy, 'FocusChanged', refreshProps);
-                ctx.subscribeSignal(proxy, 'Changed', refreshProps);
-                // A restarted core sends nothing until something changes.
-                ctx.connect(proxy, 'notify::g-name-owner', refreshProps);
+                ctx.subscribeSignal(proxy, 'FocusChanged', sync);
+                ctx.subscribeSignal(proxy, 'Changed', sync);
+                // Properties are EmitsChangedSignal=false: re-pull on our own
+                // schedule too, so a title change without a focus change lands.
+                ctx.timeoutAddSeconds(3, () => { refreshProps(); return GLib.SOURCE_CONTINUE; });
                 refreshProps();
             });
     } catch (e) {
@@ -92,25 +89,13 @@ export function enable(ctx) {
 
     // The host caches properties at proxy init; force-refresh via Properties.Get
     // (dotted name → the GIO proxy routes it to the Properties interface).
-    // One GetAll in flight at a time: a terminal retitling itself on every
-    // keystroke sends a burst of Changed, and the burst gets one more read
-    // after the current one, not one read each.
-    let inFlight = false;
-    let again = false;
     function refreshProps() {
         if (!proxy || disposed) return;
-        if (inFlight) {
-            again = true;
-            return;
-        }
-        inFlight = true;
-        again = false;
         proxy.call(
             'org.freedesktop.DBus.Properties.GetAll',
             new GLib.Variant('(s)', ['org.theshell.Windows1']),
             Gio.DBusCallFlags.NONE, -1, null,
             (p, res) => {
-                inFlight = false;
                 if (disposed) return;
                 try {
                     const [props] = p.call_finish(res).deep_unpack();
@@ -119,7 +104,6 @@ export function enable(ctx) {
                     }
                     sync();
                 } catch (e) { /* Core absent: keep idle label */ }
-                if (again) refreshProps();
             });
     }
 
