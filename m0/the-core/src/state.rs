@@ -4045,35 +4045,8 @@ pub struct ClientState {
     /// May this client bind `zwlr_screencopy_v1`? Decided ONCE, from the connecting
     /// socket's peer credentials, before the client has sent a single request — so the
     /// answer cannot be influenced by anything the client does later. See
-    /// [`crate::authz::pid_is_screencast_portal`].
+    /// [`crate::authz::peer_is_screencast_portal`].
     pub screencast_allowed: bool,
-}
-
-/// The pid on the other end of a connected AF_UNIX socket, or `None`.
-///
-/// `UnixStream::peer_cred` is still nightly-only, so this is the `SO_PEERCRED`
-/// getsockopt it wraps. The kernel fills the struct at CONNECT time, so it cannot be
-/// spoofed by the peer and stays valid even if the peer later execs or exits.
-fn peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
-    use std::os::fd::AsRawFd;
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `cred` is a correctly sized, initialised `ucred` and `len` describes it;
-    // the fd is borrowed from a live `UnixStream` for the duration of the call.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            std::ptr::addr_of_mut!(cred).cast::<libc::c_void>(),
-            &mut len,
-        )
-    };
-    (rc == 0 && cred.pid > 0).then_some(cred.pid as u32)
 }
 
 impl ClientState {
@@ -4081,8 +4054,8 @@ impl ClientState {
     /// screencast permission from the socket's peer credentials while they are still
     /// unambiguous (the peer is alive and has done nothing yet).
     fn for_stream(stream: &std::os::unix::net::UnixStream) -> Self {
-        let screencast_allowed = peer_pid(stream)
-            .is_some_and(crate::authz::pid_is_screencast_portal);
+        use std::os::fd::AsFd;
+        let screencast_allowed = crate::authz::peer_is_screencast_portal(stream.as_fd());
         Self {
             compositor_state: CompositorClientState::default(),
             screencast_allowed,
