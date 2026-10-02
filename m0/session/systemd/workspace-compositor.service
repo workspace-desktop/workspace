@@ -20,6 +20,9 @@ Slice=session.slice
 Type=exec
 # The units append here so the crash notice's "Open logs" has a real file.
 StateDirectory=workspace
+# 0700, the same in every unit: systemd resets the directory to this mode on each
+# start, and the log in it is private.
+StateDirectoryMode=0700
 StandardOutput=append:%S/workspace/session.log
 StandardError=append:%S/workspace/session.log
 # Pass workspace-wayland.socket's fd to the-core (LISTEN_FDS); names differ so

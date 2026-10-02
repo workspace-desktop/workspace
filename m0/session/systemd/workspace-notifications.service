@@ -13,6 +13,9 @@ StartLimitBurst=6
 [Service]
 Type=exec
 StateDirectory=workspace
+# 0700, the same in every unit: systemd resets the directory to this mode on each
+# start, and the log in it is private.
+StateDirectoryMode=0700
 StandardOutput=append:%S/workspace/session.log
 StandardError=append:%S/workspace/session.log
 Environment=WAYLAND_DISPLAY=wayland-0

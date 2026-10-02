@@ -611,7 +611,8 @@ function restore() {
 function markDone() {
     if (DRY_RUN) return;
     try {
-        GLib.mkdir_with_parents(stateDir, 0o755);
+        // 0700: the state directory also holds the private session log.
+        GLib.mkdir_with_parents(stateDir, 0o700);
         GLib.file_set_contents(MARKER, `${GLib.DateTime.new_now_local().format('%FT%T')}\n`);
     } catch (e) {
         // If the marker cannot be written the wizard reappears next login. Annoying,

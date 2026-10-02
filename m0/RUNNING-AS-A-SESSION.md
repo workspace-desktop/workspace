@@ -140,6 +140,7 @@ release notes and `m0/BUILD-INFO`. Build from source if they do not match your s
 ## Logs and recovery
 
 The installed session appends logs to `~/.local/state/workspace/session.log`.
+The directory is mode 0700 and the log 0600; each login resets both.
 Startup failures can also appear in `journalctl --user -u workspace-compositor.service`.
 Inspect both if no session log appears. Redact private paths, window titles, and
 other personal data before attaching logs to a public issue.

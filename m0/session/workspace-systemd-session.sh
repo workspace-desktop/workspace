@@ -26,8 +26,15 @@ export THESHELL_APP_SLICE=1
 # On some systemd versions stdio setup runs BEFORE StateDirectory= creates the
 # directory, and the spawn dies with status=209/STDOUT on a fresh machine.
 # Guarantee it here, where nothing has raced yet.
+#
+# The directory is private (0700) and the log is 0600: the log records app names,
+# window titles and file paths, and other local users have no business reading it.
+# The units set StateDirectoryMode=0700 as well, because systemd resets the
+# directory's mode to that value on every unit start. The chmod calls fix an
+# older install that created both world-readable.
 _state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/workspace"
-mkdir -p "$_state_dir" 2>/dev/null || true
+(umask 077 && mkdir -p "$_state_dir") 2>/dev/null || true
+chmod 0700 "$_state_dir" 2>/dev/null || true
 
 # Rotate session.log before anything opens it. SIX units append to this one file
 # with O_APPEND and nothing ever truncates it, so its size is bounded only by how
@@ -48,9 +55,15 @@ fi
 # A start marker, so "did the session script even run?" is answerable from the log
 # alone. A login that fails BEFORE this line failed outside Workspace (the display
 # manager never handed off); one that fails after it is ours to explain.
-printf '=== workspace session start: %s ===\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" >> "$_log" 2>/dev/null || true
-unset _sz _log _log_max
+# The umask makes a new log 0600. The units open it with O_APPEND later and keep
+# whatever mode it already has.
+(umask 077 && printf '=== workspace session start: %s ===\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" >> "$_log") 2>/dev/null || true
+for _f in "$_log" "$_log.1"; do
+    # -f and not -L: chmod follows a symlink, and the log must never be one.
+    [ -f "$_f" ] && [ ! -L "$_f" ] && chmod 0600 "$_f" 2>/dev/null
+done
+unset _sz _log _log_max _f
 
 # X11 bridge: when xwayland-satellite is installed, its unit (see
 # workspace-xwayland.service) serves DISPLAY :12 — publish it so X11-only
@@ -251,7 +264,7 @@ while true; do
     # ("Workspace recovered from a crash"). Written HERE, not from the unit's
     # ExecStopPost, because systemctl-kill / SIGKILL bypasses ExecStopPost.
     _sd="${XDG_STATE_HOME:-$HOME/.local/state}/workspace"
-    mkdir -p "$_sd" 2>/dev/null && {
+    (umask 077 && mkdir -p "$_sd") 2>/dev/null && {
         printf 'result=%s
 status=%s
 when=%s

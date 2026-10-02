@@ -136,7 +136,11 @@ echo "[supervisor] backend: $BACKEND"
 if [ "$BACKEND" = tty ]; then
     LOG_DIR="${XDG_STATE_HOME:-${HOME:-/tmp}/.local/state}/theshell"
     LOG_FILE="$LOG_DIR/session.log"
-    mkdir -p "$LOG_DIR" 2>/dev/null || true
+    # Private: the log records app names, window titles and file paths. 0700 for
+    # the directory and 0600 for the log, also when an older run created them
+    # world-readable. umask only in subshells: the session's apps inherit ours.
+    (umask 077 && mkdir -p "$LOG_DIR") 2>/dev/null || true
+    chmod 0700 "$LOG_DIR" 2>/dev/null || true
     # Never open a non-regular session.log: `>>` on a FIFO blocks until a reader
     # appears, which would hang the login before the compositor starts — the exact
     # failure the /dev/null fallback exists to prevent.
@@ -151,7 +155,8 @@ if [ "$BACKEND" = tty ]; then
         # Probe writability first: `[ -d $LOG_DIR ]` doesn't prove the file is
         # writable, and keeping GDM's pipe on a failed redirect re-creates the
         # blocking-write hazard. If the log can't be opened, discard output.
-        if : >>"$LOG_FILE" 2>/dev/null; then
+        if (umask 077 && : >>"$LOG_FILE") 2>/dev/null; then
+            [ -L "$LOG_FILE" ] || chmod 0600 "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || true
             exec >>"$LOG_FILE" 2>&1
             echo "[supervisor] logging to $LOG_FILE"
         else
