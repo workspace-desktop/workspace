@@ -225,6 +225,10 @@ impl PointerGrab<TheCore> for DragTileGrab {
             // and rearrange the workspace.
             data.queue_redraw();
         }
+        // Wherever it ended up (dropped on another screen, or snapped back to the one
+        // it left), it may now sit under another scale than the motion last sent.
+        // No commit has to follow a snap-back, so the commit path would not catch it.
+        data.update_preferred_scale_of(&self.window);
 
         // Drag is over — remove the preview pill.
         data.clear_drag_preview();
