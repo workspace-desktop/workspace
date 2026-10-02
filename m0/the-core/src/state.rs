@@ -972,7 +972,7 @@ impl TheCore {
                         DbusCmd::Confirm { title, body, reply, mode } => {
                             data.state.spawn_prompt_ui(&title, &body, reply, mode)
                         }
-                        DbusCmd::CancelPrompt => data.state.cancel_prompt(),
+                        DbusCmd::CancelPrompt(owner) => data.state.cancel_prompt(&owner),
                         DbusCmd::ModalResult { choice, ns } => {
                             data.state.deliver_modal_result(choice, ns)
                         }
@@ -3162,9 +3162,16 @@ impl TheCore {
         }
     }
 
-    /// Cancel the one active/pending trusted prompt and resolve its caller immediately.
-    /// The portal reaches this only through its inherited capability fd.
-    pub fn cancel_prompt(&mut self) {
+    /// Cancel the active trusted prompt and resolve its caller immediately, but only if
+    /// that prompt answers `owner`'s request. The portal reaches this only through its
+    /// inherited capability fd. A cancel for a request that was already answered (an
+    /// AUTH refused because the bar's confirm was up, racing its CANCEL_AUTH) or for
+    /// some other request leaves the current prompt alone.
+    pub fn cancel_prompt(&mut self, owner: &async_channel::WeakSender<String>) {
+        if !cancel_owns_pending(self.pending_confirm.as_ref().map(|(r, _)| r), owner) {
+            tracing::debug!("prompt cancel does not match the pending request; ignoring");
+            return;
+        }
         if let Some((reply, _)) = self.pending_confirm.take() {
             let _ = reply.try_send("cancel".to_string());
         }
@@ -4090,6 +4097,19 @@ impl ClientData for ClientState {
     }
 }
 
+/// Does a cancel from `owner` belong to the pending prompt request? Only when the
+/// pending reply channel is the very channel `owner` points at. A dropped owner (its
+/// request was already answered) matches nothing.
+fn cancel_owns_pending(
+    pending: Option<&async_channel::Sender<String>>,
+    owner: &async_channel::WeakSender<String>,
+) -> bool {
+    match (pending, owner.upgrade()) {
+        (Some(pending), Some(owner)) => pending.same_channel(&owner),
+        _ => false,
+    }
+}
+
 /// The public prefix of every modal namespace token.
 const MODAL_NS_PREFIX: &str = "theshell-prompt-";
 
@@ -4136,7 +4156,23 @@ fn modal_namespace_token() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{loggable_namespace, modal_namespace_token};
+    use super::{cancel_owns_pending, loggable_namespace, modal_namespace_token};
+
+    #[test]
+    fn a_cancel_only_reaches_its_own_request() {
+        let (bar_reply, _bar_rx) = async_channel::bounded::<String>(1);
+        let (auth_reply, _auth_rx) = async_channel::bounded::<String>(1);
+        let auth_owner = auth_reply.downgrade();
+        // The portal's AUTH is the pending prompt: its cancel applies.
+        assert!(cancel_owns_pending(Some(&auth_reply), &auth_owner));
+        // The bar's confirm is pending: the portal's cancel must not touch it.
+        assert!(!cancel_owns_pending(Some(&bar_reply), &auth_owner));
+        // The AUTH was refused and answered (its sender dropped): nothing matches,
+        // not even when nothing else is pending.
+        drop(auth_reply);
+        assert!(!cancel_owns_pending(Some(&bar_reply), &auth_owner));
+        assert!(!cancel_owns_pending(None, &auth_owner));
+    }
 
     #[test]
     fn the_modal_namespace_never_reaches_the_log() {
