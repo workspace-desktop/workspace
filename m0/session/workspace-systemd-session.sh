@@ -232,7 +232,7 @@ if [ -n "${THESHELL_XWS_BIN:-}" ]; then
         export DISPLAY=:12
         systemctl --user import-environment DISPLAY 2>/dev/null || true
         if command -v dbus-update-activation-environment >/dev/null 2>&1; then
-            dbus-update-activation-environment DISPLAY 2>/dev/null || true
+            timeout 5 dbus-update-activation-environment DISPLAY 2>/dev/null || true
         fi
     else
         unpublish_display

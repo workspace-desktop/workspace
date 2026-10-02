@@ -136,33 +136,42 @@ echo "[supervisor] backend: $BACKEND"
 if [ "$BACKEND" = tty ]; then
     LOG_DIR="${XDG_STATE_HOME:-${HOME:-/tmp}/.local/state}/theshell"
     LOG_FILE="$LOG_DIR/session.log"
-    # Private: the log records app names, window titles and file paths. 0700 for
-    # the directory and 0600 for the log, also when an older run created them
-    # world-readable. umask only in subshells: the session's apps inherit ours.
-    (umask 077 && mkdir -p "$LOG_DIR") 2>/dev/null || true
-    chmod 0700 "$LOG_DIR" 2>/dev/null || true
-    # Never open a non-regular session.log: `>>` on a FIFO blocks until a reader
-    # appears, which would hang the login before the compositor starts — the exact
-    # failure the /dev/null fallback exists to prevent.
-    if [ -e "$LOG_FILE" ] && [ ! -f "$LOG_FILE" ]; then
-        exec >/dev/null 2>&1
-    else
+    # Private: the log records app names, window titles and file paths. Log to the
+    # file only once the directory is 0700 and the log 0600, also when an older run
+    # created them world-readable. If either chmod fails, or the log is a symlink or
+    # not a regular file, write nothing to it: one warning goes to the journal and
+    # the output is discarded. Never keep GDM's pipe either: if it fills, a log
+    # write blocks the supervisor mid-cleanup and the session never ends. A FIFO
+    # would block the same way, on open. umask only in subshells: the session's
+    # apps inherit ours.
+    _log_ok=0
+    if (umask 077 && mkdir -p "$LOG_DIR") 2>/dev/null && chmod 0700 "$LOG_DIR" 2>/dev/null \
+        && [ ! -L "$LOG_FILE" ] && { [ ! -e "$LOG_FILE" ] || [ -f "$LOG_FILE" ]; }; then
         # Bound growth: the log appends across session restarts, and verbose Core
         # tracing would otherwise grow it without limit. Keep one 10MB generation.
         if [ "$(stat -c %s "$LOG_FILE" 2>/dev/null || echo 0)" -gt 10485760 ]; then
             mv -f "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || true
         fi
-        # Probe writability first: `[ -d $LOG_DIR ]` doesn't prove the file is
-        # writable, and keeping GDM's pipe on a failed redirect re-creates the
-        # blocking-write hazard. If the log can't be opened, discard output.
-        if (umask 077 && : >>"$LOG_FILE") 2>/dev/null; then
-            [ -L "$LOG_FILE" ] || chmod 0600 "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || true
-            exec >>"$LOG_FILE" 2>&1
-            echo "[supervisor] logging to $LOG_FILE"
-        else
-            exec >/dev/null 2>&1
+        # Creating the file also proves it is writable.
+        if (umask 077 && : >>"$LOG_FILE") 2>/dev/null && chmod 0600 "$LOG_FILE" 2>/dev/null; then
+            _log_ok=1
+            if [ -f "$LOG_FILE.1" ] && [ ! -L "$LOG_FILE.1" ]; then
+                chmod 0600 "$LOG_FILE.1" 2>/dev/null || true
+            fi
         fi
     fi
+    if [ "$_log_ok" = 1 ]; then
+        exec >>"$LOG_FILE" 2>&1
+        echo "[supervisor] logging to $LOG_FILE"
+    else
+        if command -v logger >/dev/null 2>&1; then
+            timeout 2 logger -t workspace-supervisor \
+                "cannot keep $LOG_FILE private (0700 directory, 0600 regular file); session output is discarded" \
+                2>/dev/null || true
+        fi
+        exec >/dev/null 2>&1
+    fi
+    unset _log_ok
 fi
 
 # Point clients at the Core's Wayland socket, and tell the Core to bind THAT name

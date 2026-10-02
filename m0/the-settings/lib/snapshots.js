@@ -145,7 +145,11 @@ export function takeSnapshot(reason, { protect = null, allowEmpty = false } = {}
         // The name has one-second precision: a second point with the same reason in
         // the same second gets its own directory rather than mixing into the first.
         // 0700, like the rest of the state directory (it holds the private session log).
+        // mkdir_with_parents keeps the mode of a directory that already exists, so an
+        // older install's 0755 is set to 0700 here, before anything is written into it.
         if (GLib.mkdir_with_parents(SNAP_ROOT, 0o700) !== 0) return null;
+        if (GLib.chmod(GLib.path_get_dirname(SNAP_ROOT), 0o700) !== 0 ||
+            GLib.chmod(SNAP_ROOT, 0o700) !== 0) return null;
         let dir = null;
         for (let n = 0; n < 100 && dir === null; n += 1) {
             const candidate = GLib.build_filenamev([SNAP_ROOT, n === 0 ? stamp : `${stamp}-${n + 1}`]);
