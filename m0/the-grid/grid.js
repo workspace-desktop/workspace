@@ -205,7 +205,12 @@ const MAX_WALL_PIXELS = 100_000_000;
 const wallCache = new Map();
 let wallChecked = new Set(); // keys whose stat (and maybe decode) started this open
 let wallSettled = new Set(); // keys whose check finished this open: cards are current
-const wallLoading = new Set(); // keys with a decode in flight
+let wallOpen = 0; // counts opens; a stat answering for an earlier open is ignored
+// key -> { token, stamp } of the newest decode started. A decode whose token is
+// no longer the newest (the file changed again and a fresh decode replaced it)
+// drops its result.
+const wallLoading = new Map();
+let wallDecodeSeq = 0;
 let wallWaiters = new Map(); // key -> [callback] from the current strip build
 
 function wallStamp(info) {
@@ -236,8 +241,10 @@ function wallDeliver(key, tex) {
 // then stream-decode at the card height. Each step is async, so a slow disk or
 // a large image never holds the grid's first frame.
 function wallDecode(key, path, targetH, stamp) {
-    wallLoading.add(key);
+    const token = ++wallDecodeSeq;
+    wallLoading.set(key, { token, stamp });
     const finish = (tex) => {
+        if (wallLoading.get(key)?.token !== token) return; // replaced by a newer decode
         wallLoading.delete(key);
         // A failed decode keeps no stamp, so the next open tries again instead
         // of trusting a miss that may have been a passing read error.
@@ -305,9 +312,11 @@ function requestWallTexture(path, targetH, cb) {
     wallWaiters.get(key).push(cb);
     if (wallChecked.has(key)) return; // stat or decode already in flight
     wallChecked.add(key);
+    const open = wallOpen;
     Gio.File.new_for_path(path).query_info_async(
         'time::modified,time::modified-usec,standard::size', Gio.FileQueryInfoFlags.NONE,
         GLib.PRIORITY_DEFAULT, null, (file, res) => {
+            if (open !== wallOpen) return; // this open's own stat decides
             let stamp = null;
             try {
                 stamp = wallStamp(file.query_info_finish(res));
@@ -316,15 +325,22 @@ function requestWallTexture(path, targetH, cb) {
             }
             const cur = wallCache.get(key);
             if (stamp === null) {
+                wallLoading.delete(key); // a decode still in flight is of a file now gone
                 wallCacheStore(key, null, null);
                 wallSettled.add(key);
                 wallDeliver(key, null);
             } else if (cur && cur.stamp === stamp) {
+                wallLoading.delete(key); // anything in flight is of another version
                 wallSettled.add(key);
                 wallWaiters.delete(key); // unchanged: the cards already have it
-            } else if (!wallLoading.has(key)) {
+            } else if (wallLoading.get(key)?.stamp !== stamp) {
+                // Nothing in flight, or a decode of an older version of the
+                // file (started before a reopen that found it changed): this
+                // one replaces it, and the old result is dropped.
                 wallDecode(key, path, targetH, stamp);
             }
+            // Else a decode of this very version is in flight; it delivers to
+            // the waiting cards and settles the key.
         });
 }
 
@@ -413,6 +429,7 @@ function show(echo = true) {
     wpConfigCached = loadWpConfig(); // one sync config read per open, not per rebuild
     wallChecked = new Set(); // re-check the cached thumbnails' files once this open
     wallSettled = new Set();
+    wallOpen++;
     refreshWindows(() => {
         if (visible) rebuildStrip(); // strip only — a full rebuild would stomp folder
         // navigation the user may already be inside (this callback is async)
