@@ -236,6 +236,10 @@ pub fn pid_allowed(pid: u32) -> bool {
         || extra_argv_allowed(&args, &cwd, al)
 }
 
+/// The file name every stock screencast portal runs under. The kernel's exe link names
+/// the real file, so this is what a running portal shows.
+const PORTAL_NAME: &str = "xdg-desktop-portal-wlr";
+
 /// Executables permitted to bind `zwlr_screencopy_v1`.
 ///
 /// The protocol has NO consent step of its own: any client that can bind it reads the
@@ -244,117 +248,34 @@ pub fn pid_allowed(pid: u32) -> bool {
 /// nothing else, exactly the condition `screencopy.rs` was written against ("once
 /// global filtering can bind it only to a portal-authorized client").
 ///
-/// These are the stock install paths. The list is built per check, not cached: a
-/// package update that installs the portal (or replaces its inode) after the
-/// compositor started must not lock it out. Only these trusted system paths are
-/// resolved here, and only for a peer that already passed the namespace and name
-/// checks. `THESHELL_SCREENCAST_PORTAL` is handled apart from them, see
-/// [`start_portal_override_resolver`].
-fn screencast_portals() -> Vec<PathBuf> {
+/// Only the stock install paths count, and only when the file there is owned by root,
+/// so no user process can have put it there. A portal installed anywhere else is not
+/// supported, on purpose: a configurable path is user-controlled and may sit on any
+/// filesystem, so the compositor either caches what it resolved, which goes stale
+/// when the path changes, or resolves it again for each connection, which is
+/// filesystem work a slow mount can stall. These system paths are local and owned by
+/// the package manager.
+///
+/// The list is built per check, not cached: a package update that installs the portal
+/// (or replaces its inode) after the compositor started must not lock it out. It is
+/// resolved only for a peer that already passed the namespace and name checks.
+fn screencast_portals() -> Vec<(PathBuf, (u64, u64))> {
     let mut v = Vec::new();
     // The xdg-desktop-portal convention: /usr/lib/xdg-desktop-portal-<backend>.
     for p in [
         "/usr/lib/xdg-desktop-portal-wlr",
         "/usr/libexec/xdg-desktop-portal-wlr",
     ] {
-        if let Ok(real) = std::fs::canonicalize(p) {
-            v.push(real);
+        let Ok(real) = std::fs::canonicalize(p) else {
+            continue;
+        };
+        if let Ok(meta) = std::fs::metadata(&real) {
+            if meta.is_file() && meta.uid() == 0 {
+                v.push((real, (meta.dev(), meta.ino())));
+            }
         }
     }
     v
-}
-
-/// How often the resolver thread re-reads `THESHELL_SCREENCAST_PORTAL`, so a
-/// retargeted symlink or a rebuilt binary takes effect within this long.
-const PORTAL_OVERRIDE_REFRESH: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// What `THESHELL_SCREENCAST_PORTAL` pointed at when the resolver thread last looked.
-#[derive(Debug, PartialEq)]
-struct ResolvedOverride {
-    /// The resolved file's name, which is what the kernel shows in a process's exe link.
-    name: std::ffi::OsString,
-    /// The resolved path.
-    path: PathBuf,
-    /// `(st_dev, st_ino)` of the resolved file.
-    ids: (u64, u64),
-}
-
-/// The resolver thread's latest answer. `None` until its first pass finishes, and
-/// whenever the override does not resolve to a file: the override then authorizes
-/// nobody. The compositor thread only ever reads this.
-static RESOLVED_OVERRIDE: std::sync::RwLock<Option<std::sync::Arc<ResolvedOverride>>> =
-    std::sync::RwLock::new(None);
-
-/// Resolve the override path: follow symlinks and stat the target. This touches the
-/// filesystem and may block, so only the resolver thread and tests call it.
-fn resolve_override(raw: &Path) -> Option<ResolvedOverride> {
-    let path = std::fs::canonicalize(raw).ok()?;
-    let meta = std::fs::metadata(&path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    Some(ResolvedOverride {
-        name: path.file_name()?.to_os_string(),
-        path,
-        ids: (meta.dev(), meta.ino()),
-    })
-}
-
-fn publish_override(resolved: Option<ResolvedOverride>) {
-    let mut slot = RESOLVED_OVERRIDE.write().unwrap_or_else(|e| e.into_inner());
-    if slot.as_deref() != resolved.as_ref() {
-        *slot = resolved.map(std::sync::Arc::new);
-    }
-}
-
-fn resolved_override() -> Option<std::sync::Arc<ResolvedOverride>> {
-    RESOLVED_OVERRIDE
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-}
-
-/// Start the thread that keeps `THESHELL_SCREENCAST_PORTAL` resolved, if the variable
-/// is set. Call once at startup; later calls do nothing.
-///
-/// The variable adds a portal installed somewhere else, or a development build. It is
-/// read from the COMPOSITOR's environment, never the client's, which the client
-/// controls. It may be a symlink, and a retargeted symlink takes effect within
-/// [`PORTAL_OVERRIDE_REFRESH`]. A local filesystem is recommended: a stalled mount
-/// stalls only this thread, but the portal cannot be authorized until it answers.
-///
-/// The compositor thread never touches the override path. This one thread resolves
-/// it, one pass at a time, and publishes the result in [`RESOLVED_OVERRIDE`]; the
-/// accept path compares names and inode numbers against that snapshot. The thread is
-/// detached, so it does not keep the process alive at exit.
-pub fn start_portal_override_resolver() {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    let Some(raw) = std::env::var_os("THESHELL_SCREENCAST_PORTAL").map(PathBuf::from) else {
-        return;
-    };
-    STARTED.call_once(move || {
-        let spawned = std::thread::Builder::new()
-            .name("the-core-portal-resolve".into())
-            .spawn(move || loop {
-                publish_override(resolve_override(&raw));
-                std::thread::sleep(PORTAL_OVERRIDE_REFRESH);
-            });
-        if let Err(e) = spawned {
-            tracing::warn!(error = %e, "authz: cannot start the portal override resolver; the override authorizes nobody");
-        }
-    });
-}
-
-/// The file name of `THESHELL_SCREENCAST_PORTAL` as written, if set. A string
-/// operation on the environment only: nothing on disk is touched.
-fn portal_override_name() -> Option<std::ffi::OsString> {
-    std::env::var_os("THESHELL_SCREENCAST_PORTAL")
-        .and_then(|p| Path::new(&p).file_name().map(|n| n.to_os_string()))
-}
-
-/// Does this exe file name belong to a stock portal? A string test only.
-fn has_stock_portal_name(name: &OsStr) -> bool {
-    name.as_bytes().starts_with(b"xdg-desktop-portal")
 }
 
 /// `(st_dev, st_ino)` of `path`, read with `AT_STATX_DONT_SYNC`.
@@ -397,20 +318,15 @@ struct PeerExe {
     exe_link: PathBuf,
 }
 
-/// The decision itself, free of `/proc` and threads so tests can drive it.
-/// `own_mount_ns` is the compositor's namespace link. `override_name` is the file name
-/// of `THESHELL_SCREENCAST_PORTAL` as written and `resolved` the resolver thread's
-/// snapshot. `stock_portals` lists the stock install paths, `exe_ids` reads the peer's
-/// `(st_dev, st_ino)` and `ids` a stock portal's. The closures run only for a peer
+/// The decision itself, free of `/proc` so tests can drive it. `own_mount_ns` is the
+/// compositor's namespace link, `portals` lists the stock portals with their
+/// `(st_dev, st_ino)`, and `exe_ids` reads the peer's. The closures run only for a peer
 /// whose name already matched.
 fn portal_identity_matches(
     peer: &PeerExe,
     own_mount_ns: &Path,
-    override_name: Option<&OsStr>,
-    resolved: Option<&ResolvedOverride>,
-    stock_portals: impl FnOnce() -> Vec<PathBuf>,
+    portals: impl FnOnce() -> Vec<(PathBuf, (u64, u64))>,
     exe_ids: impl FnOnce() -> Option<(u64, u64)>,
-    ids: impl Fn(&Path) -> Option<(u64, u64)>,
 ) -> bool {
     // A process in another mount namespace (Flatpak, bwrap, a container) sees its own
     // /usr: its exe link names a path in that tree, and canonicalizing it here would
@@ -419,34 +335,19 @@ fn portal_identity_matches(
     if peer.mount_ns != own_mount_ns {
         return false;
     }
-    // A cheap name test first, string compares only, so an ordinary client never
+    // A cheap name test first, a string compare only, so an ordinary client never
     // makes the compositor stat anything.
-    let Some(name) = peer.exe_link.file_name() else {
-        return false;
-    };
-    let override_named = override_name.is_some_and(|o| o == name)
-        || resolved.is_some_and(|r| r.name.as_os_str() == name);
-    let stock_named = has_stock_portal_name(name);
-    if !override_named && !stock_named {
+    if peer.exe_link.file_name() != Some(OsStr::new(PORTAL_NAME)) {
         return false;
     }
-    let Some(exe) = exe_ids() else {
+    // Same path, and the inode check catches the binary having been replaced since
+    // the portal started (its link then reads "... (deleted)" and fails the path
+    // test, but a rename-over keeps the name).
+    let portals = portals();
+    let Some((_, ids)) = portals.iter().find(|(p, _)| *p == peer.exe_link) else {
         return false;
     };
-    // The override: same path and inode as the resolver last saw. Nothing on the
-    // override's filesystem is touched here; only the peer's exe is stat'ed.
-    if override_named && resolved.is_some_and(|r| r.path == peer.exe_link && r.ids == exe) {
-        return true;
-    }
-    // A stock portal: same path, and the inode check catches the binary having been
-    // replaced since the portal started (its link then reads "... (deleted)" and
-    // fails the path test, but a rename-over keeps the name).
-    stock_named
-        && stock_portals()
-            .iter()
-            .find(|p| **p == peer.exe_link)
-            .and_then(|p| ids(p))
-            .is_some_and(|b| b == exe)
+    exe_ids().is_some_and(|exe| exe == *ids)
 }
 
 /// Is `pid` the screencast portal? Fails CLOSED: a raced exit, an unreadable /proc, a
@@ -469,16 +370,7 @@ fn pid_is_screencast_portal(pid: u32) -> bool {
         return false;
     }
     let exe = PathBuf::from(format!("/proc/{pid}/exe"));
-    let resolved = resolved_override();
-    portal_identity_matches(
-        &peer,
-        &own_ns,
-        portal_override_name().as_deref(),
-        resolved.as_deref(),
-        screencast_portals,
-        || file_ids_no_sync(&exe),
-        file_ids_no_sync,
-    )
+    portal_identity_matches(&peer, &own_ns, screencast_portals, || file_ids_no_sync(&exe))
 }
 
 /// The pid on the other end of a connected AF_UNIX socket, or `None`.
@@ -707,15 +599,13 @@ mod tests {
     }
 
     #[test]
-    fn portal_identity_needs_namespace_path_and_inode() {
+    fn portal_identity_needs_namespace_name_path_and_inode() {
         let ns = PathBuf::from("mnt:[4026531841]");
-        let portal = PathBuf::from("/usr/lib/xdg-desktop-portal-wlr");
-        let stock = || vec![portal.clone()];
-        let ids = |_: &Path| Some((8, 42));
+        let stock = || vec![(PathBuf::from("/usr/lib/xdg-desktop-portal-wlr"), (8, 42))];
 
         // The real portal: same namespace, same path, same inode.
         let real = peer("mnt:[4026531841]", "/usr/lib/xdg-desktop-portal-wlr");
-        assert!(portal_identity_matches(&real, &ns, None, None, stock, || Some((8, 42)), ids));
+        assert!(portal_identity_matches(&real, &ns, stock, || Some((8, 42))));
 
         // SPOOF: a sandbox puts its own binary at the same path inside its own
         // namespace. Denied before any file is examined.
@@ -723,116 +613,30 @@ mod tests {
         assert!(!portal_identity_matches(
             &sandboxed,
             &ns,
-            None,
-            None,
             || panic!("a foreign namespace must not reach a stat"),
             || panic!("a foreign namespace must not reach a stat"),
-            |_| panic!("a foreign namespace must not reach a stat"),
         ));
 
-        // Another binary in the host namespace never reaches a stat either.
-        let other = peer("mnt:[4026531841]", "/home/u/evil");
-        assert!(!portal_identity_matches(
-            &other,
-            &ns,
-            Some(OsStr::new("my-backend")),
-            None,
-            || panic!("a name mismatch must not reach a stat"),
-            || panic!("a name mismatch must not reach a stat"),
-            |_| panic!("a name mismatch must not reach a stat"),
-        ));
+        // Any other name never reaches a stat, including a portal-like build
+        // somewhere else (no longer configurable) and other portal backends.
+        for exe in ["/home/u/evil", "/opt/dev/bin/xdg-desktop-portal-wlr-dev", "/usr/lib/xdg-desktop-portal-gtk"] {
+            assert!(!portal_identity_matches(
+                &peer("mnt:[4026531841]", exe),
+                &ns,
+                || panic!("a name mismatch must not reach a stat"),
+                || panic!("a name mismatch must not reach a stat"),
+            ));
+        }
 
-        // Same name, different inode (the file at that path was swapped): denied.
-        assert!(!portal_identity_matches(&real, &ns, None, None, stock, || Some((8, 43)), ids));
-        // An unreadable exe or portal denies.
-        assert!(!portal_identity_matches(&real, &ns, None, None, stock, || None, ids));
-        assert!(!portal_identity_matches(&real, &ns, None, None, stock, || Some((8, 42)), |_| None));
-        // No portal installed denies.
-        assert!(!portal_identity_matches(&real, &ns, None, None, Vec::new, || Some((8, 42)), ids));
-    }
-
-    #[test]
-    fn a_portal_override_is_checked_against_the_resolver_snapshot() {
-        let ns = PathBuf::from("mnt:[4026531841]");
-        // THESHELL_SCREENCAST_PORTAL=/opt/dev/portal-link, a symlink to the build.
-        let link_name = Some(OsStr::new("portal-link"));
-        let build = peer("mnt:[4026531841]", "/opt/dev/bin/my-backend");
-        let snap = ResolvedOverride {
-            name: "my-backend".into(),
-            path: PathBuf::from("/opt/dev/bin/my-backend"),
-            ids: (8, 42),
-        };
-        let no_stock = || -> Vec<PathBuf> { panic!("an override-named peer must not resolve stock paths") };
-        let no_stat = |_: &Path| -> Option<(u64, u64)> { panic!("the override path is never stat'ed here") };
-
-        // Before the resolver's first pass the override authorizes nobody.
-        assert!(!portal_identity_matches(&build, &ns, link_name, None, Vec::new, || Some((8, 42)), no_stat));
-        // With the snapshot, the symlink's target passes by name, path and inode,
-        // without the compositor touching the override's filesystem.
-        assert!(portal_identity_matches(&build, &ns, link_name, Some(&snap), no_stock, || Some((8, 42)), no_stat));
-        // A different inode at that path (rebuilt, not yet re-resolved): denied.
-        assert!(!portal_identity_matches(&build, &ns, link_name, Some(&snap), Vec::new, || Some((8, 43)), no_stat));
-        // The symlink was retargeted: the old target no longer matches the snapshot.
-        let retargeted = ResolvedOverride {
-            name: "my-backend-2".into(),
-            path: PathBuf::from("/opt/dev/bin/my-backend-2"),
-            ids: (8, 77),
-        };
-        assert!(!portal_identity_matches(&build, &ns, link_name, Some(&retargeted), Vec::new, || Some((8, 42)), no_stat));
-        let new_build = peer("mnt:[4026531841]", "/opt/dev/bin/my-backend-2");
-        assert!(portal_identity_matches(&new_build, &ns, link_name, Some(&retargeted), no_stock, || Some((8, 77)), no_stat));
-        // An unrelated client is turned away by name alone.
-        let other = peer("mnt:[4026531841]", "/home/u/evil");
-        assert!(!portal_identity_matches(
-            &other,
-            &ns,
-            link_name,
-            Some(&snap),
-            || panic!("an unrelated client must not resolve anything"),
-            || panic!("an unrelated client must not be stat'ed"),
-            no_stat,
-        ));
-        // Stock portals keep working with an override set.
-        let stock_peer = peer("mnt:[4026531841]", "/usr/lib/xdg-desktop-portal-wlr");
-        assert!(portal_identity_matches(
-            &stock_peer,
-            &ns,
-            link_name,
-            Some(&snap),
-            || vec![PathBuf::from("/usr/lib/xdg-desktop-portal-wlr")],
-            || Some((9, 1)),
-            |_| Some((9, 1)),
-        ));
-    }
-
-    #[test]
-    fn the_resolver_follows_a_retargeted_symlink() {
-        let dir = std::env::temp_dir().join(format!("thecore-authz-override-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let a = dir.join("backend-a");
-        let b = dir.join("backend-b");
-        std::fs::write(&a, "#!/bin/true").unwrap();
-        std::fs::write(&b, "#!/bin/true").unwrap();
-        let link = dir.join("portal-link");
-        let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(&a, &link).unwrap();
-
-        let first = resolve_override(&link).expect("resolves");
-        assert_eq!(first.name, "backend-a");
-        let ma = std::fs::metadata(&a).unwrap();
-        assert_eq!(first.ids, (ma.dev(), ma.ino()));
-
-        std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(&b, &link).unwrap();
-        let second = resolve_override(&link).expect("resolves");
-        assert_eq!(second.name, "backend-b");
-        assert_ne!(first, second);
-
-        // A dangling link or a directory resolves to nothing.
-        std::fs::remove_file(&b).unwrap();
-        assert!(resolve_override(&link).is_none());
-        assert!(resolve_override(&dir).is_none());
-        std::fs::remove_dir_all(&dir).ok();
+        // The stock name at a non-stock path: denied by path.
+        let elsewhere = peer("mnt:[4026531841]", "/home/u/bin/xdg-desktop-portal-wlr");
+        assert!(!portal_identity_matches(&elsewhere, &ns, stock, || Some((8, 42))));
+        // Same path, different inode (the file there was swapped): denied.
+        assert!(!portal_identity_matches(&real, &ns, stock, || Some((8, 43))));
+        // An unreadable exe denies.
+        assert!(!portal_identity_matches(&real, &ns, stock, || None));
+        // No portal installed (or not root-owned, so not listed) denies.
+        assert!(!portal_identity_matches(&real, &ns, Vec::new, || Some((8, 42))));
     }
 
     #[test]

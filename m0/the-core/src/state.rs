@@ -1171,9 +1171,6 @@ impl TheCore {
         event_loop: &mut EventLoop<'static, CalloopData>,
     ) -> OsString {
         let loop_handle = event_loop.handle();
-        // Keep THESHELL_SCREENCAST_PORTAL resolved off this thread (does nothing
-        // when the variable is unset).
-        crate::authz::start_portal_override_resolver();
 
         // A helper for the accept path shared by both socket modes: accept and
         // register the client, logging (not panicking) on a per-client failure.
