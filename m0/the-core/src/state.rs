@@ -1171,8 +1171,6 @@ impl TheCore {
         event_loop: &mut EventLoop<'static, CalloopData>,
     ) -> OsString {
         let loop_handle = event_loop.handle();
-        // Resolve the screencast portal override once, before the first client.
-        crate::authz::warm_portal_override_names();
 
         // A helper for the accept path shared by both socket modes: accept and
         // register the client, logging (not panicking) on a per-client failure.
