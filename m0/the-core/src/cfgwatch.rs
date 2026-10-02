@@ -12,6 +12,13 @@
 //! no new file has taken its place by then. A save that moves the old file
 //! aside before writing the new one is done well inside that.
 //!
+//! The path to the config must not change under the watch. A path through a
+//! symlink a user can repoint is polled instead (see
+//! [`has_repointable_symlink`]). Guard watches on the parent directories a
+//! user can change catch a directory on the way being renamed, deleted or
+//! replaced, and so does the watched directory going away; each drops the
+//! watch for the poll, which sets a new one up on its next tick.
+//!
 //! When no watch can be set up (no config directory yet, a config path through
 //! a symlink its owner can repoint, inotify limits reached), the Core falls back
 //! to a two-second poll. The poll compares the file's inode, size and times and
@@ -101,14 +108,26 @@ pub struct Outcome {
     pub lost: bool,
 }
 
-/// Walk a buffer of raw `inotify_event`s and fold them into an [`Outcome`] for
-/// the file called `file_name`. Bounds-checked: a short or malformed buffer
-/// ends the walk instead of reading past it.
-pub fn classify(buf: &[u8], file_name: &[u8]) -> Outcome {
+/// Events in a guarded parent directory that take away or replace the
+/// directory on the way to the config.
+const GUARD_MASK: u32 = libc::IN_MOVED_FROM | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE | libc::IN_ONLYDIR;
+
+/// Events meaning a watched directory itself is gone.
+const SELF_GONE: u32 = libc::IN_IGNORED | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_UNMOUNT;
+
+/// Walk a buffer of raw `inotify_event`s and fold them into an [`Outcome`].
+/// `dir_wd` watches the config's directory, where events for `file_name`
+/// count. Each of `guards` watches a parent directory a user can change, with
+/// the name of the directory on the way to the config: moving, deleting or
+/// creating that name drops the watch, since the config path may now lead
+/// somewhere else. Bounds-checked: a short or malformed buffer ends the walk
+/// instead of reading past it.
+pub fn classify(buf: &[u8], dir_wd: i32, file_name: &[u8], guards: &[(i32, Vec<u8>)]) -> Outcome {
     let mut out = Outcome::default();
     let mut off = 0usize;
     while let Some(header) = buf.get(off..off + EVENT_HEADER) {
         let word = |i: usize| u32::from_ne_bytes([header[i], header[i + 1], header[i + 2], header[i + 3]]);
+        let wd = word(0) as i32;
         let mask = word(4);
         let len = word(12) as usize;
         let Some(name) = buf.get(off + EVENT_HEADER..off + EVENT_HEADER + len) else {
@@ -117,24 +136,33 @@ pub fn classify(buf: &[u8], file_name: &[u8]) -> Outcome {
         // The kernel pads the name with NULs to an aligned length.
         let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
         let name = &name[..end];
+        off += EVENT_HEADER + len;
         if mask & libc::IN_Q_OVERFLOW != 0 {
             // Events were dropped: the file may have changed unseen.
             out.changed = true;
             out.lost = true;
+            continue;
         }
-        if mask & (libc::IN_IGNORED | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_UNMOUNT) != 0 {
-            out.changed = true;
-            out.lost = true;
-        }
-        if !name.is_empty() && name == file_name {
-            if mask & CONTENT_EVENTS != 0 {
+        if wd == dir_wd {
+            if mask & SELF_GONE != 0 {
                 out.changed = true;
+                out.lost = true;
             }
-            if mask & REMOVAL_EVENTS != 0 {
-                out.removed = true;
+            if !name.is_empty() && name == file_name {
+                if mask & CONTENT_EVENTS != 0 {
+                    out.changed = true;
+                }
+                if mask & REMOVAL_EVENTS != 0 {
+                    out.removed = true;
+                }
+            }
+        } else if let Some((_, child)) = guards.iter().find(|(g, _)| *g == wd) {
+            let hit = mask & SELF_GONE != 0 || (!name.is_empty() && name == child.as_slice() && mask & GUARD_MASK != 0);
+            if hit {
+                out.changed = true;
+                out.lost = true;
             }
         }
-        off += EVENT_HEADER + len;
     }
     out
 }
@@ -158,43 +186,87 @@ impl Debounce {
     }
 }
 
+/// Whether only root can change entries in directory `dir`: it is owned by
+/// root and not group or world writable.
+fn root_only(dir: &Path) -> bool {
+    std::fs::metadata(dir).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
+}
+
 /// Whether reaching `config` goes through a symlink that can be repointed
-/// without the watch noticing. `config` itself being a symlink always counts
-/// (dotfile managers). A symlinked directory on the way counts unless only
-/// root can change it: its parent directory is owned by root and not group or
-/// world writable, like `/home -> var/home` on image-based systems. Anything
-/// else, such as `~/.config` linked into a dotfiles repository, is polled.
+/// without the watch noticing. The path is resolved one component at a time,
+/// following every link's target, so a link reached through another link is
+/// checked too. `config` itself being a symlink always counts (dotfile
+/// managers). A symlinked directory counts unless only root can change the
+/// directory holding the link, like `/home -> var/home` on image-based
+/// systems. Anything else, such as `~/.config` linked into a dotfiles
+/// repository, is polled. A relative path, or more than 40 links, counts too.
 pub fn has_repointable_symlink(config: &Path) -> bool {
-    if std::fs::symlink_metadata(config).is_ok_and(|m| m.file_type().is_symlink()) {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::path::Component;
+    fn parts(p: &Path) -> VecDeque<OsString> {
+        p.components()
+            .filter_map(|c| match c {
+                Component::Normal(n) => Some(n.to_os_string()),
+                Component::ParentDir => Some(OsString::from("..")),
+                _ => None,
+            })
+            .collect()
+    }
+    if !config.is_absolute() {
         return true;
     }
-    for dir in config.ancestors().skip(1) {
-        if dir.as_os_str().is_empty() {
+    let mut done = PathBuf::from("/");
+    let mut todo = parts(config);
+    let mut links = 0;
+    while let Some(part) = todo.pop_front() {
+        if part == ".." {
+            // `done` holds no links, so its parent is the real parent.
+            done.pop();
             continue;
         }
-        let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        let next = done.join(&part);
+        let Ok(meta) = std::fs::symlink_metadata(&next) else {
+            // Missing: nothing below it can be a link yet. The watch setup
+            // fails on a missing directory and the poll retries later.
+            done = next;
             continue;
         };
         if !meta.file_type().is_symlink() {
+            done = next;
             continue;
         }
-        let parent = match dir.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        let root_only = std::fs::metadata(parent).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0);
-        if !root_only {
+        links += 1;
+        if links > 40 || todo.is_empty() || !root_only(&done) {
             return true;
         }
+        let Ok(target) = std::fs::read_link(&next) else {
+            return true;
+        };
+        if target.is_absolute() {
+            done = PathBuf::from("/");
+        }
+        let mut resolved = parts(&target);
+        resolved.extend(todo);
+        todo = resolved;
     }
     false
 }
 
-/// An inotify watch on the directory holding the config file.
+/// An inotify watch on the directory holding the config file, plus guard
+/// watches on the parents a user can change.
 pub struct Watch {
     fd: OwnedFd,
     path: PathBuf,
     file_name: Vec<u8>,
+    dir_wd: i32,
+    /// (watch descriptor of a user-changeable parent, name of the directory
+    /// in it on the way to the config). Renaming `~/.config` away and putting
+    /// a symlink or another directory in its place sends no event to a watch
+    /// on `~/.config/theshell`; the guard on `$HOME` sees it. Each guard wakes
+    /// the Core for entries created, deleted or renamed in that parent, which
+    /// is event driven and filtered by name at once.
+    guards: Vec<(i32, Vec<u8>)>,
 }
 
 impl Watch {
@@ -214,8 +286,6 @@ impl Watch {
             Some(d) if !d.as_os_str().is_empty() => d,
             _ => Path::new("."),
         };
-        let cdir = CString::new(dir.as_os_str().as_bytes())
-            .map_err(|_| Error::new(ErrorKind::InvalidInput, "config path contains a NUL"))?;
         // SAFETY: plain syscall; the fd is owned below.
         let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if raw < 0 {
@@ -223,12 +293,29 @@ impl Watch {
         }
         // SAFETY: `raw` is a fresh descriptor nothing else owns.
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        // SAFETY: `cdir` is a valid NUL-terminated string for the call's duration.
-        let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), cdir.as_ptr(), WATCH_MASK) };
-        if wd < 0 {
-            return Err(Error::last_os_error());
+        let add = |path: &Path, mask: u32| -> std::io::Result<i32> {
+            let c = CString::new(path.as_os_str().as_bytes())
+                .map_err(|_| Error::new(ErrorKind::InvalidInput, "config path contains a NUL"))?;
+            // SAFETY: `c` is a valid NUL-terminated string for the call's duration.
+            let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), c.as_ptr(), mask) };
+            if wd < 0 {
+                Err(Error::last_os_error())
+            } else {
+                Ok(wd)
+            }
+        };
+        let dir_wd = add(dir, WATCH_MASK)?;
+        let mut guards = Vec::new();
+        for on_way in dir.ancestors() {
+            let (Some(parent), Some(name)) = (on_way.parent(), on_way.file_name()) else {
+                continue;
+            };
+            if parent.as_os_str().is_empty() || root_only(parent) {
+                continue;
+            }
+            guards.push((add(parent, GUARD_MASK)?, name.as_bytes().to_vec()));
         }
-        Ok(Self { fd, path: config.to_path_buf(), file_name })
+        Ok(Self { fd, path: config.to_path_buf(), file_name, dir_wd, guards })
     }
 
     /// Read every queued event and fold them. Bounded per call: the source is
@@ -252,7 +339,7 @@ impl Watch {
             }
             // SAFETY: the kernel wrote `n` bytes into `storage`.
             let bytes = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), n as usize) };
-            let o = classify(bytes, &self.file_name);
+            let o = classify(bytes, self.dir_wd, &self.file_name, &self.guards);
             out.changed |= o.changed;
             out.removed |= o.removed;
             out.lost |= o.lost;
@@ -425,42 +512,67 @@ mod tests {
     fn only_the_config_file_counts() {
         let mut buf = event(libc::IN_CLOSE_WRITE, "other.json");
         buf.extend(event(libc::IN_CREATE, "config.json.XYZ123"));
-        assert_eq!(classify(&buf, b"config.json"), Outcome::default());
+        assert_eq!(classify(&buf, 1, b"config.json", &[]), Outcome::default());
         // Moving the old file aside is a removal (reloaded after the grace), not
         // a change; the new file arriving is a change.
         let mut gone = buf.clone();
         gone.extend(event(libc::IN_MOVED_FROM, "config.json"));
-        assert_eq!(classify(&gone, b"config.json"), Outcome { removed: true, ..Default::default() });
+        assert_eq!(classify(&gone, 1, b"config.json", &[]), Outcome { removed: true, ..Default::default() });
         let mut deleted = buf.clone();
         deleted.extend(event(libc::IN_DELETE, "config.json"));
-        assert_eq!(classify(&deleted, b"config.json"), Outcome { removed: true, ..Default::default() });
+        assert_eq!(classify(&deleted, 1, b"config.json", &[]), Outcome { removed: true, ..Default::default() });
         buf.extend(event(libc::IN_MOVED_TO, "config.json"));
-        assert_eq!(classify(&buf, b"config.json"), Outcome { changed: true, ..Default::default() });
+        assert_eq!(classify(&buf, 1, b"config.json", &[]), Outcome { changed: true, ..Default::default() });
         buf.extend(event(libc::IN_DELETE, "other.json"));
-        assert!(!classify(&buf, b"config.json").removed, "other files going away do not count");
+        assert!(!classify(&buf, 1, b"config.json", &[]).removed, "other files going away do not count");
     }
 
     #[test]
     fn a_vanished_directory_or_overflow_drops_the_watch() {
         for mask in [libc::IN_DELETE_SELF, libc::IN_MOVE_SELF, libc::IN_IGNORED, libc::IN_Q_OVERFLOW] {
             assert_eq!(
-                classify(&event(mask, ""), b"config.json"),
+                classify(&event(mask, ""), 1, b"config.json", &[]),
                 Outcome { changed: true, lost: true, removed: false },
                 "mask {mask:#x}"
             );
         }
     }
 
+    fn event_on(wd: i32, mask: u32, name: &str) -> Vec<u8> {
+        let mut v = event(mask, name);
+        v[0..4].copy_from_slice(&wd.to_ne_bytes());
+        v
+    }
+
+    #[test]
+    fn a_guarded_parent_changing_the_way_drops_the_watch() {
+        let guards = vec![(2, b".config".to_vec()), (3, b"theshell".to_vec())];
+        let c = |buf: &[u8]| classify(buf, 1, b"config.json", &guards);
+        // Unrelated entries in the guarded parents do not count.
+        assert_eq!(c(&event_on(2, libc::IN_CREATE, ".bash_history")), Outcome::default());
+        assert_eq!(c(&event_on(3, libc::IN_MOVED_TO, "mimeapps.list")), Outcome::default());
+        // `~/.config` renamed away, replaced, or a guarded parent gone.
+        let lost = Outcome { changed: true, lost: true, removed: false };
+        assert_eq!(c(&event_on(2, libc::IN_MOVED_FROM, ".config")), lost);
+        assert_eq!(c(&event_on(2, libc::IN_CREATE, ".config")), lost);
+        assert_eq!(c(&event_on(3, libc::IN_DELETE, "theshell")), lost);
+        assert_eq!(c(&event_on(2, libc::IN_DELETE_SELF, "")), lost);
+        // A file named like the config in a guarded parent is not the config.
+        assert_eq!(c(&event_on(2, libc::IN_MOVED_TO, "config.json")), Outcome::default());
+        // Events from a watch we do not know are ignored.
+        assert_eq!(c(&event_on(9, libc::IN_DELETE_SELF, "")), Outcome::default());
+    }
+
     #[test]
     fn truncated_buffers_do_not_panic() {
         let buf = event(libc::IN_MOVED_TO, "config.json");
         for cut in 0..buf.len() {
-            let _ = classify(&buf[..cut], b"config.json");
+            let _ = classify(&buf[..cut], 1, b"config.json", &[]);
         }
         // A header claiming a name longer than the buffer stops the walk.
         let mut bad = event(libc::IN_MOVED_TO, "");
         bad[12..16].copy_from_slice(&u32::MAX.to_ne_bytes());
-        assert_eq!(classify(&bad, b"config.json"), Outcome::default());
+        assert_eq!(classify(&bad, 1, b"config.json", &[]), Outcome::default());
     }
 
     #[test]
@@ -521,6 +633,51 @@ mod tests {
         assert!(Watch::open(&link_dir.join("config.json")).is_err());
         assert!(!has_repointable_symlink(&real_dir.join("config.json")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The real kernel path for the guards: renaming a directory above the
+    /// watched one sends that directory no event, the guard on its parent
+    /// catches it.
+    #[test]
+    fn renaming_a_directory_above_the_config_drops_the_watch() {
+        let base = std::env::temp_dir().join(format!("cfgwatch-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("dotconfig").join("theshell");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.json");
+        std::fs::write(&config, b"{}").unwrap();
+        let watch = Watch::open(&config).expect("inotify available");
+        assert!(watch.guards.len() >= 2, "user-owned parents are guarded: {:?}", watch.guards.len());
+        std::fs::write(base.join("unrelated"), b"x").unwrap();
+        assert_eq!(watch.drain(), Outcome::default(), "other entries do not count");
+        std::fs::rename(base.join("dotconfig"), base.join("dotconfig.old")).unwrap();
+        assert!(watch.drain().lost, "a parent renamed away drops the watch");
+        // The directory itself renamed away is caught as well.
+        let dir2 = base.join("dotconfig.old").join("theshell");
+        let watch2 = Watch::open(&dir2.join("config.json")).expect("inotify available");
+        std::fs::rename(&dir2, base.join("dotconfig.old").join("moved")).unwrap();
+        assert!(watch2.drain().lost, "the config directory renamed away drops the watch");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn links_reached_through_links_are_checked() {
+        let base = std::env::temp_dir().join(format!("cfgwatch-chain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real").join("theshell")).unwrap();
+        // hop1 -> hop2 -> real: every hop sits in a user-owned directory.
+        std::os::unix::fs::symlink(base.join("hop2"), base.join("hop1")).unwrap();
+        std::os::unix::fs::symlink("real", base.join("hop2")).unwrap();
+        assert!(has_repointable_symlink(&base.join("hop1").join("theshell").join("config.json")));
+        // `..` inside a target resolves against the real parent.
+        std::os::unix::fs::symlink("real/theshell/..", base.join("up")).unwrap();
+        assert!(has_repointable_symlink(&base.join("up").join("theshell").join("config.json")));
+        assert!(!has_repointable_symlink(&base.join("real").join("theshell").join("config.json")));
+        assert!(has_repointable_symlink(Path::new("relative/config.json")), "relative paths are polled");
+        // A loop ends instead of spinning.
+        std::os::unix::fs::symlink(base.join("loop"), base.join("loop")).unwrap();
+        assert!(has_repointable_symlink(&base.join("loop").join("config.json")));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
