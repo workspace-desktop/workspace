@@ -7,7 +7,7 @@ import Gio from 'gi://Gio';
 import system from 'system';
 
 import { ExecError, execArgv, parseExec, unescapeStringValue } from '../exec-line.js';
-import { spawnOnCore } from '../apps.js';
+import { appSliceArgv, spawnArgvOnCore, spawnOnCore } from '../apps.js';
 
 let failures = 0;
 function check(name, fn) {
@@ -204,6 +204,48 @@ check('spawnOnCore passes hostile names as plain arguments', () => {
     }
     eq(read(), want, 'arguments');
     if (GLib.file_test(pwned, GLib.FileTest.EXISTS)) throw new Error('a hostile name ran a command');
+    GLib.unlink(out);
+    GLib.rmdir(dir);
+});
+
+check('appSliceArgv: setsid without app.slice, systemd path unchanged', () => {
+    const hasSetsid = GLib.find_program_in_path('setsid') !== null;
+    GLib.unsetenv('THESHELL_APP_SLICE');
+    eq(appSliceArgv(['a', '-x']), hasSetsid ? ['setsid', '--', 'a', '-x'] : ['a', '-x'], 'unset');
+    GLib.setenv('THESHELL_APP_SLICE', '0', true);
+    eq(appSliceArgv(['a']), hasSetsid ? ['setsid', '--', 'a'] : ['a'], 'disabled');
+    if (GLib.find_program_in_path('systemd-run')) {
+        GLib.setenv('THESHELL_APP_SLICE', '1', true);
+        const argv = appSliceArgv(['a', '-x']);
+        eq(argv[0], 'systemd-run', 'systemd program');
+        eq(argv.includes('setsid'), false, 'no setsid under systemd');
+        eq(argv.slice(-3), ['--', 'a', '-x'], 'systemd tail');
+    }
+    GLib.unsetenv('THESHELL_APP_SLICE'); // nothing below may reach systemd-run
+});
+
+// Without app.slice the app gets a session of its own, so a dev supervisor
+// group kill of the bar leaves it alone, and the pid handed back is the app's.
+check('spawnArgvOnCore fallback: own session, same pid', () => {
+    if (!GLib.find_program_in_path('setsid')) return;
+    GLib.unsetenv('THESHELL_APP_SLICE');
+    const dir = GLib.dir_make_tmp('exec-line-XXXXXX');
+    const out = GLib.build_filenamev([dir, 'out']);
+    const pid = spawnArgvOnCore(
+        ['/bin/sh', '-c', 'echo "$$ $(cut -d" " -f6 /proc/$$/stat)" > "$1"', 'sh', out], 'test');
+    const deadline = GLib.get_monotonic_time() + 5_000_000;
+    let text = '';
+    while (GLib.get_monotonic_time() < deadline) {
+        if (GLib.file_test(out, GLib.FileTest.EXISTS)) {
+            text = new TextDecoder().decode(GLib.file_get_contents(out)[1]).trim();
+            if (text.includes(' ')) break;
+        }
+        GLib.MainContext.default().iteration(false);
+        GLib.usleep(20_000);
+    }
+    const [shPid, sid] = text.split(' ').map(Number);
+    eq(shPid, pid, 'pid');
+    eq(sid, shPid, 'session id');
     GLib.unlink(out);
     GLib.rmdir(dir);
 });

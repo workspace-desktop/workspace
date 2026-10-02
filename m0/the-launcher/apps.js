@@ -189,9 +189,10 @@ export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null, ex
     // read, pasted into bug reports and shipped around — "did it even try, and with what
     // program" is what this has to answer, and it does not need the names of somebody's
     // documents to answer it.
+    // The app's own program, not the systemd-run or setsid wrapper in front of it.
     log(
-        `spawnOnCore: ${label} -> ${launchArgv[0] || '?'}`
-        + ` (${Math.max(0, launchArgv.length - 1)} arg(s))`
+        `spawnOnCore: ${label} -> ${argv[0] || '?'}`
+        + ` (${Math.max(0, argv.length - 1)} arg(s))`
     );
     // Detach the app's stdio from ours (mirrors the-core's launch). Every shell
     // component writes to the session's single session.log, so an app that inherits
@@ -245,11 +246,16 @@ export function openUriOnCore(uri) {
 }
 
 // Prefix argv with `systemd-run --user --scope --slice=app.slice` when the
-// session is systemd-managed (THESHELL_APP_SLICE=1) and systemd-run exists;
-// otherwise return argv unchanged (nested / dev-supervisor path).
+// session is systemd-managed (THESHELL_APP_SLICE=1) and systemd-run exists.
+// Otherwise (nested / dev-supervisor path) prefix `setsid` when it exists: the
+// dev supervisor restarts a component by killing its whole process group, and
+// an app left in the bar's or wallpaper's group would die with it. A freshly
+// spawned child is never a group leader, so setsid execs in place and the pid
+// the caller gets back is still the app's.
 export function appSliceArgv(argv) {
-    if (GLib.getenv('THESHELL_APP_SLICE') !== '1') return argv;
-    if (!GLib.find_program_in_path('systemd-run')) return argv;
+    if (GLib.getenv('THESHELL_APP_SLICE') !== '1' || !GLib.find_program_in_path('systemd-run')) {
+        return GLib.find_program_in_path('setsid') ? ['setsid', '--', ...argv] : argv;
+    }
     return ['systemd-run', '--user', '--scope', '--quiet', '--collect',
         '--slice=app.slice',
         // Reaped on logout (BindsTo the session), untouched by a compositor

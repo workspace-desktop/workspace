@@ -173,7 +173,8 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         // Through the launcher's helper, not a plain subprocess: that would leave
         // the app in the bar's cgroup, where a bar restart kills it, and hand it
         // the bar's gtk4-layer-shell LD_PRELOAD. The helper strips the preload and
-        // starts the app in app.slice under a systemd session.
+        // starts the app in app.slice under a systemd session, or in a session of
+        // its own (setsid) without one.
         const spawnDetached = (argv) => {
             try {
                 spawnArgvOnCore(argv, `bar menu: ${GLib.path_get_basename(argv[0])}`);

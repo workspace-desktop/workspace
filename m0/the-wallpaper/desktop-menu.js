@@ -56,7 +56,8 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditM
     // Everything this menu opens starts through spawnArgvOnCore, not a plain
     // subprocess: that would put it in the wallpaper's cgroup, where a wallpaper
     // restart kills it, and hand it our gtk4-layer-shell LD_PRELOAD. The helper
-    // strips the preload and starts it in app.slice under a systemd session.
+    // strips the preload and starts it in app.slice under a systemd session,
+    // or in a session of its own (setsid) without one.
     // Shell components that need layer-shell (the settings app) preload it in
     // their own run script.
     //
