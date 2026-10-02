@@ -32,11 +32,16 @@ export function enable(ctx) {
     box.append(next);
     box.append(label);
 
-    const players = new Map(); // busName -> { status, title, artist }
+    // busName -> DBusProxy for its Player interface. The proxy fetches the
+    // properties once and then follows the player's PropertiesChanged signals,
+    // so nothing here polls.
+    const players = new Map();
+    const pending = new Set(); // names whose proxy is still being built
     let active = null; // busName currently displayed
     // Teardown gate: async D-Bus callbacks landing after dispose must not
-    // touch disposed widgets or re-arm bus watches that nobody will unwatch.
+    // touch disposed widgets or connect handlers nobody will disconnect.
     let disposed = false;
+    const cancel = new Gio.Cancellable();
 
     const call = (name, method) => {
         Gio.DBus.session.call(name, MPRIS_PATH, PLAYER_IFACE, method, null, null,
@@ -48,21 +53,42 @@ export function enable(ctx) {
     ctx.connect(playPause, 'clicked', () => active && call(active, 'PlayPause'));
     ctx.connect(next, 'clicked', () => active && call(active, 'Next'));
 
+    // MPRIS properties come from any session app. A player can publish
+    // xesam:title as a number or Metadata as the wrong type, so every read is
+    // type-checked and falls back to an empty string.
+    const str = (v) => (typeof v === 'string' ? v : '');
+    const info = (proxy) => {
+        try {
+            const statusV = proxy.get_cached_property('PlaybackStatus');
+            const status = statusV?.is_of_type(new GLib.VariantType('s')) ? statusV.get_string()[0] : 'Stopped';
+            const metaV = proxy.get_cached_property('Metadata');
+            const meta = metaV?.is_of_type(new GLib.VariantType('a{sv}')) ? metaV.deep_unpack() : {};
+            const title = str(meta['xesam:title']?.deep_unpack?.());
+            const artists = meta['xesam:artist']?.deep_unpack?.();
+            const artist = Array.isArray(artists) ? artists.map(str).filter(Boolean).join(', ') : str(artists);
+            return { status, title, artist };
+        } catch (e) {
+            return { status: 'Stopped', title: '', artist: '' };
+        }
+    };
+
     const render = () => {
+        if (disposed) return;
         // Pick: the pinned player if alive, else any Playing, else any player.
         const names = [...players.keys()];
+        const infos = new Map(names.map((n) => [n, info(players.get(n).proxy)]));
         active =
             (pinned && names.find((n) => {
                 const id = n.slice(MPRIS_PREFIX.length).replace(/\.instance[-_]?\d+$/, '');
                 return id === pinned;
             })) ||
-            names.find((n) => players.get(n).status === 'Playing') ||
+            names.find((n) => infos.get(n).status === 'Playing') ||
             names[0] || null;
         if (!active) {
             box.set_visible(false);
             return;
         }
-        const p = players.get(active);
+        const p = infos.get(active);
         const text = [p.title, p.artist].filter(Boolean).join(' · ');
         label.set_label(text || active.slice(MPRIS_PREFIX.length));
         playPause.set_icon_name(p.status === 'Playing'
@@ -71,73 +97,85 @@ export function enable(ctx) {
         box.set_visible(true);
     };
 
-    const refreshPlayer = (name) => {
-        Gio.DBus.session.call(name, MPRIS_PATH, 'org.freedesktop.DBus.Properties', 'GetAll',
-            new GLib.Variant('(s)', [PLAYER_IFACE]), null,
-            Gio.DBusCallFlags.NONE, -1, null, (c, res) => {
-                if (disposed) return;
+    const removePlayer = (name) => {
+        pending.delete(name);
+        const p = players.get(name);
+        if (!p) return;
+        try { p.proxy.disconnect(p.hid); } catch (e) { /* already gone */ }
+        players.delete(name);
+        render();
+    };
+
+    const addPlayer = (name) => {
+        if (disposed || players.has(name) || pending.has(name)) return;
+        pending.add(name);
+        // GET_INVALIDATED_PROPERTIES: a player that only invalidates Metadata
+        // (instead of sending the new value) still gets re-read.
+        const flags = Gio.DBusProxyFlags.DO_NOT_AUTO_START
+            | (Gio.DBusProxyFlags.GET_INVALIDATED_PROPERTIES ?? 0);
+        Gio.DBusProxy.new_for_bus(Gio.BusType.SESSION, flags, null, name, MPRIS_PATH, PLAYER_IFACE,
+            cancel, (_o, res) => {
+                if (disposed || !pending.has(name)) return; // gone while we waited
+                pending.delete(name);
+                let proxy;
                 try {
-                    const [props] = c.call_finish(res).deep_unpack();
-                    const meta = props.Metadata?.deep_unpack?.() || {};
-                    const artists = meta['xesam:artist']?.deep_unpack?.();
-                    players.set(name, {
-                        status: props.PlaybackStatus?.deep_unpack?.() || 'Stopped',
-                        title: meta['xesam:title']?.deep_unpack?.() || '',
-                        artist: Array.isArray(artists) ? artists.join(', ') : '',
-                    });
+                    proxy = Gio.DBusProxy.new_for_bus_finish(res);
                 } catch (e) {
-                    players.delete(name);
+                    return;
                 }
+                // Connected directly, not with ctx.connect: a player leaving must drop
+                // its handler at once, or the proxy and its match rule stay until reload.
+                const hid = proxy.connect('g-properties-changed', () => {
+                    try {
+                        render();
+                    } catch (e) {
+                        ctx.logError(e, 'media: render failed');
+                    }
+                });
+                players.set(name, { proxy, hid });
                 render();
             });
     };
 
-    // Track MPRIS names coming and going.
-    const watchIds = new Map();
-    const watchName = (name) => {
-        if (disposed || watchIds.has(name)) return;
-        const id = Gio.bus_watch_name(Gio.BusType.SESSION, name,
-            Gio.BusNameWatcherFlags.NONE,
-            () => refreshPlayer(name),
-            () => {
-                // A departed player's watch must go too: browsers mint a NEW
-                // instance-suffixed name per launch, so keeping dead watches
-                // accumulates for the whole bar session.
-                players.delete(name);
-                const dead = watchIds.get(name);
-                if (dead !== undefined) {
-                    Gio.bus_unwatch_name(dead);
-                    watchIds.delete(name);
-                }
-                render();
-            });
-        watchIds.set(name, id);
-    };
+    // Players coming and going. arg0 namespace match: the bus sends us only the
+    // MPRIS names (no trailing dot on the namespace, or nothing matches).
+    const watchId = Gio.DBus.session.signal_subscribe('org.freedesktop.DBus', 'org.freedesktop.DBus',
+        'NameOwnerChanged', '/org/freedesktop/DBus', 'org.mpris.MediaPlayer2',
+        Gio.DBusSignalFlags.MATCH_ARG0_NAMESPACE, (_c, _s, _p, _i, _m, params) => {
+            if (disposed) return;
+            try {
+                const [name, oldOwner, newOwner] = params.deep_unpack();
+                if (!name.startsWith(MPRIS_PREFIX)) return;
+                if (oldOwner) removePlayer(name); // a new owner is a new player: rebuild
+                if (newOwner) addPlayer(name);
+            } catch (e) {
+                ctx.logError(e, 'media: NameOwnerChanged handler threw');
+            }
+        });
     ctx.onCleanup(() => {
         disposed = true;
-        for (const id of watchIds.values()) Gio.bus_unwatch_name(id);
-        watchIds.clear();
+        cancel.cancel();
+        Gio.DBus.session.signal_unsubscribe(watchId);
+        for (const p of players.values()) {
+            try { p.proxy.disconnect(p.hid); } catch (e) { /* already gone */ }
+        }
+        players.clear();
+        pending.clear();
     });
 
-    const scanNames = () => {
-        Gio.DBus.session.call('org.freedesktop.DBus', '/org/freedesktop/DBus',
-            'org.freedesktop.DBus', 'ListNames', null, null,
-            Gio.DBusCallFlags.NONE, -1, null, (c, res) => {
-                if (disposed) return;
-                try {
-                    const [names] = c.call_finish(res).deep_unpack();
-                    for (const n of names) {
-                        if (n.startsWith(MPRIS_PREFIX)) watchName(n);
-                    }
-                } catch (e) { /* bus hiccup: next scan */ }
-            });
-    };
-    scanNames();
-    ctx.timeoutAddSeconds(5, () => {
-        scanNames();
-        for (const name of players.keys()) refreshPlayer(name); // track position/status
-        return GLib.SOURCE_CONTINUE;
-    });
+    // The players already running when the bar starts. Once, not on a timer:
+    // NameOwnerChanged reports every later one.
+    Gio.DBus.session.call('org.freedesktop.DBus', '/org/freedesktop/DBus',
+        'org.freedesktop.DBus', 'ListNames', null, new GLib.VariantType('(as)'),
+        Gio.DBusCallFlags.NONE, -1, cancel, (c, res) => {
+            if (disposed) return;
+            try {
+                const [names] = c.call_finish(res).deep_unpack();
+                for (const n of names) {
+                    if (n.startsWith(MPRIS_PREFIX)) addPlayer(n);
+                }
+            } catch (e) { /* bus hiccup: NameOwnerChanged still adds new players */ }
+        });
 
     return {
         widget: box,
