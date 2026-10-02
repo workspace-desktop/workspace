@@ -3,8 +3,8 @@
 //   dbus-run-session -- gjs -m m0/the-notifications/tests/limits.test.js
 import GLib from 'gi://GLib';
 import {
-    MAX_ACTIONS, MAX_ACTION_KEY, MAX_ACTION_LABEL, MAX_BODY, MAX_ICON,
-    clampText, stripTags, iconText, parseActions, IdAllocator, SenderRateLimiter,
+    MAX_ACTIONS, MAX_ACTION_KEY, MAX_ACTION_LABEL, MAX_ACTION_PAIRS_EXAMINED, MAX_BODY, MAX_ICON,
+    clampText, stripTags, iconText, parseActions, IdAllocator, SenderRateLimiter, TokenBucket,
 } from '../limits.js';
 
 let failed = 0;
@@ -63,6 +63,10 @@ check('a long key drops the action',
     parseActions(['k'.repeat(MAX_ACTION_KEY + 1), 'x', 'ok', 'OK']).map((a) => a.key).join() === 'ok');
 check('an odd trailing key is ignored', parseActions(['a', 'A', 'b']).length === 1);
 check('a non-array is no actions', parseActions('x').length === 0);
+const junk = [];
+for (let i = 0; i < MAX_ACTION_PAIRS_EXAMINED; i++) junk.push('', 'empty key');
+junk.push('late', 'Late');
+check('pairs past the examined limit are not looked at', parseActions(junk).length === 0);
 
 // ---- IdAllocator
 const live = new Set();
@@ -86,6 +90,17 @@ now += 1000;
 check('one token back after a second', rl.take(':1.1') && !rl.take(':1.1'));
 for (let i = 0; i < 100; i++) rl.take(`:2.${i}`);
 check('the sender map stays bounded', rl.buckets.size <= 4);
+const rg = new SenderRateLimiter({ burst: 1, perSecond: 0, now: () => 0 });
+rg.take(':3.1');
+rg.giveBack(':3.1');
+check('a token given back can be taken again', rg.take(':3.1') && !rg.take(':3.1'));
+
+// ---- TokenBucket
+let tnow = 0;
+const tb = new TokenBucket({ burst: 2, perSecond: 2, now: () => tnow });
+check('the session bucket allows its burst', tb.take() && tb.take() && !tb.take());
+tnow += 500;
+check('the session bucket refills', tb.take() && !tb.take());
 
 if (failed) {
     print(`limits.test.js: ${failed} failed`);

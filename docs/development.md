@@ -29,7 +29,6 @@ node m0/the-bar/tests/surface.test.js
 node m0/the-bar/tests/homes.test.js
 dbus-run-session -- gjs -m m0/the-bar/tests/config.test.gjs
 dbus-run-session -- gjs -m m0/the-bar/tests/notify.test.gjs
-dbus-run-session -- gjs -m m0/the-notifications/tests/limits.test.js
 dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
 dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
 python3 m0/session/tests/install-update.test.py
@@ -39,6 +38,7 @@ Use a private bus: notification tests claim service names that would conflict wi
 a running desktop. Additional focused checks, not currently in CI:
 
 ```sh
+dbus-run-session -- gjs -m m0/the-notifications/tests/limits.test.js
 bash m0/the-notifications/tests/authz.test.sh
 bash m0/the-notifications/tests/daemon.test.sh
 bash m0/the-settings/tests/extensions-install.test.sh

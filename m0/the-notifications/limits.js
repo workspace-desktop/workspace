@@ -15,6 +15,9 @@ export const MAX_APP_NAME = 64;
 // names a different file.
 export const MAX_ICON = 512;
 export const MAX_ACTIONS = 8;
+// How many [key, label] pairs are looked at, valid or not. A list of a million
+// empty keys costs the same as a list of this many.
+export const MAX_ACTION_PAIRS_EXAMINED = 32;
 export const MAX_ACTION_LABEL = 64;
 // An action key goes back to the app in ActionInvoked, so it must round-trip
 // unchanged. A longer key drops the action instead of truncating it.
@@ -68,11 +71,13 @@ export function iconText(s) {
 }
 
 // The fd.o action list ([key, label, key, label, ...]) as at most MAX_ACTIONS
-// {key, label} pairs. Pairs with a non-string or over-long key are skipped.
+// {key, label} pairs, taken from the first MAX_ACTION_PAIRS_EXAMINED pairs.
+// Pairs with a non-string, empty or over-long key are skipped.
 export function parseActions(list) {
     const acts = [];
     if (!Array.isArray(list)) return acts;
-    for (let i = 0; i + 1 < list.length && acts.length < MAX_ACTIONS; i += 2) {
+    const end = Math.min(list.length, MAX_ACTION_PAIRS_EXAMINED * 2);
+    for (let i = 0; i + 1 < end && acts.length < MAX_ACTIONS; i += 2) {
         const key = list[i];
         const label = list[i + 1];
         if (typeof key !== 'string' || key.length === 0 || key.length > MAX_ACTION_KEY) continue;
@@ -104,10 +109,34 @@ export class IdAllocator {
     }
 }
 
+// One token bucket: `burst` at once, `perSecond` back each second. take() is
+// true when a token was available (and takes it).
+export class TokenBucket {
+    constructor({ burst, perSecond, now = () => Date.now() }) {
+        this.burst = burst;
+        this.perSecond = perSecond;
+        this.now = now;
+        this.tokens = burst;
+        this.at = now();
+    }
+
+    take() {
+        const t = this.now();
+        this.tokens = Math.min(this.burst, this.tokens + ((t - this.at) / 1000) * this.perSecond);
+        this.at = t;
+        if (this.tokens < 1) return false;
+        this.tokens -= 1;
+        return true;
+    }
+}
+
 // A token bucket per bus sender. Each Notify takes one token; a sender gets
 // `burst` at once and `perSecond` back each second. The map of senders is
 // bounded: past `maxSenders`, the oldest entries go first, starting with
 // those whose buckets have refilled (forgetting a full bucket changes nothing).
+// A client can still get a fresh bucket by opening a new connection, so this
+// limit alone does not bound the total: the daemon puts a TokenBucket for the
+// whole session behind it.
 export class SenderRateLimiter {
     constructor({ burst = 20, perSecond = 4, maxSenders = 256, now = () => Date.now() } = {}) {
         this.burst = burst;
@@ -133,6 +162,12 @@ export class SenderRateLimiter {
         if (b.tokens < 1) return false;
         b.tokens -= 1;
         return true;
+    }
+
+    // Return the token take() just took from `sender`, up to the burst.
+    giveBack(sender) {
+        const b = this.buckets.get(sender);
+        if (b) b.tokens = Math.min(this.burst, b.tokens + 1);
     }
 
     _makeRoom(t) {

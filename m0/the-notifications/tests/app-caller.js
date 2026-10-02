@@ -1,7 +1,8 @@
 // An app stand-in for daemon.test.sh: everything here runs on ONE bus
 // connection, so the daemon sees one sender. Prints `key=value` lines.
-//   own     post, have other connections (busctl) replace the id under another
-//           app_name and under the same one, then replace it from here
+//   own <bar.js>
+//           post, have other connections (busctl) replace and close the id,
+//           then replace and close it from here
 //   flood <bar.js>
 //           post 30 at once, counting Changed signals, and print the history;
 //           then wait for the rate limit to refill and post 20 more
@@ -24,8 +25,9 @@ function wait(ms) {
 if (ARGV[0] === 'own') {
     const id = notify('owned by app-caller');
     print(`id=${id}`);
-    // Another connection (busctl, like `notify-send -r`) naming this id: with
-    // a different app_name it gets a fresh id, with the same one it replaces.
+    // Another connection (busctl) naming this id gets a fresh one, under a
+    // different app_name and under the same one too: this connection, the
+    // poster, is still on the bus. (daemon.test.sh covers a poster that left.)
     const busctl = (app, summary) => {
         const [, out] = GLib.spawn_command_line_sync(
             'busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications '
@@ -34,8 +36,21 @@ if (ARGV[0] === 'own') {
         return Number(new TextDecoder().decode(out).trim().split(/\s+/)[1]);
     };
     print(`foreign_same_id=${busctl('other', 'foreign replace') === id}`);
-    print(`same_app_same_id=${busctl('app-caller', 'same app replace') === id}`);
+    print(`live_same_app_same_id=${busctl('app-caller', 'same app replace') === id}`);
     print(`own_replace_same_id=${notify('replaced by owner', id) === id}`);
+    const history = () => {
+        const [, out] = GLib.spawn_command_line_sync(`gjs -m ${GLib.shell_quote(ARGV[1])} history`);
+        return new TextDecoder().decode(out).trim();
+    };
+    // CloseNotification from another connection does nothing; from the poster
+    // it removes the notification.
+    GLib.spawn_command_line_sync('busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications '
+        + `org.freedesktop.Notifications CloseNotification u ${id}`);
+    print(`after_foreign_close=${history()}`);
+    bus.call_sync('org.freedesktop.Notifications', '/org/freedesktop/Notifications',
+        'org.freedesktop.Notifications', 'CloseNotification', new GLib.Variant('(u)', [id]),
+        null, Gio.DBusCallFlags.NONE, 5000, null);
+    print(`after_owner_close=${history()}`);
 } else if (ARGV[0] === 'flood') {
     let changed = 0;
     bus.signal_subscribe(null, 'org.theshell.Notifications1', 'Changed', '/org/theshell/Notifications',
