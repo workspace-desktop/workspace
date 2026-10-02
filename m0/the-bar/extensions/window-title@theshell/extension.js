@@ -14,6 +14,9 @@ const WINDOWS_IFACE = `
   </interface>
 </node>`;
 
+import { desktopAppInfo } from '../../appinfo.js';
+import { makeRefresher } from '../../winlist.js';
+
 const MAX_CHARS = 60;
 
 export function enable(ctx) {
@@ -31,10 +34,27 @@ export function enable(ctx) {
     button.add_css_class('flat');
 
     let proxy = null;
-    const showIdle = () => {
-        icon.set_visible(false);
-        label.set_label('Workspace');
+    // What the widget shows now, so an update that changes nothing visible (another
+    // window's title, any window's geometry) touches no widget.
+    let shownText = null;
+    let shownApp = null;
+    const show = (text, appId) => {
+        if (text !== shownText) {
+            shownText = text;
+            label.set_label(text);
+        }
+        if (appId === shownApp) return;
+        shownApp = appId;
+        // Best-effort icon from the app id (matches the taskbar's approach).
+        const gicon = appId ? desktopAppInfo(appId)?.get_icon?.() : null;
+        if (gicon) {
+            icon.set_from_gicon(gicon);
+            icon.set_visible(true);
+        } else {
+            icon.set_visible(false);
+        }
     };
+    const showIdle = () => show('Workspace', '');
     const sync = () => {
         if (!proxy) return;
         try {
@@ -47,16 +67,7 @@ export function enable(ctx) {
             if (!win) { showIdle(); return; }
             const title = win.title?.deep_unpack?.() || '';
             const appId = win.app_id?.deep_unpack?.() || '';
-            label.set_label(title || appId || 'Workspace');
-            // Best-effort icon from the app id (matches the taskbar's approach).
-            const app = appId ? Gio.DesktopAppInfo.new(`${appId}.desktop`) : null;
-            const gicon = app?.get_icon?.();
-            if (gicon) {
-                icon.set_from_gicon(gicon);
-                icon.set_visible(true);
-            } else {
-                icon.set_visible(false);
-            }
+            show(title || appId || 'Workspace', appId);
         } catch (e) {
             showIdle();
         }
@@ -66,7 +77,19 @@ export function enable(ctx) {
     // removal) before it lands, the callback must not register timers/signals
     // into a disposed context.
     let disposed = false;
-    ctx.onCleanup(() => { disposed = true; });
+    // Both signals land on one property read per main-loop turn (a focus change
+    // sends FocusChanged and Changed together), and never two reads at once.
+    const refresher = makeRefresher({
+        schedule: (run) => ctx.timeoutAdd(0, () => {
+            run();
+            return GLib.SOURCE_REMOVE;
+        }),
+        fetch: (done) => refreshProps(done),
+    });
+    ctx.onCleanup(() => {
+        disposed = true;
+        refresher.dispose();
+    });
     try {
         const WindowsProxy = Gio.DBusProxy.makeProxyWrapper(WINDOWS_IFACE);
         WindowsProxy(
@@ -75,12 +98,12 @@ export function enable(ctx) {
                 if (disposed) return;
                 if (error) { showIdle(); return; }
                 proxy = p;
-                ctx.subscribeSignal(proxy, 'FocusChanged', sync);
-                ctx.subscribeSignal(proxy, 'Changed', sync);
-                // Properties are EmitsChangedSignal=false: re-pull on our own
-                // schedule too, so a title change without a focus change lands.
-                ctx.timeoutAddSeconds(3, () => { refreshProps(); return GLib.SOURCE_CONTINUE; });
-                refreshProps();
+                // Properties are EmitsChangedSignal=false, so the proxy's cache never
+                // updates on its own: each signal re-reads them. Changed covers a
+                // title change without a focus change, which a 3 s poll used to.
+                ctx.subscribeSignal(proxy, 'FocusChanged', () => refresher.request());
+                ctx.subscribeSignal(proxy, 'Changed', () => refresher.request());
+                refresher.request();
             });
     } catch (e) {
         ctx.logError(e, 'window-title: Windows1 unavailable');
@@ -89,21 +112,28 @@ export function enable(ctx) {
 
     // The host caches properties at proxy init; force-refresh via Properties.Get
     // (dotted name → the GIO proxy routes it to the Properties interface).
-    function refreshProps() {
-        if (!proxy || disposed) return;
+    function refreshProps(done) {
+        if (!proxy || disposed) {
+            done();
+            return;
+        }
         proxy.call(
             'org.freedesktop.DBus.Properties.GetAll',
             new GLib.Variant('(s)', ['org.theshell.Windows1']),
             Gio.DBusCallFlags.NONE, -1, null,
             (p, res) => {
-                if (disposed) return;
                 try {
+                    if (disposed) return;
                     const [props] = p.call_finish(res).deep_unpack();
                     for (const [k, v] of Object.entries(props)) {
                         proxy.set_cached_property(k, v);
                     }
                     sync();
-                } catch (e) { /* Core absent: keep idle label */ }
+                } catch (e) {
+                    /* Core absent: keep idle label */
+                } finally {
+                    done();
+                }
             });
     }
 

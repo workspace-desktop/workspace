@@ -1,0 +1,86 @@
+// GJS checks for the crash breadcrumb in faults.js: records written in place
+// must read back exactly, whatever was in the file before.
+// Run: dbus-run-session -- gjs -m m0/the-bar/tests/faults.test.gjs
+
+import GLib from 'gi://GLib';
+
+import { crumbClear, crumbMark, crumbReadStale } from '../faults.js';
+
+function assert(condition, message) {
+    if (!condition) throw new Error(message);
+}
+
+// The breadcrumb lives in XDG_RUNTIME_DIR, where the live bar keeps its own. GLib
+// reads that variable once per process, before this module runs, so the test runs
+// itself again in a child whose environment points at a scratch directory.
+const CHILD = 'THESHELL_FAULTS_TEST_CHILD';
+if (!GLib.getenv(CHILD)) {
+    const scratch = GLib.dir_make_tmp('theshell-faults-test-XXXXXX');
+    const self = GLib.filename_from_uri(import.meta.url)[0];
+    let env = GLib.get_environ();
+    env = GLib.environ_setenv(env, 'XDG_RUNTIME_DIR', scratch, true);
+    env = GLib.environ_setenv(env, CHILD, '1', true);
+    // No gvfs: it would try to mount itself in the scratch runtime dir.
+    env = GLib.environ_setenv(env, 'GIO_USE_VFS', 'local', true);
+    const [, out, err, status] = GLib.spawn_sync(null, [GLib.find_program_in_path('gjs') ?? 'gjs', '-m', self],
+        env, GLib.SpawnFlags.DEFAULT, null);
+    const text = (bytes) => new TextDecoder().decode(bytes).trim();
+    if (text(out)) print(text(out));
+    if (text(err)) printerr(text(err));
+    try { GLib.rmdir(scratch); } catch (e) { /* the child cleans up */ }
+    GLib.spawn_check_wait_status(status); // throws, failing the test, on a child failure
+} else {
+    runChild();
+}
+
+function runChild() {
+
+const dir = GLib.getenv('XDG_RUNTIME_DIR');
+if (GLib.get_user_runtime_dir() !== dir || !GLib.path_get_basename(dir).startsWith('theshell-faults-test-'))
+    throw new Error('not running in the scratch runtime dir; refusing to touch the live breadcrumb');
+
+const crumbDir = GLib.build_filenamev([dir, 'theshell']);
+const crumbPath = GLib.build_filenamev([crumbDir, 'bar-current-ext']);
+const read = () => {
+    const [, bytes] = GLib.file_get_contents(crumbPath);
+    return new TextDecoder().decode(bytes);
+};
+
+try {
+    // A previous bar died inside a callback of an extension with a long uuid.
+    GLib.mkdir_with_parents(crumbDir, 0o700);
+    GLib.file_set_contents(crumbPath, 'a-rather-long-extension-name@example.org\tenable\n');
+    const stale = crumbReadStale();
+    assert(stale?.uuid === 'a-rather-long-extension-name@example.org', `stale uuid: ${JSON.stringify(stale)}`);
+    assert(stale.phase === 'enable', `stale phase: ${stale.phase}`);
+    // Consumed: the longer old record must not show through the cleared one.
+    assert(read().trim() === '', `after consume: ${JSON.stringify(read())}`);
+    assert(crumbReadStale() === null, 'a consumed breadcrumb attributes nothing');
+
+    // A short record over the long one reads back as itself.
+    const t = crumbMark('clock@theshell', 'cb');
+    assert(read().trim() === 'clock@theshell\tcb', `marked: ${JSON.stringify(read())}`);
+    crumbClear(t);
+    assert(read().trim() === '', `cleared: ${JSON.stringify(read())}`);
+
+    // Nested entries: the file names the most recent one still running.
+    const outer = crumbMark('taskbar@theshell', 'cb');
+    const inner = crumbMark('x@y', 'import');
+    assert(read().trim() === 'x@y\timport', `nested: ${JSON.stringify(read())}`);
+    crumbClear(outer);
+    assert(read().trim() === 'x@y\timport', `outer cleared first: ${JSON.stringify(read())}`);
+    crumbClear(inner);
+    assert(read().trim() === '', `both cleared: ${JSON.stringify(read())}`);
+
+    // A process that dies mid-callback leaves a record the next start can parse.
+    crumbMark('pinned-dock@theshell', 'cb');
+    const [uuid, phase] = read().trim().split('\t');
+    assert(uuid === 'pinned-dock@theshell' && phase === 'cb', `crash record: ${JSON.stringify(read())}`);
+} finally {
+    try { GLib.unlink(crumbPath); } catch (e) { /* not written */ }
+    try { GLib.rmdir(crumbDir); } catch (e) { /* not created */ }
+    GLib.rmdir(dir);
+}
+
+print('faults.test.gjs: all assertions passed');
+}

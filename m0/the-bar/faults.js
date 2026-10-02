@@ -81,9 +81,55 @@ function crumbFile() {
     return _crumbFile;
 }
 
+// Every guarded callback writes the breadcrumb twice (mark, then clear), and the
+// bar runs many callbacks a second. Replacing the file each time cost a temp-file
+// create, a write, a close and a rename. Instead the file stays open and each
+// record is written over it in place, in ONE write() at offset 0, padded with
+// spaces to the longest record so far: a process killed at any point leaves
+// either the old record or the new one, never a mix, and crumbReadStale trims
+// the padding. `false` after an in-place write failed: back to replacing.
+let _crumbStream = null;
+let _crumbInPlace = true;
+let _crumbHigh = 0; // bytes in the file, at least as long as any record written
+
+function crumbStream() {
+    if (_crumbStream) return _crumbStream;
+    const f = crumbFile();
+    if (!f.query_exists(null)) {
+        f.replace_contents(new TextEncoder().encode('\n'), null, false,
+            Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+    }
+    const stream = f.open_readwrite(null);
+    // A previous process's record may be longer than any we write: cover it.
+    _crumbHigh = f.query_info('standard::size', Gio.FileQueryInfoFlags.NONE, null).get_size();
+    _crumbStream = stream;
+    return stream;
+}
+
+function writeCrumbInPlace(text) {
+    const record = new TextEncoder().encode(text + '\n');
+    const stream = crumbStream();
+    const buf = new Uint8Array(Math.max(record.length, _crumbHigh)).fill(0x20);
+    buf.set(record);
+    stream.seek(0, GLib.SeekType.SET, null);
+    const [ok, written] = stream.get_output_stream().write_all(buf, null);
+    if (!ok || written !== buf.length) throw new Error('short breadcrumb write');
+    _crumbHigh = buf.length;
+}
+
 function writeCrumb(text) {
     if (text === _lastWritten) return; // no-op: state unchanged
     _lastWritten = text;
+    if (_crumbInPlace) {
+        try {
+            writeCrumbInPlace(text);
+            return;
+        } catch (e) {
+            _crumbInPlace = false;
+            try { _crumbStream?.close(null); } catch (e2) { /* already gone */ }
+            _crumbStream = null;
+        }
+    }
     try {
         // Always write at least one byte (a trailing newline): g_file_replace_contents
         // asserts on a NULL/zero-length buffer, and an empty clear must still land as
