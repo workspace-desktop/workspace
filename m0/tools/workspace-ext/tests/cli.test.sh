@@ -76,8 +76,8 @@ check "registry install verifies and lands" 3 \
 if gjs -m "$CLI" install weather@example >/dev/null 2>"$T/weather.err"; then echo "FAIL an archive whose uuid differs from its entry must refuse"; fail=1
 elif grep -q 'the download contains system-control@theshell' "$T/weather.err"; then echo "ok   an archive whose uuid differs from its entry refuses"
 else echo "FAIL the uuid mismatch refused for another reason: $(cat "$T/weather.err")"; fail=1; fi
-check "and nothing lands under the archive's uuid" 0 \
-    "$([ -e "$XDG_DATA_HOME/theshell/bar/extensions/system-control@theshell" ] && echo 1 || echo 0)"
+check "and nothing lands under the archive's uuid or the entry's" 0 \
+    "$([ -e "$XDG_DATA_HOME/theshell/bar/extensions/system-control@theshell" ] || [ -e "$XDG_DATA_HOME/theshell/bar/extensions/weather@example" ] && echo 1 || echo 0)"
 if gjs -m "$CLI" install clock@theshell >/dev/null 2>"$T/clock.err"; then echo "FAIL a registry entry with a built-in uuid must refuse"; fail=1
 elif grep -q 'ships with the shell' "$T/clock.err"; then echo "ok   a registry entry with a built-in uuid refuses"
 else echo "FAIL the built-in uuid refused for another reason: $(cat "$T/clock.err")"; fail=1; fi

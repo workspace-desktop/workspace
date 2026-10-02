@@ -36,9 +36,9 @@ Rules: `sha256` is mandatory; the client refuses to install a mismatching
 download, so a compromised mirror can't swap payloads while the index is
 intact. The `uuid` in the entry must equal the `uuid` in the archive's
 `metadata.json`; the client refuses the install when they differ and places
-nothing. A registry entry may not use the uuid of an extension that ships with
-the shell (the built-in root and the system roots), nor any uuid ending in
-`@theshell`, which is the project's own namespace. The client refuses those
+nothing. A registry entry may not use the uuid of an extension in the built-in
+root, the system roots or the `THESHELL_EXTENSION_ROOTS` roots, nor any uuid
+ending in `@theshell` in any letter case, which is the project's own namespace. The client refuses those
 before it downloads anything. A user can still override a built-in by
 installing a local folder or archive. The client ignores unknown fields (additive evolution). It greys out
 entries whose `api-version` doesn't match the bar's, with a "needs a newer

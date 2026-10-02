@@ -231,12 +231,17 @@ async function listArchive(zipPath) {
     throw new Error('Could not read the archive (neither bsdtar nor unzip is available).');
 }
 
-// The uuids that ship with the shell or the distribution: every extension in
-// the built-in root and the system roots, by manifest uuid and by folder name,
-// since the bar keys on the manifest and the folder name is the convention.
+// The uuids that ship with the shell, the distribution or the session: every
+// extension in the built-in, system and extra roots, by manifest uuid and by
+// folder name, since the bar keys on the manifest and the folder name is the
+// convention. A user copy outranks all of these roots in the bar.
 function builtinUuids() {
     const out = new Set();
-    for (const e of [scanRoot(BUILTIN_DIR, 'built-in'), ...SYSTEM_DIRS.map((r) => scanRoot(r, 'system'))].flat()) {
+    for (const e of [
+        scanRoot(BUILTIN_DIR, 'built-in'),
+        ...SYSTEM_DIRS.map((r) => scanRoot(r, 'system')),
+        ...EXTRA_ROOTS.map((r) => scanRoot(r, 'extra')),
+    ].flat()) {
         out.add(e.uuid);
         out.add(GLib.path_get_basename(e.path));
     }
@@ -246,11 +251,11 @@ function builtinUuids() {
 // A registry download may not take a built-in's uuid. A user copy of a built-in
 // overrides it, which is fine when the user picked the file, but a registry
 // entry named "Weather" must not be able to replace system-control@theshell.
-// The @theshell suffix is the project's own namespace, so it is refused even
-// when this install does not ship that uuid yet. Pass `builtins` to check many
+// The @theshell suffix is the project's own namespace, so it is refused in any
+// letter case, even when this install does not ship that uuid yet. Pass `builtins` to check many
 // entries against one scan of the roots.
 export function registryMayInstall(uuid, builtins = builtinUuids()) {
-    return safeUuid(uuid) && !uuid.endsWith('@theshell') && !builtins.has(uuid);
+    return safeUuid(uuid) && !uuid.toLowerCase().endsWith('@theshell') && !builtins.has(uuid);
 }
 
 // `expectUuid`, when set, is the uuid the caller was promised (a registry

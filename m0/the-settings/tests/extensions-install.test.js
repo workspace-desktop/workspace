@@ -60,6 +60,7 @@ const loop = new GLib.MainLoop(null, false);
             ['weather@example', true],
             ['clock@theshell', false], // ships in the built-in root
             ['not-shipped-yet@theshell', false], // the project's namespace
+            ['weather@TheShell', false], // in any letter case
             ['../escape', false],
             [42, false],
         ];
