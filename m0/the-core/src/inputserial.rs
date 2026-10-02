@@ -9,7 +9,9 @@
 //!
 //! Serials are sequential, so a client could guess the number of an event that went
 //! to someone else. Recording the receiving client with each serial makes that guess
-//! useless.
+//! useless. X11 apps are the exception: they all reach the compositor through one
+//! Xwayland client, so among themselves they share serials. They already share one X
+//! server, where any of them can read or inject the others' input.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};

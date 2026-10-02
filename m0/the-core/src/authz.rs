@@ -271,6 +271,13 @@ fn screencast_portals() -> Vec<PathBuf> {
     v
 }
 
+/// The file name of `THESHELL_SCREENCAST_PORTAL`, if set. A string operation only:
+/// nothing on disk is touched.
+fn portal_override_name() -> Option<std::ffi::OsString> {
+    std::env::var_os("THESHELL_SCREENCAST_PORTAL")
+        .and_then(|p| Path::new(&p).file_name().map(|n| n.to_os_string()))
+}
+
 /// `(st_dev, st_ino)` of `path`, read with `AT_STATX_DONT_SYNC`.
 ///
 /// For `/proc/<pid>/exe` the kernel resolves the magic link straight to the file the
@@ -317,7 +324,7 @@ struct PeerExe {
 fn portal_identity_matches(
     peer: &PeerExe,
     own_mount_ns: &Path,
-    portals: &[PathBuf],
+    portals: impl FnOnce() -> Vec<PathBuf>,
     exe_ids: impl FnOnce() -> Option<(u64, u64)>,
     ids: impl Fn(&Path) -> Option<(u64, u64)>,
 ) -> bool {
@@ -328,6 +335,17 @@ fn portal_identity_matches(
     if peer.mount_ns != own_mount_ns {
         return false;
     }
+    // A cheap name test first, so an ordinary client never makes the compositor
+    // resolve the portal paths at all (THESHELL_SCREENCAST_PORTAL may sit on a slow
+    // mount).
+    if !peer
+        .exe_link
+        .file_name()
+        .is_some_and(|n| n.as_bytes().starts_with(b"xdg-desktop-portal") || portal_override_name().is_some_and(|o| o == n))
+    {
+        return false;
+    }
+    let portals = portals();
     let Some(portal) = portals.iter().find(|p| **p == peer.exe_link) else {
         return false;
     };
@@ -364,7 +382,7 @@ fn pid_is_screencast_portal(pid: u32) -> bool {
     portal_identity_matches(
         &peer,
         &own_ns,
-        &screencast_portals(),
+        screencast_portals,
         || file_ids_no_sync(&exe),
         file_ids_no_sync,
     )
@@ -400,8 +418,10 @@ fn peer_pid(fd: std::os::fd::BorrowedFd<'_>) -> Option<u32> {
 
 /// A pidfd for the socket's peer (`SO_PEERPIDFD`, Linux 6.5+).
 ///
-/// `Ok(None)` means the kernel does not know the option. `Err` means it does but the
-/// peer has already exited, which denies.
+/// `Ok(None)` means the kernel does not know the option. `Err` means it knows it but
+/// could not hand out a pidfd (some kernels refuse one for a peer that has exited),
+/// which denies. A kernel that does return a pidfd for a dead peer is caught later by
+/// [`pidfd_alive`].
 fn peer_pidfd(fd: std::os::fd::BorrowedFd<'_>) -> Result<Option<std::os::fd::OwnedFd>, ()> {
     use std::os::fd::{AsRawFd, FromRawFd};
     let mut pidfd: libc::c_int = -1;
@@ -590,7 +610,7 @@ mod tests {
     fn portal_identity_needs_namespace_path_and_inode() {
         let ns = PathBuf::from("mnt:[4026531841]");
         let portal = PathBuf::from("/usr/lib/xdg-desktop-portal-wlr");
-        let portals = vec![portal.clone()];
+        let portals = || vec![portal.clone()];
         let ids = |_: &Path| Some((8, 42));
         let peer = |ns: &str, exe: &str| PeerExe {
             mount_ns: PathBuf::from(ns),
@@ -599,7 +619,7 @@ mod tests {
 
         // The real portal: same namespace, same path, same inode.
         let real = peer("mnt:[4026531841]", "/usr/lib/xdg-desktop-portal-wlr");
-        assert!(portal_identity_matches(&real, &ns, &portals, || Some((8, 42)), ids));
+        assert!(portal_identity_matches(&real, &ns, portals, || Some((8, 42)), ids));
 
         // SPOOF: a sandbox puts its own binary at the same path inside its own
         // namespace. Denied before any file is examined.
@@ -607,7 +627,7 @@ mod tests {
         assert!(!portal_identity_matches(
             &sandboxed,
             &ns,
-            &portals,
+            portals,
             || panic!("a foreign namespace must not reach a stat"),
             |_| panic!("a foreign namespace must not reach a stat"),
         ));
@@ -617,18 +637,27 @@ mod tests {
         assert!(!portal_identity_matches(
             &other,
             &ns,
-            &portals,
+            portals,
             || panic!("a name mismatch must not reach a stat"),
             |_| panic!("a name mismatch must not reach a stat"),
         ));
 
+        // An ordinary client never makes the compositor resolve the portal paths.
+        assert!(!portal_identity_matches(
+            &other,
+            &ns,
+            || panic!("a non-portal name must not resolve the portal list"),
+            || Some((8, 42)),
+            ids,
+        ));
+
         // Same name, different inode (the file at that path was swapped): denied.
-        assert!(!portal_identity_matches(&real, &ns, &portals, || Some((8, 43)), ids));
+        assert!(!portal_identity_matches(&real, &ns, portals, || Some((8, 43)), ids));
         // An unreadable exe or portal denies.
-        assert!(!portal_identity_matches(&real, &ns, &portals, || None, ids));
-        assert!(!portal_identity_matches(&real, &ns, &portals, || Some((8, 42)), |_| None));
+        assert!(!portal_identity_matches(&real, &ns, portals, || None, ids));
+        assert!(!portal_identity_matches(&real, &ns, portals, || Some((8, 42)), |_| None));
         // No portal installed denies.
-        assert!(!portal_identity_matches(&real, &ns, &[], || Some((8, 42)), ids));
+        assert!(!portal_identity_matches(&real, &ns, Vec::new, || Some((8, 42)), ids));
     }
 
     #[test]
