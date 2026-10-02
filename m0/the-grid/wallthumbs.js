@@ -122,12 +122,16 @@ export function createWallThumbs({ stat = gioStat, decode = pixbufDecode, maxEnt
         const token = ++seq;
         loading.set(key, { token, stamp });
         const current = () => loading.get(key)?.token === token;
-        const finish = (tex, keepStamp) => {
+        // `upToDate` false: the texture is the newest one there is, but the
+        // file has moved on again. Cards show it, the key stays unsettled and
+        // the entry keeps the older version's stamp, so the next open decodes
+        // again instead of trusting it.
+        const finish = (tex, keepStamp, upToDate = true) => {
             loading.delete(key);
             // A failed decode keeps no stamp, so the next open tries again
             // instead of trusting a miss that may have been a passing read error.
             store(key, tex, tex ? keepStamp : null);
-            settled.add(key);
+            if (upToDate) settled.add(key);
             deliver(key, tex);
         };
         decode(path, targetH, (tex) => {
@@ -142,8 +146,9 @@ export function createWallThumbs({ stat = gioStat, decode = pixbufDecode, maxEnt
             stat(path, (now) => {
                 if (!current()) return;
                 if (now === null) finish(null, null);
-                // Kept with the version it shows, so a later open re-checks it.
-                else if (now === stamp || attempt >= MAX_REDECODES) finish(tex, stamp);
+                else if (now === stamp) finish(tex, stamp);
+                // Still changing after the last attempt: show it, stale.
+                else if (attempt >= MAX_REDECODES) finish(tex, stamp, false);
                 else startDecode(key, path, targetH, now, attempt + 1);
             });
         });
@@ -204,5 +209,7 @@ export function createWallThumbs({ stat = gioStat, decode = pixbufDecode, maxEnt
             });
         },
         size: () => cache.size,
+        // The version the cached entry for `path` at `targetH` counts as (tests).
+        stampOf: (path, targetH) => cache.get(`${targetH}|${path}`)?.stamp,
     };
 }

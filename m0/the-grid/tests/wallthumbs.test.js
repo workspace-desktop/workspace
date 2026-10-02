@@ -119,6 +119,36 @@ function harness() {
 }
 
 {
+    // The file changes during every decode attempt: the cards show the newest
+    // texture there is, but it is not taken as current. A rebuilt strip in the
+    // same open shows it without a new check; the next open decodes again.
+    const t = harness();
+    t.files['/w.png'] = 'v1';
+    t.thumbs.beginOpen();
+    const cards = t.strip('/w.png');
+    t.runStats();
+    for (const next of ['v2', 'v3', 'v4']) {
+        t.files['/w.png'] = next;
+        t.runDecode();
+        t.runStats();
+    }
+    check('three attempts, then no fourth', t.decodes.length === 0 && t.stats.length === 0);
+    check('the cards show the last decoded texture', cards.every((c) => c.shown === 'tex:v3@96'));
+    check('the entry counts as the version it shows, not the newer file', t.thumbs.stampOf('/w.png', 96) === 'v3');
+    const same = t.strip('/w.png');
+    t.runStats();
+    check('a rebuild in the same open shows it and decodes nothing',
+        same.every((c) => c.shown === 'tex:v3@96') && t.decodes.length === 0);
+    t.thumbs.beginOpen();
+    const reopened = t.strip('/w.png');
+    t.runStats();
+    check('the next open decodes the newest version', t.decodes.length === 1 && t.decodes[0].version === 'v4');
+    t.runDecode();
+    t.runStats();
+    check('and shows it', reopened.every((c) => c.shown === 'tex:v4@96'));
+}
+
+{
     // The file is deleted while its decode runs: flat cards, nothing cached.
     const t = harness();
     t.files['/w.png'] = 'v1';
