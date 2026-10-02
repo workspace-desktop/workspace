@@ -119,9 +119,11 @@ fn parse_entry(path: &Path, locales: &[String]) -> Option<AppEntry> {
         };
         let k = k.trim();
         match k {
-            "Name" => name = Some(v.trim().to_string()),
+            // Name and Icon are string values: undo their escapes, as GIO does,
+            // so `%c`/`%i` expand to the same text the GJS launch path uses.
+            "Name" => name = Some(unescape_string_value(v.trim())),
             "Exec" => exec = Some(v.trim().to_string()),
-            "Icon" => icon = Some(v.trim().to_string()),
+            "Icon" => icon = Some(unescape_string_value(v.trim())),
             "Type" => app_type = Some(v.trim().to_string()),
             "NoDisplay" => no_display = v.trim() == "true",
             "Hidden" => hidden = v.trim() == "true",
@@ -135,7 +137,7 @@ fn parse_entry(path: &Path, locales: &[String]) -> Option<AppEntry> {
                 // a localized system — matched alongside the C name.
                 for (i, loc) in locales.iter().enumerate() {
                     if k == format!("Name[{loc}]") {
-                        localized[i] = Some(v.trim().to_string());
+                        localized[i] = Some(unescape_string_value(v.trim()));
                     }
                 }
             }
@@ -1002,7 +1004,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("p.desktop"),
-            "[Desktop Entry]\nType=Application\nName=P\nExec=p\nPath=/opt/my\\sapp\n",
+            "[Desktop Entry]\nType=Application\nName=P\\sQ\nIcon=i\\scon\nExec=p\nPath=/opt/my\\sapp\n",
         )
         .unwrap();
         std::fs::write(
@@ -1012,6 +1014,8 @@ mod tests {
         .unwrap();
         let p = parse_entry(&dir.join("p.desktop"), &[]).unwrap();
         assert_eq!(p.work_dir.as_deref(), Some("/opt/my app"));
+        assert_eq!(p.name, "P Q");
+        assert_eq!(p.icon.as_deref(), Some("i con"));
         let q = parse_entry(&dir.join("q.desktop"), &[]).unwrap();
         assert_eq!(q.work_dir, None);
         std::fs::remove_dir_all(&dir).unwrap();
