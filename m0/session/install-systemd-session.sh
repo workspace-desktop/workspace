@@ -69,6 +69,7 @@ install -m755 "$CORE_BIN" "$PREFIX/the-core"
 install -m755 "$HERE/session/lib/run-gjs.sh" "$PREFIX/run-gjs.sh"
 install -m755 "$HERE/session/lib/crash-marker.sh" "$PREFIX/crash-marker.sh"
 install -m755 "$HERE/session/lib/recover-components.sh" "$PREFIX/recover-components.sh"
+install -m755 "$HERE/session/lib/x11-bridge.sh" "$PREFIX/x11-bridge.sh"
 # Configuration snapshots and the way back to one. The session wrapper sources the
 # first; the second is the hand tool, and it has to work from a TTY when the desktop
 # will not start — which is the only time it really matters.
@@ -132,6 +133,7 @@ echo "==> Installing systemd user units to $UNIT_DIR"
 for u in workspace-wayland.socket workspace-compositor.service \
          workspace-bar.service workspace-wallpaper.service \
          workspace-notifications.service workspace-xwayland.service \
+         workspace-x11.socket workspace-x11-hold.service \
          workspace-recover.service workspace-recover.timer \
          workspace-session.target; do
     install -m644 "$HERE/session/systemd/$u" "$UNIT_DIR/$u"

@@ -23,9 +23,17 @@ To run the shell, install:
 
 Optional integrations need their own host services: NetworkManager for network and
 DNS settings, BlueZ for Bluetooth, PipeWire/PulseAudio tools for audio,
-xdg-desktop-portal-wlr for screencasting, and xwayland-satellite plus Xwayland for
-X11 applications. Extension downloads use curl and archive tools; see
+xdg-desktop-portal-wlr for screencasting, and xwayland-satellite 0.7 or newer plus
+Xwayland for X11 applications. Extension downloads use curl and archive tools; see
 [the extension reference](the-bar/EXTENSIONS.md).
+
+X11 applications use display `:12`. At login, `workspace-x11.socket` binds both `:12`
+sockets in the user manager and keeps them until logout; `DISPLAY=:12` is set only
+after that succeeds, and before the compositor starts, so every app inherits it.
+xwayland-satellite receives the sockets with `-listenfd`. If another user already
+holds `:12`, or `/tmp/.X11-unix` is not the usual root-owned sticky directory,
+`DISPLAY` stays unset and X11-only applications fail to start. Check
+`systemctl --user status workspace-x11.socket` and the session log.
 
 Check typelib availability before launching:
 

@@ -8,7 +8,8 @@ for the launch window, scan stderr, then kill only the launched process group.
 The X11 rows go through the bridge: `workspace-xwayland.service` runs
 [xwayland-satellite](https://github.com/Supreeeme/xwayland-satellite) on
 `DISPLAY=:12` — rootless Xwayland that talks plain xdg-shell, so the Core
-carries no X11 code.
+carries no X11 code. `workspace-x11.socket` holds the `:12` sockets; see
+RUNNING-AS-A-SESSION.md.
 
 ## Results
 

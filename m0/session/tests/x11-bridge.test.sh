@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# x11-bridge.sh against fake satellite/systemctl binaries. Nothing here binds a
+# socket or talks to the real user manager.
+#
+#   bash m0/session/tests/x11-bridge.test.sh
+set -eu
+HERE="$(cd "$(dirname "$0")" && pwd)"
+BRIDGE="$HERE/../lib/x11-bridge.sh"
+T="$(mktemp -d)"
+trap 'rm -rf "$T"' EXIT
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+# A PATH with only what the script needs, so "Xwayland is installed" is ours to decide.
+mkdir -p "$T/bin"
+for tool in bash env stat timeout cat; do
+    ln -s "$(command -v "$tool")" "$T/bin/$tool"
+done
+export CALLS="$T/calls"
+cat > "$T/bin/systemctl" <<'FAKE'
+#!/usr/bin/env bash
+echo "systemctl $*" >> "$CALLS"
+FAKE
+cat > "$T/bin/dbus-update-activation-environment" <<'FAKE'
+#!/usr/bin/env bash
+echo "dbus $*" >> "$CALLS"
+FAKE
+# A satellite with -listenfd: answers the probe, otherwise records how it was run.
+cat > "$T/new-satellite" <<'FAKE'
+#!/usr/bin/env bash
+[ "$*" = ":12 --test-listenfd-support" ] && exit 0
+echo "satellite $* LISTEN_FDS=${LISTEN_FDS:-unset} LISTEN_PID=${LISTEN_PID:-unset}" >> "$CALLS"
+FAKE
+# Satellite 0.6 and older: a second argument is a panic.
+cat > "$T/old-satellite" <<'FAKE'
+#!/usr/bin/env bash
+[ "$#" -gt 1 ] && exit 101
+echo "old satellite started as $*" >> "$CALLS"
+FAKE
+chmod +x "$T/bin/systemctl" "$T/bin/dbus-update-activation-environment" "$T/new-satellite" "$T/old-satellite"
+run() { env -i PATH="$T/bin" CALLS="$CALLS" HOME="$T" "$@"; }
+
+# --- run ------------------------------------------------------------------------
+: > "$CALLS"
+rc=0; run THESHELL_XWS_BIN="$T/new-satellite" bash "$BRIDGE" run 2>/dev/null || rc=$?
+[ "$rc" = 1 ] || fail "run without sockets exited $rc, want 1"
+[ ! -s "$CALLS" ] || fail "run without sockets started satellite: $(cat "$CALLS")"
+
+: > "$CALLS"
+rc=0; run THESHELL_XWS_BIN="$T/new-satellite" bash -c 'export LISTEN_PID=$((1 + $$)) LISTEN_FDS=2; exec bash "$0" run' "$BRIDGE" 2>/dev/null || rc=$?
+[ "$rc" = 1 ] || fail "run with another process's sockets exited $rc, want 1"
+
+: > "$CALLS"
+run THESHELL_XWS_BIN="$T/new-satellite" bash -c 'export LISTEN_PID=$$ LISTEN_FDS=2; exec bash "$0" run' "$BRIDGE" \
+    || fail "run with sockets failed"
+grep -qx 'satellite :12 -listenfd 3 -listenfd 4 LISTEN_FDS=unset LISTEN_PID=unset' "$CALLS" \
+    || fail "satellite run as: $(cat "$CALLS")"
+
+rc=0; run THESHELL_XWS_BIN="$T/missing" bash "$BRIDGE" run 2>/dev/null || rc=$?
+[ "$rc" = 127 ] || fail "run without satellite exited $rc, want 127"
+
+# --- check ----------------------------------------------------------------------
+if [ -d /tmp/.X11-unix ] && [ -k /tmp/.X11-unix ] && [ "$(stat -c %u /tmp/.X11-unix)" = 0 ]; then
+    rc=0; run THESHELL_XWS_BIN="$T/new-satellite" bash "$BRIDGE" check 2>/dev/null || rc=$?
+    [ "$rc" = 1 ] || fail "check without Xwayland exited $rc, want 1"
+    printf '#!/bin/sh\n' > "$T/bin/Xwayland"; chmod +x "$T/bin/Xwayland"
+    run THESHELL_XWS_BIN="$T/new-satellite" bash "$BRIDGE" check 2>/dev/null \
+        || fail "check refused a satellite with -listenfd"
+    : > "$CALLS"
+    rc=0; run THESHELL_XWS_BIN="$T/old-satellite" bash "$BRIDGE" check 2>/dev/null || rc=$?
+    [ "$rc" = 1 ] || fail "check accepted a satellite without -listenfd"
+    [ ! -s "$CALLS" ] || fail "the probe started an old satellite: $(cat "$CALLS")"
+    rm -f "$T/bin/Xwayland"
+else
+    echo "skip: /tmp/.X11-unix is not a root-owned sticky directory here"
+fi
+rc=0; run THESHELL_XWS_BIN="$T/missing" bash "$BRIDGE" check 2>/dev/null || rc=$?
+[ "$rc" = 1 ] || fail "check without satellite exited $rc, want 1"
+
+# --- publish / unpublish --------------------------------------------------------
+: > "$CALLS"
+run bash "$BRIDGE" publish || fail "publish failed"
+grep -qx 'systemctl --user set-environment DISPLAY=:12' "$CALLS" || fail "publish: $(cat "$CALLS")"
+grep -qx 'dbus DISPLAY=:12' "$CALLS" || fail "publish skipped D-Bus: $(cat "$CALLS")"
+: > "$CALLS"
+run bash "$BRIDGE" unpublish || fail "unpublish failed"
+grep -qx 'systemctl --user unset-environment DISPLAY' "$CALLS" || fail "unpublish: $(cat "$CALLS")"
+grep -qx 'dbus DISPLAY=' "$CALLS" || fail "unpublish skipped D-Bus: $(cat "$CALLS")"
+
+echo "x11-bridge: all checks passed"
