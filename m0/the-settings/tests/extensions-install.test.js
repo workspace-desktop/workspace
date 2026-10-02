@@ -58,7 +58,10 @@ const loop = new GLib.MainLoop(null, false);
 
         const uuidCases = [
             ['weather@example', true],
-            ['clock@theshell', false], // ships in the built-in root
+            ['clock@theshell', false], // the project's namespace
+            ['builtin-only@example', false], // in the built-in root
+            ['extra-only@example', false], // in a sound extra root
+            ['loose-only@example', true], // only in a root the bar ignores
             ['not-shipped-yet@theshell', false], // the project's namespace
             ['weather@TheShell', false], // in any letter case
             ['../escape', false],

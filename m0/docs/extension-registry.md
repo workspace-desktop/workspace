@@ -37,9 +37,12 @@ download, so a compromised mirror can't swap payloads while the index is
 intact. The `uuid` in the entry must equal the `uuid` in the archive's
 `metadata.json`; the client refuses the install when they differ and places
 nothing. A registry entry may not use the uuid of an extension in the built-in
-root, the system roots or the `THESHELL_EXTENSION_ROOTS` roots, nor any uuid
+root, the system roots or the `THESHELL_EXTENSION_ROOTS` roots the bar loads
+(a root another account can write to is ignored by the bar and reserves
+nothing), nor any uuid
 ending in `@theshell` in any letter case, which is the project's own namespace. The client refuses those
-before it downloads anything. A user can still override a built-in by
+before it downloads anything, and `workspace-ext available` and the
+Browse list mark them as refused. A user can still override a built-in by
 installing a local folder or archive. The client ignores unknown fields (additive evolution). It greys out
 entries whose `api-version` doesn't match the bar's, with a "needs a newer
 shell" note.

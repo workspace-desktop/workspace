@@ -70,6 +70,12 @@ check "roots include the extra root" "$T/extra" \
 check "registries prints the loopback index" "$THESHELL_EXTENSION_INDEX" "$(gjs -m "$CLI" registries)"
 check "the registry offer is listed" from-registry@example \
     "$(gjs -m "$CLI" available --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["uuid"])')"
+check "available marks a built-in uuid as refused" "uses the built-in uuid clock@theshell" \
+    "$(gjs -m "$CLI" available --json | python3 -c 'import json,sys; print(next(e["refused"] for e in json.load(sys.stdin) if e["uuid"]=="clock@theshell"))')"
+check "available leaves an installable entry unrefused" None \
+    "$(gjs -m "$CLI" available --json | python3 -c 'import json,sys; print(next(e["refused"] for e in json.load(sys.stdin) if e["uuid"]=="from-registry@example"))')"
+check "the human listing says so too" 1 \
+    "$(gjs -m "$CLI" available | grep -c '^clock@theshell .*refused: uses the built-in uuid')"
 gjs -m "$CLI" install from-registry@example >/dev/null
 check "registry install verifies and lands" 3 \
     "$(gjs -m "$CLI" list --json | python3 -c 'import json,sys; print(next(e["version"] for e in json.load(sys.stdin) if e["uuid"]=="from-registry@example"))')"
