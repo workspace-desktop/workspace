@@ -39,6 +39,7 @@ a running desktop. Additional focused checks, not currently in CI:
 
 ```sh
 dbus-run-session -- gjs -m m0/the-notifications/tests/limits.test.js
+dbus-run-session -- gjs -m m0/the-notifications/tests/identity.test.js
 bash m0/the-notifications/tests/authz.test.sh
 bash m0/the-notifications/tests/daemon.test.sh
 bash m0/the-settings/tests/extensions-install.test.sh

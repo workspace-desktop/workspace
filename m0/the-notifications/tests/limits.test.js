@@ -113,17 +113,22 @@ check('the tracker stays bounded', qt.last.size === 2 && !qt.last.has('a'));
 // ---- chooseDisplay
 const empty = () => ({ take: () => false });
 const full = () => ({ take: () => true });
-const base = { dnd: false, critical: false, onScreen: false, quiet: false };
+const base = { dnd: false, critical: false, sandboxed: false, onScreen: false, quiet: false };
 check('within the display budget: full', chooseDisplay(base, full(), empty()) === 'full');
 check('budget spent, busy app: not shown', chooseDisplay(base, empty(), full()) === 'none');
 check('budget spent, quiet app: full from the quiet budget',
     chooseDisplay({ ...base, quiet: true }, empty(), full()) === 'full');
 check('both budgets spent, quiet app: not shown',
     chooseDisplay({ ...base, quiet: true }, empty(), empty()) === 'none');
-check('budgets spent, critical: plain', chooseDisplay({ ...base, critical: true }, empty(), empty()) === 'plain');
+check('budgets spent, critical: full', chooseDisplay({ ...base, critical: true }, empty(), empty()) === 'full');
+check('budgets spent, sandboxed: full', chooseDisplay({ ...base, sandboxed: true }, empty(), empty()) === 'full');
+let hostSpent = 0;
+chooseDisplay({ ...base, sandboxed: true }, { take: () => { hostSpent += 1; return true; } }, empty());
+check('a sandboxed app spends no host display token', hostSpent === 0);
+check('DND holds back a sandboxed one', chooseDisplay({ ...base, dnd: true, sandboxed: true }, full(), full()) === 'none');
 check('budgets spent, update on screen: plain', chooseDisplay({ ...base, onScreen: true }, empty(), empty()) === 'plain');
 check('DND holds back a normal one', chooseDisplay({ ...base, dnd: true }, full(), full()) === 'none');
-check('DND lets a critical one through', chooseDisplay({ ...base, dnd: true, critical: true }, full(), full()) === 'full');
+check('DND lets a critical one through in full', chooseDisplay({ ...base, dnd: true, critical: true }, empty(), empty()) === 'full');
 let spent = 0;
 chooseDisplay({ ...base, dnd: true }, { take: () => { spent += 1; return true; } }, empty());
 check('DND spends no display token', spent === 0);

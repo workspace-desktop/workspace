@@ -134,9 +134,10 @@ export class TokenBucket {
 // `burst` at once and `perSecond` back each second. The map of senders is
 // bounded: past `maxSenders`, the oldest entries go first, starting with
 // those whose buckets have refilled (forgetting a full bucket changes nothing).
-// A client can still get a fresh bucket by opening a new connection, so this
-// limit alone does not bound the total: the daemon limits the expensive part,
-// showing notifications, with TokenBuckets for the whole session.
+// The daemon keys it by app id for sandboxed callers, so they cannot get a
+// fresh bucket. A host caller is keyed by connection and can open another, so
+// the daemon also limits the expensive part for host callers, showing their
+// notifications, with TokenBuckets for the whole session.
 export class SenderRateLimiter {
     constructor({ burst = 20, perSecond = 4, maxSenders = 256, now = () => Date.now() } = {}) {
         this.burst = burst;
@@ -200,13 +201,18 @@ export class QuietTracker {
 
 // How to show a notification the daemon has accepted: 'full' (toast, image,
 // sound), 'plain' (toast with the generic icon and no sound) or 'none' (kept
-// in history only). Takes a token from `display`, or from `quiet` for an app
-// that was quiet, when it shows one in full. The daemon's comment above its
-// rate limits describes the model.
-export function chooseDisplay({ dnd, critical, onScreen, quiet }, display, quietBudget) {
-    if (dnd && !critical) return 'none';
+// in history only). Critical ones always get 'full', even under Do Not
+// Disturb. A sandboxed caller's are shown in full (its own rate limit is the
+// bound). A host caller's take a token from `display`, or from `quietBudget`
+// when its app was quiet; an update to a toast on screen is shown plain when
+// both are spent. The daemon's comment above its rate limits describes the
+// model.
+export function chooseDisplay({ dnd, critical, sandboxed, onScreen, quiet }, display, quietBudget) {
+    if (critical) return 'full';
+    if (dnd) return 'none';
+    if (sandboxed) return 'full';
     if (display.take()) return 'full';
-    if (critical || onScreen) return 'plain';
+    if (onScreen) return 'plain';
     if (quiet && quietBudget.take()) return 'full';
     return 'none';
 }

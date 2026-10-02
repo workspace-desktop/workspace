@@ -42,43 +42,32 @@ check "GetDnd stays open" "b true" \
     "$(busctl --user call org.theshell.Notifications /org/theshell/Notifications org.theshell.Notifications1 GetDnd 2>&1)"
 check "History from a bar shows the notification" "hello from the test" "$(gjs -m "$ROOT/the-bar/bar.js" history)"
 
-# Replace and close are tied to the sender. DND is on, so none of this opens
-# a toast.
+# Everything here runs as host. A host caller may replace a host notification
+# under the same app_name from any connection (notify-send -r), and close only
+# what its own connection posted. (identity.test.js covers sandboxed callers.)
+# DND is on, so none of this opens a toast.
 own="$(gjs -m "$HERE/app-caller.js" own "$ROOT/the-bar/bar.js")"
 check "another app_name's replaces_id gets a fresh id" "foreign_same_id=false" "$own"
-check "a live poster's id is not replaced under its app_name" "live_same_app_same_id=false" "$own"
+check "the same app_name replaces from another connection" "same_app_same_id=true" "$own"
 check "the owner replaces its own id in place" "own_replace_same_id=true" "$own"
 check "a close from another connection is ignored" "replaced by owner" "$(grep '^after_foreign_close=' <<<"$own" || true)"
 check_not "a close from the poster removes it" "replaced by owner" "$(grep '^after_owner_close=' <<<"$own" || true)"
 hist="$(gjs -m "$ROOT/the-bar/bar.js" history)"
 check_not "the owner's old text is gone" "owned by app-caller" "$hist"
+check_not "the same-name replace was replaced again" "same app replace" "$hist"
 check "the foreign replace became its own notification" "foreign replace" "$hist"
-check "the same-name replace became its own notification" "same app replace" "$hist"
 
-# notify-send -r: each run is a new connection and the one before has exited,
-# so the same app_name replaces in place. Another app_name does not.
+# notify-send -r: each run is a new connection, and the same app_name
+# replaces in place. Another app_name does not.
 busn() { busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications \
     org.freedesktop.Notifications Notify susssasa{sv}i "$1" "$2" '' "$3" '' 0 0 0 | awk '{print $2}'; }
 osd="$(busn osd 0 'volume 10')"
-# The bus handles the first busctl's hangup on its own schedule; until it has,
-# the poster still counts as connected and the replace (rightly) gets a fresh id.
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-    replaced="$(busn osd "$osd" 'volume 20')"
-    [ "$replaced" = "$osd" ] && break
-    sleep 0.1
-done
-check "an exited poster's id is replaced under its app_name" "u $osd" "u $replaced"
+check "the same app_name replaces across runs" "u $osd" "u $(busn osd "$osd" 'volume 20')"
 other="$(busn other-osd "$osd" 'not the volume')"
-check_not "an exited poster's id is not replaced under another app_name" "u $osd." "u $other."
-# Two scripts started back to back, both replacing the same id once its
-# poster has left: they are decided in order, so both update the one
-# notification instead of the second getting a fresh id.
-read -r bright poster <<<"$(gjs -m "$HERE/app-caller.js" post bright 'brightness 10')"
-for _ in $(seq 1 20); do
-    busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus \
-        NameHasOwner s "$poster" | grep -q false && break
-    sleep 0.1
-done
+check_not "another app_name does not replace" "u $osd." "u $other."
+# Two scripts started at once, both replacing the same id: both update the
+# one notification.
+bright="$(busn bright 0 'brightness 10')"
 busn bright "$bright" 'brightness 20' >"$ROOT/r1" &
 p1=$!
 busn bright "$bright" 'brightness 30' >"$ROOT/r2" &
