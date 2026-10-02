@@ -342,18 +342,273 @@ pub fn best_match(query: &str) -> Option<AppEntry> {
     top_matches(query, 1).into_iter().next()
 }
 
-/// POSIX single-quote an argument for `sh -c` interpolation.
-fn shq(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
+/// Why an `Exec` line was refused. A refused entry does not launch; nothing
+/// falls back to a shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecError {
+    /// No program left after splitting and expansion.
+    Empty,
+    /// A `"` or `'` was opened and never closed.
+    UnterminatedQuote,
+    /// A `\` at the very end of the line, with nothing to escape.
+    TrailingBackslash,
+    /// A `%` at the very end of the line, with no field code letter.
+    TrailingPercent,
+    /// A field code the spec does not define. The spec says such a command
+    /// line "is invalid and must not be processed".
+    UnknownFieldCode(char),
+    /// The program name contains `=`, which the spec forbids. A shell would
+    /// read `FOO=bar app` as an environment assignment; we run no shell.
+    EqualsInProgram,
 }
 
-/// Launch an entry ON THE CORE's display: file/URL field codes empty (we launch
-/// bare) while `%i`/`%c`/`%k` expand per spec, `WAYLAND_DISPLAY` pointed at our
-/// socket (the Core's own env has the HOST's or none — a child inheriting it
-/// would open elsewhere), and the gtk4-layer-shell shim filtered out of
-/// `LD_PRELOAD` (the supervisor exports it session-wide for the shell's GTK
-/// chrome; a GTK3/Qt app crashes under it). Fire-and-forget via `sh -c` so
-/// quoted Exec arguments keep their freedesktop semantics.
+impl std::fmt::Display for ExecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => write!(f, "Exec names no program"),
+            Self::UnterminatedQuote => write!(f, "Exec has an unterminated quote"),
+            Self::TrailingBackslash => write!(f, "Exec ends in a lone backslash"),
+            Self::TrailingPercent => write!(f, "Exec ends in a lone %"),
+            Self::UnknownFieldCode(c) => write!(f, "Exec uses the unknown field code %{c}"),
+            Self::EqualsInProgram => write!(f, "Exec program name contains '='"),
+        }
+    }
+}
+
+/// Values the Exec field codes expand to.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FieldValues<'a> {
+    /// Local file paths, for `%f`/`%F` (and `%u`/`%U`, which accept paths too).
+    pub files: &'a [String],
+    /// URLs, for `%u`/`%U`.
+    pub urls: &'a [String],
+    /// The entry's `Icon` value, for `%i`.
+    pub icon: Option<&'a str>,
+    /// The entry's translated `Name`, for `%c`.
+    pub name: &'a str,
+    /// Where the `.desktop` file lives, for `%k`.
+    pub location: Option<&'a str>,
+}
+
+/// How a character of a split argument was written in the Exec line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CharKind {
+    /// Bare text. A `%` here starts a field code.
+    Plain,
+    /// Inside double or single quotes. The spec leaves field codes in quoted
+    /// arguments undefined; see `expand_word`.
+    Quoted,
+    /// Escaped with a backslash outside quotes. Never starts a field code.
+    Escaped,
+}
+
+/// One argument of an Exec line after quote removal, before field code
+/// expansion.
+#[derive(Debug, Default)]
+struct ExecWord {
+    chars: Vec<(char, CharKind)>,
+    /// Whether any quotes were part of it. `""` is a real, empty argument.
+    quoted: bool,
+}
+
+/// Undo the escapes every desktop entry string value carries (`\s`, `\n`,
+/// `\t`, `\r`, `\\`). The spec applies these before the Exec quoting rules,
+/// so `\\\\` in the file is one escaped backslash inside a quoted argument.
+/// Any other `\x` stays as written for the quoting step to read.
+fn unescape_string_value(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut it = v.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('s') => out.push(' '),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(o) => {
+                out.push('\\');
+                out.push(o);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Split an Exec value into arguments per the Desktop Entry spec's quoting
+/// rules. Inside double quotes, `\"`, `` \` ``, `\$` and `\\` stand for the
+/// character itself. Single quotes and a backslash outside quotes follow
+/// POSIX shell rules, as GLib accepts them too. Every other character,
+/// including `;`, `|`, `$` and backticks, is plain text: no shell ever reads
+/// the result.
+fn split_exec(exec: &str) -> Result<Vec<ExecWord>, ExecError> {
+    let mut words = Vec::new();
+    let mut cur: Option<ExecWord> = None;
+    let mut it = exec.chars();
+    while let Some(c) = it.next() {
+        match c {
+            ' ' | '\t' | '\n' | '\r' => {
+                if let Some(w) = cur.take() {
+                    words.push(w);
+                }
+            }
+            '"' => {
+                let w = cur.get_or_insert_with(ExecWord::default);
+                w.quoted = true;
+                loop {
+                    match it.next() {
+                        None => return Err(ExecError::UnterminatedQuote),
+                        Some('"') => break,
+                        Some('\\') => match it.next() {
+                            None => return Err(ExecError::UnterminatedQuote),
+                            Some(e @ ('"' | '`' | '$' | '\\')) => {
+                                w.chars.push((e, CharKind::Quoted))
+                            }
+                            // Not one of the four escapable characters: the
+                            // backslash is literal, as in a POSIX shell.
+                            Some(o) => {
+                                w.chars.push(('\\', CharKind::Quoted));
+                                w.chars.push((o, CharKind::Quoted));
+                            }
+                        },
+                        Some(o) => w.chars.push((o, CharKind::Quoted)),
+                    }
+                }
+            }
+            '\'' => {
+                let w = cur.get_or_insert_with(ExecWord::default);
+                w.quoted = true;
+                loop {
+                    match it.next() {
+                        None => return Err(ExecError::UnterminatedQuote),
+                        Some('\'') => break,
+                        Some(o) => w.chars.push((o, CharKind::Quoted)),
+                    }
+                }
+            }
+            '\\' => match it.next() {
+                None => return Err(ExecError::TrailingBackslash),
+                Some(e) => cur
+                    .get_or_insert_with(ExecWord::default)
+                    .chars
+                    .push((e, CharKind::Escaped)),
+            },
+            o => cur
+                .get_or_insert_with(ExecWord::default)
+                .chars
+                .push((o, CharKind::Plain)),
+        }
+    }
+    if let Some(w) = cur.take() {
+        words.push(w);
+    }
+    Ok(words)
+}
+
+/// Expand the field codes of one argument into zero or more arguments.
+///
+/// An argument that is exactly `%F` or `%U` becomes one argument per item, and
+/// exactly `%i` becomes `--icon <Icon>`. A code that stands alone and expands
+/// to nothing drops the argument instead of passing an empty string. Inside a
+/// longer argument, `%f`/`%F` take the first file, `%u`/`%U` the first URL,
+/// `%c` the name, `%k` the location, and `%i` nothing.
+///
+/// In a quoted argument only `%%` expands. The spec leaves the rest undefined
+/// there, and `sh -c "open %f"` is exactly where a file name such as
+/// `$(rm -rf ~)` would run, so quoted value codes expand to nothing.
+fn expand_word(
+    word: &ExecWord,
+    v: &FieldValues<'_>,
+    out: &mut Vec<String>,
+) -> Result<(), ExecError> {
+    let first_file = v.files.first().map(String::as_str);
+    let first_url = v.urls.first().or(v.files.first()).map(String::as_str);
+    if let [('%', CharKind::Plain), (code, CharKind::Plain)] = word.chars.as_slice() {
+        match code {
+            'F' => {
+                out.extend(v.files.iter().cloned());
+                return Ok(());
+            }
+            'U' => {
+                out.extend(v.urls.iter().chain(v.files.iter()).cloned());
+                return Ok(());
+            }
+            'i' => {
+                if let Some(icon) = v.icon.filter(|i| !i.is_empty()) {
+                    out.push("--icon".to_string());
+                    out.push(icon.to_string());
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    let mut arg = String::new();
+    // Whether the argument has text of its own, beyond field codes. A lone
+    // code that expands to nothing then drops the argument.
+    let mut literal = word.quoted;
+    let mut it = word.chars.iter().copied();
+    while let Some((c, kind)) = it.next() {
+        if c != '%' || kind == CharKind::Escaped {
+            arg.push(c);
+            literal = true;
+            continue;
+        }
+        let Some((code, _)) = it.next() else {
+            return Err(ExecError::TrailingPercent);
+        };
+        let value = match code {
+            '%' => {
+                literal = true;
+                Some("%")
+            }
+            'f' | 'F' => first_file,
+            'u' | 'U' => first_url,
+            'c' => Some(v.name),
+            'k' => v.location,
+            // `%i` belongs alone; inside a longer argument there is no
+            // sensible place for two arguments.
+            'i' => None,
+            // Deprecated codes: the spec says to drop them.
+            'd' | 'D' | 'n' | 'N' | 'v' | 'm' => None,
+            other => return Err(ExecError::UnknownFieldCode(other)),
+        };
+        if kind == CharKind::Quoted && code != '%' {
+            continue;
+        }
+        if let Some(value) = value {
+            arg.push_str(value);
+        }
+    }
+    if literal || !arg.is_empty() {
+        out.push(arg);
+    }
+    Ok(())
+}
+
+/// Turn a desktop entry's raw `Exec` value into the argv to run, per the
+/// Desktop Entry spec: undo the string escapes, split on the quoting rules,
+/// then expand field codes per argument. Every value lands in an argument of
+/// its own, so a file name or `Name=` with shell metacharacters stays text.
+/// Malformed input returns an error and never panics.
+pub fn exec_argv(exec: &str, values: &FieldValues<'_>) -> Result<Vec<String>, ExecError> {
+    let words = split_exec(&unescape_string_value(exec))?;
+    let mut argv = Vec::with_capacity(words.len());
+    for w in &words {
+        expand_word(w, values, &mut argv)?;
+    }
+    match argv.first() {
+        None => Err(ExecError::Empty),
+        Some(p) if p.is_empty() => Err(ExecError::Empty),
+        Some(p) if p.contains('=') => Err(ExecError::EqualsInProgram),
+        Some(_) => Ok(argv),
+    }
+}
+
 /// Whether launched apps should be placed in a transient app.slice scope so
 /// they outlive a compositor restart. True only when the session marked us as
 /// systemd-managed AND `systemd-run` is on PATH (so the fallback stays clean on
@@ -385,33 +640,34 @@ fn launch_into_app_slice() -> bool {
     })
 }
 
+/// Launch an entry ON THE CORE's display. The Exec line goes through
+/// [`exec_argv`] with no files or URLs (we launch bare), so `%i`/`%c`/`%k`
+/// expand and file/URL codes drop out. The argv runs directly, never through a
+/// shell. `WAYLAND_DISPLAY` points at our socket (the Core's own env has the
+/// HOST's or none, so a child inheriting it would open elsewhere), and the
+/// gtk4-layer-shell shim is filtered out of `LD_PRELOAD` (the supervisor
+/// exports it session-wide for the shell's GTK chrome; a GTK3/Qt app crashes
+/// under it). Fire-and-forget.
 pub fn launch(entry: &AppEntry, socket: &std::ffi::OsStr) {
-    // Field codes per the Desktop Entry spec: file/URL codes empty (we launch
-    // bare), but %i/%c/%k EXPAND — entries like `Exec=app -qwindowtitle %c`
-    // genuinely depend on them (mirrors the launcher's spawnOnCore).
-    let exec = entry
-        .exec
-        .replace("%%", "\u{0}")
-        .replace("%U", "")
-        .replace("%u", "")
-        .replace("%F", "")
-        .replace("%f", "")
-        .replace(
-            "%i",
-            &entry
-                .icon
-                .as_ref()
-                .map(|i| format!("--icon {}", shq(i)))
-                .unwrap_or_default(),
-        )
-        .replace("%c", &shq(&entry.name))
-        .replace("%k", &shq(&entry.path.to_string_lossy()))
-        .replace('\u{0}', "%")
-        .trim()
-        .to_string();
-    if exec.is_empty() {
+    let location = entry.path.to_string_lossy();
+    let values = FieldValues {
+        icon: entry.icon.as_deref(),
+        name: &entry.name,
+        location: Some(&location),
+        ..FieldValues::default()
+    };
+    let argv = match exec_argv(&entry.exec, &values) {
+        Ok(argv) => argv,
+        Err(e) => {
+            tracing::warn!(app = %entry.name, error = %e, "overview search: not launching");
+            return;
+        }
+    };
+    // exec_argv never returns an empty argv; this only keeps the spawn below
+    // free of indexing.
+    let Some((program, args)) = argv.split_first() else {
         return;
-    }
+    };
     // glibc's ld.so accepts BOTH colon and space separators in LD_PRELOAD;
     // split on both (same as the launcher's childEnv) and rejoin with ':'.
     let preload = std::env::var("LD_PRELOAD")
@@ -425,8 +681,8 @@ pub fn launch(entry: &AppEntry, socket: &std::ffi::OsStr) {
     // stops/restarts — which would take every app we launched down with a
     // compositor crash. Launch into a transient scope under app.slice instead
     // (via systemd-run) so apps live OUTSIDE the compositor's cgroup and a
-    // crash+restart leaves them running. Falls back to a plain `sh -c` when
-    // not under systemd (the dev-supervisor / nested path).
+    // crash+restart leaves them running. Falls back to spawning the argv
+    // directly when not under systemd (the dev-supervisor / nested path).
     let mut cmd = if launch_into_app_slice() {
         let mut c = std::process::Command::new("systemd-run");
         c.args([
@@ -441,14 +697,12 @@ pub fn launch(entry: &AppEntry, socket: &std::ffi::OsStr) {
             "--property=After=workspace-session.target",
             "--property=BindsTo=workspace-session.target",
             "--",
-            "/bin/sh",
-            "-c",
         ]);
-        c.arg(&exec);
+        c.args(&argv);
         c
     } else {
-        let mut c = std::process::Command::new("/bin/sh");
-        c.arg("-c").arg(&exec);
+        let mut c = std::process::Command::new(program);
+        c.args(args);
         c
     };
     cmd.env("WAYLAND_DISPLAY", socket);
@@ -507,21 +761,250 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Expand `exec` with no files or URLs, the way `launch` does.
+    fn bare(exec: &str) -> Result<Vec<String>, ExecError> {
+        exec_argv(
+            exec,
+            &FieldValues {
+                icon: Some("app-icon"),
+                name: "My App",
+                location: Some("/usr/share/applications/my.desktop"),
+                ..FieldValues::default()
+            },
+        )
+    }
+
+    fn v(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
     #[test]
-    fn field_code_strip() {
-        let e = AppEntry {
-            name: "X".into(),
-            name_c: "X".into(),
-            exec: "run %U --flag %f 100%%".into(),
-            icon: None,
-            path: PathBuf::from("/tmp/x.desktop"),
+    fn exec_splits_plain_words() {
+        assert_eq!(bare("run  --flag\tx").unwrap(), v(&["run", "--flag", "x"]));
+        assert_eq!(bare("  run  ").unwrap(), v(&["run"]));
+    }
+
+    #[test]
+    fn exec_bare_launch_drops_file_and_url_codes() {
+        assert_eq!(
+            bare("run %U --flag %f 100%%").unwrap(),
+            v(&["run", "--flag", "100%"])
+        );
+        assert_eq!(bare("run %u %F").unwrap(), v(&["run"]));
+    }
+
+    #[test]
+    fn exec_expands_name_icon_location() {
+        assert_eq!(
+            bare("app -qwindowtitle %c %i --from=%k").unwrap(),
+            v(&[
+                "app",
+                "-qwindowtitle",
+                "My App",
+                "--icon",
+                "app-icon",
+                "--from=/usr/share/applications/my.desktop",
+            ])
+        );
+        // No Icon: %i expands to no arguments at all.
+        let none = FieldValues {
+            name: "N",
+            ..FieldValues::default()
         };
-        let stripped = e
-            .exec
-            .replace("%%", "\u{0}")
-            .replace("%U", "")
-            .replace("%f", "")
-            .replace('\u{0}', "%");
-        assert_eq!(stripped.trim(), "run  --flag  100%");
+        assert_eq!(exec_argv("app %i x", &none).unwrap(), v(&["app", "x"]));
+        let empty = FieldValues {
+            icon: Some(""),
+            ..none
+        };
+        assert_eq!(exec_argv("app %i", &empty).unwrap(), v(&["app"]));
+        // %i inside a longer argument has nowhere to put two arguments.
+        assert_eq!(bare("app --x=%i").unwrap(), v(&["app", "--x="]));
+    }
+
+    #[test]
+    fn exec_expands_files_and_urls() {
+        let files = v(&["/tmp/a b.txt", "/tmp/c.txt"]);
+        let urls = v(&["https://example.com/?q=1&r=2"]);
+        let fv = FieldValues {
+            files: &files,
+            urls: &urls,
+            name: "N",
+            ..FieldValues::default()
+        };
+        assert_eq!(
+            exec_argv("ed %F", &fv).unwrap(),
+            v(&["ed", "/tmp/a b.txt", "/tmp/c.txt"])
+        );
+        assert_eq!(exec_argv("ed %f", &fv).unwrap(), v(&["ed", "/tmp/a b.txt"]));
+        assert_eq!(
+            exec_argv("web %U", &fv).unwrap(),
+            v(&[
+                "web",
+                "https://example.com/?q=1&r=2",
+                "/tmp/a b.txt",
+                "/tmp/c.txt"
+            ])
+        );
+        assert_eq!(
+            exec_argv("web %u", &fv).unwrap(),
+            v(&["web", "https://example.com/?q=1&r=2"])
+        );
+        assert_eq!(
+            exec_argv("web --open=%u", &fv).unwrap(),
+            v(&["web", "--open=https://example.com/?q=1&r=2"])
+        );
+        // %u falls back to a local path, which the spec allows.
+        let only_files = FieldValues { urls: &[], ..fv };
+        assert_eq!(
+            exec_argv("web %u", &only_files).unwrap(),
+            v(&["web", "/tmp/a b.txt"])
+        );
+    }
+
+    #[test]
+    fn exec_flatpak_forwarding_survives() {
+        assert_eq!(
+            bare("/usr/bin/flatpak run --branch=stable --file-forwarding org.x.Y @@u %U @@")
+                .unwrap(),
+            v(&[
+                "/usr/bin/flatpak",
+                "run",
+                "--branch=stable",
+                "--file-forwarding",
+                "org.x.Y",
+                "@@u",
+                "@@",
+            ])
+        );
+    }
+
+    #[test]
+    fn exec_double_quotes_and_escapes() {
+        assert_eq!(
+            bare(r#"app "two words" "a\"b" "c\`d" "e\$f" "g\\h""#).unwrap(),
+            v(&["app", "two words", "a\"b", "c`d", "e$f", "g\\h"])
+        );
+        // A backslash before any other character stays literal in quotes.
+        // (`\q` because `\n` would already be a newline at the string level.)
+        assert_eq!(bare(r#"app "x\qy""#).unwrap(), v(&["app", "x\\qy"]));
+        // An empty quoted argument is a real argument.
+        assert_eq!(bare(r#"app "" z"#).unwrap(), v(&["app", "", "z"]));
+        // Quoting part of a word joins it, as GLib and a shell do.
+        assert_eq!(bare(r#"app --t="a b"c"#).unwrap(), v(&["app", "--t=a bc"]));
+        assert_eq!(bare("app 'x \"y\" $z'").unwrap(), v(&["app", "x \"y\" $z"]));
+        assert_eq!(bare(r"app a\ b").unwrap(), v(&["app", "a b"]));
+    }
+
+    #[test]
+    fn exec_undoes_string_escapes_first() {
+        // `\s` is a space at the string level, so it splits arguments.
+        assert_eq!(bare(r"app\sx").unwrap(), v(&["app", "x"]));
+        // Four backslashes in the file are one literal backslash in quotes.
+        assert_eq!(bare(r#"app "a\\\\b""#).unwrap(), v(&["app", "a\\b"]));
+        // A string-level `\n` is a newline, which separates arguments.
+        assert_eq!(bare(r"app\nx").unwrap(), v(&["app", "x"]));
+    }
+
+    #[test]
+    fn exec_percent_in_quotes() {
+        assert_eq!(bare(r#"app "100%%""#).unwrap(), v(&["app", "100%"]));
+        // Value codes in quotes are undefined by the spec and expand to nothing.
+        assert_eq!(
+            bare(r#"sh -c "echo %c %k %f""#).unwrap(),
+            v(&["sh", "-c", "echo   "])
+        );
+        // An escaped percent is literal and starts no field code.
+        assert_eq!(bare(r"app \%c").unwrap(), v(&["app", "%c"]));
+    }
+
+    #[test]
+    fn exec_metacharacters_stay_text() {
+        assert_eq!(
+            bare("app ; rm -rf ~ | cat & $(id) `id` > /tmp/x").unwrap(),
+            v(&["app", ";", "rm", "-rf", "~", "|", "cat", "&", "$(id)", "`id`", ">", "/tmp/x"])
+        );
+    }
+
+    #[test]
+    fn exec_hostile_values_stay_one_argument() {
+        let files = v(&["$(touch /tmp/pwned)", "a'b\"c;d"]);
+        let urls = v(&["https://x/`id`;rm -rf ~"]);
+        let fv = FieldValues {
+            files: &files,
+            urls: &urls,
+            icon: Some("'; rm -rf ~; '"),
+            name: "\"; reboot; \"$(id)",
+            location: Some("/tmp/$(id) x.desktop"),
+        };
+        assert_eq!(
+            exec_argv("app %c %i %k %F %u", &fv).unwrap(),
+            v(&[
+                "app",
+                "\"; reboot; \"$(id)",
+                "--icon",
+                "'; rm -rf ~; '",
+                "/tmp/$(id) x.desktop",
+                "$(touch /tmp/pwned)",
+                "a'b\"c;d",
+                "https://x/`id`;rm -rf ~",
+            ])
+        );
+        // Inside quotes the same values never reach a `sh -c` script.
+        assert_eq!(
+            exec_argv(r#"sh -c "x %c %f %u""#, &fv).unwrap(),
+            v(&["sh", "-c", "x   "])
+        );
+        // A name that is itself a field code is not expanded again.
+        let tricky = FieldValues { name: "%k", ..fv };
+        assert_eq!(exec_argv("app %c", &tricky).unwrap(), v(&["app", "%k"]));
+    }
+
+    #[test]
+    fn exec_deprecated_codes_drop() {
+        assert_eq!(bare("app %d %D %n %N %v %m x").unwrap(), v(&["app", "x"]));
+    }
+
+    #[test]
+    fn exec_malformed_fails_cleanly() {
+        assert_eq!(bare(""), Err(ExecError::Empty));
+        assert_eq!(bare("   "), Err(ExecError::Empty));
+        assert_eq!(bare("%f"), Err(ExecError::Empty));
+        assert_eq!(bare(r#""" x"#), Err(ExecError::Empty));
+        assert_eq!(bare(r#"app "open"#), Err(ExecError::UnterminatedQuote));
+        assert_eq!(bare(r#"app "open\"#), Err(ExecError::UnterminatedQuote));
+        assert_eq!(bare("app 'open"), Err(ExecError::UnterminatedQuote));
+        assert_eq!(bare(r"app x\"), Err(ExecError::TrailingBackslash));
+        assert_eq!(bare("app 100%"), Err(ExecError::TrailingPercent));
+        assert_eq!(bare("app %x"), Err(ExecError::UnknownFieldCode('x')));
+        assert_eq!(bare(r#"app "%Y""#), Err(ExecError::UnknownFieldCode('Y')));
+        assert_eq!(bare("FOO=bar app"), Err(ExecError::EqualsInProgram));
+        // `env` is the spec-clean way to set a variable.
+        assert_eq!(
+            bare("env FOO=bar app").unwrap(),
+            v(&["env", "FOO=bar", "app"])
+        );
+    }
+
+    #[test]
+    fn exec_never_panics_on_odd_input() {
+        for s in [
+            "\\",
+            "\"",
+            "'",
+            "%",
+            "%%",
+            "\\\\",
+            "\"\\",
+            "a\u{0}b",
+            "%\u{fffd}",
+            "é %c ü",
+            "\"%",
+            "'%'",
+            "\\s\\s",
+            "\\",
+            "a\\\nb",
+        ] {
+            let _ = bare(s);
+        }
     }
 }
