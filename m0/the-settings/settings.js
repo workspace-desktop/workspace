@@ -347,11 +347,13 @@ app.connect('activate', () => {
     };
     // Breakpoint on the MONITOR's logical width, not the window's: GTK never
     // lets the window shrink below its natural minimum, so the window width
-    // alone can never fall under the breakpoint (chicken and egg). A 500ms
-    // poll (GdkSurface::layout proved unreliable under the nested
-    // compositor); removed when the window dies.
-    const adaptiveTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
-        if (!win) return GLib.SOURCE_REMOVE;
+    // alone can never fall under the breakpoint (chicken and egg). Re-measured
+    // when the window maps, when its surface enters or leaves a monitor, and
+    // when that monitor's geometry or the monitor list changes. This replaced
+    // a 500 ms poll that woke the process for as long as Settings was open.
+    // (GdkSurface::layout proved unreliable under the nested compositor.)
+    const measureAdaptive = () => {
+        if (!win) return;
         let w = 0;
         try {
             const surface = win.get_surface();
@@ -359,9 +361,46 @@ app.connect('activate', () => {
                 ? Gdk.Display.get_default()?.get_monitor_at_surface?.(surface)
                 : null;
             w = mon?.get_geometry?.()?.width || 0;
+            watchMonitor(mon);
         } catch (e) { /* not mapped yet */ }
         updateAdaptive(w || win.get_width());
-        return GLib.SOURCE_CONTINUE;
+    };
+    // The monitor whose geometry decides the breakpoint, and its handler.
+    let watchedMon = null;
+    let watchedMonSig = 0;
+    const watchMonitor = (mon) => {
+        if (mon === watchedMon) return;
+        if (watchedMon && watchedMonSig) watchedMon.disconnect(watchedMonSig);
+        watchedMon = mon || null;
+        watchedMonSig = watchedMon
+            ? watchedMon.connect('notify::geometry', measureAdaptive)
+            : 0;
+    };
+    // Surface handlers live as long as the surface: GTK makes a new one each
+    // time the window is realized, so connect on realize.
+    win.connect('realize', () => {
+        const surface = win.get_surface();
+        if (!surface) return;
+        surface.connect('enter-monitor', measureAdaptive);
+        surface.connect('leave-monitor', measureAdaptive);
+    });
+    win.connect('map', measureAdaptive);
+    // Without a monitor the window width decides; GTK updates default-width
+    // as the window is resized.
+    win.connect('notify::default-width', measureAdaptive);
+    // Monitor enter can land just after map on Wayland: measure once more
+    // when the first frame is out. One-shot, not a poll.
+    win.connect('map', () => {
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+            measureAdaptive();
+            return GLib.SOURCE_REMOVE;
+        });
+    });
+    const monitors = Gdk.Display.get_default()?.get_monitors?.();
+    const monitorsSig = monitors ? monitors.connect('items-changed', measureAdaptive) : 0;
+    ctx.onTeardown(() => {
+        watchMonitor(null);
+        if (monitors && monitorsSig) monitors.disconnect(monitorsSig);
     });
 
     const split = new Gtk.Box({ spacing: 0 });
