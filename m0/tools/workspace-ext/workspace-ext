@@ -20,7 +20,7 @@ import Gio from 'gi://Gio';
 
 import {
     fetchIndex, installFromRegistry, installZip, readManifest, deleteRecursive, registryUrls,
-    registryRefusal, builtinUuids, trustedRoot,
+    registryRefusal, builtinUuids, loadedExtraRoots,
 } from '../../the-settings/pages/extensions.js';
 
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
@@ -34,26 +34,12 @@ const FIXED_ROOTS = [
     { path: '/usr/local/share/workspace/extensions', kind: 'system' },
     { path: '/usr/share/workspace/extensions', kind: 'system' },
 ];
-const canon = (p) => GLib.canonicalize_filename(p, null);
-// Extra roots canonicalised and deduplicated exactly as the bar does: a root
-// that repeats a fixed one would otherwise appear again after the system roots
-// and win a precedence the bar never gives it (review).
-const fixedCanon = new Set([...FIXED_ROOTS.map((r) => r.path), USER_DIR].map(canon));
-const EXTRA_ROOTS = [...new Set(
-    (GLib.getenv('THESHELL_EXTENSION_ROOTS') || '')
-        .split(':')
-        .map((p) => p.trim())
-        .filter((p) => p && GLib.path_is_absolute(p))
-        .flatMap((p) => {
-            try {
-                return [trustedRoot(p)];
-            } catch (e) {
-                printerr(`workspace-ext: ignoring extension root ${p}: ${e.message}`);
-                return [];
-            }
-        })
-        .filter((p) => !fixedCanon.has(p))
-)].map((p) => ({ path: p, kind: 'extra' }));
+// Resolved, filtered and deduplicated by the same function the settings page
+// uses: a root that repeats a fixed one would otherwise appear again after the
+// system roots and win a precedence the bar never gives it (review).
+const EXTRA_ROOTS = loadedExtraRoots({
+    onIgnored: (p, e) => printerr(`workspace-ext: ignoring extension root ${p}: ${e.message}`),
+}).map((p) => ({ path: p, kind: 'extra' }));
 const ROOTS = [...FIXED_ROOTS, ...EXTRA_ROOTS, { path: USER_DIR, kind: 'user' }];
 
 // What the bar's trust gate asks before importing a copy (the-bar/extensions.js

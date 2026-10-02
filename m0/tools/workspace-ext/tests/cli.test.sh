@@ -6,6 +6,9 @@
 #
 #   bash m0/tools/workspace-ext/tests/cli.test.sh
 set -eu
+# Several checks below are about root modes; a permissive umask must not make
+# the trusted fixtures look writable to others.
+umask 022
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI="$HERE/../workspace-ext"
 T="$(mktemp -d)"

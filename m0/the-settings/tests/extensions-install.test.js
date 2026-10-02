@@ -62,6 +62,7 @@ const loop = new GLib.MainLoop(null, false);
             ['builtin-only@example', false], // in the built-in root
             ['extra-only@example', false], // in a sound extra root
             ['loose-only@example', true], // only in a root the bar ignores
+            ['user-only@example', true], // the user dir, also listed as an extra root
             ['not-shipped-yet@theshell', false], // the project's namespace
             ['weather@TheShell', false], // in any letter case
             ['../escape', false],

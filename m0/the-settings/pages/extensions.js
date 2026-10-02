@@ -335,17 +335,35 @@ export function trustedRoot(root) {
     }
     return resolved.path;
 }
-// The extra roots the bar actually loads: the ones trustedRoot accepts, as
-// the directories they resolve to. The bar ignores the rest, so they reserve
-// nothing.
-function loadedExtraRoots() {
-    return EXTRA_ROOTS.flatMap((p) => {
+
+// The extra roots the bar loads, as the directories they resolve to: the
+// THESHELL_EXTENSION_ROOTS entries trustedRoot accepts, without duplicates and
+// without the fixed roots (built-in, system, user), which keep their own rank
+// (the-bar/extensions.js EXTRA_ROOTS). A fixed root is matched in every
+// spelling that reaches the same directory: as written, canonicalised, and
+// resolved through links. Listing the user dir as an extra root must not make
+// the user's own installs look shipped. `onIgnored(path, error)` hears about
+// each root trustedRoot refuses.
+export function loadedExtraRoots({ onIgnored = () => {} } = {}) {
+    const fixed = new Set();
+    for (const f of [BUILTIN_DIR, ...SYSTEM_DIRS, USER_DIR]) {
+        fixed.add(f);
+        fixed.add(GLib.canonicalize_filename(f, null));
+        const real = realPath(f);
+        if (real) fixed.add(real.path);
+    }
+    const out = [];
+    for (const p of EXTRA_ROOTS) {
+        let resolved;
         try {
-            return [trustedRoot(p)];
+            resolved = trustedRoot(p);
         } catch (e) {
-            return [];
+            onIgnored(p, e);
+            continue;
         }
-    });
+        if (!fixed.has(resolved) && !out.includes(resolved)) out.push(resolved);
+    }
+    return out;
 }
 
 // The uuids that ship with the shell, the distribution or the session: every

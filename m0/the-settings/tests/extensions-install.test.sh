@@ -5,6 +5,9 @@
 #
 #   bash the-settings/tests/extensions-install.test.sh
 set -eu
+# The root fixtures below are judged by their modes; a permissive umask must
+# not make a trusted root look writable to others.
+umask 022
 HERE="$(cd "$(dirname "$0")" && pwd)"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
@@ -39,6 +42,15 @@ for r in "$T/shell/the-bar/extensions/builtin-only@example" "$T/extra/extra-only
     printf '{ "uuid": "%s", "name": "Root test", "api-version": 1 }' "$(basename "$r")" > "$r/metadata.json"
     echo "export function enable() {}" > "$r/extension.js"
 done
+chmod 755 "$T/shell" "$T/extra"
 chmod 777 "$T/loose"
-THESHELL_ROOT="$T/shell" THESHELL_EXTENSION_ROOTS="$T/extra:$T/loose" XDG_DATA_HOME="$T/data" \
+# The user's own install, with the user dir also listed as an extra root
+# through an alias: the bar keeps it the user root, so it reserves nothing.
+U="$T/data/theshell/bar/extensions/user-only@example"
+mkdir -p "$U"
+printf '{ "uuid": "user-only@example", "name": "Root test", "api-version": 1 }' > "$U/metadata.json"
+echo "export function enable() {}" > "$U/extension.js"
+ln -s "$T/data" "$T/data-alias"
+THESHELL_ROOT="$T/shell" XDG_DATA_HOME="$T/data" \
+    THESHELL_EXTENSION_ROOTS="$T/extra:$T/loose:$T/data/theshell/bar/extensions:$T/data-alias/theshell/bar/extensions/" \
     gjs -m "$HERE/extensions-install.test.js" "$T"
