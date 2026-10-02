@@ -497,14 +497,24 @@ impl TheCore {
 
     /// The cursor image changed (a new shape, or a client cursor surface committed
     /// a new buffer). Wakes held cursor captures of the screen under the pointer.
+    ///
+    /// The wake runs from the idle list, not here: smithay calls
+    /// `SeatHandler::cursor_image` from inside pointer motion with the pointer's
+    /// mutex held, and reading the pointer location then would wait on that mutex
+    /// forever and freeze the compositor.
     pub(crate) fn screencopy_cursor_image_changed(&mut self) {
-        if self.screencopy_held.is_empty() {
+        if self.screencopy_held.is_empty() || self.screencopy_cursor_wake_queued {
             return;
         }
-        let Some(at) = self.seat.get_pointer().map(|p| p.current_location()) else {
-            return;
-        };
-        self.screencopy_cursor_moved(at, at);
+        self.screencopy_cursor_wake_queued = true;
+        self.loop_handle.insert_idle(|data| {
+            let state = &mut data.state;
+            state.screencopy_cursor_wake_queued = false;
+            let Some(at) = state.seat.get_pointer().map(|p| p.current_location()) else {
+                return;
+            };
+            state.screencopy_cursor_moved(at, at);
+        });
     }
 
     /// Move the held copies matching `pred` back into the queue and arm the drain.

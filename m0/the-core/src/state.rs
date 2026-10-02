@@ -309,6 +309,8 @@ pub struct TheCore {
     pub screencopy_drain_armed: bool,
     /// One idle-target eviction timer at a time.
     pub screencopy_evict_armed: bool,
+    /// A cursor-image wake for held captures is queued on the idle list.
+    pub screencopy_cursor_wake_queued: bool,
     /// The keyboard-interactive layer surface we currently treat as the keyboard-focus
     /// owner (e.g. the launcher), if any. Tracked so focus is only (re)assigned when
     /// the *owning layer* changes, never re-grabbed out from under a focus the user
@@ -857,6 +859,7 @@ impl TheCore {
             screencopy_shapes: Vec::new(),
             screencopy_drain_armed: false,
             screencopy_evict_armed: false,
+            screencopy_cursor_wake_queued: false,
             focused_layer: None,
             attention_output: None,
             focus_before_layer: None,
