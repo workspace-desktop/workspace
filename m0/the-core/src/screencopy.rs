@@ -46,12 +46,13 @@ pub type ScreencopyManager = ZwlrScreencopyManagerV1;
 const MAX_QUEUED: usize = 64;
 /// Kept render targets. Each holds a texture the size of the output.
 const MAX_SHAPES: usize = 8;
-/// A target nobody captured for this long is freed.
+/// A shape nobody captured for this long is freed. A shape with a held copy only
+/// loses its texture: a long recording of a static screen keeps no GPU memory.
 const SHAPE_IDLE: Duration = Duration::from_secs(10);
 /// Past this many rectangles, a client's owed damage collapses into their bounding box.
 const MAX_OWED_RECTS: usize = 32;
-/// Clients tracked per shape. The oldest beyond this is forgotten, which only means
-/// its next copy reports the whole frame as damaged.
+/// Clients tracked per shape. The least recently served beyond this is forgotten,
+/// which only means its next copy reports the whole frame as damaged.
 const MAX_LEDGER_CLIENTS: usize = 8;
 
 /// Per-frame state: the requested region (`None` = whole output). A frame is single-use —
@@ -194,15 +195,19 @@ impl<K: PartialEq + Clone> Ledger<K> {
     }
 
     /// `client` got a frame: return what it was owed and start collecting anew.
+    /// The entries stay in the order clients were last served, oldest first.
     fn take(&mut self, client: &K) -> Owed {
-        if let Some((_, owed)) = self.entries.iter_mut().find(|(k, _)| k == client) {
-            return std::mem::take(owed);
-        }
-        if self.entries.len() >= MAX_LEDGER_CLIENTS {
-            self.entries.remove(0);
-        }
+        let owed = match self.entries.iter().position(|(k, _)| k == client) {
+            Some(i) => self.entries.remove(i).1,
+            None => {
+                if self.entries.len() >= MAX_LEDGER_CLIENTS {
+                    self.entries.remove(0);
+                }
+                Owed::whole()
+            }
+        };
         self.entries.push((client.clone(), Owed::default()));
-        Owed::whole()
+        owed
     }
 
     /// `client`'s copy failed after its damage was decided: owe it everything.
@@ -460,15 +465,12 @@ impl TheCore {
     /// changed. Costs one emptiness check while nobody is recording. Never captures
     /// inline: the callers hold the renderer.
     pub(crate) fn screencopy_output_damaged(&mut self, output: &Output) {
-        if self.screencopy_held.is_empty() {
+        let for_output = |p: &PendingCopy| p.data.output.as_ref().is_some_and(|o| o == output);
+        // Checked first so other screens' frames do not rebuild the list.
+        if !self.screencopy_held.iter().any(for_output) {
             return;
         }
-        let woken = take_where(&mut self.screencopy_held, |p| {
-            p.data.output.as_ref().is_some_and(|o| o == output)
-        });
-        if woken.is_empty() {
-            return;
-        }
+        let woken = take_where(&mut self.screencopy_held, for_output);
         self.screencopy_pending.extend(woken);
         self.screencopy_arm_drain(false);
     }
@@ -512,8 +514,13 @@ impl TheCore {
                 self.screencopy_drain();
             }
             Err(e) => {
-                // The next copy request or damaged render arms it again.
-                tracing::warn!(error = %e, "screencopy: no drain timer; copies wait");
+                // Called from a render, so no inline capture. Fail the queue rather
+                // than leave it waiting for an event that may never come; clients
+                // ask again.
+                tracing::warn!(error = %e, "screencopy: no drain timer; failing queued copies");
+                for p in std::mem::take(&mut self.screencopy_pending) {
+                    p.frame.failed();
+                }
             }
         }
     }
@@ -584,6 +591,9 @@ impl TheCore {
             (Some(geo), None) => Some(geo),
             (None, r) => r, // output already gone; the hook will fail the frame
         };
+        // The render runs even when the damage misses a region's crop: the kept
+        // texture has to match the tracker's state for the next age-1 render. It
+        // redraws only the damage, and the sink skips the read-back.
         let mut sink = ServeSink {
             waiters,
             serve: Vec::new(),
@@ -599,9 +609,10 @@ impl TheCore {
         self.screencopy_held.extend(hold);
     }
 
-    /// Free targets nobody captured for [`SHAPE_IDLE`]: each holds an output-sized
-    /// texture. A shape with a queued or held copy stays, since its damage history is
-    /// what the held copy waits on.
+    /// Free shapes nobody captured for [`SHAPE_IDLE`]: each holds an output-sized
+    /// texture. A shape with a queued or held copy keeps its ledger, since that is
+    /// what the held copy waits on, but drops the texture; the next capture starts a
+    /// new one and reports the whole frame.
     fn screencopy_arm_evict(&mut self) {
         if self.screencopy_evict_armed || self.screencopy_shapes.is_empty() {
             return;
@@ -620,9 +631,12 @@ impl TheCore {
     fn screencopy_evict_idle(&mut self) {
         let now = Instant::now();
         let (pending, held) = (&self.screencopy_pending, &self.screencopy_held);
-        self.screencopy_shapes.retain(|s| {
-            let busy = pending.iter().chain(held).any(|p| p.key() == s.key);
-            busy || now.duration_since(s.last_used) < SHAPE_IDLE
+        self.screencopy_shapes.retain_mut(|s| {
+            if now.duration_since(s.last_used) < SHAPE_IDLE {
+                return true;
+            }
+            s.target = None;
+            pending.iter().chain(held).any(|p| p.key() == s.key)
         });
         self.screencopy_arm_evict();
     }
@@ -901,6 +915,19 @@ mod tests {
         ledger.take(&100);
         assert!(ledger.owes(&1));
         assert!(!ledger.owes(&100));
+    }
+
+    #[test]
+    fn the_least_recently_served_client_is_evicted_first() {
+        let mut ledger: Ledger<u32> = Ledger::default();
+        for c in 1..=MAX_LEDGER_CLIENTS as u32 {
+            ledger.take(&c);
+        }
+        // Client 1 copies again, so client 2 is now the stalest.
+        ledger.take(&1);
+        ledger.take(&100);
+        assert!(!ledger.owes(&1));
+        assert!(ledger.owes(&2));
     }
 
     #[test]
