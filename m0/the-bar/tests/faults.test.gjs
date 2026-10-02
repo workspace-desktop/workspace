@@ -4,7 +4,7 @@
 
 import GLib from 'gi://GLib';
 
-import { crumbClear, crumbMark, crumbReadStale, crumbRecheckNow } from '../faults.js';
+import { crumbClear, crumbMark, crumbReadStale } from '../faults.js';
 
 function assert(condition, message) {
     if (!condition) throw new Error(message);
@@ -72,16 +72,13 @@ try {
     crumbClear(inner);
     assert(read().trim() === '', `both cleared: ${JSON.stringify(read())}`);
 
-    // Someone deletes the file while the bar runs: once the recheck interval has
-    // passed (forced here), the next record recreates it.
+    // Someone deletes the file while the bar runs: the next record recreates it.
     GLib.unlink(crumbPath);
-    crumbRecheckNow();
     const t2 = crumbMark('clock@theshell', 'cb');
     assert(read().trim() === 'clock@theshell\tcb', `recreated: ${JSON.stringify(read())}`);
     crumbClear(t2);
-    // Replaced by another writer (a new inode): the next check follows the path.
+    // Replaced by another writer (a new inode): the next record follows the path.
     GLib.file_set_contents(crumbPath, 'stale\tcb\n');
-    crumbRecheckNow();
     const t3 = crumbMark('media@theshell', 'cb');
     assert(read().trim() === 'media@theshell\tcb', `followed the new file: ${JSON.stringify(read())}`);
     crumbClear(t3);

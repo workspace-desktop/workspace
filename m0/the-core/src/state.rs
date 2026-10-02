@@ -3930,23 +3930,6 @@ exit 0"#;
     /// output (re)configuration so a scale change reaches fractional-scale
     /// clients without a remap; integer-scale clients follow wl_output.
     pub fn update_preferred_scales(&mut self) {
-        use smithay::desktop::utils::with_surfaces_surface_tree;
-        use smithay::wayland::fractional_scale::with_fractional_scale;
-        // Whole TREES, not just the root: subsurfaces and xdg popups carry
-        // their own wp_fractional_scale objects.
-        fn set_tree(
-            surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
-            scale: f64,
-        ) {
-            with_surfaces_surface_tree(surface, |_, states| {
-                with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
-            });
-            for (popup, _) in smithay::desktop::PopupManager::popups_for_surface(surface) {
-                with_surfaces_surface_tree(popup.wl_surface(), |_, states| {
-                    with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
-                });
-            }
-        }
         let outputs: Vec<Output> = self.space.outputs().cloned().collect();
         for output in &outputs {
             let scale = output.current_scale().fractional_scale();
@@ -3955,21 +3938,40 @@ exit 0"#;
                 .map(|l| l.wl_surface().clone())
                 .collect();
             for surface in layers {
-                set_tree(&surface, scale);
+                set_scale_tree(&surface, scale);
             }
         }
         let windows: Vec<smithay::desktop::Window> = self.space.elements().cloned().collect();
         for w in windows {
-            let Some(surface) = w.toplevel().map(|t| t.wl_surface().clone()) else {
-                continue;
-            };
-            let scale = self
-                .space
-                .outputs_for_element(&w)
-                .first()
-                .map(|o| o.current_scale().fractional_scale())
-                .unwrap_or(1.0);
-            set_tree(&surface, scale);
+            let scale = self.window_scale(&w);
+            apply_window_scale(&w, scale);
+        }
+    }
+
+    /// The fractional scale `window` should render at: that of the first output
+    /// it overlaps, 1.0 when it is on none.
+    fn window_scale(&self, window: &smithay::desktop::Window) -> f64 {
+        self.space
+            .outputs_for_element(window)
+            .first()
+            .map(|o| o.current_scale().fractional_scale())
+            .unwrap_or(1.0)
+    }
+
+    /// Re-send one window's preferred scale if the output under it has a different
+    /// one than it was last sent. For the commit path: a window dragged onto
+    /// another screen gets that screen's scale at once, while the Windows1
+    /// snapshot (and the full [`Self::update_preferred_scales`] walk that comes
+    /// with it) is rate-limited. Costs an output scan per call and walks the
+    /// surface tree only when the scale changed.
+    pub fn update_preferred_scale_of(&mut self, window: &smithay::desktop::Window) {
+        let scale = self.window_scale(window);
+        let sent = window
+            .user_data()
+            .get::<SentScale>()
+            .map(|s| s.0.get());
+        if sent != Some(scale) {
+            apply_window_scale(window, scale);
         }
     }
 
@@ -4558,5 +4560,41 @@ mod hotplug_pulse_tests {
         // the-bar: 250 ms debounce after the monitor set changes, then a 380 ms
         // slide-in. Those must land while the screens are still small.
         assert!(HOLD >= Duration::from_millis(250 + 380));
+    }
+}
+
+/// The preferred scale last sent to a window's surface tree, so the per-commit
+/// check in [`TheCore::update_preferred_scale_of`] can skip the walk.
+struct SentScale(std::cell::Cell<f64>);
+
+/// Send `scale` to a window's whole surface tree and remember it.
+fn apply_window_scale(window: &smithay::desktop::Window, scale: f64) {
+    let Some(surface) = window.toplevel().map(|t| t.wl_surface().clone()) else {
+        return;
+    };
+    set_scale_tree(&surface, scale);
+    window
+        .user_data()
+        .insert_if_missing(|| SentScale(std::cell::Cell::new(scale)));
+    if let Some(sent) = window.user_data().get::<SentScale>() {
+        sent.0.set(scale);
+    }
+}
+
+/// Whole TREES, not just the root: subsurfaces and xdg popups carry their own
+/// wp_fractional_scale objects. Smithay only sends on an actual change.
+fn set_scale_tree(
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    scale: f64,
+) {
+    use smithay::desktop::utils::with_surfaces_surface_tree;
+    use smithay::wayland::fractional_scale::with_fractional_scale;
+    with_surfaces_surface_tree(surface, |_, states| {
+        with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
+    });
+    for (popup, _) in smithay::desktop::PopupManager::popups_for_surface(surface) {
+        with_surfaces_surface_tree(popup.wl_surface(), |_, states| {
+            with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
+        });
     }
 }

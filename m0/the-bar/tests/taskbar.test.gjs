@@ -3,10 +3,12 @@
 // Windows1.Changed costs one or two property reads, and a title change updates the
 // existing buttons instead of rebuilding the row.
 // Run: dbus-run-session -- gjs -m m0/the-bar/tests/taskbar.test.gjs
-// Skips (exit 0) when gtk4-broadwayd is not installed.
+// Without gtk4-broadwayd it prints "SKIP:" and exits 77 (the automake skip code),
+// so a missing dependency never reads as a pass.
 
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import System from 'system';
 
 function assert(condition, message) {
     if (!condition) throw new Error(message);
@@ -19,7 +21,8 @@ if (!GLib.getenv(CHILD)) {
     // scratch state dir and its own broadway display, never the live session's.
     const broadwayd = GLib.find_program_in_path('gtk4-broadwayd');
     if (!broadwayd) {
-        print('taskbar.test.gjs: SKIPPED (gtk4-broadwayd not installed)');
+        printerr('SKIP: taskbar.test.gjs needs gtk4-broadwayd (Debian/Ubuntu: libgtk-4-bin)');
+        System.exit(77);
     } else {
         const scratch = GLib.dir_make_tmp('theshell-taskbar-test-XXXXXX');
         // A display number another broadwayd already holds makes ours exit at once:
@@ -41,6 +44,7 @@ if (!GLib.getenv(CHILD)) {
             let env = GLib.get_environ();
             for (const [k, v] of [
                 [CHILD, '1'], ['XDG_STATE_HOME', scratch], ['GIO_USE_VFS', 'local'],
+                ['XDG_DATA_HOME', `${scratch}/data`],
                 ['GDK_BACKEND', 'broadway'], ['BROADWAY_DISPLAY', display],
             ]) env = GLib.environ_setenv(env, k, v, true);
             env = GLib.environ_unsetenv(env, 'WAYLAND_DISPLAY');
@@ -163,7 +167,8 @@ async function runChild() {
 
         // --- a minimal extension context ----------------------------------------------------
         const cleanups = [];
-        const dataDir = GLib.build_filenamev([state, 'taskbar-data']);
+        GLib.mkdir_with_parents(GLib.build_filenamev([GLib.get_user_data_dir(), 'applications']), 0o700);
+    const dataDir = GLib.build_filenamev([state, 'taskbar-data']);
         GLib.mkdir_with_parents(dataDir, 0o700);
         const ctx = {
             Gtk, Gdk, Gio, GLib,
@@ -258,6 +263,27 @@ async function runChild() {
         await emit(1);
         await wait(200);
         assert(dockBox.get_first_child() === pin, 'its app closing keeps the pin button');
+
+        // An app is installed while its window is open: the button picks up the
+        // icon from the new .desktop entry without being rebuilt.
+        const appsDir = GLib.build_filenamev([GLib.get_user_data_dir(), 'applications']);
+        assert(appsDir.startsWith(state), `scratch data dir: ${appsDir}`);
+        windows = [win(5, 'org.theshell.TestApp', 'five')];
+        await setWindows(windows);
+        await emit(1);
+        await wait(300);
+        const appBtn = box.get_first_child();
+        const iconOf = (btn) => btn.get_child().get_child().get_gicon()?.to_string() ?? '';
+        assert(!iconOf(appBtn).includes('theshell-test-icon'), `icon before install: ${iconOf(appBtn)}`);
+        GLib.file_set_contents(GLib.build_filenamev([appsDir, 'org.theshell.TestApp.desktop']),
+            '[Desktop Entry]\nType=Application\nName=Test\nExec=true\nIcon=theshell-test-icon\n');
+        let installed = false;
+        for (let i = 0; i < 40 && !installed; i++) {
+            await wait(100);
+            installed = iconOf(box.get_first_child()).includes('theshell-test-icon');
+        }
+        assert(installed, `icon after install: ${iconOf(box.get_first_child())}`);
+        assert(box.get_first_child() === appBtn, 'the install keeps the button');
 
         for (const fn of cleanups) fn();
         print('taskbar.test.gjs: all assertions passed');

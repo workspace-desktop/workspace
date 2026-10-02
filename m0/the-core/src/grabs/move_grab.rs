@@ -42,6 +42,9 @@ impl PointerGrab<TheCore> for MoveSurfaceGrab {
         let new_location = self.initial_window_location.to_f64() + delta;
         data.space
             .map_element(self.window.clone(), new_location.to_i32_round(), true);
+        // Crossing onto a screen with another scale: tell the client now, not at
+        // the next commit (it may not draw while it is dragged).
+        data.update_preferred_scale_of(&self.window);
 
         // The dragged window moved without a client commit: repaint so the drag
         // is visible under the on-demand redraw scheme.

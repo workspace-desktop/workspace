@@ -209,6 +209,19 @@ impl CompositorHandler for TheCore {
                 .as_ref()
                 .and_then(|root| self.toplevel_snapshot_change(root))
             {
+                // A window that moved may now sit on a screen with another scale.
+                // That must not wait for the rate-limited publish below.
+                if change != crate::windows::WindowsChange::Focus {
+                    let moved = toplevel_root.as_ref().and_then(|root| {
+                        self.space
+                            .elements()
+                            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == root))
+                            .cloned()
+                    });
+                    if let Some(w) = moved {
+                        self.update_preferred_scale_of(&w);
+                    }
+                }
                 self.note_windows_change(change);
             }
         }

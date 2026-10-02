@@ -14,7 +14,7 @@ const WINDOWS_IFACE = `
   </interface>
 </node>`;
 
-import { desktopAppInfo } from '../../appinfo.js';
+import { appInfoMonitor, desktopAppInfo } from '../../appinfo.js';
 import { makeRefresher } from '../../winlist.js';
 
 const MAX_CHARS = 60;
@@ -140,6 +140,21 @@ export function enable(ctx) {
                     done();
                 }
             });
+    }
+
+    // An app installed, removed or edited: the shown icon may be out of date.
+    const apps = appInfoMonitor();
+    if (apps) {
+        let pending = 0;
+        ctx.connect(apps, 'changed', () => {
+            if (pending) return;
+            pending = ctx.timeoutAdd(250, () => {
+                pending = 0;
+                shownApp = null; // reload the icon on the next sync
+                sync();
+                return GLib.SOURCE_REMOVE;
+            });
+        });
     }
 
     ctx.connect(button, 'clicked', () => {

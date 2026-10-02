@@ -16,7 +16,7 @@ import {
     makeIndicator,
     normalizeIndicators,
 } from '../../indicators.js';
-import { appIcon, desktopAppInfo } from '../../appinfo.js';
+import { appIcon, appInfoMonitor, desktopAppInfo } from '../../appinfo.js';
 import { idKey, indicatorKey, makeRefresher, runningByApp as runningOf, sameRunning } from '../../winlist.js';
 
 export function enable(ctx) {
@@ -570,6 +570,21 @@ export function enable(ctx) {
 
     // Icons re-stack when the bar moves to/from a side edge.
     ctx.onBarChanged(() => render());
+
+    // An app installed, removed or edited: a pin's icon and name come from its
+    // .desktop entry, so rebuild the pins. Installs come in bursts: one rebuild.
+    const apps = appInfoMonitor();
+    if (apps) {
+        let pending = 0;
+        ctx.connect(apps, 'changed', () => {
+            if (pending) return;
+            pending = ctx.timeoutAdd(250, () => {
+                pending = 0;
+                render();
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+    }
 
     // Flow toggle: normal follows the bar (top-down / left-to-right), reverse anchors
     // the other way (bottom-up / right-to-left) — Ubuntu-dock top-down is a left bar

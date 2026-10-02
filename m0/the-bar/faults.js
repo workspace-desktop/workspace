@@ -96,42 +96,37 @@ let _crumbInPlace = true;
 let _crumbHigh = 0; // bytes in the file, at least as long as any record written
 // Something else may delete or replace the file while it is open (a cleaner, an
 // older bar mid-update writing it the old way), and writes would then go to an
-// inode nobody reads. Compare inodes at most this often and reopen on a mismatch.
-const CRUMB_RECHECK_US = 30 * 1000 * 1000;
-let _crumbCheckedAt = 0;
+// inode nobody reads. So every write first checks that the path still names the
+// inode the stream has open, and reopens if not. One lstat: about 5 us, measured
+// in gjs on tmpfs; the in-place write is about 4 us, the old replace about 19 us.
+let _crumbIno = null;
 
-function crumbInode(info) {
-    return info.get_attribute_uint64('unix::inode');
-}
-
-// Tests only: make the next record check the inode instead of waiting 30 s.
-export function crumbRecheckNow() {
-    _crumbCheckedAt = -CRUMB_RECHECK_US;
+function pathInode() {
+    try {
+        return crumbFile()
+            .query_info('unix::inode', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null)
+            .get_attribute_uint64('unix::inode');
+    } catch (e) {
+        return null; // deleted
+    }
 }
 
 function crumbStream() {
     if (_crumbStream) {
-        const now = GLib.get_monotonic_time();
-        if (now - _crumbCheckedAt < CRUMB_RECHECK_US) return _crumbStream;
-        _crumbCheckedAt = now;
-        let same = false;
-        try {
-            same = crumbInode(crumbFile().query_info('unix::inode', Gio.FileQueryInfoFlags.NONE, null))
-                === crumbInode(_crumbStream.query_info('unix::inode', null));
-        } catch (e) { /* gone: reopen */ }
-        if (same) return _crumbStream;
+        if (_crumbIno !== null && pathInode() === _crumbIno) return _crumbStream;
         try { _crumbStream.close(null); } catch (e) { /* already gone */ }
         _crumbStream = null;
     }
-    _crumbCheckedAt = GLib.get_monotonic_time();
     const f = crumbFile();
     if (!f.query_exists(null)) {
         f.replace_contents(new TextEncoder().encode('\n'), null, false,
             Gio.FileCreateFlags.REPLACE_DESTINATION, null);
     }
     const stream = f.open_readwrite(null);
+    const info = stream.query_info('unix::inode,standard::size', null);
+    _crumbIno = info.get_attribute_uint64('unix::inode');
     // A previous process's record may be longer than any we write: cover it.
-    _crumbHigh = f.query_info('standard::size', Gio.FileQueryInfoFlags.NONE, null).get_size();
+    _crumbHigh = info.get_size();
     _crumbStream = stream;
     return stream;
 }

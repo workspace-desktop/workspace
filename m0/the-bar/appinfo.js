@@ -17,16 +17,28 @@ const LIMIT = 256;
 
 const cache = makeLru(LIMIT);
 let watching = false;
+let monitor = null;
 
 function watch() {
     if (watching) return;
     watching = true;
     try {
+        monitor = Gio.AppInfoMonitor.get();
         // Process lifetime, like the cache it clears: never disconnected.
-        Gio.AppInfoMonitor.get().connect('changed', () => cache.clear());
+        monitor.connect('changed', () => cache.clear());
     } catch (e) {
         // No monitor: lookups stay cached until the bar restarts. Bounded either way.
+        monitor = null;
     }
+}
+
+// The Gio.AppInfoMonitor whose 'changed' signal tells extensions to reload the
+// icons and names they show, or null when there is none. Connect through
+// ctx.connect: this module's own handler is connected first, so the cache is
+// already empty when an extension's handler runs.
+export function appInfoMonitor() {
+    watch();
+    return monitor;
 }
 
 function lookup(appId) {

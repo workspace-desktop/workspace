@@ -33,7 +33,7 @@ import {
     makeIndicator,
     normalizeIndicators,
 } from '../../indicators.js';
-import { appIcon, desktopAppInfo } from '../../appinfo.js';
+import { appIcon, appInfoMonitor, desktopAppInfo } from '../../appinfo.js';
 import { idKey, makeRefresher, planKeyed, taskbarEntries } from '../../winlist.js';
 
 const CORE_IFACE = `
@@ -479,6 +479,23 @@ export function enable(ctx) {
 
     // Icons re-stack when the bar moves to/from a side edge.
     ctx.onBarChanged(() => rebuild());
+
+    // An app installed, removed or edited: its .desktop icon may have changed.
+    // Buttons only reload an icon when their app id changes, so forget the ones
+    // shown and redraw. Installs come in bursts: one redraw per burst.
+    const apps = appInfoMonitor();
+    if (apps) {
+        let pending = 0;
+        ctx.connect(apps, 'changed', () => {
+            if (pending) return;
+            pending = ctx.timeoutAdd(250, () => {
+                pending = 0;
+                for (const rec of buttons.values()) rec.appId = null;
+                render();
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+    }
 
     const cycle = (list, cur) => list[(list.indexOf(cur) + 1) % list.length];
     const indicatorEntries = () => [

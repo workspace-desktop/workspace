@@ -44,7 +44,31 @@ bash m0/the-settings/tests/extensions-install.test.sh
 bash m0/the-settings/tests/profile-apply.test.sh
 bash m0/tools/workspace-ext/tests/cli.test.sh
 bash m0/session/tests/recover-components.test.sh
+node m0/the-bar/tests/winlist.test.js
+dbus-run-session -- gjs -m m0/the-bar/tests/faults.test.gjs
+dbus-run-session -- gjs -m m0/the-bar/tests/taskbar.test.gjs
 ```
+
+The last three are waiting for a maintainer to add them to `.github/workflows/ci.yml`
+(a token without workflow scope cannot push that file). The lines they need: add
+`libgtk-4-bin` (it ships `gtk4-broadwayd`) to the `apt-get install` list of the
+JavaScript job, then
+
+```yaml
+          node m0/the-bar/tests/winlist.test.js
+```
+
+under "Pure logic under node", and
+
+```yaml
+          dbus-run-session -- gjs -m m0/the-bar/tests/faults.test.gjs
+          dbus-run-session -- gjs -m m0/the-bar/tests/taskbar.test.gjs
+```
+
+under "GJS modules on a private bus". `taskbar.test.gjs` runs the taskbar and the
+pinned dock on a private headless display (`gtk4-broadwayd`) against a fake Core.
+Without `gtk4-broadwayd` it prints `SKIP:` and exits 77, so in CI a missing package
+fails the step instead of passing it.
 
 The notification authorization/daemon wrappers create private buses; the daemon
 test requires a display and skips without one. Extension tests use temporary data
