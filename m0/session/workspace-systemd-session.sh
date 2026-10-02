@@ -111,8 +111,15 @@ XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT XDG_RUNTIME_DIR WAYLAND_DISPLAY THESHELL_
 # shellcheck disable=SC2086  # word-splitting $vars into args is intentional
 systemctl --user import-environment $vars 2>/dev/null || true
 if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    # A bus that does not answer must not hang the login, but a bus that is only
+    # slow should still get the new values: 20 s covers a loaded login, and a
+    # failure is logged, because D-Bus-activated services (portals among them)
+    # would then start with the previous session's display values.
     # shellcheck disable=SC2086  # word-splitting $vars into args is intentional
-    timeout 5 dbus-update-activation-environment --systemd $vars 2>/dev/null || true
+    if ! timeout 20 dbus-update-activation-environment --systemd $vars 2>/dev/null; then
+        echo "workspace-session: could not update the D-Bus activation environment;" \
+             "D-Bus-activated services may not find this session's display" >&2
+    fi
 fi
 
 # Teardown must be armed BEFORE anything starts: the failed-start exit below is
