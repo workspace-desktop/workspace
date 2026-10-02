@@ -369,18 +369,26 @@ pub fn init_udev(
     // renderer-generic offscreen path the winit backend uses, borrowing whichever GPU
     // drives the space's first output. Installed here (not in device_added) so they
     // keep working across GPU hotplug — each call re-resolves the backend.
-    data.state.capture_hook = Some(std::rc::Rc::new(|state: &mut TheCore, region, cursor| {
-        capture_with(state, region, None, |state, renderer, output, local| {
-            crate::screenshot::capture_offscreen(
-                state,
-                renderer,
-                output,
-                local,
-                crate::screenshot::CaptureScene { cursor, upright: false },
-            )
-        })
-        .flatten()
-    }));
+    data.state.capture_hook = Some(std::rc::Rc::new(
+        |state: &mut TheCore,
+         region,
+         cursor,
+         target: &mut Option<crate::screenshot::CaptureTarget>,
+         sink: &mut dyn crate::screenshot::CaptureSink| {
+            capture_with(state, region, None, |state, renderer, output, local| {
+                crate::screenshot::capture_offscreen(
+                    state,
+                    renderer,
+                    output,
+                    local,
+                    crate::screenshot::CaptureScene { cursor, upright: false },
+                    Some(target),
+                    sink,
+                )
+            })
+            .unwrap_or(false)
+        },
+    ));
     data.state.screenshot_hook = Some(std::rc::Rc::new(
         |state: &mut TheCore, region, path: &std::path::Path, want: Option<&str>| {
             capture_with(state, region, want, |state, renderer, output, local| {
@@ -1878,6 +1886,11 @@ fn paint_surface(
     }
     let frame_is_empty = frame.is_empty;
     drop(frame); // release the &compositor borrow before re-borrowing state.udev below
+    if !frame_is_empty {
+        // Wakes copy_with_damage requests held for this output (a timer serves
+        // them; the renderer is checked out right now).
+        state.screencopy_output_damaged(output);
+    }
     // `throttle` is inert here (the scanout closure always matches) — just future-proofing; the
     // real anti-spin is the vblank-gated queue_frame loop below.
     let throttle = Some(Duration::from_millis(16));

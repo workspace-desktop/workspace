@@ -1084,6 +1084,8 @@ impl crate::state::TheCore {
     /// actually differs. Call after anything that alters outputs (bring-up,
     /// hotplug, apply, nested-window resize).
     pub fn refresh_outputs_snapshot(&mut self) {
+        // Screencopy requests and targets for a screen that went away or moved.
+        self.screencopy_sweep_outputs();
         let backend = if self.udev.is_some() { "drm" } else { "winit" };
         let first_name = self.space.outputs().next().map(|o| o.name());
         let primary = self
