@@ -287,12 +287,75 @@ impl std::fmt::Display for ConfigError {
 }
 
 impl Config {
-    /// Parse and validate. Both halves matter: a config that parses but is
-    /// nonsense must not reach the listener.
+    /// Parse and validate strictly. This is the rule for writing a config
+    /// (`the-resolver-ctl set-config`): a config that parses but is nonsense
+    /// must not land on disk.
     pub fn parse(text: &str) -> Result<Self, String> {
         let cfg: Self = serde_json::from_str(text).map_err(|e| e.to_string())?;
         cfg.validate().map_err(|e| e.to_string())?;
         Ok(cfg)
+    }
+
+    /// Parse for running: what the daemon and `--check` use at start and on
+    /// reload. Rules added after configs were already in the field repair the
+    /// config instead of refusing it, so an upgrade cannot turn a working file
+    /// into a machine with no DNS. A cacheSize above the limit is lowered to
+    /// it, and an upstream that would loop (our own listener, systemd-resolved's
+    /// stub, an unspecified address) is skipped. Each repair comes back as a
+    /// message to log. If no upstream is left, or any other rule fails, the
+    /// config is refused as before.
+    pub fn parse_for_running(text: &str) -> Result<(Self, Vec<String>), String> {
+        let mut cfg: Self = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let mut repairs = Vec::new();
+
+        if cfg.cache_size > MAX_CACHE_SIZE {
+            repairs.push(format!(
+                "cacheSize {} is above the limit of {MAX_CACHE_SIZE}; using {MAX_CACHE_SIZE}",
+                cfg.cache_size
+            ));
+            cfg.cache_size = MAX_CACHE_SIZE;
+        }
+
+        let configured = cfg.servers.len();
+        let mut kept = Vec::with_capacity(configured);
+        for (index, server) in std::mem::take(&mut cfg.servers).into_iter().enumerate() {
+            match cfg.check_upstream_loop(&server) {
+                Ok(()) => kept.push(server),
+                Err(e) => repairs.push(format!("skipping upstream {index}: {e}")),
+            }
+        }
+        cfg.servers = kept;
+        if configured > 0 && cfg.servers.is_empty() {
+            return Err(format!(
+                "no usable upstream servers left: {}",
+                repairs.join("; ")
+            ));
+        }
+
+        cfg.validate().map_err(|e| e.to_string())?;
+        Ok((cfg, repairs))
+    }
+
+    /// The rules that catch an upstream that would send queries back to us.
+    fn check_upstream_loop(&self, server: &Server) -> Result<(), ConfigError> {
+        // Compared in canonical form, so ::ffff:127.0.0.60 cannot slip a loop
+        // past a check written for 127.0.0.60.
+        let upstream = server.socket_addr();
+        let ip = upstream.ip().to_canonical();
+        if self
+            .listen
+            .iter()
+            .any(|l| l.ip().to_canonical() == ip && l.port() == upstream.port())
+        {
+            return Err(ConfigError::ForwardsToItself(upstream));
+        }
+        if ip.is_unspecified() {
+            return Err(ConfigError::UnspecifiedUpstream(upstream));
+        }
+        if SYSTEMD_RESOLVED_STUBS.contains(&ip) && upstream.port() == 53 {
+            return Err(ConfigError::ForwardsToSystemStub(upstream));
+        }
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -320,26 +383,10 @@ impl Config {
                     protocol: server.protocol,
                 });
             }
-            // Compared in canonical form, so ::ffff:127.0.0.60 cannot slip a
-            // loop past a check written for 127.0.0.60.
-            let upstream = server.socket_addr();
-            let ip = upstream.ip().to_canonical();
-            if self
-                .listen
-                .iter()
-                .any(|l| l.ip().to_canonical() == ip && l.port() == upstream.port())
-            {
-                return Err(ConfigError::ForwardsToItself(upstream));
-            }
-            if ip.is_unspecified() {
-                return Err(ConfigError::UnspecifiedUpstream(upstream));
-            }
-            if SYSTEMD_RESOLVED_STUBS.contains(&ip) && upstream.port() == 53 {
-                return Err(ConfigError::ForwardsToSystemStub(upstream));
-            }
+            self.check_upstream_loop(server)?;
         }
-        // Validated here — not clamped in resolver_opts — so `--check` and
-        // `set-config` refuse it, as they promise: the rules the daemon enforces.
+        // Refused here so `set-config` never writes it. parse_for_running
+        // lowers it before validating, for files written before the limit.
         if self.cache_size > MAX_CACHE_SIZE {
             return Err(ConfigError::CacheSizeOutOfRange(self.cache_size));
         }
@@ -536,6 +583,37 @@ mod tests {
 
     /// Plain UDP upstreams carry a TCP connection too, or a truncated answer
     /// has nowhere to go and the lookup fails.
+    /// A file written before the limits existed still starts: the cache is
+    /// lowered and the looping upstreams are skipped, each with a message.
+    #[test]
+    fn running_repairs_configs_the_strict_rules_refuse() {
+        let json = r#"{"listen":["127.0.0.60:53"],"cacheSize":50000,"servers":[
+            {"address":"127.0.0.53"},{"address":"0.0.0.0"},{"address":"::ffff:127.0.0.60"},
+            {"address":"9.9.9.9"}]}"#;
+        assert!(cfg(json).is_err(), "the write path stays strict");
+        let (c, repairs) = Config::parse_for_running(json).unwrap();
+        assert_eq!(c.cache_size, MAX_CACHE_SIZE);
+        assert_eq!(c.servers.len(), 1);
+        assert_eq!(c.servers[0].address, "9.9.9.9".parse::<IpAddr>().unwrap());
+        assert_eq!(repairs.len(), 4, "{repairs:?}");
+        assert!(repairs[0].contains("cacheSize 50000"), "{repairs:?}");
+        assert!(repairs[1].contains("upstream 0") && repairs[1].contains("systemd-resolved"));
+        assert!(repairs[2].contains("unspecified"), "{repairs:?}");
+        assert!(repairs[3].contains("loop"), "{repairs:?}");
+    }
+
+    #[test]
+    fn running_refuses_when_no_upstream_is_left() {
+        let err = Config::parse_for_running(r#"{"servers":[{"address":"127.0.0.53"}]}"#)
+            .unwrap_err();
+        assert!(err.contains("no usable upstream") && err.contains("systemd-resolved"), "{err}");
+        // Every other rule is as strict as before.
+        assert!(Config::parse_for_running(r#"{"listen":["0.0.0.0:53"],"servers":[{"address":"1.1.1.1"}]}"#).is_err());
+        assert!(Config::parse_for_running(r#"{"servers":[]}"#).is_err());
+        // A clean config needs no repairs.
+        assert!(Config::parse_for_running(MINIMAL).unwrap().1.is_empty());
+    }
+
     #[test]
     fn plain_udp_upstreams_fall_back_to_tcp() {
         let c = cfg(r#"{"servers":[{"address":"192.0.2.1","port":5300}]}"#).unwrap();

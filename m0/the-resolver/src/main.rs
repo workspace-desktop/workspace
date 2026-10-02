@@ -83,16 +83,18 @@ fn main() -> ExitCode {
         }
     }
 
-    let config = match load() {
-        Ok(c) => c,
+    let (config, repairs) = match load() {
+        Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::from(exit::BAD_CONFIG);
         }
     };
 
+    // --check is also the unit's ExecStartPre, so it accepts what the daemon
+    // would run and warns about the repairs, rather than refusing them.
     if check_only {
-        for warning in config.warnings() {
+        for warning in repairs.iter().chain(&config.warnings()) {
             eprintln!("warning: {warning}");
         }
         println!(
@@ -120,14 +122,16 @@ fn main() -> ExitCode {
     if let Some(name) = probe {
         return runtime.block_on(run_probe(&config, &name));
     }
-    runtime.block_on(run(config))
+    runtime.block_on(run(config, repairs))
 }
 
-fn load() -> Result<Config, String> {
+/// Read the config for running, with the repairs it needed. See
+/// `Config::parse_for_running` for what is repaired and what still refuses.
+fn load() -> Result<(Config, Vec<String>), String> {
     let path = config_path();
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    Config::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+    Config::parse_for_running(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Resolve one name through the configured upstreams without binding anything.
@@ -167,8 +171,8 @@ async fn run_probe(config: &Config, name: &str) -> ExitCode {
     }
 }
 
-async fn run(config: Config) -> ExitCode {
-    for warning in config.warnings() {
+async fn run(config: Config, repairs: Vec<String>) -> ExitCode {
+    for warning in repairs.iter().chain(&config.warnings()) {
         tracing::warn!("the-resolver: {warning}");
     }
     let handler = handler::Reloadable::new(match handler::build_catalog(&config) {
@@ -224,10 +228,12 @@ async fn run(config: Config) -> ExitCode {
                 // keep serving: a resolver that fell back to "no upstreams"
                 // because someone fat-fingered a file would take the machine's
                 // name resolution down with it.
-                match load().and_then(|c| handler::build_catalog(&c).map(|cat| (c, cat))) {
-                    Ok((new_config, catalog)) => {
+                match load().and_then(|(c, repairs)| {
+                    handler::build_catalog(&c).map(|cat| (c, repairs, cat))
+                }) {
+                    Ok((new_config, repairs, catalog)) => {
                         handler.replace(catalog);
-                        for warning in new_config.warnings() {
+                        for warning in repairs.iter().chain(&new_config.warnings()) {
                             tracing::warn!("the-resolver: {warning}");
                         }
                         tracing::info!(

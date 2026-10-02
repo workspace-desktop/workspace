@@ -61,14 +61,21 @@ Validation rejects non-loopback listeners, upstreams that point back to a
 listener, missing TLS/HTTPS names, an empty upstream list, and unknown keys,
 among other checks in [config.rs](the-resolver/src/config.rs).
 
+Settings and `the-resolver-ctl set-config` apply every rule strictly and write
+nothing that fails one. The daemon and `--check` are more lenient with a file
+that is already on disk. They lower a `cacheSize` above 4096 to 4096 and skip
+any upstream that would loop back here, printing or logging a warning for
+each. If no upstream is left, they refuse the file as before.
+
 ### Loopback upstreams
 
-Validation refuses `127.0.0.53` and `127.0.0.54` on port 53, which are
+Validation rejects `127.0.0.53` and `127.0.0.54` on port 53, which are
 systemd-resolved's local listeners. Once the resolver is on, NetworkManager
 gives its address to systemd-resolved as the DNS server, so resolved forwards
 to this resolver. An upstream pointing back at resolved would send every query
-around that loop until it times out. Validation also refuses `0.0.0.0` and
-`::` as upstreams.
+around that loop until it times out. Validation also rejects `0.0.0.0` and
+`::` as upstreams. At start and reload these upstreams are skipped with a
+warning, as described above.
 
 Other loopback upstreams, such as a local unbound or dnscrypt-proxy on
 `127.0.0.1:5353`, are allowed. `--check` prints a warning for each one, and
