@@ -276,14 +276,17 @@ const AUDIO_RESTART = '\0restart';
 // that needs the answer takes a lock file in $XDG_RUNTIME_DIR/theshell, probes, and
 // writes the output to a cache file. Other bars wait for the lock to go away and read
 // the cache, which stays valid for DDC_CACHE_S. A lock older than DDC_LOCK_STALE_S
-// belongs to a bar that died mid-probe and is taken over.
+// belongs to a bar that died mid-probe and is taken over. Only a successful probe
+// is cached, so a transient I2C failure is not handed to every other bar. `cb` gets
+// the display numbers, or null when this bar gave up waiting for another bar's
+// probe; the caller then tries again on the next panel open.
 const DDC_CACHE_S = 300;
 const DDC_LOCK_STALE_S = 30;
 const DDC_WAIT_TRIES = 20; // one second apart
 
 function ddcDetect(ctx, life, cb) {
     const { Gio, GLib } = ctx;
-    const probe = (done) => spawn(ctx, life, ['ddcutil', 'detect', '--brief'], (ok, out) => done(ok ? out : ''));
+    const probe = (done) => spawn(ctx, life, ['ddcutil', 'detect', '--brief'], (ok, out) => done(ok, ok ? out : ''));
     let dir = null;
     try {
         dir = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'theshell']);
@@ -292,16 +295,23 @@ function ddcDetect(ctx, life, cb) {
         dir = null;
     }
     if (!dir) {
-        probe((text) => cb(parseDdcDisplays(text)));
+        probe((_ok, text) => cb(parseDdcDisplays(text)));
         return;
     }
     const cache = Gio.File.new_for_path(GLib.build_filenamev([dir, 'ddcutil-detect.txt']));
     const lock = Gio.File.new_for_path(GLib.build_filenamev([dir, 'ddcutil-detect.lock']));
+    // The lock holds a token unique to this attempt. A bar whose probe hung past
+    // DDC_LOCK_STALE_S may have had its lock taken over, and must not delete the
+    // lock of the bar that took it over when its own probe finally returns.
+    const token = `${GLib.get_real_time()}-${GLib.random_int()}`;
     let held = false;
     const release = () => {
         if (!held) return;
         held = false;
-        try { lock.delete(null); } catch (e) { /* already gone */ }
+        try {
+            const [ok, bytes] = GLib.file_get_contents(lock.get_path());
+            if (ok && new TextDecoder().decode(bytes) === token) lock.delete(null);
+        } catch (e) { /* already gone */ }
     };
     life.onCleanup(release);
 
@@ -328,7 +338,12 @@ function ddcDetect(ctx, life, cb) {
         }
     });
 
-    const probeAndShare = () => probe((text) => {
+    const probeAndShare = () => probe((ok, text) => {
+        if (!ok) {
+            release(); // a waiting bar takes the lock and probes for itself
+            cb([]);
+            return;
+        }
         const bytes = new GLib.Bytes(new TextEncoder().encode(text));
         cache.replace_contents_bytes_async(bytes, null, false, Gio.FileCreateFlags.PRIVATE, null, (f, res) => {
             try { f.replace_contents_finish(res); } catch (e) { /* the next bar probes itself */ }
@@ -356,10 +371,13 @@ function ddcDetect(ctx, life, cb) {
                 stream = f.create_finish(res);
             } catch (e) {
                 if (!(e instanceof GLib.Error) || !e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.EXISTS)) {
-                    probe((text) => cb(parseDdcDisplays(text))); // no lock possible: probe unshared
+                    probe((_ok, text) => cb(parseDdcDisplays(text))); // no lock possible: probe unshared
                     return;
                 }
-                if (tries <= 0) return; // another probe has hung for the whole wait: give up
+                if (tries <= 0) {
+                    cb(null); // another bar's probe outlasted the wait: retry on a later open
+                    return;
+                }
                 ageOf(lock, (lockAge) => {
                     if (lockAge !== Infinity && lockAge > DDC_LOCK_STALE_S) {
                         try { lock.delete(null); } catch (e2) { /* someone else took it over */ }
@@ -373,8 +391,11 @@ function ddcDetect(ctx, life, cb) {
                 });
                 return;
             }
-            try { stream.close(null); } catch (e) { /* empty file, nothing to flush */ }
             held = true;
+            try {
+                stream.write_all(new TextEncoder().encode(token), null);
+                stream.close(null);
+            } catch (e) { /* an empty lock still excludes; release() then leaves it to go stale */ }
             probeAndShare();
         });
 
@@ -421,11 +442,14 @@ function debouncer(ctx, life, delay) {
 
 // Like debouncer, but the first call of a burst arms the timer and later calls
 // leave it alone, so fn runs `delay` ms after the burst starts however long the
-// burst goes on. For triggers an app controls: a PipeWire client creating and
-// destroying nodes faster than a debounce delay would otherwise hold the privacy
-// probe off for as long as it liked.
-function throttler(ctx, life, delay) {
+// burst goes on, and never sooner than `minGap` ms after the previous run. For
+// triggers an app controls: a PipeWire client creating and destroying nodes faster
+// than a debounce delay would otherwise hold the privacy probe off for as long as
+// it liked, and without the gap a client that never stops could make the bar fork
+// a probe every `delay` ms.
+function throttler(ctx, life, delay, minGap = 0) {
     let id = 0;
+    let lastRun = -Infinity;
     life.onCleanup(() => {
         if (id) {
             ctx.GLib.source_remove(id);
@@ -434,8 +458,11 @@ function throttler(ctx, life, delay) {
     });
     return (fn) => {
         if (id) return;
-        id = ctx.GLib.timeout_add(ctx.GLib.PRIORITY_DEFAULT, delay, () => {
+        const now = ctx.GLib.get_monotonic_time() / 1000;
+        const wait = Math.max(delay, Math.ceil(lastRun + minGap - now));
+        id = ctx.GLib.timeout_add(ctx.GLib.PRIORITY_DEFAULT, wait, () => {
             id = 0;
+            lastRun = ctx.GLib.get_monotonic_time() / 1000;
             if (life.alive()) {
                 try {
                     fn();
@@ -933,6 +960,10 @@ function buildBrightness(ctx, life) {
     });
     const addDdcDisplays = (displays) => {
         if (!life.alive()) return;
+        if (displays === null) {
+            ddcStarted = false;
+            return;
+        }
         for (const d of displays) {
             const { row, scale } = sliderRow(ctx, 'video-display-symbolic');
             let uiUpdating = false;
@@ -1665,9 +1696,10 @@ function nmFields(line) {
 // --- bar indicators: D-Bus watchers ---------------------------------------------
 // The indicators follow NetworkManager and BlueZ through their D-Bus signals, so
 // nothing is forked while the panel is closed. Each bar subscribes on its own: the
-// extension API has no state shared between bars (every bar imports its own copy
-// of this module), but the subscriptions share the process's one system-bus
-// connection, so a second bar costs a match callback, not a process.
+// extension API has no state shared between bars, and whether two bars get the same
+// copy of this module depends on the host's import cache key, so module-level state
+// cannot carry it. The subscriptions share the process's one system-bus connection,
+// so a second bar costs a match callback, not a process.
 
 const PROPS_IFACE = 'org.freedesktop.DBus.Properties';
 const NM_NAME = 'org.freedesktop.NetworkManager';
@@ -2055,9 +2087,10 @@ export function enable(ctx) {
         // node events is answered with one pw-cli listing (pw-mon prints the
         // whole graph when it starts, which gives the first listing). pw-mon only
         // triggers the listing and is never parsed for stream state, because it
-        // prints client-set property strings unescaped.
+        // prints some client-set property strings unescaped. A client can forge
+        // trigger lines that way, so the probe runs at most once every 2 s.
         const bounceVol = debouncer(ctx, life, 150);
-        const bouncePriv = throttler(ctx, life, 400);
+        const bouncePriv = throttler(ctx, life, 400, 2000);
         let privacyLive = false;
         life.onAudioEvent((line) => {
             if (line === AUDIO_RESTART || / on (sink|server) /.test(line)) bounceVol(refreshVol);
@@ -2068,8 +2101,11 @@ export function enable(ctx) {
         });
         let pwFeed = pwMonNodeEvents();
         privacyLive = lineChild(ctx, life, ['pw-mon', '-o', '-a'], {
-            onStart: () => {
+            onStart: (restarted) => {
                 pwFeed = pwMonNodeEvents(); // a new pw-mon lists every node again
+                // A restarted PipeWire may have no nodes to list yet, which would
+                // leave a capture icon from before the restart on screen.
+                if (restarted) bouncePriv(refreshPrivacy);
             },
             onLine: (line) => {
                 if (pwFeed(line)) bouncePriv(refreshPrivacy);

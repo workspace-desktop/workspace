@@ -8,6 +8,7 @@ const MPRIS_PREFIX = 'org.mpris.MediaPlayer2.';
 const PLAYER_IFACE = 'org.mpris.MediaPlayer2.Player';
 const MPRIS_PATH = '/org/mpris/MediaPlayer2';
 const MAX_CHARS = 40;
+const RENDER_MS = 100;
 
 export function enable(ctx) {
     const { Gtk, GLib, Gio } = ctx;
@@ -97,6 +98,20 @@ export function enable(ctx) {
         box.set_visible(true);
     };
 
+    // A player may send PropertiesChanged as often as it likes (some send Position
+    // many times a second, against the spec). Changes within RENDER_MS share one
+    // render, so a chatty player costs at most one redraw per RENDER_MS.
+    let renderQueued = false;
+    const queueRender = () => {
+        if (renderQueued || disposed) return;
+        renderQueued = true;
+        ctx.timeoutAdd(RENDER_MS, () => {
+            renderQueued = false;
+            render();
+            return GLib.SOURCE_REMOVE;
+        });
+    };
+
     const removePlayer = (name) => {
         pending.delete(name);
         const p = players.get(name);
@@ -125,13 +140,7 @@ export function enable(ctx) {
                 }
                 // Connected directly, not with ctx.connect: a player leaving must drop
                 // its handler at once, or the proxy and its match rule stay until reload.
-                const hid = proxy.connect('g-properties-changed', () => {
-                    try {
-                        render();
-                    } catch (e) {
-                        ctx.logError(e, 'media: render failed');
-                    }
-                });
+                const hid = proxy.connect('g-properties-changed', () => queueRender());
                 players.set(name, { proxy, hid });
                 render();
             });
