@@ -60,21 +60,28 @@ rc=0; run THESHELL_XWS_BIN="$T/missing" bash "$BRIDGE" run 2>/dev/null || rc=$?
 
 # --- check ----------------------------------------------------------------------
 if [ -d /tmp/.X11-unix ] && [ -k /tmp/.X11-unix ] && [ "$(stat -c %u /tmp/.X11-unix)" = 0 ]; then
+    : > "$CALLS"
     rc=0; run THESHELL_XWS_BIN="$T/new-satellite" bash "$BRIDGE" check 2>/dev/null || rc=$?
     [ "$rc" = 1 ] || fail "check without Xwayland exited $rc, want 1"
+    # systemd skips ExecStopPost after a failed ExecStartPre, and an older wrapper
+    # has already published DISPLAY=:12, so a refusal unpublishes it itself.
+    grep -qx 'systemctl --user unset-environment DISPLAY' "$CALLS" || fail "a refused check left DISPLAY set"
+    grep -qx 'dbus DISPLAY=' "$CALLS" || fail "a refused check left D-Bus DISPLAY set"
     printf '#!/bin/sh\n' > "$T/bin/Xwayland"; chmod +x "$T/bin/Xwayland"
     run THESHELL_XWS_BIN="$T/new-satellite" bash "$BRIDGE" check 2>/dev/null \
         || fail "check refused a satellite with -listenfd"
     : > "$CALLS"
     rc=0; run THESHELL_XWS_BIN="$T/old-satellite" bash "$BRIDGE" check 2>/dev/null || rc=$?
     [ "$rc" = 1 ] || fail "check accepted a satellite without -listenfd"
-    [ ! -s "$CALLS" ] || fail "the probe started an old satellite: $(cat "$CALLS")"
+    grep -q 'old satellite started' "$CALLS" && fail "the probe started an old satellite"
     rm -f "$T/bin/Xwayland"
 else
     echo "skip: /tmp/.X11-unix is not a root-owned sticky directory here"
 fi
+: > "$CALLS"
 rc=0; run THESHELL_XWS_BIN="$T/missing" bash "$BRIDGE" check 2>/dev/null || rc=$?
 [ "$rc" = 1 ] || fail "check without satellite exited $rc, want 1"
+grep -qx 'systemctl --user unset-environment DISPLAY' "$CALLS" || fail "check without satellite left DISPLAY set"
 
 # --- publish / unpublish --------------------------------------------------------
 : > "$CALLS"

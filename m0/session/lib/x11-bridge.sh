@@ -28,29 +28,45 @@ satellite() {
     printf '%s\n' "$bin"
 }
 
+# Take DISPLAY out of the session environment again. The D-Bus activation
+# environment has no unset; an empty DISPLAY makes X11 clients fail to open a
+# display, the same as no DISPLAY.
+unpublish() {
+    systemctl --user unset-environment DISPLAY 2>/dev/null || true
+    if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+        timeout 5 dbus-update-activation-environment "DISPLAY=" 2>/dev/null || true
+    fi
+}
+
+# A failed check. systemd skips ExecStopPost when ExecStartPre fails, and a
+# session wrapper from an older install has already published DISPLAY=:12, so
+# take it back here.
+refuse() {
+    log "$*"
+    unpublish
+    exit 1
+}
+
 case "${1:-}" in
 check)
-    bin="$(satellite)" || { log "xwayland-satellite is not installed; no X11 bridge"; exit 1; }
+    bin="$(satellite)" || refuse "xwayland-satellite is not installed; no X11 bridge"
     # /tmp/.X11-unix has to be the root-owned sticky directory every distro creates.
     # A missing one would be created by systemd as ours (and lock other users' X
     # servers out); one owned by another user lets that user replace our socket.
     dir=/tmp/.X11-unix
     if [ ! -d "$dir" ] || [ -L "$dir" ] || [ ! -k "$dir" ] \
         || [ "$(stat -c %u "$dir" 2>/dev/null)" != 0 ]; then
-        log "$dir is missing or not a root-owned sticky directory; not binding :$DISPLAY_NUM"
-        exit 1
+        refuse "$dir is missing or not a root-owned sticky directory; not binding :$DISPLAY_NUM"
     fi
     # Satellite starts Xwayland from PATH. Without it the bridge could only crash
     # and restart for the whole session.
     if ! command -v Xwayland >/dev/null 2>&1; then
-        log "Xwayland is not installed; no X11 bridge"
-        exit 1
+        refuse "Xwayland is not installed; no X11 bridge"
     fi
     # Satellite 0.7 and newer exit 0 here without starting anything. Older releases
     # reject a second argument and exit with a panic, also without starting anything.
     if ! timeout 5 "$bin" ":$DISPLAY_NUM" --test-listenfd-support </dev/null >/dev/null 2>&1; then
-        log "$bin does not support -listenfd (needs xwayland-satellite 0.7 or newer); no X11 bridge"
-        exit 1
+        refuse "$bin does not support -listenfd (needs xwayland-satellite 0.7 or newer); no X11 bridge"
     fi
     ;;
 publish)
@@ -62,12 +78,7 @@ publish)
 unpublish)
     # The sockets are closed now, so :12 is free for anyone to bind. Processes that
     # start from here on must not be told to connect to it.
-    systemctl --user unset-environment DISPLAY 2>/dev/null || true
-    if command -v dbus-update-activation-environment >/dev/null 2>&1; then
-        # The D-Bus activation environment has no unset; an empty DISPLAY makes
-        # X11 clients fail to open a display, the same as no DISPLAY.
-        timeout 5 dbus-update-activation-environment "DISPLAY=" 2>/dev/null || true
-    fi
+    unpublish
     ;;
 run)
     # 127 stops the unit's restarts (RestartPreventExitStatus=) and recover-components.sh

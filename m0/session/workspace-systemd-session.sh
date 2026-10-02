@@ -70,8 +70,20 @@ unset _sz _log _log_max _f
 # before the session target starts, sets it again once display :12 is reserved.
 # The RESOLVED satellite path travels along (THESHELL_XWS_BIN) so the units check
 # and start exactly the binary found here.
-unset DISPLAY
-systemctl --user unset-environment DISPLAY THESHELL_XWS_BIN 2>/dev/null || true
+#
+# Take DISPLAY out of this shell, the user manager and the D-Bus activation
+# environment. Used here, when reserving :12 fails, and when the session ends.
+# D-Bus activation has no unset; an empty DISPLAY makes X11 clients fail to open
+# a display, the same as no DISPLAY.
+unpublish_display() {
+    unset DISPLAY
+    systemctl --user unset-environment DISPLAY 2>/dev/null || true
+    if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+        timeout 5 dbus-update-activation-environment DISPLAY= 2>/dev/null || true
+    fi
+}
+unpublish_display
+systemctl --user unset-environment THESHELL_XWS_BIN 2>/dev/null || true
 if _xws="$(command -v xwayland-satellite 2>/dev/null)" && [ -n "$_xws" ]; then
     export THESHELL_XWS_BIN="$_xws"
 fi
@@ -118,6 +130,12 @@ cleanup_units() {
     # Explicitly, not only via PartOf: a FAILED target start never propagates
     # stop to units that already started.
     systemctl --user stop workspace-wayland.socket workspace-compositor.service 2>/dev/null || true
+    # The X11 display too: the wrapper starts this socket itself, before the target,
+    # so a failed target start leaves it bound with DISPLAY=:12 published. Its
+    # ExecStopPost unpublishes DISPLAY; doing it here as well covers a socket that
+    # stopped without running it. Part 2 starts the socket again on the way in.
+    systemctl --user stop workspace-x11.socket 2>/dev/null || true
+    unpublish_display
     [ -n "${1:-}" ] && return 0
     # RemoveOnStop=no keeps the FILESYSTEM node after the unit stops (by design,
     # for compositor restarts). On the way OUT of the session, remove it — but only
@@ -217,6 +235,7 @@ if [ -n "${THESHELL_XWS_BIN:-}" ]; then
             dbus-update-activation-environment DISPLAY 2>/dev/null || true
         fi
     else
+        unpublish_display
         echo "workspace: could not reserve X11 display :12; X11-only apps will not start (see workspace-x11.socket)" >&2
     fi
 fi

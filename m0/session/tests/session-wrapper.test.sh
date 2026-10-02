@@ -17,7 +17,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 # A PATH with only these tools, so whether xwayland-satellite is installed is ours
 # to decide (the host may have one in /usr/bin).
 mkdir -p "$T/bin"
-for tool in bash env date stat mv mkdir chmod sed tr seq sleep id basename rm cat; do
+for tool in bash env date stat mv mkdir chmod sed tr seq sleep id basename rm cat timeout; do
     ln -s "$(command -v "$tool")" "$T/bin/$tool"
 done
 cat > "$T/bin/systemctl" <<'FAKE'
@@ -26,6 +26,7 @@ echo "systemctl $*" >> "$CALLS"
 case "$*" in
     "--user is-active --quiet workspace-x11.socket") [ "$X11_UP" = 1 ] && exit 0; exit 3 ;;
     "--user start workspace-x11.socket") [ "$X11_UP" = 1 ] && exit 0; exit 1 ;;
+    "--user start workspace-session.target") [ "${TARGET_FAIL:-0}" = 1 ] && exit 1; exit 0 ;;
     "--user is-active"*) exit 3 ;;
     "--user show -p Result"*) echo success ;;
     "--user show -p ExecMainStatus"*) echo 0 ;;
@@ -41,12 +42,20 @@ printf '#!/bin/sh\nexit 1\n' > "$T/bin/localectl"
 chmod +x "$T/bin/systemctl" "$T/bin/dbus-update-activation-environment" \
     "$T/bin/xwayland-satellite" "$T/bin/localectl"
 
-run_wrapper() { # $1 = whether the socket comes up
+run_wrapper() { # $1 = whether the socket comes up, $2 = 1 if the target start fails
     rm -f "$T/calls"
-    env -i PATH="$T/bin" HOME="$T/home" CALLS="$T/calls" X11_UP="$1" \
-        XDG_RUNTIME_DIR="$T/run" DISPLAY=:0 bash "$WRAPPER" >/dev/null 2>&1 \
-        || fail "wrapper exited $? (X11_UP=$1)"
+    local rc=0
+    env -i PATH="$T/bin" HOME="$T/home" CALLS="$T/calls" X11_UP="$1" TARGET_FAIL="${2:-0}" \
+        XDG_RUNTIME_DIR="$T/run" DISPLAY=:0 bash "$WRAPPER" >/dev/null 2>&1 || rc=$?
+    if [ "${2:-0}" = 1 ]; then
+        [ "$rc" = 1 ] || fail "a failed target start exited $rc, want 1"
+    else
+        [ "$rc" = 0 ] || fail "wrapper exited $rc (X11_UP=$1)"
+    fi
 }
+# Line number of the first call matching $1 (empty when none).
+first() { grep -n -- "$1" "$T/calls" | head -1 | cut -d: -f1; }
+last() { grep -n -- "$1" "$T/calls" | tail -1 | cut -d: -f1; }
 
 # --- permissions ----------------------------------------------------------------
 state="$T/home/.local/state/workspace"
@@ -67,8 +76,8 @@ run_wrapper 1
 
 # --- DISPLAY --------------------------------------------------------------------
 run_wrapper 1
-grep -q 'systemctl --user unset-environment DISPLAY THESHELL_XWS_BIN' "$T/calls" \
-    || fail "a stale DISPLAY was not scrubbed first"
+scrub=$(first 'unset-environment DISPLAY$'); imp=$(first 'import-environment')
+[ -n "$scrub" ] && [ "$scrub" -lt "$imp" ] || fail "a stale DISPLAY was not scrubbed first"
 grep -q 'systemctl --user import-environment DISPLAY$' "$T/calls" || fail "DISPLAY not published"
 grep -q 'dbus DISPLAY DISPLAY=:12' "$T/calls" || fail "DISPLAY not given to D-Bus activation"
 # Published before the session target starts, so the compositor inherits it.
@@ -79,9 +88,31 @@ tgt=$(grep -n 'start workspace-session.target' "$T/calls" | head -1 | cut -d: -f
 grep 'import-environment' "$T/calls" | grep -v 'import-environment DISPLAY$' | grep -qw DISPLAY \
     && fail "DISPLAY went out with the early import"
 
+# A stale DISPLAY=:12 from an earlier session is cleared from D-Bus activation
+# before the reservation is attempted.
+clear=$(first 'dbus DISPLAY= '); res=$(first 'start workspace-x11.socket')
+[ -n "$clear" ] && [ "$clear" -lt "$res" ] || fail "D-Bus DISPLAY not cleared before reserving :12"
+
 run_wrapper 0
 grep -q 'import-environment DISPLAY$' "$T/calls" && fail "DISPLAY published without the socket"
 grep -q 'DISPLAY=:12' "$T/calls" && fail "DISPLAY=:12 reached D-Bus without the socket"
+# And cleared again after the failed reservation, before the target starts.
+res=$(first 'start workspace-x11.socket'); tgt=$(first 'start workspace-session.target')
+sed -n "${res},${tgt}p" "$T/calls" | grep -q '^dbus DISPLAY= ' \
+    || fail "D-Bus DISPLAY not cleared after a failed reservation"
+
+# A failed target start releases :12 and unpublishes DISPLAY everywhere.
+run_wrapper 1 1
+tgt=$(first 'start workspace-session.target')
+stop=$(last 'stop workspace-x11.socket'); unset_=$(last 'unset-environment DISPLAY$'); clear=$(last 'dbus DISPLAY= ')
+[ -n "$stop" ] && [ "$stop" -gt "$tgt" ] || fail "the X11 socket was left bound after a failed login"
+[ -n "$unset_" ] && [ "$unset_" -gt "$tgt" ] || fail "DISPLAY left in the user manager after a failed login"
+[ -n "$clear" ] && [ "$clear" -gt "$tgt" ] || fail "DISPLAY left in D-Bus activation after a failed login"
+
+# A normal logout (the compositor exits cleanly) releases it too.
+run_wrapper 1
+tgt=$(first 'start workspace-session.target'); stop=$(last 'stop workspace-x11.socket')
+[ -n "$stop" ] && [ "$stop" -gt "$tgt" ] || fail "the X11 socket was left bound after logout"
 
 rm "$T/bin/xwayland-satellite"
 run_wrapper 1

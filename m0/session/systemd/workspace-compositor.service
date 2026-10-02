@@ -4,6 +4,13 @@ Documentation=file:%h/.local/share/workspace/RUNNING-AS-A-SESSION.md
 # The socket must exist first; systemd passes its fd via socket activation.
 Requires=workspace-wayland.socket
 After=workspace-wayland.socket
+# Bind X11 display :12 before the compositor starts. The session wrapper already
+# does this, but a wrapper from an older install (its root-owned copy updates
+# separately) publishes DISPLAY=:12 first and leaves the reservation to the units.
+# With this ordering :12 is bound, or DISPLAY is unpublished again by the socket,
+# before the compositor and every app take their environment.
+Wants=workspace-x11.socket
+After=workspace-x11.socket
 PartOf=workspace-session.target
 # Bring the shell components up alongside the compositor; PartOf (in each
 # component) restarts them WITH it when the session script relaunches it. The
