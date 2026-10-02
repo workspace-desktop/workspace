@@ -203,13 +203,15 @@ const WALL_CACHE_MAX = 12;
 // full image before scaling, so a huge file would cost its full size in memory.
 const MAX_WALL_PIXELS = 100_000_000;
 const wallCache = new Map();
-let wallChecked = new Set(); // keys whose file was stat'ed this open
+let wallChecked = new Set(); // keys whose stat (and maybe decode) started this open
+let wallSettled = new Set(); // keys whose check finished this open: cards are current
 const wallLoading = new Set(); // keys with a decode in flight
 let wallWaiters = new Map(); // key -> [callback] from the current strip build
 
 function wallStamp(info) {
-    const t = info.get_modification_date_time();
-    return `${t ? t.to_unix_usec() : 0}:${info.get_size()}`;
+    const secs = info.get_attribute_uint64('time::modified');
+    const usec = info.get_attribute_uint32('time::modified-usec');
+    return `${secs}.${usec}:${info.get_size()}`;
 }
 
 function wallCacheStore(key, tex, stamp) {
@@ -237,7 +239,10 @@ function wallDecode(key, path, targetH, stamp) {
     wallLoading.add(key);
     const finish = (tex) => {
         wallLoading.delete(key);
-        wallCacheStore(key, tex, stamp);
+        // A failed decode keeps no stamp, so the next open tries again instead
+        // of trusting a miss that may have been a passing read error.
+        wallCacheStore(key, tex, tex ? stamp : null);
+        wallSettled.add(key);
         wallDeliver(key, tex);
     };
     GdkPixbuf.Pixbuf.get_file_info_async(path, null, (_src, infoRes) => {
@@ -293,10 +298,12 @@ function requestWallTexture(path, targetH, cb) {
         wallCacheStore(key, hit.tex, hit.stamp); // most recently used
         if (hit.tex) cb(hit.tex);
     }
-    if (hit && wallChecked.has(key)) return;
+    if (wallSettled.has(key)) return;
+    // Every card asking before the check settles waits for its outcome: a file
+    // changed since the cached decode replaces the stale texture on all of them.
     if (!wallWaiters.has(key)) wallWaiters.set(key, []);
     wallWaiters.get(key).push(cb);
-    if (wallLoading.has(key) || wallChecked.has(key)) return;
+    if (wallChecked.has(key)) return; // stat or decode already in flight
     wallChecked.add(key);
     Gio.File.new_for_path(path).query_info_async(
         'time::modified,time::modified-usec,standard::size', Gio.FileQueryInfoFlags.NONE,
@@ -310,8 +317,10 @@ function requestWallTexture(path, targetH, cb) {
             const cur = wallCache.get(key);
             if (stamp === null) {
                 wallCacheStore(key, null, null);
+                wallSettled.add(key);
                 wallDeliver(key, null);
             } else if (cur && cur.stamp === stamp) {
+                wallSettled.add(key);
                 wallWaiters.delete(key); // unchanged: the cards already have it
             } else if (!wallLoading.has(key)) {
                 wallDecode(key, path, targetH, stamp);
@@ -403,6 +412,7 @@ function show(echo = true) {
     if (!win) return;
     wpConfigCached = loadWpConfig(); // one sync config read per open, not per rebuild
     wallChecked = new Set(); // re-check the cached thumbnails' files once this open
+    wallSettled = new Set();
     refreshWindows(() => {
         if (visible) rebuildStrip(); // strip only — a full rebuild would stomp folder
         // navigation the user may already be inside (this callback is async)
