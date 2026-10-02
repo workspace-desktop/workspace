@@ -1265,7 +1265,11 @@ impl WlrLayerShellHandler for TheCore {
             tracing::warn!("layer surface created but the Core has no output");
             return;
         };
-        tracing::info!(%namespace, ?_layer, "mapping layer surface");
+        tracing::info!(
+            namespace = crate::state::loggable_namespace(&namespace),
+            ?_layer,
+            "mapping layer surface"
+        );
         // A remap on the same wl_surface (a fresh role after an earlier destroy)
         // is live again — stop legalizing its commits.
         self.dead_layer_surfaces.remove(&surface.wl_surface().id());

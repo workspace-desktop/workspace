@@ -1557,11 +1557,11 @@ impl TheCore {
             }
             [] => {
                 // The layer surface hasn't reached us yet; apply on its commit.
-                tracing::info!(namespace = %ns, "modal role pending (surface not mapped yet)");
+                tracing::debug!(namespace = loggable_namespace(&ns), "modal role pending (surface not mapped yet)");
                 self.pending_modal = Some(ns);
             }
             _ => {
-                tracing::warn!(namespace = %ns, "refusing modal role: multiple surfaces claim this namespace");
+                tracing::warn!(namespace = loggable_namespace(&ns), "refusing modal role: multiple surfaces claim this namespace");
                 self.pending_modal = None;
                 self.apply_modal(None);
             }
@@ -1724,7 +1724,7 @@ impl TheCore {
             }
             [] => {} // still not mapped; stay pending
             _ => {
-                tracing::warn!(namespace = %ns, "refusing modal role: multiple surfaces claim this namespace");
+                tracing::warn!(namespace = loggable_namespace(&ns), "refusing modal role: multiple surfaces claim this namespace");
                 self.pending_modal = None;
             }
         }
@@ -4090,6 +4090,20 @@ impl ClientData for ClientState {
     }
 }
 
+/// The public prefix of every modal namespace token.
+const MODAL_NS_PREFIX: &str = "theshell-prompt-";
+
+/// A layer namespace as it may appear in the log. The modal's namespace is a secret
+/// (see [`modal_namespace_token`]) and logs are readable by more than the prompt, so
+/// anything with the modal prefix keeps only the prefix.
+pub(crate) fn loggable_namespace(ns: &str) -> &str {
+    if ns.starts_with(MODAL_NS_PREFIX) {
+        "theshell-prompt-<redacted>"
+    } else {
+        ns
+    }
+}
+
 /// A per-spawn, unguessable namespace for the-prompt's modal layer surface. The security
 /// of the modal role rests on this being secret: 128 bits from `/dev/urandom`, hex-encoded
 /// onto a `theshell-prompt-` prefix (kept for log/debug legibility). A local attacker who
@@ -4112,7 +4126,7 @@ fn modal_namespace_token() -> String {
         let mix = pid.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(nanos);
         buf.copy_from_slice(&mix.to_le_bytes());
     }
-    let mut s = String::from("theshell-prompt-");
+    let mut s = String::from(MODAL_NS_PREFIX);
     for b in buf {
         s.push(char::from_digit((b >> 4) as u32, 16).unwrap());
         s.push(char::from_digit((b & 0xf) as u32, 16).unwrap());
@@ -4122,7 +4136,15 @@ fn modal_namespace_token() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::modal_namespace_token;
+    use super::{loggable_namespace, modal_namespace_token};
+
+    #[test]
+    fn the_modal_namespace_never_reaches_the_log() {
+        let token = modal_namespace_token();
+        assert_eq!(loggable_namespace(&token), "theshell-prompt-<redacted>");
+        assert!(!loggable_namespace(&token).contains(&token[16..]));
+        assert_eq!(loggable_namespace("theshell-bar"), "theshell-bar");
+    }
     use super::RespawnGuard;
 
     #[test]
