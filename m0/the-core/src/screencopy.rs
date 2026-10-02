@@ -32,7 +32,7 @@ use smithay::reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_shm};
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
 };
-use smithay::utils::{Buffer as BufferCoord, Logical, Rectangle, Size};
+use smithay::utils::{Buffer as BufferCoord, Logical, Point, Rectangle, Size};
 use smithay::wayland::shm::{self, BufferData};
 
 use crate::screenshot::{CaptureSink, CaptureTarget};
@@ -243,6 +243,16 @@ fn take_where<T>(v: &mut Vec<T>, pred: impl FnMut(&T) -> bool) -> Vec<T> {
     let (out, keep): (Vec<T>, Vec<T>) = std::mem::take(v).into_iter().partition(pred);
     *v = keep;
     out
+}
+
+/// Does a cursor move from `from` to `to` change what this frame shows? Only if it
+/// draws the cursor and either end lies on its screen: the cursor is drawn only on
+/// the screen that contains the pointer (`crate::cursor::cursor_elements`).
+fn cursor_wakes(data: &FrameState, from: Point<f64, Logical>, to: Point<f64, Logical>) -> bool {
+    data.overlay_cursor
+        && data
+            .output_geo
+            .is_some_and(|g| g.to_f64().contains(from) || g.to_f64().contains(to))
 }
 
 /// Is the output a frame was made for still mapped where it was?
@@ -465,12 +475,45 @@ impl TheCore {
     /// changed. Costs one emptiness check while nobody is recording. Never captures
     /// inline: the callers hold the renderer.
     pub(crate) fn screencopy_output_damaged(&mut self, output: &Output) {
-        let for_output = |p: &PendingCopy| p.data.output.as_ref().is_some_and(|o| o == output);
-        // Checked first so other screens' frames do not rebuild the list.
-        if !self.screencopy_held.iter().any(for_output) {
+        self.screencopy_wake(|p| p.data.output.as_ref().is_some_and(|o| o == output));
+    }
+
+    /// The pointer moved from `from` to `to`. A capture with `overlay_cursor` draws
+    /// the cursor itself, but the live render may show no damage for it: the nested
+    /// backend leaves the cursor to the host, and the DRM backend may put it on a
+    /// hardware plane. So held cursor captures of the screens at either end wake
+    /// here. The capture's own damage tracker then reports the cursor's old and new
+    /// rectangles, and a pointer on another screen finds no damage and holds again.
+    pub(crate) fn screencopy_cursor_moved(
+        &mut self,
+        from: Point<f64, Logical>,
+        to: Point<f64, Logical>,
+    ) {
+        if self.screencopy_held.is_empty() {
             return;
         }
-        let woken = take_where(&mut self.screencopy_held, for_output);
+        self.screencopy_wake(|p| cursor_wakes(&p.data, from, to));
+    }
+
+    /// The cursor image changed (a new shape, or a client cursor surface committed
+    /// a new buffer). Wakes held cursor captures of the screen under the pointer.
+    pub(crate) fn screencopy_cursor_image_changed(&mut self) {
+        if self.screencopy_held.is_empty() {
+            return;
+        }
+        let Some(at) = self.seat.get_pointer().map(|p| p.current_location()) else {
+            return;
+        };
+        self.screencopy_cursor_moved(at, at);
+    }
+
+    /// Move the held copies matching `pred` back into the queue and arm the drain.
+    fn screencopy_wake(&mut self, pred: impl Fn(&PendingCopy) -> bool) {
+        // Checked first so a miss does not rebuild the list.
+        if !self.screencopy_held.iter().any(&pred) {
+            return;
+        }
+        let woken = take_where(&mut self.screencopy_held, pred);
         self.screencopy_pending.extend(woken);
         self.screencopy_arm_drain(false);
     }
@@ -980,6 +1023,43 @@ mod tests {
         let (serve, hold) = split(&mut ledger, &[], vec![(true, 1)]);
         assert_eq!((serve.len(), hold.len()), (1, 0));
         assert_eq!(ledger.take(&1).events(frame()), vec![rect(1, 1, 2, 2)]);
+    }
+
+    #[test]
+    fn a_cursor_move_is_owed_as_its_old_and_new_rectangles() {
+        // A held cursor capture wakes on pointer motion; its render reports the
+        // cursor's old and new spots, and that is exactly what the client gets.
+        let mut ledger: Ledger<u32> = Ledger::default();
+        ledger.take(&1);
+        let (old, new) = (rect(10, 10, 24, 24), rect(40, 12, 24, 24));
+        let (serve, hold) = split(&mut ledger, &[old, new], vec![(true, 1)]);
+        assert_eq!((serve.len(), hold.len()), (1, 0));
+        assert_eq!(ledger.take(&1).events(frame()), vec![old, new]);
+        // The pointer moved on another screen: this render finds nothing, the copy
+        // waits again.
+        let (serve, hold) = split(&mut ledger, &[], vec![(true, 1)]);
+        assert_eq!((serve.len(), hold.len()), (0, 1));
+    }
+
+    #[test]
+    fn cursor_motion_wakes_only_cursor_captures_of_the_screens_it_touches() {
+        use super::{cursor_wakes, FrameState};
+        use smithay::utils::{Logical, Point};
+        let left = Some(Rectangle::<i32, Logical>::new((0, 0).into(), (100, 100).into()));
+        let cursor = FrameState { output_geo: left, overlay_cursor: true, ..Default::default() };
+        let plain = FrameState { output_geo: left, overlay_cursor: false, ..Default::default() };
+        let p = |x: f64, y: f64| Point::<f64, Logical>::from((x, y));
+        assert!(cursor_wakes(&cursor, p(10.0, 10.0), p(20.0, 20.0)));
+        // Leaving the screen and entering it both change it.
+        assert!(cursor_wakes(&cursor, p(50.0, 50.0), p(150.0, 50.0)));
+        assert!(cursor_wakes(&cursor, p(150.0, 50.0), p(50.0, 50.0)));
+        // Motion entirely on another screen does not.
+        assert!(!cursor_wakes(&cursor, p(150.0, 50.0), p(160.0, 50.0)));
+        // A capture without the cursor never wakes on motion.
+        assert!(!cursor_wakes(&plain, p(10.0, 10.0), p(20.0, 20.0)));
+        // Nor one whose screen is unknown.
+        let lost = FrameState { overlay_cursor: true, ..Default::default() };
+        assert!(!cursor_wakes(&lost, p(10.0, 10.0), p(20.0, 20.0)));
     }
 
     #[test]

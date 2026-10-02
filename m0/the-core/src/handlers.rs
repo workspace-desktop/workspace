@@ -112,6 +112,19 @@ impl CompositorHandler for TheCore {
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
+        // A client cursor (an animated one, say) changed what a cursor capture
+        // shows. Only checked while a screencopy is held.
+        if !self.screencopy_held.is_empty() {
+            if let smithay::input::pointer::CursorImageStatus::Surface(cursor) = &self.cursor_status {
+                let mut root = surface.clone();
+                while let Some(parent) = get_parent(&root) {
+                    root = parent;
+                }
+                if &root == cursor {
+                    self.screencopy_cursor_image_changed();
+                }
+            }
+        }
 
         // Whether this commit's ROOT surface is a real toplevel (mapped or stashed) —
         // the only commits that can change the Windows1 snapshot. Popup, subsurface
@@ -1930,6 +1943,7 @@ impl SeatHandler for TheCore {
         image: smithay::input::pointer::CursorImageStatus,
     ) {
         self.cursor_status = image;
+        self.screencopy_cursor_image_changed();
         // Only the udev backend draws the cursor (nested, the host compositor owns it),
         // so only it needs a frame for the new image.
         if self.udev.is_some() {
