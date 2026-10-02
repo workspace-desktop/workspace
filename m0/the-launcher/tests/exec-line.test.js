@@ -311,7 +311,7 @@ function checkRecord(pid, file) {
     };
     eq(shOk('dev_app_alive "$2" "$3"'), true, 'shell agrees the entry is alive');
     eq(shOk('dev_app_alive "$2" "$(( $3 + 1 ))"'), false, 'shell rejects a wrong start time');
-    shOk('dev_app_pids_term "$4" "$4.kill" && dev_app_pids_kill "$4.kill" && dev_app_pids_clear "$4" "$4.kill"');
+    shOk('dev_app_pids_term "$4" && dev_app_pids_kill && dev_app_pids_clear "$4"');
     const deadline = GLib.get_monotonic_time() + 3_000_000;
     while (procStartTime(pid) === start && GLib.get_monotonic_time() < deadline) {
         GLib.MainContext.default().iteration(false);

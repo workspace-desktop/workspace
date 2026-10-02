@@ -85,47 +85,64 @@ want=$(printf '%s\n' "$A $sA" "$D $sD" | sort | tr '\n' ';')
 [ "$got" = "$want" ] || fail "after prune got '$got', want '$want'"
 [ "$(stat -c %a "$FILE")" = 600 ] || fail "pruned record file mode changed"
 
+snap_has() { case "$DEV_APP_PIDS_SNAPSHOT" in *"$1 "*) return 0 ;; esac; return 1; }
+
 # Stop: A and D get SIGTERM (as group leaders), B is left alone.
 echo "$B $((sB + 1))" >>"$FILE"
-SNAP="$FILE.kill"
-dev_app_pids_term "$FILE" "$SNAP"
-[ "$(stat -c %a "$SNAP")" = 600 ] || fail "snapshot file mode is not 600"
+dev_app_pids_term "$FILE"
 gone_within "$A" 3 || fail "recorded app A still running after SIGTERM"
 gone_within "$D" 3 || fail "recorded app D still running after SIGTERM"
 kill -0 "$B" 2>/dev/null || fail "a pid with a mismatched start time was signalled"
-grep -q "^$B " "$SNAP" && fail "a pid with a mismatched start time is in the snapshot"
-dev_app_pids_kill "$SNAP"
+snap_has "$B" && fail "a pid with a mismatched start time is in the snapshot"
+dev_app_pids_kill
 kill -0 "$B" 2>/dev/null || fail "SIGKILL reached a pid with a mismatched start time"
-dev_app_pids_clear "$FILE" "$SNAP"
-[ -e "$FILE" ] || [ -e "$SNAP" ] || [ -e "$FILE.prune" ] && fail "clear left a file behind"
+dev_app_pids_clear "$FILE"
+[ -e "$FILE" ] || [ -e "$FILE.prune" ] && fail "clear left a file behind"
 
 # Apps that ignore SIGTERM get SIGKILL after the grace period:
 #  E leads its group and ignores SIGTERM, as does its child.
 #  F's leader exits on SIGTERM, leaving a child that ignores it. The child is
 #  no longer reachable through the leader, only through the snapshot.
-dev_app_pids_init "$FILE"
+# The record sits in a directory made read-only before shutdown, as a full or
+# unwritable runtime dir would be: nothing in the signal passes may need to
+# write. The .prune copy is unreadable, which must not stop the main record.
+RO="$TMP/ro"
+mkdir "$RO"
+RFILE="$RO/dev-apps.2"
+dev_app_pids_init "$RFILE"
 setsid bash -c 'trap "" TERM; sleep 60 & echo $! >"$1"; wait' _ "$TMP/e-child" & OURS="$OURS $!"; E=$!
 setsid bash -c '(trap "" TERM; exec sleep 60) & echo $! >"$1"; wait' _ "$TMP/f-child" & OURS="$OURS $!"; F=$!
+start_own; G=$LAST
 for _ in $(seq 1 30); do [ -s "$TMP/e-child" ] && [ -s "$TMP/f-child" ] && break; sleep 0.1; done
 EC=$(cat "$TMP/e-child"); FC=$(cat "$TMP/f-child"); OURS="$OURS $EC $FC"
-echo "$E $(dev_app_start_time "$E")" >>"$FILE"
-echo "$F $(dev_app_start_time "$F")" >>"$FILE"
-dev_app_pids_term "$FILE" "$SNAP"
-gone_within "$F" 3 || fail "F's leader ignored SIGTERM"
+echo "$E $(dev_app_start_time "$E")" >>"$RFILE"
+echo "$F $(dev_app_start_time "$F")" >>"$RFILE"
+echo "$G $(dev_app_start_time "$G")" >"$RFILE.prune"
+chmod 000 "$RFILE.prune"
+chmod 500 "$RO"
+( umask 077 && : >"$RO/probe" ) 2>/dev/null && fail "test setup: $RO is still writable"
+dev_app_pids_term "$RFILE"
+gone_within "$F" 3 || fail "F's leader got no SIGTERM with an unwritable runtime dir"
 sleep 0.5
 kill -0 "$E" 2>/dev/null || fail "E should still be running after SIGTERM (it ignores it)"
 kill -0 "$EC" 2>/dev/null || fail "E's child should still be running after SIGTERM"
 kill -0 "$FC" 2>/dev/null || fail "F's child should still be running after SIGTERM"
-dev_app_pids_kill "$SNAP"
+kill -0 "$G" 2>/dev/null || fail "G, recorded only in the unreadable copy, was signalled"
+dev_app_pids_kill
 gone_within "$E" 3 || fail "E survived SIGKILL"
 gone_within "$EC" 3 || fail "E's child survived SIGKILL"
 gone_within "$FC" 3 || fail "F's child survived SIGKILL once its leader was gone"
-dev_app_pids_clear "$FILE" "$SNAP"
+[ -z "$DEV_APP_PIDS_SNAPSHOT" ] || fail "the snapshot was not emptied after SIGKILL"
+dev_app_pids_clear "$RFILE"   # cannot delete in a read-only dir; must not fail
+chmod 700 "$RO"
+chmod 600 "$RFILE.prune"
+dev_app_pids_clear "$RFILE"
 
 # Stopping with no record file is a no-op.
-dev_app_pids_term "$TMP/missing" "$TMP/missing.kill"
-dev_app_pids_kill "$TMP/missing.kill"
-dev_app_pids_clear "$TMP/missing" "$TMP/missing.kill"
+dev_app_pids_term "$TMP/missing"
+[ -z "$DEV_APP_PIDS_SNAPSHOT" ] || fail "a missing record produced a snapshot"
+dev_app_pids_kill
+dev_app_pids_clear "$TMP/missing"
 
 # The supervisor runs this on every way out, signals included: the trap must
 # cover the signals a closing parent session sends, and cleanup must call the
@@ -133,7 +150,7 @@ dev_app_pids_clear "$TMP/missing" "$TMP/missing.kill"
 SUP="$HERE/../../dev-supervisor.sh"
 grep -q '^trap cleanup INT TERM HUP QUIT EXIT$' "$SUP" || fail "dev-supervisor.sh lost its signal trap"
 grep -q 'dev_app_pids_term "\$APP_PIDS_FILE"' "$SUP" || fail "cleanup does not SIGTERM recorded apps"
-grep -q 'dev_app_pids_kill "\$APP_PIDS_FILE.kill"' "$SUP" || fail "cleanup does not SIGKILL recorded apps"
+grep -q '^        dev_app_pids_kill$' "$SUP" || fail "cleanup does not SIGKILL recorded apps"
 
 if [ "$FAILS" -gt 0 ]; then
     echo "$FAILS dev-app-pids check(s) failed" >&2

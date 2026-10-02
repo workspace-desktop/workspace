@@ -12,7 +12,7 @@
 # nothing when the process is gone. The command name (field 2) may hold spaces
 # and parentheses, so the fields are read after its last ')'.
 dev_app_start_time() {
-    local pid="$1" stat rest
+    local pid="$1" stat rest IFS=' '
     case "$pid" in '' | *[!0-9]*) return 1 ;; esac
     read -r stat 2>/dev/null <"/proc/$pid/stat" || return 1
     rest=${stat##*) }
@@ -60,24 +60,29 @@ dev_app_pids_prune_finish() {
     rm -f "$file.prune"
 }
 
-# Stopping is two calls around the supervisor's grace period:
-#   dev_app_pids_term FILE SNAPSHOT   SIGTERM, and note who to SIGKILL later
-#   dev_app_pids_kill SNAPSHOT        SIGKILL whatever of that is still there
-#   dev_app_pids_clear FILE SNAPSHOT  remove the files
-# Every signal goes to a pid whose start time was checked first. Never a
-# pattern, never an unverified pid.
+# Stopping is two calls around the supervisor's grace period, then cleanup:
+#   dev_app_pids_term FILE   SIGTERM, and note who to SIGKILL later
+#   dev_app_pids_kill        SIGKILL whatever of that is still there
+#   dev_app_pids_clear FILE  remove the record
+# The list between the two signal passes lives in DEV_APP_PIDS_SNAPSHOT, a
+# shell variable, not a file: a full or unwritable runtime dir at shutdown must
+# not cost a single signal. Every signal goes to a pid whose start time was
+# checked first. Never a pattern, never an unverified pid.
+DEV_APP_PIDS_SNAPSHOT=""
 
 # SIGTERM every recorded app whose start time still matches. An app started
 # through setsid leads its own process group, so the group gets the signal and
-# a terminal's shell goes with it. SNAPSHOT receives "<pid> <starttime>" for
-# each verified app and each member of its group, taken before the SIGTERM:
-# a member whose leader exits on SIGTERM while it ignores the signal is no
-# longer reachable through the leader, but it is through the snapshot.
+# a terminal's shell goes with it. The snapshot gets "<pid> <starttime>" for
+# each verified app and each member of its group, taken before the SIGTERM: a
+# member whose leader exits on SIGTERM while it ignores the signal is no longer
+# reachable through the leader, but it is through the snapshot. A record file
+# that cannot be read is skipped; the other one is still used.
 dev_app_pids_term() {
-    local file="$1" snap="$2" f pid start stat pgid leaders=" " d
-    ( umask 077 && : >"$snap" ) 2>/dev/null || return 0
+    local file="$1" f pid start stat pgid leaders=" " d IFS=' ' nl='
+'
+    DEV_APP_PIDS_SNAPSHOT=""
     for f in "$file.prune" "$file"; do
-        [ -e "$f" ] || continue
+        [ -r "$f" ] || continue
         while read -r pid start _; do
             dev_app_alive "$pid" "$start" || continue
             read -r stat 2>/dev/null <"/proc/$pid/stat" || continue
@@ -88,10 +93,10 @@ dev_app_pids_term() {
                 leaders="$leaders$pid "
             else
                 # Not a group leader (no setsid on this system): only itself.
-                printf '%s %s\n' "$pid" "$start" >>"$snap"
+                DEV_APP_PIDS_SNAPSHOT="$DEV_APP_PIDS_SNAPSHOT$pid $start$nl"
                 kill -TERM "$pid" 2>/dev/null
             fi
-        done <"$f"
+        done 2>/dev/null <"$f"
     done
     if [ "$leaders" != " " ]; then
         # Group members, from one pass over /proc. A group id cannot be handed
@@ -102,7 +107,7 @@ dev_app_pids_term() {
             # shellcheck disable=SC2086
             set -- ${stat##*) }
             case "$leaders" in
-                *" ${3:-x} "*) printf '%s %s\n' "${d#/proc/}" "${20:-}" >>"$snap" ;;
+                *" ${3:-x} "*) DEV_APP_PIDS_SNAPSHOT="$DEV_APP_PIDS_SNAPSHOT${d#/proc/} ${20:-}$nl" ;;
             esac
         done
         for pid in $leaders; do kill -TERM -- "-$pid" 2>/dev/null; done
@@ -112,15 +117,24 @@ dev_app_pids_term() {
 
 # SIGKILL every snapshot entry that is still the same process: an app that
 # ignored SIGTERM through the grace period.
+# Split on newlines in the shell itself: a here-document may need a temp file,
+# and this has to work with no writable disk at all.
 dev_app_pids_kill() {
-    local snap="$1" pid start
-    [ -e "$snap" ] || return 0
-    while read -r pid start _; do
+    local entry pid start IFS='
+'
+    # shellcheck disable=SC2086 # split on newlines on purpose
+    set -- $DEV_APP_PIDS_SNAPSHOT
+    IFS=' '
+    for entry in "$@"; do
+        pid=${entry%% *}
+        start=${entry#* }
         dev_app_alive "$pid" "$start" && kill -KILL "$pid" 2>/dev/null
-    done <"$snap"
+    done
+    DEV_APP_PIDS_SNAPSHOT=""
     return 0
 }
 
 dev_app_pids_clear() {
-    rm -f "$1" "$1.prune" "$2"
+    rm -f "$1" "$1.prune" 2>/dev/null
+    return 0
 }
