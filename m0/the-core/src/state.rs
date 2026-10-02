@@ -3058,6 +3058,8 @@ impl TheCore {
             }
         }
         let mut command = std::process::Command::new(&script);
+        // A password typed into this prompt must not reach a core dump.
+        deny_core_dumps(&mut command);
         command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
         command.env("THESHELL_PROMPT_TITLE", title);
         command.env("THESHELL_PROMPT_BODY", body);
@@ -3269,6 +3271,8 @@ impl TheCore {
             }
         }
         let mut command = std::process::Command::new(&script);
+        // The polkit agent relays passwords through this process.
+        deny_core_dumps(&mut command);
         let Some(control_pair) = self.attach_control_fd(&mut command) else {
             tracing::warn!("control fd unavailable; not spawning the-portal");
             return;
@@ -4113,6 +4117,28 @@ impl ClientData for ClientState {
     }
 }
 
+/// Stop `command`'s child from ever writing a core dump. the-prompt and the-portal carry
+/// polkit passwords as JS strings that nothing can zero, so a crash under systemd-coredump
+/// (or a plain `core` file pattern) would put the password on disk. The child gets
+/// RLIMIT_CORE 0 for both the soft and the hard limit, so it cannot raise it again;
+/// systemd-coredump honors the limit and stores no core. Only these two components get it.
+/// setrlimit is a single syscall with no allocation or locking, so it is safe in pre_exec.
+fn deny_core_dumps(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        command.pre_exec(|| {
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::setrlimit(libc::RLIMIT_CORE, &none) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 /// A per-spawn, unguessable namespace for the-prompt's modal layer surface. The security
 /// of the modal role rests on this being secret: 128 bits from `/dev/urandom`, hex-encoded
 /// onto a `theshell-prompt-` prefix (kept for log/debug legibility). A local attacker who
@@ -4147,6 +4173,16 @@ fn modal_namespace_token() -> String {
 mod tests {
     use super::modal_namespace_token;
     use super::RespawnGuard;
+
+    #[test]
+    fn deny_core_dumps_zeroes_both_core_limits_in_the_child() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "ulimit -S -c; ulimit -H -c"]);
+        super::deny_core_dumps(&mut command);
+        let out = command.output().expect("spawn /bin/sh");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "0\n0\n");
+    }
 
     #[test]
     fn modal_namespace_token_is_unique_and_well_formed() {
