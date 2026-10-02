@@ -246,16 +246,17 @@ pub fn pid_allowed(pid: u32) -> bool {
 ///
 /// `THESHELL_SCREENCAST_PORTAL` adds a path, for a portal installed somewhere else or a
 /// development build. It is read from the COMPOSITOR's environment, never the
-/// client's, which the client controls. The path must be on a local filesystem: when
-/// it is set, the compositor thread resolves and stats it for every client that
-/// connects from its own mount namespace, so a stalled FUSE or NFS mount there would
-/// stall every connect.
+/// client's, which the client controls. It must name the portal binary itself: the
+/// kernel reports a process's exe by the real file, and only a peer whose exe has the
+/// same file name as this path (or a stock portal name) is examined further, so a
+/// symlink under a different name is never matched. That keeps every other client
+/// from causing any filesystem access. It must also be on a local filesystem, because
+/// the compositor thread resolves and stats it when a matching peer connects.
 ///
 /// The list is built per check, not cached: a package update that installs the portal
-/// (or replaces its inode) after the compositor started must not lock it out, and a
-/// retargeted override symlink takes effect on the next connect. Only trusted host
-/// paths are resolved here, and only for a peer that already passed the namespace
-/// check and, when no override is set, the link-name check.
+/// (or replaces its inode) after the compositor started must not lock it out. Only
+/// trusted host paths are resolved here, and only for a peer that already passed the
+/// namespace and link-name checks.
 fn screencast_portals() -> Vec<PathBuf> {
     let mut v = Vec::new();
     // The xdg-desktop-portal convention: /usr/lib/xdg-desktop-portal-<backend>.
@@ -275,17 +276,19 @@ fn screencast_portals() -> Vec<PathBuf> {
     v
 }
 
-/// Is `THESHELL_SCREENCAST_PORTAL` set? Reads the environment only.
-fn portal_override_set() -> bool {
-    std::env::var_os("THESHELL_SCREENCAST_PORTAL").is_some()
+/// The file name of `THESHELL_SCREENCAST_PORTAL` as written, if set. A string
+/// operation on the environment only: nothing on disk is touched, and nothing is
+/// cached.
+fn portal_override_name() -> Option<std::ffi::OsString> {
+    std::env::var_os("THESHELL_SCREENCAST_PORTAL")
+        .and_then(|p| Path::new(&p).file_name().map(|n| n.to_os_string()))
 }
 
 /// Could an executable with this file name be the screencast portal? A string test
-/// only, so it can turn away every ordinary client before anything is resolved. With
-/// an override configured the name says nothing (a symlink can name any file, and be
-/// retargeted at any time), so every name passes and the path and inode checks decide.
-fn name_may_be_portal(name: &OsStr, override_set: bool) -> bool {
-    override_set || name.as_bytes().starts_with(b"xdg-desktop-portal")
+/// only, so it turns away every ordinary client before anything is resolved: the name
+/// must be a stock portal name or the file name of the override as written.
+fn name_may_be_portal(name: &OsStr, override_name: Option<&OsStr>) -> bool {
+    name.as_bytes().starts_with(b"xdg-desktop-portal") || override_name.is_some_and(|o| o == name)
 }
 
 /// `(st_dev, st_ino)` of `path`, read with `AT_STATX_DONT_SYNC`.
@@ -334,7 +337,7 @@ struct PeerExe {
 fn portal_identity_matches(
     peer: &PeerExe,
     own_mount_ns: &Path,
-    override_set: bool,
+    override_name: Option<&OsStr>,
     portals: impl FnOnce() -> Vec<PathBuf>,
     exe_ids: impl FnOnce() -> Option<(u64, u64)>,
     ids: impl Fn(&Path) -> Option<(u64, u64)>,
@@ -346,12 +349,12 @@ fn portal_identity_matches(
     if peer.mount_ns != own_mount_ns {
         return false;
     }
-    // A cheap name test first, so without an override an ordinary client never makes
-    // the compositor resolve the portal paths at all.
+    // A cheap name test first, so an ordinary client never makes the compositor
+    // resolve the portal paths at all.
     if !peer
         .exe_link
         .file_name()
-        .is_some_and(|n| name_may_be_portal(n, override_set))
+        .is_some_and(|n| name_may_be_portal(n, override_name))
     {
         return false;
     }
@@ -392,7 +395,7 @@ fn pid_is_screencast_portal(pid: u32) -> bool {
     portal_identity_matches(
         &peer,
         &own_ns,
-        portal_override_set(),
+        portal_override_name().as_deref(),
         screencast_portals,
         || file_ids_no_sync(&exe),
         file_ids_no_sync,
@@ -630,7 +633,7 @@ mod tests {
 
         // The real portal: same namespace, same path, same inode.
         let real = peer("mnt:[4026531841]", "/usr/lib/xdg-desktop-portal-wlr");
-        assert!(portal_identity_matches(&real, &ns, false, portals, || Some((8, 42)), ids));
+        assert!(portal_identity_matches(&real, &ns, None, portals, || Some((8, 42)), ids));
 
         // SPOOF: a sandbox puts its own binary at the same path inside its own
         // namespace. Denied before any file is examined.
@@ -638,7 +641,7 @@ mod tests {
         assert!(!portal_identity_matches(
             &sandboxed,
             &ns,
-            true,
+            Some(OsStr::new("xdg-desktop-portal-wlr")),
             portals,
             || panic!("a foreign namespace must not reach a stat"),
             |_| panic!("a foreign namespace must not reach a stat"),
@@ -649,7 +652,7 @@ mod tests {
         assert!(!portal_identity_matches(
             &other,
             &ns,
-            false,
+            None,
             portals,
             || panic!("a name mismatch must not reach a stat"),
             |_| panic!("a name mismatch must not reach a stat"),
@@ -659,25 +662,24 @@ mod tests {
         assert!(!portal_identity_matches(
             &other,
             &ns,
-            false,
+            None,
             || panic!("a non-portal name must not resolve the portal list"),
             || Some((8, 42)),
             ids,
         ));
 
         // Same name, different inode (the file at that path was swapped): denied.
-        assert!(!portal_identity_matches(&real, &ns, false, portals, || Some((8, 43)), ids));
+        assert!(!portal_identity_matches(&real, &ns, None, portals, || Some((8, 43)), ids));
         // An unreadable exe or portal denies.
-        assert!(!portal_identity_matches(&real, &ns, false, portals, || None, ids));
-        assert!(!portal_identity_matches(&real, &ns, false, portals, || Some((8, 42)), |_| None));
+        assert!(!portal_identity_matches(&real, &ns, None, portals, || None, ids));
+        assert!(!portal_identity_matches(&real, &ns, None, portals, || Some((8, 42)), |_| None));
         // No portal installed denies.
-        assert!(!portal_identity_matches(&real, &ns, false, Vec::new, || Some((8, 42)), ids));
+        assert!(!portal_identity_matches(&real, &ns, None, Vec::new, || Some((8, 42)), ids));
     }
 
     #[test]
-    fn a_portal_override_under_any_name_reaches_the_checks() {
+    fn a_portal_override_is_matched_by_its_own_file_name() {
         let ns = PathBuf::from("mnt:[4026531841]");
-        // The kernel's exe link names the symlink's current target, whatever it is.
         let custom = PathBuf::from("/opt/dev/bin/my-screencast-backend");
         let peer = PeerExe {
             mount_ns: ns.clone(),
@@ -685,22 +687,40 @@ mod tests {
         };
         let portals = || vec![custom.clone()];
         let ids = |_: &Path| Some((8, 42));
+        let name = Some(OsStr::new("my-screencast-backend"));
         // Without an override the cheap name test turns it away.
-        assert!(!portal_identity_matches(&peer, &ns, false, portals, || Some((8, 42)), ids));
-        // With one, the path and inode checks decide, and they match.
-        assert!(portal_identity_matches(&peer, &ns, true, portals, || Some((8, 42)), ids));
-        // The inode check still applies to an override.
-        assert!(!portal_identity_matches(&peer, &ns, true, portals, || Some((8, 43)), ids));
-        // A different binary is still refused by path.
+        assert!(!portal_identity_matches(&peer, &ns, None, portals, || Some((8, 42)), ids));
+        // With an override of that file name, the path and inode checks decide.
+        assert!(portal_identity_matches(&peer, &ns, name, portals, || Some((8, 42)), ids));
+        assert!(!portal_identity_matches(&peer, &ns, name, portals, || Some((8, 43)), ids));
+        // A symlink override under another name never matches the real binary, and
+        // an unrelated client never makes the compositor resolve the override.
+        let link_name = Some(OsStr::new("portal-link"));
+        assert!(!portal_identity_matches(
+            &peer,
+            &ns,
+            link_name,
+            || panic!("a name mismatch must not resolve the portal list"),
+            || Some((8, 42)),
+            ids,
+        ));
         let other = PeerExe {
             mount_ns: ns.clone(),
             exe_link: PathBuf::from("/home/u/evil"),
         };
-        assert!(!portal_identity_matches(&other, &ns, true, portals, || Some((8, 42)), ids));
+        assert!(!portal_identity_matches(
+            &other,
+            &ns,
+            name,
+            || panic!("an unrelated client must not resolve the portal list"),
+            || Some((8, 42)),
+            ids,
+        ));
         // The name test itself.
-        assert!(name_may_be_portal(OsStr::new("xdg-desktop-portal-wlr"), false));
-        assert!(!name_may_be_portal(OsStr::new("evil"), false));
-        assert!(name_may_be_portal(OsStr::new("evil"), true));
+        assert!(name_may_be_portal(OsStr::new("xdg-desktop-portal-wlr"), None));
+        assert!(!name_may_be_portal(OsStr::new("evil"), None));
+        assert!(!name_may_be_portal(OsStr::new("evil"), name));
+        assert!(name_may_be_portal(OsStr::new("my-screencast-backend"), name));
     }
 
     #[test]
