@@ -325,8 +325,8 @@ pub struct OverviewChrome {
     /// Rounded selection card raster, keyed by (w, h, dark).
     sel_round: Option<((i32, i32, bool), MemoryRenderBuffer)>,
     /// The rounded square an app tile shows while its icon is still loading,
-    /// keyed by theme.
-    icon_placeholder: Option<(bool, MemoryRenderBuffer)>,
+    /// keyed by (theme, buffer scale) so it is as sharp as the icon after it.
+    icon_placeholder: Option<((bool, i32), MemoryRenderBuffer)>,
     /// Full-screen dim while a query is live (GNOME darkens behind results).
     search_dim: SolidColorBuffer,
     /// Inverse-rounded corner patches (TL, TR, BL, BR) in the backdrop color,
@@ -2234,6 +2234,7 @@ where
                     APP_ICON as u16,
                     oscale,
                 );
+                let icon_scale = icon_key.scale as i32;
                 let icon_loc = Point::<i32, Logical>::from((
                     rect.loc.x + (APP_TILE_W - APP_ICON) / 2,
                     rect.loc.y + APP_TILE_PAD,
@@ -2272,19 +2273,21 @@ where
                     }
                 }
                 if placeholder {
-                    let stale = !matches!(&state.overview.chrome.icon_placeholder, Some((d, _)) if *d == dark);
+                    let key = (dark, icon_scale);
+                    let stale = !matches!(&state.overview.chrome.icon_placeholder, Some((k, _)) if *k == key);
                     if stale {
                         let col = if dark { [1.0, 1.0, 1.0, 0.10] } else { [0.0, 0.0, 0.0, 0.08] };
-                        let rgba = rounded_rect_rgba(APP_ICON, APP_ICON, 10.0, col);
+                        let px = APP_ICON * icon_scale;
+                        let rgba = rounded_rect_rgba(px, px, 10.0 * icon_scale as f32, col);
                         let buf = MemoryRenderBuffer::from_slice(
                             &rgba,
                             Fourcc::Abgr8888,
-                            (APP_ICON, APP_ICON),
-                            1,
+                            (px, px),
+                            icon_scale,
                             Transform::Normal,
                             None,
                         );
-                        state.overview.chrome.icon_placeholder = Some((dark, buf));
+                        state.overview.chrome.icon_placeholder = Some((key, buf));
                     }
                     if let Some((_, buf)) = &state.overview.chrome.icon_placeholder {
                         if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
@@ -2501,7 +2504,12 @@ where
             Kind::Unspecified,
         )));
     }
-    ids.end_frame();
+    // Prune only after a pass that drew the strip: while the app grid owns it
+    // the loop draws nothing, and pruning then would re-id every thumb (one
+    // full-strip damage frame) when the strip comes back.
+    if !state.overview.app_grid && !state.overview.exit_from_grid {
+        ids.end_frame();
+    }
     state.overview.thumb_ids.insert(own_name.clone(), ids);
 
     // 2b. NEIGHBOR PEEKS (GNOME's carousel edges): the previous/next workspace

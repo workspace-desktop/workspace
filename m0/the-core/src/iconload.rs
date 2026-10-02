@@ -29,6 +29,9 @@ const FALLBACK_ICON: &str = "application-x-executable";
 /// those frames.
 const QUEUE_DEPTH: usize = 16;
 
+/// Longest icon name kept: NAME_MAX for a file name.
+const MAX_NAME_LEN: usize = 255;
+
 /// Largest buffer scale an icon is rendered for. A 48 px icon at scale 3 is
 /// 144 px square, 81 KiB.
 const MAX_SCALE: u8 = 3;
@@ -46,6 +49,11 @@ impl IconKey {
     /// The key for drawing `name` at `size` logical px on an output of
     /// fractional scale `output_scale`.
     pub fn new(name: &str, size: u16, output_scale: f64) -> Self {
+        // A name longer than a file name can be never resolves. Such names come
+        // from user-writable .desktop files; folding them into one empty key
+        // (drawn as the fallback icon) keeps a huge one out of the cache, the
+        // pending set and the worker queue.
+        let name = if name.len() > MAX_NAME_LEN { "" } else { name };
         let scale = if output_scale.is_finite() {
             output_scale.ceil().clamp(1.0, MAX_SCALE as f64) as u8
         } else {
@@ -297,6 +305,8 @@ mod tests {
         assert_eq!(IconKey::new("a", 48, 0.0).scale, 1);
         assert_eq!(IconKey::new("a", 48, 2.0).px(), 96);
         assert_ne!(IconKey::new("a", 48, 1.0), IconKey::new("a", 48, 2.0), "scale is part of the key");
+        assert_eq!(IconKey::new(&"x".repeat(100_000), 48, 1.0).name, "", "over-long names fold");
+        assert_eq!(IconKey::new(&"x".repeat(255), 48, 1.0).name.len(), 255);
     }
 
     #[test]

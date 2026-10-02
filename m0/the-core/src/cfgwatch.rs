@@ -3,7 +3,7 @@
 //!
 //! An inotify watch on the file's directory (editors and GLib replace the file by
 //! renaming a temporary over it, which a watch on the file itself would lose)
-//! wakes the event loop only for events on the config file. A burst of events
+//! reloads only for events on the config file itself. A burst of events
 //! is folded into one reload [`DEBOUNCE`] after the first. Each reload bumps
 //! [`generation`]; the Core's config caches compare against it, so an idle
 //! session reads the file once and then never again until it changes.
@@ -59,11 +59,14 @@ pub fn cache_fresh(read_gen: u64, read_at: Instant) -> bool {
     }
 }
 
-const WATCH_MASK: u32 = libc::IN_CLOSE_WRITE
-    | libc::IN_MOVED_TO
-    | libc::IN_MOVED_FROM
-    | libc::IN_CREATE
-    | libc::IN_DELETE
+/// Events that put new content at the config's name. Deleting or moving the
+/// file away is not watched: a save that moves the old file aside before
+/// writing the new one would otherwise reload defaults in between and jump
+/// every window to the default gap. A deleted config is noticed at the next
+/// write instead.
+const CONTENT_EVENTS: u32 = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE;
+
+const WATCH_MASK: u32 = CONTENT_EVENTS
     | libc::IN_DELETE_SELF
     | libc::IN_MOVE_SELF
     | libc::IN_ONLYDIR;
@@ -106,7 +109,7 @@ pub fn classify(buf: &[u8], file_name: &[u8]) -> Outcome {
             out.changed = true;
             out.lost = true;
         }
-        if !name.is_empty() && name == file_name {
+        if mask & CONTENT_EVENTS != 0 && !name.is_empty() && name == file_name {
             out.changed = true;
         }
         off += EVENT_HEADER + len;
@@ -324,6 +327,10 @@ mod tests {
     fn only_the_config_file_counts() {
         let mut buf = event(libc::IN_CLOSE_WRITE, "other.json");
         buf.extend(event(libc::IN_CREATE, "config.json.XYZ123"));
+        assert_eq!(classify(&buf, b"config.json"), Outcome::default());
+        // Moving the old file aside is not a change yet; the new file arriving is.
+        buf.extend(event(libc::IN_MOVED_FROM, "config.json"));
+        buf.extend(event(libc::IN_DELETE, "config.json"));
         assert_eq!(classify(&buf, b"config.json"), Outcome::default());
         buf.extend(event(libc::IN_MOVED_TO, "config.json"));
         assert_eq!(classify(&buf, b"config.json"), Outcome { changed: true, lost: false });
