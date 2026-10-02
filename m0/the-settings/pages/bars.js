@@ -42,6 +42,16 @@ const MODE_LABELS = ['Bar (full edge)', 'Dock (content-sized)', 'Floating bar', 
 const REVEALS = ['always', 'autohide', 'dodge', 'overview'];
 const REVEAL_LABELS = ['Always visible', 'Autohide (planned)', 'Dodge windows (planned)', 'Only in overview'];
 
+// The entry "Add Bar" appends. autoMount:false makes it an opt-in bar, as every
+// preset's bars are: without it the new bar mounted every installed extension, so
+// widgets already on the top bar showed up a second time. It starts empty and the
+// user places widgets with the bar's right-click editor.
+export function newBar(all) {
+    let n = all.length + 1;
+    while (all.some((b) => b && b.id === `bar-${n}`)) n += 1;
+    return { id: `bar-${n}`, name: `Bar ${n}`, enabled: true, mode: 'bar', edge: 'bottom', autoMount: false, items: [] };
+}
+
 function build(ctx) {
     const { widget, box } = page('Bars & Docks',
         'Bars and docks are one primitive with modes. Changes apply live; right-click any bar to arrange its widgets in place.');
@@ -155,10 +165,7 @@ function build(ctx) {
             ctx.oops('config.json is not valid JSON. Fix it first.');
             return;
         }
-        let n = all.length + 1;
-        while (all.some((b) => b.id === `bar-${n}`)) n += 1;
-        const fresh = { id: `bar-${n}`, name: `Bar ${n}`, enabled: true, mode: 'bar', edge: 'bottom', items: [] };
-        if (writeConfigPatch({ bars: [...all, fresh] })) rebuild();
+        if (writeConfigPatch({ bars: [...all, newBar(all)] })) rebuild();
         else ctx.oops('Saving failed. Either the file changed under you (reopen this page and retry) or the write itself failed; check permissions and disk space.');
     });
     box.append(add);
