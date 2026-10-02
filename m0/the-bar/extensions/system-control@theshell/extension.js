@@ -104,6 +104,25 @@ function hasExe(ctx, life, exe, cb) {
     spawn(ctx, life, ['sh', '-c', 'command -v "$1" >/dev/null 2>&1', 'sh', exe], (ok) => cb(ok));
 }
 
+// Every mode string Workspaces1.SetLayout accepts that tiles something, as the
+// core's LayoutKind::from_mode spells them (m0/the-core/src/layout/mod.rs). The
+// Tiling pill sends `layout.tilingMode` from config.json, and a hand-edited value
+// outside this list would only get an InvalidArgs error back, so it falls back to
+// 'mixed' instead.
+export const TILING_MODES = [
+    'tiled', 'bsp', 'mixed', 'mixed-bsp', 'mixed-rows', 'mixed-row', 'rows', 'row',
+    'monocle', 'stack', 'spiral', 'dwindle', 'smeary', 'smeary-horizontal',
+    'smeary-vertical', 'rio',
+];
+
+// The mode the Tiling pill turns on: config's `layout.tilingMode` when the core
+// accepts it, else 'mixed' (the Settings default).
+export function tilingModeFrom(configured) {
+    if (typeof configured !== 'string') return 'mixed';
+    const m = configured.toLowerCase();
+    return TILING_MODES.includes(m) ? m : 'mixed';
+}
+
 // A trailing debounce backed by a RAW GLib timer: kept OUT of the host's tracked-timeout
 // Set (which isn't pruned on one-shot completion, so routing self-removing timers through
 // ctx.timeoutAdd would leave stale ids + GLib-CRITICAL noise at dispose). Frees a pending
@@ -970,7 +989,9 @@ function buildToggleGrid(ctx, life) {
         // once; sync() re-marks the current mode.
         const tilingDetail = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
         const modeRows = new Map(); // mode -> { btn, check }
-        for (const [label, m] of [['Tiling', 'tiling'], ['Mixed', 'mixed'], ['Floating', 'floating']]) {
+        // Mode strings as the core spells them (LayoutKind::from_mode); it rejects
+        // anything else, so 'tiling' here made the Tiling row do nothing.
+        for (const [label, m] of [['Tiling', 'tiled'], ['Mixed', 'mixed'], ['Floating', 'floating']]) {
             const rowBtn = new Gtk.Button();
             rowBtn.add_css_class('flat');
             rowBtn.add_css_class('qs-sub-row');
@@ -996,8 +1017,7 @@ function buildToggleGrid(ctx, life) {
                 const path = GLib.getenv('THESHELL_CONFIG')
                     || GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
                 const [ok, bytes] = GLib.file_get_contents(path);
-                const m = ok ? JSON.parse(new TextDecoder().decode(bytes))?.layout?.tilingMode : null;
-                return typeof m === 'string' && m !== 'floating' ? m : 'mixed';
+                return tilingModeFrom(ok ? JSON.parse(new TextDecoder().decode(bytes))?.layout?.tilingMode : null);
             } catch (e) { return 'mixed'; }
         };
         WsProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Workspaces', (p, err) => {
