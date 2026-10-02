@@ -26,7 +26,6 @@
 
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
-import GdkPixbuf from 'gi://GdkPixbuf';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import { installUserTheme } from '../the-theme/theme.js';
@@ -36,6 +35,7 @@ import GObject from 'gi://GObject';
 import system from 'system';
 
 import { discoverApps } from '../the-launcher/apps.js';
+import { createWallThumbs } from './wallthumbs.js';
 
 const LayerShell = await import('gi://Gtk4LayerShell')
     .then((m) => m.default)
@@ -193,156 +193,8 @@ let winProxy = null; // module-level: a block-local proxy would be GC'd with its
 // next open).
 let wpConfigCached = null; // parsed `wallpaper` config for this open
 
-// Strip-card wallpaper thumbnails, kept ACROSS opens: key `${height}|${path}` ->
-// { tex, stamp }. The cards are ~96px tall, so each entry is a few hundred KB at
-// most. An entry is re-checked against the file's mtime and size once per open
-// and re-decoded only when the file changed; a config change resolves to other
-// paths, so it simply misses. Least recently used entries go past the cap.
-const WALL_CACHE_MAX = 12;
-// The-wallpaper's cap (imageSizeSane): PNG and most other loaders decode the
-// full image before scaling, so a huge file would cost its full size in memory.
-const MAX_WALL_PIXELS = 100_000_000;
-const wallCache = new Map();
-let wallChecked = new Set(); // keys whose stat (and maybe decode) started this open
-let wallSettled = new Set(); // keys whose check finished this open: cards are current
-let wallOpen = 0; // counts opens; a stat answering for an earlier open is ignored
-// key -> { token, stamp } of the newest decode started. A decode whose token is
-// no longer the newest (the file changed again and a fresh decode replaced it)
-// drops its result.
-const wallLoading = new Map();
-let wallDecodeSeq = 0;
-let wallWaiters = new Map(); // key -> [callback] from the current strip build
-
-function wallStamp(info) {
-    const secs = info.get_attribute_uint64('time::modified');
-    const usec = info.get_attribute_uint32('time::modified-usec');
-    return `${secs}.${usec}:${info.get_size()}`;
-}
-
-function wallCacheStore(key, tex, stamp) {
-    wallCache.delete(key);
-    wallCache.set(key, { tex, stamp });
-    while (wallCache.size > WALL_CACHE_MAX) wallCache.delete(wallCache.keys().next().value);
-}
-
-function wallDeliver(key, tex) {
-    const cbs = wallWaiters.get(key) || [];
-    wallWaiters.delete(key);
-    for (const cb of cbs) {
-        try {
-            cb(tex);
-        } catch (e) {
-            logError(e, 'the-grid: wallpaper card update failed');
-        }
-    }
-}
-
-// Decode `path` off the main loop: stat, read the header for the pixel cap,
-// then stream-decode at the card height. Each step is async, so a slow disk or
-// a large image never holds the grid's first frame.
-function wallDecode(key, path, targetH, stamp) {
-    const token = ++wallDecodeSeq;
-    wallLoading.set(key, { token, stamp });
-    const finish = (tex) => {
-        if (wallLoading.get(key)?.token !== token) return; // replaced by a newer decode
-        wallLoading.delete(key);
-        // A failed decode keeps no stamp, so the next open tries again instead
-        // of trusting a miss that may have been a passing read error.
-        wallCacheStore(key, tex, tex ? stamp : null);
-        wallSettled.add(key);
-        wallDeliver(key, tex);
-    };
-    GdkPixbuf.Pixbuf.get_file_info_async(path, null, (_src, infoRes) => {
-        let w = 0, h = 0;
-        try {
-            const [fmt, iw, ih] = GdkPixbuf.Pixbuf.get_file_info_finish(infoRes);
-            if (fmt) [w, h] = [iw, ih];
-        } catch (e) {
-            // Unknown header: let the loader decide, as the-wallpaper does.
-        }
-        if (w * h > MAX_WALL_PIXELS) {
-            log(`the-grid: ${path} is ${w}x${h}; refusing to decode more than ${MAX_WALL_PIXELS / 1e6} Mpx`);
-            finish(null);
-            return;
-        }
-        Gio.File.new_for_path(path).read_async(GLib.PRIORITY_DEFAULT, null, (file, readRes) => {
-            let stream;
-            try {
-                stream = file.read_finish(readRes);
-            } catch (e) {
-                finish(null);
-                return;
-            }
-            // Width bound: an extreme panorama scaled to the card height would
-            // otherwise come out tens of thousands of pixels wide.
-            GdkPixbuf.Pixbuf.new_from_stream_at_scale_async(stream, targetH * 6, targetH, true, null,
-                (_s, pixRes) => {
-                    let tex = null;
-                    try {
-                        tex = Gdk.Texture.new_for_pixbuf(GdkPixbuf.Pixbuf.new_from_stream_finish(pixRes));
-                    } catch (e) {
-                        tex = null; // unreadable/corrupt image -> flat card
-                    }
-                    try {
-                        stream.close(null);
-                    } catch (e) {
-                        // already closed or never fully opened; nothing to free
-                    }
-                    finish(tex);
-                });
-        });
-    });
-}
-
-// Hand `cb` the card texture for `path` at height `targetH`: at once from the
-// cache when there is one, and (again) when a decode finishes. A card built while
-// its texture loads shows the flat CSS fill until then.
-function requestWallTexture(path, targetH, cb) {
-    if (!path) return;
-    const key = `${targetH}|${path}`;
-    const hit = wallCache.get(key);
-    if (hit) {
-        wallCacheStore(key, hit.tex, hit.stamp); // most recently used
-        if (hit.tex) cb(hit.tex);
-    }
-    if (wallSettled.has(key)) return;
-    // Every card asking before the check settles waits for its outcome: a file
-    // changed since the cached decode replaces the stale texture on all of them.
-    if (!wallWaiters.has(key)) wallWaiters.set(key, []);
-    wallWaiters.get(key).push(cb);
-    if (wallChecked.has(key)) return; // stat or decode already in flight
-    wallChecked.add(key);
-    const open = wallOpen;
-    Gio.File.new_for_path(path).query_info_async(
-        'time::modified,time::modified-usec,standard::size', Gio.FileQueryInfoFlags.NONE,
-        GLib.PRIORITY_DEFAULT, null, (file, res) => {
-            if (open !== wallOpen) return; // this open's own stat decides
-            let stamp = null;
-            try {
-                stamp = wallStamp(file.query_info_finish(res));
-            } catch (e) {
-                stamp = null; // missing file
-            }
-            const cur = wallCache.get(key);
-            if (stamp === null) {
-                wallLoading.delete(key); // a decode still in flight is of a file now gone
-                wallCacheStore(key, null, null);
-                wallSettled.add(key);
-                wallDeliver(key, null);
-            } else if (cur && cur.stamp === stamp) {
-                wallLoading.delete(key); // anything in flight is of another version
-                wallSettled.add(key);
-                wallWaiters.delete(key); // unchanged: the cards already have it
-            } else if (wallLoading.get(key)?.stamp !== stamp) {
-                // Nothing in flight, or a decode of an older version of the
-                // file (started before a reopen that found it changed): this
-                // one replaces it, and the old result is dropped.
-                wallDecode(key, path, targetH, stamp);
-            }
-            // Else a decode of this very version is in flight; it delivers to
-            // the waiting cards and settles the key.
-        });
-}
+// Strip-card wallpaper thumbnails, kept across opens (see wallthumbs.js).
+const wallThumbs = createWallThumbs();
 
 function refreshWindows(done) {
     Gio.DBus.session.call(
@@ -427,9 +279,7 @@ function fadeTo(target, done) {
 function show(echo = true) {
     if (!win) return;
     wpConfigCached = loadWpConfig(); // one sync config read per open, not per rebuild
-    wallChecked = new Set(); // re-check the cached thumbnails' files once this open
-    wallSettled = new Set();
-    wallOpen++;
+    wallThumbs.beginOpen(); // re-check the cached thumbnails' files once this open
     refreshWindows(() => {
         if (visible) rebuildStrip(); // strip only — a full rebuild would stomp folder
         // navigation the user may already be inside (this callback is async)
@@ -992,9 +842,7 @@ app.connect('activate', () => {
     // re-render the strip without stomping page/folder navigation.
     rebuildStrip = function rebuildStripImpl() {
         for (let c = strip.get_first_child(); c; c = strip.get_first_child()) strip.remove(c);
-        // Callbacks into the cards just removed. A decode still in flight
-        // delivers to the cards built below instead.
-        wallWaiters = new Map();
+        wallThumbs.beginStrip();
         const mon = Gdk.Display.get_default()?.get_monitors()?.get_item(0);
         const mg = mon ? mon.get_geometry() : { width: 1920, height: 1080 };
         const connector = mon ? mon.get_connector() : null; // per-monitor wallpaper key
@@ -1014,7 +862,7 @@ app.connect('activate', () => {
             const pic = new Gtk.Picture({ content_fit: Gtk.ContentFit.COVER });
             pic.set_size_request(cardW, CARD_H);
             over.set_child(pic);
-            requestWallTexture(wsPath, CARD_H, (tex) => pic.set_paintable(tex));
+            wallThumbs.request(wsPath, CARD_H, (tex) => pic.set_paintable(tex));
             // Window minis: workspace-local rects scaled into the card.
             const minis = new Gtk.Fixed();
             const sx = cardW / Math.max(1, mg.width);
