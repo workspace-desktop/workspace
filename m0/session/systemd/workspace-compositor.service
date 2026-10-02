@@ -8,7 +8,7 @@ After=workspace-wayland.socket
 # does this, but a wrapper from an older install (its root-owned copy updates
 # separately) publishes DISPLAY=:12 first and leaves the reservation to the units.
 # With this ordering :12 is bound, or DISPLAY is unpublished again by the socket,
-# before the compositor and every app take their environment.
+# before the compositor, the components and the apps they launch take their environment.
 Wants=workspace-x11.socket
 After=workspace-x11.socket
 PartOf=workspace-session.target

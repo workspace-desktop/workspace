@@ -74,9 +74,16 @@ if [ -d /tmp/.X11-unix ] && [ -k /tmp/.X11-unix ] && [ "$(stat -c %u /tmp/.X11-u
     rc=0; run THESHELL_XWS_BIN="$T/old-satellite" bash "$BRIDGE" check 2>/dev/null || rc=$?
     [ "$rc" = 1 ] || fail "check accepted a satellite without -listenfd"
     grep -q 'old satellite started' "$CALLS" && fail "the probe started an old satellite"
+    # A /tmp/.X11-unix owned by another user: a stat that reports uid 1000.
+    rm "$T/bin/stat"
+    printf '#!/bin/sh\necho 1000\n' > "$T/bin/stat"; chmod +x "$T/bin/stat"
+    rc=0; run THESHELL_XWS_BIN="$T/new-satellite" bash "$BRIDGE" check 2>/dev/null || rc=$?
+    [ "$rc" = 1 ] || fail "check accepted a /tmp/.X11-unix not owned by root"
+    rm "$T/bin/stat"; ln -s "$(command -v stat)" "$T/bin/stat"
     rm -f "$T/bin/Xwayland"
 else
-    echo "skip: /tmp/.X11-unix is not a root-owned sticky directory here"
+    # Loud on purpose: without this block the check verb is barely tested.
+    echo "SKIPPED the check tests: /tmp/.X11-unix is not a root-owned sticky directory here" >&2
 fi
 : > "$CALLS"
 rc=0; run THESHELL_XWS_BIN="$T/missing" bash "$BRIDGE" check 2>/dev/null || rc=$?

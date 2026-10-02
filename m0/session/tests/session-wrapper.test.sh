@@ -11,24 +11,27 @@ set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WRAPPER="$HERE/../workspace-systemd-session.sh"
 T="$(mktemp -d)"
-trap 'rm -rf "$T"' EXIT
+trap '[ -n "${KEEP:-}" ] || rm -rf "$T"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 # A PATH with only these tools, so whether xwayland-satellite is installed is ours
 # to decide (the host may have one in /usr/bin).
 mkdir -p "$T/bin"
-for tool in bash env date stat mv mkdir chmod sed tr seq sleep id basename rm cat timeout; do
+for tool in bash env date stat mv mkdir chmod sed tr seq sleep id basename rm cat timeout grep; do
     ln -s "$(command -v "$tool")" "$T/bin/$tool"
 done
 cat > "$T/bin/systemctl" <<'FAKE'
 #!/usr/bin/env bash
 echo "systemctl $*" >> "$CALLS"
 case "$*" in
-    "--user is-active --quiet workspace-x11.socket") [ "$X11_UP" = 1 ] && exit 0; exit 3 ;;
+    "--user is-active --quiet workspace-x11.socket") [ "${X11_ACTIVE:-$X11_UP}" = 1 ] && exit 0; exit 3 ;;
     "--user start workspace-x11.socket") [ "$X11_UP" = 1 ] && exit 0; exit 1 ;;
     "--user start workspace-session.target") [ "${TARGET_FAIL:-0}" = 1 ] && exit 1; exit 0 ;;
     "--user is-active"*) exit 3 ;;
-    "--user show -p Result"*) echo success ;;
+    "--user show -p Result"*)
+        # CRASHES=n: the compositor crashes n times before a clean exit.
+        n=$(grep -c 'start --wait workspace-compositor.service' "$CALLS")
+        if [ "$n" -le "${CRASHES:-0}" ]; then echo exit-code; else echo success; fi ;;
     "--user show -p ExecMainStatus"*) echo 0 ;;
 esac
 exit 0
@@ -46,6 +49,7 @@ run_wrapper() { # $1 = whether the socket comes up, $2 = 1 if the target start f
     rm -f "$T/calls"
     local rc=0
     env -i PATH="$T/bin" HOME="$T/home" CALLS="$T/calls" X11_UP="$1" TARGET_FAIL="${2:-0}" \
+        ${X11_ACTIVE:+X11_ACTIVE="$X11_ACTIVE"} CRASHES="${CRASHES:-0}" \
         XDG_RUNTIME_DIR="$T/run" DISPLAY=:0 bash "$WRAPPER" >/dev/null 2>&1 || rc=$?
     if [ "${2:-0}" = 1 ]; then
         [ "$rc" = 1 ] || fail "a failed target start exited $rc, want 1"
@@ -118,5 +122,20 @@ rm "$T/bin/xwayland-satellite"
 run_wrapper 1
 grep -q 'start workspace-x11.socket' "$T/calls" && fail "socket started without satellite"
 grep -q 'import-environment DISPLAY$' "$T/calls" && fail "DISPLAY published without satellite"
+
+# A socket start that returns 0 but leaves the unit inactive publishes nothing.
+X11_ACTIVE=0 run_wrapper 1
+grep -q 'import-environment DISPLAY$' "$T/calls" && fail "DISPLAY published for an inactive socket"
+
+# A compositor crash relaunches without releasing :12: the socket outlives the
+# compositor, so apps that already have DISPLAY=:12 keep a display that is ours.
+CRASHES=1 run_wrapper 1
+[ "$(grep -c 'start --wait workspace-compositor.service' "$T/calls")" = 2 ] || fail "no relaunch after a crash"
+second=$(last 'start --wait workspace-compositor.service')
+tgt=$(first 'start workspace-session.target')
+sed -n "${tgt},${second}p" "$T/calls" | grep -q 'stop workspace-x11.socket\|unset-environment DISPLAY' \
+    && fail "a compositor crash released :12 or unpublished DISPLAY"
+sed -n "1,${second}p" "$T/calls" | grep -q 'reset-failed .*workspace-x11.socket' \
+    || fail "the relaunch does not reset a failed X11 socket"
 
 echo "session-wrapper: all checks passed"
