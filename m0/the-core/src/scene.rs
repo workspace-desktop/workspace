@@ -665,9 +665,12 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
     let mut out: Vec<SceneElement> = Vec::new();
 
     let map = layer_map_for_output(output);
+    // The system modal is left out: the frame builder draws it above everything
+    // (`crate::overview::modal_elements`).
     let (lower, upper): (Vec<&LayerSurface>, Vec<&LayerSurface>) = map
         .layers()
         .rev()
+        .filter(|s| !crate::overview::is_live_modal(state, s.wl_surface()))
         .partition(|s| matches!(s.layer(), Layer::Background | Layer::Bottom));
     layer_elements(renderer, &map, &upper, scale, &mut out);
 

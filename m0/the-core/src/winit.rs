@@ -295,6 +295,9 @@ pub fn init_winit(
                                     ),
                                 );
                             }
+                            // The system modal goes in front of everything.
+                            let modal = crate::overview::modal_elements(state, renderer, &output);
+                            elements.splice(0..0, modal.into_iter().map(crate::overview::OverviewElement::Layer));
                             match damage_tracker.render_output(
                                 renderer,
                                 &mut framebuffer,
@@ -314,10 +317,17 @@ pub fn init_winit(
                         // udev render path — see crate::overlay::chrome_elements and
                         // crate::scene::scene_elements).
                         let oscale = output.current_scale().fractional_scale();
-                        let mut elements: Vec<WinitSceneElements> = crate::overlay::chrome_elements(state, renderer, oscale)
-                            .into_iter()
-                            .map(WinitSceneElements::Chrome)
-                            .collect();
+                        // The system modal goes in front of everything.
+                        let mut elements: Vec<WinitSceneElements> =
+                            crate::overview::modal_elements(state, renderer, &output)
+                                .into_iter()
+                                .map(|e| WinitSceneElements::Scene(crate::scene::SceneElement::Surface(e)))
+                                .collect();
+                        elements.extend(
+                            crate::overlay::chrome_elements(state, renderer, oscale)
+                                .into_iter()
+                                .map(WinitSceneElements::Chrome),
+                        );
                         elements.extend(
                             crate::scene::scene_elements(state, renderer, &output, true)
                                 .into_iter()
