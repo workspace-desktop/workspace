@@ -34,7 +34,13 @@ See [CONFIG.md](../CONFIG.md) and `the-settings/pages/extensions.js` (`registryU
 
 Rules: `sha256` is mandatory; the client refuses to install a mismatching
 download, so a compromised mirror can't swap payloads while the index is
-intact. The client ignores unknown fields (additive evolution). It greys out
+intact. The `uuid` in the entry must equal the `uuid` in the archive's
+`metadata.json`; the client refuses the install when they differ and places
+nothing. A registry entry may not use the uuid of an extension that ships with
+the shell (the built-in root and the system roots), nor any uuid ending in
+`@theshell`, which is the project's own namespace. The client refuses those
+before it downloads anything. A user can still override a built-in by
+installing a local folder or archive. The client ignores unknown fields (additive evolution). It greys out
 entries whose `api-version` doesn't match the bar's, with a "needs a newer
 shell" note.
 
@@ -46,7 +52,10 @@ shell" note.
   development and for the end-to-end test; the URL is parsed, not
   prefix-matched, and userinfo (`http://127.0.0.1@evil/`) is refused.
 - sha256 verification of every download against the index before extraction.
-- Extraction is staged and re-keyed by the zip's OWN metadata uuid (the index
-  can't place files at arbitrary paths).
+- Extraction is staged in a temporary directory. The install goes in only when
+  the zip's own metadata uuid matches the entry's uuid, and lands in a folder
+  named by that uuid, so the index can't place files at arbitrary paths or
+  replace a different installed extension than the one it lists.
+- Entries that claim a built-in uuid or the `@theshell` namespace are refused.
 - Install remains the same trust decision as today; extensions run in the
   bar's process. The browser says so, and registry review does not sandbox downloaded code.

@@ -4,13 +4,14 @@
 // extension dir (XDG_DATA_HOME is a temp dir), a parent-directory path is
 // refused. Exit status is the verdict.
 import GLib from 'gi://GLib';
-import { listArchive, installZip, registryUrlAllowed } from '../pages/extensions.js';
+import { listArchive, installZip, registryUrlAllowed, registryMayInstall, installFromRegistry } from '../pages/extensions.js';
 
 const dir = ARGV[0];
 let fail = 0;
-const expectRejected = async (label, zip, needle) => {
+const extDir = (uuid) => GLib.build_filenamev([GLib.get_user_data_dir(), 'theshell', 'bar', 'extensions', uuid]);
+const expectRejected = async (label, zip, needle, opts = {}) => {
     try {
-        await installZip(zip);
+        await installZip(zip, opts);
         print(`FAIL ${label}: installed, expected a rejection mentioning "${needle}"`);
         fail = 1;
     } catch (e) {
@@ -46,6 +47,38 @@ const loop = new GLib.MainLoop(null, false);
         }
         await expectRejected('too many members', `${dir}/many.zip`, 'members');
 
+        // A registry install names the uuid it expects; an archive holding a
+        // different one installs nothing, under either name.
+        await expectRejected('uuid differs from the registry entry', `${dir}/clean.zip`,
+            'the download contains install-test@theshell', { expectUuid: 'weather@example' });
+        if (GLib.file_test(extDir('install-test@theshell'), GLib.FileTest.EXISTS) ||
+            GLib.file_test(extDir('weather@example'), GLib.FileTest.EXISTS)) {
+            print('FAIL uuid mismatch: something was placed'); fail = 1;
+        } else print('ok   uuid mismatch placed nothing');
+
+        const uuidCases = [
+            ['weather@example', true],
+            ['clock@theshell', false], // ships in the built-in root
+            ['not-shipped-yet@theshell', false], // the project's namespace
+            ['../escape', false],
+            [42, false],
+        ];
+        for (const [uuid, want] of uuidCases) {
+            const got = registryMayInstall(uuid);
+            if (got === want) print(`ok   registry uuid ${want ? 'allowed' : 'refused'}: ${uuid}`);
+            else { print(`FAIL registry uuid ${uuid}: got ${got}, want ${want}`); fail = 1; }
+        }
+        // Refused before any download: the url points nowhere reachable.
+        try {
+            await installFromRegistry({ uuid: 'clock@theshell', url: 'https://registry.invalid/x.zip', sha256: '00' });
+            print('FAIL built-in uuid from a registry: installed'); fail = 1;
+        } catch (e) {
+            if (`${e.message}`.includes('ships with the shell')) print(`ok   built-in uuid from a registry: ${e.message}`);
+            else { print(`FAIL built-in uuid from a registry: wrong error: ${e.message}`); fail = 1; }
+        }
+
+        // The local path is unchanged: no expected uuid, and a built-in's uuid
+        // (this archive uses the @theshell namespace) still installs.
         const manifest = await installZip(`${dir}/clean.zip`);
         const installed = GLib.build_filenamev([GLib.get_user_data_dir(), 'theshell', 'bar', 'extensions', manifest.uuid, 'extension.js']);
         if (GLib.file_test(installed, GLib.FileTest.IS_REGULAR)) print(`ok   clean archive installed as ${manifest.uuid}`);

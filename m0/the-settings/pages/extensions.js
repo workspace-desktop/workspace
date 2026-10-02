@@ -231,7 +231,32 @@ async function listArchive(zipPath) {
     throw new Error('Could not read the archive (neither bsdtar nor unzip is available).');
 }
 
-async function installZip(zipPath) {
+// The uuids that ship with the shell or the distribution: every extension in
+// the built-in root and the system roots, by manifest uuid and by folder name,
+// since the bar keys on the manifest and the folder name is the convention.
+function builtinUuids() {
+    const out = new Set();
+    for (const e of [scanRoot(BUILTIN_DIR, 'built-in'), ...SYSTEM_DIRS.map((r) => scanRoot(r, 'system'))].flat()) {
+        out.add(e.uuid);
+        out.add(GLib.path_get_basename(e.path));
+    }
+    return out;
+}
+
+// A registry download may not take a built-in's uuid. A user copy of a built-in
+// overrides it, which is fine when the user picked the file, but a registry
+// entry named "Weather" must not be able to replace system-control@theshell.
+// The @theshell suffix is the project's own namespace, so it is refused even
+// when this install does not ship that uuid yet. Pass `builtins` to check many
+// entries against one scan of the roots.
+export function registryMayInstall(uuid, builtins = builtinUuids()) {
+    return safeUuid(uuid) && !uuid.endsWith('@theshell') && !builtins.has(uuid);
+}
+
+// `expectUuid`, when set, is the uuid the caller was promised (a registry
+// entry's). The archive's own manifest must name the same uuid, or nothing is
+// installed. Local installs leave it unset: the user chose that file.
+async function installZip(zipPath, { expectUuid = null } = {}) {
     // Extract to a staging dir, find the extension root (the dir containing
     // metadata.json — either the zip root or a single top-level folder), then
     // move it into place under its uuid.
@@ -298,6 +323,9 @@ async function installZip(zipPath) {
             extRoot = found.path;
         }
         const manifest = readManifest(extRoot);
+        if (expectUuid !== null && manifest.uuid !== expectUuid) {
+            throw new Error(`The registry lists this extension as ${expectUuid}, but the download contains ${manifest.uuid}. Nothing was installed.`);
+        }
         await placeInUserDir(extRoot, manifest.uuid);
         return manifest;
     } finally {
@@ -317,8 +345,15 @@ async function placeInUserDir(srcRoot, uuid) {
         // The staged copy DROPS symlinks (copyRecursive refuses them), so a
         // source whose metadata.json was a symlink stages without a manifest —
         // re-validate the staging dir, not just the source, before swapping.
-        if (!readManifest(staging)) {
+        const staged = readManifest(staging);
+        if (!staged) {
             throw new Error('Staged copy has no valid metadata.json (symlinked or unreadable in the source?).');
+        }
+        // The copy is what lands, so its uuid is the one that must match the
+        // folder it lands in. A source folder edited between the caller's read
+        // and this copy would otherwise install uuid B under the name A.
+        if (staged.uuid !== uuid) {
+            throw new Error(`The extension changed while it was being copied: it now says ${staged.uuid}, not ${uuid}. Nothing was installed.`);
         }
         // The bar's trust gate refuses group/world-writable files; a silently
         // failed chmod would install an extension the bar then won't load.
@@ -489,6 +524,12 @@ export async function fetchIndex() {
 
 export async function installFromRegistry(entry) {
     if (!entry.url || !entry.sha256) throw new Error('Registry entry is missing url/sha256.');
+    if (!safeUuid(entry.uuid)) throw new Error('The registry entry has no valid uuid, so it was not installed.');
+    // Checked before the download as well as by the uuid match after it: an
+    // entry that claims a built-in's uuid is refused without fetching anything.
+    if (!registryMayInstall(entry.uuid)) {
+        throw new Error(`${entry.uuid} is the uuid of an extension that ships with the shell. A registry cannot replace it, so nothing was installed.`);
+    }
     // https only — except loopback, so a local dev registry works.
     if (!registryUrlAllowed(entry.url)) {
         throw new Error('Registry downloads must be https (or http to this machine).');
@@ -507,7 +548,7 @@ export async function installFromRegistry(entry) {
         if (sum !== entry.sha256.toLowerCase()) {
             throw new Error('Checksum mismatch. The download does not match the registry, so it was not installed.');
         }
-        return await installZip(tmp);
+        return await installZip(tmp, { expectUuid: entry.uuid });
     } finally {
         try { Gio.File.new_for_path(tmp).delete(null); } catch (e) { /* gone */ }
     }
@@ -741,14 +782,16 @@ function build(ctx) {
                 const installed = new Set(scanRoot(USER_DIR, 'user').map((e) => e.uuid));
                 // Say which registry an entry came from once there are several.
                 const multiRegistry = new Set(entries.map((e) => e.registry)).size > 1;
+                const builtins = builtinUuids();
                 for (const entry of entries) {
                     // A malformed (null/primitive) entry must not abort the loop
                     // and hide every valid extension after it.
                     if (!entry || typeof entry !== 'object' || typeof entry.uuid !== 'string') continue;
                     const compatible = entry['api-version'] === undefined || entry['api-version'] === 1;
+                    const allowed = registryMayInstall(entry.uuid, builtins);
                     const btn = new Gtk.Button({
                         label: installed.has(entry.uuid) ? 'Reinstall' : 'Install',
-                        sensitive: compatible,
+                        sensitive: compatible && allowed,
                     });
                     btn.connect('clicked', guarded(async () => {
                         btn.set_sensitive(false);
@@ -756,7 +799,7 @@ function build(ctx) {
                         try {
                             const m = await installFromRegistry(entry);
                             btn.set_label('Installed ✓');
-                            status.set_label(`Installed ${m.name}. Auto-mount bars pick it up now; add it to opt-in bars from their editor.`);
+                            status.set_label(`Installed ${m.name} (${m.uuid}). Auto-mount bars pick it up now; add it to opt-in bars from their editor.`);
                             rebuild();
                         } catch (e) {
                             btn.set_sensitive(true);
@@ -771,7 +814,10 @@ function build(ctx) {
                         // serving several indexes) must read as two.
                         multiRegistry && entry.registry
                             ? entry.registry.replace(/^https?:\/\//, '').replace(/\/[^/]*$/, '') : null,
-                        compatible ? null : 'needs a newer shell']
+                        compatible ? null : 'needs a newer shell',
+                        allowed ? null : safeUuid(entry.uuid)
+                            ? `uses the built-in uuid ${entry.uuid}, so it cannot be installed`
+                            : 'has an invalid uuid, so it cannot be installed']
                         .filter(Boolean).join(' · ');
                     const r = row(entry.name || entry.uuid,
                         `${entry.description || ''}${bits ? `\n${bits}` : ''}`, btn);
