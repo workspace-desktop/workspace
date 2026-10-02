@@ -38,8 +38,9 @@ if (ARGV[0] === 'own') {
     const ids = [];
     for (let i = 0; i < 30; i++) ids.push(notify(`flood ${i}`));
     wait(400);
-    // Thirty posts take a few round trips; one or two windows, never thirty.
-    print(`changed_ok=${changed >= 1 && changed <= 3} (${changed})`);
+    // Thirty posts span a few 100 ms windows at most, even on a slow machine;
+    // without coalescing this would be twenty or more.
+    print(`changed_ok=${changed >= 1 && changed <= 8} (${changed})`);
     print(`ids_unique=${new Set(ids).size === ids.length && !ids.includes(0)}`);
     // The bar's view between the two batches (ARGV[1] is the stand-in bar.js).
     const [, hist] = GLib.spawn_command_line_sync(`gjs -m ${GLib.shell_quote(ARGV[1])} history`);

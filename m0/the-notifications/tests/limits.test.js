@@ -37,7 +37,10 @@ const hostile = '<'.repeat(4 * 1024 * 1024);
 const out = stripTags(hostile);
 const ms = (GLib.get_monotonic_time() - t0) / 1000;
 check(`4 MiB of unterminated < is fast (${ms.toFixed(1)} ms)`, ms < 500);
-check('unterminated < output is capped', out.length === MAX_BODY);
+check('unterminated < output is capped', out.length <= MAX_BODY);
+check('an unclosed < before the end is kept', stripTags('<'.repeat(5000)).length === MAX_BODY);
+const longTag = `visible <a href="${'x'.repeat(20000)}">link</a>`;
+check('a tag cut by the working limit is not shown', stripTags(longTag) === 'visible ');
 // '<ab>' divides the 16 KiB working length, so no half tag is left at the cut.
 const many = '<ab>'.repeat(1024 * 1024);
 check('a body made only of tags strips to empty', stripTags(many) === '');

@@ -40,8 +40,11 @@ export function clampText(s, max) {
 // the end from every `<`, which is quadratic in the body length. A `<` with no
 // closing `>` after it is kept as text, which is what the old regex did. The
 // input is cut to MAX_BODY_WORK first, so the work per call is bounded too.
+// When that cut happened, an unclosed `<` is most likely a tag the cut went
+// through, so the text from it on is dropped instead of shown as markup.
 export function stripTags(body, max = MAX_BODY) {
     const s = clampText(body, MAX_BODY_WORK);
+    const wasCut = typeof body === 'string' && body.length > s.length;
     let out = '';
     let i = 0;
     while (i < s.length && out.length < max) {
@@ -50,7 +53,10 @@ export function stripTags(body, max = MAX_BODY) {
         out += s.slice(i, lt);
         const gt = s.indexOf('>', lt + 1);
         // No `>` anywhere after this `<`: nothing later can close a tag either.
-        if (gt < 0) { out += s.slice(lt); break; }
+        if (gt < 0) {
+            if (!wasCut) out += s.slice(lt);
+            break;
+        }
         i = gt + 1;
     }
     return clampText(out, max);
