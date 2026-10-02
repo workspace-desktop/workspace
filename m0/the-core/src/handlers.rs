@@ -187,6 +187,15 @@ impl CompositorHandler for TheCore {
                         f.0.set(false);
                     }
                 }
+            } else if self
+                .minimized
+                .iter()
+                .any(|m| m.window.toplevel().is_some_and(|t| t.wl_surface() == &root))
+            {
+                // A minimised window is listed too, and can retitle itself while
+                // hidden (a music player showing the next track).
+                toplevel_committed = true;
+                toplevel_root = Some(root.clone());
             }
         }
 

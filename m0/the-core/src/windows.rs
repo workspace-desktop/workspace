@@ -223,19 +223,61 @@ impl WindowsThrottle {
     }
 }
 
+/// Where a window in the Windows1 snapshot lives, and so where its record's
+/// location and output come from.
+#[derive(Debug, PartialEq)]
+enum Home<'a, P> {
+    /// Mapped in the Space (the active workspace): the Space has both.
+    Space,
+    /// Stashed on an inactive workspace at this location, on no screen.
+    Stash(&'a P),
+    /// Minimised: the location and screen it will be restored to.
+    Minimized(&'a P, &'a str),
+}
+
+/// Find the window `is_it` picks, looking where the snapshot does and in the same
+/// order: the Space, then every workspace's stash, then the minimised list.
+/// Generic so the search can be tested without Wayland windows.
+fn find_home<'a, W: 'a, P: 'a>(
+    is_it: impl Fn(&W) -> bool,
+    space: impl IntoIterator<Item = &'a W>,
+    stashes: impl IntoIterator<Item = &'a (W, P)>,
+    minimized: impl IntoIterator<Item = (&'a W, &'a P, &'a str)>,
+) -> Option<(&'a W, Home<'a, P>)> {
+    if let Some(w) = space.into_iter().find(|w| is_it(w)) {
+        return Some((w, Home::Space));
+    }
+    if let Some((w, loc)) = stashes.into_iter().find(|(w, _)| is_it(w)) {
+        return Some((w, Home::Stash(loc)));
+    }
+    minimized
+        .into_iter()
+        .find(|(w, _, _)| is_it(w))
+        .map(|(w, loc, out)| (w, Home::Minimized(loc, out)))
+}
+
 impl TheCore {
-    /// How this toplevel's commit changed its Windows1 record, if at all. `None`
-    /// for a surface with no window mapped in the Space: a stashed or unmapped
-    /// window is not in the snapshot, and map and unmap refresh explicitly.
+    /// How this toplevel's commit changed its Windows1 record, if at all. Covers
+    /// every window the snapshot lists: mapped, stashed on another workspace (the
+    /// taskbar shows those titles too) and minimised. `None` for a surface the
+    /// snapshot does not know; map and unmap refresh explicitly.
     pub fn toplevel_snapshot_change(
         &self,
         surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
     ) -> Option<WindowsChange> {
         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
-        let window = self
-            .space
-            .elements()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))?;
+        let (window, home) = find_home(
+            |w: &Window| w.alive() && w.toplevel().is_some_and(|t| t.wl_surface() == surface),
+            self.space.elements(),
+            self.workspaces
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != self.active_workspace)
+                .flat_map(|(_, ws)| ws.stashed.iter()),
+            self.minimized
+                .iter()
+                .map(|m| (&m.window, &m.loc, m.output.as_str())),
+        )?;
         let toplevel = window.toplevel()?;
         let fullscreen = toplevel.current_state().states.contains(State::Fullscreen);
         let maximized = toplevel.current_state().states.contains(State::Maximized);
@@ -244,14 +286,21 @@ impl TheCore {
         // is known): Windows1 reports it, so it is part of what "changed" means.
         let tiled = crate::layout::window_state(window)
             .is_some_and(|st| matches!(st.placement, crate::layout::Placement::Tiled(_)));
-        let loc = self.space.element_location(window).unwrap_or_default();
+        // The same location and output `refresh_windows_snapshot` records.
+        let (loc, output) = match home {
+            Home::Space => (
+                self.space.element_location(window).unwrap_or_default(),
+                self.output_under_window(window).unwrap_or_default(),
+            ),
+            Home::Stash(loc) => (*loc, String::new()),
+            Home::Minimized(loc, out) => (*loc, out.to_string()),
+        };
         let size = window.geometry().size;
         let focused = self
             .seat
             .get_keyboard()
             .and_then(|k| k.current_focus())
             .is_some_and(|f| &f == surface);
-        let output = self.output_under_window(window).unwrap_or_default();
         smithay::wayland::compositor::with_states(surface, |states| {
             states
                 .data_map
@@ -1099,6 +1148,39 @@ mod placeholder_tests {
         assert!(!app_id_matches("org.gnome.Nautilus.desktop", "org.gnome.Console"));
         assert!(!app_id_matches("", "org.gnome.Console"));
         assert!(!app_id_matches("org.gnome.Console", ""));
+    }
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::{find_home, Home};
+
+    #[test]
+    fn a_stashed_or_minimised_window_is_found_as_well_as_a_mapped_one() {
+        let space = [1, 2];
+        let stashes = [(3, (30, 30)), (4, (40, 40))];
+        let minimized = [(5, (50, 50), "DP-2".to_string())];
+        let find = |id: i32| {
+            find_home(
+                |w: &i32| *w == id,
+                space.iter(),
+                stashes.iter(),
+                minimized.iter().map(|(w, p, o)| (w, p, o.as_str())),
+            )
+        };
+        assert_eq!(find(2), Some((&2, Home::Space)));
+        // A window on another workspace: its stash location, no screen.
+        assert_eq!(find(4), Some((&4, Home::Stash(&(40, 40)))));
+        assert_eq!(find(5), Some((&5, Home::Minimized(&(50, 50), "DP-2"))));
+        assert_eq!(find(9), None);
+    }
+
+    #[test]
+    fn the_space_wins_over_a_stale_stash_entry() {
+        let space = [7];
+        let stashes = [(7, (1, 1))];
+        let found = find_home(|w: &i32| *w == 7, space.iter(), stashes.iter(), std::iter::empty());
+        assert_eq!(found, Some((&7, Home::Space)));
     }
 }
 

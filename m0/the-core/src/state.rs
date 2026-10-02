@@ -3948,12 +3948,33 @@ exit 0"#;
         }
     }
 
-    /// The fractional scale `window` should render at: that of the first output
-    /// it overlaps, 1.0 when it is on none.
+    /// The fractional scale `window` should render at, 1.0 when it is on no screen.
+    ///
+    /// Computed from where the Space has the window NOW, not from
+    /// `outputs_for_element`, which only catches up at the next `space.refresh()`:
+    /// right after a drag or a Rio move it still names the screen the window left.
+    /// The screen is the one under the window's centre (as for Windows1's
+    /// `output`), else the first it overlaps; mirrors are skipped, they only copy
+    /// another screen.
     fn window_scale(&self, window: &smithay::desktop::Window) -> f64 {
+        let Some(loc) = self.space.element_location(window) else {
+            return 1.0;
+        };
+        let size = window.geometry().size;
+        let rect = Rectangle::new(loc, size);
+        let centre = loc + Point::<i32, Logical>::from((size.w / 2, size.h / 2));
+        let shown = |o: &&Output| !self.displays.mirrors.contains_key(&o.name());
+        let geo = |o: &Output| self.space.output_geometry(o);
         self.space
-            .outputs_for_element(window)
-            .first()
+            .outputs()
+            .filter(shown)
+            .find(|o| geo(o).is_some_and(|g| g.contains(centre)))
+            .or_else(|| {
+                self.space
+                    .outputs()
+                    .filter(shown)
+                    .find(|o| geo(o).is_some_and(|g| g.overlaps(rect)))
+            })
             .map(|o| o.current_scale().fractional_scale())
             .unwrap_or(1.0)
     }
