@@ -318,19 +318,21 @@ impl Config {
 
         let configured = cfg.servers.len();
         let mut kept = Vec::with_capacity(configured);
+        let mut skipped = Vec::new();
         for (index, server) in std::mem::take(&mut cfg.servers).into_iter().enumerate() {
             match cfg.check_upstream_loop(&server) {
                 Ok(()) => kept.push(server),
-                Err(e) => repairs.push(format!("skipping upstream {index}: {e}")),
+                Err(e) => skipped.push(format!("skipping upstream {index}: {e}")),
             }
         }
         cfg.servers = kept;
         if configured > 0 && cfg.servers.is_empty() {
             return Err(format!(
                 "no usable upstream servers left: {}",
-                repairs.join("; ")
+                skipped.join("; ")
             ));
         }
+        repairs.extend(skipped);
 
         cfg.validate().map_err(|e| e.to_string())?;
         Ok((cfg, repairs))
@@ -581,8 +583,6 @@ mod tests {
         assert!(default_cache_size() <= MAX_CACHE_SIZE);
     }
 
-    /// Plain UDP upstreams carry a TCP connection too, or a truncated answer
-    /// has nowhere to go and the lookup fails.
     /// A file written before the limits existed still starts: the cache is
     /// lowered and the looping upstreams are skipped, each with a message.
     #[test]
@@ -604,9 +604,13 @@ mod tests {
 
     #[test]
     fn running_refuses_when_no_upstream_is_left() {
-        let err = Config::parse_for_running(r#"{"servers":[{"address":"127.0.0.53"}]}"#)
-            .unwrap_err();
+        let err = Config::parse_for_running(
+            r#"{"cacheSize":99999,"servers":[{"address":"127.0.0.53"}]}"#,
+        )
+        .unwrap_err();
         assert!(err.contains("no usable upstream") && err.contains("systemd-resolved"), "{err}");
+        // The refusal names only what caused it, not the repairs on the way.
+        assert!(!err.contains("cacheSize"), "{err}");
         // Every other rule is as strict as before.
         assert!(Config::parse_for_running(r#"{"listen":["0.0.0.0:53"],"servers":[{"address":"1.1.1.1"}]}"#).is_err());
         assert!(Config::parse_for_running(r#"{"servers":[]}"#).is_err());
@@ -614,6 +618,8 @@ mod tests {
         assert!(Config::parse_for_running(MINIMAL).unwrap().1.is_empty());
     }
 
+    /// Plain UDP upstreams carry a TCP connection too, or a truncated answer
+    /// has nowhere to go and the lookup fails.
     #[test]
     fn plain_udp_upstreams_fall_back_to_tcp() {
         let c = cfg(r#"{"servers":[{"address":"192.0.2.1","port":5300}]}"#).unwrap();
