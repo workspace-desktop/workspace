@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use smithay::backend::renderer::element::surface::{
     render_elements_from_surface_tree, WaylandSurfaceRenderElement,
@@ -81,22 +81,24 @@ pub fn parse_windows_cfg(doc: &serde_json::Value) -> WindowsCfg {
     }
 }
 
-/// The `windows` settings, re-read from disk at most every two seconds, the way
-/// [`crate::state::layout_config`] keeps `layout` live without a watcher.
+/// The `windows` settings, re-read from disk only after [`crate::cfgwatch`]
+/// reports a change (or every two seconds while it polls), like
+/// [`crate::state::layout_config`].
 pub fn windows_config() -> WindowsCfg {
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<Option<(Instant, WindowsCfg)>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<Option<(Instant, u64, WindowsCfg)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, v)) = guard.as_ref() {
-        if at.elapsed() < Duration::from_secs(2) {
+    if let Some((at, gen, v)) = guard.as_ref() {
+        if crate::cfgwatch::cache_fresh(*gen, *at) {
             return *v;
         }
     }
+    let gen = crate::cfgwatch::generation();
     let cfg = crate::shellcfg::read_json()
         .map(|v| parse_windows_cfg(&v))
         .unwrap_or_default();
-    *guard = Some((Instant::now(), cfg));
+    *guard = Some((Instant::now(), gen, cfg));
     cfg
 }
 
@@ -842,6 +844,7 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn config_defaults_and_clamps() {

@@ -20,6 +20,7 @@
 pub mod appsearch;
 pub mod authz;
 pub mod bus;
+pub mod cfgwatch;
 pub mod control;
 pub mod cursor;
 pub mod displays;
