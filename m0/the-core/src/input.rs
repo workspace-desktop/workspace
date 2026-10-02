@@ -223,6 +223,17 @@ impl TheCore {
             .find(|w| w.toplevel().is_some_and(|t| *t.wl_surface() == focus))
             .cloned()
     }
+    /// Remember that the input event with `serial` just went to `focus`'s client, so a
+    /// popup grab that client asks for with this serial is accepted (see
+    /// [`crate::inputserial`]). Call it after the event was delivered, with the focus
+    /// it was delivered to; an event nobody received records nothing.
+    fn note_input_delivered(&mut self, serial: smithay::utils::Serial, focus: Option<WlSurface>) {
+        let Some(client) = focus.and_then(|s| smithay::reexports::wayland_server::Resource::client(&s)) else {
+            return;
+        };
+        self.recent_inputs
+            .record(serial.into(), client.id(), std::time::Instant::now());
+    }
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         match event {
             InputEvent::Keyboard { event, .. } => {
@@ -241,7 +252,8 @@ impl TheCore {
                     event.key_code().raw(),
                 );
 
-                self.seat.get_keyboard().unwrap().input::<(), _>(
+                let keyboard = self.seat.get_keyboard().unwrap();
+                let intercepted = keyboard.input::<(), _>(
                     self,
                     event.key_code(),
                     event.state(),
@@ -592,6 +604,9 @@ impl TheCore {
                         FilterResult::Forward
                     },
                 );
+                if intercepted.is_none() {
+                    self.note_input_delivered(serial, keyboard.current_focus());
+                }
                 // Escape asked to end a rio interaction: drop its pointer grab here,
                 // with the keyboard filter off the stack.
                 if self.rio_cancel_pending {
@@ -766,6 +781,7 @@ impl TheCore {
                         },
                     );
                     pointer.frame(self);
+                    self.note_input_delivered(serial, pointer.current_focus());
                     // If that release ended a grab left over from before the modal opened,
                     // pointer focus is still on the old surface — snap it to the modal now
                     // (deferred by apply_modal via needs_pointer_refresh) so a stationary
@@ -1269,6 +1285,7 @@ impl TheCore {
                     },
                 );
                 pointer.frame(self);
+                self.note_input_delivered(serial, pointer.current_focus());
 
                 // A grab teardown during the button dispatch (e.g. a drag drop) moved
                 // tiles under the cursor but couldn't refresh focus itself without

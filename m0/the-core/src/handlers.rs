@@ -870,6 +870,36 @@ impl XdgShellHandler for TheCore {
             return;
         }
 
+        // The serial must name input the user gave THIS client: a recent button or key
+        // event the shell delivered to it. smithay's `grab_popup` takes any serial, and
+        // with no grab on the seat the device checks further down pass too, so without
+        // this any client (one on another workspace included) could take the keyboard
+        // focus and the clipboard offer whenever it liked. Checked before anything is
+        // touched, so a refused request leaves another client's open menu alone.
+        // Refusing is the protocol's own outcome: the popup is dismissed below.
+        let Some(client) = kind.wl_surface().client() else {
+            return;
+        };
+        let serial_is_recent_input = self.recent_inputs.permits_grab(
+            serial.into(),
+            &client.id(),
+            std::time::Instant::now(),
+        );
+        let client_holds_live_grab = self.popup_grab.as_ref().is_some_and(|g| {
+            !g.has_ended()
+                && g
+                    .current_grab()
+                    .and_then(|s| s.client())
+                    .is_some_and(|c| c.id() == client.id())
+        });
+        if !crate::inputserial::popup_grab_allowed(serial_is_recent_input, client_holds_live_grab) {
+            tracing::debug!(serial = u32::from(serial), "popup grab refused: serial names no recent input to this client");
+            if let PopupKind::Xdg(popup) = &kind {
+                popup.send_popup_done();
+            }
+            return;
+        }
+
         // Retire our own stale grab BEFORE asking smithay for a new one. `grab_popup`
         // posts a FATAL protocol error when the seat's current grab is not this popup's
         // parent, and it posts it on the REQUESTING client — so a menu left behind by
@@ -890,11 +920,6 @@ impl XdgShellHandler for TheCore {
             // once the grab has ended — so a submenu, which shares its parent menu's
             // root but not its current grab, looked like an unrelated popup and got the
             // parent dismissed out from under it before the nested grab could be made.
-            // Compared against the new popup's PARENT, not the tree's root.
-            // `current_grab()` is the topmost live popup and only reports the root once
-            // the grab has ended — so a submenu, which shares its parent menu's root but
-            // not its current grab, looked like an unrelated popup and got the parent
-            // dismissed out from under it before the nested grab could be made.
             .is_some_and(|g| !g.has_ended() && g.current_grab() != parent_of_new)
         {
             self.dismiss_popup_grab();

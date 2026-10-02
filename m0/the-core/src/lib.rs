@@ -29,6 +29,7 @@ pub mod handlers;
 pub mod icons;
 pub mod input;
 pub mod inputcfg;
+pub mod inputserial;
 pub mod layout;
 pub mod overlay;
 pub mod overview;
