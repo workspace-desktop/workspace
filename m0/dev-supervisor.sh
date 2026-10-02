@@ -283,14 +283,19 @@ cleanup() {
     # daemons would otherwise outlive the session (they don't die with the
     # Wayland socket).
     for ap in $AUTOSTART_PIDS; do reap "$ap" TERM; done
-    # Apps launched from the shell: SIGTERM only, so they can save their state.
-    [ -n "$APP_PIDS_FILE" ] && dev_app_pids_stop "$APP_PIDS_FILE"
+    # Apps launched from the shell (recorded, see dev-app-pids.sh): SIGTERM now,
+    # SIGKILL below for any that ignored it through the grace period.
+    [ -n "$APP_PIDS_FILE" ] && dev_app_pids_term "$APP_PIDS_FILE" "$APP_PIDS_FILE.kill"
     sleep 2
     reap "$CORE_PID" KILL
     reap "$BAR_PID" KILL
     reap "$WALL_PID" KILL
     reap "$NOTIF_PID" KILL
     for ap in $AUTOSTART_PIDS; do reap "$ap" KILL; done
+    if [ -n "$APP_PIDS_FILE" ]; then
+        dev_app_pids_kill "$APP_PIDS_FILE.kill"
+        dev_app_pids_clear "$APP_PIDS_FILE" "$APP_PIDS_FILE.kill"
+    fi
     # Hand the console back to the greeter: with the compositor gone the session VT is
     # a dead graphics-mode screen, and GDM doesn't reliably switch away from it. The
     # greeter lives on tty1; a failure here (no chvt, no greeter) is harmless.

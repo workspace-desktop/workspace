@@ -60,11 +60,22 @@ dev_app_pids_prune_finish() {
     rm -f "$file.prune"
 }
 
+# Stopping is two calls around the supervisor's grace period:
+#   dev_app_pids_term FILE SNAPSHOT   SIGTERM, and note who to SIGKILL later
+#   dev_app_pids_kill SNAPSHOT        SIGKILL whatever of that is still there
+#   dev_app_pids_clear FILE SNAPSHOT  remove the files
+# Every signal goes to a pid whose start time was checked first. Never a
+# pattern, never an unverified pid.
+
 # SIGTERM every recorded app whose start time still matches. An app started
 # through setsid leads its own process group, so the group gets the signal and
-# a terminal's shell goes with it. Never a pattern, never an unverified pid.
-dev_app_pids_stop() {
-    local file="$1" f pid start stat pgid
+# a terminal's shell goes with it. SNAPSHOT receives "<pid> <starttime>" for
+# each verified app and each member of its group, taken before the SIGTERM:
+# a member whose leader exits on SIGTERM while it ignores the signal is no
+# longer reachable through the leader, but it is through the snapshot.
+dev_app_pids_term() {
+    local file="$1" snap="$2" f pid start stat pgid leaders=" " d
+    ( umask 077 && : >"$snap" ) 2>/dev/null || return 0
     for f in "$file.prune" "$file"; do
         [ -e "$f" ] || continue
         while read -r pid start _; do
@@ -74,11 +85,42 @@ dev_app_pids_stop() {
             set -- ${stat##*) }
             pgid="${3:-}" # field 5
             if [ "$pgid" = "$pid" ]; then
-                kill -TERM -- "-$pid" 2>/dev/null
+                leaders="$leaders$pid "
             else
+                # Not a group leader (no setsid on this system): only itself.
+                printf '%s %s\n' "$pid" "$start" >>"$snap"
                 kill -TERM "$pid" 2>/dev/null
             fi
         done <"$f"
     done
-    rm -f "$file" "$file.prune"
+    if [ "$leaders" != " " ]; then
+        # Group members, from one pass over /proc. A group id cannot be handed
+        # out again while its group still has a member, and each leader was
+        # just verified, so these groups are the recorded apps' own.
+        for d in /proc/[0-9]*; do
+            read -r stat 2>/dev/null <"$d/stat" || continue
+            # shellcheck disable=SC2086
+            set -- ${stat##*) }
+            case "$leaders" in
+                *" ${3:-x} "*) printf '%s %s\n' "${d#/proc/}" "${20:-}" >>"$snap" ;;
+            esac
+        done
+        for pid in $leaders; do kill -TERM -- "-$pid" 2>/dev/null; done
+    fi
+    return 0
+}
+
+# SIGKILL every snapshot entry that is still the same process: an app that
+# ignored SIGTERM through the grace period.
+dev_app_pids_kill() {
+    local snap="$1" pid start
+    [ -e "$snap" ] || return 0
+    while read -r pid start _; do
+        dev_app_alive "$pid" "$start" && kill -KILL "$pid" 2>/dev/null
+    done <"$snap"
+    return 0
+}
+
+dev_app_pids_clear() {
+    rm -f "$1" "$1.prune" "$2"
 }

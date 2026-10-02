@@ -87,14 +87,53 @@ want=$(printf '%s\n' "$A $sA" "$D $sD" | sort | tr '\n' ';')
 
 # Stop: A and D get SIGTERM (as group leaders), B is left alone.
 echo "$B $((sB + 1))" >>"$FILE"
-dev_app_pids_stop "$FILE"
-gone_within "$A" 3 || fail "recorded app A still running after stop"
-gone_within "$D" 3 || fail "recorded app D still running after stop"
+SNAP="$FILE.kill"
+dev_app_pids_term "$FILE" "$SNAP"
+[ "$(stat -c %a "$SNAP")" = 600 ] || fail "snapshot file mode is not 600"
+gone_within "$A" 3 || fail "recorded app A still running after SIGTERM"
+gone_within "$D" 3 || fail "recorded app D still running after SIGTERM"
 kill -0 "$B" 2>/dev/null || fail "a pid with a mismatched start time was signalled"
-[ -e "$FILE" ] && fail "stop left the record file"
+grep -q "^$B " "$SNAP" && fail "a pid with a mismatched start time is in the snapshot"
+dev_app_pids_kill "$SNAP"
+kill -0 "$B" 2>/dev/null || fail "SIGKILL reached a pid with a mismatched start time"
+dev_app_pids_clear "$FILE" "$SNAP"
+[ -e "$FILE" ] || [ -e "$SNAP" ] || [ -e "$FILE.prune" ] && fail "clear left a file behind"
+
+# Apps that ignore SIGTERM get SIGKILL after the grace period:
+#  E leads its group and ignores SIGTERM, as does its child.
+#  F's leader exits on SIGTERM, leaving a child that ignores it. The child is
+#  no longer reachable through the leader, only through the snapshot.
+dev_app_pids_init "$FILE"
+setsid bash -c 'trap "" TERM; sleep 60 & echo $! >"$1"; wait' _ "$TMP/e-child" & OURS="$OURS $!"; E=$!
+setsid bash -c '(trap "" TERM; exec sleep 60) & echo $! >"$1"; wait' _ "$TMP/f-child" & OURS="$OURS $!"; F=$!
+for _ in $(seq 1 30); do [ -s "$TMP/e-child" ] && [ -s "$TMP/f-child" ] && break; sleep 0.1; done
+EC=$(cat "$TMP/e-child"); FC=$(cat "$TMP/f-child"); OURS="$OURS $EC $FC"
+echo "$E $(dev_app_start_time "$E")" >>"$FILE"
+echo "$F $(dev_app_start_time "$F")" >>"$FILE"
+dev_app_pids_term "$FILE" "$SNAP"
+gone_within "$F" 3 || fail "F's leader ignored SIGTERM"
+sleep 0.5
+kill -0 "$E" 2>/dev/null || fail "E should still be running after SIGTERM (it ignores it)"
+kill -0 "$EC" 2>/dev/null || fail "E's child should still be running after SIGTERM"
+kill -0 "$FC" 2>/dev/null || fail "F's child should still be running after SIGTERM"
+dev_app_pids_kill "$SNAP"
+gone_within "$E" 3 || fail "E survived SIGKILL"
+gone_within "$EC" 3 || fail "E's child survived SIGKILL"
+gone_within "$FC" 3 || fail "F's child survived SIGKILL once its leader was gone"
+dev_app_pids_clear "$FILE" "$SNAP"
 
 # Stopping with no record file is a no-op.
-dev_app_pids_stop "$TMP/missing" || true
+dev_app_pids_term "$TMP/missing" "$TMP/missing.kill"
+dev_app_pids_kill "$TMP/missing.kill"
+dev_app_pids_clear "$TMP/missing" "$TMP/missing.kill"
+
+# The supervisor runs this on every way out, signals included: the trap must
+# cover the signals a closing parent session sends, and cleanup must call the
+# SIGTERM and SIGKILL steps.
+SUP="$HERE/../../dev-supervisor.sh"
+grep -q '^trap cleanup INT TERM HUP QUIT EXIT$' "$SUP" || fail "dev-supervisor.sh lost its signal trap"
+grep -q 'dev_app_pids_term "\$APP_PIDS_FILE"' "$SUP" || fail "cleanup does not SIGTERM recorded apps"
+grep -q 'dev_app_pids_kill "\$APP_PIDS_FILE.kill"' "$SUP" || fail "cleanup does not SIGKILL recorded apps"
 
 if [ "$FAILS" -gt 0 ]; then
     echo "$FAILS dev-app-pids check(s) failed" >&2
