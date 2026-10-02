@@ -1,0 +1,341 @@
+//! App icons for the overview's search results, resolved and rasterised OFF the
+//! render path.
+//!
+//! [`crate::icons::render_app_icon`] walks the icon theme (many `stat`s), reads the
+//! file and renders SVG with resvg. Doing that inside the paint pass stalled frames
+//! for every new icon a keystroke brought up. Here the paint pass only looks the icon
+//! up in an [`IconCache`]: a miss queues the name to a worker thread through
+//! [`IconWorker`] and the tile shows a placeholder. The worker sends the pixels back
+//! over a calloop channel, the compositor thread wraps them in a
+//! `MemoryRenderBuffer` (the GL texture is still imported on the render thread, at
+//! draw time) and queues a redraw.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{SyncSender, TrySendError};
+
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
+use smithay::reexports::calloop::{self, LoopHandle};
+use smithay::utils::Transform;
+
+use crate::CalloopData;
+
+/// The fallback the worker renders when a name has no icon in the session's
+/// themes, so a tile never shows an empty outline (user report).
+const FALLBACK_ICON: &str = "application-x-executable";
+
+/// Requests the worker may have queued at once. A full queue is not an error:
+/// the paint pass asks again on a later frame, and the replies in flight bring
+/// those frames.
+const QUEUE_DEPTH: usize = 16;
+
+/// Largest buffer scale an icon is rendered for. A 48 px icon at scale 3 is
+/// 144 px square, 81 KiB.
+const MAX_SCALE: u8 = 3;
+
+/// One rasterised icon: the name, its logical size and the integer buffer scale
+/// it was rendered for (the output's scale rounded up).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct IconKey {
+    pub name: String,
+    pub size: u16,
+    pub scale: u8,
+}
+
+impl IconKey {
+    /// The key for drawing `name` at `size` logical px on an output of
+    /// fractional scale `output_scale`.
+    pub fn new(name: &str, size: u16, output_scale: f64) -> Self {
+        let scale = if output_scale.is_finite() {
+            output_scale.ceil().clamp(1.0, MAX_SCALE as f64) as u8
+        } else {
+            1
+        };
+        Self { name: name.to_string(), size, scale }
+    }
+
+    /// The edge length of the rendered buffer in pixels.
+    pub fn px(&self) -> u16 {
+        self.size.saturating_mul(self.scale as u16)
+    }
+}
+
+/// What the worker sends back: the key and the premultiplied RGBA pixels, or
+/// `None` when neither the name nor the fallback resolved.
+pub struct IconReply {
+    pub key: IconKey,
+    pub pixels: Option<Vec<u8>>,
+}
+
+/// What the paint pass gets for a key.
+pub enum IconLookup<'a> {
+    /// Rasterised and ready to draw.
+    Ready(&'a MemoryRenderBuffer),
+    /// Resolved to nothing, not even the fallback: draw no icon.
+    Missing,
+    /// Not known yet: draw the placeholder.
+    Unknown,
+}
+
+/// Rasterised icons, bounded to `cap` entries. When full, the entry used least
+/// recently goes.
+pub struct IconCache {
+    entries: HashMap<IconKey, (u64, Option<MemoryRenderBuffer>)>,
+    /// Keys queued to the worker and not answered yet, so a key is asked once.
+    pending: HashSet<IconKey>,
+    /// Use counter: each lookup stamps its entry with the next value.
+    clock: u64,
+    cap: usize,
+}
+
+impl IconCache {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            pending: HashSet::new(),
+            clock: 0,
+            cap: cap.max(1),
+        }
+    }
+
+    pub fn lookup(&mut self, key: &IconKey) -> IconLookup<'_> {
+        self.clock += 1;
+        let now = self.clock;
+        match self.entries.get_mut(key) {
+            Some((used, buf)) => {
+                *used = now;
+                match buf {
+                    Some(b) => IconLookup::Ready(b),
+                    None => IconLookup::Missing,
+                }
+            }
+            None => IconLookup::Unknown,
+        }
+    }
+
+    pub fn is_pending(&self, key: &IconKey) -> bool {
+        self.pending.contains(key)
+    }
+
+    pub fn mark_pending(&mut self, key: IconKey) {
+        self.pending.insert(key);
+    }
+
+    /// Store the worker's answer for `key`, dropping the least recently used
+    /// entry when over the cap.
+    pub fn insert(&mut self, key: IconKey, buf: Option<MemoryRenderBuffer>) {
+        self.pending.remove(&key);
+        self.clock += 1;
+        self.entries.insert(key, (self.clock, buf));
+        while self.entries.len() > self.cap {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl Default for IconCache {
+    fn default() -> Self {
+        // A search shows at most five apps; 64 covers a dozen keystrokes of
+        // all-new results. At scale 2 that is at most about 2.3 MiB of pixels.
+        Self::new(64)
+    }
+}
+
+/// Wrap the worker's pixels for drawing. A buffer of the wrong length (never
+/// expected from the worker) is treated as no icon instead of being imported.
+pub fn buffer_for(key: &IconKey, pixels: Option<Vec<u8>>) -> Option<MemoryRenderBuffer> {
+    let px = key.px() as usize;
+    let pixels = pixels.filter(|p| px > 0 && p.len() == px * px * 4)?;
+    Some(MemoryRenderBuffer::from_slice(
+        &pixels,
+        Fourcc::Abgr8888,
+        (px as i32, px as i32),
+        key.scale as i32,
+        Transform::Normal,
+        None,
+    ))
+}
+
+/// Rasterise `key` the way the overview wants it: the named icon, else the
+/// fallback. A panic inside the decoders (a malformed SVG from a user-writable
+/// theme) is caught, so the worker thread survives it and the icon counts as
+/// missing.
+fn rasterise(key: &IconKey) -> Option<Vec<u8>> {
+    let size = key.px();
+    std::panic::catch_unwind(|| {
+        crate::icons::render_app_icon(&key.name, size)
+            .or_else(|| crate::icons::render_app_icon(FALLBACK_ICON, size))
+    })
+    .unwrap_or_else(|_| {
+        tracing::warn!(icon = %key.name, "icon worker: the decoder panicked; showing no icon");
+        None
+    })
+}
+
+/// The worker thread and its two channels, started on the first request.
+#[derive(Default)]
+pub struct IconWorker {
+    requests: Option<SyncSender<IconKey>>,
+    /// Set when the worker could not be started (thread or event source). Icons
+    /// then stay placeholders instead of retrying the setup every frame.
+    failed: bool,
+}
+
+/// What [`IconWorker::request`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Requested {
+    /// Queued: mark the key pending, a reply follows.
+    Queued,
+    /// The queue is full: ask again on a later frame.
+    Busy,
+    /// No worker can run: treat the icon as missing.
+    Unavailable,
+}
+
+impl IconWorker {
+    /// Queue `key` for rasterising. The first call starts the worker thread and
+    /// registers the reply channel on the event loop; replies land in
+    /// [`crate::state::TheCore::overview_icon_ready`].
+    pub fn request(&mut self, key: &IconKey, handle: &LoopHandle<'static, CalloopData>) -> Requested {
+        if self.failed {
+            return Requested::Unavailable;
+        }
+        if self.requests.is_none() {
+            match Self::start(handle) {
+                Some(tx) => self.requests = Some(tx),
+                None => {
+                    self.failed = true;
+                    return Requested::Unavailable;
+                }
+            }
+        }
+        let Some(tx) = &self.requests else {
+            return Requested::Unavailable;
+        };
+        match tx.try_send(key.clone()) {
+            Ok(()) => Requested::Queued,
+            Err(TrySendError::Full(_)) => Requested::Busy,
+            Err(TrySendError::Disconnected(_)) => {
+                tracing::warn!("icon worker: the thread is gone; overview icons stay placeholders");
+                self.requests = None;
+                self.failed = true;
+                Requested::Unavailable
+            }
+        }
+    }
+
+    fn start(handle: &LoopHandle<'static, CalloopData>) -> Option<SyncSender<IconKey>> {
+        let (reply_tx, reply_rx) = calloop::channel::channel::<IconReply>();
+        let token = handle
+            .insert_source(reply_rx, |event, _, data| {
+                if let calloop::channel::Event::Msg(reply) = event {
+                    data.state.overview_icon_ready(reply);
+                }
+            })
+            .map_err(|e| tracing::warn!(error = %e, "icon worker: reply channel failed to register"))
+            .ok()?;
+        let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<IconKey>(QUEUE_DEPTH);
+        let spawned = std::thread::Builder::new()
+            .name("icon-loader".into())
+            // The renders used to run on the main thread and its 8 MiB stack. A
+            // deeply nested SVG must not overflow a smaller one: that aborts the
+            // whole compositor, which catch_unwind cannot stop. Untouched stack
+            // pages cost address space, not memory.
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                // Blocks in recv while idle: no wakeups. Ends when the compositor
+                // drops the request sender or the reply channel.
+                while let Ok(key) = req_rx.recv() {
+                    let pixels = rasterise(&key);
+                    if reply_tx.send(IconReply { key, pixels }).is_err() {
+                        break;
+                    }
+                }
+            });
+        match spawned {
+            Ok(_) => Some(req_tx),
+            Err(e) => {
+                tracing::warn!(error = %e, "icon worker: thread failed to start");
+                handle.remove(token);
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn buf() -> MemoryRenderBuffer {
+        MemoryRenderBuffer::from_slice(&[0u8; 4], Fourcc::Abgr8888, (1, 1), 1, Transform::Normal, None)
+    }
+
+    #[test]
+    fn keys_round_the_output_scale_up_and_clamp_it() {
+        assert_eq!(IconKey::new("a", 48, 1.0).scale, 1);
+        assert_eq!(IconKey::new("a", 48, 1.25).scale, 2);
+        assert_eq!(IconKey::new("a", 48, 2.0).scale, 2);
+        assert_eq!(IconKey::new("a", 48, 9.0).scale, MAX_SCALE);
+        assert_eq!(IconKey::new("a", 48, f64::NAN).scale, 1);
+        assert_eq!(IconKey::new("a", 48, 0.0).scale, 1);
+        assert_eq!(IconKey::new("a", 48, 2.0).px(), 96);
+        assert_ne!(IconKey::new("a", 48, 1.0), IconKey::new("a", 48, 2.0), "scale is part of the key");
+    }
+
+    #[test]
+    fn unknown_then_pending_then_ready() {
+        let mut c = IconCache::new(4);
+        let k = IconKey::new("org.example.App", 48, 1.0);
+        assert!(matches!(c.lookup(&k), IconLookup::Unknown));
+        c.mark_pending(k.clone());
+        assert!(c.is_pending(&k));
+        c.insert(k.clone(), Some(buf()));
+        assert!(!c.is_pending(&k), "an answer clears the pending mark");
+        assert!(matches!(c.lookup(&k), IconLookup::Ready(_)));
+        let missing = IconKey::new("nothing", 48, 1.0);
+        c.insert(missing.clone(), None);
+        assert!(matches!(c.lookup(&missing), IconLookup::Missing), "a miss is cached, not retried");
+    }
+
+    #[test]
+    fn the_cache_is_bounded_and_keeps_what_is_in_use() {
+        let mut c = IconCache::new(3);
+        let k = |n: &str| IconKey::new(n, 48, 1.0);
+        c.insert(k("a"), Some(buf()));
+        c.insert(k("b"), Some(buf()));
+        c.insert(k("c"), Some(buf()));
+        // "a" is on screen and looked up every frame; "b" is not.
+        assert!(matches!(c.lookup(&k("a")), IconLookup::Ready(_)));
+        c.insert(k("d"), Some(buf()));
+        assert_eq!(c.len(), 3);
+        assert!(matches!(c.lookup(&k("a")), IconLookup::Ready(_)), "recently used stays");
+        assert!(matches!(c.lookup(&k("b")), IconLookup::Unknown), "least recently used went");
+    }
+
+    #[test]
+    fn wrong_sized_pixels_are_no_icon() {
+        let k = IconKey::new("a", 2, 1.0);
+        assert!(buffer_for(&k, Some(vec![0; 2 * 2 * 4])).is_some());
+        assert!(buffer_for(&k, Some(vec![0; 3])).is_none());
+        assert!(buffer_for(&k, None).is_none());
+        let zero = IconKey::new("a", 0, 1.0);
+        assert!(buffer_for(&zero, Some(Vec::new())).is_none());
+    }
+}

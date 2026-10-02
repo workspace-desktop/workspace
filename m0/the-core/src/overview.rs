@@ -324,6 +324,9 @@ pub struct OverviewChrome {
     pill_round: Option<((i32, i32, bool), MemoryRenderBuffer)>,
     /// Rounded selection card raster, keyed by (w, h, dark).
     sel_round: Option<((i32, i32, bool), MemoryRenderBuffer)>,
+    /// The rounded square an app tile shows while its icon is still loading,
+    /// keyed by theme.
+    icon_placeholder: Option<(bool, MemoryRenderBuffer)>,
     /// Full-screen dim while a query is live (GNOME darkens behind results).
     search_dim: SolidColorBuffer,
     /// Inverse-rounded corner patches (TL, TR, BL, BR) in the backdrop color,
@@ -351,6 +354,7 @@ impl Default for OverviewChrome {
             search_ring: SolidColorBuffer::new((0, 0), [0.0; 4]),
             pill_round: None,
             sel_round: None,
+            icon_placeholder: None,
             search_dim: SolidColorBuffer::new((0, 0), [0.0; 4]),
             tile_corners: None,
             peek_fills: Vec::new(),
@@ -435,9 +439,10 @@ pub struct OverviewMode {
     /// icon row under the search pill; when no window matches, they own the
     /// selection and Enter.
     pub search_apps: Vec<crate::appsearch::AppEntry>,
-    /// Icon raster cache: icon name -> 48px buffer (None = lookup failed once;
-    /// don't retry a missing icon at frame rate).
-    pub app_icon_cache: std::collections::HashMap<String, Option<MemoryRenderBuffer>>,
+    /// Icon rasters for the app results, keyed by (name, size, scale) and
+    /// bounded. Misses are rasterised by `icon_worker`, never in the paint pass.
+    pub app_icons: crate::iconload::IconCache,
+    pub icon_worker: crate::iconload::IconWorker,
     /// Label raster cache: app display name -> label buffer.
     pub app_label_cache: std::collections::HashMap<String, MemoryRenderBuffer>,
     /// Last insets computed while the overview was SHOWING. `set_overview(false)`
@@ -464,7 +469,8 @@ impl Default for OverviewMode {
             search_sel: 0,
             search_pill: None,
             search_apps: Vec::new(),
-            app_icon_cache: std::collections::HashMap::new(),
+            app_icons: crate::iconload::IconCache::default(),
+            icon_worker: crate::iconload::IconWorker::default(),
             app_label_cache: std::collections::HashMap::new(),
             scene_chrome: std::cell::Cell::new(Chrome::default()),
         }
@@ -841,12 +847,18 @@ impl TheCore {
         self.overview.search_sel = 0;
         self.overview.search_pill = None;
         self.overview.search_apps.clear();
-        // The raster caches are bounded by USE, not time: labels churn with
-        // every query (drop them each search session), icons repeat heavily
-        // but must not grow forever on a long-lived compositor.
+        // Labels churn with every query, so they go each search session. Icons
+        // repeat heavily and their cache has its own bound.
         self.overview.app_label_cache.clear();
-        if self.overview.app_icon_cache.len() > 128 {
-            self.overview.app_icon_cache.clear();
+    }
+
+    /// The icon worker answered: keep the raster and redraw if the overview is
+    /// still showing results (a reply can land after the search was cleared).
+    pub fn overview_icon_ready(&mut self, reply: crate::iconload::IconReply) {
+        let buf = crate::iconload::buffer_for(&reply.key, reply.pixels);
+        self.overview.app_icons.insert(reply.key, buf);
+        if self.overview.showing && !self.overview.search_apps.is_empty() {
+            self.queue_redraw();
         }
     }
 
@@ -2183,51 +2195,78 @@ where
             let sel = state.overview.search_sel.min(apps.len() - 1);
             let text_rgb = if dark { SEARCH_TEXT_DARK } else { SEARCH_TEXT_LIGHT };
             for (i, (app, rect)) in apps.iter().zip(rects.iter()).enumerate() {
-                // Icon: rasterized once per icon name (misses cached as None so
-                // a themeless entry doesn't retry the lookup every frame).
-                let icon_key = app.icon.clone().unwrap_or_else(|| app.name_c.clone());
-                let buf = state
-                    .overview
-                    .app_icon_cache
-                    .entry(icon_key.clone())
-                    .or_insert_with(|| {
-                        crate::icons::render_app_icon(&icon_key, APP_ICON as u16)
-                            .or_else(|| {
-                                // Theme miss (icon name absent in this session's
-                                // themes): the generic-executable glyph, so a tile
-                                // never renders as an EMPTY outline (user report).
-                                crate::icons::render_app_icon(
-                                    "application-x-executable",
-                                    APP_ICON as u16,
-                                )
-                            })
-                            .map(|px| {
-                            MemoryRenderBuffer::from_slice(
-                                &px,
-                                Fourcc::Abgr8888,
-                                (APP_ICON, APP_ICON),
-                                1,
-                                Transform::Normal,
-                                None,
-                            )
-                        })
-                    })
-                    .clone();
-                if let Some(buf) = &buf {
-                    if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
-                        renderer,
-                        Point::<i32, Logical>::from((
-                            rect.loc.x + (APP_TILE_W - APP_ICON) / 2,
-                            rect.loc.y + APP_TILE_PAD,
-                        ))
-                        .to_physical_precise_round(oscale),
-                        buf,
-                        Some(alpha),
-                        None,
-                        None,
-                        Kind::Unspecified,
-                    ) {
-                        out.push(OverviewElement::Text(e));
+                // Icon: looked up in the bounded cache. A miss goes to the icon
+                // worker (theme walk, file read and SVG render stay off this
+                // path) and the tile shows a placeholder until the reply lands.
+                let icon_key = crate::iconload::IconKey::new(
+                    app.icon.as_deref().unwrap_or(&app.name_c),
+                    APP_ICON as u16,
+                    oscale,
+                );
+                let icon_loc = Point::<i32, Logical>::from((
+                    rect.loc.x + (APP_TILE_W - APP_ICON) / 2,
+                    rect.loc.y + APP_TILE_PAD,
+                ))
+                .to_physical_precise_round(oscale);
+                let mut placeholder = false;
+                match state.overview.app_icons.lookup(&icon_key) {
+                    crate::iconload::IconLookup::Ready(buf) => {
+                        if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                            renderer,
+                            icon_loc,
+                            buf,
+                            Some(alpha),
+                            None,
+                            None,
+                            Kind::Unspecified,
+                        ) {
+                            out.push(OverviewElement::Text(e));
+                        }
+                    }
+                    crate::iconload::IconLookup::Missing => {}
+                    crate::iconload::IconLookup::Unknown => {
+                        placeholder = true;
+                        if !state.overview.app_icons.is_pending(&icon_key) {
+                            use crate::iconload::Requested;
+                            match state.overview.icon_worker.request(&icon_key, &state.loop_handle) {
+                                Requested::Queued => state.overview.app_icons.mark_pending(icon_key),
+                                // Asked again on a later frame; replies in flight bring one.
+                                Requested::Busy => {}
+                                Requested::Unavailable => {
+                                    state.overview.app_icons.insert(icon_key, None);
+                                    placeholder = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                if placeholder {
+                    let stale = !matches!(&state.overview.chrome.icon_placeholder, Some((d, _)) if *d == dark);
+                    if stale {
+                        let col = if dark { [1.0, 1.0, 1.0, 0.10] } else { [0.0, 0.0, 0.0, 0.08] };
+                        let rgba = rounded_rect_rgba(APP_ICON, APP_ICON, 10.0, col);
+                        let buf = MemoryRenderBuffer::from_slice(
+                            &rgba,
+                            Fourcc::Abgr8888,
+                            (APP_ICON, APP_ICON),
+                            1,
+                            Transform::Normal,
+                            None,
+                        );
+                        state.overview.chrome.icon_placeholder = Some((dark, buf));
+                    }
+                    if let Some((_, buf)) = &state.overview.chrome.icon_placeholder {
+                        if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                            renderer,
+                            icon_loc,
+                            buf,
+                            Some(alpha),
+                            None,
+                            None,
+                            Kind::Unspecified,
+                        ) {
+                            out.push(OverviewElement::Text(e));
+                        }
                     }
                 }
                 // Label (cached by display name).

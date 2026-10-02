@@ -26,6 +26,7 @@ pub mod displays;
 pub mod edid;
 pub mod grabs;
 pub mod handlers;
+pub mod iconload;
 pub mod icons;
 pub mod input;
 pub mod inputcfg;
