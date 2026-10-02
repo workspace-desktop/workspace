@@ -42,13 +42,16 @@ check "GetDnd stays open" "b true" \
     "$(busctl --user call org.theshell.Notifications /org/theshell/Notifications org.theshell.Notifications1 GetDnd 2>&1)"
 check "History from a bar shows the notification" "hello from the test" "$(gjs -m "$ROOT/the-bar/bar.js" history)"
 
-# Replace is tied to the sender. DND is on, so none of this opens a toast.
+# Replace is tied to the sender or its app_name. DND is on, so none of this
+# opens a toast.
 own="$(gjs -m "$HERE/app-caller.js" own)"
-check "another app's replaces_id gets a fresh id" "foreign_same_id=false" "$own"
+check "another app_name's replaces_id gets a fresh id" "foreign_same_id=false" "$own"
+check "the same app_name replaces across connections" "same_app_same_id=true" "$own"
 check "the owner replaces its own id in place" "own_replace_same_id=true" "$own"
 hist="$(gjs -m "$ROOT/the-bar/bar.js" history)"
 check "the owner's update is in history" "replaced by owner" "$hist"
 check_not "the owner's old text is gone" "owned by app-caller" "$hist"
+check_not "the same-app replace was itself replaced" "same app replace" "$hist"
 check "the foreign replace became its own notification" "foreign replace" "$hist"
 
 # One connection posting 30 at once: the first 20 are kept, the rest dropped,

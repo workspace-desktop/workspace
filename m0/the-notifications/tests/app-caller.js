@@ -1,7 +1,7 @@
 // An app stand-in for daemon.test.sh: everything here runs on ONE bus
 // connection, so the daemon sees one sender. Prints `key=value` lines.
-//   own     post, have another connection (busctl) try to replace the id, then
-//           replace it from here
+//   own     post, have other connections (busctl) replace the id under another
+//           app_name and under the same one, then replace it from here
 //   flood <bar.js>
 //           post 30 at once, counting Changed signals, and print the history;
 //           then wait for the rate limit to refill and post 20 more
@@ -24,12 +24,17 @@ function wait(ms) {
 if (ARGV[0] === 'own') {
     const id = notify('owned by app-caller');
     print(`id=${id}`);
-    // A different connection naming this id gets a fresh one.
-    const [, out] = GLib.spawn_command_line_sync(
-        'busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications '
-        + `org.freedesktop.Notifications Notify susssasa{sv}i other ${id} '' 'foreign replace' '' 0 0 0`);
-    const foreign = Number(new TextDecoder().decode(out).trim().split(/\s+/)[1]);
-    print(`foreign_same_id=${foreign === id}`);
+    // Another connection (busctl, like `notify-send -r`) naming this id: with
+    // a different app_name it gets a fresh id, with the same one it replaces.
+    const busctl = (app, summary) => {
+        const [, out] = GLib.spawn_command_line_sync(
+            'busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications '
+            + `org.freedesktop.Notifications Notify susssasa{sv}i ${app} ${id} '' `
+            + `${GLib.shell_quote(summary)} '' 0 0 0`);
+        return Number(new TextDecoder().decode(out).trim().split(/\s+/)[1]);
+    };
+    print(`foreign_same_id=${busctl('other', 'foreign replace') === id}`);
+    print(`same_app_same_id=${busctl('app-caller', 'same app replace') === id}`);
     print(`own_replace_same_id=${notify('replaced by owner', id) === id}`);
 } else if (ARGV[0] === 'flood') {
     let changed = 0;

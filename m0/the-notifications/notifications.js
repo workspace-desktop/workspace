@@ -107,9 +107,10 @@ const CHANGED_COALESCE_MS = 100;
 const ids = new IdAllocator();
 const rate = new SenderRateLimiter({ now: () => GLib.get_monotonic_time() / 1000 });
 const history = []; // newest first: {id, app, summary, body, iconName, urgency, when, actions:[{key,label}], unread}
-// id -> unique bus name of the app that posted it. Only that sender may replace
-// or close the notification. Kept apart from the entries so the history JSON
-// does not carry it; pruned to the ids still on screen or in history.
+// id -> {sender, app}: the unique bus name that last posted it and the
+// app_name it gave. Decides who may replace or close it (see mayReplace). Kept
+// apart from the entries so the history JSON does not carry the bus name;
+// pruned to the ids still on screen or in history.
 const owners = new Map();
 let dnd = false;
 
@@ -562,9 +563,23 @@ function pruneOwners() {
     }
 }
 
-// True when `id` is a notification `sender` posted and it is still in use.
-function ownedBy(id, sender) {
-    return id > 0 && typeof sender === 'string' && owners.get(id) === sender && idInUse(id);
+// True when `id` is still in use and `sender` is the connection that posted it.
+// CloseNotification uses this alone: the call carries no app_name.
+function postedBy(id, sender) {
+    return id > 0 && typeof sender === 'string' && owners.get(id)?.sender === sender && idInUse(id);
+}
+
+// Who may replace `id`: the connection that posted it, or any caller giving
+// the same non-empty app_name. The second rule is what keeps `notify-send -r`
+// and `dunstify -r` working, since each run is a new process and a new
+// connection (volume and brightness scripts rely on it; GNOME Shell, mako and
+// dunst all allow it). app_name is chosen by the client, so this only stops an
+// app from touching notifications posted under a different name. An app that
+// gives another app's name could impersonate that app anyway.
+function mayReplace(id, sender, app) {
+    if (postedBy(id, sender)) return true;
+    const owner = owners.get(id);
+    return id > 0 && !!owner && app !== '' && owner.app === app && idInUse(id);
 }
 
 // The first of `names` whose hint is a string, or ''. A hint of any other
@@ -593,7 +608,7 @@ function urgencyOf(hints) {
 function trimHistoryFor(sender) {
     let seen = 0;
     for (let i = 0; i < history.length; i++) {
-        if (owners.get(history[i].id) !== sender) continue;
+        if (owners.get(history[i].id)?.sender !== sender) continue;
         seen += 1;
         if (seen > MAX_HISTORY_PER_SENDER) {
             history.splice(i, 1);
@@ -624,12 +639,13 @@ function emitClosedTo(conn, sender, id, reason) {
 
 function notify(sender, conn, appName, replacesId, appIcon, summary, body, actions, hints, expireTimeout) {
     pruneOwners();
-    // A replaces_id the caller owns updates that notification in place (same
-    // id, no NotificationClosed). Any other replaces_id (another app's, one
-    // from before a daemon restart, one never issued) is treated like 0, which
-    // is what the spec asks for an unknown id: the caller gets a fresh
-    // notification and the other one stays as it is.
-    const known = ownedBy(replacesId, sender);
+    // A replaces_id the caller may replace (mayReplace) updates that
+    // notification in place (same id, no NotificationClosed). Any other
+    // replaces_id (another app's, one from before a daemon restart, one never
+    // issued) is treated like 0, which is what the spec asks for an unknown id:
+    // the caller gets a fresh notification and the other one stays as it is.
+    const app = clampText(appName, MAX_APP_NAME);
+    const known = mayReplace(replacesId, sender, app);
     if (!rate.take(sender)) {
         logRateLimited(sender);
         // Nothing is shown or stored. A replacement leaves the notification it
@@ -650,7 +666,7 @@ function notify(sender, conn, appName, replacesId, appIcon, summary, body, actio
     const desktopEntry = hintString(hints, 'desktop-entry');
     const n = {
         id,
-        app: clampText(appName, MAX_APP_NAME) || clampText(desktopEntry, MAX_APP_NAME),
+        app: app || clampText(desktopEntry, MAX_APP_NAME),
         summary: clampText(summary, MAX_SUMMARY),
         body: stripTags(body, MAX_BODY), // we don't claim body-markup
         iconName: iconText(appIcon) || pathStr || iconText(desktopEntry),
@@ -661,7 +677,9 @@ function notify(sender, conn, appName, replacesId, appIcon, summary, body, actio
         when: GLib.DateTime.new_now_local().format('%H:%M'),
         unread: true,
     };
-    owners.set(id, sender);
+    // The latest poster becomes the owner: after `notify-send -r`, the process
+    // that replaced it is the one that may close it.
+    owners.set(id, { sender, app });
     // History first (DND still records), then maybe a toast. A replaced
     // notification's old entry goes away — the update moves to the top.
     const prev = history.findIndex((e) => e.id === id);
@@ -697,10 +715,11 @@ const fdoService = {
         invocation.return_value(new GLib.Variant('(u)', [id]));
     },
     CloseNotificationAsync(params, invocation) {
-        // Another app's id, or one not in use, is ignored without an error:
-        // the reply must not tell a caller which ids exist.
+        // Only the connection that posted the id may close it: the call has no
+        // app_name to match on. Another app's id, or one not in use, is ignored
+        // without an error, so the reply does not tell a caller which ids exist.
         const [id] = params;
-        if (ownedBy(id, invocation.get_sender())) closeToast(id, 3);
+        if (postedBy(id, invocation.get_sender())) closeToast(id, 3);
         invocation.return_value(null);
     },
     GetCapabilities() {
