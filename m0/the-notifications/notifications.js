@@ -33,6 +33,11 @@ import Gio from 'gi://Gio';
 import LayerShell from 'gi://Gtk4LayerShell';
 import { installUserTheme } from '../the-theme/theme.js';
 import { isShellCaller } from './authz.js';
+import { spawnArgvOnCore } from '../the-launcher/apps.js';
+import {
+    MAX_APP_NAME, MAX_SUMMARY, MAX_BODY,
+    clampText, stripTags, iconText, parseActions, IdAllocator, SenderRateLimiter,
+} from './limits.js';
 
 const FDO_XML = `
 <node>
@@ -92,8 +97,20 @@ const MAX_HISTORY = 50;
 const DEFAULT_TIMEOUT_MS = 5000;
 const URGENCY_CRITICAL = 2;
 
-let nextId = 1;
+// How many of the MAX_HISTORY entries one sender may hold. Past this its own
+// oldest entry goes, not another app's.
+const MAX_HISTORY_PER_SENDER = 20;
+// Changed is sent at most once per this many ms, after the last change in the
+// window: the bar re-reads the whole history on every Changed.
+const CHANGED_COALESCE_MS = 100;
+
+const ids = new IdAllocator();
+const rate = new SenderRateLimiter({ now: () => GLib.get_monotonic_time() / 1000 });
 const history = []; // newest first: {id, app, summary, body, iconName, urgency, when, actions:[{key,label}], unread}
+// id -> unique bus name of the app that posted it. Only that sender may replace
+// or close the notification. Kept apart from the entries so the history JSON
+// does not carry it; pruned to the ids still on screen or in history.
+const owners = new Map();
 let dnd = false;
 
 let fdoImpl = null;
@@ -470,8 +487,14 @@ function emitClosed(id, reason) {
 function emitAction(id, key) {
     try { fdoImpl?.emit_signal('ActionInvoked', new GLib.Variant('(us)', [id, key])); } catch (e) { /* bus down */ }
 }
+let changedTimer = 0;
 function emitChanged() {
-    try { shellImpl?.emit_signal('Changed', null); } catch (e) { /* bus down */ }
+    if (changedTimer) return;
+    changedTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, CHANGED_COALESCE_MS, () => {
+        changedTimer = 0;
+        try { shellImpl?.emit_signal('Changed', null); } catch (e) { /* bus down */ }
+        return GLib.SOURCE_REMOVE;
+    });
 }
 
 /**
@@ -528,71 +551,157 @@ function pixbufFromImageData(v) {
     }
 }
 
-const fdoService = {
-    Notify(appName, replacesId, appIcon, summary, body, actions, hints, expireTimeout) {
-        // A KNOWN replaces_id updates that notification in place (same id, no
-        // NotificationClosed — the notification continues). An unknown one — a
-        // stale client surviving a daemon restart — gets a fresh id instead of
-        // colliding with our counter; either way the counter stays above every
-        // client-supplied id.
-        const known = replacesId > 0
-            && (liveToasts.has(replacesId) || history.some((e) => e.id === replacesId));
-        if (replacesId > 0 && replacesId < 0xffffffff && nextId <= replacesId) {
-            nextId = replacesId + 1;
-        }
-        if (nextId >= 0xffffffff) nextId = 1; // u32 wrap: 0 is reserved
-        const id = known ? replacesId : nextId++;
-        if (known) removeToast(id);
+// An id is in use while its toast is on screen or its entry is in history.
+// Ids in use are never handed out again, and only these can be replaced or
+// closed.
+const idInUse = (id) => liveToasts.has(id) || history.some((e) => e.id === id);
 
-        const urgency = (() => {
-            try { return hints.urgency?.deep_unpack?.() ?? 1; } catch (e) { return 1; }
-        })();
-        // image-data (and its deprecated spellings) → a small pixbuf.
-        const imgHint = hints['image-data'] || hints.image_data || hints.icon_data;
-        const pathHint = hints['image-path'] || hints.image_path;
-        const pathStr = (() => {
-            try { return pathHint?.deep_unpack?.() || null; } catch (e) { return null; }
-        })();
-        const desktopEntry = (() => {
-            try { return hints['desktop-entry']?.deep_unpack?.() || null; } catch (e) { return null; }
-        })();
-        const acts = [];
-        for (let i = 0; i + 1 < actions.length; i += 2) {
-            acts.push({ key: actions[i], label: actions[i + 1] });
+function pruneOwners() {
+    for (const id of owners.keys()) {
+        if (!idInUse(id)) owners.delete(id);
+    }
+}
+
+// True when `id` is a notification `sender` posted and it is still in use.
+function ownedBy(id, sender) {
+    return id > 0 && typeof sender === 'string' && owners.get(id) === sender && idInUse(id);
+}
+
+// The first of `names` whose hint is a string, or ''. A hint of any other
+// type (an app can send any variant under any key) counts as absent.
+function hintString(hints, ...names) {
+    for (const name of names) {
+        try {
+            const v = hints[name]?.deep_unpack?.();
+            if (typeof v === 'string') return v;
+        } catch (e) { /* malformed: try the next spelling */ }
+    }
+    return '';
+}
+
+function urgencyOf(hints) {
+    try {
+        const u = hints.urgency?.deep_unpack?.();
+        return Number.isInteger(u) && u >= 0 && u <= URGENCY_CRITICAL ? u : 1;
+    } catch (e) {
+        return 1;
+    }
+}
+
+// Past its per-sender limit, an app's oldest entries leave the history before
+// any other app's do: one app posting in a loop cannot push everyone else out.
+function trimHistoryFor(sender) {
+    let seen = 0;
+    for (let i = 0; i < history.length; i++) {
+        if (owners.get(history[i].id) !== sender) continue;
+        seen += 1;
+        if (seen > MAX_HISTORY_PER_SENDER) {
+            history.splice(i, 1);
+            i -= 1;
         }
-        const n = {
-            id,
-            app: appName || desktopEntry || '',
-            summary: `${summary}`.slice(0, 300),
-            body: `${body}`.replace(/<[^>]*>/g, '').slice(0, 600), // we don't claim body-markup
-            iconName: appIcon || pathStr || (desktopEntry ? `${desktopEntry}` : ''),
-            pixbuf: imgHint ? pixbufFromImageData(imgHint) : null,
-            urgency,
-            expireMs: expireTimeout,
-            actions: acts,
-            when: GLib.DateTime.new_now_local().format('%H:%M'),
-            unread: true,
-        };
-        // History first (DND still records), then maybe a toast. A replaced
-        // notification's old entry goes away — the update moves to the top.
-        const prev = history.findIndex((e) => e.id === id);
-        if (prev >= 0) history.splice(prev, 1);
-        history.unshift({ ...n, pixbuf: undefined });
-        if (history.length > MAX_HISTORY) history.length = MAX_HISTORY;
-        const transient = (() => {
-            try { return hints.transient?.deep_unpack?.() === true; } catch (e) { return false; }
-        })();
-        if (!dnd || urgency === URGENCY_CRITICAL) showToast(n);
-        else emitClosed(id, 1); // suppressed: report expired so apps don't wait
-        if (transient) {
-            const idx = history.findIndex((e) => e.id === id);
-            if (idx >= 0) history.splice(idx, 1);
+    }
+}
+
+let _lastRateLog = 0;
+function logRateLimited(sender) {
+    const now = GLib.get_monotonic_time();
+    if (now - _lastRateLog < 1_000_000) return;
+    _lastRateLog = now;
+    log(`the-notifications: ${sender} is posting too fast; dropping its notifications for now`);
+}
+
+// NotificationClosed for one client only, after its Notify call has returned
+// (a signal sent before the reply names an id the client has not seen yet).
+function emitClosedTo(conn, sender, id, reason) {
+    GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+        try {
+            conn.emit_signal(sender, '/org/freedesktop/Notifications', 'org.freedesktop.Notifications',
+                'NotificationClosed', new GLib.Variant('(uu)', [id, reason]));
+        } catch (e) { /* the client is gone */ }
+        return GLib.SOURCE_REMOVE;
+    });
+}
+
+function notify(sender, conn, appName, replacesId, appIcon, summary, body, actions, hints, expireTimeout) {
+    pruneOwners();
+    // A replaces_id the caller owns updates that notification in place (same
+    // id, no NotificationClosed). Any other replaces_id (another app's, one
+    // from before a daemon restart, one never issued) is treated like 0, which
+    // is what the spec asks for an unknown id: the caller gets a fresh
+    // notification and the other one stays as it is.
+    const known = ownedBy(replacesId, sender);
+    if (!rate.take(sender)) {
+        logRateLimited(sender);
+        // Nothing is shown or stored. A replacement leaves the notification it
+        // would have updated; a new one gets an id that is closed again at once,
+        // so a client waiting for the close does not wait forever.
+        if (known) return replacesId;
+        const dropped = ids.allocate(idInUse);
+        emitClosedTo(conn, sender, dropped, 1);
+        return dropped;
+    }
+    const id = known ? replacesId : ids.allocate(idInUse);
+    if (known) removeToast(id);
+
+    const urgency = urgencyOf(hints);
+    // image-data (and its deprecated spellings) → a small pixbuf.
+    const imgHint = hints['image-data'] || hints.image_data || hints.icon_data;
+    const pathStr = iconText(hintString(hints, 'image-path', 'image_path'));
+    const desktopEntry = hintString(hints, 'desktop-entry');
+    const n = {
+        id,
+        app: clampText(appName, MAX_APP_NAME) || clampText(desktopEntry, MAX_APP_NAME),
+        summary: clampText(summary, MAX_SUMMARY),
+        body: stripTags(body, MAX_BODY), // we don't claim body-markup
+        iconName: iconText(appIcon) || pathStr || iconText(desktopEntry),
+        pixbuf: imgHint ? pixbufFromImageData(imgHint) : null,
+        urgency,
+        expireMs: expireTimeout,
+        actions: parseActions(actions),
+        when: GLib.DateTime.new_now_local().format('%H:%M'),
+        unread: true,
+    };
+    owners.set(id, sender);
+    // History first (DND still records), then maybe a toast. A replaced
+    // notification's old entry goes away — the update moves to the top.
+    const prev = history.findIndex((e) => e.id === id);
+    if (prev >= 0) history.splice(prev, 1);
+    history.unshift({ ...n, pixbuf: undefined });
+    trimHistoryFor(sender);
+    if (history.length > MAX_HISTORY) history.length = MAX_HISTORY;
+    const transient = (() => {
+        try { return hints.transient?.deep_unpack?.() === true; } catch (e) { return false; }
+    })();
+    if (!dnd || urgency === URGENCY_CRITICAL) showToast(n);
+    else emitClosed(id, 1); // suppressed: report expired so apps don't wait
+    if (transient) {
+        const idx = history.findIndex((e) => e.id === id);
+        if (idx >= 0) history.splice(idx, 1);
+    }
+    emitChanged();
+    return id;
+}
+
+// The *Async forms give a handler its invocation, and so the caller's unique
+// bus name: a notification belongs to the connection that posted it.
+const fdoService = {
+    NotifyAsync(params, invocation) {
+        let id;
+        try {
+            id = notify(invocation.get_sender(), invocation.get_connection(), ...params);
+        } catch (e) {
+            logError(e, 'the-notifications: Notify failed');
+            invocation.return_dbus_error('org.freedesktop.DBus.Error.Failed', 'the notification could not be shown');
+            return;
         }
-        emitChanged();
-        return id;
+        invocation.return_value(new GLib.Variant('(u)', [id]));
     },
-    CloseNotification(id) {
-        closeToast(id, 3);
+    CloseNotificationAsync(params, invocation) {
+        // Another app's id, or one not in use, is ignored without an error:
+        // the reply must not tell a caller which ids exist.
+        const [id] = params;
+        if (ownedBy(id, invocation.get_sender())) closeToast(id, 3);
+        invocation.return_value(null);
     },
     GetCapabilities() {
         return ['body', 'actions', 'persistence', 'icon-static'];
@@ -782,9 +891,12 @@ function maybeShowCrashNotice() {
             onAction: (key) => {
                 if (key !== 'open-logs') return;
                 try {
-                    // Open the log with the user's default handler, detached.
-                    const l = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE);
-                    l.spawnv(['xdg-open', logPath]);
+                    // The default handler opens the log. spawnArgvOnCore strips the
+                    // layer-shell preload and starts it in app.slice, so it does not
+                    // close when this daemon's unit restarts.
+                    if (!spawnArgvOnCore(['xdg-open', logPath], 'open-logs')) {
+                        log('the-notifications: could not start xdg-open for the log');
+                    }
                 } catch (e) { logError(e, 'the-notifications: could not open the log'); }
             },
         };

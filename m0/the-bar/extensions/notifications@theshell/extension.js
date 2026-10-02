@@ -47,10 +47,22 @@ export function enable(ctx) {
             : 'preferences-system-notifications-symbolic');
     };
 
+    // One History call in flight at a time. Every refresh asked for while one
+    // is running folds into a single call after it, so a burst of Changed
+    // signals never queues more than one extra read of the history.
+    let inFlight = false;
+    let again = false;
     const refresh = () => {
         if (!proxy || disposed) return;
+        if (inFlight) { again = true; return; }
+        inFlight = true;
         proxy.HistoryRemote((result, err) => {
+            inFlight = false;
             if (disposed) return;
+            if (again) {
+                again = false;
+                refresh();
+            }
             if (err) {
                 // Nested under a host desktop the fd.o name resolves but our
                 // shell interface doesn't exist — show the quiet dimmed bell.

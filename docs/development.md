@@ -29,6 +29,7 @@ node m0/the-bar/tests/surface.test.js
 node m0/the-bar/tests/homes.test.js
 dbus-run-session -- gjs -m m0/the-bar/tests/config.test.gjs
 dbus-run-session -- gjs -m m0/the-bar/tests/notify.test.gjs
+dbus-run-session -- gjs -m m0/the-notifications/tests/limits.test.js
 dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
 dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
 python3 m0/session/tests/install-update.test.py

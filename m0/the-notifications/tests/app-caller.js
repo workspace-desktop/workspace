@@ -1,0 +1,51 @@
+// An app stand-in for daemon.test.sh: everything here runs on ONE bus
+// connection, so the daemon sees one sender. Prints `key=value` lines.
+//   own     post, have another connection (busctl) try to replace the id, then
+//           replace it from here
+//   flood <bar.js>
+//           post 30 at once, counting Changed signals, and print the history;
+//           then wait for the rate limit to refill and post 20 more
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+
+const bus = Gio.DBus.session;
+function notify(summary, replacesId = 0) {
+    return bus.call_sync('org.freedesktop.Notifications', '/org/freedesktop/Notifications',
+        'org.freedesktop.Notifications', 'Notify',
+        new GLib.Variant('(susssasa{sv}i)', ['app-caller', replacesId, '', summary, '', [], {}, 0]),
+        new GLib.VariantType('(u)'), Gio.DBusCallFlags.NONE, 5000, null).deep_unpack()[0];
+}
+function wait(ms) {
+    const loop = new GLib.MainLoop(null, false);
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => { loop.quit(); return GLib.SOURCE_REMOVE; });
+    loop.run();
+}
+
+if (ARGV[0] === 'own') {
+    const id = notify('owned by app-caller');
+    print(`id=${id}`);
+    // A different connection naming this id gets a fresh one.
+    const [, out] = GLib.spawn_command_line_sync(
+        'busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications '
+        + `org.freedesktop.Notifications Notify susssasa{sv}i other ${id} '' 'foreign replace' '' 0 0 0`);
+    const foreign = Number(new TextDecoder().decode(out).trim().split(/\s+/)[1]);
+    print(`foreign_same_id=${foreign === id}`);
+    print(`own_replace_same_id=${notify('replaced by owner', id) === id}`);
+} else if (ARGV[0] === 'flood') {
+    let changed = 0;
+    bus.signal_subscribe(null, 'org.theshell.Notifications1', 'Changed', '/org/theshell/Notifications',
+        null, Gio.DBusSignalFlags.NONE, () => { changed += 1; });
+    const ids = [];
+    for (let i = 0; i < 30; i++) ids.push(notify(`flood ${i}`));
+    wait(400);
+    // Thirty posts take a few round trips; one or two windows, never thirty.
+    print(`changed_ok=${changed >= 1 && changed <= 3} (${changed})`);
+    print(`ids_unique=${new Set(ids).size === ids.length && !ids.includes(0)}`);
+    // The bar's view between the two batches (ARGV[1] is the stand-in bar.js).
+    const [, hist] = GLib.spawn_command_line_sync(`gjs -m ${GLib.shell_quote(ARGV[1])} history`);
+    print(`mid_history=${new TextDecoder().decode(hist).trim()}`);
+    // 20 tokens back after five seconds at four a second.
+    wait(5500);
+    for (let i = 0; i < 20; i++) notify(`second ${i}`);
+    wait(200);
+}
