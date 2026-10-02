@@ -120,14 +120,17 @@ echo "$F $(dev_app_start_time "$F")" >>"$RFILE"
 echo "$G $(dev_app_start_time "$G")" >"$RFILE.prune"
 chmod 000 "$RFILE.prune"
 chmod 500 "$RO"
-( umask 077 && : >"$RO/probe" ) 2>/dev/null && fail "test setup: $RO is still writable"
+# Root ignores file modes, so the unwritable and unreadable cases cannot be set up
+# as root. Those two checks are skipped then; the signal checks still run.
+AS_ROOT=; [ "$(id -u)" -eq 0 ] && AS_ROOT=1 && echo "SKIP: permission cases need a non-root user" >&2
+[ -n "$AS_ROOT" ] || { ( umask 077 && : >"$RO/probe" ) 2>/dev/null && fail "test setup: $RO is still writable"; }
 dev_app_pids_term "$RFILE"
 gone_within "$F" 3 || fail "F's leader got no SIGTERM with an unwritable runtime dir"
 sleep 0.5
 kill -0 "$E" 2>/dev/null || fail "E should still be running after SIGTERM (it ignores it)"
 kill -0 "$EC" 2>/dev/null || fail "E's child should still be running after SIGTERM"
 kill -0 "$FC" 2>/dev/null || fail "F's child should still be running after SIGTERM"
-kill -0 "$G" 2>/dev/null || fail "G, recorded only in the unreadable copy, was signalled"
+[ -n "$AS_ROOT" ] || kill -0 "$G" 2>/dev/null || fail "G, recorded only in the unreadable copy, was signalled"
 dev_app_pids_kill
 gone_within "$E" 3 || fail "E survived SIGKILL"
 gone_within "$EC" 3 || fail "E's child survived SIGKILL"
