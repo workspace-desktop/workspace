@@ -549,8 +549,9 @@ fn expand_word(
     }
     let mut arg = String::new();
     // Whether the argument has text of its own, beyond field codes. A lone
-    // code that expands to nothing then drops the argument.
-    let mut literal = word.quoted;
+    // code that expands to nothing then drops the argument, quoted or not;
+    // only an explicit `""` stays as an empty argument.
+    let mut literal = word.quoted && word.chars.is_empty();
     let mut it = word.chars.iter().copied();
     while let Some((c, kind)) = it.next() {
         if c != '%' || kind == CharKind::Escaped {
@@ -913,6 +914,8 @@ mod tests {
             bare(r#"sh -c "echo %c %k %f""#).unwrap(),
             v(&["sh", "-c", "echo   "])
         );
+        // A quoted lone code drops the whole argument, as it does unquoted.
+        assert_eq!(bare(r#"app "%c" z"#).unwrap(), v(&["app", "z"]));
         // An escaped percent is literal and starts no field code.
         assert_eq!(bare(r"app \%c").unwrap(), v(&["app", "%c"]));
     }
