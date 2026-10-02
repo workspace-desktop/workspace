@@ -25,6 +25,12 @@ const ZONE: &str = "test.workspace.";
 const HOST: &str = "hello.test.workspace.";
 const ANSWER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7); // TEST-NET-3
 
+/// Every test server binds here, not on 127.0.0.1. Clients connect from
+/// 127.0.0.1, and their closed TCP sockets linger in TIME_WAIT on ephemeral
+/// ports there. A server picking one of those ports on 127.0.0.1 would fail to
+/// bind TCP; on another loopback address the two never meet.
+const SERVERS: &str = "127.0.0.2:0";
+
 /// Stand up an authoritative server for `test.workspace.` on an ephemeral
 /// loopback port. Returns its address and the running server.
 async fn upstream() -> (SocketAddr, Server<Catalog>) {
@@ -56,7 +62,7 @@ async fn upstream() -> (SocketAddr, Server<Catalog>) {
     let mut catalog = Catalog::new();
     catalog.upsert(LowerName::new(&origin), vec![Arc::new(zone)]);
 
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let socket = UdpSocket::bind(SERVERS).await.unwrap();
     let addr = socket.local_addr().unwrap();
     let mut server = Server::new(catalog);
     server.register_socket(socket);
@@ -118,7 +124,7 @@ fn config_file(upstream: SocketAddr, listen: SocketAddr, strategy: &str) -> std:
 /// An unused loopback port, released before we hand it over. Racy in principle;
 /// in a test binary that binds it microseconds later, fine in practice.
 async fn free_port() -> SocketAddr {
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let socket = UdpSocket::bind(SERVERS).await.unwrap();
     socket.local_addr().unwrap()
 }
 
@@ -248,7 +254,7 @@ async fn a_truncated_udp_answer_is_retried_over_tcp() {
         let mut s = real;
         let _ = s.block_until_done().await;
     });
-    let truncating = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let truncating = UdpSocket::bind(SERVERS).await.unwrap();
     let udp_addr = truncating.local_addr().unwrap();
     let tcp_listener = TcpListener::bind(udp_addr).await.unwrap();
     tokio::spawn(async move {
@@ -321,12 +327,17 @@ async fn tcp_connections_are_capped_and_recover() {
         let _ = server.block_until_done().await;
     });
 
+    // Zero linger makes closing these send a reset, so 128 sockets do not sit
+    // in TIME_WAIT afterwards. Each one gets one query answered, which proves
+    // the server accepted it and holds a slot for it.
     let mut idle = Vec::new();
-    for _ in 0..the_resolver::server::MAX_TCP_CONNECTIONS {
-        idle.push(tokio::net::TcpStream::connect(listen).await.unwrap());
+    for id in 0..the_resolver::server::MAX_TCP_CONNECTIONS {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_zero_linger().unwrap();
+        let mut stream = socket.connect(listen).await.unwrap();
+        tcp_query(&mut stream, id as u16).await;
+        idle.push(stream);
     }
-    // Give the accept loop time to take every slot.
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
     assert!(
         tokio::time::timeout(Duration::from_secs(1), ask(listen, Protocol::Tcp))
@@ -343,4 +354,30 @@ async fn tcp_connections_are_capped_and_recover() {
         .unwrap();
     assert_eq!(answers, vec![ANSWER]);
     let _ = std::fs::remove_file(&path);
+}
+
+/// Send one query for HOST over an open TCP connection and wait for the answer.
+async fn tcp_query(stream: &mut tokio::net::TcpStream, id: u16) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut message = hickory_proto::op::Message::new(
+        id,
+        hickory_proto::op::MessageType::Query,
+        hickory_proto::op::OpCode::Query,
+    );
+    message.metadata.recursion_desired = true;
+    message.add_query(hickory_proto::op::Query::query(
+        Name::from_str(HOST).unwrap(),
+        hickory_proto::rr::RecordType::A,
+    ));
+    let body = message.to_vec().unwrap();
+    let mut frame = (body.len() as u16).to_be_bytes().to_vec();
+    frame.extend_from_slice(&body);
+    stream.write_all(&frame).await.unwrap();
+
+    let mut len = [0u8; 2];
+    stream.read_exact(&mut len).await.unwrap();
+    let mut answer = vec![0u8; u16::from_be_bytes(len) as usize];
+    stream.read_exact(&mut answer).await.unwrap();
+    let answer = hickory_proto::op::Message::from_vec(&answer).unwrap();
+    assert_eq!(answer.metadata.id, id);
 }

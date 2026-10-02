@@ -8,7 +8,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use hickory_resolver::config::ResolverConfig;
@@ -47,6 +47,9 @@ pub const MAX_TCP_CONNECTIONS: usize = 128;
 /// accept fail at once, every time, so retrying without a pause spins a core
 /// until a connection closes.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
+/// The shortest gap between two "accept failed" warnings from one listener.
+const ACCEPT_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The handler every query goes through: the swappable catalog behind the
 /// in-flight cap.
@@ -114,7 +117,14 @@ pub async fn serve(config: &Config, handler: Reloadable) -> Result<Listening, St
 }
 
 /// Accept TCP connections while fewer than MAX_TCP_CONNECTIONS are open.
+///
+/// Accept errors never stop the loop. The usual one is running out of file
+/// descriptors, which clears as soon as some close, and UDP keeps serving in
+/// the meantime. Clients all connect from loopback, so a cap per client
+/// address would not help: one local process that holds every slot open with
+/// a query each 10 s blocks TCP for others until it stops. UDP is unaffected.
 async fn accept_tcp(listener: TcpListener, handler: Handler, connections: Arc<Semaphore>) {
+    let mut last_warning: Option<Instant> = None;
     loop {
         // The slot is taken BEFORE accept, so at the cap we stop accepting
         // instead of accepting and dropping.
@@ -124,7 +134,10 @@ async fn accept_tcp(listener: TcpListener, handler: Handler, connections: Arc<Se
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(e) => {
-                tracing::debug!(error = %e, "the-resolver: TCP accept failed");
+                if last_warning.is_none_or(|t| t.elapsed() >= ACCEPT_LOG_INTERVAL) {
+                    tracing::warn!(error = %e, "the-resolver: TCP accept failed; retrying");
+                    last_warning = Some(Instant::now());
+                }
                 drop(slot);
                 tokio::time::sleep(ACCEPT_RETRY).await;
                 continue;

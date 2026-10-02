@@ -123,6 +123,7 @@ const OVERLOAD_LOG_INTERVAL: Duration = Duration::from_secs(10);
 #[derive(Clone)]
 pub struct Bounded<H> {
     inner: H,
+    limit: usize,
     slots: Arc<Semaphore>,
     last_overload_log: Arc<Mutex<Option<Instant>>>,
 }
@@ -131,6 +132,7 @@ impl<H> Bounded<H> {
     pub fn new(inner: H, limit: usize) -> Self {
         Self {
             inner,
+            limit,
             slots: Arc::new(Semaphore::new(limit)),
             last_overload_log: Arc::new(Mutex::new(None)),
         }
@@ -148,7 +150,7 @@ impl<H> Bounded<H> {
         }
         *last = Some(now);
         tracing::warn!(
-            limit = MAX_IN_FLIGHT,
+            limit = self.limit,
             "the-resolver: too many lookups in flight; answering SERVFAIL until some finish"
         );
     }
