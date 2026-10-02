@@ -278,8 +278,9 @@ const AUDIO_RESTART = '\0restart';
 // the cache, which stays valid for DDC_CACHE_S. A lock older than DDC_LOCK_STALE_S
 // belongs to a bar that died mid-probe and is taken over. Only a successful probe
 // is cached, so a transient I2C failure is not handed to every other bar. `cb` gets
-// the display numbers, or null when this bar gave up waiting for another bar's
-// probe; the caller then tries again on the next panel open.
+// the display numbers (an empty list when ddcutil ran and found none), or null when
+// there is no answer: the probe failed, or this bar gave up waiting for another
+// bar's probe. The caller then tries again on the next panel open.
 const DDC_CACHE_S = 300;
 const DDC_LOCK_STALE_S = 30;
 const DDC_WAIT_TRIES = 20; // one second apart
@@ -294,8 +295,9 @@ function ddcDetect(ctx, life, cb) {
     } catch (e) {
         dir = null;
     }
+    const answer = (ok, text) => cb(ok ? parseDdcDisplays(text) : null);
     if (!dir) {
-        probe((_ok, text) => cb(parseDdcDisplays(text)));
+        probe(answer);
         return;
     }
     const cache = Gio.File.new_for_path(GLib.build_filenamev([dir, 'ddcutil-detect.txt']));
@@ -305,13 +307,22 @@ function ddcDetect(ctx, life, cb) {
     // lock of the bar that took it over when its own probe finally returns.
     const token = `${GLib.get_real_time()}-${GLib.random_int()}`;
     let held = false;
+    // Whether the lock file still holds this attempt's token. A read of a few bytes
+    // in the user's runtime dir (tmpfs), so it does not block.
+    const owned = () => {
+        try {
+            const [ok, bytes] = GLib.file_get_contents(lock.get_path());
+            return ok && new TextDecoder().decode(bytes) === token;
+        } catch (e) {
+            return false;
+        }
+    };
     const release = () => {
         if (!held) return;
         held = false;
-        try {
-            const [ok, bytes] = GLib.file_get_contents(lock.get_path());
-            if (ok && new TextDecoder().decode(bytes) === token) lock.delete(null);
-        } catch (e) { /* already gone */ }
+        if (owned()) {
+            try { lock.delete(null); } catch (e) { /* already gone */ }
+        }
     };
     life.onCleanup(release);
 
@@ -341,14 +352,22 @@ function ddcDetect(ctx, life, cb) {
     const probeAndShare = () => probe((ok, text) => {
         if (!ok) {
             release(); // a waiting bar takes the lock and probes for itself
-            cb([]);
+            cb(null);
             return;
         }
-        const bytes = new GLib.Bytes(new TextEncoder().encode(text));
-        cache.replace_contents_bytes_async(bytes, null, false, Gio.FileCreateFlags.PRIVATE, null, (f, res) => {
-            try { f.replace_contents_finish(res); } catch (e) { /* the next bar probes itself */ }
-            release();
-        });
+        // A probe that outlived DDC_LOCK_STALE_S may have lost the lock to another
+        // bar, whose newer answer must not be overwritten: share only while the lock
+        // is still ours. The write goes to a temporary file that is renamed over the
+        // cache, so a reader never sees half of it.
+        if (owned()) {
+            const bytes = new GLib.Bytes(new TextEncoder().encode(text));
+            cache.replace_contents_bytes_async(bytes, null, false, Gio.FileCreateFlags.PRIVATE, null, (f, res) => {
+                try { f.replace_contents_finish(res); } catch (e) { /* the next bar probes itself */ }
+                release();
+            });
+        } else {
+            held = false; // the lock belongs to the bar that took it over
+        }
         cb(parseDdcDisplays(text));
     });
 
@@ -371,7 +390,7 @@ function ddcDetect(ctx, life, cb) {
                 stream = f.create_finish(res);
             } catch (e) {
                 if (!(e instanceof GLib.Error) || !e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.EXISTS)) {
-                    probe((_ok, text) => cb(parseDdcDisplays(text))); // no lock possible: probe unshared
+                    probe(answer); // no lock possible: probe unshared
                     return;
                 }
                 if (tries <= 0) {
@@ -1748,10 +1767,10 @@ function watchNetwork(ctx, life, show) {
     const sys = Gio.DBus.system;
     let gen = 0;
     let shown = 'hidden';
-    let activeAp = null;
-    const set = (kind, signal) => {
+    let activeAp = null; // the access point whose Strength updates the icon, or null
+    const set = (kind, signal, ap = null) => {
         shown = kind;
-        if (kind !== 'wifi') activeAp = null;
+        activeAp = ap;
         show(kind, signal);
     };
     const reply = (done, unpack) => (c, res) => {
@@ -1793,15 +1812,16 @@ function watchNetwork(ctx, life, show) {
                 if (g !== gen) return;
                 const apPath = ap && ap.is_of_type(new GLib.VariantType('o')) ? ap.get_string()[0] : '/';
                 if (apPath === '/') {
+                    // Between access points: no strength to show, and a late update
+                    // from the old one must not be shown either.
                     set('wifi', null);
                     return;
                 }
-                activeAp = apPath;
+                activeAp = apPath; // its strength updates count from here on
                 getProp(apPath, NM_AP, 'Strength', (s) => {
                     if (g !== gen) return;
                     const ok = s && s.is_of_type(new GLib.VariantType('y'));
-                    set('wifi', ok ? s.get_byte() : null);
-                    activeAp = apPath;
+                    set('wifi', ok ? s.get_byte() : null, apPath);
                 });
             });
         };
