@@ -36,7 +36,7 @@ _state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/workspace"
 (umask 077 && mkdir -p "$_state_dir") 2>/dev/null || true
 chmod 0700 "$_state_dir" 2>/dev/null || true
 
-# Rotate session.log before anything opens it. SIX units append to this one file
+# Rotate session.log before anything opens it. Every unit appends to this one file
 # with O_APPEND and nothing ever truncates it, so its size is bounded only by how
 # much its noisiest writer chooses to say. That is not a theoretical bound: an app
 # kept alive by app.slice across a compositor restart (OBS spinning on
