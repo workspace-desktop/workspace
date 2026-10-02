@@ -972,6 +972,18 @@ delegate_xdg_shell!(TheCore);
 /// Activation tokens older than this claim nothing and are swept away.
 const TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Live activation tokens across all clients.
+const TOKEN_MAX: usize = 128;
+/// Live activation tokens one client may hold. Presenting a token frees its slot at
+/// once, so this only limits tokens minted and left unused within a minute.
+const TOKEN_MAX_PER_CLIENT: usize = 16;
+
+/// May one more token be minted, given how many are live in total and how many of
+/// those the minting client holds?
+fn token_fits(live: usize, held_by_client: usize) -> bool {
+    live < TOKEN_MAX && held_by_client < TOKEN_MAX_PER_CLIENT
+}
+
 impl smithay::wayland::xdg_activation::XdgActivationHandler for TheCore {
     fn activation_state(&mut self) -> &mut smithay::wayland::xdg_activation::XdgActivationState {
         &mut self.xdg_activation_state
@@ -979,15 +991,21 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for TheCore {
 
     /// Any client may mint tokens. Ones nobody presents are dropped after a
     /// minute and the pool is capped, so minting tokens cannot grow the
-    /// compositor without bound.
+    /// compositor without bound. Each client also has its own cap, so one client
+    /// minting in a loop cannot take every slot and leave the New-window
+    /// placeholder unable to mint the token its launch needs.
     fn token_created(
         &mut self,
         _token: smithay::wayland::xdg_activation::XdgActivationToken,
-        _data: smithay::wayland::xdg_activation::XdgActivationTokenData,
+        data: smithay::wayland::xdg_activation::XdgActivationTokenData,
     ) -> bool {
-        const TOKEN_MAX: usize = 64;
         self.xdg_activation_state.retain_tokens(|_, data| data.timestamp.elapsed() < TOKEN_TTL);
-        self.xdg_activation_state.tokens().count() < TOKEN_MAX
+        let held_by_client = self
+            .xdg_activation_state
+            .tokens()
+            .filter(|(_, d)| d.client_id == data.client_id)
+            .count();
+        token_fits(self.xdg_activation_state.tokens().count(), held_by_client)
     }
 
     /// A client presented a token on one of its surfaces. The only tokens the shell
@@ -2101,3 +2119,20 @@ impl smithay::wayland::xdg_system_bell::XdgSystemBellHandler for TheCore {
 }
 smithay::delegate_xdg_system_bell!(TheCore);
 smithay::delegate_viewporter!(TheCore);
+
+#[cfg(test)]
+mod tests {
+    use super::{token_fits, TOKEN_MAX, TOKEN_MAX_PER_CLIENT};
+
+    #[test]
+    fn one_client_cannot_take_every_activation_token() {
+        // A client at its own cap is refused even with the pool nearly empty...
+        assert!(!token_fits(TOKEN_MAX_PER_CLIENT, TOKEN_MAX_PER_CLIENT));
+        // ...so the pool still has room for another client (the placeholder).
+        const { assert!(TOKEN_MAX_PER_CLIENT < TOKEN_MAX) };
+        assert!(token_fits(TOKEN_MAX_PER_CLIENT, 0));
+        // The global cap still holds.
+        assert!(!token_fits(TOKEN_MAX, 0));
+        assert!(token_fits(0, 0));
+    }
+}
