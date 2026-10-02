@@ -16,6 +16,8 @@ pub struct AppEntry {
     pub exec: String,
     pub icon: Option<String>,
     pub path: PathBuf,
+    /// `Path=`: the working directory the entry asks to start in.
+    pub work_dir: Option<String>,
 }
 
 /// Directories holding `applications/*.desktop`, per the XDG basedir spec:
@@ -102,6 +104,7 @@ fn parse_entry(path: &Path, locales: &[String]) -> Option<AppEntry> {
         (None::<String>, false, false, false);
     let (mut only_show_in, mut not_show_in, mut try_exec) =
         (None::<String>, None::<String>, None::<String>);
+    let mut work_dir = None::<String>;
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
@@ -126,6 +129,7 @@ fn parse_entry(path: &Path, locales: &[String]) -> Option<AppEntry> {
             "OnlyShowIn" => only_show_in = Some(v.trim().to_string()),
             "NotShowIn" => not_show_in = Some(v.trim().to_string()),
             "TryExec" => try_exec = Some(v.trim().to_string()),
+            "Path" => work_dir = Some(unescape_string_value(v.trim())),
             _ => {
                 // `Name[de_DE]` / `Name[de]`: the name the user actually SEES on
                 // a localized system — matched alongside the C name.
@@ -184,6 +188,7 @@ fn parse_entry(path: &Path, locales: &[String]) -> Option<AppEntry> {
         exec: exec?,
         icon,
         path: path.to_path_buf(),
+        work_dir: work_dir.filter(|d| !d.is_empty()),
     })
 }
 
@@ -378,7 +383,8 @@ impl std::fmt::Display for ExecError {
 /// Values the Exec field codes expand to.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FieldValues<'a> {
-    /// Local file paths, for `%f`/`%F` (and `%u`/`%U`, which accept paths too).
+    /// Local file paths, for `%f`/`%F`, and for `%u`/`%U` when `urls` is
+    /// empty (the spec lets a URL code take a local path).
     pub files: &'a [String],
     /// URLs, for `%u`/`%U`.
     pub urls: &'a [String],
@@ -525,8 +531,9 @@ fn expand_word(
     v: &FieldValues<'_>,
     out: &mut Vec<String>,
 ) -> Result<(), ExecError> {
+    let urls = if v.urls.is_empty() { v.files } else { v.urls };
     let first_file = v.files.first().map(String::as_str);
-    let first_url = v.urls.first().or(v.files.first()).map(String::as_str);
+    let first_url = urls.first().map(String::as_str);
     if let [('%', CharKind::Plain), (code, CharKind::Plain)] = word.chars.as_slice() {
         match code {
             'F' => {
@@ -534,7 +541,7 @@ fn expand_word(
                 return Ok(());
             }
             'U' => {
-                out.extend(v.urls.iter().chain(v.files.iter()).cloned());
+                out.extend(urls.iter().cloned());
                 return Ok(());
             }
             'i' => {
@@ -608,6 +615,14 @@ pub fn exec_argv(exec: &str, values: &FieldValues<'_>) -> Result<Vec<String>, Ex
         Some(p) if p.contains('=') => Err(ExecError::EqualsInProgram),
         Some(_) => Ok(argv),
     }
+}
+
+/// The `Path=` directory to start an app in, if it is absolute and exists as a
+/// directory. Anything else yields `None` so the launch goes ahead from our own
+/// working directory instead of failing.
+fn usable_work_dir(dir: Option<&str>) -> Option<&Path> {
+    let p = Path::new(dir?);
+    (p.is_absolute() && p.is_dir()).then_some(p)
 }
 
 /// Whether launched apps should be placed in a transient app.slice scope so
@@ -706,6 +721,11 @@ pub fn launch(entry: &AppEntry, socket: &std::ffi::OsStr) {
         c.args(args);
         c
     };
+    // Path= is the directory the entry asks to start in. One that is relative,
+    // missing or not a directory is ignored: the app still starts, from ours.
+    if let Some(dir) = usable_work_dir(entry.work_dir.as_deref()) {
+        cmd.current_dir(dir);
+    }
     cmd.env("WAYLAND_DISPLAY", socket);
     if preload.is_empty() {
         cmd.env_remove("LD_PRELOAD");
@@ -839,12 +859,7 @@ mod tests {
         assert_eq!(exec_argv("ed %f", &fv).unwrap(), v(&["ed", "/tmp/a b.txt"]));
         assert_eq!(
             exec_argv("web %U", &fv).unwrap(),
-            v(&[
-                "web",
-                "https://example.com/?q=1&r=2",
-                "/tmp/a b.txt",
-                "/tmp/c.txt"
-            ])
+            v(&["web", "https://example.com/?q=1&r=2"])
         );
         assert_eq!(
             exec_argv("web %u", &fv).unwrap(),
@@ -859,6 +874,10 @@ mod tests {
         assert_eq!(
             exec_argv("web %u", &only_files).unwrap(),
             v(&["web", "/tmp/a b.txt"])
+        );
+        assert_eq!(
+            exec_argv("web %U", &only_files).unwrap(),
+            v(&["web", "/tmp/a b.txt", "/tmp/c.txt"])
         );
     }
 
@@ -960,6 +979,42 @@ mod tests {
         // A name that is itself a field code is not expanded again.
         let tricky = FieldValues { name: "%k", ..fv };
         assert_eq!(exec_argv("app %c", &tricky).unwrap(), v(&["app", "%k"]));
+    }
+
+    #[test]
+    fn work_dir_must_be_an_existing_absolute_dir() {
+        let dir = std::env::temp_dir().join(format!("appsearch-wd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("f");
+        std::fs::write(&file, "").unwrap();
+        let d = dir.to_str().unwrap();
+        assert_eq!(usable_work_dir(Some(d)), Some(dir.as_path()));
+        assert_eq!(usable_work_dir(None), None);
+        assert_eq!(usable_work_dir(Some("relative/dir")), None);
+        assert_eq!(usable_work_dir(Some(file.to_str().unwrap())), None);
+        assert_eq!(usable_work_dir(Some("/nonexistent/appsearch-wd")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parse_reads_path_key() {
+        let dir = std::env::temp_dir().join(format!("appsearch-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("p.desktop"),
+            "[Desktop Entry]\nType=Application\nName=P\nExec=p\nPath=/opt/my\\sapp\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("q.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Q\nExec=q\nPath=\n",
+        )
+        .unwrap();
+        let p = parse_entry(&dir.join("p.desktop"), &[]).unwrap();
+        assert_eq!(p.work_dir.as_deref(), Some("/opt/my app"));
+        let q = parse_entry(&dir.join("q.desktop"), &[]).unwrap();
+        assert_eq!(q.work_dir, None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

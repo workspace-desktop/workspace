@@ -1,0 +1,215 @@
+// Exec parsing tests: the same cases as the-core's appsearch tests, plus one
+// launch through spawnOnCore with hostile file names.
+//   dbus-run-session -- gjs -m m0/the-launcher/tests/exec-line.test.js
+
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+import system from 'system';
+
+import { ExecError, execArgv, parseExec, unescapeStringValue } from '../exec-line.js';
+import { spawnOnCore } from '../apps.js';
+
+let failures = 0;
+function check(name, fn) {
+    try {
+        fn();
+    } catch (e) {
+        failures++;
+        printerr(`FAIL ${name}: ${e.message}`);
+    }
+}
+function eq(actual, expected, what = '') {
+    const a = JSON.stringify(actual);
+    const b = JSON.stringify(expected);
+    if (a !== b) throw new Error(`${what} expected ${b}, got ${a}`);
+}
+function throwsKind(fn, kind, code = null) {
+    try {
+        fn();
+    } catch (e) {
+        if (!(e instanceof ExecError)) throw new Error(`expected ExecError ${kind}, got ${e}`);
+        if (e.kind !== kind) throw new Error(`expected ${kind}, got ${e.kind}`);
+        if (code !== null && e.code !== code) throw new Error(`expected code ${code}, got ${e.code}`);
+        return;
+    }
+    throw new Error(`expected ExecError ${kind}, got no error`);
+}
+
+// A raw value from the file, expanded with no files or URLs, the way the-core's
+// launch does. The JS callers get GKeyFile-unescaped values, so the string
+// escape step is explicit here.
+const BARE = { icon: 'app-icon', name: 'My App', location: '/usr/share/applications/my.desktop' };
+const bare = (raw) => execArgv(unescapeStringValue(raw), BARE);
+
+check('splits plain words', () => {
+    eq(bare('run  --flag\tx'), ['run', '--flag', 'x']);
+    eq(bare('  run  '), ['run']);
+});
+
+check('bare launch drops file and url codes', () => {
+    eq(bare('run %U --flag %f 100%%'), ['run', '--flag', '100%']);
+    eq(bare('run %u %F'), ['run']);
+});
+
+check('expands name, icon, location', () => {
+    eq(bare('app -qwindowtitle %c %i --from=%k'),
+        ['app', '-qwindowtitle', 'My App', '--icon', 'app-icon',
+            '--from=/usr/share/applications/my.desktop']);
+    eq(execArgv('app %i x', { name: 'N' }), ['app', 'x']);
+    eq(execArgv('app %i', { name: 'N', icon: '' }), ['app']);
+    eq(bare('app --x=%i'), ['app', '--x=']);
+});
+
+check('expands files and urls', () => {
+    const fv = {
+        files: ['/tmp/a b.txt', '/tmp/c.txt'],
+        urls: ['https://example.com/?q=1&r=2'],
+        name: 'N',
+    };
+    eq(execArgv('ed %F', fv), ['ed', '/tmp/a b.txt', '/tmp/c.txt']);
+    eq(execArgv('ed %f', fv), ['ed', '/tmp/a b.txt']);
+    eq(execArgv('web %U', fv), ['web', 'https://example.com/?q=1&r=2']);
+    eq(execArgv('web %u', fv), ['web', 'https://example.com/?q=1&r=2']);
+    eq(execArgv('web --open=%u', fv), ['web', '--open=https://example.com/?q=1&r=2']);
+    const onlyFiles = { ...fv, urls: [] };
+    eq(execArgv('web %u', onlyFiles), ['web', '/tmp/a b.txt']);
+    eq(execArgv('web %U', onlyFiles), ['web', '/tmp/a b.txt', '/tmp/c.txt']);
+});
+
+check('reports file and url codes', () => {
+    eq(parseExec('gedit', {}).targets, false);
+    eq(parseExec('gedit %U', {}).targets, true);
+    eq(parseExec('gedit --x=%f', {}).targets, true);
+    eq(parseExec('sh -c "x %f"', {}).targets, true);
+    eq(parseExec('gedit 100%%f', {}).targets, false);
+});
+
+check('flatpak forwarding survives', () => {
+    eq(bare('/usr/bin/flatpak run --branch=stable --file-forwarding org.x.Y @@u %U @@'),
+        ['/usr/bin/flatpak', 'run', '--branch=stable', '--file-forwarding', 'org.x.Y', '@@u', '@@']);
+});
+
+check('double quotes and escapes', () => {
+    eq(bare('app "two words" "a\\"b" "c\\`d" "e\\$f" "g\\\\h"'),
+        ['app', 'two words', 'a"b', 'c`d', 'e$f', 'g\\h']);
+    eq(bare('app "x\\qy"'), ['app', 'x\\qy']);
+    eq(bare('app "" z'), ['app', '', 'z']);
+    eq(bare('app --t="a b"c'), ['app', '--t=a bc']);
+    eq(bare('app \'x "y" $z\''), ['app', 'x "y" $z']);
+    eq(bare('app a\\ b'), ['app', 'a b']);
+});
+
+check('undoes string escapes first', () => {
+    eq(bare('app\\sx'), ['app', 'x']);
+    eq(bare('app "a\\\\\\\\b"'), ['app', 'a\\b']);
+    eq(bare('app\\nx'), ['app', 'x']);
+});
+
+check('parseExec does not unescape twice', () => {
+    // GKeyFile turned `\\s` in the file into `\s`; that must stay a literal
+    // `s` escaped by a backslash, not become a space.
+    eq(execArgv('app\\sx', {}), ['appsx']);
+});
+
+check('percent in quotes', () => {
+    eq(bare('app "100%%"'), ['app', '100%']);
+    eq(bare('sh -c "echo %c %k %f"'), ['sh', '-c', 'echo   ']);
+    eq(bare('app "%c" z'), ['app', 'z']);
+    eq(bare('app \\%c'), ['app', '%c']);
+});
+
+check('metacharacters stay text', () => {
+    eq(bare('app ; rm -rf ~ | cat & $(id) `id` > /tmp/x'),
+        ['app', ';', 'rm', '-rf', '~', '|', 'cat', '&', '$(id)', '`id`', '>', '/tmp/x']);
+});
+
+check('hostile values stay one argument', () => {
+    const fv = {
+        files: ['$(touch /tmp/pwned)', 'a\'b"c;d'],
+        urls: ['https://x/`id`;rm -rf ~'],
+        icon: '\'; rm -rf ~; \'',
+        name: '"; reboot; "$(id)',
+        location: '/tmp/$(id) x.desktop',
+    };
+    eq(execArgv('app %c %i %k %F %u', fv), [
+        'app', '"; reboot; "$(id)', '--icon', '\'; rm -rf ~; \'',
+        '/tmp/$(id) x.desktop', '$(touch /tmp/pwned)', 'a\'b"c;d', 'https://x/`id`;rm -rf ~',
+    ]);
+    eq(execArgv('sh -c "x %c %f %u"', fv), ['sh', '-c', 'x   ']);
+    eq(execArgv('app %c', { ...fv, name: '%k' }), ['app', '%k']);
+});
+
+check('deprecated codes drop', () => {
+    eq(bare('app %d %D %n %N %v %m x'), ['app', 'x']);
+});
+
+check('malformed fails cleanly', () => {
+    throwsKind(() => bare(''), 'empty');
+    throwsKind(() => bare('   '), 'empty');
+    throwsKind(() => bare('%f'), 'empty');
+    throwsKind(() => bare('"" x'), 'empty');
+    throwsKind(() => bare('app "open'), 'unterminated-quote');
+    throwsKind(() => bare('app "open\\"'), 'unterminated-quote');
+    throwsKind(() => bare('app \'open'), 'unterminated-quote');
+    throwsKind(() => bare('app x\\'), 'trailing-backslash');
+    throwsKind(() => bare('app 100%'), 'trailing-percent');
+    throwsKind(() => bare('app %x'), 'unknown-field-code', 'x');
+    throwsKind(() => bare('app "%Y"'), 'unknown-field-code', 'Y');
+    throwsKind(() => bare('FOO=bar app'), 'equals-in-program');
+    eq(bare('env FOO=bar app'), ['env', 'FOO=bar', 'app']);
+});
+
+check('never throws anything but ExecError on odd input', () => {
+    for (const s of ['\\', '"', '\'', '%', '%%', '\\\\', '"\\', 'a\0b', '%�', 'é %c ü',
+        '"%', '\'%\'', '\\s\\s', 'a\\\nb', '😀 %c', null, undefined, 42]) {
+        try {
+            bare(s);
+        } catch (e) {
+            if (!(e instanceof ExecError)) throw new Error(`${JSON.stringify(s)} threw ${e}`);
+        }
+    }
+});
+
+// End to end: spawnOnCore with hostile file names runs no shell on them. The
+// entry's own `sh -c` script prints its arguments, one per line.
+check('spawnOnCore passes hostile names as plain arguments', () => {
+    GLib.unsetenv('THESHELL_APP_SLICE'); // no systemd-run from a test
+    const dir = GLib.dir_make_tmp('exec-line-XXXXXX');
+    const out = GLib.build_filenamev([dir, 'out']);
+    const pwned = GLib.build_filenamev([dir, 'pwned']);
+    const hostile = [`$(touch ${pwned})`, `x'; touch ${pwned}; '`, `\`touch ${pwned}\``];
+    const kf = new GLib.KeyFile();
+    const data = [
+        '[Desktop Entry]',
+        'Type=Application',
+        `Name=Exec test $(touch ${pwned})`,
+        `Exec=/bin/sh -c 'printf "%%s\\\\n" "$@" > ${out}' sh %c %F`,
+        '',
+    ].join('\n');
+    kf.load_from_data(data, data.length, GLib.KeyFileFlags.NONE);
+    const info = Gio.DesktopAppInfo.new_from_keyfile(kf);
+    if (!info) throw new Error('could not build the test entry');
+    spawnOnCore(info, hostile);
+    // The child writes `out` and exits; wait for every line to land.
+    const want = [`Exec test $(touch ${pwned})`, ...hostile];
+    const read = () => {
+        if (!GLib.file_test(out, GLib.FileTest.EXISTS)) return [];
+        const [, bytes] = GLib.file_get_contents(out);
+        return new TextDecoder().decode(bytes).split('\n').filter((l) => l !== '');
+    };
+    const deadline = GLib.get_monotonic_time() + 5_000_000;
+    while (read().length < want.length && GLib.get_monotonic_time() < deadline) {
+        GLib.MainContext.default().iteration(false);
+        GLib.usleep(20_000);
+    }
+    eq(read(), want, 'arguments');
+    if (GLib.file_test(pwned, GLib.FileTest.EXISTS)) throw new Error('a hostile name ran a command');
+    GLib.unlink(out);
+    GLib.rmdir(dir);
+});
+
+if (failures) {
+    printerr(`${failures} exec-line check(s) failed`);
+    system.exit(1);
+}
+print('all exec-line checks passed');

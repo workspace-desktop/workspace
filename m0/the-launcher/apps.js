@@ -12,6 +12,8 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
+import { ExecError, parseExec } from './exec-line.js';
+
 // Classify by how the .desktop's command launches it (for labels only).
 export function classify(commandline) {
     if (!commandline) return 'app';
@@ -85,40 +87,47 @@ export function spawnOnCore(info, paths = [], uris = [], extraEnv = [], launchCt
         if (!info.launch(files, ctx)) throw new Error(`launch failed for ${info.get_id()}`);
         return ctx._launchedPid || 0;
     }
-    // Exec field codes per the Desktop Entry spec: file/URL ones are stripped (we
-    // launch with no files); %i %c %k expand; %% is a literal %.
+    // Split Exec into argv per the Desktop Entry spec and expand its field codes
+    // one argument at a time (exec-line.js; the-core's launch uses the same
+    // rules). Paths fill %f/%F; %u/%U get them as file:// URIs plus any `uris`.
+    // Every value becomes its own argv element and no shell runs, so a file
+    // name like `$(rm -rf ~)` stays a file name.
     const icon = info.get_icon();
     const iconName =
         icon instanceof Gio.ThemedIcon ? icon.get_names()[0]
         : icon instanceof Gio.FileIcon ? icon.get_file().get_path()
         : null;
     const desktopPath = typeof info.get_filename === 'function' ? info.get_filename() : null;
-    const name = info.get_name();
-    const qPaths = paths.map((p) => GLib.shell_quote(p)).join(' ');
-    const qUris = [...paths.map((p) => Gio.File.new_for_path(p).get_uri()), ...uris]
-        .map((u) => GLib.shell_quote(u))
-        .join(' ');
-    const stripped = cmd
-        .replace(/%%/g, '\x00')
-        .replace(/%i/g, iconName ? `--icon ${GLib.shell_quote(iconName)}` : '')
-        .replace(/%c/g, name ? GLib.shell_quote(name) : '')
-        .replace(/%k/g, desktopPath ? GLib.shell_quote(desktopPath) : '')
-        .replace(/%[fF]/g, qPaths)
-        .replace(/%[uU]/g, qUris)
-        .replace(/%[dDnNvm]/g, '')
-        .replace(/\x00/g, '%')
-        .trim();
-    const [ok, argv] = GLib.shell_parse_argv(stripped);
-    if (!ok || argv.length === 0) throw new Error(`unparseable Exec: ${cmd}`);
+    const fileUris = paths.map((p) => Gio.File.new_for_path(p).get_uri());
+    let parsed;
+    try {
+        // get_commandline() comes from GKeyFile, which already undid the
+        // string escapes, so parseExec gets the value as is.
+        parsed = parseExec(cmd, {
+            files: paths,
+            urls: [...fileUris, ...uris],
+            icon: iconName,
+            name: info.get_name(),
+            location: desktopPath,
+        });
+    } catch (e) {
+        if (e instanceof ExecError) throw new Error(`unparseable Exec for ${info.get_id() || '?'}: ${e.message}`);
+        throw e;
+    }
+    const { argv } = parsed;
     // An Exec with no file/URL field code still gets what it was asked to open,
     // appended — GIO's rule (`Exec=gedit` opens the file handed to it). URIs as
     // given when there are any, else the paths.
-    if (!/%[fFuU]/.test(cmd.replace(/%%/g, '')) && (paths.length || uris.length)) {
-        argv.push(...(uris.length ? [...paths.map((p) => Gio.File.new_for_path(p).get_uri()), ...uris] : paths));
+    if (!parsed.targets && (paths.length || uris.length)) {
+        argv.push(...(uris.length ? [...fileUris, ...uris] : paths));
     }
     // Path= is the directory the entry asked to start in (GIO honoured it too).
-    const workDir = typeof info.get_string === 'function' ? info.get_string('Path') : null;
-    return spawnArgvOnCore(argv, info.get_id() || '?', workDir || null, extraEnv);
+    // One that is relative, missing or not a directory is ignored, as the-core
+    // does: the app still starts, from our directory, instead of failing.
+    const path = typeof info.get_string === 'function' ? info.get_string('Path') : null;
+    const workDir = path && GLib.path_is_absolute(path) && GLib.file_test(path, GLib.FileTest.IS_DIR)
+        ? path : null;
+    return spawnArgvOnCore(argv, info.get_id() || '?', workDir, extraEnv);
 }
 
 // Spawn an argv the way spawnOnCore does — the layer-shell preload stripped, into
