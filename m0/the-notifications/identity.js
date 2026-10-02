@@ -8,10 +8,12 @@
 //   flatpak:<app id>   /proc/<pid>/root/.flatpak-info, [Application] name=
 //   snap:<name>        an AppArmor label "snap.<name>.<app> (enforce)"
 //   host               neither: an ordinary process of this user
-//   sandbox:unknown    anything that could not be read for certain
+//   unknown:<bus name> anything that could not be read for certain
 //
 // A read that fails for any reason other than "this file or label does not
-// exist" gives sandbox:unknown, the most restricted identity, and never host.
+// exist" gives unknown:<the caller's unique bus name>, never host. It is the
+// most restricted identity: it matches nothing but that one connection, and
+// it shares no limit with any other caller.
 //
 // What this is not: a defence between host processes. They run as the same
 // user and can ptrace or impersonate one another (one can even start itself in
@@ -22,7 +24,11 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 export const HOST = 'host';
-export const UNKNOWN = 'sandbox:unknown';
+// What the parsers and the reader return when they cannot tell. The cache
+// turns it into unknownFor(sender) before anyone sees it.
+export const UNKNOWN = 'unknown';
+export const unknownFor = (sender) => `unknown:${sender}`;
+export const isUnknown = (id) => id === UNKNOWN || (typeof id === 'string' && id.startsWith('unknown:'));
 
 // A sandboxed app with a known id: its notifications are its own, across
 // all of its connections.
@@ -73,7 +79,7 @@ export function parseSnapLabel(label) {
 //    name check only keeps one host app from updating another by mistake.
 //    Closing has no app_name to check, so a host caller closes only what its
 //    own connection posted.
-//  - sandbox:unknown matches nothing but its own connection.
+//  - An unknown identity matches nothing but its own connection.
 export function mayTouch(owner, caller, app = null) {
     if (!owner || !caller) return false;
     if (owner.sender === caller.sender) return true;
@@ -195,17 +201,37 @@ async function readIdentity(conn, sender) {
     return identity;
 }
 
-// Identities by unique bus name. Each name is read once and forgotten when it
-// leaves the bus (unique names are never reused). Bounded: past MAX_CACHED the
-// oldest is forgotten, and past MAX_READING reads in flight a new name is
-// UNKNOWN for that call instead of starting another.
-const MAX_CACHED = 512;
-const MAX_READING = 16;
+// Thrown (as a rejection) when too many identities are being read at once to
+// queue another. The caller answers the D-Bus call with LimitsExceeded.
+export class IdentityLimitError extends Error {}
 
+// Identities by unique bus name. Each name is read once and forgotten when it
+// leaves the bus (unique names are never reused). Bounded:
+//  - past `maxCached` names the oldest is forgotten;
+//  - at most `maxReading` reads run at once, and up to `maxQueued` more names
+//    wait their turn;
+//  - past that, get() rejects with IdentityLimitError and remembers nothing,
+//    so the name is read properly on its next call.
+// Only a read that runs and fails gives the name its unknown identity (or a
+// name that leaves the bus before its read starts, whose calls are moot).
+// `read(conn, sender)` and `watch(conn, sender, onGone)` are for the tests;
+// the defaults read /proc and watch the bus.
 export class IdentityCache {
-    constructor() {
-        this.entries = new Map(); // sender -> {value, promise, watch}
+    constructor({
+        read = readIdentity,
+        watch = watchName,
+        maxCached = 512,
+        maxReading = 16,
+        maxQueued = 64,
+    } = {}) {
+        this.read = read;
+        this.watch = watch;
+        this.maxCached = maxCached;
+        this.maxReading = maxReading;
+        this.maxQueued = maxQueued;
+        this.entries = new Map(); // sender -> {value, promise, resolve, conn, unwatch}
         this.reading = 0;
+        this.queue = []; // [sender, entry] waiting for a read slot
     }
 
     // The identity already known for `sender`, or undefined.
@@ -215,42 +241,76 @@ export class IdentityCache {
 
     // A promise of `sender`'s identity.
     get(conn, sender) {
-        if (typeof sender !== 'string' || !sender.startsWith(':')) return Promise.resolve(UNKNOWN);
+        if (typeof sender !== 'string' || !sender.startsWith(':')) return Promise.resolve(unknownFor(String(sender)));
         const hit = this.entries.get(sender);
         if (hit) return hit.value !== undefined ? Promise.resolve(hit.value) : hit.promise;
-        if (this.reading >= MAX_READING) return Promise.resolve(UNKNOWN);
-        this.reading += 1;
-        const entry = { value: undefined, promise: null, watch: 0 };
-        entry.promise = readIdentity(conn, sender)
-            .catch(() => UNKNOWN)
-            .then((id) => {
-                this.reading -= 1;
-                if (this.entries.get(sender) === entry) entry.value = id;
-                return id;
-            });
+        const startNow = this.reading < this.maxReading;
+        if (!startNow && this.queue.length >= this.maxQueued) {
+            return Promise.reject(new IdentityLimitError('too many callers to identify at once'));
+        }
+        const entry = { value: undefined, promise: null, resolve: null, conn, unwatch: null };
+        entry.promise = new Promise((resolve) => { entry.resolve = resolve; });
         this.entries.set(sender, entry);
         // Forget the name when it leaves the bus. If it has left already, the
         // watch reports that at once.
-        entry.watch = Gio.bus_watch_name_on_connection(conn, sender, Gio.BusNameWatcherFlags.NONE,
-            null, () => this.forget(sender, entry));
-        while (this.entries.size > MAX_CACHED) {
+        entry.unwatch = this.watch(conn, sender, () => this.forget(sender, entry));
+        if (startNow) this._start(sender, entry);
+        else this.queue.push([sender, entry]);
+        while (this.entries.size > this.maxCached) {
             const [oldest, e] = this.entries.entries().next().value;
             this.forget(oldest, e);
         }
         return entry.promise;
     }
 
+    _start(sender, entry) {
+        this.reading += 1;
+        Promise.resolve()
+            .then(() => this.read(entry.conn, sender))
+            .catch(() => UNKNOWN)
+            .then((id) => {
+                this.reading -= 1;
+                const identity = isUnknown(id) || typeof id !== 'string' ? unknownFor(sender) : id;
+                if (this.entries.get(sender) === entry) entry.value = identity;
+                entry.resolve(identity);
+                this._next();
+            });
+    }
+
+    _next() {
+        while (this.reading < this.maxReading && this.queue.length) {
+            const [sender, entry] = this.queue.shift();
+            if (this.entries.get(sender) === entry) {
+                this._start(sender, entry);
+            } else {
+                // Gone from the bus (or evicted) while it waited: nothing to
+                // read, and its calls are moot.
+                entry.resolve(unknownFor(sender));
+            }
+        }
+    }
+
     forget(sender, entry) {
         if (this.entries.get(sender) !== entry) return;
         this.entries.delete(sender);
-        if (entry.watch) {
-            const w = entry.watch;
-            entry.watch = 0;
-            // Not from inside the watcher's own callback.
-            GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-                Gio.bus_unwatch_name(w);
-                return GLib.SOURCE_REMOVE;
-            });
-        }
+        const unwatch = entry.unwatch;
+        entry.unwatch = null;
+        unwatch?.();
     }
+}
+
+// Calls `onGone` once `sender` has left the bus (at once if it already has).
+// Returns a function that stops watching.
+function watchName(conn, sender, onGone) {
+    let id = Gio.bus_watch_name_on_connection(conn, sender, Gio.BusNameWatcherFlags.NONE, null, () => onGone());
+    return () => {
+        if (!id) return;
+        const w = id;
+        id = 0;
+        // Not from inside the watcher's own callback.
+        GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            Gio.bus_unwatch_name(w);
+            return GLib.SOURCE_REMOVE;
+        });
+    };
 }

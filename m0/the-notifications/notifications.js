@@ -39,7 +39,7 @@ import {
     clampText, stripTags, iconText, parseActions, IdAllocator, SenderRateLimiter, TokenBucket,
     QuietTracker, chooseDisplay,
 } from './limits.js';
-import { HOST, UNKNOWN, mayTouch, IdentityCache } from './identity.js';
+import { HOST, isAppIdentity, mayTouch, IdentityCache, IdentityLimitError } from './identity.js';
 
 const FDO_XML = `
 <node>
@@ -107,23 +107,25 @@ const MAX_HISTORY_PER_GROUP = 20;
 const CHANGED_COALESCE_MS = 100;
 
 // How Notify is limited. Who is calling is the caller's sandbox identity
-// (identity.js): a Flatpak or snap app id, host, or sandbox:unknown.
-//  - Rate. A sandboxed caller has one token bucket per identity (20 at once,
-//    4 a second), however many connections it opens. A host caller has one
-//    per connection. Past it, notifications are dropped: not stored, not shown.
+// (identity.js): a Flatpak or snap app id, host, or unknown:<bus name> when it
+// could not be read. An unknown identity belongs to one connection only.
+//  - Rate. A Flatpak or snap has one token bucket per app id (20 at once,
+//    4 a second), however many connections it opens. Host and unknown callers
+//    have one per connection. Past it, notifications are dropped: not stored,
+//    not shown.
 //  - Storing. Within that, a notification is always stored. That is bounded:
 //    the fields are capped (limits.js), the history holds 50 entries, and one
-//    sandboxed identity, one host connection or one host app_name at most 20.
+//    app id, one connection or one host app_name at most 20.
 //  - Showing (a toast, its image, the sound) is the expensive part.
-//    Critical notifications always get all of it. A sandboxed app's are always
-//    shown too: its own bucket is the limit, and it cannot get another. A host
-//    caller can open new connections for new buckets, so its notifications
-//    share a display budget (10 at once, 2 a second). When that is spent, a
-//    host app that has posted nothing for 10 seconds still gets its toast from
-//    a smaller budget (5 at once, 1 a second), and an update to a toast on
-//    screen is shown without its image and sound. Anything else stays in
-//    history unshown and is reported closed, as under Do Not Disturb.
-//    chooseDisplay in limits.js makes this choice.
+//    Critical notifications always get all of it. A Flatpak's or snap's are
+//    always shown too: its own bucket is the limit, and it cannot get another.
+//    Host and unknown callers can open new connections for new buckets, so
+//    their notifications share a display budget (10 at once, 2 a second).
+//    When that is spent, an app that has posted nothing for 10 seconds still
+//    gets its toast from a smaller budget (5 at once, 1 a second), and an
+//    update to a toast on screen is shown without its image and sound.
+//    Anything else stays in history unshown and is reported closed, as under
+//    Do Not Disturb. chooseDisplay in limits.js makes this choice.
 // A host process can always open more connections, or post critical
 // notifications with images, faster than this daemon would like. It runs as
 // the same user and could do worse; the limits that matter are the ones a
@@ -134,8 +136,8 @@ const monotonicMs = () => GLib.get_monotonic_time() / 1000;
 const rate = new SenderRateLimiter({ burst: 20, perSecond: 4, now: monotonicMs });
 const displayBudget = new TokenBucket({ burst: 10, perSecond: 2, now: monotonicMs });
 const quietBudget = new TokenBucket({ burst: 5, perSecond: 1, now: monotonicMs });
-// Keyed by identity, and by app_name too for host callers, so no sandboxed
-// app can reset another app's timer.
+// Keyed by identity, and by app_name too for host callers, so no Flatpak or
+// snap can reset another app's timer.
 const quietApps = new QuietTracker({ quietMs: QUIET_MS, now: monotonicMs });
 const identities = new IdentityCache();
 const history = []; // newest first: {id, app, summary, body, iconName, urgency, when, actions:[{key,label}], unread}
@@ -631,8 +633,8 @@ function urgencyOf(hints) {
 }
 
 // The history groups a notification counts toward, each holding at most
-// MAX_HISTORY_PER_GROUP entries: a sandboxed identity, or a host connection and
-// a host app_name.
+// MAX_HISTORY_PER_GROUP entries: a Flatpak or snap app id, an unknown caller's
+// connection, or a host connection and a host app_name.
 function historyGroups(caller, app) {
     if (caller.identity !== HOST) return [caller.identity];
     return app ? [`conn:${caller.sender}`, `host-app:${app}`] : [`conn:${caller.sender}`];
@@ -693,7 +695,9 @@ function emitClosedTo(conn, sender, id, reason) {
 function notify(caller, conn, appName, replacesId, appIcon, summary, body, actions, hints, expireTimeout) {
     pruneOwners();
     const { sender, identity } = caller;
-    const sandboxed = identity !== HOST;
+    // Limits are per app id for a Flatpak or snap; per connection otherwise
+    // (an unknown identity names its connection).
+    const limitKey = identity === HOST ? sender : identity;
     // A replaces_id the caller may replace (mayTouch) updates that
     // notification in place (same id, no NotificationClosed). Any other
     // replaces_id (another app's, one from before a daemon restart, one never
@@ -702,8 +706,8 @@ function notify(caller, conn, appName, replacesId, appIcon, summary, body, actio
     const app = clampText(appName, MAX_APP_NAME);
     const known = mayTouchId(replacesId, caller, app);
     const urgency = urgencyOf(hints);
-    if (!rate.take(sandboxed ? identity : sender)) {
-        logRateLimited(sandboxed ? identity : sender);
+    if (!rate.take(limitKey)) {
+        logRateLimited(limitKey);
         // Nothing is shown or stored. A replacement leaves the notification it
         // would have updated; a new one gets an id that is closed again at once,
         // so a client waiting for the close does not wait forever.
@@ -716,9 +720,9 @@ function notify(caller, conn, appName, replacesId, appIcon, summary, body, actio
     const display = chooseDisplay({
         dnd,
         critical: urgency === URGENCY_CRITICAL,
-        sandboxed,
+        sandboxed: isAppIdentity(identity),
         onScreen: known && liveToasts.has(id),
-        quiet: quietApps.wasQuiet(sandboxed ? identity : `host:${app || sender}`),
+        quiet: quietApps.wasQuiet(identity === HOST ? `host:${app || sender}` : identity),
     }, displayBudget, quietBudget);
     if (known) removeToast(id);
 
@@ -766,10 +770,17 @@ function notify(caller, conn, appName, replacesId, appIcon, summary, body, actio
 }
 
 // Notify and CloseNotification calls waiting for their caller's identity to be
-// read. Each holds its arguments, so past this many a caller whose identity is
-// not known yet is treated as sandbox:unknown for that call.
-const MAX_WAITING = 32;
+// read. Each holds its arguments, so past this many a call is refused with
+// LimitsExceeded, as is one whose caller cannot even be queued for a read
+// (IdentityCache). A refused call changes nothing; the client may try again.
+// No call ever goes ahead under an identity that was not read.
+const MAX_WAITING = 64;
 let waiting = 0;
+
+function refuseBusy(invocation) {
+    invocation.return_dbus_error('org.freedesktop.DBus.Error.LimitsExceeded',
+        'too many notifications are waiting; try again');
+}
 
 // Calls `then` with the caller ({sender, identity}) of `invocation`. Calls from
 // one connection keep their order: they wait on the same read.
@@ -781,15 +792,19 @@ function withCaller(invocation, then) {
         return;
     }
     if (waiting >= MAX_WAITING) {
-        then({ sender, identity: UNKNOWN });
+        refuseBusy(invocation);
         return;
     }
     waiting += 1;
-    identities.get(invocation.get_connection(), sender)
-        .catch(() => UNKNOWN)
-        .then((identity) => {
+    identities.get(invocation.get_connection(), sender).then(
+        (identity) => {
             waiting -= 1;
             then({ sender, identity });
+        },
+        (e) => {
+            waiting -= 1;
+            if (!(e instanceof IdentityLimitError)) logError(e, 'the-notifications: identity read failed');
+            refuseBusy(invocation);
         });
 }
 
@@ -811,7 +826,7 @@ const fdoService = {
     },
     CloseNotificationAsync(params, invocation) {
         // The connection that posted the id may close it, and so may a
-        // sandboxed app with the same app id (mayTouch). Another app's id, or
+        // Flatpak or snap with the same app id (mayTouch). Another app's id, or
         // one not in use, is ignored without an error, so the reply does not
         // tell a caller which ids exist. A closed notification also leaves the
         // history, as in GNOME Shell: an app closes one when it no longer

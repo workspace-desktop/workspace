@@ -202,10 +202,10 @@ export class QuietTracker {
 // How to show a notification the daemon has accepted: 'full' (toast, image,
 // sound), 'plain' (toast with the generic icon and no sound) or 'none' (kept
 // in history only). Critical ones always get 'full', even under Do Not
-// Disturb. A sandboxed caller's are shown in full (its own rate limit is the
-// bound). A host caller's take a token from `display`, or from `quietBudget`
-// when its app was quiet; an update to a toast on screen is shown plain when
-// both are spent. The daemon's comment above its rate limits describes the
+// Disturb. A Flatpak's or snap's (`sandboxed`) are shown in full: its own
+// rate limit, per app id, is the bound. Host and unknown callers' take a token
+// from `display`, or from `quietBudget` when their app was quiet; an update to
+// a toast on screen is shown plain when both are spent. The daemon's comment above its rate limits describes the
 // model.
 export function chooseDisplay({ dnd, critical, sandboxed, onScreen, quiet }, display, quietBudget) {
     if (critical) return 'full';

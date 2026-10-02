@@ -1,7 +1,11 @@
 // Headless checks of identity.js: .flatpak-info and AppArmor label parsing,
 // and who may replace or close whose notification. No bus.
 //   dbus-run-session -- gjs -m m0/the-notifications/tests/identity.test.js
-import { HOST, UNKNOWN, isAppIdentity, parseFlatpakInfo, parseSnapLabel, mayTouch } from '../identity.js';
+import GLib from 'gi://GLib';
+import {
+    HOST, UNKNOWN, isAppIdentity, isUnknown, unknownFor, parseFlatpakInfo, parseSnapLabel, mayTouch,
+    IdentityCache, IdentityLimitError,
+} from '../identity.js';
 
 let failed = 0;
 function check(name, cond) {
@@ -38,7 +42,9 @@ check('a snap label with odd characters is unknown', parseSnapLabel('snap.Bad_Na
 check('no label is not a snap', parseSnapLabel(null) === null);
 
 check('flatpak and snap ids are app identities', isAppIdentity('flatpak:a.b') && isAppIdentity('snap:x'));
-check('host and unknown are not', !isAppIdentity(HOST) && !isAppIdentity(UNKNOWN));
+check('host and unknown are not', !isAppIdentity(HOST) && !isAppIdentity(unknownFor(':1.5')));
+check('an unknown identity names its connection', unknownFor(':1.5') === 'unknown::1.5');
+check('unknown identities are recognised', isUnknown(UNKNOWN) && isUnknown(unknownFor(':1.5')) && !isUnknown(HOST));
 
 // ---- mayTouch
 const own = (sender, identity, app) => ({ sender, identity, app });
@@ -60,10 +66,84 @@ check('a host caller with an empty app_name may not', !mayTouch(own(':1.20', HOS
 check('a host caller may not close another connection\'s', !mayTouch(osd, { sender: ':1.21', identity: HOST }, null));
 check('a flatpak may not touch a host notification under its name',
     !mayTouch(osd, { sender: ':1.22', identity: 'flatpak:com.evil.App' }, 'osd'));
-const unknown = own(':1.30', UNKNOWN, 'x');
-check('unknown matches its own connection', mayTouch(unknown, { sender: ':1.30', identity: UNKNOWN }, 'x'));
-check('unknown never matches another connection', !mayTouch(unknown, { sender: ':1.31', identity: UNKNOWN }, 'x'));
+const unknown = own(':1.30', unknownFor(':1.30'), 'x');
+check('unknown matches its own connection', mayTouch(unknown, { sender: ':1.30', identity: unknownFor(':1.30') }, 'x'));
+check('unknown never matches another connection',
+    !mayTouch(unknown, { sender: ':1.31', identity: unknownFor(':1.31') }, 'x'));
+check('unknown does not match even with the bare marker',
+    !mayTouch(own(':1.30', UNKNOWN, 'x'), { sender: ':1.31', identity: UNKNOWN }, 'x'));
 check('a missing owner (the crash notice) is never touched', !mayTouch(undefined, { sender: ':1.1', identity: HOST }, 'Workspace'));
+
+// ---- IdentityCache, with a fake reader and watcher
+// Each read waits until the test settles it: reads[sender](identity).
+const reads = {};
+const gone = {};
+const fakeCache = (opts = {}) => new IdentityCache({
+    read: (conn, sender) => new Promise((resolve, reject) => {
+        reads[sender] = resolve;
+        reads[`${sender}!`] = reject;
+    }),
+    watch: (conn, sender, onGone) => { gone[sender] = onGone; return () => {}; },
+    ...opts,
+});
+const tick = () => new Promise((r) => GLib.idle_add(GLib.PRIORITY_DEFAULT, () => { r(); return GLib.SOURCE_REMOVE; }));
+
+async function cacheTests() {
+    // A read that fails gives that connection its own unknown identity.
+    let c = fakeCache();
+    const pa = c.get(null, ':1.40');
+    const pb = c.get(null, ':1.41');
+    await tick();
+    reads[':1.40'](UNKNOWN);
+    reads[':1.41!'](new Error('EACCES'));
+    const [a, b] = await Promise.all([pa, pb]);
+    check('a failed read is unknown for that connection', a === unknownFor(':1.40'));
+    check('a thrown read is unknown for that connection', b === unknownFor(':1.41'));
+    check('two failed reads do not share an identity', a !== b);
+    check('the result is cached', c.peek(':1.40') === a);
+
+    // Past the read limit names queue; past the queue get() refuses, and the
+    // refusal is not remembered.
+    c = fakeCache({ maxReading: 1, maxQueued: 1 });
+    const p1 = c.get(null, ':1.50');
+    const p2 = c.get(null, ':1.51');
+    const p2again = c.get(null, ':1.51');
+    let refused = false;
+    await c.get(null, ':1.52').catch((e) => { refused = e instanceof IdentityLimitError; });
+    check('a full queue refuses with IdentityLimitError', refused);
+    check('a refused name is not cached', c.peek(':1.52') === undefined && !c.entries.has(':1.52'));
+    check('a second call for a queued name waits on the same read', p2 === p2again);
+    await tick();
+    check('only one read runs at a time', reads[':1.50'] && !reads[':1.51']);
+    reads[':1.50']('flatpak:org.example.One');
+    check('the first name resolves', (await p1) === 'flatpak:org.example.One');
+    await tick();
+    check('the queued name is read next', !!reads[':1.51']);
+    reads[':1.51'](HOST);
+    check('the queued name resolves', (await p2) === HOST);
+    const p3 = c.get(null, ':1.52');
+    await tick();
+    reads[':1.52']('snap:vlc');
+    check('a name refused earlier is read on its next call', (await p3) === 'snap:vlc');
+
+    // A name that leaves the bus is forgotten.
+    gone[':1.52']();
+    check('a name that left the bus is forgotten', c.peek(':1.52') === undefined);
+
+    // A queued name that leaves before its turn is not read.
+    c = fakeCache({ maxReading: 1, maxQueued: 4 });
+    const q1 = c.get(null, ':1.60');
+    const q2 = c.get(null, ':1.61');
+    gone[':1.61']();
+    await tick();
+    reads[':1.60'](HOST);
+    await q1;
+    check('a queued name that left is not read', (await q2) === unknownFor(':1.61'));
+}
+
+const loop = new GLib.MainLoop(null, false);
+cacheTests().catch((e) => { print(`FAIL cache tests threw: ${e}`); failed += 1; }).finally(() => loop.quit());
+loop.run();
 
 if (failed) {
     print(`identity.test.js: ${failed} failed`);
