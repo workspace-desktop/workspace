@@ -194,20 +194,23 @@ impl CompositorHandler for TheCore {
         resize_grab::handle_commit(&mut self.space, surface);
         self.handle_layer_commit(surface);
         // A dialog may set its parent AFTER the initial map; in Mixed mode, re-check
-        // on commit and float it if it now qualifies (no-op for other layouts).
-        self.maybe_autofloat(surface);
+        // on commit and float it if it now qualifies (no-op for other layouts). Only
+        // the toplevel's own commits can change what the check reads.
+        if toplevel_committed && toplevel_root.as_ref() == Some(surface) {
+            self.maybe_autofloat(surface);
+        }
 
-        // Title/app_id/state/size changes arrive as commits: refresh the Windows1
-        // snapshot — but only when THIS window's record changed. The refresh is
-        // diff-guarded on the bus side, yet building it walks every window and every
-        // surface tree (preferred scales); at a video player's frame rate that was
-        // the compositor's busiest path for nothing.
-        if toplevel_committed
-            && toplevel_root
+        // Title/app_id/state/size changes arrive as commits: publish the Windows1
+        // snapshot, but only when THIS window's record changed, and at a limited
+        // rate. Building it walks every window and every surface tree (preferred
+        // scales), and each publish makes every bar re-read the window list.
+        if toplevel_committed {
+            if let Some(change) = toplevel_root
                 .as_ref()
-                .is_some_and(|root| self.toplevel_snapshot_changed(root))
-        {
-            self.refresh_windows_snapshot();
+                .and_then(|root| self.toplevel_snapshot_change(root))
+            {
+                self.note_windows_change(change);
+            }
         }
 
         if let Some(win) = newly_mapped {
@@ -1467,6 +1470,14 @@ impl TheCore {
         else {
             return;
         };
+        // Most commits are new frames of a video or a game and change nothing the
+        // check below reads: skip them. It runs when the window's inputs changed,
+        // after an arrange, and on the first commit once a pointer grab that held
+        // back the settle centre is over.
+        let grabbed = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
+        if !autofloat_gate(&window, self.layout_epoch, grabbed) {
+            return;
+        }
         // Per-app permanent float: sync this window's force_float flag from the app_id
         // set (app_id may only arrive a commit or two after mapping), so the autofloat
         // check below sees it — but NOT once the window's placement was already decided
@@ -1499,8 +1510,8 @@ impl TheCore {
         // after we drop its forced size; centre it ONCE then (settle_recenter consumes
         // its pending flag, so it stays put afterwards and is freely movable). Skip
         // while a pointer grab is live — a Super+drag mustn't be fought by the centre —
-        // the flag survives, so the next post-grab commit retries it.
-        let grabbed = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
+        // the flag survives, so the next post-grab commit retries it (the gate above
+        // lets that commit through).
         if !grabbed {
             let recentered = self
                 .with_layout_on(&out, |layout, space, area| {
@@ -1860,6 +1871,109 @@ impl TheCore {
     }
 }
 
+/// What `maybe_autofloat` read on its last run for one toplevel, and whether a
+/// pointer grab made it skip the settle centre. Generic over the key so the
+/// decision can be tested without a Wayland surface.
+#[derive(Debug)]
+struct GateMemory<K> {
+    key: Option<K>,
+    retry_after_grab: bool,
+}
+
+impl<K> Default for GateMemory<K> {
+    fn default() -> Self {
+        Self {
+            key: None,
+            retry_after_grab: false,
+        }
+    }
+}
+
+impl<K> GateMemory<K> {
+    /// Whether the check should run on this commit. `same` compares the stored key
+    /// with the inputs now; `make` builds a new key only when they differ.
+    fn step(
+        &mut self,
+        same: impl FnOnce(&K) -> bool,
+        make: impl FnOnce() -> K,
+        grabbed: bool,
+    ) -> bool {
+        if !self.key.as_ref().is_some_and(same) {
+            self.key = Some(make());
+            self.retry_after_grab = grabbed;
+            return true;
+        }
+        if self.retry_after_grab && !grabbed {
+            self.retry_after_grab = false;
+            return true;
+        }
+        // Inputs unchanged. A grab that starts now cannot need the settle
+        // centre: that is only ever pending right after a run.
+        false
+    }
+}
+
+/// The inputs `maybe_autofloat` decides from: the app_id (per-app float pins),
+/// the parent (a dialog), the size limits (a fixed-size window) and the arrange
+/// epoch (an arrange may move the window into a layout that has not placed it).
+#[derive(Debug)]
+struct AutofloatKey {
+    app_id: Option<String>,
+    parent: Option<smithay::reexports::wayland_server::backend::ObjectId>,
+    min_size: (i32, i32),
+    max_size: (i32, i32),
+    epoch: u64,
+}
+
+struct AutofloatSeen(std::cell::RefCell<GateMemory<AutofloatKey>>);
+
+/// Whether `maybe_autofloat` needs to run for this commit of `window`. Compares in
+/// place, so an unchanged commit allocates nothing.
+fn autofloat_gate(window: &Window, epoch: u64, grabbed: bool) -> bool {
+    let Some(toplevel) = window.toplevel() else {
+        return false;
+    };
+    let parent = toplevel.parent().map(|p| p.id());
+    with_states(toplevel.wl_surface(), |states| {
+        let (min_size, max_size) = {
+            let mut cached = states
+                .cached_state
+                .get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
+            let c = cached.current();
+            ((c.min_size.w, c.min_size.h), (c.max_size.w, c.max_size.h))
+        };
+        let data = states
+            .data_map
+            .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+            .map(|d| d.lock().unwrap_or_else(|e| e.into_inner()));
+        let app_id = data.as_ref().and_then(|g| g.app_id.as_deref());
+        states
+            .data_map
+            .insert_if_missing(|| AutofloatSeen(std::cell::RefCell::new(GateMemory::default())));
+        let Some(seen) = states.data_map.get::<AutofloatSeen>() else {
+            return true;
+        };
+        let mut memory = seen.0.borrow_mut();
+        memory.step(
+            |k| {
+                k.epoch == epoch
+                    && k.min_size == min_size
+                    && k.max_size == max_size
+                    && k.app_id.as_deref() == app_id
+                    && k.parent == parent
+            },
+            || AutofloatKey {
+                app_id: app_id.map(str::to_string),
+                parent: parent.clone(),
+                min_size,
+                max_size,
+                epoch,
+            },
+            grabbed,
+        )
+    })
+}
+
 /// How a layer surface asked for the keyboard: exclusive (a modal owner), on demand
 /// (keyboard on click, given back on a window click), or not at all.
 fn layer_keyboard_interactivity(layer: &LayerSurface) -> KeyboardInteractivity {
@@ -2072,3 +2186,39 @@ impl smithay::wayland::xdg_system_bell::XdgSystemBellHandler for TheCore {
 }
 smithay::delegate_xdg_system_bell!(TheCore);
 smithay::delegate_viewporter!(TheCore);
+
+#[cfg(test)]
+mod autofloat_gate_tests {
+    use super::GateMemory;
+
+    #[test]
+    fn runs_on_first_commit_and_on_change_only() {
+        let mut m = GateMemory::<u32>::default();
+        assert!(m.step(|k| *k == 1, || 1, false));
+        // A video's frames: same inputs, nothing to do.
+        for _ in 0..100 {
+            assert!(!m.step(|k| *k == 1, || 1, false));
+        }
+        assert!(m.step(|k| *k == 2, || 2, false));
+        assert!(!m.step(|k| *k == 2, || 2, false));
+    }
+
+    #[test]
+    fn a_run_during_a_grab_retries_once_the_grab_ends() {
+        let mut m = GateMemory::<u32>::default();
+        assert!(m.step(|k| *k == 1, || 1, true));
+        // Still grabbed: the settle centre is still held back.
+        assert!(!m.step(|k| *k == 1, || 1, true));
+        // First commit after the grab: run once more, then rest.
+        assert!(m.step(|k| *k == 1, || 1, false));
+        assert!(!m.step(|k| *k == 1, || 1, false));
+    }
+
+    #[test]
+    fn a_grab_that_starts_later_does_not_reopen_the_gate() {
+        let mut m = GateMemory::<u32>::default();
+        assert!(m.step(|k| *k == 1, || 1, false));
+        assert!(!m.step(|k| *k == 1, || 1, true));
+        assert!(!m.step(|k| *k == 1, || 1, false));
+    }
+}

@@ -393,7 +393,7 @@ pub struct TheCore {
     /// here and that thread does the blocking zbus emit (`ActiveChanged`,
     /// `Overview1.StateChanged`) — which must NOT run on the calloop thread. `None` if
     /// no session bus was available at startup (or the emit thread couldn't spawn).
-    pub bus_signal_tx: Option<std::sync::mpsc::Sender<BusSignal>>,
+    pub bus_signal_tx: Option<bus::SignalSender>,
     /// A clone of the calloop `DbusCmd` sender, so the private control channel's reader
     /// thread (see [`crate::control`]) can marshal privileged captures onto the same
     /// compositor-thread dispatch the session bus uses. `None` if the bus never started.
@@ -449,6 +449,15 @@ pub struct TheCore {
     /// The armed confirm-window watchdog for an unconfirmed `Outputs1.Apply`
     /// (fires [`Self::revert_pending_outputs`]). At most one outstanding.
     pub display_revert_timer: Option<smithay::reexports::calloop::RegistrationToken>,
+    /// Rate limit for commit-driven Windows1 publishes (see [`crate::windows`]).
+    pub windows_throttle: crate::windows::WindowsThrottle,
+    /// The timer that sends the trailing Windows1 publish, and when it fires.
+    pub windows_publish_timer:
+        Option<(smithay::reexports::calloop::RegistrationToken, std::time::Instant)>,
+    /// Bumped by every [`Self::arrange_all`]. A window's per-commit autofloat check
+    /// runs again after a change here, since an arrange can hand it to a layout
+    /// that has not decided its placement yet.
+    pub layout_epoch: u64,
 
     /// Session-exit fade: set (to the start instant, as start_time elapsed) by
     /// `Core1.Quit`; the scene fades to black over ~320ms, THEN the loop stops.
@@ -883,6 +892,9 @@ impl TheCore {
             portal_guard: RespawnGuard::default(),
             displays: crate::displays::DisplayState::new(),
             display_revert_timer: None,
+            windows_throttle: Default::default(),
+            windows_publish_timer: None,
+            layout_epoch: 0,
             shutdown_fade_started: None,
             hotplug_pulse_started: None,
             shutdown_fade_buffer: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 1.0]),
@@ -935,7 +947,7 @@ impl TheCore {
         event_loop: &mut EventLoop<'static, CalloopData>,
         shared: Arc<SharedState>,
     ) -> (
-        Option<std::sync::mpsc::Sender<BusSignal>>,
+        Option<bus::SignalSender>,
         Option<calloop::channel::Sender<DbusCmd>>,
     ) {
         let (cmd_tx, cmd_channel) = channel::<DbusCmd>();
@@ -1078,20 +1090,18 @@ impl TheCore {
         // stall the single calloop thread — freezing input AND render — if the bus
         // socket buffer were full (a slow/wedged dbus-daemon or an unresponsive peer).
         // The compositor just sends a BusSignal down this channel (non-blocking); this
-        // thread owns the connection and does the blocking emit. Strict FIFO (single
-        // producer + consumer), so signals are never reordered. The channel is
-        // UNBOUNDED: under a wedged bus it grows, but each entry is tiny and the
-        // emission rate is human-driven, so this is the deliberate tradeoff vs.
-        // stalling the calloop thread. (If a client ever drives changes fast enough to
-        // matter, coalesce to the latest pending end-state.) If the thread can't
-        // spawn, we degrade to no signals rather than aborting — method calls still work.
-        let (sig_tx, sig_rx) = std::sync::mpsc::channel::<BusSignal>();
+        // thread owns the connection and does the blocking emit. The queue keeps one
+        // waiting signal per kind (see `bus::SignalSender`): a newer `Changed` replaces
+        // an unsent one, so a wedged bus holds at most a handful of entries however
+        // fast a client changes its title. If the thread can't spawn, we degrade to
+        // no signals rather than aborting — method calls still work.
+        let (sig_tx, sig_rx) = bus::signal_queue();
         match std::thread::Builder::new()
             .name("the-core-bus-emit".into())
             .spawn(move || {
                 // recv() blocks (keeping `conn` alive) until the compositor drops the
                 // Sender at shutdown, then the loop ends and the connection is dropped.
-                while let Ok(sig) = sig_rx.recv() {
+                while let Some(sig) = sig_rx.recv() {
                     let res = match &sig {
                         BusSignal::ActiveChanged(id) => bus::emit_active_changed(&conn, *id),
                         BusSignal::WorkspacesChanged(count) => {
@@ -2075,6 +2085,7 @@ impl TheCore {
     /// Arrange EVERY output's layout. Replaces the old single `arrange`, which laid
     /// every window in the session out over one screen's rect.
     pub fn arrange_all(&mut self) {
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
         // Prune layouts for monitors that are gone first, or every connector name ever
         // seen would keep a layout (and its per-window state) alive for the session.
         let live: std::collections::HashSet<String> =

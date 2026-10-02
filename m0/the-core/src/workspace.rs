@@ -828,6 +828,8 @@ impl TheCore {
             self.with_layout_in(&out, at, |layout, space, area| {
                 layout.map_new(space, area, window.clone())
             });
+            // A new layout may want to centre it once it settles (autofloat gate).
+            self.layout_epoch = self.layout_epoch.wrapping_add(1);
         } else {
             self.workspaces[target].stashed.push((window.clone(), loc));
             // Deactivate while stashed, mirroring activate_workspace's stash path.
@@ -1206,6 +1208,8 @@ impl TheCore {
             self.with_layout_in(&out, at, |layout, space, area| {
                 layout.map_new(space, area, window.clone())
             });
+            // A new layout may want to centre it once it settles (autofloat gate).
+            self.layout_epoch = self.layout_epoch.wrapping_add(1);
         } else {
             self.workspaces[target].stashed.push((window, loc));
             let kind = self.workspaces[target].kind;

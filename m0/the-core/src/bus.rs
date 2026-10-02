@@ -205,6 +205,108 @@ pub enum BusSignal {
     LayoutsChanged(String),
 }
 
+/// The compositor's end of the queue to the bus-emit thread.
+///
+/// Every [`BusSignal`] describes current state, and a newer signal of the same kind
+/// replaces an older one that is still waiting: a client re-reads the property on
+/// `Windows1.Changed`, and a second queued `Changed` behind the first tells it
+/// nothing new. So the queue holds at most one signal per kind, and a wedged bus
+/// cannot grow the compositor's memory however fast windows change. The replaced
+/// signal's slot is dropped and the newcomer goes to the back, so the kinds still
+/// reach the bus in the order of their latest change.
+pub struct SignalSender(Arc<SignalQueue>);
+
+/// The bus-emit thread's end of the queue; see [`SignalSender`].
+pub struct SignalReceiver(Arc<SignalQueue>);
+
+struct SignalQueue {
+    state: std::sync::Mutex<SignalQueueState>,
+    ready: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct SignalQueueState {
+    pending: std::collections::VecDeque<BusSignal>,
+    sender_gone: bool,
+    receiver_gone: bool,
+}
+
+/// The emit thread is gone, so the signal went nowhere.
+#[derive(Debug)]
+pub struct SignalQueueClosed;
+
+impl std::fmt::Display for SignalQueueClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the bus-emit thread has exited")
+    }
+}
+
+impl std::error::Error for SignalQueueClosed {}
+
+/// A connected sender/receiver pair.
+pub fn signal_queue() -> (SignalSender, SignalReceiver) {
+    let q = Arc::new(SignalQueue {
+        state: std::sync::Mutex::new(SignalQueueState::default()),
+        ready: std::sync::Condvar::new(),
+    });
+    (SignalSender(q.clone()), SignalReceiver(q))
+}
+
+impl SignalQueue {
+    /// The state, even if a panicking holder poisoned the lock: the queue holds
+    /// plain data, and a lost signal is better than a second panic.
+    fn lock(&self) -> std::sync::MutexGuard<'_, SignalQueueState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl SignalSender {
+    /// Queue `sig`, replacing a waiting signal of the same kind. Never blocks on
+    /// the bus: the lock is only ever held for a queue edit.
+    pub fn send(&self, sig: BusSignal) -> Result<(), SignalQueueClosed> {
+        let mut st = self.0.lock();
+        if st.receiver_gone {
+            return Err(SignalQueueClosed);
+        }
+        let kind = std::mem::discriminant(&sig);
+        st.pending.retain(|p| std::mem::discriminant(p) != kind);
+        st.pending.push_back(sig);
+        drop(st);
+        self.0.ready.notify_one();
+        Ok(())
+    }
+}
+
+impl Drop for SignalSender {
+    fn drop(&mut self) {
+        self.0.lock().sender_gone = true;
+        self.0.ready.notify_all();
+    }
+}
+
+impl SignalReceiver {
+    /// The next signal, waiting for one if the queue is empty. `None` once the
+    /// sender is gone and everything it queued has been taken.
+    pub fn recv(&self) -> Option<BusSignal> {
+        let mut st = self.0.lock();
+        loop {
+            if let Some(sig) = st.pending.pop_front() {
+                return Some(sig);
+            }
+            if st.sender_gone {
+                return None;
+            }
+            st = self.0.ready.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for SignalReceiver {
+    fn drop(&mut self) {
+        self.0.lock().receiver_gone = true;
+    }
+}
+
 /// One toplevel's Windows1 record (spec §7.6). `output`/`states` are additive fields
 /// the snapshot doesn't carry yet (single output; no maximize/minimize tracking) —
 /// the property serializer emits them with today's constants.
@@ -1466,4 +1568,62 @@ pub fn emit_outputs_changed(conn: &Connection) -> zbus::Result<()> {
     let object_server = conn.object_server();
     let iface = object_server.interface::<_, Outputs1>(OUTPUTS_PATH)?;
     zbus::block_on(Outputs1::changed(iface.signal_emitter()))
+}
+
+#[cfg(test)]
+mod signal_queue_tests {
+    use super::{signal_queue, BusSignal};
+
+    fn drain(rx: &super::SignalReceiver, n: usize) -> Vec<String> {
+        (0..n).map(|_| format!("{:?}", rx.recv().unwrap())).collect()
+    }
+
+    #[test]
+    fn a_newer_signal_replaces_a_waiting_one_of_the_same_kind() {
+        let (tx, rx) = signal_queue();
+        for _ in 0..1000 {
+            tx.send(BusSignal::WindowsChanged).unwrap();
+        }
+        tx.send(BusSignal::FocusChanged(1)).unwrap();
+        tx.send(BusSignal::FocusChanged(7)).unwrap();
+        drop(tx);
+        // A thousand Changed while the bus was busy are one Changed, and only the
+        // latest focus is worth sending.
+        assert_eq!(drain(&rx, 2), ["WindowsChanged", "FocusChanged(7)"]);
+        assert!(rx.recv().is_none());
+    }
+
+    #[test]
+    fn the_queue_holds_one_signal_per_kind_in_latest_change_order() {
+        let (tx, rx) = signal_queue();
+        tx.send(BusSignal::ActiveChanged(1)).unwrap();
+        tx.send(BusSignal::WindowsChanged).unwrap();
+        tx.send(BusSignal::ActiveChanged(2)).unwrap();
+        tx.send(BusSignal::OutputsChanged).unwrap();
+        drop(tx);
+        assert_eq!(
+            drain(&rx, 3),
+            ["WindowsChanged", "ActiveChanged(2)", "OutputsChanged"]
+        );
+        assert!(rx.recv().is_none());
+    }
+
+    #[test]
+    fn send_fails_once_the_emit_thread_is_gone() {
+        let (tx, rx) = signal_queue();
+        drop(rx);
+        assert!(tx.send(BusSignal::WindowsChanged).is_err());
+    }
+
+    #[test]
+    fn recv_wakes_for_a_signal_from_another_thread() {
+        let (tx, rx) = signal_queue();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            tx.send(BusSignal::WorkspacesChanged(3)).unwrap();
+        });
+        assert_eq!(format!("{:?}", rx.recv().unwrap()), "WorkspacesChanged(3)");
+        t.join().unwrap();
+        assert!(rx.recv().is_none());
+    }
 }
