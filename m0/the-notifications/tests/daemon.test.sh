@@ -70,7 +70,24 @@ done
 check "an exited poster's id is replaced under its app_name" "u $osd" "u $replaced"
 other="$(busn other-osd "$osd" 'not the volume')"
 check_not "an exited poster's id is not replaced under another app_name" "u $osd." "u $other."
+# Two scripts started back to back, both replacing the same id once its
+# poster has left: they are decided in order, so both update the one
+# notification instead of the second getting a fresh id.
+read -r bright poster <<<"$(gjs -m "$HERE/app-caller.js" post bright 'brightness 10')"
+for _ in $(seq 1 20); do
+    busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus \
+        NameHasOwner s "$poster" | grep -q false && break
+    sleep 0.1
+done
+busn bright "$bright" 'brightness 20' >"$ROOT/r1" &
+p1=$!
+busn bright "$bright" 'brightness 30' >"$ROOT/r2" &
+p2=$!
+wait "$p1" "$p2"
+check "the first of two concurrent replaces keeps the id" "u $bright" "u $(cat "$ROOT/r1")"
+check "the second of two concurrent replaces keeps the id" "u $bright" "u $(cat "$ROOT/r2")"
 hist="$(gjs -m "$ROOT/the-bar/bar.js" history)"
+check "concurrent replaces leave one notification" "bright=1" "bright=$(grep -o '"app":"bright"' <<<"$hist" | wc -l)"
 check "the replaced volume text is in history" "volume 20" "$hist"
 check_not "the old volume text is gone" "volume 10" "$hist"
 

@@ -37,6 +37,7 @@ import { spawnArgvOnCore } from '../the-launcher/apps.js';
 import {
     MAX_APP_NAME, MAX_SUMMARY, MAX_BODY,
     clampText, stripTags, iconText, parseActions, IdAllocator, SenderRateLimiter, TokenBucket,
+    QuietTracker, chooseDisplay,
 } from './limits.js';
 
 const FDO_XML = `
@@ -105,19 +106,40 @@ const MAX_HISTORY_PER_APP = 20;
 // window: the bar re-reads the whole history on every Changed.
 const CHANGED_COALESCE_MS = 100;
 
+// How Notify is limited. Storing a notification is cheap; showing one (a
+// toast, the alert sound, decoding its image) is the expensive part, so the
+// two have separate limits.
+//  - Each connection has a token bucket (20 at once, 4 a second). Past it,
+//    the connection's notifications are dropped: not stored, not shown.
+//  - Within that, a notification is always stored. That is bounded: the fields
+//    are capped (limits.js), the history holds 50 entries, and one connection
+//    or one app_name at most 20 of them.
+//  - Critical notifications and updates to a toast already on screen (a
+//    volume or download notification) are always shown. Any other is shown
+//    while the session's display budget has a token (10 at once, 2 a second).
+//    When that is spent, an app that has posted nothing for 10 seconds still
+//    gets its toast from a second, smaller budget (5 at once, 1 a second).
+//    Anything else stays in history unshown and is reported closed, as under
+//    Do Not Disturb. chooseDisplay in limits.js makes this choice.
+// An app that keeps opening new connections gets a new bucket each time, so it
+// can fill the history and spend both display budgets. It cannot make the
+// daemon decode images or play sounds faster than the budgets allow, and it
+// cannot keep a critical alert off the screen. A toast shown with the budgets
+// spent skips its image and its sound.
+const QUIET_MS = 10_000;
 const ids = new IdAllocator();
 const monotonicMs = () => GLib.get_monotonic_time() / 1000;
-// Per connection: 20 at once, 4 a second after that.
-const rate = new SenderRateLimiter({ now: monotonicMs });
-// For the whole session, so opening new connections does not buy new bursts:
-// 60 at once (three chat apps each posting a burst of 20), 10 a second after.
-const sessionRate = new TokenBucket({ burst: 60, perSecond: 10, now: monotonicMs });
+const rate = new SenderRateLimiter({ burst: 20, perSecond: 4, now: monotonicMs });
+const displayBudget = new TokenBucket({ burst: 10, perSecond: 2, now: monotonicMs });
+const quietBudget = new TokenBucket({ burst: 5, perSecond: 1, now: monotonicMs });
+// Keyed by app_name, or by the sender for a nameless app.
+const quietApps = new QuietTracker({ quietMs: QUIET_MS, now: monotonicMs });
 const history = []; // newest first: {id, app, summary, body, iconName, urgency, when, actions:[{key,label}], unread}
-// id -> {sender, app}: the unique bus name that last posted it and the
-// app_name it gave (cut to MAX_APP_NAME). Decides who may replace or close it
-// (see mayReplace). Kept
-// apart from the entries so the history JSON does not carry the bus name;
-// pruned to the ids still on screen or in history.
+// id -> {sender, app, byName}: the unique bus name that last posted it, the
+// app_name it gave (cut to MAX_APP_NAME), and whether it last changed hands by
+// app_name (see mayReplace). Decides who may replace or close it. Kept apart
+// from the entries so the history JSON does not carry the bus name; pruned to
+// the ids still on screen or in history.
 const owners = new Map();
 let dnd = false;
 
@@ -338,6 +360,10 @@ function iconWidget(n) {
     }
     if (n.iconName) {
         if (n.iconName.startsWith('/')) {
+            if (n.plain) {
+                img.set_from_icon_name('dialog-information-symbolic');
+                return img;
+            }
             // The generic icon shows first; the file replaces it when it has been
             // read and decoded, or never, if it turns out not to be an icon.
             img.set_from_icon_name('dialog-information-symbolic');
@@ -405,7 +431,7 @@ function playAlert() {
 }
 
 function showToast(n) {
-    playAlert();
+    if (!n.plain) playAlert();
     ensureToastWindow();
     // Cap the stack: the oldest NON-critical toast yields; a critical alert is
     // only evicted when the whole stack is critical.
@@ -576,26 +602,33 @@ function postedBy(id, sender) {
     return id > 0 && typeof sender === 'string' && owners.get(id)?.sender === sender && idInUse(id);
 }
 
-// Who may replace `id`: the connection that posted it, or, once that
-// connection has left the bus, a caller giving the same non-empty app_name.
-// The second rule keeps `notify-send -r` and `dunstify -r` working: each run
-// is a new process with a new connection, and the run before it has exited
-// (volume and brightness scripts rely on this). A notification whose poster
-// is still connected cannot be taken over by an app that copies its name.
+// Who may replace `id`:
+//  - the connection that last posted it;
+//  - a caller giving the same non-empty app_name, once that connection has
+//    left the bus. This keeps `notify-send -r` and `dunstify -r` working: each
+//    run is a new process with a new connection, and the run before it has
+//    exited (volume and brightness scripts rely on this). A notification whose
+//    poster is still connected cannot be taken over by an app copying its name;
+//  - a caller giving the same app_name, when the notification already changed
+//    hands that way (byName). It belongs to the name by then, not to a
+//    connection, so two scripts started back to back, the first still
+//    connected, both update the one notification.
 // `goneSender` is a unique name the bus has just said has no owner (see
 // NotifyAsync); unique names are never reused, so that answer cannot go stale.
 function mayReplace(id, sender, app, goneSender = null) {
     if (postedBy(id, sender)) return true;
     const owner = owners.get(id);
-    return id > 0 && !!owner && goneSender !== null && owner.sender === goneSender
-        && app !== '' && owner.app === app && idInUse(id);
+    if (!(id > 0) || !owner || app === '' || owner.app !== app || !idInUse(id)) return false;
+    return owner.byName || (goneSender !== null && owner.sender === goneSender);
 }
 
 // True when a replace of `id` by `sender` under `app` hinges on whether the
-// original poster is still on the bus: same name, different connection.
+// poster is still on the bus: same name, different connection, not yet
+// handed over by name.
 function needsLivenessCheck(id, sender, app) {
     const owner = owners.get(id);
-    return id > 0 && !!owner && owner.sender !== sender && app !== '' && owner.app === app && idInUse(id);
+    return id > 0 && !!owner && !owner.byName && owner.sender !== sender
+        && app !== '' && owner.app === app && idInUse(id);
 }
 
 // The first of `names` whose hint is a string, or ''. A hint of any other
@@ -653,13 +686,11 @@ function capHistory() {
 }
 
 let _lastRateLog = 0;
-function logRateLimited(sender, sessionWide) {
+function logRateLimited(sender) {
     const now = GLib.get_monotonic_time();
     if (now - _lastRateLog < 1_000_000) return;
     _lastRateLog = now;
-    log(sessionWide
-        ? 'the-notifications: notifications are arriving too fast overall; dropping some for now'
-        : `the-notifications: ${sender} is posting too fast; dropping its notifications for now`);
+    log(`the-notifications: ${sender} is posting too fast; dropping its notifications for now`);
 }
 
 // NotificationClosed for one client only, after its Notify call has returned
@@ -683,14 +714,10 @@ function notify(sender, conn, goneSender, appName, replacesId, appIcon, summary,
     // the caller gets a fresh notification and the other one stays as it is.
     const app = clampText(appName, MAX_APP_NAME);
     const known = mayReplace(replacesId, sender, app, goneSender);
-    // The connection's own limit first, so a sender already over it does not
-    // use up the session's tokens. When only the session limit refuses, the
-    // sender gets its token back: it was not the one posting too fast.
-    const senderOk = rate.take(sender);
-    const sessionOk = senderOk && sessionRate.take();
-    if (senderOk && !sessionOk) rate.giveBack(sender);
-    if (!sessionOk) {
-        logRateLimited(sender, senderOk);
+    const byName = known && !postedBy(replacesId, sender);
+    const urgency = urgencyOf(hints);
+    if (!rate.take(sender)) {
+        logRateLimited(sender);
         // Nothing is shown or stored. A replacement leaves the notification it
         // would have updated; a new one gets an id that is closed again at once,
         // so a client waiting for the close does not wait forever.
@@ -700,9 +727,14 @@ function notify(sender, conn, goneSender, appName, replacesId, appIcon, summary,
         return dropped;
     }
     const id = known ? replacesId : ids.allocate(idInUse);
+    const display = chooseDisplay({
+        dnd,
+        critical: urgency === URGENCY_CRITICAL,
+        onScreen: known && liveToasts.has(id),
+        quiet: quietApps.wasQuiet(app || sender),
+    }, displayBudget, quietBudget);
     if (known) removeToast(id);
 
-    const urgency = urgencyOf(hints);
     // image-data (and its deprecated spellings) → a small pixbuf.
     const imgHint = hints['image-data'] || hints.image_data || hints.icon_data;
     const pathStr = iconText(hintString(hints, 'image-path', 'image_path'));
@@ -713,7 +745,9 @@ function notify(sender, conn, goneSender, appName, replacesId, appIcon, summary,
         summary: clampText(summary, MAX_SUMMARY),
         body: stripTags(body, MAX_BODY), // we don't claim body-markup
         iconName: iconText(appIcon) || pathStr || iconText(desktopEntry),
-        pixbuf: imgHint ? pixbufFromImageData(imgHint) : null,
+        // Decoded only for a toast that is shown in full.
+        pixbuf: display === 'full' && imgHint ? pixbufFromImageData(imgHint) : null,
+        plain: display !== 'full',
         urgency,
         expireMs: expireTimeout,
         actions: parseActions(actions),
@@ -722,19 +756,19 @@ function notify(sender, conn, goneSender, appName, replacesId, appIcon, summary,
     };
     // The latest poster becomes the owner: after `notify-send -r`, the process
     // that replaced it is the one that may close it.
-    owners.set(id, { sender, app });
+    owners.set(id, { sender, app, byName });
     // History first (DND still records), then maybe a toast. A replaced
     // notification's old entry goes away — the update moves to the top.
     const prev = history.findIndex((e) => e.id === id);
     if (prev >= 0) history.splice(prev, 1);
-    history.unshift({ ...n, pixbuf: undefined });
+    history.unshift({ ...n, pixbuf: undefined, plain: undefined });
     trimHistoryFor(sender, app);
     capHistory();
     const transient = (() => {
         try { return hints.transient?.deep_unpack?.() === true; } catch (e) { return false; }
     })();
-    if (!dnd || urgency === URGENCY_CRITICAL) showToast(n);
-    else emitClosed(id, 1); // suppressed: report expired so apps don't wait
+    if (display !== 'none') showToast(n);
+    else emitClosed(id, 1); // held back: report expired so apps don't wait
     if (transient) {
         const idx = history.findIndex((e) => e.id === id);
         if (idx >= 0) history.splice(idx, 1);
@@ -743,11 +777,34 @@ function notify(sender, conn, goneSender, appName, replacesId, appIcon, summary,
     return id;
 }
 
-// Liveness checks waiting on the bus. Each holds its Notify's arguments, so
-// past this many a replace is treated as one whose poster is still connected
-// (a fresh notification) instead of queueing more.
-const MAX_LIVENESS_CHECKS = 16;
-let livenessChecks = 0;
+// Replaces of one id are decided one at a time, in the order they arrived:
+// each sees the owner the one before it left (two scripts started back to back
+// both update the one notification). id -> the tail of its queue.
+const replaceQueues = new Map();
+// Replaces waiting in all queues. Each holds its Notify's arguments, so past
+// this many a replace is decided at once, with the owner as it stands.
+const MAX_QUEUED_REPLACES = 8;
+let queuedReplaces = 0;
+
+// The unique name of `id`'s poster if the bus says it has left, else null.
+// Only asked when the answer decides the replace (needsLivenessCheck). It comes
+// from the bus at the time of the call, so there is no list of connections to
+// keep up to date.
+function goneOwner(conn, id, sender, app) {
+    if (!needsLivenessCheck(id, sender, app)) return Promise.resolve(null);
+    const asked = owners.get(id).sender;
+    return new Promise((resolve) => {
+        conn.call('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'NameHasOwner',
+            new GLib.Variant('(s)', [asked]), new GLib.VariantType('(b)'), Gio.DBusCallFlags.NONE, 1000, null,
+            (c, res) => {
+                let gone = false;
+                try {
+                    gone = c.call_finish(res).deep_unpack()[0] === false;
+                } catch (e) { /* no answer: treat the poster as connected */ }
+                resolve(gone ? asked : null);
+            });
+    });
+}
 
 // The *Async forms give a handler its invocation, and so the caller's unique
 // bus name: a notification belongs to the connection that posted it.
@@ -767,28 +824,21 @@ const fdoService = {
             invocation.return_value(new GLib.Variant('(u)', [id]));
         };
         const [appName, replacesId] = params;
-        const owner = owners.get(replacesId);
-        // Only a replace under the same app_name from another connection needs
-        // to know whether the poster is still on the bus. That answer comes
-        // from the bus itself at the time of the call, so there is no list of
-        // connections to keep up to date.
-        if (!owner || livenessChecks >= MAX_LIVENESS_CHECKS
-            || !needsLivenessCheck(replacesId, sender, clampText(appName, MAX_APP_NAME))) {
+        if (!owners.has(replacesId) || queuedReplaces >= MAX_QUEUED_REPLACES) {
             finish(null);
             return;
         }
-        livenessChecks += 1;
-        const asked = owner.sender;
-        conn.call('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'NameHasOwner',
-            new GLib.Variant('(s)', [asked]), new GLib.VariantType('(b)'), Gio.DBusCallFlags.NONE, 1000, null,
-            (c, res) => {
-                livenessChecks -= 1;
-                let gone = false;
-                try {
-                    gone = c.call_finish(res).deep_unpack()[0] === false;
-                } catch (e) { /* no answer: treat the poster as connected */ }
-                finish(gone ? asked : null);
+        queuedReplaces += 1;
+        const app = clampText(appName, MAX_APP_NAME);
+        const tail = (replaceQueues.get(replacesId) ?? Promise.resolve())
+            .then(() => goneOwner(conn, replacesId, sender, app))
+            .catch(() => null)
+            .then(finish)
+            .finally(() => {
+                queuedReplaces -= 1;
+                if (replaceQueues.get(replacesId) === tail) replaceQueues.delete(replacesId);
             });
+        replaceQueues.set(replacesId, tail);
     },
     CloseNotificationAsync(params, invocation) {
         // Only the connection that posted the id may close it: the call has no

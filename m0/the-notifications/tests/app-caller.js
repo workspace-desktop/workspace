@@ -3,6 +3,8 @@
 //   own <bar.js>
 //           post, have other connections (busctl) replace and close the id,
 //           then replace and close it from here
+//   post <app> <summary>
+//           post once and print "<id> <this connection's unique name>"
 //   flood <bar.js>
 //           post 30 at once, counting Changed signals, and print the history;
 //           then wait for the rate limit to refill and post 20 more
@@ -22,7 +24,13 @@ function wait(ms) {
     loop.run();
 }
 
-if (ARGV[0] === 'own') {
+if (ARGV[0] === 'post') {
+    const id = bus.call_sync('org.freedesktop.Notifications', '/org/freedesktop/Notifications',
+        'org.freedesktop.Notifications', 'Notify',
+        new GLib.Variant('(susssasa{sv}i)', [ARGV[1], 0, '', ARGV[2], '', [], {}, 0]),
+        new GLib.VariantType('(u)'), Gio.DBusCallFlags.NONE, 5000, null).deep_unpack()[0];
+    print(`${id} ${bus.get_unique_name()}`);
+} else if (ARGV[0] === 'own') {
     const id = notify('owned by app-caller');
     print(`id=${id}`);
     // Another connection (busctl) naming this id gets a fresh one, under a

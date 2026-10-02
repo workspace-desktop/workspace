@@ -135,8 +135,8 @@ export class TokenBucket {
 // bounded: past `maxSenders`, the oldest entries go first, starting with
 // those whose buckets have refilled (forgetting a full bucket changes nothing).
 // A client can still get a fresh bucket by opening a new connection, so this
-// limit alone does not bound the total: the daemon puts a TokenBucket for the
-// whole session behind it.
+// limit alone does not bound the total: the daemon limits the expensive part,
+// showing notifications, with TokenBuckets for the whole session.
 export class SenderRateLimiter {
     constructor({ burst = 20, perSecond = 4, maxSenders = 256, now = () => Date.now() } = {}) {
         this.burst = burst;
@@ -164,12 +164,6 @@ export class SenderRateLimiter {
         return true;
     }
 
-    // Return the token take() just took from `sender`, up to the burst.
-    giveBack(sender) {
-        const b = this.buckets.get(sender);
-        if (b) b.tokens = Math.min(this.burst, b.tokens + 1);
-    }
-
     _makeRoom(t) {
         if (this.buckets.size < this.maxSenders) return;
         for (const [k, b] of this.buckets) {
@@ -181,4 +175,38 @@ export class SenderRateLimiter {
             this.buckets.delete(this.buckets.keys().next().value);
         }
     }
+}
+
+// Whether an app had posted nothing for `quietMs` before this post. wasQuiet()
+// records the post as it answers. At most `max` apps are remembered, the
+// least recent forgotten first (a forgotten app counts as quiet).
+export class QuietTracker {
+    constructor({ quietMs, max = 256, now = () => Date.now() }) {
+        this.quietMs = quietMs;
+        this.max = max;
+        this.now = now;
+        this.last = new Map(); // key -> ms of its last post, least recent first
+    }
+
+    wasQuiet(key) {
+        const t = this.now();
+        const prev = this.last.get(key);
+        this.last.delete(key);
+        this.last.set(key, t);
+        while (this.last.size > this.max) this.last.delete(this.last.keys().next().value);
+        return prev === undefined || t - prev >= this.quietMs;
+    }
+}
+
+// How to show a notification the daemon has accepted: 'full' (toast, image,
+// sound), 'plain' (toast with the generic icon and no sound) or 'none' (kept
+// in history only). Takes a token from `display`, or from `quiet` for an app
+// that was quiet, when it shows one in full. The daemon's comment above its
+// rate limits describes the model.
+export function chooseDisplay({ dnd, critical, onScreen, quiet }, display, quietBudget) {
+    if (dnd && !critical) return 'none';
+    if (display.take()) return 'full';
+    if (critical || onScreen) return 'plain';
+    if (quiet && quietBudget.take()) return 'full';
+    return 'none';
 }

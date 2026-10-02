@@ -5,6 +5,7 @@ import GLib from 'gi://GLib';
 import {
     MAX_ACTIONS, MAX_ACTION_KEY, MAX_ACTION_LABEL, MAX_ACTION_PAIRS_EXAMINED, MAX_BODY, MAX_ICON,
     clampText, stripTags, iconText, parseActions, IdAllocator, SenderRateLimiter, TokenBucket,
+    QuietTracker, chooseDisplay,
 } from '../limits.js';
 
 let failed = 0;
@@ -90,10 +91,6 @@ now += 1000;
 check('one token back after a second', rl.take(':1.1') && !rl.take(':1.1'));
 for (let i = 0; i < 100; i++) rl.take(`:2.${i}`);
 check('the sender map stays bounded', rl.buckets.size <= 4);
-const rg = new SenderRateLimiter({ burst: 1, perSecond: 0, now: () => 0 });
-rg.take(':3.1');
-rg.giveBack(':3.1');
-check('a token given back can be taken again', rg.take(':3.1') && !rg.take(':3.1'));
 
 // ---- TokenBucket
 let tnow = 0;
@@ -101,6 +98,35 @@ const tb = new TokenBucket({ burst: 2, perSecond: 2, now: () => tnow });
 check('the session bucket allows its burst', tb.take() && tb.take() && !tb.take());
 tnow += 500;
 check('the session bucket refills', tb.take() && !tb.take());
+
+// ---- QuietTracker
+let qnow = 0;
+const qt = new QuietTracker({ quietMs: 1000, max: 2, now: () => qnow });
+check('a new app is quiet', qt.wasQuiet('a'));
+check('an app that just posted is not', !qt.wasQuiet('a'));
+qnow += 1000;
+check('an app is quiet again after the window', qt.wasQuiet('a'));
+qt.wasQuiet('b');
+qt.wasQuiet('c');
+check('the tracker stays bounded', qt.last.size === 2 && !qt.last.has('a'));
+
+// ---- chooseDisplay
+const empty = () => ({ take: () => false });
+const full = () => ({ take: () => true });
+const base = { dnd: false, critical: false, onScreen: false, quiet: false };
+check('within the display budget: full', chooseDisplay(base, full(), empty()) === 'full');
+check('budget spent, busy app: not shown', chooseDisplay(base, empty(), full()) === 'none');
+check('budget spent, quiet app: full from the quiet budget',
+    chooseDisplay({ ...base, quiet: true }, empty(), full()) === 'full');
+check('both budgets spent, quiet app: not shown',
+    chooseDisplay({ ...base, quiet: true }, empty(), empty()) === 'none');
+check('budgets spent, critical: plain', chooseDisplay({ ...base, critical: true }, empty(), empty()) === 'plain');
+check('budgets spent, update on screen: plain', chooseDisplay({ ...base, onScreen: true }, empty(), empty()) === 'plain');
+check('DND holds back a normal one', chooseDisplay({ ...base, dnd: true }, full(), full()) === 'none');
+check('DND lets a critical one through', chooseDisplay({ ...base, dnd: true, critical: true }, full(), full()) === 'full');
+let spent = 0;
+chooseDisplay({ ...base, dnd: true }, { take: () => { spent += 1; return true; } }, empty());
+check('DND spends no display token', spent === 0);
 
 if (failed) {
     print(`limits.test.js: ${failed} failed`);
