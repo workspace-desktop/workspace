@@ -176,7 +176,7 @@ export function enable(ctx) {
                     if (status) p.status = status;
                     if (meta) p.meta = meta;
                     // A player may only invalidate a property instead of sending its
-                    // new value: read both again.
+                    // new value, so read both again.
                     const gone = params.get_child_value(2).get_strv();
                     if (gone.includes('PlaybackStatus') || gone.includes('Metadata')) {
                         fetch(name, p);
@@ -191,8 +191,8 @@ export function enable(ctx) {
         fetch(name, p);
     };
 
-    // Players coming and going. arg0 namespace match: the bus sends us only the
-    // MPRIS names (no trailing dot on the namespace, or nothing matches).
+    // Players coming and going. With the arg0 namespace match the bus sends us only
+    // the MPRIS names (no trailing dot on the namespace, or nothing matches).
     const watchId = Gio.DBus.session.signal_subscribe('org.freedesktop.DBus', 'org.freedesktop.DBus',
         'NameOwnerChanged', '/org/freedesktop/DBus', 'org.mpris.MediaPlayer2',
         Gio.DBusSignalFlags.MATCH_ARG0_NAMESPACE, (_c, _s, _p, _i, _m, params) => {

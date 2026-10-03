@@ -2,7 +2,7 @@
 // "Add Bar" (pages/bars.js newBar) and "Choose Folder" (pages/appearance.js
 // folderWithPath).
 //
-//   dbus-run-session -- gjs -m the-settings/tests/page-patches.test.js
+//   dbus-run-session -- gjs -m m0/the-settings/tests/page-patches.test.js
 import System from 'system';
 import { newBar } from '../pages/bars.js';
 import { folderWithPath } from '../pages/appearance.js';

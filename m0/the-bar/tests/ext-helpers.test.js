@@ -33,7 +33,7 @@ const here = dirname(fileURLToPath(import.meta.url));
     const tiling = [...accepted].filter((m) => m !== 'floating').sort();
     assert.deepEqual([...TILING_MODES].sort(), tiling, 'every tiling mode is offered');
 
-    // 'tiling' was the bug: the core rejects it.
+    // 'tiling' was the bug. The core rejects it.
     assert.ok(!accepted.has('tiling'));
     assert.equal(tilingModeFrom('tiling'), 'mixed');
     assert.equal(tilingModeFrom('tiled'), 'tiled');

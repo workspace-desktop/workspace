@@ -4,7 +4,7 @@
 // hottest hwmon temperature, with per-sensor visibility persisted in dataDir.
 // The /proc files are read synchronously on a 2s tick (sub-millisecond, procfs
 // answers from memory). The hwmon temperatures are read asynchronously, every
-// TEMP_SECONDS and only while the temperature is shown: a drivetemp or NVMe
+// TEMP_SECONDS and only while the temperature is shown. A drivetemp or NVMe
 // sensor read goes to the device and can block for as long as the device takes.
 
 const TICK_SECONDS = 2;
@@ -62,7 +62,7 @@ export function enable(ctx) {
 
     // The hottest hwmon temperature in degrees C (null when there is none), handed
     // to `done` once every sensor has answered. Async throughout, so a slow sensor
-    // never holds the bar's main loop. One walk at a time: a sensor that hangs
+    // never holds the bar's main loop. One walk runs at a time. A sensor that hangs
     // keeps its walk open, and the next tick skips instead of stacking another.
     let walking = false;
     const cancel = new Gio.Cancellable();

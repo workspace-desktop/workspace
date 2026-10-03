@@ -73,7 +73,7 @@ emit({}, ['Metadata']);
 spin(400);
 check(label.text === 'Song C', 'invalidated metadata re-read');
 
-// Player churn: names come and go, match rules must not pile up.
+// Player churn. Names come and go, and match rules must not pile up.
 for (let i = 0; i < 20; i++) {
   own(`org.mpris.MediaPlayer2.fake.instance${i}`);
   spin(30);
@@ -86,7 +86,7 @@ release('org.mpris.MediaPlayer2.early');
 spin(400);
 check(!res.widget.visible, 'hidden once the player leaves');
 if (haveStats) check(stats() <= withOne - 1, `player's rule dropped ${stats()} vs ${withOne}`);
-// A player that takes its name before it exports the object: the first read
+// A player that takes its name before it exports the object. The first read
 // fails, and the retry a second later finds it.
 const conn3 = Gio.DBusConnection.new_for_address_sync(GLib.getenv('DBUS_SESSION_BUS_ADDRESS'), Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, null, null);
 conn3.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'RequestName', new GLib.Variant('(su)', ['org.mpris.MediaPlayer2.late', 4]), null, 0, -1, null);

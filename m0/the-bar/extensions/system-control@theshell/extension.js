@@ -30,7 +30,7 @@ const PROBE_TIMEOUT_MS = 5000;
 const probeSpawn = (ctx, life, argv, onDone) => spawn(ctx, life, argv, onDone, { probe: true });
 
 // A status read that fails (a non-zero exit, a probe killed at PROBE_TIMEOUT_MS, a
-// D-Bus error) is not an answer: the event sources that replaced the old poll do
+// D-Bus error) is not an answer. The event sources that replaced the old poll do
 // not fire again for a state that has not changed, so a failure taken as "nothing
 // in use" would stay on screen. The read runs again after each of these delays.
 const PROBE_RETRY_MS = [1000, 2000, 4000, 8000];
@@ -50,12 +50,12 @@ function retryLater(ctx, life, attempt, again) {
 // blocks. `life` gates the completion (a cancelled/disposed instance is a no-op) and its
 // Cancellable aborts the in-flight op on reload. Returns the Subprocess (or null).
 //
-// `{ probe: true }` is for the indicator status commands, and ONLY those: when they
+// `{ probe: true }` is for the indicator status commands, and ONLY those. When they
 // ran on a 10 s poll, every tick spawned every probe whether or not the previous one
 // had returned, so a hung nmcli accumulated a child per tick; and a reload cancelled
-// the read but never the child. A probe that is still running is not spawned again — the new
+// the read but never the child. A probe that is still running is not spawned again. The new
 // caller's callback is queued on the running one, so its generation still gets
-// the answer — a probe past PROBE_TIMEOUT_MS is killed, and a reload kills every
+// the answer. A probe past PROBE_TIMEOUT_MS is killed, and a reload kills every
 // probe still running. A user action (`nmcli connection up`, `bluetoothctl
 // connect`, `ddcutil setvcp`) legitimately takes longer than that and is never
 // coalesced or killed.
@@ -114,8 +114,8 @@ function spawn(ctx, life, argv, onDone, { probe = false } = {}) {
     return proc;
 }
 
-// Is `exe` on PATH? (gates optional CLI backends like bluetoothctl.) A PATH lookup in
-// this process: it only stats the PATH directories, so it forks nothing and every bar
+// Is `exe` on PATH? (gates optional CLI backends like bluetoothctl.) The lookup runs in
+// this process. It only stats the PATH directories, so it forks nothing and every bar
 // can afford it at enable time.
 function hasExe(ctx, life, exe, cb) {
     let found = false;
@@ -151,7 +151,7 @@ export function lineSplitter(maxLen, onLine) {
                     parts = [];
                     size = 0;
                 } else if (end > start) {
-                    // A copy: the caller may reuse the chunk's memory.
+                    // A copy, because the caller may reuse the chunk's memory.
                     parts.push(chunk.slice(start, end));
                     size += end - start;
                 }
@@ -179,7 +179,7 @@ export function lineSplitter(maxLen, onLine) {
 // so a PipeWire restart does not leave the bar deaf for the rest of the session. The
 // delay resets once a child has lived for a minute. A program that is not on PATH is
 // never started. A reload kills the child. Lines are decoded without failing on bad
-// UTF-8: pw-mon prints property strings that any PipeWire client can set, and a
+// UTF-8. pw-mon prints property strings that any PipeWire client can set, and a
 // strict decode would end the stream on every restart. For the same reason a line
 // longer than MAX_LINE_BYTES is dropped unread (see lineSplitter), and stdout is read
 // in chunks at idle priority, so a client that sets a huge property can neither grow
@@ -252,7 +252,7 @@ function lineChild(ctx, life, argv, { onStart = null, onLine }) {
                 chunk = null;
             }
             if (chunk === null) {
-                // End of stream or a read error: the child is gone or going.
+                // End of stream or a read error means the child is gone or going.
                 try { p.force_exit(); } catch (e) { /* already gone */ }
                 if (proc === p) proc = null;
                 if (GLib.get_monotonic_time() - startedAt > 60 * 1e6) delay = 5;
@@ -279,7 +279,7 @@ export const TILING_MODES = [
     'smeary-vertical', 'rio',
 ];
 
-// The mode the Tiling pill turns on: config's `layout.tilingMode` when the core
+// The mode the Tiling pill turns on is config's `layout.tilingMode` when the core
 // accepts it, else 'mixed' (the Settings default).
 export function tilingModeFrom(configured) {
     if (typeof configured !== 'string') return 'mixed';
@@ -301,12 +301,12 @@ export function parseDdcDisplays(out) {
 // line ("added:", "changed:" or "removed:"), then "\tid: N", and for added objects
 // "\ttype: PipeWire:Interface:<Kind> (version V)". A "removed:" block carries only
 // the id. Returns a line feeder that answers true when a node was added or a known
-// node was removed. Only nodes count: every pw-cli or wpctl run adds and removes a
-// Client object, so reacting to those would make the privacy probe trigger itself.
-// Past PW_MAX_NODES an added node still triggers but is not stored, so its removal
-// does not. A removal of an unknown id cannot trigger instead: a "removed:" block
-// carries no type, and every pw-cli run ends with one for its own client, so the
-// probe would trigger itself forever. Opening the panel re-reads privacy anyway.
+// node was removed. Only nodes count, because every pw-cli or wpctl run adds and
+// removes a Client object, so reacting to those would make the privacy probe
+// trigger itself. Past PW_MAX_NODES an added node still triggers but is not stored,
+// so its removal does not. A removal of an unknown id cannot trigger instead,
+// because a "removed:" block carries no type, and every pw-cli run ends with one
+// for its own client, so the probe would trigger itself forever. Opening the panel re-reads privacy anyway.
 const PW_MAX_NODES = 8192;
 export function pwMonNodeEvents() {
     const nodes = new Set();
@@ -343,7 +343,7 @@ export function pwMonNodeEvents() {
 }
 
 // What life.onAudioEvent listeners get when `pactl subscribe` starts again after
-// it exited: anything could have changed in between, so re-read everything.
+// it exited. Anything could have changed in between, so re-read everything.
 const AUDIO_RESTART = '\0restart';
 
 // `ddcutil detect` walks every I2C bus and takes seconds. Each bar ran it at enable,
@@ -357,8 +357,8 @@ const AUDIO_RESTART = '\0restart';
 // never gives up on a probe that is still running. Only a successful probe
 // is cached, so a transient I2C failure is not handed to every other bar. `cb` gets
 // the display numbers (an empty list when ddcutil ran and found none), or null when
-// there is no answer: the probe failed, or this bar gave up waiting for another
-// bar's probe. The caller then tries again on the next panel open.
+// there is no answer. That happens when the probe failed, or when this bar gave up
+// waiting for another bar's probe. The caller then tries again on the next panel open.
 const DDC_CACHE_S = 300;
 const DDC_DETECT_MAX_S = 120;
 const DDC_LOCK_STALE_S = DDC_DETECT_MAX_S + 30;
@@ -449,7 +449,7 @@ function ddcDetect(ctx, life, cb) {
             return;
         }
         // A probe that outlived DDC_LOCK_STALE_S may have lost the lock to another
-        // bar, whose newer answer must not be overwritten: share only while the lock
+        // bar, whose newer answer must not be overwritten. Share only while the lock
         // is still ours. The write goes to a temporary file that is renamed over the
         // cache, so a reader never sees half of it.
         if (owned()) {
@@ -557,7 +557,7 @@ function debouncer(ctx, life, delay) {
 // Like debouncer, but the first call of a burst arms the timer and later calls
 // leave it alone, so fn runs `delay` ms after the burst starts however long the
 // burst goes on, and never sooner than `minGap` ms after the previous run. For
-// triggers an app controls: a PipeWire client creating and destroying nodes faster
+// triggers an app controls. A PipeWire client creating and destroying nodes faster
 // than a debounce delay would otherwise hold the privacy probe off for as long as
 // it liked, and without the gap a client that never stops could make the bar fork
 // a probe every `delay` ms.
@@ -1089,7 +1089,7 @@ function buildBrightness(ctx, life) {
             });
             box.append(row);
             box.set_visible(true);
-            // Read VCP feature 10 (luminance) — slow (i2c), so async + best-effort. Re-read when
+            // Read VCP feature 10 (luminance). It is slow (i2c), so async + best-effort. Re-read when
             // the panel opens so an external change (another DDC tool, the monitor's OSD) shows.
             const refresh = () =>
                 spawn(ctx, life, ['ddcutil', 'getvcp', '10', '--brief', '--display', String(d)], (rok, rout) => {
@@ -1809,7 +1809,7 @@ function nmFields(line) {
 
 // --- bar indicators: D-Bus watchers ---------------------------------------------
 // The indicators follow NetworkManager and BlueZ through their D-Bus signals, so
-// nothing is forked while the panel is closed. Each bar subscribes on its own: the
+// nothing is forked while the panel is closed. Each bar subscribes on its own. The
 // extension API has no state shared between bars, and whether two bars get the same
 // copy of this module depends on the host's import cache key, so module-level state
 // cannot carry it. The subscriptions share the process's one system-bus connection,
@@ -1872,8 +1872,8 @@ export function watchNetwork(ctx, life, show) {
         }
         done(v);
     };
-    // NO_AUTO_START: a read that lands after NetworkManager stopped (a queued
-    // refresh, a retry) must not start it again through D-Bus activation.
+    // NO_AUTO_START, because a read that lands after NetworkManager stopped (a
+    // queued refresh, a retry) must not start it again through D-Bus activation.
     const getProp = (path, iface, prop, done) => sys.call(NM_NAME, path, PROPS_IFACE, 'Get',
         new GLib.Variant('(ss)', [iface, prop]), new GLib.VariantType('(v)'),
         Gio.DBusCallFlags.NO_AUTO_START, 5000, life.cancel,
@@ -1888,7 +1888,7 @@ export function watchNetwork(ctx, life, show) {
 
     const refresh = (attempt = 0) => {
         const g = ++gen;
-        // A read that failed or timed out says nothing about the network: keep
+        // A read that failed or timed out says nothing about the network. Keep
         // the icon as it is and read again. Only NM leaving the bus hides it.
         const failed = () => retryLater(ctx, life, attempt, () => {
             if (g === gen) refresh(attempt + 1);
@@ -1983,7 +1983,7 @@ export function watchNetwork(ctx, life, show) {
                 kick(); // NetworkManager (re)started
                 return;
             }
-            // NetworkManager stopped: a stale "connected" would lie, and an
+            // NetworkManager stopped. A stale "connected" would lie, and an
             // answer or a retry still on its way is out of date.
             gen++;
             set('hidden', null);
@@ -1993,7 +1993,7 @@ export function watchNetwork(ctx, life, show) {
 }
 
 // BlueZ -> show(n), the number of connected devices. Only connected devices are
-// tracked: BlueZ also lists every device it has ever seen, and those do not change
+// tracked. BlueZ also lists every device it has ever seen, and those do not change
 // the icon. Returns a resync function.
 export function watchBluetooth(ctx, life, show) {
     const { Gio, GLib } = ctx;
@@ -2069,7 +2069,7 @@ export function watchBluetooth(ctx, life, show) {
                 resync(); // bluetoothd (re)started
                 return;
             }
-            // bluetoothd stopped: nothing is connected, and an answer or a retry
+            // bluetoothd stopped. Nothing is connected, and an answer or a retry
             // still on its way is out of date.
             gen++;
             journal = null;
@@ -2237,7 +2237,7 @@ export function enable(ctx) {
             probeSpawn(ctx, life, ['env', 'LC_ALL=C', 'pw-cli', 'ls', 'Node'], (ok, out) => {
                 if (g !== privGen) return;
                 if (!ok) {
-                    // No answer is not "nothing is recording": the icons keep their
+                    // No answer is not "nothing is recording". The icons keep their
                     // last state while the read is tried again.
                     retryLater(ctx, life, attempt, () => {
                         if (g === privGen) refreshPrivacy(attempt + 1);
@@ -2253,7 +2253,7 @@ export function enable(ctx) {
 
         // When to re-read volume and privacy. The default sink's volume and mute
         // follow `pactl subscribe` (started at the end of enable(), shared with the
-        // volume sliders). The privacy icons follow `pw-mon`: a capture stream
+        // volume sliders). The privacy icons follow `pw-mon`, because a capture stream
         // starting or stopping adds or removes a PipeWire node, and each burst of
         // node events is answered with one pw-cli listing (pw-mon prints the
         // whole graph when it starts, which gives the first listing). pw-mon only
@@ -2284,7 +2284,7 @@ export function enable(ctx) {
         });
         refreshVol();
         if (!privacyLive) refreshPrivacy();
-        // Opening the panel re-reads everything, event source or not: a read that
+        // Opening the panel re-reads everything, event source or not. A read that
         // failed, or a change no event reports (a capture stream paused without
         // removing its node), is put right at the latest when the user looks.
         life.onOpen(() => {

@@ -43,7 +43,7 @@ const REVEALS = ['always', 'autohide', 'dodge', 'overview'];
 const REVEAL_LABELS = ['Always visible', 'Autohide (planned)', 'Dodge windows (planned)', 'Only in overview'];
 
 // The entry "Add Bar" appends. autoMount:false makes it an opt-in bar, as every
-// preset's bars are: without it the new bar mounted every installed extension, so
+// preset's bars are. Without it the new bar mounted every installed extension, so
 // widgets already on the top bar showed up a second time. It starts empty and the
 // user places widgets with the bar's right-click editor.
 export function newBar(all) {

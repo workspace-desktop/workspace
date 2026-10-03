@@ -19,7 +19,7 @@
 // and re-aligns at once. Every tick computes the next delay from the wall clock
 // again, so a manual clock change or an NTP step shows within a minute, and at
 // once when the calendar opens. GLib has no signal for a wall clock step. A DST
-// change needs nothing: it does not move UTC time, and the tick at the minute
+// change needs nothing, because it does not move UTC time, and the tick at the minute
 // boundary renders the new local time.
 
 // Milliseconds from `now` (a GLib.DateTime) to just past the next minute
@@ -109,7 +109,8 @@ export function enable(ctx) {
     render();
     arm();
 
-    // Resume from suspend: the monotonic timer above did not count the time asleep.
+    // Re-render on resume from suspend. The monotonic timer above did not count
+    // the time asleep.
     let sleepSub = 0;
     try {
         sleepSub = Gio.DBus.system.signal_subscribe('org.freedesktop.login1',
