@@ -1,19 +1,18 @@
 // Who is calling Notify: the caller's sandbox identity.
 //
 // app_name is whatever the client writes into the call, so it cannot decide
-// who may touch a notification. The sandbox an app runs in can: the bus
-// daemon reports each connection's process id and security label, and from
-// those this module reads the identity the way xdg-desktop-portal does.
+// alone who may replace a notification. The sandbox an app runs in can: the
+// bus daemon reports each connection's process id and security label, and
+// from those this module reads the identity the way xdg-desktop-portal does.
 //
+//   snap:<name>        the AppArmor label "snap.<name>.<app> (enforce)"
 //   flatpak:<app id>   /proc/<pid>/root/.flatpak-info, [Application] name=
-//   snap:<name>        an AppArmor label "snap.<name>.<app> (enforce)"
 //   host               neither: an ordinary process of this user
-//   unknown:<bus name> anything that could not be read for certain
+//   unknown            anything that could not be read for certain
 //
 // A read that fails for any reason other than "this file or label does not
-// exist" gives unknown:<the caller's unique bus name>, never host. It is the
-// most restricted identity: it matches nothing but that one connection, and
-// it shares no limit with any other caller.
+// exist" gives unknown, never host. An unknown caller can replace only what
+// its own connection posted.
 //
 // What this is not: a defence between host processes. They run as the same
 // user and can ptrace or impersonate one another (one can even start itself in
@@ -24,16 +23,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 export const HOST = 'host';
-// What the parsers and the reader return when they cannot tell. The cache
-// turns it into unknownFor(sender) before anyone sees it.
 export const UNKNOWN = 'unknown';
-export const unknownFor = (sender) => `unknown:${sender}`;
-export const isUnknown = (id) => id === UNKNOWN || (typeof id === 'string' && id.startsWith('unknown:'));
-
-// A sandboxed app with a known id: its notifications are its own, across
-// all of its connections.
-export const isAppIdentity = (id) => typeof id === 'string'
-    && (id.startsWith('flatpak:') || id.startsWith('snap:'));
 
 // Flatpak app ids are reverse-DNS: at least two dot-separated parts of
 // [A-Za-z0-9_-], the first not starting with a digit, at most 255 bytes.
@@ -67,25 +57,28 @@ export function parseSnapLabel(label) {
     return SNAP_NAME.test(name) ? `snap:${name}` : UNKNOWN;
 }
 
-// May a caller replace (or, with `app` null, close) a notification it did not
-// post from this connection? `owner` is {sender, identity, app} as stored with
-// the notification; `caller` is {sender, identity}.
+// May `caller` ({sender, identity}) replace a notification whose owner
+// ({sender, identity, app}) is stored with it, giving `app` as its app_name?
 //  - The connection that posted it may.
-//  - A sandboxed app with a known id may touch its own notifications from any
-//    of its connections, and never another app's.
-//  - A host caller may replace a host notification with the same non-empty
-//    app_name. That is what keeps `notify-send -r` working, each run being a
-//    new process. Host processes could impersonate each other anyway, so the
-//    name check only keeps one host app from updating another by mistake.
-//    Closing has no app_name to check, so a host caller closes only what its
-//    own connection posted.
-//  - An unknown identity matches nothing but its own connection.
-export function mayTouch(owner, caller, app = null) {
+//  - Another connection may when it has the same identity and the same
+//    non-empty app_name. That keeps `notify-send -r` working, each run being a
+//    new process, and lets a Flatpak or snap update its own notifications from
+//    any of its connections.
+//  - An unknown caller matches nothing but its own connection.
+// A host program can give another host app's app_name and replace that app's
+// notification. That is accepted: a host program already runs as the user and
+// can do worse. A sandboxed app never matches a host one, or another app id.
+export function mayReplace(owner, caller, app) {
     if (!owner || !caller) return false;
     if (owner.sender === caller.sender) return true;
-    if (owner.identity !== caller.identity) return false;
-    if (isAppIdentity(caller.identity)) return true;
-    return caller.identity === HOST && typeof app === 'string' && app !== '' && owner.app === app;
+    if (caller.identity === UNKNOWN || owner.identity !== caller.identity) return false;
+    return typeof app === 'string' && app !== '' && owner.app === app;
+}
+
+// May `caller` close the notification? Only from the connection that posted
+// it: CloseNotification carries no app_name to check.
+export function mayClose(owner, caller) {
+    return !!owner && !!caller && owner.sender === caller.sender;
 }
 
 // ---- reading it from the system ---------------------------------------------------------
@@ -137,83 +130,89 @@ function busCall(conn, method, args, type) {
     });
 }
 
-// Reads the identity of the process behind `sender`.
+// Reads the identity of the process behind `sender`. `call` and `readFile`
+// are for the tests.
 //
-// The pid comes from the bus daemon (GetConnectionCredentials), which recorded
-// it when the connection was made. One race remains: if that process has
-// exited and its pid has been reused, the files read here belong to the new
-// process. The connection would normally have closed with the process, so the
-// name is checked again after the reads and an identity read for a name that
-// has gone is UNKNOWN. A connection handed to another process (by fork or fd
-// passing) can outlive the pid; a sandboxed app cannot hand its connection to
-// a host process, so this does not let it read as host by itself.
-async function readIdentity(conn, sender) {
+// The bus daemon reports the connection's security label and pid
+// (GetConnectionCredentials), both recorded when the connection was made. A
+// snap label decides at once: it does not depend on the process still being
+// there. Otherwise the pid leads to /proc. One race remains there: if that
+// process has exited and its pid has been reused, the files read belong to
+// the new process. The connection would normally have closed with the
+// process, so the name is checked again after the reads and an identity read
+// for a name that has gone is UNKNOWN. A connection handed to another process
+// (by fork or fd passing) can outlive the pid; a sandboxed app cannot hand its
+// connection to a host process, so this does not let it read as host by
+// itself.
+export async function readIdentity(conn, sender, { call = busCall, readFile = readSmall } = {}) {
     let creds;
     try {
-        creds = (await busCall(conn, 'GetConnectionCredentials', new GLib.Variant('(s)', [sender]), '(a{sv})'))
+        creds = (await call(conn, 'GetConnectionCredentials', new GLib.Variant('(s)', [sender]), '(a{sv})'))
             .get_child_value(0).deep_unpack();
     } catch (e) {
         return UNKNOWN;
     }
-    const pid = creds.ProcessID?.deep_unpack?.();
-    if (!Number.isInteger(pid) || pid <= 0) return UNKNOWN;
     let label = null;
     try {
         const raw = creds.LinuxSecurityLabel?.deep_unpack?.();
         if (raw) label = new TextDecoder().decode(raw instanceof Uint8Array ? raw : Uint8Array.from(raw));
-    } catch (e) { label = null; }
-
-    let identity = null;
-    try {
-        // A missing /proc/<pid> would make every read below look like "no such
-        // file", so the process must be there first.
-        await readSmall(`/proc/${pid}/stat`);
     } catch (e) {
         return UNKNOWN;
     }
+    const snap = parseSnapLabel(label);
+    if (snap !== null) return snap;
+
+    let pid;
     try {
-        identity = parseFlatpakInfo(await readSmall(`/proc/${pid}/root/.flatpak-info`));
+        pid = creds.ProcessID?.deep_unpack?.();
+    } catch (e) {
+        return UNKNOWN;
+    }
+    if (!Number.isInteger(pid) || pid <= 0) return UNKNOWN;
+    try {
+        // A missing /proc/<pid> would make every read below look like "no such
+        // file", so the process must be there first.
+        await readFile(`/proc/${pid}/stat`);
+    } catch (e) {
+        return UNKNOWN;
+    }
+    let identity = null;
+    try {
+        identity = parseFlatpakInfo(await readFile(`/proc/${pid}/root/.flatpak-info`));
     } catch (e) {
         if (!isAbsent(e)) return UNKNOWN;
     }
-    if (identity === null) {
-        // The bus daemon's label is the one taken when the connection was
-        // made; /proc is the fallback for a bus that does not report it.
-        let snap = parseSnapLabel(label);
-        if (snap === null && label === null) {
-            for (const path of [`/proc/${pid}/attr/apparmor/current`, `/proc/${pid}/attr/current`]) {
-                try {
-                    snap = parseSnapLabel(await readSmall(path));
-                    break;
-                } catch (e) {
-                    if (!isAbsent(e)) return UNKNOWN;
-                }
+    if (identity === null && label === null) {
+        // A bus that does not report the label: read it from /proc instead.
+        for (const path of [`/proc/${pid}/attr/apparmor/current`, `/proc/${pid}/attr/current`]) {
+            try {
+                identity = parseSnapLabel(await readFile(path));
+                break;
+            } catch (e) {
+                if (!isAbsent(e)) return UNKNOWN;
             }
         }
-        identity = snap ?? HOST;
     }
     try {
-        const [owned] = (await busCall(conn, 'NameHasOwner', new GLib.Variant('(s)', [sender]), '(b)')).deep_unpack();
+        const [owned] = (await call(conn, 'NameHasOwner', new GLib.Variant('(s)', [sender]), '(b)')).deep_unpack();
         if (!owned) return UNKNOWN;
     } catch (e) {
         return UNKNOWN;
     }
-    return identity;
+    return identity ?? HOST;
 }
 
-// Thrown (as a rejection) when too many identities are being read at once to
-// queue another. The caller answers the D-Bus call with LimitsExceeded.
-export class IdentityLimitError extends Error {}
-
 // Identities by unique bus name. Each name is read once and forgotten when it
-// leaves the bus (unique names are never reused). Bounded:
-//  - past `maxCached` names the oldest is forgotten;
-//  - at most `maxReading` reads run at once, and up to `maxQueued` more names
-//    wait their turn;
-//  - past that, get() rejects with IdentityLimitError and remembers nothing,
-//    so the name is read properly on its next call.
-// Only a read that runs and fails gives the name its unknown identity (or a
-// name that leaves the bus before its read starts, whose calls are moot).
+// leaves the bus (unique names are never reused). All calls from one name wait
+// on the same read, so a sender that sends many calls at once costs one read.
+// Nothing here refuses a caller. Bounded:
+//  - past `maxCached` names the oldest is forgotten (a name still waiting for
+//    its read gets UNKNOWN);
+//  - at most `maxReading` reads run at once, and the other names wait their
+//    turn in order;
+//  - a read that takes longer than `timeoutMs` gives UNKNOWN;
+//  - at most `maxWaitingPerSender` calls from one name wait for its read. Its
+//    calls past that go ahead at once as UNKNOWN.
 // `read(conn, sender)` and `watch(conn, sender, onGone)` are for the tests;
 // the defaults read /proc and watch the bus.
 export class IdentityCache {
@@ -222,16 +221,19 @@ export class IdentityCache {
         watch = watchName,
         maxCached = 512,
         maxReading = 16,
-        maxQueued = 64,
+        maxWaitingPerSender = 64,
+        timeoutMs = 3000,
     } = {}) {
         this.read = read;
         this.watch = watch;
         this.maxCached = maxCached;
         this.maxReading = maxReading;
-        this.maxQueued = maxQueued;
-        this.entries = new Map(); // sender -> {value, promise, resolve, conn, unwatch}
+        this.maxWaitingPerSender = maxWaitingPerSender;
+        this.timeoutMs = timeoutMs;
+        // sender -> {value, promise, resolve, conn, unwatch, waiting}
+        this.entries = new Map();
         this.reading = 0;
-        this.queue = []; // [sender, entry] waiting for a read slot
+        this.queue = new Map(); // sender -> entry, waiting for a read slot, oldest first
     }
 
     // The identity already known for `sender`, or undefined.
@@ -239,60 +241,90 @@ export class IdentityCache {
         return this.entries.get(sender)?.value;
     }
 
-    // A promise of `sender`'s identity.
+    // Calls `then(identity)` with `sender`'s identity: at once when it is
+    // known, else after its read. Calls from one name keep their order while
+    // they wait.
+    withIdentity(conn, sender, then) {
+        const known = this.peek(sender);
+        if (known !== undefined) {
+            then(known);
+            return;
+        }
+        const pending = this.entries.get(sender);
+        if (pending && pending.waiting >= this.maxWaitingPerSender) {
+            then(UNKNOWN);
+            return;
+        }
+        const promise = this.get(conn, sender);
+        const entry = this.entries.get(sender);
+        if (entry) entry.waiting += 1;
+        promise.then(then).catch((e) => logError(e, 'the-notifications: a call failed after its identity read'));
+    }
+
+    // A promise of `sender`'s identity. Never rejects.
     get(conn, sender) {
-        if (typeof sender !== 'string' || !sender.startsWith(':')) return Promise.resolve(unknownFor(String(sender)));
+        if (typeof sender !== 'string' || !sender.startsWith(':')) return Promise.resolve(UNKNOWN);
         const hit = this.entries.get(sender);
         if (hit) return hit.value !== undefined ? Promise.resolve(hit.value) : hit.promise;
-        const startNow = this.reading < this.maxReading;
-        if (!startNow && this.queue.length >= this.maxQueued) {
-            return Promise.reject(new IdentityLimitError('too many callers to identify at once'));
-        }
-        const entry = { value: undefined, promise: null, resolve: null, conn, unwatch: null };
+        const entry = { value: undefined, promise: null, resolve: null, conn, unwatch: null, waiting: 0 };
         entry.promise = new Promise((resolve) => { entry.resolve = resolve; });
         this.entries.set(sender, entry);
+        this.queue.set(sender, entry);
         // Forget the name when it leaves the bus. If it has left already, the
         // watch reports that at once.
         entry.unwatch = this.watch(conn, sender, () => this.forget(sender, entry));
-        if (startNow) this._start(sender, entry);
-        else this.queue.push([sender, entry]);
         while (this.entries.size > this.maxCached) {
             const [oldest, e] = this.entries.entries().next().value;
             this.forget(oldest, e);
         }
+        this._next();
         return entry.promise;
     }
 
     _start(sender, entry) {
         this.reading += 1;
+        let done = false;
+        let timer = 0;
+        const finish = (id) => {
+            if (done) return;
+            done = true;
+            if (timer) GLib.source_remove(timer);
+            this.reading -= 1;
+            const identity = typeof id === 'string' && id !== '' ? id : UNKNOWN;
+            if (this.entries.get(sender) === entry) entry.value = identity;
+            entry.resolve(identity);
+            this._next();
+        };
+        // A read can stall (a FIFO in place of .flatpak-info, a bus that does
+        // not answer). Its slot is freed after the timeout, so the names
+        // queued behind it are not held up.
+        timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, this.timeoutMs, () => {
+            timer = 0;
+            finish(UNKNOWN);
+            return GLib.SOURCE_REMOVE;
+        });
         Promise.resolve()
             .then(() => this.read(entry.conn, sender))
-            .catch(() => UNKNOWN)
-            .then((id) => {
-                this.reading -= 1;
-                const identity = isUnknown(id) || typeof id !== 'string' ? unknownFor(sender) : id;
-                if (this.entries.get(sender) === entry) entry.value = identity;
-                entry.resolve(identity);
-                this._next();
-            });
+            .then(finish, () => finish(UNKNOWN));
     }
 
     _next() {
-        while (this.reading < this.maxReading && this.queue.length) {
-            const [sender, entry] = this.queue.shift();
-            if (this.entries.get(sender) === entry) {
-                this._start(sender, entry);
-            } else {
-                // Gone from the bus (or evicted) while it waited: nothing to
-                // read, and its calls are moot.
-                entry.resolve(unknownFor(sender));
-            }
+        while (this.reading < this.maxReading && this.queue.size) {
+            const [sender, entry] = this.queue.entries().next().value;
+            this.queue.delete(sender);
+            this._start(sender, entry);
         }
     }
 
     forget(sender, entry) {
         if (this.entries.get(sender) !== entry) return;
         this.entries.delete(sender);
+        if (this.queue.get(sender) === entry) {
+            // Gone from the bus (or evicted) before its read started: nothing
+            // to read, and its calls go ahead as UNKNOWN.
+            this.queue.delete(sender);
+            entry.resolve(UNKNOWN);
+        }
         const unwatch = entry.unwatch;
         entry.unwatch = null;
         unwatch?.();

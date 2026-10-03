@@ -1,11 +1,10 @@
-// Size and rate limits for what an app hands the notification daemon.
+// Size limits for what an app hands the notification daemon.
 //
 // Notify is public: any app on the session bus, and every Flatpak granted the
-// fd.o name, can call it as often as it likes with strings as long as a D-Bus
-// message allows. Everything a caller sends that the daemon keeps (50 history
-// entries, served as JSON to the bar on every change) is cut to a fixed size
-// here, and each caller gets a token bucket. No GTK, so the tests can load this
-// file headless.
+// fd.o name, can call it with strings as long as a D-Bus message allows.
+// Everything a caller sends that the daemon keeps (50 history entries, served
+// as JSON to the bar on every change) is cut to a fixed size here. No GTK, so
+// the tests can load this file headless.
 
 // Display caps, in UTF-16 code units (what String.length counts).
 export const MAX_SUMMARY = 300;
@@ -107,112 +106,4 @@ export class IdAllocator {
         }
         throw new Error('no free notification id');
     }
-}
-
-// One token bucket: `burst` at once, `perSecond` back each second. take() is
-// true when a token was available (and takes it).
-export class TokenBucket {
-    constructor({ burst, perSecond, now = () => Date.now() }) {
-        this.burst = burst;
-        this.perSecond = perSecond;
-        this.now = now;
-        this.tokens = burst;
-        this.at = now();
-    }
-
-    take() {
-        const t = this.now();
-        this.tokens = Math.min(this.burst, this.tokens + ((t - this.at) / 1000) * this.perSecond);
-        this.at = t;
-        if (this.tokens < 1) return false;
-        this.tokens -= 1;
-        return true;
-    }
-}
-
-// A token bucket per bus sender. Each Notify takes one token; a sender gets
-// `burst` at once and `perSecond` back each second. The map of senders is
-// bounded: past `maxSenders`, the oldest entries go first, starting with
-// those whose buckets have refilled (forgetting a full bucket changes nothing).
-// The daemon keys it by app id for sandboxed callers, so they cannot get a
-// fresh bucket. A host caller is keyed by connection and can open another, so
-// the daemon also limits the expensive part for host callers, showing their
-// notifications, with TokenBuckets for the whole session.
-export class SenderRateLimiter {
-    constructor({ burst = 20, perSecond = 4, maxSenders = 256, now = () => Date.now() } = {}) {
-        this.burst = burst;
-        this.perSecond = perSecond;
-        this.maxSenders = maxSenders;
-        this.now = now;
-        this.buckets = new Map(); // sender -> {tokens, at}
-    }
-
-    // True when `sender` may post now (and takes the token); false when it is
-    // over its rate.
-    take(sender) {
-        const t = this.now();
-        let b = this.buckets.get(sender);
-        if (b) {
-            b.tokens = Math.min(this.burst, b.tokens + ((t - b.at) / 1000) * this.perSecond);
-            b.at = t;
-        } else {
-            this._makeRoom(t);
-            b = { tokens: this.burst, at: t };
-            this.buckets.set(sender, b);
-        }
-        if (b.tokens < 1) return false;
-        b.tokens -= 1;
-        return true;
-    }
-
-    _makeRoom(t) {
-        if (this.buckets.size < this.maxSenders) return;
-        for (const [k, b] of this.buckets) {
-            if (b.tokens + ((t - b.at) / 1000) * this.perSecond >= this.burst) this.buckets.delete(k);
-        }
-        // Still full: every sender is mid-burst. Forget the oldest; at worst that
-        // sender gets one more burst.
-        while (this.buckets.size >= this.maxSenders) {
-            this.buckets.delete(this.buckets.keys().next().value);
-        }
-    }
-}
-
-// Whether an app had posted nothing for `quietMs` before this post. wasQuiet()
-// records the post as it answers. At most `max` apps are remembered, the
-// least recent forgotten first (a forgotten app counts as quiet).
-export class QuietTracker {
-    constructor({ quietMs, max = 256, now = () => Date.now() }) {
-        this.quietMs = quietMs;
-        this.max = max;
-        this.now = now;
-        this.last = new Map(); // key -> ms of its last post, least recent first
-    }
-
-    wasQuiet(key) {
-        const t = this.now();
-        const prev = this.last.get(key);
-        this.last.delete(key);
-        this.last.set(key, t);
-        while (this.last.size > this.max) this.last.delete(this.last.keys().next().value);
-        return prev === undefined || t - prev >= this.quietMs;
-    }
-}
-
-// How to show a notification the daemon has accepted: 'full' (toast, image,
-// sound), 'plain' (toast with the generic icon and no sound) or 'none' (kept
-// in history only). Critical ones always get 'full', even under Do Not
-// Disturb. A Flatpak's or snap's (`sandboxed`) are shown in full: its own
-// rate limit, per app id, is the bound. Host and unknown callers' take a token
-// from `display`, or from `quietBudget` when their app was quiet; an update to
-// a toast on screen is shown plain when both are spent. The daemon's comment above its rate limits describes the
-// model.
-export function chooseDisplay({ dnd, critical, sandboxed, onScreen, quiet }, display, quietBudget) {
-    if (critical) return 'full';
-    if (dnd) return 'none';
-    if (sandboxed) return 'full';
-    if (display.take()) return 'full';
-    if (onScreen) return 'plain';
-    if (quiet && quietBudget.take()) return 'full';
-    return 'none';
 }

@@ -1,11 +1,10 @@
-// Headless checks of limits.js: text caps, the tag strip, action parsing, id
-// allocation and the per-sender rate limit. No GTK and no bus.
+// Headless checks of limits.js: text caps, the tag strip, action parsing and
+// id allocation. No GTK and no bus.
 //   dbus-run-session -- gjs -m m0/the-notifications/tests/limits.test.js
 import GLib from 'gi://GLib';
 import {
     MAX_ACTIONS, MAX_ACTION_KEY, MAX_ACTION_LABEL, MAX_ACTION_PAIRS_EXAMINED, MAX_BODY, MAX_ICON,
-    clampText, stripTags, iconText, parseActions, IdAllocator, SenderRateLimiter, TokenBucket,
-    QuietTracker, chooseDisplay,
+    clampText, stripTags, iconText, parseActions, IdAllocator,
 } from '../limits.js';
 
 let failed = 0;
@@ -80,58 +79,6 @@ const busy = new Set([0xffffffff, 1, 2]);
 const skip = new IdAllocator(0xffffffff);
 check('skips ids in use across the wrap', skip.allocate((id) => busy.has(id)) === 3);
 check('a start of 0 is moved to 1', new IdAllocator(0).allocate(() => false) === 1);
-
-// ---- SenderRateLimiter
-let now = 0;
-const rl = new SenderRateLimiter({ burst: 3, perSecond: 1, maxSenders: 4, now: () => now });
-check('a burst is allowed', rl.take(':1.1') && rl.take(':1.1') && rl.take(':1.1'));
-check('past the burst is refused', !rl.take(':1.1'));
-check('another sender has its own bucket', rl.take(':1.2'));
-now += 1000;
-check('one token back after a second', rl.take(':1.1') && !rl.take(':1.1'));
-for (let i = 0; i < 100; i++) rl.take(`:2.${i}`);
-check('the sender map stays bounded', rl.buckets.size <= 4);
-
-// ---- TokenBucket
-let tnow = 0;
-const tb = new TokenBucket({ burst: 2, perSecond: 2, now: () => tnow });
-check('the session bucket allows its burst', tb.take() && tb.take() && !tb.take());
-tnow += 500;
-check('the session bucket refills', tb.take() && !tb.take());
-
-// ---- QuietTracker
-let qnow = 0;
-const qt = new QuietTracker({ quietMs: 1000, max: 2, now: () => qnow });
-check('a new app is quiet', qt.wasQuiet('a'));
-check('an app that just posted is not', !qt.wasQuiet('a'));
-qnow += 1000;
-check('an app is quiet again after the window', qt.wasQuiet('a'));
-qt.wasQuiet('b');
-qt.wasQuiet('c');
-check('the tracker stays bounded', qt.last.size === 2 && !qt.last.has('a'));
-
-// ---- chooseDisplay
-const empty = () => ({ take: () => false });
-const full = () => ({ take: () => true });
-const base = { dnd: false, critical: false, sandboxed: false, onScreen: false, quiet: false };
-check('within the display budget: full', chooseDisplay(base, full(), empty()) === 'full');
-check('budget spent, busy app: not shown', chooseDisplay(base, empty(), full()) === 'none');
-check('budget spent, quiet app: full from the quiet budget',
-    chooseDisplay({ ...base, quiet: true }, empty(), full()) === 'full');
-check('both budgets spent, quiet app: not shown',
-    chooseDisplay({ ...base, quiet: true }, empty(), empty()) === 'none');
-check('budgets spent, critical: full', chooseDisplay({ ...base, critical: true }, empty(), empty()) === 'full');
-check('budgets spent, sandboxed: full', chooseDisplay({ ...base, sandboxed: true }, empty(), empty()) === 'full');
-let hostSpent = 0;
-chooseDisplay({ ...base, sandboxed: true }, { take: () => { hostSpent += 1; return true; } }, empty());
-check('a sandboxed app spends no host display token', hostSpent === 0);
-check('DND holds back a sandboxed one', chooseDisplay({ ...base, dnd: true, sandboxed: true }, full(), full()) === 'none');
-check('budgets spent, update on screen: plain', chooseDisplay({ ...base, onScreen: true }, empty(), empty()) === 'plain');
-check('DND holds back a normal one', chooseDisplay({ ...base, dnd: true }, full(), full()) === 'none');
-check('DND lets a critical one through in full', chooseDisplay({ ...base, dnd: true, critical: true }, empty(), empty()) === 'full');
-let spent = 0;
-chooseDisplay({ ...base, dnd: true }, { take: () => { spent += 1; return true; } }, empty());
-check('DND spends no display token', spent === 0);
 
 if (failed) {
     print(`limits.test.js: ${failed} failed`);

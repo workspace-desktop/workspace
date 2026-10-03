@@ -44,8 +44,7 @@ check "History from a bar shows the notification" "hello from the test" "$(gjs -
 
 # Everything here runs as host. A host caller may replace a host notification
 # under the same app_name from any connection (notify-send -r), and close only
-# what its own connection posted. (identity.test.js covers sandboxed callers.)
-# DND is on, so none of this opens a toast.
+# what its own connection posted. DND is on, so none of this opens a toast.
 own="$(gjs -m "$HERE/app-caller.js" own "$ROOT/the-bar/bar.js")"
 check "another app_name's replaces_id gets a fresh id" "foreign_same_id=false" "$own"
 check "the same app_name replaces from another connection" "same_app_same_id=true" "$own"
@@ -80,28 +79,45 @@ check "concurrent replaces leave one notification" "bright=1" "bright=$(grep -o 
 check "the replaced volume text is in history" "volume 20" "$hist"
 check_not "the old volume text is gone" "volume 10" "$hist"
 
-# One connection posting 30 at once: the first 20 are kept, the rest dropped,
-# and the bar hears about it in one or two Changed signals, not 30.
-# Then, once the rate limit has refilled, 20 more from the same connection push
-# out that app's own older entries and nobody else's.
-flood="$(gjs -m "$HERE/app-caller.js" flood "$ROOT/the-bar/bar.js")"
-mid="$(grep '^mid_history=' <<<"$flood" || true)"
-check "Changed is coalesced during a flood" "changed_ok=true" "$flood"
-check "flood ids are unique and non-zero" "ids_unique=true" "$flood"
-check "the first 20 of a flood are kept" '"flood 19"' "$mid"
-check_not "posts past the rate limit are dropped" '"flood 20"' "$mid"
-hist="$(gjs -m "$ROOT/the-bar/bar.js" history)"
-check "the second batch is in history" '"second 19"' "$hist"
-check_not "one app's older entries made room for its newer ones" '"flood 19"' "$hist"
-check "other apps' entries survive the flood" "foreign replace" "$hist"
-check "the first notification survives the flood" "hello from the test" "$hist"
-# Many connections under one app_name share one history limit.
-for i in $(seq 1 25); do busn spam 0 "spam $i" >/dev/null; done
-hist="$(gjs -m "$ROOT/the-bar/bar.js" history)"
-spam="$(grep -o '"app":"spam"' <<<"$hist" | wc -l)"
-check "one app_name across connections holds at most 20 entries" "spam=20" "spam=$spam"
-check "the newest of them is kept" '"spam 25"' "$hist"
-check_not "the oldest of them made room" '"spam 5"' "$hist"
-check "other apps' entries survive many connections" "foreign replace" "$hist"
+# A sandboxed caller: busctl in a bwrap root with a made-up .flatpak-info, the
+# file the daemon reads through /proc/<pid>/root. Skipped where bwrap cannot
+# make a user namespace.
+printf '[Application]\nname=org.example.Sandboxed\n' >"$ROOT/flatpak-info"
+sandboxed() {
+    bwrap --tmpfs / --ro-bind /usr /usr --ro-bind /etc /etc \
+        --symlink usr/bin /bin --symlink usr/sbin /sbin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+        --proc /proc --dev /dev --bind /tmp /tmp --ro-bind "$ROOT/flatpak-info" /.flatpak-info \
+        -- "$@"
+}
+if command -v bwrap >/dev/null && sandboxed true 2>/dev/null; then
+    sbusn() { sandboxed busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications \
+        org.freedesktop.Notifications Notify susssasa{sv}i "$1" "$2" '' "$3" '' 0 0 0 | awk '{print $2}'; }
+    host="$(busn shared 0 'host shared')"
+    sbx="$(sbusn shared "$host" 'sandbox shared')"
+    check_not "a sandboxed app cannot replace a host notification under its app_name" "u $host." "u $sbx."
+    check "the same sandboxed app replaces from another process" "u $sbx" "u $(sbusn shared "$sbx" 'sandbox again')"
+    check_not "a host caller cannot replace a sandboxed notification under its app_name" \
+        "u $sbx." "u $(busn shared "$sbx" 'host over sandbox')."
+    hist="$(gjs -m "$ROOT/the-bar/bar.js" history)"
+    check "the host notification is unchanged" "host shared" "$hist"
+    check "the sandboxed update is in history" "sandbox again" "$hist"
+    check_not "the first sandboxed text was replaced" '"sandbox shared"' "$hist"
+else
+    echo "skip sandboxed caller checks: bwrap cannot run here"
+fi
+
+# One connection posting 30 at once: the bar hears about it in a few Changed
+# signals, not 30.
+burst="$(gjs -m "$HERE/app-caller.js" burst)"
+check "Changed is coalesced during a burst" "changed_ok=true" "$burst"
+check "burst ids are unique and non-zero" "ids_unique=true" "$burst"
+
+# 64 calls at once from a sender whose identity is not read yet, and one from
+# another new sender: every call is answered, none refused.
+conc="$(gjs -m "$HERE/app-caller.js" concurrent)"
+check "64 concurrent calls from one new sender are answered" "first_answered=64" "$conc"
+check "a second new sender is answered alongside them" "second_answered=1" "$conc"
+check "no call is refused" "errors=0" "$conc"
+check "concurrent ids are unique and non-zero" "ids_unique=true" "$conc"
 [ "$fail" = 0 ] && echo "daemon.test.sh: all passed"
 exit $fail
