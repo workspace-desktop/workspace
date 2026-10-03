@@ -16,8 +16,11 @@
 // the next minute boundary, so an idle bar wakes once a minute instead of 60
 // times. GLib timers run on the monotonic clock, which stops during suspend and
 // ignores wall clock changes, so a resume (logind PrepareForSleep) re-renders
-// and re-aligns at once. A manual clock change or DST jump shows at the next
-// minute boundary.
+// and re-aligns at once. Every tick computes the next delay from the wall clock
+// again, so a manual clock change or an NTP step shows within a minute, and at
+// once when the calendar opens. GLib has no signal for a wall clock step. A DST
+// change needs nothing: it does not move UTC time, and the tick at the minute
+// boundary renders the new local time.
 
 // Milliseconds from `now` (a GLib.DateTime) to just past the next minute
 // boundary. The 50 ms margin keeps a timer that fires a hair early from
@@ -183,6 +186,8 @@ export function enable(ctx) {
             popover.popdown();
             return;
         }
+        render(); // the wall clock may have been set since the last tick
+        arm();
         const now = GLib.DateTime.new_now_local();
         headerDay.set_label(now.format('%A %e %B %Y').replace(/\s+/g, ' ').trim());
         calendar.set_date(now); // re-center on today at every open

@@ -89,21 +89,26 @@ export function enable(ctx) {
             });
         };
         const nextBatch = (en) => en.next_files_async(16, GLib.PRIORITY_DEFAULT, cancel, (e2, r2) => {
-            let infos = [];
+            // Whatever throws here, the walk must end with finish(), or `walking`
+            // stays true and the temperature is never read again.
+            let more = false;
             try {
-                infos = e2.next_files_finish(r2);
+                const infos = e2.next_files_finish(r2) || []; // an empty list may come back as null
+                for (const info of infos) {
+                    const base = GLib.build_filenamev([HWMON, info.get_name()]);
+                    for (let i = 1; i <= 4; i++) readSensor(`${base}/temp${i}_input`);
+                }
+                if (infos.length) {
+                    nextBatch(en);
+                    more = true;
+                }
             } catch (e) {
-                infos = [];
+                more = false; // cancelled or unreadable: end the walk with what was read
             }
-            for (const info of infos) {
-                const base = GLib.build_filenamev([HWMON, info.get_name()]);
-                for (let i = 1; i <= 4; i++) readSensor(`${base}/temp${i}_input`);
-            }
-            if (infos.length) {
-                nextBatch(en);
-                return;
-            }
-            en.close_async(GLib.PRIORITY_DEFAULT, null, null);
+            if (more) return;
+            try {
+                en.close_async(GLib.PRIORITY_DEFAULT, null, null);
+            } catch (e) { /* some GJS versions reject a null callback; the enumerator closes when freed */ }
             finish();
         });
         Gio.File.new_for_path(HWMON).enumerate_children_async('standard::name', Gio.FileQueryInfoFlags.NONE,
