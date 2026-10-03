@@ -147,9 +147,20 @@ export function takeSnapshot(reason, { protect = null, allowEmpty = false } = {}
         // 0700, like the rest of the state directory (it holds the private session log).
         // mkdir_with_parents keeps the mode of a directory that already exists, so an
         // older install's 0755 is set to 0700 here, before anything is written into it.
+        // A failed chmod alone does not stop the point: what matters is that the state
+        // directory ends up closed to other users. Only when it is not does the point
+        // go untaken, with a warning, so missing restore points have a reason in the log.
         if (GLib.mkdir_with_parents(SNAP_ROOT, 0o700) !== 0) return null;
-        if (GLib.chmod(GLib.path_get_dirname(SNAP_ROOT), 0o700) !== 0 ||
-            GLib.chmod(SNAP_ROOT, 0o700) !== 0) return null;
+        const stateDir = GLib.path_get_dirname(SNAP_ROOT);
+        GLib.chmod(stateDir, 0o700);
+        GLib.chmod(SNAP_ROOT, 0o700);
+        const stateMode = Gio.File.new_for_path(stateDir)
+            .query_info('unix::mode', Gio.FileQueryInfoFlags.NONE, null)
+            .get_attribute_uint32('unix::mode');
+        if ((stateMode & 0o077) !== 0) {
+            console.warn(`the-settings: ${stateDir} is open to other users and cannot be made private; no restore point taken`);
+            return null;
+        }
         let dir = null;
         for (let n = 0; n < 100 && dir === null; n += 1) {
             const candidate = GLib.build_filenamev([SNAP_ROOT, n === 0 ? stamp : `${stamp}-${n + 1}`]);
