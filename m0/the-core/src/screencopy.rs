@@ -95,7 +95,7 @@ pub struct PendingCopy {
     data: FrameState,
     /// `copy_with_damage`: wait for a change, and send damage events before `ready`.
     with_damage: bool,
-    /// Captures that failed while this copy waited on them.
+    /// Failed captures since the last one that worked for this copy.
     failures: u8,
 }
 
@@ -754,9 +754,14 @@ impl CaptureSink for ServeSink<'_> {
         _frame: Size<i32, BufferCoord>,
     ) -> bool {
         let waiters = std::mem::take(&mut self.waiters);
-        let (serve, hold) = split_ready(self.ledger, damage, waiters, |p| {
+        let (serve, mut hold) = split_ready(self.ledger, damage, waiters, |p| {
             (p.with_damage, p.ledger_key())
         });
+        // The capture worked for the copies it holds: their retries start over, and
+        // a stale retry timer leaves them alone.
+        for p in &mut hold {
+            p.failures = 0;
+        }
         self.serve = serve;
         self.hold = hold;
         !self.serve.is_empty()
