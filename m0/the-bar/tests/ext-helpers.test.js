@@ -12,6 +12,8 @@ import {
     parseDdcDisplays,
     netKind,
     pwMonNodeEvents,
+    lineSplitter,
+    MAX_LINE_BYTES,
 } from '../extensions/system-control@theshell/extension.js';
 import { msToNextMinute } from '../extensions/clock@theshell/extension.js';
 
@@ -92,6 +94,54 @@ const here = dirname(fileURLToPath(import.meta.url));
     assert.ok(!run('removed:\n\tid: 999').some(Boolean), 'unknown id is ignored');
     // Property lines that look like ids or types outside a fresh block do nothing.
     assert.ok(!run('\tid: 5\n\ttype: PipeWire:Interface:Node (version 3)').some(Boolean));
+}
+
+// --- pw-mon: past the node cap, unknown removals trigger --------------------------
+
+{
+    const feed = pwMonNodeEvents(2);
+    const run = (text) => text.split('\n').map((l) => feed(l)).filter(Boolean).length;
+    const add = (id) => `added:\n\tid: ${id}\n\ttype: PipeWire:Interface:Node (version 3)`;
+    assert.equal(run(add(1)) + run(add(2)), 2);
+    assert.equal(run('removed:\n\tid: 50'), 0, 'not full yet: an unknown id is ignored');
+    assert.equal(run(add(1)), 1, 'a known id again does not overflow the set');
+    assert.equal(run('removed:\n\tid: 50'), 0, 'still not overflowed');
+    assert.equal(run(add(3)), 1, 'past the cap an added node still triggers');
+    assert.equal(run('removed:\n\tid: 3'), 1, 'and its removal triggers too');
+}
+
+// --- line splitter: bounded lines from raw chunks ----------------------------------
+
+{
+    const enc = (t) => new TextEncoder().encode(t);
+    const lines = [];
+    const feed = lineSplitter(8, (b) => lines.push(new TextDecoder().decode(b)));
+    feed(enc('ab\ncd'));
+    feed(enc('ef\n\n'));
+    assert.deepEqual(lines, ['ab', 'cdef', ''], 'lines split across chunks join up');
+    lines.length = 0;
+    feed(enc('12345678\n'));
+    assert.deepEqual(lines, ['12345678'], 'a line of exactly the limit is kept');
+    lines.length = 0;
+    feed(enc('123456789\nok\n'));
+    assert.deepEqual(lines, ['ok'], 'an over-long line is dropped, the next one kept');
+    lines.length = 0;
+    feed(enc('12345'));
+    feed(enc('67890'));
+    feed(enc('xxxxxxxxxxxxxxxxxxxxxxxx'));
+    feed(enc('tail\nnext\n'));
+    assert.deepEqual(lines, ['next'], 'an over-long line spread over chunks is dropped whole');
+    lines.length = 0;
+    feed(enc('no newline yet'));
+    assert.deepEqual(lines, [], 'a partial line waits for its newline');
+    const chunk = enc('reuse\n');
+    const kept = [];
+    const f2 = lineSplitter(16, (b) => kept.push(b));
+    f2(chunk.subarray(0, 3));
+    chunk.fill(0x41, 0, 3);
+    f2(chunk.subarray(3));
+    assert.equal(new TextDecoder().decode(kept[0]), 'reuse', 'buffered bytes are copied');
+    assert.ok(MAX_LINE_BYTES >= 1024, 'room for every line the bar acts on');
 }
 
 // --- clock: minute alignment --------------------------------------------------------
