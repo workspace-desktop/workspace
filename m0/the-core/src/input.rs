@@ -226,7 +226,8 @@ impl TheCore {
     /// Remember that the key event with `serial` just went to `focus`'s client, so a
     /// popup grab that client asks for with this serial is accepted (see
     /// [`crate::inputserial`]). Call it after the event was delivered, with the focus
-    /// it was delivered to. An event nobody received (`None`) revokes every serial.
+    /// it was delivered to. An event nobody received (`None`) records nothing; see
+    /// [`Self::process_input_event`] for what an undelivered press does.
     fn note_input_delivered(&mut self, serial: smithay::utils::Serial, focus: Option<WlSurface>) {
         let client = focus
             .and_then(|s| smithay::reexports::wayland_server::Resource::client(&s))
@@ -268,6 +269,24 @@ impl TheCore {
             .unwrap_or(ButtonGrab::None)
     }
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        // A button or key press that reached no client, because the shell kept it or
+        // nothing had focus, revokes every popup grab serial (see
+        // [`crate::inputserial`]). The handler has many early returns, so the check
+        // wraps it.
+        let press = match &event {
+            InputEvent::Keyboard { event, .. } => Some(event.state() == KeyState::Pressed),
+            InputEvent::PointerButton { event, .. } => Some(event.state() == ButtonState::Pressed),
+            _ => None,
+        };
+        if press.is_some() {
+            self.recent_inputs.begin_event();
+        }
+        self.dispatch_input_event(event);
+        if let Some(pressed) = press {
+            self.recent_inputs.end_event(pressed);
+        }
+    }
+    fn dispatch_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         match event {
             InputEvent::Keyboard { event, .. } => {
                 let serial = SERIAL_COUNTER.next_serial();
@@ -637,9 +656,9 @@ impl TheCore {
                         FilterResult::Forward
                     },
                 );
-                // A key the compositor kept went to no client: that revokes too.
-                let delivered_to = if intercepted.is_none() { keyboard.current_focus() } else { None };
-                self.note_input_delivered(serial, delivered_to);
+                if intercepted.is_none() {
+                    self.note_input_delivered(serial, keyboard.current_focus());
+                }
                 // Escape asked to end a rio interaction: drop its pointer grab here,
                 // with the keyboard filter off the stack.
                 if self.rio_cancel_pending {

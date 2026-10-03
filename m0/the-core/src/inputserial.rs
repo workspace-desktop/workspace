@@ -7,7 +7,9 @@
 //! user must not have given input to anyone else since. The client that received the
 //! latest input is the input owner. Only the owner can use its serials, and only those
 //! it received since it became the owner. A click or key press that goes to another
-//! client, or to no client, ends that right at once.
+//! client, or that no client receives (the shell keeps it, or nothing has focus), ends
+//! that right at once. A release no client receives changes nothing: it belongs to a
+//! press the shell already handled, and the user may have clicked elsewhere since.
 //!
 //! Serials are sequential, so a client could guess the number of an event that went
 //! to someone else. Recording the receiving client with each serial makes that guess
@@ -35,6 +37,9 @@ pub const GRAB_SERIAL_MAX_AGE: Duration = Duration::from_secs(10);
 pub struct RecentInputs<C> {
     owner: Option<C>,
     serials: VecDeque<(u32, Instant)>,
+    /// Whether the event between [`Self::begin_event`] and [`Self::end_event`] reached
+    /// a client.
+    delivered: bool,
 }
 
 impl<C> Default for RecentInputs<C> {
@@ -42,6 +47,7 @@ impl<C> Default for RecentInputs<C> {
         Self {
             owner: None,
             serials: VecDeque::new(),
+            delivered: false,
         }
     }
 }
@@ -50,6 +56,7 @@ impl<C: PartialEq> RecentInputs<C> {
     /// Remember that the event with `serial` went to `client`. Input to a new client
     /// makes it the owner and forgets the serials of the previous one.
     pub fn record(&mut self, serial: u32, client: C, now: Instant) {
+        self.delivered = true;
         if self.owner.as_ref() != Some(&client) {
             self.owner = Some(client);
             self.serials.clear();
@@ -67,18 +74,30 @@ impl<C: PartialEq> RecentInputs<C> {
         self.serials.push_back((serial, now));
     }
 
-    /// Input went to no client: the compositor took it, or nothing had focus. The user
-    /// has moved on, so no client keeps the right to grab.
+    /// Call before handling a button or key event.
+    pub fn begin_event(&mut self) {
+        self.delivered = false;
+    }
+
+    /// Call after handling it. A press that no [`Self::record`] call claimed went to
+    /// no client: the user has moved on, so no client keeps the right to grab.
+    pub fn end_event(&mut self, pressed: bool) {
+        if pressed && !self.delivered {
+            self.revoke();
+        }
+    }
+
+    /// Forget the owner and its serials.
     pub fn revoke(&mut self) {
         self.owner = None;
         self.serials.clear();
     }
 
-    /// Note where the event with `serial` went: to `client`, or to no client.
+    /// Note where the event with `serial` went: to `client`, or to no client, which
+    /// records nothing and leaves the decision to [`Self::end_event`].
     pub fn note(&mut self, serial: u32, client: Option<C>, now: Instant) {
-        match client {
-            Some(c) => self.record(serial, c, now),
-            None => self.revoke(),
+        if let Some(c) = client {
+            self.record(serial, c, now);
         }
     }
 
@@ -171,15 +190,36 @@ mod tests {
     }
 
     #[test]
-    fn input_to_no_client_revokes_every_serial() {
+    fn a_press_no_client_receives_revokes_every_serial() {
         let t0 = Instant::now();
         let mut r = RecentInputs::default();
-        r.record(1, "app", t0);
-        r.revoke();
+        r.begin_event();
+        r.note(1, Some("app"), t0);
+        r.end_event(true);
+        assert!(r.permits_grab(1, &"app", t0));
+        // The shell keeps a press: an overview click, a stack tab, a shortcut.
+        r.begin_event();
+        r.note(2, None, t0);
+        r.end_event(true);
         assert!(!r.permits_grab(1, &"app", t0));
-        r.record(2, "app", t0);
+        r.begin_event();
+        r.note(3, Some("app"), t0);
+        r.end_event(true);
         assert!(!r.permits_grab(1, &"app", t0));
-        assert!(r.permits_grab(2, &"app", t0));
+        assert!(r.permits_grab(3, &"app", t0));
+    }
+
+    #[test]
+    fn a_release_no_client_receives_changes_nothing() {
+        let t0 = Instant::now();
+        let mut r = RecentInputs::default();
+        // A right click lands while the key of a shell shortcut is still going up.
+        r.begin_event();
+        r.note(1, Some("app"), t0);
+        r.end_event(true);
+        r.begin_event();
+        r.end_event(false);
+        assert!(r.permits_grab(1, &"app", t0));
     }
 
     #[test]
@@ -237,15 +277,22 @@ mod tests {
         let t0 = Instant::now();
         let mut r = RecentInputs::default();
         r.record(1, "app", t0);
-        r.note_button(2, ButtonGrab::Other, Some("editor"), t0);
-        assert!(!r.permits_grab(2, &"editor", t0));
-        // The user moved on from "app" too.
+        // The press that starts the drag goes to no client and revokes "app".
+        r.begin_event();
+        r.note_button(2, ButtonGrab::Other, None, t0);
+        r.end_event(true);
         assert!(!r.permits_grab(1, &"app", t0));
+        // The release runs through the drag grab, which then hands pointer focus to
+        // "editor" under the cursor.
+        r.begin_event();
+        r.note_button(3, ButtonGrab::Other, Some("editor"), t0);
+        r.end_event(false);
+        assert!(!r.permits_grab(3, &"editor", t0));
         // Plain clicks and clicks into an open menu reach the focus.
-        r.note_button(3, ButtonGrab::None, Some("editor"), t0);
-        r.note_button(4, ButtonGrab::ToFocus, Some("editor"), t0);
-        assert!(r.permits_grab(3, &"editor", t0));
+        r.note_button(4, ButtonGrab::None, Some("editor"), t0);
+        r.note_button(5, ButtonGrab::ToFocus, Some("editor"), t0);
         assert!(r.permits_grab(4, &"editor", t0));
+        assert!(r.permits_grab(5, &"editor", t0));
     }
 
     #[test]
