@@ -2,7 +2,7 @@
 //
 // Key `${height}|${path}` -> { tex, stamp }. The cards are ~96px tall, so each
 // entry is a few hundred KB at most. An entry is re-checked against the file's
-// inode, mtime and size once per open and re-decoded only when the file changed;
+// inode, mtime, ctime and size once per open and re-decoded only when the file changed;
 // a config change resolves to other paths, so it simply misses. Least recently
 // used entries go past the cap.
 //
@@ -22,11 +22,12 @@ export const MAX_WALL_PIXELS = 100_000_000;
 // How often a decode is repeated for a file that changed while it ran.
 const MAX_REDECODES = 2;
 
-const STAMP_ATTRS = 'time::modified,time::modified-usec,standard::size,unix::inode';
+const STAMP_ATTRS = 'time::modified,time::modified-usec,time::changed,time::changed-usec,standard::size,unix::inode';
 
-// The current version of `path` (inode, mtime, size), or null when it is
+// The current version of `path` (inode, mtime, ctime, size), or null when it is
 // missing, to `done`. The inode makes a rename over the file a new version even
-// with the same size and mtime.
+// with the same size and mtime. The ctime catches a copy in place that keeps
+// the size and puts the old mtime back.
 export function gioStat(path, done) {
     Gio.File.new_for_path(path).query_info_async(STAMP_ATTRS, Gio.FileQueryInfoFlags.NONE,
         GLib.PRIORITY_DEFAULT, null, (file, res) => {
@@ -35,8 +36,10 @@ export function gioStat(path, done) {
                 const info = file.query_info_finish(res);
                 const secs = info.get_attribute_uint64('time::modified');
                 const usec = info.get_attribute_uint32('time::modified-usec');
+                const csecs = info.get_attribute_uint64('time::changed');
+                const cusec = info.get_attribute_uint32('time::changed-usec');
                 const ino = info.get_attribute_uint64('unix::inode');
-                stamp = `${ino}:${secs}.${usec}:${info.get_size()}`;
+                stamp = `${ino}:${secs}.${usec}:${csecs}.${cusec}:${info.get_size()}`;
             } catch (e) {
                 stamp = null; // missing file
             }
