@@ -55,10 +55,12 @@ const MAX_OWED_RECTS: usize = 32;
 /// buffers. The least recently filled beyond this is forgotten, which only means its
 /// next copy reports the whole frame as damaged.
 const MAX_LEDGER_BUFFERS: usize = 32;
-/// Failed captures a `copy_with_damage` waits out before it fails. A failure is
-/// usually a GPU or output change, and the full redraw that follows wakes the copy
-/// again; failing it instead ends the client's stream (OBS, the portal).
+/// Failed captures a `copy_with_damage` waits out before it fails. Failing it at
+/// once ends the client's stream (OBS, the portal) on a one-off GPU or output hiccup.
 const MAX_CAPTURE_FAILURES: u8 = 3;
+/// How long such a copy waits before the next try, unless damage wakes it sooner.
+/// An idle screen sends no damage, and the copy may be owed some it never got.
+const CAPTURE_RETRY: Duration = Duration::from_millis(50);
 
 /// Per-frame state: the requested region (`None` = whole output). A frame is single-use —
 /// created, one `copy`, gone.
@@ -676,10 +678,28 @@ impl TheCore {
         if !capture(self, global_region, key.cursor, &mut shape.target, &mut sink) {
             tracing::debug!("screencopy: capture failed");
         }
-        let hold = sink.finish();
+        let (hold, retry) = sink.finish();
         shape.last_used = Instant::now();
         self.screencopy_shapes.push(shape);
         self.screencopy_held.extend(hold);
+        if retry {
+            self.screencopy_arm_retry();
+        }
+    }
+
+    /// Wake the copies a failed capture put back on hold after [`CAPTURE_RETRY`].
+    /// Without a timer they fail now rather than wait for damage that may not come.
+    fn screencopy_arm_retry(&mut self) {
+        let timer = smithay::reexports::calloop::timer::Timer::from_duration(CAPTURE_RETRY);
+        if let Err(e) = self.loop_handle.insert_source(timer, |_, _, d| {
+            d.state.screencopy_wake(|p| p.failures > 0);
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        }) {
+            tracing::warn!(error = %e, "screencopy: no retry timer; failing the copies");
+            for p in take_where(&mut self.screencopy_held, |p| p.failures > 0) {
+                p.frame.failed();
+            }
+        }
     }
 
     /// Free shapes nobody captured for [`SHAPE_IDLE`]: each holds an output-sized
@@ -751,19 +771,22 @@ impl CaptureSink for ServeSink<'_> {
 
 impl ServeSink<'_> {
     /// Answer what the failed capture left unanswered, if anything; hand back the
-    /// copies to hold. A `copy_with_damage` goes back on hold until its output's
-    /// next damage, a plain copy or one out of retries fails. The ledger needs no
-    /// fix-up: a copy that never got its pixels never took what it was owed.
-    fn finish(self) -> Vec<PendingCopy> {
+    /// copies to hold, and whether some of them wait for a retry. A
+    /// `copy_with_damage` goes back on hold for a retry, a plain copy or one out of
+    /// retries fails. The ledger needs no fix-up: a copy that never got its pixels
+    /// never took what it was owed.
+    fn finish(self) -> (Vec<PendingCopy>, bool) {
         let mut hold = self.hold;
+        let mut retry = false;
         for mut p in self.waiters.into_iter().chain(self.serve) {
             if retry_after_failure(p.with_damage, &mut p.failures) {
                 hold.push(p);
+                retry = true;
             } else {
                 p.frame.failed();
             }
         }
-        hold
+        (hold, retry)
     }
 }
 
