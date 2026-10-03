@@ -1,0 +1,990 @@
+//! Change notification for `config.json`, so the Core re-reads it when it changes
+//! instead of every two seconds.
+//!
+//! An inotify watch on the file's directory (editors and GLib replace the file by
+//! renaming a temporary over it, which a watch on the file itself would lose)
+//! reloads only for events on the config file itself. A burst of events
+//! is folded into one reload [`DEBOUNCE`] after the first. Each reload bumps
+//! [`generation`]; the Core's config caches compare against it, so an idle
+//! session reads the file once and then never again until it changes.
+//!
+//! Deleting the config, or moving it away, reloads defaults after [`GRACE`] when
+//! no new file has taken its place by then. A save that moves the old file
+//! aside before writing the new one is done well inside that.
+//!
+//! The path to the config must not change under the watch. A path through a
+//! symlink a user can repoint is polled instead (see
+//! [`has_repointable_symlink`]). Guard watches on the parent directories a
+//! user can change catch a directory on the way being renamed, deleted or
+//! replaced, and so does the watched directory going away; each drops the
+//! watch for the poll, which sets a new one up on its next tick.
+//!
+//! When no watch can be set up (no config directory yet, a config path through
+//! a symlink its owner can repoint, a network or FUSE filesystem where writes
+//! from elsewhere send no event, inotify limits reached), the Core falls back
+//! to a two-second poll. The poll compares the file's inode, size and times and
+//! re-reads it only when they change, and it tries to set the watch up again on
+//! each tick. On a network or FUSE filesystem the poll runs on its own thread,
+//! so a server that stops answering does not stall the compositor.
+//!
+//! A read that fails keeps the values from before and is tried again a few
+//! times (see [`retry_failed_read`]).
+
+use std::cell::Cell;
+use std::ffi::CString;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use smithay::reexports::calloop::{
+    generic::Generic,
+    timer::{TimeoutAction, Timer},
+    Interest, LoopHandle, Mode, PostAction,
+};
+
+use crate::CalloopData;
+
+/// How long after the first event of a burst the config is re-read. GLib's
+/// replace and most editors finish a save well inside this.
+pub const DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// How long after the config was deleted or moved away defaults are loaded,
+/// unless a new file arrived first.
+pub const GRACE: Duration = Duration::from_secs(1);
+
+/// The fallback poll interval.
+pub const POLL: Duration = Duration::from_secs(2);
+
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// True once a watch or the stat poll runs: from then on every change of the
+/// file bumps [`GENERATION`], and caches hold until it moves.
+static TRACKING: AtomicBool = AtomicBool::new(false);
+
+/// Bumped on every observed change of the config file.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
+/// Set when a config read failed since the last [`bump`]. See [`retry_failed_read`].
+static READ_FAILED: AtomicBool = AtomicBool::new(false);
+/// True while a [`retry_failed_read`] timer is armed.
+static RETRY_ARMED: AtomicBool = AtomicBool::new(false);
+/// How many times a failed read is tried again before waiting for the next change.
+const RETRIES: u32 = 5;
+
+fn bump() {
+    READ_FAILED.store(false, Ordering::Release);
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Whether a config value read at `read_at`, when [`generation`] was
+/// `read_gen`, is still current: until the file changes, once a watch or the
+/// stat poll runs, and for [`POLL`] before either started.
+pub fn cache_fresh(read_gen: u64, read_at: Instant) -> bool {
+    if TRACKING.load(Ordering::Acquire) {
+        read_gen == generation()
+    } else {
+        read_at.elapsed() < POLL
+    }
+}
+
+/// One config value and when it was read. See [`cached`].
+pub struct Cached<T> {
+    at: Instant,
+    gen: u64,
+    /// False when the last read failed and `value` is the one from before it
+    /// (or the defaults, when no read ever worked).
+    ok: bool,
+    value: T,
+}
+
+/// The value in `slot` while it is current, else `parse` of a fresh read of
+/// `config.json` (`None` when there is no file). A read that fails (an I/O
+/// error, a file caught mid-write, invalid JSON) keeps the value from before
+/// instead of dropping every setting to its default, and
+/// [`retry_failed_read`] reads again later.
+pub fn cached<T: Clone>(slot: &mut Option<Cached<T>>, parse: impl FnOnce(Option<&serde_json::Value>) -> T) -> T {
+    cached_with(slot, crate::shellcfg::read_doc, parse)
+}
+
+fn cached_with<T: Clone>(
+    slot: &mut Option<Cached<T>>,
+    read: impl FnOnce() -> crate::shellcfg::ConfigDoc,
+    parse: impl FnOnce(Option<&serde_json::Value>) -> T,
+) -> T {
+    use crate::shellcfg::ConfigDoc;
+    if let Some(c) = slot.as_ref() {
+        if cache_fresh(c.gen, c.at) {
+            return c.value.clone();
+        }
+    }
+    let gen = generation();
+    let (ok, value) = match read() {
+        ConfigDoc::Missing => (true, parse(None)),
+        ConfigDoc::Parsed(doc) => (true, parse(Some(&doc))),
+        ConfigDoc::Failed => {
+            READ_FAILED.store(true, Ordering::Release);
+            match slot.take() {
+                Some(c) => {
+                    if c.ok {
+                        tracing::warn!("config.json did not read or parse; keeping the settings from before");
+                    }
+                    (false, c.value)
+                }
+                None => (false, parse(None)),
+            }
+        }
+    };
+    *slot = Some(Cached { at: Instant::now(), gen, ok, value: value.clone() });
+    value
+}
+
+/// Events that put new content at the config's name. `IN_CREATE` stays: a
+/// symlink or a hard link made at the name sends nothing else. `IN_ATTRIB`
+/// counts too: a `chmod` or `chown` can make an unreadable config readable
+/// again after its retries ran out. A file created and then written in place
+/// may be read half-written in between, which [`cached`] treats as a failed
+/// read and keeps the old values for.
+const CONTENT_EVENTS: u32 = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_ATTRIB;
+
+/// Events that take the config away. They reload only after [`GRACE`]: a save
+/// that moves the old file aside before writing the new one would otherwise
+/// reload defaults in between and jump every window to the default gap.
+const REMOVAL_EVENTS: u32 = libc::IN_DELETE | libc::IN_MOVED_FROM;
+
+const WATCH_MASK: u32 = CONTENT_EVENTS
+    | REMOVAL_EVENTS
+    | libc::IN_DELETE_SELF
+    | libc::IN_MOVE_SELF
+    | libc::IN_ONLYDIR;
+
+/// The fixed part of `struct inotify_event`: wd, mask, cookie, len.
+const EVENT_HEADER: usize = 16;
+
+/// What a batch of events means for the config.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// The config file may have changed: reload it.
+    pub changed: bool,
+    /// The config file was deleted or moved away: reload after [`GRACE`].
+    pub removed: bool,
+    /// The watch is gone (the directory was removed or moved, or the queue
+    /// overflowed): fall back to polling.
+    pub lost: bool,
+}
+
+/// Events in a guarded parent directory that take away or replace the
+/// directory on the way to the config.
+const GUARD_MASK: u32 = libc::IN_MOVED_FROM | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE | libc::IN_ONLYDIR;
+
+/// Events meaning a watched directory itself is gone.
+const SELF_GONE: u32 = libc::IN_IGNORED | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_UNMOUNT;
+
+/// Walk a buffer of raw `inotify_event`s and fold them into an [`Outcome`].
+/// `dir_wd` watches the config's directory, where events for `file_name`
+/// count. Each of `guards` watches a parent directory a user can change, with
+/// the name of the directory on the way to the config: moving, deleting or
+/// creating that name drops the watch, since the config path may now lead
+/// somewhere else. Bounds-checked: a short or malformed buffer ends the walk
+/// instead of reading past it.
+pub fn classify(buf: &[u8], dir_wd: i32, file_name: &[u8], guards: &[(i32, Vec<u8>)]) -> Outcome {
+    let mut out = Outcome::default();
+    let mut off = 0usize;
+    while let Some(header) = buf.get(off..off + EVENT_HEADER) {
+        let word = |i: usize| u32::from_ne_bytes([header[i], header[i + 1], header[i + 2], header[i + 3]]);
+        let wd = word(0) as i32;
+        let mask = word(4);
+        let len = word(12) as usize;
+        let Some(name) = buf.get(off + EVENT_HEADER..off + EVENT_HEADER + len) else {
+            break;
+        };
+        // The kernel pads the name with NULs to an aligned length.
+        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        let name = &name[..end];
+        off += EVENT_HEADER + len;
+        if mask & libc::IN_Q_OVERFLOW != 0 {
+            // Events were dropped: the file may have changed unseen.
+            out.changed = true;
+            out.lost = true;
+            continue;
+        }
+        if wd == dir_wd {
+            if mask & SELF_GONE != 0 {
+                out.changed = true;
+                out.lost = true;
+            }
+            if !name.is_empty() && name == file_name {
+                if mask & CONTENT_EVENTS != 0 {
+                    out.changed = true;
+                }
+                if mask & REMOVAL_EVENTS != 0 {
+                    out.removed = true;
+                }
+            }
+        } else if let Some((_, child)) = guards.iter().find(|(g, _)| *g == wd) {
+            let hit = mask & SELF_GONE != 0 || (!name.is_empty() && name == child.as_slice() && mask & GUARD_MASK != 0);
+            if hit {
+                out.changed = true;
+                out.lost = true;
+            }
+        }
+    }
+    out
+}
+
+/// Folds a burst of events into one reload: only the first event of a burst
+/// arms the timer, and the timer firing opens the next burst.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Debounce {
+    armed: bool,
+}
+
+impl Debounce {
+    /// An event arrived. True when the caller must arm the reload timer.
+    pub fn note(&mut self) -> bool {
+        !std::mem::replace(&mut self.armed, true)
+    }
+
+    /// The reload timer fired.
+    pub fn fired(&mut self) {
+        self.armed = false;
+    }
+}
+
+/// Whether only root can change entries in directory `dir`: it is owned by
+/// root and not group or world writable.
+fn root_only(dir: &Path) -> bool {
+    std::fs::metadata(dir).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
+}
+
+/// Whether reaching `config` goes through a symlink that can be repointed
+/// without the watch noticing. The path is resolved one component at a time,
+/// following every link's target, so a link reached through another link is
+/// checked too. `config` itself being a symlink always counts (dotfile
+/// managers). A symlinked directory counts unless only root can change the
+/// directory holding the link, like `/home -> var/home` on image-based
+/// systems. Anything else, such as `~/.config` linked into a dotfiles
+/// repository, is polled. A relative path, or more than 40 links, counts too.
+pub fn has_repointable_symlink(config: &Path) -> bool {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::path::Component;
+    fn parts(p: &Path) -> VecDeque<OsString> {
+        p.components()
+            .filter_map(|c| match c {
+                Component::Normal(n) => Some(n.to_os_string()),
+                Component::ParentDir => Some(OsString::from("..")),
+                _ => None,
+            })
+            .collect()
+    }
+    if !config.is_absolute() {
+        return true;
+    }
+    let mut done = PathBuf::from("/");
+    let mut todo = parts(config);
+    let mut links = 0;
+    while let Some(part) = todo.pop_front() {
+        if part == ".." {
+            // `done` holds no links, so its parent is the real parent.
+            done.pop();
+            continue;
+        }
+        let next = done.join(&part);
+        let Ok(meta) = std::fs::symlink_metadata(&next) else {
+            // Missing: nothing below it can be a link yet. The watch setup
+            // fails on a missing directory and the poll retries later.
+            done = next;
+            continue;
+        };
+        if !meta.file_type().is_symlink() {
+            done = next;
+            continue;
+        }
+        links += 1;
+        if links > 40 || todo.is_empty() || !root_only(&done) {
+            return true;
+        }
+        let Ok(target) = std::fs::read_link(&next) else {
+            return true;
+        };
+        if target.is_absolute() {
+            done = PathBuf::from("/");
+        }
+        let mut resolved = parts(&target);
+        resolved.extend(todo);
+        todo = resolved;
+    }
+    false
+}
+
+/// Whether the file at `path` (not following a symlink) has more than one
+/// hard link. False when it is missing.
+fn has_other_links(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.nlink() > 1)
+}
+
+/// Whether a filesystem of type `f_type` (from `statfs`) can change without
+/// inotify hearing of it: network filesystems, where another machine writes,
+/// and FUSE, where the daemon decides what to report.
+pub fn inotify_blind(f_type: u32) -> bool {
+    const NFS: u32 = 0x6969;
+    const SMB: u32 = 0x517b;
+    const CIFS: u32 = 0xff53_4d42;
+    const SMB2: u32 = 0xfe53_4d42;
+    const FUSE: u32 = 0x6573_5546;
+    const CEPH: u32 = 0x00c3_6400;
+    const AFS: u32 = 0x5346_414f;
+    const KAFS: u32 = 0x6b41_4653;
+    const V9FS: u32 = 0x0102_1997;
+    const CODA: u32 = 0x7375_7245;
+    const GFS2: u32 = 0x0116_1970;
+    const OCFS2: u32 = 0x7461_636f;
+    const LUSTRE: u32 = 0x0bd0_0bd0;
+    matches!(f_type, NFS | SMB | CIFS | SMB2 | FUSE | CEPH | AFS | KAFS | V9FS | CODA | GFS2 | OCFS2 | LUSTRE)
+}
+
+/// Whether `path` sits on a filesystem inotify cannot see every change on
+/// (see [`inotify_blind`]). False when `statfs` fails: the watch setup then
+/// fails on its own, and the poll checks again on its next tick.
+fn on_blind_fs(path: &Path) -> bool {
+    let Ok(c) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `c` is NUL-terminated and `st` is writable for the call.
+    if unsafe { libc::statfs(c.as_ptr(), st.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // f_type is a signed word whose width depends on the target; the magic
+    // numbers are 32-bit.
+    // SAFETY: statfs returned 0, so it filled `st`.
+    #[allow(clippy::unnecessary_cast)]
+    let f_type = unsafe { st.assume_init() }.f_type as u32;
+    inotify_blind(f_type)
+}
+
+/// An inotify watch on the directory holding the config file, plus guard
+/// watches on the parents a user can change.
+pub struct Watch {
+    fd: OwnedFd,
+    path: PathBuf,
+    file_name: Vec<u8>,
+    dir_wd: i32,
+    /// (watch descriptor of a user-changeable parent, name of the directory
+    /// in it on the way to the config). Renaming `~/.config` away and putting
+    /// a symlink or another directory in its place sends no event to a watch
+    /// on `~/.config/theshell`; the guard on `$HOME` sees it. Each guard wakes
+    /// the Core for entries created, deleted or renamed in that parent, which
+    /// is event driven and filtered by name at once.
+    guards: Vec<(i32, Vec<u8>)>,
+}
+
+impl Watch {
+    pub fn open(config: &Path) -> std::io::Result<Self> {
+        use std::io::{Error, ErrorKind};
+        // A watch sees the directory the path pointed into when it was set up.
+        // A symlink repointed later moves reads elsewhere unseen. Poll those.
+        if has_repointable_symlink(config) {
+            return Err(Error::new(ErrorKind::Unsupported, "config path goes through a symlink"));
+        }
+        // A write through another hard link to the file sends this directory
+        // no event. Poll those.
+        if has_other_links(config) {
+            return Err(Error::new(ErrorKind::Unsupported, "config has more than one hard link"));
+        }
+        let file_name = config
+            .file_name()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "config path has no file name"))?
+            .as_bytes()
+            .to_vec();
+        let dir = match config.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        // Writes from another machine (NFS, SMB) or behind FUSE send no event.
+        if on_blind_fs(dir) {
+            return Err(Error::new(ErrorKind::Unsupported, "config is on a network or FUSE filesystem"));
+        }
+        // SAFETY: plain syscall; the fd is owned below.
+        let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if raw < 0 {
+            return Err(Error::last_os_error());
+        }
+        // SAFETY: `raw` is a fresh descriptor nothing else owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let add = |path: &Path, mask: u32| -> std::io::Result<i32> {
+            let c = CString::new(path.as_os_str().as_bytes())
+                .map_err(|_| Error::new(ErrorKind::InvalidInput, "config path contains a NUL"))?;
+            // SAFETY: `c` is a valid NUL-terminated string for the call's duration.
+            let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), c.as_ptr(), mask) };
+            if wd < 0 {
+                Err(Error::last_os_error())
+            } else {
+                Ok(wd)
+            }
+        };
+        let dir_wd = add(dir, WATCH_MASK)?;
+        let mut guards = Vec::new();
+        for on_way in dir.ancestors() {
+            let (Some(parent), Some(name)) = (on_way.parent(), on_way.file_name()) else {
+                continue;
+            };
+            if parent.as_os_str().is_empty() || root_only(parent) {
+                continue;
+            }
+            guards.push((add(parent, GUARD_MASK)?, name.as_bytes().to_vec()));
+        }
+        Ok(Self { fd, path: config.to_path_buf(), file_name, dir_wd, guards })
+    }
+
+    /// Read every queued event and fold them. Bounded per call: the source is
+    /// level-triggered, so whatever is left wakes the loop again.
+    pub fn drain(&self) -> Outcome {
+        // u64 storage keeps the buffer aligned for `struct inotify_event`.
+        let mut storage = [0u64; 512];
+        let mut out = Outcome::default();
+        for _ in 0..16 {
+            // SAFETY: `storage` is a valid, writable 4 KiB buffer.
+            let n = unsafe {
+                libc::read(
+                    self.fd.as_raw_fd(),
+                    storage.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&storage),
+                )
+            };
+            if n <= 0 {
+                // EAGAIN (drained) or an error: either way nothing more to read.
+                break;
+            }
+            // SAFETY: the kernel wrote `n` bytes into `storage`.
+            let bytes = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), n as usize) };
+            let o = classify(bytes, self.dir_wd, &self.file_name, &self.guards);
+            out.changed |= o.changed;
+            out.removed |= o.removed;
+            out.lost |= o.lost;
+        }
+        // A symlink or a second hard link put in the config's place: changes
+        // through the other name would go unseen, so hand over to the poll.
+        if out.changed
+            && (std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_symlink())
+                || has_other_links(&self.path))
+        {
+            out.lost = true;
+        }
+        out
+    }
+}
+
+impl AsFd for Watch {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+/// Start watching the config. Falls back to polling when no watch can be set up.
+pub fn start(handle: &LoopHandle<'static, CalloopData>) {
+    if !try_watch(handle) {
+        arm_poll(handle);
+    }
+}
+
+/// Set up the inotify watch and its event source. True on success.
+fn try_watch(handle: &LoopHandle<'static, CalloopData>) -> bool {
+    let Some(path) = crate::shellcfg::config_path() else {
+        return false;
+    };
+    let watch = match Watch::open(&path) {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::debug!(?path, error = %e, "config watch unavailable; polling");
+            return false;
+        }
+    };
+    let debounce = Rc::new(Cell::new(Debounce::default()));
+    let grace = Rc::new(Cell::new(Debounce::default()));
+    let loop_handle = handle.clone();
+    let source = Generic::new(watch, Interest::READ, Mode::Level);
+    let inserted = handle.insert_source(source, move |_, watch, data| {
+        let o = watch.drain();
+        if o.lost {
+            tracing::info!("config watch lost (directory moved, symlink, or queue overflow); polling");
+            // The poll counts a new generation after taking its stamp; read
+            // after that, so a save that lands in between is not missed and a
+            // failed read here still gets its retry.
+            arm_poll(&loop_handle);
+            data.state.config_file_changed(true);
+            return Ok(PostAction::Remove);
+        }
+        if o.changed {
+            schedule(&loop_handle, &debounce, DEBOUNCE, data);
+        }
+        if o.removed {
+            // Reloads whatever is there after the grace: defaults if the file
+            // is still gone, the new file if one arrived (then a second, cheap
+            // reload of the same content).
+            schedule(&loop_handle, &grace, GRACE, data);
+        }
+        Ok(PostAction::Continue)
+    });
+    match inserted {
+        Ok(_) => {
+            TRACKING.store(true, Ordering::Release);
+            // Anything cached before the watch existed may predate a change.
+            bump();
+            tracing::info!(?path, "watching config.json for changes");
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "config watch failed to register; polling");
+            false
+        }
+    }
+}
+
+/// Arm a reload `delay` from now unless `pending` already has one armed. With
+/// no timer available, reload at once rather than miss the change.
+fn schedule(
+    handle: &LoopHandle<'static, CalloopData>,
+    pending: &Rc<Cell<Debounce>>,
+    delay: Duration,
+    data: &mut CalloopData,
+) {
+    let mut d = pending.get();
+    let arm = d.note();
+    pending.set(d);
+    if !arm {
+        return;
+    }
+    let timer_pending = Rc::clone(pending);
+    let armed = handle.insert_source(Timer::from_duration(delay), move |_, _, data| {
+        reload(&timer_pending, data);
+        TimeoutAction::Drop
+    });
+    if armed.is_err() {
+        reload(pending, data);
+    }
+}
+
+/// A reload timer fired: count a new generation and let the Core react.
+fn reload(pending: &Cell<Debounce>, data: &mut CalloopData) {
+    let mut d = pending.get();
+    d.fired();
+    pending.set(d);
+    bump();
+    data.state.config_file_changed(true);
+}
+
+/// What the stat poll compares: device, inode, size, and modification and
+/// change times. `None` while the file is missing. `metadata` follows
+/// symlinks, so a repointed link changes the inode.
+type Stamp = Option<(u64, u64, u64, i64, i64, i64, i64)>;
+
+fn stamp(path: Option<&Path>) -> Stamp {
+    let m = std::fs::metadata(path?).ok()?;
+    Some((m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
+}
+
+/// After a config read failed, read again every [`POLL`], up to [`RETRIES`]
+/// times, and let the Core re-arrange if the values changed. Without it a
+/// save whose reload hit a bad moment (an I/O error, the file mid-write)
+/// would apply only on the next change. Called after each reload; does
+/// nothing while no read failed or a retry is already armed.
+pub fn retry_failed_read(handle: &LoopHandle<'static, CalloopData>) {
+    if !READ_FAILED.load(Ordering::Acquire) || RETRY_ARMED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let mut left = RETRIES;
+    let armed = handle.insert_source(Timer::from_duration(POLL), move |_, _, data| {
+        left -= 1;
+        if READ_FAILED.load(Ordering::Acquire) {
+            bump();
+            data.state.config_file_changed(true);
+        }
+        if READ_FAILED.load(Ordering::Acquire) && left > 0 {
+            TimeoutAction::ToDuration(POLL)
+        } else {
+            RETRY_ARMED.store(false, Ordering::Release);
+            TimeoutAction::Drop
+        }
+    });
+    if let Err(e) = armed {
+        RETRY_ARMED.store(false, Ordering::Release);
+        tracing::warn!(error = ?e, "config retry failed to arm");
+    }
+}
+
+/// The poll for a config on a filesystem inotify cannot see (see
+/// [`inotify_blind`]), on its own thread: a network server that stops
+/// answering blocks `stat` there, not the compositor. The thread stamps the
+/// file once, reports in so caches from before the stamp are dropped, then
+/// reports each change. True when the thread and its channel are running.
+fn arm_thread_poll(handle: &LoopHandle<'static, CalloopData>, path: PathBuf) -> bool {
+    use smithay::reexports::calloop::channel::{channel, Event};
+    let (tx, rx) = channel::<()>();
+    let token = match handle.insert_source(rx, |event, _, data| {
+        if let Event::Msg(()) = event {
+            bump();
+            data.state.config_file_changed(true);
+        }
+    }) {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(error = %e, "config poll thread: channel failed to register");
+            return false;
+        }
+    };
+    let polled = path.clone();
+    let spawned = std::thread::Builder::new().name("config-poll".into()).spawn(move || {
+        let path = polled;
+        let mut last = stamp(Some(&path));
+        if tx.send(()).is_err() {
+            return;
+        }
+        loop {
+            std::thread::sleep(POLL);
+            let now = stamp(Some(&path));
+            if now != last {
+                last = now;
+                if tx.send(()).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    match spawned {
+        Ok(_) => {
+            TRACKING.store(true, Ordering::Release);
+            tracing::info!(?path, "config is on a network or FUSE filesystem; polling it off the compositor thread");
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "config poll thread failed to start");
+            handle.remove(token);
+            false
+        }
+    }
+}
+
+/// Start [`arm_thread_poll`] when the config, or the directory it would be
+/// created in, is on a filesystem inotify cannot see. `statfs` on the file
+/// follows a symlinked config to where it points.
+fn try_thread_poll(handle: &LoopHandle<'static, CalloopData>) -> bool {
+    let Some(path) = crate::shellcfg::config_path() else {
+        return false;
+    };
+    let blind = on_blind_fs(&path) || path.parent().is_some_and(on_blind_fs);
+    blind && arm_thread_poll(handle, path)
+}
+
+/// The fallback: every [`POLL`], try to set the watch up again, and otherwise
+/// stat the config and reload only when the stat changed. No read, no parse
+/// while the file stays as it was.
+fn arm_poll(handle: &LoopHandle<'static, CalloopData>) {
+    if try_thread_poll(handle) {
+        return;
+    }
+    let loop_handle = handle.clone();
+    let mut last = stamp(crate::shellcfg::config_path().as_deref());
+    TRACKING.store(true, Ordering::Release);
+    // A value cached before the stamp may predate it: the file can have been
+    // replaced in between, and the poll compares only against the stamp.
+    bump();
+    if let Err(e) = handle.insert_source(Timer::from_duration(POLL), move |_, _, data| {
+        // The config may have moved onto a network filesystem since, or the
+        // check failed the last time.
+        if try_thread_poll(&loop_handle) {
+            return TimeoutAction::Drop;
+        }
+        if try_watch(&loop_handle) {
+            data.state.config_file_changed(true);
+            return TimeoutAction::Drop;
+        }
+        let now = stamp(crate::shellcfg::config_path().as_deref());
+        if now != last {
+            last = now;
+            bump();
+            data.state.config_file_changed(true);
+        }
+        TimeoutAction::ToDuration(POLL)
+    }) {
+        // Neither watch nor poll: back to time-limited caches.
+        TRACKING.store(false, Ordering::Release);
+        tracing::error!(
+            error = ?e,
+            "config watch and poll both failed: a config change re-arranges windows only on the next window or screen event"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(mask: u32, name: &str) -> Vec<u8> {
+        // Names are NUL-padded to a multiple of 16 like the kernel does.
+        let mut padded = name.as_bytes().to_vec();
+        if !padded.is_empty() {
+            padded.push(0);
+            while !padded.len().is_multiple_of(16) {
+                padded.push(0);
+            }
+        }
+        let mut v = Vec::new();
+        v.extend_from_slice(&1i32.to_ne_bytes());
+        v.extend_from_slice(&mask.to_ne_bytes());
+        v.extend_from_slice(&0u32.to_ne_bytes());
+        v.extend_from_slice(&(padded.len() as u32).to_ne_bytes());
+        v.extend_from_slice(&padded);
+        v
+    }
+
+    #[test]
+    fn only_the_config_file_counts() {
+        let mut buf = event(libc::IN_CLOSE_WRITE, "other.json");
+        buf.extend(event(libc::IN_CREATE, "config.json.XYZ123"));
+        assert_eq!(classify(&buf, 1, b"config.json", &[]), Outcome::default());
+        // Moving the old file aside is a removal (reloaded after the grace), not
+        // a change; the new file arriving is a change.
+        let mut gone = buf.clone();
+        gone.extend(event(libc::IN_MOVED_FROM, "config.json"));
+        assert_eq!(classify(&gone, 1, b"config.json", &[]), Outcome { removed: true, ..Default::default() });
+        let mut deleted = buf.clone();
+        deleted.extend(event(libc::IN_DELETE, "config.json"));
+        assert_eq!(classify(&deleted, 1, b"config.json", &[]), Outcome { removed: true, ..Default::default() });
+        buf.extend(event(libc::IN_MOVED_TO, "config.json"));
+        assert_eq!(classify(&buf, 1, b"config.json", &[]), Outcome { changed: true, ..Default::default() });
+        buf.extend(event(libc::IN_DELETE, "other.json"));
+        assert!(!classify(&buf, 1, b"config.json", &[]).removed, "other files going away do not count");
+    }
+
+    #[test]
+    fn a_vanished_directory_or_overflow_drops_the_watch() {
+        for mask in [libc::IN_DELETE_SELF, libc::IN_MOVE_SELF, libc::IN_IGNORED, libc::IN_Q_OVERFLOW] {
+            assert_eq!(
+                classify(&event(mask, ""), 1, b"config.json", &[]),
+                Outcome { changed: true, lost: true, removed: false },
+                "mask {mask:#x}"
+            );
+        }
+    }
+
+    fn event_on(wd: i32, mask: u32, name: &str) -> Vec<u8> {
+        let mut v = event(mask, name);
+        v[0..4].copy_from_slice(&wd.to_ne_bytes());
+        v
+    }
+
+    #[test]
+    fn a_guarded_parent_changing_the_way_drops_the_watch() {
+        let guards = vec![(2, b".config".to_vec()), (3, b"theshell".to_vec())];
+        let c = |buf: &[u8]| classify(buf, 1, b"config.json", &guards);
+        // Unrelated entries in the guarded parents do not count.
+        assert_eq!(c(&event_on(2, libc::IN_CREATE, ".bash_history")), Outcome::default());
+        assert_eq!(c(&event_on(3, libc::IN_MOVED_TO, "mimeapps.list")), Outcome::default());
+        // `~/.config` renamed away, replaced, or a guarded parent gone.
+        let lost = Outcome { changed: true, lost: true, removed: false };
+        assert_eq!(c(&event_on(2, libc::IN_MOVED_FROM, ".config")), lost);
+        assert_eq!(c(&event_on(2, libc::IN_CREATE, ".config")), lost);
+        assert_eq!(c(&event_on(3, libc::IN_DELETE, "theshell")), lost);
+        assert_eq!(c(&event_on(2, libc::IN_DELETE_SELF, "")), lost);
+        // A file named like the config in a guarded parent is not the config.
+        assert_eq!(c(&event_on(2, libc::IN_MOVED_TO, "config.json")), Outcome::default());
+        // Events from a watch we do not know are ignored.
+        assert_eq!(c(&event_on(9, libc::IN_DELETE_SELF, "")), Outcome::default());
+    }
+
+    #[test]
+    fn truncated_buffers_do_not_panic() {
+        let buf = event(libc::IN_MOVED_TO, "config.json");
+        for cut in 0..buf.len() {
+            let _ = classify(&buf[..cut], 1, b"config.json", &[]);
+        }
+        // A header claiming a name longer than the buffer stops the walk.
+        let mut bad = event(libc::IN_MOVED_TO, "");
+        bad[12..16].copy_from_slice(&u32::MAX.to_ne_bytes());
+        assert_eq!(classify(&bad, 1, b"config.json", &[]), Outcome::default());
+    }
+
+    #[test]
+    fn a_burst_arms_one_reload() {
+        let mut d = Debounce::default();
+        assert!(d.note(), "the first event arms the timer");
+        assert!(!d.note(), "later events in the burst do not");
+        assert!(!d.note());
+        d.fired();
+        assert!(d.note(), "after the reload the next event arms again");
+    }
+
+    /// The real kernel path: a GLib-style save (write a temporary, rename it
+    /// over the config) shows up as a change of config.json and nothing else.
+    #[test]
+    fn a_rename_over_the_config_is_seen() {
+        let dir = std::env::temp_dir().join(format!("cfgwatch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.json");
+        std::fs::write(&config, b"{}").unwrap();
+        let watch = Watch::open(&config).expect("inotify available");
+        assert_eq!(watch.drain(), Outcome::default(), "nothing queued yet");
+        std::fs::write(dir.join("unrelated.txt"), b"x").unwrap();
+        assert!(!watch.drain().changed, "other files in the directory do not count");
+        let tmp = dir.join(".config.json.TMP");
+        std::fs::write(&tmp, b"{\"layout\":{}}").unwrap();
+        std::fs::rename(&tmp, &config).unwrap();
+        assert!(watch.drain().changed);
+        std::fs::remove_file(&config).unwrap();
+        assert!(watch.drain().removed, "deleting the config is seen");
+        // A symlink put in its place hands over to the poll.
+        std::fs::write(&tmp, b"{}").unwrap();
+        std::os::unix::fs::symlink(&tmp, &config).unwrap();
+        assert!(watch.drain().lost, "a symlinked config drops the watch");
+        // So does a hard link put in its place.
+        std::fs::remove_file(&config).unwrap();
+        let _ = watch.drain();
+        std::fs::hard_link(&tmp, &config).unwrap();
+        assert!(watch.drain().lost, "a hard-linked config drops the watch");
+        assert!(Watch::open(&config).is_err(), "a hard-linked config is polled");
+        std::fs::remove_file(&tmp).unwrap();
+        // A chmod can make an unreadable config readable again.
+        let watch = Watch::open(&config).expect("inotify available");
+        let mut perm = std::fs::metadata(&config).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o600);
+        std::fs::set_permissions(&config, perm).unwrap();
+        assert!(watch.drain().changed, "a chmod of the config is seen");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(watch.drain().lost, "removing the directory drops the watch");
+    }
+
+    #[test]
+    fn a_symlinked_config_is_polled() {
+        let dir = std::env::temp_dir().join(format!("cfgwatch-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.json");
+        std::fs::write(&real, b"{}").unwrap();
+        let link = dir.join("config.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(Watch::open(&link).is_err());
+        assert!(Watch::open(&dir.join("missing").join("config.json")).is_err());
+        // A directory on the way that its (non-root) owner can repoint.
+        let real_dir = dir.join("real-dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::write(real_dir.join("config.json"), b"{}").unwrap();
+        let link_dir = dir.join("link-dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        assert!(has_repointable_symlink(&link_dir.join("config.json")));
+        assert!(Watch::open(&link_dir.join("config.json")).is_err());
+        assert!(!has_repointable_symlink(&real_dir.join("config.json")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The real kernel path for the guards: renaming a directory above the
+    /// watched one sends that directory no event, the guard on its parent
+    /// catches it.
+    #[test]
+    fn renaming_a_directory_above_the_config_drops_the_watch() {
+        let base = std::env::temp_dir().join(format!("cfgwatch-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("dotconfig").join("theshell");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.json");
+        std::fs::write(&config, b"{}").unwrap();
+        let watch = Watch::open(&config).expect("inotify available");
+        assert!(watch.guards.len() >= 2, "user-owned parents are guarded: {:?}", watch.guards.len());
+        std::fs::write(base.join("unrelated"), b"x").unwrap();
+        assert_eq!(watch.drain(), Outcome::default(), "other entries do not count");
+        std::fs::rename(base.join("dotconfig"), base.join("dotconfig.old")).unwrap();
+        assert!(watch.drain().lost, "a parent renamed away drops the watch");
+        // The directory itself renamed away is caught as well.
+        let dir2 = base.join("dotconfig.old").join("theshell");
+        let watch2 = Watch::open(&dir2.join("config.json")).expect("inotify available");
+        std::fs::rename(&dir2, base.join("dotconfig.old").join("moved")).unwrap();
+        assert!(watch2.drain().lost, "the config directory renamed away drops the watch");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn links_reached_through_links_are_checked() {
+        let base = std::env::temp_dir().join(format!("cfgwatch-chain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real").join("theshell")).unwrap();
+        // hop1 -> hop2 -> real: every hop sits in a user-owned directory.
+        std::os::unix::fs::symlink(base.join("hop2"), base.join("hop1")).unwrap();
+        std::os::unix::fs::symlink("real", base.join("hop2")).unwrap();
+        assert!(has_repointable_symlink(&base.join("hop1").join("theshell").join("config.json")));
+        // `..` inside a target resolves against the real parent.
+        std::os::unix::fs::symlink("real/theshell/..", base.join("up")).unwrap();
+        assert!(has_repointable_symlink(&base.join("up").join("theshell").join("config.json")));
+        assert!(!has_repointable_symlink(&base.join("real").join("theshell").join("config.json")));
+        assert!(has_repointable_symlink(Path::new("relative/config.json")), "relative paths are polled");
+        // A loop ends instead of spinning.
+        std::os::unix::fs::symlink(base.join("loop"), base.join("loop")).unwrap();
+        assert!(has_repointable_symlink(&base.join("loop").join("config.json")));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_last_good_value() {
+        use crate::shellcfg::ConfigDoc;
+        let gap = |doc: Option<&serde_json::Value>| doc.and_then(|d| d.get("gap")?.as_i64()).unwrap_or(4);
+        let parsed = || ConfigDoc::Parsed(serde_json::json!({ "gap": 12 }));
+        let mut slot = None;
+        assert_eq!(cached_with(&mut slot, parsed, gap), 12);
+        // Make the entry stale so the next call reads again.
+        let past = |slot: &mut Option<Cached<i64>>| {
+            let c = slot.as_mut().unwrap();
+            c.at = Instant::now().checked_sub(POLL * 2).unwrap();
+            c.gen = c.gen.wrapping_sub(1);
+        };
+        past(&mut slot);
+        assert_eq!(cached_with(&mut slot, || ConfigDoc::Failed, gap), 12, "a failed read keeps the gap");
+        assert!(!slot.as_ref().unwrap().ok);
+        assert!(READ_FAILED.load(Ordering::Acquire), "the failure asks for a retry");
+        // Within POLL the failed entry holds without reading again.
+        assert_eq!(cached_with(&mut slot, || unreachable!(), gap), 12);
+        past(&mut slot);
+        assert_eq!(cached_with(&mut slot, || ConfigDoc::Failed, gap), 12, "and keeps it on the retry");
+        past(&mut slot);
+        assert_eq!(cached_with(&mut slot, || ConfigDoc::Missing, gap), 4, "a deleted file means defaults");
+        // A first read that fails gives the defaults.
+        let mut fresh = None;
+        assert_eq!(cached_with(&mut fresh, || ConfigDoc::Failed, gap), 4);
+    }
+
+    #[test]
+    fn network_and_fuse_filesystems_are_polled() {
+        assert!(inotify_blind(0x6969), "NFS");
+        assert!(inotify_blind(0xff53_4d42), "CIFS");
+        assert!(inotify_blind(0xfe53_4d42), "SMB2");
+        assert!(inotify_blind(0x6573_5546), "FUSE");
+        assert!(!inotify_blind(0xef53), "ext4");
+        assert!(!inotify_blind(0x9123_683e), "btrfs");
+        assert!(!inotify_blind(0x0102_1994), "tmpfs");
+        assert!(!on_blind_fs(Path::new("/nonexistent/theshell")), "a failed statfs leaves it to the watch setup");
+    }
+
+    #[test]
+    fn the_poll_stamp_sees_rewrites_and_removal() {
+        let dir = std::env::temp_dir().join(format!("cfgwatch-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.json");
+        assert_eq!(stamp(Some(&config)), None);
+        std::fs::write(&config, b"{}").unwrap();
+        let a = stamp(Some(&config));
+        assert!(a.is_some());
+        assert_eq!(stamp(Some(&config)), a, "unchanged file, same stamp");
+        let tmp = dir.join("tmp.json");
+        std::fs::write(&tmp, b"{\"layout\":{}}").unwrap();
+        std::fs::rename(&tmp, &config).unwrap();
+        assert_ne!(stamp(Some(&config)), a, "a rename over it is a new inode");
+        std::fs::remove_file(&config).unwrap();
+        assert_eq!(stamp(Some(&config)), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -496,8 +496,11 @@ The compositor rounds every app window's corners with a texture shader; popups a
 a window's own shadow outside its geometry are not touched, and a rounded window
 does not go on a hardware plane. A fullscreen or maximised window stays square (and
 free to go on a plane), as does the rare window with a rotated or flipped buffer,
-and a subsurface that is a single-pixel buffer (a solid fill) is drawn plain. `radius` is clamped to 0..64 and read live within
-two seconds, like `layout.gap`. With `animations` on, a new window grows in over
+and a subsurface that is a single-pixel buffer (a solid fill) is drawn plain. `radius` is clamped to 0..64 and applies as soon as
+the file is saved, like `layout.gap` (the compositor watches `config.json` with
+inotify, and falls back to checking it every two seconds when it cannot, for
+example when `config.json` or a directory on its path is a symlink you can
+repoint). Deleting `config.json` returns to the defaults after one second. With `animations` on, a new window grows in over
 160 ms, a closed window's last picture shrinks away over 130 ms, and a window the
 layout moves or resizes glides there over 180 ms while input already goes by its
 final rectangle. The session's reduced-animations flag (a virtual GPU, or

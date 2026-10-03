@@ -57,7 +57,9 @@ snapshot_take() {
     protect="${2:-}"
     case "$reason" in *[!a-zA-Z0-9_-]*) reason=manual ;; esac
     dir="$SNAP_ROOT/$(date -u +%Y%m%d-%H%M%S)-$reason"
-    mkdir -p "$dir" 2>/dev/null || return 1
+    # umask 077: the state directory is private (see the session wrapper), and this
+    # may be the call that creates it.
+    (umask 077 && mkdir -p "$dir") 2>/dev/null || return 1
     copied=0
     while IFS= read -r f; do
         src="$(snap_target "$f")"

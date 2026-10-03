@@ -159,16 +159,24 @@ pub fn init_winit(
     // read-back for the compositor to blit into a client's shm buffer.
     let cap_backend = Rc::clone(&backend);
     let cap_output = output.clone();
-    data.state.capture_hook = Some(Rc::new(move |state: &mut TheCore, region, cursor| {
-        let mut b = cap_backend.borrow_mut();
-        crate::screenshot::capture_offscreen(
-            state,
-            b.renderer(),
-            &cap_output,
-            region,
-            crate::screenshot::CaptureScene { cursor, upright: false },
-        )
-    }));
+    data.state.capture_hook = Some(Rc::new(
+        move |state: &mut TheCore,
+              region,
+              cursor,
+              target: &mut Option<crate::screenshot::CaptureTarget>,
+              sink: &mut dyn crate::screenshot::CaptureSink| {
+            let mut b = cap_backend.borrow_mut();
+            crate::screenshot::capture_offscreen(
+                state,
+                b.renderer(),
+                &cap_output,
+                region,
+                crate::screenshot::CaptureScene { cursor, upright: false },
+                Some(target),
+                sink,
+            )
+        },
+    ));
 
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
 
@@ -295,6 +303,9 @@ pub fn init_winit(
                                     ),
                                 );
                             }
+                            // The system modal goes in front of everything.
+                            let modal = crate::overview::modal_elements(state, renderer, &output);
+                            elements.splice(0..0, modal.into_iter().map(crate::overview::OverviewElement::Layer));
                             match damage_tracker.render_output(
                                 renderer,
                                 &mut framebuffer,
@@ -314,10 +325,17 @@ pub fn init_winit(
                         // udev render path — see crate::overlay::chrome_elements and
                         // crate::scene::scene_elements).
                         let oscale = output.current_scale().fractional_scale();
-                        let mut elements: Vec<WinitSceneElements> = crate::overlay::chrome_elements(state, renderer, oscale)
-                            .into_iter()
-                            .map(WinitSceneElements::Chrome)
-                            .collect();
+                        // The system modal goes in front of everything.
+                        let mut elements: Vec<WinitSceneElements> =
+                            crate::overview::modal_elements(state, renderer, &output)
+                                .into_iter()
+                                .map(|e| WinitSceneElements::Scene(crate::scene::SceneElement::Surface(e)))
+                                .collect();
+                        elements.extend(
+                            crate::overlay::chrome_elements(state, renderer, oscale)
+                                .into_iter()
+                                .map(WinitSceneElements::Chrome),
+                        );
                         elements.extend(
                             crate::scene::scene_elements(state, renderer, &output, true)
                                 .into_iter()
@@ -376,6 +394,9 @@ pub fn init_winit(
                     // compose+submit; a clean no-damage pass counts as a skip.
                     if rendered && !submit_failed {
                         if had_damage {
+                            // Wakes copy_with_damage requests held for this output.
+                            // Never inline: the capture borrows this backend.
+                            state.screencopy_output_damaged(&output);
                             state.perf.record_frame(frame_started.elapsed());
                         } else {
                             state.perf.record_skip();

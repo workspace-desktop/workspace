@@ -8,11 +8,20 @@ Description=Workspace X11 bridge (xwayland-satellite)
 Requires=workspace-compositor.service
 After=workspace-compositor.service
 PartOf=workspace-compositor.service
+# Display :12 is bound by workspace-x11.socket, never by the bridge itself (see
+# lib/x11-bridge.sh). No socket, no bridge: a failed socket fails this unit as a
+# dependency instead of letting Xwayland bind a display someone else may hold.
+Requires=workspace-x11.socket
+After=workspace-x11.socket
 PartOf=workspace-session.target
 
-# Restart rate-limit lives in [Unit] (ignored in [Service]).
-StartLimitIntervalSec=30
-StartLimitBurst=6
+# No start limit, unlike the other components. This unit takes its sockets from
+# workspace-x11.socket (Sockets=), and systemd stops a socket whose service hits its
+# start limit. That would close :12 while running apps still have DISPLAY=:12, and
+# another user could bind it. A crash-looping bridge backs off instead (Restart*=
+# below). The socket's check refuses to start without Xwayland, the likeliest
+# reason for a bridge that can never come up.
+StartLimitIntervalSec=0
 
 [Service]
 # session.slice, NOT the user manager's default app.slice: logout stops app.slice
@@ -26,21 +35,31 @@ Slice=session.slice
 Type=notify
 NotifyAccess=all
 StateDirectory=workspace
+# 0700, the same in every unit: systemd resets the directory to this mode on each
+# start, and the log in it is private.
+StateDirectoryMode=0700
 StandardOutput=append:%S/workspace/session.log
 StandardError=append:%S/workspace/session.log
 Environment=WAYLAND_DISPLAY=wayland-0
-# Fixed display number, matching the DISPLAY the session wrapper exports.
-# GNOME/KDE's own Xwayland uses low numbers; :12 keeps out of their way for
-# the switch-back-and-forth dogfooding phase.
-# THESHELL_XWS_BIN is the absolute path the session wrapper resolved when it
-# decided to export DISPLAY — detection and startup use the SAME binary (a
-# PATH-divergence between the login shell and the user manager can't strand
-# an exported DISPLAY with a dead bridge). PATH lookup is only the fallback.
-# A machine without the binary fails this unit only (Wants=, so the session
-# is fine — X11 apps just see no display, same as before this unit existed).
-ExecStart=/bin/sh -c 'exec "${THESHELL_XWS_BIN:-xwayland-satellite}" :12'
+# The two :12 listening sockets arrive as fds 3 and 4. The socket unit keeps them
+# open across bridge restarts, so :12 stays ours while satellite is down.
+Sockets=workspace-x11.socket
+# THESHELL_XWS_BIN is the absolute path the session wrapper resolved, so the
+# socket's check and this start use the SAME binary. PATH lookup is the fallback.
+# A machine without the binary fails this unit only (Wants=, so the session is
+# fine and X11 apps see no display).
+ExecStart=%h/.local/lib/workspace/x11-bridge.sh run
 Restart=on-failure
-RestartSec=500ms
+# 5 s, growing to 60 s over five restarts (systemd 254 and newer). Older versions
+# ignore the two lines after RestartSec= and restart every 5 s. That base is high
+# on purpose: there is no start limit, so on those versions a bridge that fails at
+# startup forks at this rate until logout. X11 clients that connect meanwhile wait
+# in the socket's backlog.
+RestartSec=5s
+RestartSteps=5
+RestartMaxDelaySec=60s
+# 127 is "xwayland-satellite is gone" (lib/x11-bridge.sh run): restarting cannot help.
+RestartPreventExitStatus=127
 
 [Install]
 WantedBy=workspace-session.target

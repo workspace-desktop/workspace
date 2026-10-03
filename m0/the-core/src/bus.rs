@@ -98,9 +98,12 @@ pub enum DbusCmd {
         reply: async_channel::Sender<String>,
         mode: PromptMode,
     },
-    /// Cancel the current trusted prompt. Reachable only from the portal's inherited
-    /// capability channel, used for polkit's `CancelAuthentication` contract.
-    CancelPrompt,
+    /// Cancel the trusted prompt that answers the request holding this reply channel.
+    /// Reachable only from the portal's inherited capability channel, used for polkit's
+    /// `CancelAuthentication` contract. A weak handle, so it never keeps the request's
+    /// channel open; once the request was answered (refused because another prompt is
+    /// up, say) it no longer upgrades and the cancel does nothing.
+    CancelPrompt(async_channel::WeakSender<String>),
     /// The-prompt reported the user's decision over its control channel
     /// (`RESULT <choice> <namespace>`). Routed to the pending [`Confirm`](Self::Confirm)
     /// reply only if `ns` matches the currently-granted modal (so a superseded prompt's

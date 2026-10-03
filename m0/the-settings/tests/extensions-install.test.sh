@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Builds four archives with bsdtar and runs extensions-install.test.js against
-# them in a throwaway XDG_DATA_HOME, so nothing lands in the real extension dir.
+# them in a throwaway XDG_DATA_HOME and shell root, so nothing lands in the real
+# extension dir.
 #
 #   bash the-settings/tests/extensions-install.test.sh
 set -eu
+# The root fixtures below are judged by their modes; a permissive umask must
+# not make a trusted root look writable to others.
+umask 022
 HERE="$(cd "$(dirname "$0")" && pwd)"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
@@ -29,4 +33,24 @@ mkdir -p "$T/many"
 cp "$T/src/metadata.json" "$T/many/"
 ( cd "$T/many" && seq 1 3000 | xargs -I{} touch "m{}" )
 bsdtar -cf "$T/many.zip" --format zip -C "$T/many" .
-XDG_DATA_HOME="$T/data" gjs -m "$HERE/extensions-install.test.js" "$T"
+# Roots whose uuids a registry must not take, with names outside the @theshell
+# namespace so only the root scan can refuse them: a stand-in shell tree with
+# one built-in, and a sound extra root. A world-writable extra root is one the
+# bar ignores, so its uuid stays free.
+for r in "$T/shell/the-bar/extensions/builtin-only@example" "$T/extra/extra-only@example" "$T/loose/loose-only@example"; do
+    mkdir -p "$r"
+    printf '{ "uuid": "%s", "name": "Root test", "api-version": 1 }' "$(basename "$r")" > "$r/metadata.json"
+    echo "export function enable() {}" > "$r/extension.js"
+done
+chmod 755 "$T/shell" "$T/extra"
+chmod 777 "$T/loose"
+# The user's own install, with the user dir also listed as an extra root
+# through an alias: the bar keeps it the user root, so it reserves nothing.
+U="$T/data/theshell/bar/extensions/user-only@example"
+mkdir -p "$U"
+printf '{ "uuid": "user-only@example", "name": "Root test", "api-version": 1 }' > "$U/metadata.json"
+echo "export function enable() {}" > "$U/extension.js"
+ln -s "$T/data" "$T/data-alias"
+THESHELL_ROOT="$T/shell" XDG_DATA_HOME="$T/data" \
+    THESHELL_EXTENSION_ROOTS="$T/extra:$T/loose:$T/data/theshell/bar/extensions:$T/data-alias/theshell/bar/extensions/" \
+    gjs -m "$HERE/extensions-install.test.js" "$T"

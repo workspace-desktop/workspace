@@ -1,0 +1,36 @@
+[Unit]
+Description=Workspace X11 display :12, held for the X11 bridge
+Documentation=file:%h/.local/share/workspace/RUNNING-AS-A-SESSION.md
+# Bound for the whole session and closed at logout. A compositor restart leaves it
+# alone, so :12 stays ours while the bridge restarts.
+PartOf=workspace-session.target
+
+[Socket]
+# session.slice like the wayland socket: logout stops app.slice first, and this unit
+# must not go down before the bridge that uses it.
+Slice=session.slice
+# Both sockets an X11 client may use for :12. The abstract one comes first (fd 3)
+# because libxcb tries it first. The order matters to lib/x11-bridge.sh run.
+ListenStream=@/tmp/.X11-unix/X12
+ListenStream=/tmp/.X11-unix/X12
+# Xwayland itself makes this file 0777. Access control is Xwayland's: without an
+# auth file it admits only clients running as this user (checked with SO_PEERCRED).
+SocketMode=0777
+RemoveOnStop=yes
+Accept=no
+# Incoming traffic starts a placeholder, never the bridge: the bridge Requires= the
+# compositor, so an X11 client knocking during logout or a compositor restart would
+# start the compositor from here. The bridge takes the sockets through its own
+# Sockets= line. A client that connects while the bridge is down waits in the
+# backlog until it is back.
+Service=workspace-x11-hold.service
+StateDirectory=workspace
+StateDirectoryMode=0700
+StandardOutput=append:%S/workspace/session.log
+StandardError=append:%S/workspace/session.log
+# Refuse to bind when /tmp/.X11-unix is not safe or satellite lacks -listenfd.
+ExecStartPre=%h/.local/lib/workspace/x11-bridge.sh check
+# DISPLAY=:12 enters the session environment only after both sockets are bound,
+# and leaves it when they close.
+ExecStartPost=%h/.local/lib/workspace/x11-bridge.sh publish
+ExecStopPost=%h/.local/lib/workspace/x11-bridge.sh unpublish

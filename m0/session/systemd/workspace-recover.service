@@ -6,6 +6,9 @@ PartOf=workspace-session.target
 [Service]
 Type=oneshot
 StateDirectory=workspace
+# 0700, the same in every unit: systemd resets the directory to this mode on each
+# start, and the log in it is private.
+StateDirectoryMode=0700
 StandardOutput=append:%S/workspace/session.log
 StandardError=append:%S/workspace/session.log
 ExecStart=%h/.local/lib/workspace/recover-components.sh

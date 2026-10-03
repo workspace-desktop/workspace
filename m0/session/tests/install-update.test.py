@@ -240,6 +240,28 @@ class InstallUpdateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('systemd reload failed', result.stdout)
 
+    def test_state_directory_is_private_and_x11_units_install(self):
+        # An older install left the directory that holds session.log world-readable.
+        state = self.home / '.local/state/workspace'
+        state.mkdir(parents=True)
+        state.chmod(0o755)
+        self.run_script('install-systemd-session.sh')
+        self.assertEqual(state.stat().st_mode & 0o777, 0o700)
+        units = self.home / '.config/systemd/user'
+        for unit in ['workspace-x11.socket', 'workspace-x11-hold.service', 'workspace-xwayland.service']:
+            self.assertTrue((units / unit).is_file(), unit)
+        for unit in units.glob('workspace-*'):
+            text = unit.read_text() if unit.is_file() else ''
+            if 'StateDirectory=workspace' in text:
+                self.assertIn('StateDirectoryMode=0700', text, unit.name)
+        # A wrapper from an older install publishes DISPLAY=:12 before any unit runs,
+        # so the compositor (and every app) must start only after :12 is bound.
+        compositor = (units / 'workspace-compositor.service').read_text()
+        self.assertIn('After=workspace-x11.socket', compositor)
+        self.assertIn('Wants=workspace-x11.socket', compositor)
+        helper = self.home / '.local/lib/workspace/x11-bridge.sh'
+        self.assertEqual(helper.stat().st_mode & 0o777, 0o755)
+
     def test_wrong_ownership_is_repaired(self):
         self.run_script('install-systemd-session.sh')
         # Simulate ownership separately: fixtures must never chown host files.

@@ -26,7 +26,6 @@
 
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
-import GdkPixbuf from 'gi://GdkPixbuf';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import { installUserTheme } from '../the-theme/theme.js';
@@ -36,6 +35,7 @@ import GObject from 'gi://GObject';
 import system from 'system';
 
 import { discoverApps } from '../the-launcher/apps.js';
+import { createWallThumbs } from './wallthumbs.js';
 
 const LayerShell = await import('gi://Gtk4LayerShell')
     .then((m) => m.default)
@@ -189,29 +189,12 @@ const WindowsProxy = Gio.DBusProxy.makeProxyWrapper(`
 
 let winList = []; // [{ workspace, geometry: [x,y,w,h] }] — refreshed on show + Changed
 let winProxy = null; // module-level: a block-local proxy would be GC'd with its signal
-// Cached per OPEN (config reads + folder enumeration are sync disk I/O; the wallpaper
-// almost never changes mid-session, and a change lands on the next open).
+// Re-read per OPEN (one small sync config read; a wallpaper change lands on the
+// next open).
 let wpConfigCached = null; // parsed `wallpaper` config for this open
-let wallTexByPath = new Map(); // path -> Gdk.Texture|null, decoded once, shared across cards
 
-// Decode the wallpaper ONCE, downscaled to the card height, shared across all cards.
-// The strip cards are ~96px tall; Gtk.Picture.new_for_filename per card decoded the
-// full-resolution image (a 4K wallpaper ≈ 33 MB) four times per rebuild, and rebuild
-// runs on every Windows1.Changed. Gdk.Texture holds the decode; Picture.new_for_paintable
-// just references it.
-function loadWallTexture(path, targetH) {
-    if (!path) return null;
-    if (wallTexByPath.has(path)) return wallTexByPath.get(path); // shared across same-image cards
-    let tex = null;
-    try {
-        const pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, -1, targetH, true);
-        tex = Gdk.Texture.new_for_pixbuf(pixbuf);
-    } catch (e) {
-        tex = null; // unreadable/corrupt image → flat card
-    }
-    wallTexByPath.set(path, tex);
-    return tex;
-}
+// Strip-card wallpaper thumbnails, kept across opens (see wallthumbs.js).
+const wallThumbs = createWallThumbs();
 
 function refreshWindows(done) {
     Gio.DBus.session.call(
@@ -296,7 +279,7 @@ function fadeTo(target, done) {
 function show(echo = true) {
     if (!win) return;
     wpConfigCached = loadWpConfig(); // one sync config read per open, not per rebuild
-    wallTexByPath.clear(); // re-decode against the (possibly changed) config on this open
+    wallThumbs.beginOpen(); // re-check the cached thumbnails' files once this open
     refreshWindows(() => {
         if (visible) rebuildStrip(); // strip only — a full rebuild would stomp folder
         // navigation the user may already be inside (this callback is async)
@@ -859,6 +842,7 @@ app.connect('activate', () => {
     // re-render the strip without stomping page/folder navigation.
     rebuildStrip = function rebuildStripImpl() {
         for (let c = strip.get_first_child(); c; c = strip.get_first_child()) strip.remove(c);
+        wallThumbs.beginStrip();
         const mon = Gdk.Display.get_default()?.get_monitors()?.get_item(0);
         const mg = mon ? mon.get_geometry() : { width: 1920, height: 1080 };
         const connector = mon ? mon.get_connector() : null; // per-monitor wallpaper key
@@ -871,18 +855,14 @@ app.connect('activate', () => {
             card.set_tooltip_text(`Workspace ${i + 1}`);
             const over = new Gtk.Overlay();
             // Each card shows ITS OWN workspace's wallpaper (per-monitor + per-workspace
-            // resolution). loadWallTexture caches by path, so cards that share an image
-            // decode it just once.
+            // resolution). The thumbnail cache is keyed by path, so cards that share an
+            // image decode it once; until it is ready the empty Picture lets the
+            // card's CSS fill show.
             const wsPath = resolveWallpaperPath(wpConfigCached, connector, i);
-            const tex = loadWallTexture(wsPath, CARD_H);
-            if (tex) {
-                const pic = Gtk.Picture.new_for_paintable(tex);
-                pic.set_content_fit(Gtk.ContentFit.COVER);
-                pic.set_size_request(cardW, CARD_H);
-                over.set_child(pic);
-            } else {
-                over.set_child(new Gtk.Box()); // flat card (the CSS fill shows)
-            }
+            const pic = new Gtk.Picture({ content_fit: Gtk.ContentFit.COVER });
+            pic.set_size_request(cardW, CARD_H);
+            over.set_child(pic);
+            wallThumbs.request(wsPath, CARD_H, (tex) => pic.set_paintable(tex));
             // Window minis: workspace-local rects scaled into the card.
             const minis = new Gtk.Fixed();
             const sx = cardW / Math.max(1, mg.width);

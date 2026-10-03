@@ -2,10 +2,14 @@
 // widget category in both the GNOME and Plasma ecosystems) as one widget:
 // CPU %, memory %, and network ↓/↑ rates straight from /proc, plus the
 // hottest hwmon temperature, with per-sensor visibility persisted in dataDir.
-// Everything is read with cheap synchronous file reads (sub-millisecond on
-// procfs) on a 2s tick.
+// The /proc files are read synchronously on a 2s tick (sub-millisecond, procfs
+// answers from memory). The hwmon temperatures are read asynchronously, every
+// TEMP_SECONDS and only while the temperature is shown. A drivetemp or NVMe
+// sensor read goes to the device and can block for as long as the device takes.
 
 const TICK_SECONDS = 2;
+const TEMP_SECONDS = 10;
+const HWMON = '/sys/class/hwmon';
 
 const rate = (bytesPerSec) => {
     if (bytesPerSec >= 1024 * 1024) return `${(bytesPerSec / (1024 * 1024)).toFixed(1)}M`;
@@ -56,27 +60,68 @@ export function enable(ctx) {
         return { rx, tx };
     };
 
-    const hottest = () => {
+    // The hottest hwmon temperature in degrees C (null when there is none), handed
+    // to `done` once every sensor has answered. Async throughout, so a slow sensor
+    // never holds the bar's main loop. One walk runs at a time. A sensor that hangs
+    // keeps its walk open, and the next tick skips instead of stacking another.
+    let walking = false;
+    const cancel = new Gio.Cancellable();
+    ctx.onCleanup(() => cancel.cancel());
+    const hottest = (done) => {
+        if (walking) return;
+        walking = true;
         let best = null;
-        let en = null;
-        try {
-            const dir = Gio.File.new_for_path('/sys/class/hwmon');
-            en = dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
-            let info;
-            while ((info = en.next_file(null))) {
-                const base = GLib.build_filenamev(['/sys/class/hwmon', info.get_name()]);
-                for (let i = 1; i <= 4; i++) {
-                    const raw = readFile(`${base}/temp${i}_input`);
-                    if (!raw) continue;
-                    const c = parseInt(raw, 10) / 1000;
-                    if (Number.isFinite(c) && c > 1 && c < 130 && (!best || c > best)) best = c;
+        let pending = 1; // the enumeration itself
+        const finish = () => {
+            if (--pending > 0) return;
+            walking = false;
+            if (!cancel.is_cancelled()) done(best);
+        };
+        const readSensor = (path) => {
+            pending++;
+            Gio.File.new_for_path(path).load_contents_async(cancel, (f, res) => {
+                try {
+                    const [ok, bytes] = f.load_contents_finish(res);
+                    const c = ok ? parseInt(new TextDecoder().decode(bytes), 10) / 1000 : NaN;
+                    if (Number.isFinite(c) && c > 1 && c < 130 && (best === null || c > best)) best = c;
+                } catch (e) { /* no such sensor, or it failed to read */ }
+                finish();
+            });
+        };
+        const nextBatch = (en) => en.next_files_async(16, GLib.PRIORITY_DEFAULT, cancel, (e2, r2) => {
+            // Whatever throws here, the walk must end with finish(), or `walking`
+            // stays true and the temperature is never read again.
+            let more = false;
+            try {
+                const infos = e2.next_files_finish(r2) || []; // an empty list may come back as null
+                for (const info of infos) {
+                    const base = GLib.build_filenamev([HWMON, info.get_name()]);
+                    for (let i = 1; i <= 4; i++) readSensor(`${base}/temp${i}_input`);
                 }
+                if (infos.length) {
+                    nextBatch(en);
+                    more = true;
+                }
+            } catch (e) {
+                more = false; // cancelled or unreadable: end the walk with what was read
             }
-        } catch (e) { /* no hwmon */
-        } finally {
-            try { en?.close(null); } catch (e) { /* already closed */ }
-        }
-        return best;
+            if (more) return;
+            try {
+                en.close_async(GLib.PRIORITY_DEFAULT, null, null);
+            } catch (e) { /* some GJS versions reject a null callback; the enumerator closes when freed */ }
+            finish();
+        });
+        Gio.File.new_for_path(HWMON).enumerate_children_async('standard::name', Gio.FileQueryInfoFlags.NONE,
+            GLib.PRIORITY_DEFAULT, cancel, (d, res) => {
+                let en;
+                try {
+                    en = d.enumerate_children_finish(res);
+                } catch (e) {
+                    finish(); // no hwmon
+                    return;
+                }
+                nextBatch(en);
+            });
     };
 
     // Persisted sensor toggles.
@@ -113,18 +158,30 @@ export function enable(ctx) {
         last.down = Math.max(0, (net.rx - prevNet.rx) / TICK_SECONDS);
         last.up = Math.max(0, (net.tx - prevNet.tx) / TICK_SECONDS);
         prevNet = net;
-        if (shown.temp) last.temp = hottest();
-
+        render();
+        return GLib.SOURCE_CONTINUE;
+    };
+    const render = () => {
         const parts = [];
         if (shown.cpu) parts.push(`■ ${last.cpu}%`);
         if (shown.mem) parts.push(`▣ ${last.mem}%`);
         if (shown.net) parts.push(`↓${rate(last.down)} ↑${rate(last.up)}`);
         if (shown.temp && last.temp) parts.push(`${Math.round(last.temp)}°`);
         label.set_label(parts.join('  ') || 'sysmon');
-        return GLib.SOURCE_CONTINUE;
+    };
+    const readTemp = () => {
+        hottest((t) => {
+            last.temp = t;
+            if (shown.temp) render();
+        });
     };
     tick();
     ctx.timeoutAddSeconds(TICK_SECONDS, tick);
+    if (shown.temp) readTemp();
+    ctx.timeoutAddSeconds(TEMP_SECONDS, () => {
+        if (shown.temp) readTemp();
+        return GLib.SOURCE_CONTINUE;
+    });
 
     // One reusable popover (a fresh one per click would pile up as hidden
     // children); content rebuilt per open from CACHED values only — the click
@@ -141,23 +198,20 @@ export function enable(ctx) {
         row(`CPU: ${last.cpu}%`);
         row(`Memory: ${last.mem}%`);
         row(`Network: ↓${rate(last.down)}/s  ↑${rate(last.up)}/s`);
-        if (last.temp) row(`Hottest sensor: ${Math.round(last.temp)}°C`);
+        if (shown.temp && last.temp) row(`Hottest sensor: ${Math.round(last.temp)}°C`);
         popover.set_child(v);
         popover.popup();
     });
-    // Keep a temperature reading cached for the popover even when the bar
-    // label hides it (one hwmon walk per tick is already paid when shown).
-    ctx.timeoutAddSeconds(10, () => {
-        if (!shown.temp) last.temp = hottest();
-        return GLib.SOURCE_CONTINUE;
-    });
-
     const toggle = (key, name) => ({
         label: `${shown[key] ? 'Hide' : 'Show'} ${name}`,
         activate: () => {
             shown[key] = !shown[key];
             persist();
-            tick();
+            if (key === 'temp') {
+                last.temp = null; // a reading from before it was hidden is stale
+                if (shown.temp) readTemp();
+            }
+            render();
         },
     });
 

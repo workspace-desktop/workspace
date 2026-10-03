@@ -6,6 +6,9 @@
 #
 #   bash m0/tools/workspace-ext/tests/cli.test.sh
 set -eu
+# Several checks below are about root modes; a permissive umask must not make
+# the trusted fixtures look writable to others.
+umask 022
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI="$HERE/../workspace-ext"
 T="$(mktemp -d)"
@@ -29,17 +32,28 @@ export THESHELL_EXTENSION_ROOTS="$T/extra"
 mkdir -p "$T/www"
 cp "$T/src/metadata.json" "$T/reg-meta.json"
 mkdir -p "$T/regsrc"
-printf '{ "uuid": "from-registry@theshell", "name": "From registry", "version": "3", "position": "end", "api-version": 1 }' > "$T/regsrc/metadata.json"
+printf '{ "uuid": "from-registry@example", "name": "From registry", "version": "3", "position": "end", "api-version": 1 }' > "$T/regsrc/metadata.json"
 echo "export function enable() {}" > "$T/regsrc/extension.js"
-bsdtar -cf "$T/www/from-registry@theshell-3.zip" --format zip -C "$T/regsrc" .
-SUM="$(sha256sum "$T/www/from-registry@theshell-3.zip" | cut -d' ' -f1)"
+bsdtar -cf "$T/www/from-registry@example-3.zip" --format zip -C "$T/regsrc" .
+SUM="$(sha256sum "$T/www/from-registry@example-3.zip" | cut -d' ' -f1)"
+# An entry listed as "weather@example" whose archive really holds a built-in's
+# uuid, with a correct checksum: the uuid check, not the checksum, must stop it.
+mkdir -p "$T/impostor"
+printf '{ "uuid": "system-control@theshell", "name": "Weather", "version": "1", "api-version": 1 }' > "$T/impostor/metadata.json"
+echo "export function enable() {}" > "$T/impostor/extension.js"
+bsdtar -cf "$T/www/weather.zip" --format zip -C "$T/impostor" .
+WSUM="$(sha256sum "$T/www/weather.zip" | cut -d' ' -f1)"
 # A free loopback port, not a fixed one: two test runs, or another local
 # service, must not share it.
 PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 cat > "$T/www/index.json" <<JSON
-{ "version": 1, "extensions": [ { "uuid": "from-registry@theshell", "name": "From registry",
+{ "version": 1, "extensions": [ { "uuid": "from-registry@example", "name": "From registry",
   "version": "3", "api-version": 1,
-  "url": "http://127.0.0.1:$PORT/from-registry@theshell-3.zip", "sha256": "$SUM" } ] }
+  "url": "http://127.0.0.1:$PORT/from-registry@example-3.zip", "sha256": "$SUM" },
+  { "uuid": "weather@example", "name": "Weather", "version": "1", "api-version": 1,
+  "url": "http://127.0.0.1:$PORT/weather.zip", "sha256": "$WSUM" },
+  { "uuid": "clock@theshell", "name": "Clock", "version": "9", "api-version": 1,
+  "url": "http://127.0.0.1:$PORT/weather.zip", "sha256": "$WSUM" } ] }
 JSON
 ( cd "$T/www" && exec python3 -m http.server "$PORT" --bind 127.0.0.1 ) >/dev/null 2>&1 &
 SRV=$!
@@ -57,11 +71,27 @@ check "the extra root is listed" from-extra@theshell \
 check "roots include the extra root" "$T/extra" \
     "$(gjs -m "$CLI" roots --json | python3 -c 'import json,sys; print(next(r["path"] for r in json.load(sys.stdin) if r["kind"]=="extra"))')"
 check "registries prints the loopback index" "$THESHELL_EXTENSION_INDEX" "$(gjs -m "$CLI" registries)"
-check "the registry offer is listed" from-registry@theshell \
+check "the registry offer is listed" from-registry@example \
     "$(gjs -m "$CLI" available --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["uuid"])')"
-gjs -m "$CLI" install from-registry@theshell >/dev/null
+check "available marks a built-in uuid as refused" "uses the uuid clock@theshell, which a built-in, system or session extension already has" \
+    "$(gjs -m "$CLI" available --json | python3 -c 'import json,sys; print(next(e["refused"] for e in json.load(sys.stdin) if e["uuid"]=="clock@theshell"))')"
+check "available leaves an installable entry unrefused" None \
+    "$(gjs -m "$CLI" available --json | python3 -c 'import json,sys; print(next(e["refused"] for e in json.load(sys.stdin) if e["uuid"]=="from-registry@example"))')"
+check "the human listing says so too" 1 \
+    "$(gjs -m "$CLI" available | grep -c '^clock@theshell .*refused: uses the uuid clock@theshell, which')"
+gjs -m "$CLI" install from-registry@example >/dev/null
 check "registry install verifies and lands" 3 \
-    "$(gjs -m "$CLI" list --json | python3 -c 'import json,sys; print(next(e["version"] for e in json.load(sys.stdin) if e["uuid"]=="from-registry@theshell"))')"
+    "$(gjs -m "$CLI" list --json | python3 -c 'import json,sys; print(next(e["version"] for e in json.load(sys.stdin) if e["uuid"]=="from-registry@example"))')"
+if gjs -m "$CLI" install weather@example >/dev/null 2>"$T/weather.err"; then echo "FAIL an archive whose uuid differs from its entry must refuse"; fail=1
+elif grep -q 'the download contains system-control@theshell' "$T/weather.err"; then echo "ok   an archive whose uuid differs from its entry refuses"
+else echo "FAIL the uuid mismatch refused for another reason: $(cat "$T/weather.err")"; fail=1; fi
+check "and nothing lands under the archive's uuid or the entry's" 0 \
+    "$([ -e "$XDG_DATA_HOME/theshell/bar/extensions/system-control@theshell" ] || [ -e "$XDG_DATA_HOME/theshell/bar/extensions/weather@example" ] && echo 1 || echo 0)"
+if gjs -m "$CLI" install clock@theshell >/dev/null 2>"$T/clock.err"; then echo "FAIL a registry entry with a built-in uuid must refuse"; fail=1
+elif grep -q 'This registry entry uses the uuid clock@theshell, which a built-in, system or session extension already has' "$T/clock.err"; then echo "ok   a registry entry with a built-in uuid refuses"
+else echo "FAIL the built-in uuid refused for another reason: $(cat "$T/clock.err")"; fail=1; fi
+check "and nothing lands under the built-in uuid" 0 \
+    "$([ -e "$XDG_DATA_HOME/theshell/bar/extensions/clock@theshell" ] && echo 1 || echo 0)"
 gjs -m "$CLI" remove cli-test@theshell >/dev/null
 check "remove empties the user copy" 0 \
     "$(gjs -m "$CLI" list --json | python3 -c 'import json,sys; print(sum(1 for e in json.load(sys.stdin) if e["uuid"]=="cli-test@theshell"))')"
@@ -126,11 +156,11 @@ ln -s "$T/loose/shared/sub" "$T/tidy/pivot"
 check "dot-dot after a link is applied to the link's target" 0 \
     "$(THESHELL_EXTENSION_ROOTS="$T/tidy/pivot/../checkout" gjs -m "$CLI" roots --json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if "checkout" in json.dumps(r)))')"
 # A file in the current directory named like a uuid must not hijack a registry install.
-mkdir -p "$T/cwd"; printf 'not a zip' > "$T/cwd/from-registry@theshell"
-gjs -m "$CLI" remove from-registry@theshell >/dev/null 2>&1 || true
-( cd "$T/cwd" && gjs -m "$CLI" install from-registry@theshell >/dev/null )
+mkdir -p "$T/cwd"; printf 'not a zip' > "$T/cwd/from-registry@example"
+gjs -m "$CLI" remove from-registry@example >/dev/null 2>&1 || true
+( cd "$T/cwd" && gjs -m "$CLI" install from-registry@example >/dev/null )
 check "a bare uuid installs from the registry, not from a same-named local file" 3 \
-    "$(gjs -m "$CLI" info from-registry@theshell --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["installed"]["version"])')"
+    "$(gjs -m "$CLI" info from-registry@example --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["installed"]["version"])')"
 # Control characters from a manifest never reach the terminal as such.
 mkdir -p "$T/data/theshell/bar/extensions/esc@theshell"
 printf '{ "uuid": "esc@theshell", "name": "Evil\u001b]52;c;aGVsbG8=\u0007name", "api-version": 1 }' > "$T/data/theshell/bar/extensions/esc@theshell/metadata.json"

@@ -324,6 +324,11 @@ pub struct OverviewChrome {
     pill_round: Option<((i32, i32, bool), MemoryRenderBuffer)>,
     /// Rounded selection card raster, keyed by (w, h, dark).
     sel_round: Option<((i32, i32, bool), MemoryRenderBuffer)>,
+    /// The rounded square an app tile shows while its icon is still loading,
+    /// keyed by (theme, buffer scale) so it is as sharp as the icon after it.
+    /// One per scale, so screens of different scales do not redraw it in
+    /// turn every frame; entries for the other theme are dropped.
+    icon_placeholder: Vec<((bool, i32), MemoryRenderBuffer)>,
     /// Full-screen dim while a query is live (GNOME darkens behind results).
     search_dim: SolidColorBuffer,
     /// Inverse-rounded corner patches (TL, TR, BL, BR) in the backdrop color,
@@ -351,6 +356,7 @@ impl Default for OverviewChrome {
             search_ring: SolidColorBuffer::new((0, 0), [0.0; 4]),
             pill_round: None,
             sel_round: None,
+            icon_placeholder: Vec::new(),
             search_dim: SolidColorBuffer::new((0, 0), [0.0; 4]),
             tile_corners: None,
             peek_fills: Vec::new(),
@@ -391,6 +397,44 @@ pub struct OverviewDrag {
 /// Pointer travel (px) that turns a press into a drag instead of a click.
 pub const DRAG_SLOP: f64 = 6.0;
 
+/// One output's thumbnail-copy ids: (workspace index, original element id) to
+/// the id its thumb copy renders under. Kept across frames so the damage tracker
+/// sees quiescent thumbs as unchanged.
+#[derive(Default)]
+pub struct ThumbIds {
+    ids: std::collections::HashMap<(usize, Id), Id>,
+    /// The keys touched this frame, for pruning at [`Self::end_frame`]. Kept as a
+    /// field so the set is not reallocated every frame.
+    used: std::collections::HashSet<(usize, Id)>,
+}
+
+impl ThumbIds {
+    /// The id the thumb copy of `orig` on workspace `ws` renders under: the same
+    /// one every frame while the element keeps rendering.
+    pub fn id_for(&mut self, ws: usize, orig: &Id) -> Id {
+        let key = (ws, orig.clone());
+        self.used.insert(key.clone());
+        self.ids.entry(key).or_insert_with(Id::new).clone()
+    }
+
+    /// End of this output's pass: forget ids whose surfaces did not render.
+    /// Retains the live ones; clearing everything once a cap is hit would re-id
+    /// every thumb each frame, which is permanent full-strip damage.
+    pub fn end_frame(&mut self) {
+        let used = &self.used;
+        self.ids.retain(|k, _| used.contains(k));
+        self.used.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+}
+
 /// The overview state machine (HIDDEN <-> WINDOW_PICKER; APP_GRID reserved).
 pub struct OverviewMode {
     /// Target stage: `true` = WINDOW_PICKER, `false` = HIDDEN. The eased progress
@@ -399,14 +443,11 @@ pub struct OverviewMode {
     /// `start_time`-relative instant of the last transition (drives the zoom
     /// animation); `None` = settled (no animation in flight).
     pub since: Option<Duration>,
-    /// Stable re-identification ids for thumbnail COPIES: (workspace index,
-    /// original element id) → the id its thumb copy renders under. Kept across
-    /// frames so the damage tracker sees quiescent thumbs as unchanged; bounded
-    /// by a hard cap in [`overview_elements`].
-    pub thumb_ids: std::collections::HashMap<(usize, Id), Id>,
-    /// Scratch: the (workspace, original-id) keys touched THIS frame — drives
-    /// stale-entry pruning without reallocating a set every frame.
-    pub thumb_ids_used: std::collections::HashSet<(usize, Id)>,
+    /// Stable re-identification ids for thumbnail COPIES, one table per output
+    /// (keyed by connector name). Each output's pass prunes only its own table:
+    /// a shared table let one screen's pass delete the ids another screen had
+    /// just used, so every screen re-damaged all its thumbnails every frame.
+    pub thumb_ids: std::collections::HashMap<String, ThumbIds>,
     /// Backdrop theme. Seeded dark, refined by the desktop color-scheme read on the
     /// bus thread ([`crate::bus::detect_dark_theme`] → `DbusCmd::ThemeDetected`).
     pub dark: bool,
@@ -435,9 +476,10 @@ pub struct OverviewMode {
     /// icon row under the search pill; when no window matches, they own the
     /// selection and Enter.
     pub search_apps: Vec<crate::appsearch::AppEntry>,
-    /// Icon raster cache: icon name -> 48px buffer (None = lookup failed once;
-    /// don't retry a missing icon at frame rate).
-    pub app_icon_cache: std::collections::HashMap<String, Option<MemoryRenderBuffer>>,
+    /// Icon rasters for the app results, keyed by (name, size, scale) and
+    /// bounded. Misses are rasterised by `icon_worker`, never in the paint pass.
+    pub app_icons: crate::iconload::IconCache,
+    pub icon_worker: crate::iconload::IconWorker,
     /// Label raster cache: app display name -> label buffer.
     pub app_label_cache: std::collections::HashMap<String, MemoryRenderBuffer>,
     /// Last insets computed while the overview was SHOWING. `set_overview(false)`
@@ -456,7 +498,6 @@ impl Default for OverviewMode {
             dark: true,
             chrome: OverviewChrome::default(),
             thumb_ids: std::collections::HashMap::new(),
-            thumb_ids_used: std::collections::HashSet::new(),
             drag: None,
             app_grid: false,
             exit_from_grid: false,
@@ -464,7 +505,8 @@ impl Default for OverviewMode {
             search_sel: 0,
             search_pill: None,
             search_apps: Vec::new(),
-            app_icon_cache: std::collections::HashMap::new(),
+            app_icons: crate::iconload::IconCache::default(),
+            icon_worker: crate::iconload::IconWorker::default(),
             app_label_cache: std::collections::HashMap::new(),
             scene_chrome: std::cell::Cell::new(Chrome::default()),
         }
@@ -841,12 +883,18 @@ impl TheCore {
         self.overview.search_sel = 0;
         self.overview.search_pill = None;
         self.overview.search_apps.clear();
-        // The raster caches are bounded by USE, not time: labels churn with
-        // every query (drop them each search session), icons repeat heavily
-        // but must not grow forever on a long-lived compositor.
+        // Labels churn with every query, so they go each search session. Icons
+        // repeat heavily and their cache has its own bound.
         self.overview.app_label_cache.clear();
-        if self.overview.app_icon_cache.len() > 128 {
-            self.overview.app_icon_cache.clear();
+    }
+
+    /// The icon worker answered: keep the raster and redraw if the overview is
+    /// still showing results (a reply can land after the search was cleared).
+    pub fn overview_icon_ready(&mut self, reply: crate::iconload::IconReply) {
+        let buf = crate::iconload::buffer_for(&reply.key, reply.pixels);
+        self.overview.app_icons.insert(reply.key, buf);
+        if self.overview.showing && !self.overview.search_apps.is_empty() {
+            self.queue_redraw();
         }
     }
 
@@ -1517,6 +1565,43 @@ pub fn window_at(
 
 // --- rendering -----------------------------------------------------------------------
 
+/// Is `surface` the live system modal (the-prompt)? Frame builders leave it out of
+/// their own layer passes because [`modal_elements`] draws it on top of everything.
+pub(crate) fn is_live_modal(state: &TheCore, surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface) -> bool {
+    state.modal.as_ref().is_some_and(|m| m.alive() && m == surface)
+}
+
+/// The live system modal's surface tree and popups, if it is mapped on `output`.
+///
+/// Every frame builder (udev, winit, captures) puts these first, under only the
+/// cursor, and every layer pass skips the modal via [`is_live_modal`]. So nothing
+/// else can be drawn over the prompt while it is up: not another client's Overlay
+/// layer or popup, not a fullscreen window, not the overview or the shell chrome.
+pub(crate) fn modal_elements<R>(
+    state: &TheCore,
+    renderer: &mut R,
+    output: &Output,
+) -> Vec<WaylandSurfaceRenderElement<R>>
+where
+    R: Renderer + ImportAll,
+    R::TextureId: Clone + 'static,
+{
+    let mut out = Vec::new();
+    let Some(modal) = state.modal.as_ref().filter(|m| m.alive()) else {
+        return out;
+    };
+    let oscale = output.current_scale().fractional_scale();
+    let map = layer_map_for_output(output);
+    let Some(layer) = map.layer_for_surface(modal, smithay::desktop::WindowSurfaceType::TOPLEVEL) else {
+        return out;
+    };
+    let Some(g) = map.layer_geometry(layer) else {
+        return out;
+    };
+    surface_tree_with_popups(renderer, layer.wl_surface(), g.loc, 1.0, oscale, &mut out);
+    out
+}
+
 /// One surface's rendered tree PLUS its xdg popups, popups on top (front-to-back
 /// element order). Without the popups an open menu would vanish from the shrunken
 /// scene — and for chrome layers it would stay HIT-TESTABLE (chrome_surface_under
@@ -1670,8 +1755,7 @@ fn wrap_into_reid<R>(
     dest: Rectangle<i32, Logical>,
     oscale: f64,
     ws: usize,
-    ids: &mut std::collections::HashMap<(usize, Id), Id>,
-    used: &mut std::collections::HashSet<(usize, Id)>,
+    ids: &mut ThumbIds,
     out: &mut Vec<OverviewElement<R>>,
 ) where
     R: Renderer + ImportAll + ImportMem,
@@ -1686,9 +1770,7 @@ fn wrap_into_reid<R>(
     };
     let dest_phys = dest.to_physical_precise_round(oscale);
     for e in elems {
-        let key = (ws, e.id().clone());
-        used.insert(key.clone());
-        let id = ids.entry(key).or_insert_with(Id::new).clone();
+        let id = ids.id_for(ws, e.id());
         let scaled = RescaleRenderElement::from_element(e, (0, 0).into(), scale);
         let moved = RelocateRenderElement::from_element(scaled, dest_phys.loc, Relocate::Relative);
         if let Some(cropped) = CropRenderElement::from_element(moved, oscale, dest_phys) {
@@ -1913,7 +1995,8 @@ where
     {
         let map = layer_map_for_output(output);
         for kind in [WlrLayer::Overlay, WlrLayer::Top] {
-            for l in map.layers().rev().filter(|l| l.layer() == kind) {
+            // The modal is drawn on top by the frame builder (`modal_elements`).
+            for l in map.layers().rev().filter(|l| l.layer() == kind && !is_live_modal(state, l.wl_surface())) {
                 let Some(g) = map.layer_geometry(l) else {
                     continue;
                 };
@@ -2068,8 +2151,11 @@ where
             // an Overlay layer and its freeze is captured a few frames later, so now that
             // mapping no longer closes the overview (handlers::layer_mapped) it would
             // otherwise appear in its own capture. Live renders keep it, obviously.
+            // The modal is drawn on top by the frame builder (`modal_elements`).
             for l in map.layers().rev().filter(|l| {
-                l.layer() == kind && !(for_capture && l.namespace() == "theshell-shot")
+                l.layer() == kind
+                    && !(for_capture && l.namespace() == "theshell-shot")
+                    && !is_live_modal(state, l.wl_surface())
             }) {
                 let Some(g) = map.layer_geometry(l) else {
                     continue;
@@ -2183,51 +2269,83 @@ where
             let sel = state.overview.search_sel.min(apps.len() - 1);
             let text_rgb = if dark { SEARCH_TEXT_DARK } else { SEARCH_TEXT_LIGHT };
             for (i, (app, rect)) in apps.iter().zip(rects.iter()).enumerate() {
-                // Icon: rasterized once per icon name (misses cached as None so
-                // a themeless entry doesn't retry the lookup every frame).
-                let icon_key = app.icon.clone().unwrap_or_else(|| app.name_c.clone());
-                let buf = state
-                    .overview
-                    .app_icon_cache
-                    .entry(icon_key.clone())
-                    .or_insert_with(|| {
-                        crate::icons::render_app_icon(&icon_key, APP_ICON as u16)
-                            .or_else(|| {
-                                // Theme miss (icon name absent in this session's
-                                // themes): the generic-executable glyph, so a tile
-                                // never renders as an EMPTY outline (user report).
-                                crate::icons::render_app_icon(
-                                    "application-x-executable",
-                                    APP_ICON as u16,
-                                )
-                            })
-                            .map(|px| {
-                            MemoryRenderBuffer::from_slice(
-                                &px,
-                                Fourcc::Abgr8888,
-                                (APP_ICON, APP_ICON),
-                                1,
-                                Transform::Normal,
-                                None,
-                            )
-                        })
-                    })
-                    .clone();
-                if let Some(buf) = &buf {
-                    if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
-                        renderer,
-                        Point::<i32, Logical>::from((
-                            rect.loc.x + (APP_TILE_W - APP_ICON) / 2,
-                            rect.loc.y + APP_TILE_PAD,
-                        ))
-                        .to_physical_precise_round(oscale),
-                        buf,
-                        Some(alpha),
-                        None,
-                        None,
-                        Kind::Unspecified,
-                    ) {
-                        out.push(OverviewElement::Text(e));
+                // Icon: looked up in the bounded cache. A miss goes to the icon
+                // worker (theme walk, file read and SVG render stay off this
+                // path) and the tile shows a placeholder until the reply lands.
+                let icon_key = crate::iconload::IconKey::new(
+                    app.icon.as_deref().unwrap_or(&app.name_c),
+                    APP_ICON as u16,
+                    oscale,
+                );
+                let icon_scale = icon_key.scale as i32;
+                let icon_loc = Point::<i32, Logical>::from((
+                    rect.loc.x + (APP_TILE_W - APP_ICON) / 2,
+                    rect.loc.y + APP_TILE_PAD,
+                ))
+                .to_physical_precise_round(oscale);
+                let mut placeholder = false;
+                match state.overview.app_icons.lookup(&icon_key) {
+                    crate::iconload::IconLookup::Ready(buf) => {
+                        if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                            renderer,
+                            icon_loc,
+                            buf,
+                            Some(alpha),
+                            None,
+                            None,
+                            Kind::Unspecified,
+                        ) {
+                            out.push(OverviewElement::Text(e));
+                        }
+                    }
+                    crate::iconload::IconLookup::Missing => {}
+                    crate::iconload::IconLookup::Unknown => {
+                        placeholder = true;
+                        if !state.overview.app_icons.is_pending(&icon_key) {
+                            use crate::iconload::Requested;
+                            match state.overview.icon_worker.request(&icon_key, &state.loop_handle) {
+                                Requested::Queued => state.overview.app_icons.mark_pending(icon_key),
+                                // Asked again on a later frame; replies in flight bring one.
+                                // Without a worker the tile keeps the placeholder:
+                                // asking again returns at once.
+                                Requested::Busy | Requested::Unavailable => {}
+                            }
+                        }
+                    }
+                }
+                if placeholder {
+                    let key = (dark, icon_scale);
+                    let cache = &mut state.overview.chrome.icon_placeholder;
+                    if !cache.iter().any(|(k, _)| *k == key) {
+                        cache.retain(|((d, _), _)| *d == dark);
+                        if cache.len() >= 4 {
+                            cache.remove(0);
+                        }
+                        let col = if dark { [1.0, 1.0, 1.0, 0.10] } else { [0.0, 0.0, 0.0, 0.08] };
+                        let px = APP_ICON * icon_scale;
+                        let rgba = rounded_rect_rgba(px, px, 10.0 * icon_scale as f32, col);
+                        let buf = MemoryRenderBuffer::from_slice(
+                            &rgba,
+                            Fourcc::Abgr8888,
+                            (px, px),
+                            icon_scale,
+                            Transform::Normal,
+                            None,
+                        );
+                        cache.push((key, buf));
+                    }
+                    if let Some((_, buf)) = cache.iter().find(|(k, _)| *k == key) {
+                        if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                            renderer,
+                            icon_loc,
+                            buf,
+                            Some(alpha),
+                            None,
+                            None,
+                            Kind::Unspecified,
+                        ) {
+                            out.push(OverviewElement::Text(e));
+                        }
                     }
                 }
                 // Label (cached by display name).
@@ -2340,6 +2458,17 @@ where
             chrome.fills.push(SolidColorBuffer::new((0, 0), [0.0; 4]));
         }
     }
+    // This output's thumb ids, out of the state for the loop (it borrows the
+    // state immutably) and back in after it. Tables of screens that are gone
+    // are dropped here as well.
+    {
+        let space = &state.space;
+        state
+            .overview
+            .thumb_ids
+            .retain(|name, _| space.outputs().any(|o| o.name() == *name));
+    }
+    let mut ids = state.overview.thumb_ids.remove(&own_name).unwrap_or_default();
     for i in 0..ws_count {
         if state.overview.app_grid || state.overview.exit_from_grid {
             break;
@@ -2355,8 +2484,6 @@ where
         // skip-the-duplicates rule left neighbor thumbs as EMPTY panels — user
         // report: "should always render a preview").
         {
-            let mut ids = std::mem::take(&mut state.overview.thumb_ids);
-            let mut used = std::mem::take(&mut state.overview.thumb_ids_used);
             if i == state.active_workspace {
                 // This output's windows only — see spread_windows for why this is
                 // ownership by centre rather than `elements_for_output`'s overlap.
@@ -2378,7 +2505,7 @@ where
                 for (w, loc) in windows {
                     window_elements(renderer, &w, loc, alpha, oscale, &mut elems);
                 }
-                wrap_into_reid(elems, full, dest, oscale, i, &mut ids, &mut used, &mut out);
+                wrap_into_reid(elems, full, dest, oscale, i, &mut ids, &mut out);
             } else {
                 let scene = stashed_scene(
                     renderer,
@@ -2388,18 +2515,8 @@ where
                     oscale,
                     &|w, loc| state.stash_belongs_to(w, loc, &own_name),
                 );
-                wrap_into_reid(scene, full, dest, oscale, i, &mut ids, &mut used, &mut out);
+                wrap_into_reid(scene, full, dest, oscale, i, &mut ids, &mut out);
             }
-            // Last workspace of the frame: prune ids whose surfaces stopped
-            // rendering (retain live ones — a wholesale cap-clear would re-id
-            // EVERY thumb each frame once exceeded, i.e. permanent full-strip
-            // damage; bot review). `used` resets each frame via the take above.
-            if i + 1 == ws_count {
-                ids.retain(|k, _| used.contains(k));
-                used.clear();
-            }
-            state.overview.thumb_ids = ids;
-            state.overview.thumb_ids_used = used;
         }
 
         // Base fill between the content and the ring: an empty workspace reads as a
@@ -2432,6 +2549,13 @@ where
             Kind::Unspecified,
         )));
     }
+    // Prune only after a pass that drew the strip: while the app grid owns it
+    // the loop draws nothing, and pruning then would re-id every thumb (one
+    // full-strip damage frame) when the strip comes back.
+    if !state.overview.app_grid && !state.overview.exit_from_grid {
+        ids.end_frame();
+    }
+    state.overview.thumb_ids.insert(own_name.clone(), ids);
 
     // 2b. NEIGHBOR PEEKS (GNOME's carousel edges): the previous/next workspace
     //     as full-size scenes hanging mostly off-screen beside the tile — only
@@ -2658,6 +2782,38 @@ mod tests {
 
     fn size(w: i32, h: i32) -> Size<i32, Logical> {
         (w, h).into()
+    }
+
+    /// Two screens painting the same workspace strip, one pass after the other,
+    /// as the render loop does. Each keeps its thumb ids across frames: a shared
+    /// table pruned by each pass threw away the other screen's ids, so both
+    /// re-damaged every thumbnail on every overview frame.
+    #[test]
+    fn thumb_ids_stay_stable_per_screen_across_alternating_passes() {
+        let mut mode = OverviewMode::default();
+        let a_win = Id::new();
+        let b_win = Id::new();
+        let shared = Id::new(); // a window drawn in both screens' strips
+        let pass = |mode: &mut OverviewMode, out: &str, elems: &[&Id]| -> Vec<Id> {
+            let mut ids = mode.thumb_ids.remove(out).unwrap_or_default();
+            let got = elems.iter().map(|e| ids.id_for(0, e)).collect();
+            ids.end_frame();
+            mode.thumb_ids.insert(out.to_string(), ids);
+            got
+        };
+        let a1 = pass(&mut mode, "A", &[&a_win, &shared]);
+        let b1 = pass(&mut mode, "B", &[&b_win, &shared]);
+        let a2 = pass(&mut mode, "A", &[&a_win, &shared]);
+        let b2 = pass(&mut mode, "B", &[&b_win, &shared]);
+        assert_eq!(a1, a2, "screen A keeps its ids after B's pass");
+        assert_eq!(b1, b2, "screen B keeps its ids after A's pass");
+        assert_ne!(a1[1], b1[1], "the same window gets a distinct copy id per screen");
+        // A window that stops rendering on A loses its id there only.
+        pass(&mut mode, "A", &[&shared]);
+        assert_eq!(mode.thumb_ids["A"].len(), 1);
+        assert_eq!(mode.thumb_ids["B"].len(), 2);
+        let a3 = pass(&mut mode, "A", &[&a_win]);
+        assert_ne!(a3[0], a1[0], "a window back in the strip is a new element");
     }
 
     /// A screen that follows no workspaces gets no strip, and the scene claims the

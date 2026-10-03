@@ -1,0 +1,13 @@
+[Unit]
+Description=Workspace X11 display :12 placeholder
+Documentation=file:%h/.local/share/workspace/RUNNING-AS-A-SESSION.md
+# workspace-x11.socket starts this on incoming traffic instead of the bridge (see
+# the comment on Service= there). It does nothing and stays active, so the socket
+# stops watching for traffic and simply keeps :12 bound.
+PartOf=workspace-x11.socket
+
+[Service]
+Slice=session.slice
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true

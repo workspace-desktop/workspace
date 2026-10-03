@@ -118,6 +118,19 @@ impl CompositorHandler for TheCore {
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
+        // A client cursor (an animated one, say) changed what a cursor capture
+        // shows. Only checked while a screencopy is held.
+        if !self.screencopy_held.is_empty() {
+            if let smithay::input::pointer::CursorImageStatus::Surface(cursor) = &self.cursor_status {
+                let mut root = surface.clone();
+                while let Some(parent) = get_parent(&root) {
+                    root = parent;
+                }
+                if &root == cursor {
+                    self.screencopy_cursor_image_changed();
+                }
+            }
+        }
 
         // Whether this commit's ROOT surface is a real toplevel (mapped or stashed) —
         // the only commits that can change the Windows1 snapshot. Popup, subsurface
@@ -285,7 +298,9 @@ impl CompositorHandler for TheCore {
 }
 
 impl BufferHandler for TheCore {
-    fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {}
+    fn buffer_destroyed(&mut self, buffer: &wl_buffer::WlBuffer) {
+        self.screencopy_buffer_destroyed(buffer);
+    }
 }
 
 impl ShmHandler for TheCore {
@@ -905,6 +920,36 @@ impl XdgShellHandler for TheCore {
             return;
         }
 
+        // The serial must name input the user gave THIS client: a recent button or key
+        // event the shell delivered to it, with no input to anyone else since. smithay's `grab_popup` takes any serial, and
+        // with no grab on the seat the device checks further down pass too, so without
+        // this any client (one on another workspace included) could take the keyboard
+        // focus and the clipboard offer whenever it liked. Checked before anything is
+        // touched, so a refused request leaves another client's open menu alone.
+        // Refusing is the protocol's own outcome: the popup is dismissed below.
+        let Some(client) = kind.wl_surface().client() else {
+            return;
+        };
+        let serial_is_recent_input = self.recent_inputs.permits_grab(
+            serial.into(),
+            &client.id(),
+            std::time::Instant::now(),
+        );
+        let client_holds_live_grab = self.popup_grab.as_ref().is_some_and(|g| {
+            !g.has_ended()
+                && g
+                    .current_grab()
+                    .and_then(|s| s.client())
+                    .is_some_and(|c| c.id() == client.id())
+        });
+        if !crate::inputserial::popup_grab_allowed(serial_is_recent_input, client_holds_live_grab) {
+            tracing::debug!(serial = u32::from(serial), "popup grab refused: serial names no recent input to this client");
+            if let PopupKind::Xdg(popup) = &kind {
+                popup.send_popup_done();
+            }
+            return;
+        }
+
         // Retire our own stale grab BEFORE asking smithay for a new one. `grab_popup`
         // posts a FATAL protocol error when the seat's current grab is not this popup's
         // parent, and it posts it on the REQUESTING client — so a menu left behind by
@@ -925,11 +970,6 @@ impl XdgShellHandler for TheCore {
             // once the grab has ended — so a submenu, which shares its parent menu's
             // root but not its current grab, looked like an unrelated popup and got the
             // parent dismissed out from under it before the nested grab could be made.
-            // Compared against the new popup's PARENT, not the tree's root.
-            // `current_grab()` is the topmost live popup and only reports the root once
-            // the grab has ended — so a submenu, which shares its parent menu's root but
-            // not its current grab, looked like an unrelated popup and got the parent
-            // dismissed out from under it before the nested grab could be made.
             .is_some_and(|g| !g.has_ended() && g.current_grab() != parent_of_new)
         {
             self.dismiss_popup_grab();
@@ -982,6 +1022,18 @@ delegate_xdg_shell!(TheCore);
 /// Activation tokens older than this claim nothing and are swept away.
 const TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Live activation tokens across all clients.
+const TOKEN_MAX: usize = 128;
+/// Live activation tokens one client may hold. Presenting a token frees its slot at
+/// once, so this only limits tokens minted and left unused within a minute.
+const TOKEN_MAX_PER_CLIENT: usize = 16;
+
+/// May one more token be minted, given how many are live in total and how many of
+/// those the minting client holds?
+fn token_fits(live: usize, held_by_client: usize) -> bool {
+    live < TOKEN_MAX && held_by_client < TOKEN_MAX_PER_CLIENT
+}
+
 impl smithay::wayland::xdg_activation::XdgActivationHandler for TheCore {
     fn activation_state(&mut self) -> &mut smithay::wayland::xdg_activation::XdgActivationState {
         &mut self.xdg_activation_state
@@ -989,15 +1041,21 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for TheCore {
 
     /// Any client may mint tokens. Ones nobody presents are dropped after a
     /// minute and the pool is capped, so minting tokens cannot grow the
-    /// compositor without bound.
+    /// compositor without bound. Each client also has its own cap, so one client
+    /// minting in a loop cannot take every slot and leave the New-window
+    /// placeholder unable to mint the token its launch needs.
     fn token_created(
         &mut self,
         _token: smithay::wayland::xdg_activation::XdgActivationToken,
-        _data: smithay::wayland::xdg_activation::XdgActivationTokenData,
+        data: smithay::wayland::xdg_activation::XdgActivationTokenData,
     ) -> bool {
-        const TOKEN_MAX: usize = 64;
         self.xdg_activation_state.retain_tokens(|_, data| data.timestamp.elapsed() < TOKEN_TTL);
-        self.xdg_activation_state.tokens().count() < TOKEN_MAX
+        let held_by_client = self
+            .xdg_activation_state
+            .tokens()
+            .filter(|(_, d)| d.client_id == data.client_id)
+            .count();
+        token_fits(self.xdg_activation_state.tokens().count(), held_by_client)
     }
 
     /// A client presented a token on one of its surfaces. The only tokens the shell
@@ -1278,7 +1336,11 @@ impl WlrLayerShellHandler for TheCore {
             tracing::warn!("layer surface created but the Core has no output");
             return;
         };
-        tracing::info!(%namespace, ?_layer, "mapping layer surface");
+        tracing::info!(
+            namespace = crate::state::loggable_namespace(&namespace),
+            ?_layer,
+            "mapping layer surface"
+        );
         // A remap on the same wl_surface (a fresh role after an earlier destroy)
         // is live again — stop legalizing its commits.
         self.dead_layer_surfaces.remove(&surface.wl_surface().id());
@@ -2079,6 +2141,7 @@ impl SeatHandler for TheCore {
         image: smithay::input::pointer::CursorImageStatus,
     ) {
         self.cursor_status = image;
+        self.screencopy_cursor_image_changed();
         // Only the udev backend draws the cursor (nested, the host compositor owns it),
         // so only it needs a frame for the new image.
         if self.udev.is_some() {
@@ -2198,6 +2261,23 @@ impl smithay::wayland::xdg_system_bell::XdgSystemBellHandler for TheCore {
 }
 smithay::delegate_xdg_system_bell!(TheCore);
 smithay::delegate_viewporter!(TheCore);
+
+#[cfg(test)]
+mod tests {
+    use super::{token_fits, TOKEN_MAX, TOKEN_MAX_PER_CLIENT};
+
+    #[test]
+    fn one_client_cannot_take_every_activation_token() {
+        // A client at its own cap is refused even with the pool nearly empty...
+        assert!(!token_fits(TOKEN_MAX_PER_CLIENT, TOKEN_MAX_PER_CLIENT));
+        // ...so the pool still has room for another client (the placeholder).
+        const { assert!(TOKEN_MAX_PER_CLIENT < TOKEN_MAX) };
+        assert!(token_fits(TOKEN_MAX_PER_CLIENT, 0));
+        // The global cap still holds.
+        assert!(!token_fits(TOKEN_MAX, 0));
+        assert!(token_fits(0, 0));
+    }
+}
 
 #[cfg(test)]
 mod autofloat_gate_tests {

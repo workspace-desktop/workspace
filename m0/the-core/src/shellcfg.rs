@@ -48,11 +48,33 @@ pub fn config_path() -> Option<PathBuf> {
     )
 }
 
-/// The parsed document, or `None` if it is missing or unreadable/unparseable.
-/// Callers that must distinguish those two cases read the file themselves.
-pub fn read_json() -> Option<serde_json::Value> {
-    let text = std::fs::read_to_string(config_path()?).ok()?;
-    serde_json::from_str(&text).ok()
+/// What reading `config.json` gave.
+#[derive(Debug)]
+pub enum ConfigDoc {
+    /// No file (or no config path): every setting is at its default.
+    Missing,
+    /// The parsed document.
+    Parsed(serde_json::Value),
+    /// The file is there but did not read or parse: an I/O error, a write
+    /// still in progress, invalid JSON. This says nothing about the settings,
+    /// so callers keep what they had instead of falling back to defaults.
+    Failed,
+}
+
+/// Read and parse `config.json`.
+pub fn read_doc() -> ConfigDoc {
+    let Some(path) = config_path() else {
+        return ConfigDoc::Missing;
+    };
+    parse_doc(std::fs::read_to_string(path))
+}
+
+fn parse_doc(read: std::io::Result<String>) -> ConfigDoc {
+    match read {
+        Ok(text) => serde_json::from_str(&text).map_or(ConfigDoc::Failed, ConfigDoc::Parsed),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ConfigDoc::Missing,
+        Err(_) => ConfigDoc::Failed,
+    }
 }
 
 #[cfg(test)]
@@ -65,6 +87,16 @@ mod tests {
             xdg.map(OsString::from),
             home.map(OsString::from),
         )
+    }
+
+    #[test]
+    fn only_a_missing_file_means_defaults() {
+        use std::io::{Error, ErrorKind};
+        assert!(matches!(parse_doc(Err(Error::from(ErrorKind::NotFound))), ConfigDoc::Missing));
+        assert!(matches!(parse_doc(Err(Error::other("EIO"))), ConfigDoc::Failed));
+        assert!(matches!(parse_doc(Ok(String::new())), ConfigDoc::Failed), "an empty file is a write in progress");
+        assert!(matches!(parse_doc(Ok("{\"layout\":".into())), ConfigDoc::Failed));
+        assert!(matches!(parse_doc(Ok("{}".into())), ConfigDoc::Parsed(_)));
     }
 
     #[test]
