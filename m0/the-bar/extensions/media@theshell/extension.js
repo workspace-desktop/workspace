@@ -216,20 +216,34 @@ export function enable(ctx) {
         players.clear();
     });
 
-    // The players already running when the bar starts. Once, not on a timer:
-    // NameOwnerChanged reports every later one.
-    Gio.DBus.session.call('org.freedesktop.DBus', '/org/freedesktop/DBus',
-        'org.freedesktop.DBus', 'ListNames', null, new GLib.VariantType('(as)'),
-        Gio.DBusCallFlags.NONE, -1, cancel, (c, res) => {
-            let names = [];
+    // The players already running when the bar starts. Once, not on a timer, since
+    // NameOwnerChanged reports every later one. A failed read is tried again after
+    // the FETCH_RETRY_MS delays, because no signal will report a player that is
+    // already up.
+    const listPlayers = (attempt = 0) => Gio.DBus.session.call('org.freedesktop.DBus',
+        '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'ListNames', null,
+        new GLib.VariantType('(as)'), Gio.DBusCallFlags.NONE, -1, cancel, (c, res) => {
+            let names = null;
             try {
                 [names] = c.call_finish(res).deep_unpack();
-            } catch (e) { /* bus hiccup: NameOwnerChanged still adds new players */ }
+            } catch (e) {
+                names = null;
+            }
             if (disposed) return;
+            if (!names) {
+                if (attempt < FETCH_RETRY_MS.length) {
+                    ctx.timeoutAdd(FETCH_RETRY_MS[attempt], () => {
+                        if (!disposed) listPlayers(attempt + 1);
+                        return GLib.SOURCE_REMOVE;
+                    });
+                }
+                return;
+            }
             for (const n of names) {
                 if (typeof n === 'string' && n.startsWith(MPRIS_PREFIX)) addPlayer(n);
             }
         });
+    listPlayers();
 
     return {
         widget: box,
