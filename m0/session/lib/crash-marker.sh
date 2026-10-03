@@ -6,7 +6,7 @@
 # "Workspace recovered from a crash" notice, then deletes it.
 set -u
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/workspace"
-mkdir -p "$state_dir" 2>/dev/null || exit 0
+(umask 077 && mkdir -p "$state_dir") 2>/dev/null || exit 0
 case "${SERVICE_RESULT:-success}" in
     success) exit 0 ;;  # clean stop — no marker
 esac

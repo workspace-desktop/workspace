@@ -144,7 +144,27 @@ export function takeSnapshot(reason, { protect = null, allowEmpty = false } = {}
     try {
         // The name has one-second precision: a second point with the same reason in
         // the same second gets its own directory rather than mixing into the first.
-        if (GLib.mkdir_with_parents(SNAP_ROOT, 0o755) !== 0) return null;
+        // 0700, like the rest of the state directory (it holds the private session log).
+        // mkdir_with_parents keeps the mode of a directory that already exists, so an
+        // older install's 0755 is set to 0700 here, before anything is written into it.
+        // A failed chmod alone does not stop the point: what matters is that the
+        // snapshots end up closed to other users. Only when it is not does the point
+        // go untaken, with a warning, so missing restore points have a reason in the log.
+        if (GLib.mkdir_with_parents(SNAP_ROOT, 0o700) !== 0) return null;
+        const stateDir = GLib.path_get_dirname(SNAP_ROOT);
+        GLib.chmod(stateDir, 0o700);
+        GLib.chmod(SNAP_ROOT, 0o700);
+        const isClosed = (path) => (Gio.File.new_for_path(path)
+            .query_info('unix::mode', Gio.FileQueryInfoFlags.NONE, null)
+            .get_attribute_uint32('unix::mode') & 0o077) === 0;
+        // The state directory has to be closed, or another user could swap the
+        // snapshots directory for a symlink. A symlinked snapshots directory is
+        // reached through its target, so then the target has to be closed as well.
+        const snapIsLink = GLib.file_test(SNAP_ROOT, GLib.FileTest.IS_SYMLINK);
+        if (!isClosed(stateDir) || (snapIsLink && !isClosed(SNAP_ROOT))) {
+            console.warn(`the-settings: ${SNAP_ROOT} is open to other users and cannot be made private; no restore point taken`);
+            return null;
+        }
         let dir = null;
         for (let n = 0; n < 100 && dir === null; n += 1) {
             const candidate = GLib.build_filenamev([SNAP_ROOT, n === 0 ? stamp : `${stamp}-${n + 1}`]);
