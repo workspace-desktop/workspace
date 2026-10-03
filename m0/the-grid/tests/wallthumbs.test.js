@@ -3,6 +3,7 @@
 // Drives the wallpaper thumbnail cache with hand-held stat and decode calls, so
 // every async ordering below is exact: a reopen while a decode runs, a file
 // changing or going away mid-decode, two card sizes for one path.
+import GLib from 'gi://GLib';
 import System from 'system';
 import { createWallThumbs, oneAtATime } from '../wallthumbs.js';
 
@@ -239,6 +240,24 @@ function harness() {
     running[0].done('B');
     running[0].done('again');
     check('a second done call is ignored', got.join(',') === 'a=A,boom=null,b=B');
+}
+
+{
+    // A decode that never finishes gives up its turn after the limit.
+    const got = [];
+    let hung = null;
+    const serial = oneAtATime((name, done) => {
+        if (name === 'hang') hung = done;
+        else done(name.toUpperCase());
+    }, 50);
+    for (const n of ['hang', 'b']) serial(n, (r) => got.push(`${n}=${r}`));
+    check('the next decode waits for a running one', got.length === 0);
+    const loop = new GLib.MainLoop(null, false);
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => { loop.quit(); return GLib.SOURCE_REMOVE; });
+    loop.run();
+    check('a hung decode ends with null and the next runs', got.join(',') === 'hang=null,b=B');
+    hung('late');
+    check('a late result is dropped', got.length === 2);
 }
 
 if (failures) { print(`${failures} failure(s)`); System.exit(1); }

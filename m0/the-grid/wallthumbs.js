@@ -48,9 +48,10 @@ export function gioStat(path, done) {
 }
 
 // Wrap `run(...args, done)` so one call runs at a time: a later call waits
-// until the one before it called `done`. A `run` that throws counts as done
-// with null.
-export function oneAtATime(run) {
+// until the one before it called `done`. A `run` that throws, or one still
+// running after `limitMs` (a read hung on a dead network mount), counts as
+// done with null, and its late result is dropped.
+export function oneAtATime(run, limitMs = 0) {
     const queue = []; // [args, done] waiting to run
     let busy = false;
     const pump = () => {
@@ -58,16 +59,27 @@ export function oneAtATime(run) {
         busy = true;
         const [args, done] = queue.shift();
         let ended = false;
+        let timer = 0;
         const end = (result) => {
             if (ended) return;
             ended = true;
             busy = false;
+            if (timer) GLib.source_remove(timer);
+            timer = 0;
             try {
                 done(result);
             } finally {
                 pump();
             }
         };
+        if (limitMs > 0) {
+            timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, limitMs, () => {
+                timer = 0;
+                log(`the-grid: wallpaper decode of ${args[0]} took over ${limitMs} ms; skipping it`);
+                end(null);
+                return GLib.SOURCE_REMOVE;
+            });
+        }
         try {
             run(...args, end);
         } catch (e) {
@@ -86,8 +98,9 @@ export function oneAtATime(run) {
 // read the header for the pixel cap, then stream-decode at the card height.
 // One decode runs at a time: the loader holds the full image until it scales,
 // up to MAX_WALL_PIXELS * 4 bytes, and cards with different wallpapers would
-// otherwise each hold one at once.
-export const pixbufDecode = oneAtATime(decodeOnce);
+// otherwise each hold one at once. A decode still running after 20 s gives
+// up its turn so the other cards still get theirs.
+export const pixbufDecode = oneAtATime(decodeOnce, 20_000);
 
 function decodeOnce(path, targetH, done) {
     GdkPixbuf.Pixbuf.get_file_info_async(path, null, (_src, infoRes) => {
