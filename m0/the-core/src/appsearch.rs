@@ -665,7 +665,9 @@ fn launch_into_app_slice() -> bool {
 /// HOST's or none, so a child inheriting it would open elsewhere), and the
 /// gtk4-layer-shell shim is filtered out of `LD_PRELOAD` (the supervisor
 /// exports it session-wide for the shell's GTK chrome; a GTK3/Qt app crashes
-/// under it). Fire-and-forget.
+/// under it). Fire-and-forget: the Exec line is parsed here, and everything
+/// that touches the filesystem or forks runs on a short-lived thread (see
+/// [`spawn_app`]).
 pub fn launch(entry: &AppEntry, socket: &std::ffi::OsStr) {
     let location = entry.path.to_string_lossy();
     let values = FieldValues {
@@ -681,6 +683,23 @@ pub fn launch(entry: &AppEntry, socket: &std::ffi::OsStr) {
             return;
         }
     };
+    let name = entry.name.clone();
+    let work_dir = entry.work_dir.clone();
+    let socket = socket.to_os_string();
+    let spawned = std::thread::Builder::new()
+        .name("app-launch".into())
+        .spawn(move || spawn_app(&name, &argv, work_dir.as_deref(), &socket));
+    if let Err(e) = spawned {
+        tracing::warn!(app = %entry.name, error = %e, "overview search: launch failed");
+    }
+}
+
+/// Start `argv` and wait for it to exit, on the calling thread. `launch` runs
+/// this off the compositor thread: checking `Path=` stats a path from the
+/// desktop file, and `Command::spawn` waits until the child has changed into
+/// that directory and exec'd. On a hung NFS, autofs or FUSE mount either one
+/// blocks for good, which may cost this thread but never the compositor.
+fn spawn_app(name: &str, argv: &[String], work_dir: Option<&str>, socket: &std::ffi::OsStr) {
     // exec_argv never returns an empty argv; this only keeps the spawn below
     // free of indexing.
     let Some((program, args)) = argv.split_first() else {
@@ -716,7 +735,7 @@ pub fn launch(entry: &AppEntry, socket: &std::ffi::OsStr) {
             "--property=BindsTo=workspace-session.target",
             "--",
         ]);
-        c.args(&argv);
+        c.args(argv);
         c
     } else {
         let mut c = std::process::Command::new(program);
@@ -725,7 +744,7 @@ pub fn launch(entry: &AppEntry, socket: &std::ffi::OsStr) {
     };
     // Path= is the directory the entry asks to start in. One that is relative,
     // missing or not a directory is ignored: the app still starts, from ours.
-    if let Some(dir) = usable_work_dir(entry.work_dir.as_deref()) {
+    if let Some(dir) = usable_work_dir(work_dir) {
         cmd.current_dir(dir);
     }
     cmd.env("WAYLAND_DISPLAY", socket);
@@ -745,15 +764,12 @@ pub fn launch(entry: &AppEntry, socket: &std::ffi::OsStr) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     match cmd.spawn() {
-        Ok(child) => {
-            // Reap in the background so the child never zombies under us.
-            std::thread::spawn(move || {
-                let mut child = child;
-                let _ = child.wait();
-            });
-            tracing::info!(app = %entry.name, "overview search: launched");
+        Ok(mut child) => {
+            tracing::info!(app = %name, "overview search: launched");
+            // Reap the child so it never zombies under us.
+            let _ = child.wait();
         }
-        Err(e) => tracing::warn!(app = %entry.name, error = %e, "overview search: launch failed"),
+        Err(e) => tracing::warn!(app = %name, error = %e, "overview search: launch failed"),
     }
 }
 
