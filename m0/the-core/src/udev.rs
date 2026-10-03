@@ -1534,16 +1534,22 @@ pub(crate) fn capture_with<T>(
 /// The content of each non-cursor plane in one DRM frame: the primary plane's
 /// damage commit when it was rendered into (no element id, no geometry), else the
 /// scanned-out element's id, commit and place, then each overlay plane's element.
-/// Commits only move forward, so two frames with equal lists show the same content
-/// outside the cursor plane.
-pub type PlaneCommits = Vec<(
-    Option<smithay::backend::renderer::element::Id>,
-    smithay::backend::renderer::utils::CommitCounter,
-    smithay::utils::Rectangle<i32, smithay::utils::Physical>,
-)>;
+/// Commits only move forward, so two frames with equal lists and the same output
+/// transform show the same content outside the cursor plane. The transform is there
+/// for a scanned-out element: a 180° turn changes neither its commit nor its place.
+#[derive(Debug, PartialEq)]
+pub struct PlaneCommits {
+    transform: smithay::utils::Transform,
+    planes: Vec<(
+        Option<smithay::backend::renderer::element::Id>,
+        smithay::backend::renderer::utils::CommitCounter,
+        smithay::utils::Rectangle<i32, smithay::utils::Physical>,
+    )>,
+}
 
 fn plane_commits<B, F, E>(
     frame: &smithay::backend::drm::compositor::RenderFrameResult<'_, B, F, E>,
+    transform: smithay::utils::Transform,
 ) -> PlaneCommits
 where
     B: smithay::backend::allocator::Buffer,
@@ -1559,9 +1565,10 @@ where
         PrimaryPlaneElement::Swapchain(e) => (None, e.damage.current_commit(), Default::default()),
         PrimaryPlaneElement::Element(e) => element(e),
     };
-    std::iter::once(primary)
+    let planes = std::iter::once(primary)
         .chain(frame.overlay_elements.iter().map(|e| element(e)))
-        .collect()
+        .collect();
+    PlaneCommits { transform, planes }
 }
 
 /// Did a non-empty DRM frame change what an offscreen capture without the cursor
@@ -1928,7 +1935,7 @@ fn paint_surface(
         }
     }
     let frame_is_empty = frame.is_empty;
-    let planes = (!frame_is_empty).then(|| plane_commits(&frame));
+    let planes = (!frame_is_empty).then(|| plane_commits(&frame, output.current_transform()));
     drop(frame); // release the &compositor borrow before re-borrowing state.udev below
     if let Some(planes) = planes {
         let changed = match state
@@ -3318,9 +3325,10 @@ mod tests {
 
     #[test]
     fn a_cursor_only_frame_changes_no_capture_content() {
-        use super::frame_changes_content;
+        use super::{frame_changes_content, PlaneCommits};
         use smithay::backend::renderer::{element::Id, utils::CommitCounter};
-        use smithay::utils::{Physical, Rectangle};
+        use smithay::utils::{Physical, Rectangle, Transform};
+        let sig = |planes| PlaneCommits { transform: Transform::Normal, planes };
         let a = CommitCounter::default();
         let mut b = a;
         b.increment();
@@ -3328,22 +3336,28 @@ mod tests {
         let at = |x: i32| Rectangle::<i32, Physical>::new((x, 0).into(), (10, 10).into());
         let whole = Rectangle::default();
         // The primary plane skipped its render: only the cursor plane moved.
-        let rendered = vec![(None, a, whole)];
+        let rendered = sig(vec![(None, a, whole)]);
         assert!(!frame_changes_content(&rendered, Some(&rendered)));
         // The primary plane rendered damage, or this is the first frame.
-        assert!(frame_changes_content(&vec![(None, b, whole)], Some(&rendered)));
+        assert!(frame_changes_content(&sig(vec![(None, b, whole)]), Some(&rendered)));
         assert!(frame_changes_content(&rendered, None));
         // Direct scan-out and an overlay plane, both unchanged, then a new buffer,
         // then the same buffer moved.
-        let scanout = vec![(Some(window.clone()), a, at(0)), (Some(bar.clone()), a, at(0))];
+        let scanout = sig(vec![(Some(window.clone()), a, at(0)), (Some(bar.clone()), a, at(0))]);
         assert!(!frame_changes_content(&scanout, Some(&scanout)));
-        let new_bar = vec![(Some(window.clone()), a, at(0)), (Some(bar.clone()), b, at(0))];
+        let new_bar = sig(vec![(Some(window.clone()), a, at(0)), (Some(bar.clone()), b, at(0))]);
         assert!(frame_changes_content(&new_bar, Some(&scanout)));
-        let moved_bar = vec![(Some(window.clone()), a, at(0)), (Some(bar), a, at(5))];
+        let moved_bar = sig(vec![(Some(window.clone()), a, at(0)), (Some(bar), a, at(5))]);
         assert!(frame_changes_content(&moved_bar, Some(&scanout)));
         // The window left direct scan-out: the primary plane is rendered again.
-        let left = vec![(Some(window), a, at(0))];
-        assert!(frame_changes_content(&vec![(None, a, whole)], Some(&left)));
+        let left = sig(vec![(Some(window.clone()), a, at(0))]);
+        assert!(frame_changes_content(&sig(vec![(None, a, whole)]), Some(&left)));
+        // A scanned-out element on an output turned by 180°: same commit, same place.
+        let turned = PlaneCommits {
+            transform: Transform::_180,
+            planes: vec![(Some(window), a, at(0))],
+        };
+        assert!(frame_changes_content(&turned, Some(&left)));
     }
 
     #[test]
