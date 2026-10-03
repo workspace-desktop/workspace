@@ -2,6 +2,7 @@
 // must read back exactly, whatever was in the file before.
 // Run: dbus-run-session -- gjs -m m0/the-bar/tests/faults.test.gjs
 
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
 import { crumbClear, crumbMark, crumbReadStale } from '../faults.js';
@@ -71,6 +72,27 @@ try {
     assert(read().trim() === 'x@y\timport', `outer cleared first: ${JSON.stringify(read())}`);
     crumbClear(inner);
     assert(read().trim() === '', `both cleared: ${JSON.stringify(read())}`);
+
+    // Records keep going in place: the file keeps its inode. A failed in-place
+    // write switches to replacing the file, which renames a new one over it.
+    const inode = () => Gio.File.new_for_path(crumbPath)
+        .query_info('unix::inode', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null)
+        .get_attribute_uint64('unix::inode');
+    const t4 = crumbMark('clock@theshell', 'cb');
+    const ino = inode();
+    crumbClear(t4);
+    const t5 = crumbMark('media@theshell', 'cb');
+    assert(read().trim() === 'media@theshell\tcb', `in place: ${JSON.stringify(read())}`);
+    assert(inode() === ino, 'records stopped going in place after a write');
+    crumbClear(t5);
+
+    // Deleted while a record is up: the same record, written again, recreates it.
+    const t6 = crumbMark('clock@theshell', 'cb');
+    GLib.unlink(crumbPath);
+    const t7 = crumbMark('clock@theshell', 'cb');
+    assert(read().trim() === 'clock@theshell\tcb', `same record after delete: ${JSON.stringify(read())}`);
+    crumbClear(t7);
+    crumbClear(t6);
 
     // Someone deletes the file while the bar runs: the next record recreates it.
     GLib.unlink(crumbPath);

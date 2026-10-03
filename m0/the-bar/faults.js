@@ -128,12 +128,13 @@ function crumbStream() {
     // A previous process's record may be longer than any we write: cover it.
     _crumbHigh = info.get_size();
     _crumbStream = stream;
+    // A new or replaced file does not hold our last record: write it again.
+    _lastWritten = null;
     return stream;
 }
 
-function writeCrumbInPlace(text) {
+function writeCrumbInPlace(stream, text) {
     const record = new TextEncoder().encode(text + '\n');
-    const stream = crumbStream();
     const buf = new Uint8Array(Math.max(record.length, _crumbHigh)).fill(0x20);
     buf.set(record);
     stream.seek(0, GLib.SeekType.SET, null);
@@ -143,11 +144,13 @@ function writeCrumbInPlace(text) {
 }
 
 function writeCrumb(text) {
-    if (text === _lastWritten) return; // no-op: state unchanged
-    _lastWritten = text;
     if (_crumbInPlace) {
         try {
-            writeCrumbInPlace(text);
+            // Checks the path first, so a deleted file gets even an unchanged record.
+            const stream = crumbStream();
+            if (text === _lastWritten) return; // no-op: state unchanged
+            writeCrumbInPlace(stream, text);
+            _lastWritten = text;
             return;
         } catch (e) {
             _crumbInPlace = false;
@@ -155,6 +158,8 @@ function writeCrumb(text) {
             _crumbStream = null;
         }
     }
+    if (text === _lastWritten) return; // no-op: state unchanged
+    _lastWritten = text;
     try {
         // Always write at least one byte (a trailing newline): g_file_replace_contents
         // asserts on a NULL/zero-length buffer, and an empty clear must still land as
