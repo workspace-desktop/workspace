@@ -1848,16 +1848,10 @@ function busSignal(ctx, life, conn, sender, iface, member, path, arg0, cb) {
     });
 }
 
-// Re-run `kick` whenever `name` gets a new owner or loses its owner (a daemon restart).
-function onOwnerChange(ctx, life, conn, name, kick) {
-    busSignal(ctx, life, conn, 'org.freedesktop.DBus', 'org.freedesktop.DBus', 'NameOwnerChanged',
-        '/org/freedesktop/DBus', name, () => kick());
-}
-
-// NetworkManager -> show(kind, signal). kind is 'hidden' (NM unreachable),
+// NetworkManager -> show(kind, signal). kind is 'hidden' (NM not running),
 // 'offline', 'wired' or 'wifi'; signal is the active access point's strength in
 // percent, or null. Returns a function that re-reads everything.
-function watchNetwork(ctx, life, show) {
+export function watchNetwork(ctx, life, show) {
     const { Gio, GLib } = ctx;
     const sys = Gio.DBus.system;
     let gen = 0;
@@ -1890,8 +1884,13 @@ function watchNetwork(ctx, life, show) {
     const u32 = (v) => (v && v.is_of_type(new GLib.VariantType('u')) ? v.get_uint32() : -1);
     const paths = (v) => (v && v.is_of_type(new GLib.VariantType('ao')) ? v.get_objv() : []);
 
-    const refresh = () => {
+    const refresh = (attempt = 0) => {
         const g = ++gen;
+        // A read that failed or timed out says nothing about the network: keep
+        // the icon as it is and read again. Only NM leaving the bus hides it.
+        const failed = () => retryLater(ctx, life, attempt, () => {
+            if (g === gen) refresh(attempt + 1);
+        });
         const finish = (conns) => {
             const kind = netKind(conns);
             if (kind !== 'wifi') {
@@ -1923,7 +1922,7 @@ function watchNetwork(ctx, life, show) {
         getProp(NM_PATH, NM_NAME, 'ActiveConnections', (v) => {
             if (g !== gen) return;
             if (!v) {
-                set('hidden', null); // NM gone or restarting: a stale "connected" would lie
+                failed();
                 return;
             }
             const acs = paths(v).slice(0, 64);
@@ -1933,17 +1932,25 @@ function watchNetwork(ctx, life, show) {
             }
             const conns = [];
             let left = acs.length;
+            let complete = true;
             for (const p of acs) {
                 getAll(p, NM_ACTIVE, (props) => {
                     if (g !== gen) return;
+                    // One unread connection could be the one that is up, so
+                    // the whole read counts as failed. A connection that went
+                    // away in between is gone from the list on the next read.
                     if (props) {
                         conns.push({
                             type: str(props.lookup_value('Type', null)),
                             state: u32(props.lookup_value('State', null)),
                             devices: paths(props.lookup_value('Devices', null)),
                         });
+                    } else {
+                        complete = false;
                     }
-                    if (--left === 0) finish(conns);
+                    if (--left > 0) return;
+                    if (complete) finish(conns);
+                    else failed();
                 });
             }
         });
@@ -1968,9 +1975,19 @@ function watchNetwork(ctx, life, show) {
         const s = params.get_child_value(1).lookup_value('Strength', new GLib.VariantType('y'));
         if (s) show('wifi', s.get_byte());
     });
-    onOwnerChange(ctx, life, sys, NM_NAME, kick);
+    busSignal(ctx, life, sys, 'org.freedesktop.DBus', 'org.freedesktop.DBus', 'NameOwnerChanged',
+        '/org/freedesktop/DBus', NM_NAME, (_p, params) => {
+            if (params.get_child_value(2).get_string()[0]) {
+                kick(); // NetworkManager (re)started
+                return;
+            }
+            // NetworkManager stopped: a stale "connected" would lie, and an
+            // answer or a retry still on its way is out of date.
+            gen++;
+            set('hidden', null);
+        });
     refresh();
-    return refresh;
+    return () => refresh();
 }
 
 // BlueZ -> show(n), the number of connected devices. Only connected devices are
