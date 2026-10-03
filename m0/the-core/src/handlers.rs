@@ -1254,6 +1254,9 @@ impl WlrLayerShellHandler for TheCore {
         // grab that dismisses a popover on a click outside it. Without one the
         // quick-settings panel stayed open when you clicked away (user report).
         self.popups.commit(popup.wl_surface());
+        // XdgShellHandler::new_popup could not find a parent for the scale either:
+        // send the popover its layer surface's screen scale now.
+        self.seed_surface_scale(popup.wl_surface());
     }
 
     fn new_layer_surface(
