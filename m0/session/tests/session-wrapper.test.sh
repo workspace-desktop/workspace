@@ -39,6 +39,9 @@ FAKE
 cat > "$T/bin/dbus-update-activation-environment" <<'FAKE'
 #!/usr/bin/env bash
 echo "dbus $* DISPLAY=${DISPLAY:-unset}" >> "$CALLS"
+# DBUS_FAIL=1: the session bus never answers.
+[ "${DBUS_FAIL:-0}" = 1 ] && exit 1
+exit 0
 FAKE
 printf '#!/bin/sh\nexit 0\n' > "$T/bin/xwayland-satellite"
 printf '#!/bin/sh\nexit 1\n' > "$T/bin/localectl"
@@ -49,8 +52,8 @@ run_wrapper() { # $1 = whether the socket comes up, $2 = 1 if the target start f
     rm -f "$T/calls"
     local rc=0
     env -i PATH="$T/bin" HOME="$T/home" CALLS="$T/calls" X11_UP="$1" TARGET_FAIL="${2:-0}" \
-        ${X11_ACTIVE:+X11_ACTIVE="$X11_ACTIVE"} CRASHES="${CRASHES:-0}" \
-        XDG_RUNTIME_DIR="$T/run" DISPLAY=:0 bash "$WRAPPER" >/dev/null 2>&1 || rc=$?
+        ${X11_ACTIVE:+X11_ACTIVE="$X11_ACTIVE"} CRASHES="${CRASHES:-0}" DBUS_FAIL="${DBUS_FAIL:-0}" \
+        XDG_RUNTIME_DIR="$T/run" DISPLAY=:0 bash "$WRAPPER" >/dev/null 2>"$T/err" || rc=$?
     if [ "${2:-0}" = 1 ]; then
         [ "$rc" = 1 ] || fail "a failed target start exited $rc, want 1"
     else
@@ -135,6 +138,33 @@ grep -q 'DISPLAY=:12' "$T/calls" && fail "DISPLAY=:12 reached D-Bus without the 
 res=$(first 'start workspace-x11.socket'); tgt=$(first 'start workspace-session.target')
 sed -n "${res},${tgt}p" "$T/calls" | grep -q '^dbus DISPLAY= ' \
     || fail "D-Bus DISPLAY not cleared after a failed reservation"
+
+# A session bus that never answers does not block the login. With :12 reserved a
+# stale DISPLAY=:12 in D-Bus points at our own socket, so nothing is logged.
+DBUS_FAIL=1 run_wrapper 1
+grep -q 'start workspace-session.target' "$T/calls" || fail "a dead session bus blocked the login"
+grep -q 'display :12 is not ours' "$T/err" && fail "warned about :12 while it was reserved"
+# Without :12 the clear is retried and the failure logged, and the login goes on.
+DBUS_FAIL=1 run_wrapper 0
+grep -q 'start workspace-session.target' "$T/calls" || fail "a dead session bus blocked the login"
+res=$(first 'start workspace-x11.socket'); tgt=$(first 'start workspace-session.target')
+sed -n "${res},${tgt}p" "$T/calls" | grep -q '^dbus DISPLAY= ' \
+    || fail "D-Bus DISPLAY clear not retried after a failed reservation"
+grep -q 'display :12 is not ours and DISPLAY could not be cleared' "$T/err" \
+    || fail "a stale D-Bus DISPLAY without :12 was not logged"
+# A working bus logs nothing about it.
+run_wrapper 0
+grep -q 'reach another user' "$T/err" && fail "warned about D-Bus DISPLAY on a working bus"
+
+# At logout DISPLAY leaves D-Bus activation before :12 is released.
+run_wrapper 1
+tgt=$(first 'start workspace-session.target'); stop=$(last 'stop workspace-session.target')
+clear=$(grep -n '^dbus DISPLAY= ' "$T/calls" | cut -d: -f1 | awk -v t="$tgt" '$1 > t' | head -1)
+[ -n "$clear" ] && [ "$clear" -lt "$stop" ] || fail "DISPLAY not cleared from D-Bus before :12 was released"
+grep -q 'reach another user' "$T/err" && fail "warned at a normal logout"
+# A bus that stays silent through logout is retried after the release and logged.
+DBUS_FAIL=1 run_wrapper 1
+grep -q 'before releasing display :12' "$T/err" || fail "a failed D-Bus clear at logout was not logged"
 
 # A failed target start releases :12 and unpublishes DISPLAY everywhere.
 run_wrapper 1 1

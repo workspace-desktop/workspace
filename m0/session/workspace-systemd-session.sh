@@ -87,12 +87,20 @@ unset _sz _log _log_max _f
 # environment. Used here, when reserving :12 fails, and when the session ends.
 # D-Bus activation has no unset; an empty DISPLAY makes X11 clients fail to open
 # a display, the same as no DISPLAY.
+#
+# $1 is the D-Bus timeout in seconds (default 5). Returns 1 when the D-Bus clear
+# failed, and _display_cleared records whether D-Bus activation is known to hold
+# no DISPLAY=:12. Part 2 and cleanup_units act on a failed clear.
+_display_cleared=0
 unpublish_display() {
     unset DISPLAY
     systemctl --user unset-environment DISPLAY 2>/dev/null || true
-    if command -v dbus-update-activation-environment >/dev/null 2>&1; then
-        timeout 5 dbus-update-activation-environment DISPLAY= 2>/dev/null || true
+    if command -v dbus-update-activation-environment >/dev/null 2>&1 \
+        && ! timeout "${1:-5}" dbus-update-activation-environment DISPLAY= 2>/dev/null; then
+        _display_cleared=0
+        return 1
     fi
+    _display_cleared=1
 }
 unpublish_display
 systemctl --user unset-environment THESHELL_XWS_BIN 2>/dev/null || true
@@ -134,7 +142,9 @@ if command -v dbus-update-activation-environment >/dev/null 2>&1; then
     # not ours until part 2 reserves it. --systemd sets the empty value in the user
     # manager as well, so it is unset there again right after.
     # shellcheck disable=SC2086  # word-splitting $vars into args is intentional
-    if ! timeout 20 dbus-update-activation-environment --systemd $vars DISPLAY= 2>/dev/null; then
+    if timeout 20 dbus-update-activation-environment --systemd $vars DISPLAY= 2>/dev/null; then
+        _display_cleared=1
+    else
         echo "workspace-session: could not update the D-Bus activation environment;" \
              "D-Bus-activated services may not find this session's display" >&2
     fi
@@ -152,16 +162,26 @@ fi
 # about to bind it again and unlinking it would only risk stranding the new one
 # (systemd unlinks a stale AF_UNIX node itself before binding).
 cleanup_units() {
+    # DISPLAY leaves D-Bus activation while :12 is still ours. Once the socket
+    # closes, any local user can bind :12, and a DISPLAY=:12 left in D-Bus would
+    # send the X11 apps D-Bus starts later to that user's server.
+    unpublish_display
     systemctl --user stop workspace-session.target 2>/dev/null || true
     # Explicitly, not only via PartOf: a FAILED target start never propagates
     # stop to units that already started.
     systemctl --user stop workspace-wayland.socket workspace-compositor.service 2>/dev/null || true
     # The X11 display too: the wrapper starts this socket itself, before the target,
     # so a failed target start leaves it bound with DISPLAY=:12 published. Its
-    # ExecStopPost unpublishes DISPLAY; doing it here as well covers a socket that
-    # stopped without running it. Part 2 starts the socket again on the way in.
+    # ExecStopPost unpublishes DISPLAY; the clear above already covers a socket
+    # that stops without running it. Part 2 starts the socket again on the way in.
     systemctl --user stop workspace-x11.socket 2>/dev/null || true
-    unpublish_display
+    # The socket is PartOf the target, so a failed clear cannot hold it open. Try
+    # once more and say so if D-Bus still did not answer.
+    if [ "$_display_cleared" = 0 ] && ! unpublish_display; then
+        echo "workspace: could not clear DISPLAY=:12 from the D-Bus activation" \
+             "environment before releasing display :12; X11 apps that D-Bus starts" \
+             "later may reach another user's display :12" >&2
+    fi
     [ -n "${1:-}" ] && return 0
     # RemoveOnStop=no keeps the FILESYSTEM node after the unit stops (by design,
     # for compositor restarts). On the way OUT of the session, remove it — but only
@@ -251,10 +271,20 @@ unset _p
 # X11-only apps fail to open a display rather than connect to a stranger's server.
 # An X11 client that connects before satellite is ready waits in the socket's
 # backlog instead of failing.
+#
+# The reservation goes ahead even when part 1 could not clear DISPLAY from D-Bus
+# activation: a previous session's DISPLAY=:12 left there is harmless while :12 is
+# ours. Without :12 it is not, so that case retries the clear and logs a failure.
+# The session still starts; refusing it would lock the user out over a D-Bus fault.
+_x11_reserved=0
 if [ -n "${THESHELL_XWS_BIN:-}" ]; then
     systemctl --user reset-failed workspace-x11.socket 2>/dev/null || true
+    # The socket's ExecStartPost publishes DISPLAY=:12, so after a failed start
+    # the D-Bus value is unknown again.
+    _display_cleared=0
     if systemctl --user start workspace-x11.socket 2>/dev/null \
         && systemctl --user is-active --quiet workspace-x11.socket 2>/dev/null; then
+        _x11_reserved=1
         export DISPLAY=:12
         systemctl --user import-environment DISPLAY 2>/dev/null || true
         # 20 s like the bulk update above, which left an empty DISPLAY there: a
@@ -266,10 +296,15 @@ if [ -n "${THESHELL_XWS_BIN:-}" ]; then
             fi
         fi
     else
-        unpublish_display
         echo "workspace: could not reserve X11 display :12; X11-only apps will not start (see workspace-x11.socket)" >&2
     fi
 fi
+if [ "$_x11_reserved" = 0 ] && [ "$_display_cleared" = 0 ] && ! unpublish_display 20; then
+    echo "workspace: display :12 is not ours and DISPLAY could not be cleared from the" \
+         "D-Bus activation environment; X11 apps that D-Bus starts may reach another" \
+         "user's display :12. Log out and back in to retry." >&2
+fi
+unset _x11_reserved
 
 systemctl --user start workspace-session.target || {
     echo "workspace: failed to start the session target" >&2
