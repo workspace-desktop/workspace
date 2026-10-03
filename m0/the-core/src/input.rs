@@ -270,20 +270,20 @@ impl TheCore {
     }
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         // A button or key press that reached no client, because the shell kept it or
-        // nothing had focus, revokes every popup grab serial (see
-        // [`crate::inputserial`]). The handler has many early returns, so the check
-        // wraps it.
+        // nothing had focus, revokes every popup grab serial, and a release never moves
+        // ownership (see [`crate::inputserial`]). The handler has many early returns,
+        // so the check wraps it.
         let press = match &event {
             InputEvent::Keyboard { event, .. } => Some(event.state() == KeyState::Pressed),
             InputEvent::PointerButton { event, .. } => Some(event.state() == ButtonState::Pressed),
             _ => None,
         };
-        if press.is_some() {
-            self.recent_inputs.begin_event();
+        if let Some(pressed) = press {
+            self.recent_inputs.begin_event(pressed);
         }
         self.dispatch_input_event(event);
-        if let Some(pressed) = press {
-            self.recent_inputs.end_event(pressed);
+        if press.is_some() {
+            self.recent_inputs.end_event();
         }
     }
     fn dispatch_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
