@@ -156,8 +156,8 @@ async fn accept_tcp(listener: TcpListener, handler: Handler, connections: Arc<Se
 }
 
 /// Answer queries on one TCP connection, one at a time, until the client
-/// closes it, goes quiet for TCP_TIMEOUT, or breaks the length framing. One at
-/// a time is what hickory's own listener does: a single
+/// closes it, goes quiet for TCP_TIMEOUT, or sends a frame that is not a DNS
+/// query. One at a time is what hickory's own listener does: a single
 /// connection cannot fan out into many upstream lookups.
 async fn serve_tcp_connection(stream: tokio::net::TcpStream, peer: SocketAddr, handler: Handler) {
     let (messages, responses) = hickory_server::net::tcp::TcpStream::from_stream_with_buffer_size(
@@ -169,16 +169,16 @@ async fn serve_tcp_connection(stream: tokio::net::TcpStream, peer: SocketAddr, h
 
     while let Some(Ok(message)) = messages.next().await {
         let (bytes, src) = message.into_parts();
-        // Bad frames get what hickory's own listener gives them, and the
-        // connection stays open for the client's next query. Under 12 bytes
-        // there is no header and no ID to answer to, so the frame is skipped.
-        // A response is skipped too: answering one is how reflection loops
-        // start.
+        // A frame under 12 bytes has no header and no ID to answer to, and a
+        // response must not be answered. Both close the connection. hickory's
+        // listener skips them instead, but a frame that gets no reply also
+        // puts no write back on the client, so a client could keep a
+        // connection slot busy forever with a stream of them.
         let Ok(header) = Header::read(&mut BinDecoder::new(&bytes)) else {
-            continue;
+            return;
         };
         if header.message_type != MessageType::Query {
-            continue;
+            return;
         }
         let mut response = ResponseHandle::new(src, responses.clone(), Protocol::Tcp);
         match Request::from_bytes(bytes, src, Protocol::Tcp) {
