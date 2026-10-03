@@ -381,3 +381,70 @@ async fn tcp_query(stream: &mut tokio::net::TcpStream, id: u16) {
     let answer = hickory_proto::op::Message::from_vec(&answer).unwrap();
     assert_eq!(answer.metadata.id, id);
 }
+
+/// A bad frame on a TCP connection gets what hickory's own listener gives it,
+/// and the next query on the same connection is still answered: a frame too
+/// short for a header and a response message are skipped, and a header with a
+/// broken body gets FORMERR.
+#[tokio::test]
+async fn bad_tcp_frames_leave_the_connection_open() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (upstream_addr, upstream_server) = upstream().await;
+    tokio::spawn(async move {
+        let mut s = upstream_server;
+        let _ = s.block_until_done().await;
+    });
+
+    let listen = free_port().await;
+    let path = config_file(upstream_addr, listen, "failover");
+    let config = the_resolver::config::Config::parse(&std::fs::read_to_string(&path).unwrap())
+        .unwrap();
+    let handler = the_resolver::handler::Reloadable::new(
+        the_resolver::handler::build_catalog(&config).unwrap(),
+    );
+    let mut server = the_resolver::server::serve(&config, handler).await.unwrap();
+    tokio::spawn(async move {
+        let _ = server.block_until_done().await;
+    });
+
+    let mut stream = tokio::net::TcpStream::connect(listen).await.unwrap();
+    let frame = |body: &[u8]| {
+        let mut frame = (body.len() as u16).to_be_bytes().to_vec();
+        frame.extend_from_slice(body);
+        frame
+    };
+
+    // Too short for a header: skipped.
+    stream.write_all(&frame(&[0, 1, 2, 3, 4])).await.unwrap();
+    // A response: skipped.
+    let response = hickory_proto::op::Message::new(
+        9,
+        hickory_proto::op::MessageType::Response,
+        hickory_proto::op::OpCode::Query,
+    );
+    stream.write_all(&frame(&response.to_vec().unwrap())).await.unwrap();
+    // A query header that promises one question and carries none: FORMERR.
+    let broken = [0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    stream.write_all(&frame(&broken)).await.unwrap();
+
+    let mut len = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut len))
+        .await
+        .expect("the broken query was not answered")
+        .unwrap();
+    let mut answer = vec![0u8; u16::from_be_bytes(len) as usize];
+    stream.read_exact(&mut answer).await.unwrap();
+    let answer = hickory_proto::op::Message::from_vec(&answer).unwrap();
+    assert_eq!(answer.metadata.id, 0x1234);
+    assert_eq!(
+        answer.metadata.response_code,
+        hickory_proto::op::ResponseCode::FormErr
+    );
+
+    // The connection is still open and serves the next query.
+    tokio::time::timeout(Duration::from_secs(5), tcp_query(&mut stream, 7))
+        .await
+        .expect("the query after the bad frames was not answered");
+    let _ = std::fs::remove_file(&path);
+}

@@ -15,8 +15,12 @@ use hickory_resolver::config::ResolverConfig;
 use hickory_server::net::runtime::iocompat::AsyncIoTokioAsStd;
 use hickory_server::net::runtime::{TokioRuntimeProvider, TokioTime};
 use hickory_server::net::xfer::Protocol;
-use hickory_server::proto::op::MessageType;
-use hickory_server::server::{Request, RequestHandler, ResponseHandle, TimeoutStream};
+use hickory_server::proto::op::{Header, MessageType, ResponseCode};
+use hickory_server::proto::serialize::binary::{BinDecodable, BinDecoder};
+use hickory_server::server::{
+    Request, RequestHandler, ResponseHandle, ResponseHandler, TimeoutStream,
+};
+use hickory_server::zone_handler::{MessageResponseBuilder, Queries};
 use hickory_server::Server;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::Semaphore;
@@ -152,8 +156,8 @@ async fn accept_tcp(listener: TcpListener, handler: Handler, connections: Arc<Se
 }
 
 /// Answer queries on one TCP connection, one at a time, until the client
-/// closes it, goes quiet for TCP_TIMEOUT, or sends something that is not a DNS
-/// query. One at a time is what hickory's own listener does: a single
+/// closes it, goes quiet for TCP_TIMEOUT, or breaks the length framing. One at
+/// a time is what hickory's own listener does: a single
 /// connection cannot fan out into many upstream lookups.
 async fn serve_tcp_connection(stream: tokio::net::TcpStream, peer: SocketAddr, handler: Handler) {
     let (messages, responses) = hickory_server::net::tcp::TcpStream::from_stream_with_buffer_size(
@@ -165,18 +169,35 @@ async fn serve_tcp_connection(stream: tokio::net::TcpStream, peer: SocketAddr, h
 
     while let Some(Ok(message)) = messages.next().await {
         let (bytes, src) = message.into_parts();
-        // A frame that does not parse closes the connection. Over TCP the
-        // client learns that at once, and nothing it sent is worth answering.
-        let Ok(request) = Request::from_bytes(bytes, src, Protocol::Tcp) else {
-            return;
+        // Bad frames get what hickory's own listener gives them, and the
+        // connection stays open for the client's next query. Under 12 bytes
+        // there is no header and no ID to answer to, so the frame is skipped.
+        // A response is skipped too: answering one is how reflection loops
+        // start.
+        let Ok(header) = Header::read(&mut BinDecoder::new(&bytes)) else {
+            continue;
         };
-        if request.metadata.message_type != MessageType::Query {
-            return;
+        if header.message_type != MessageType::Query {
+            continue;
         }
-        let response = ResponseHandle::new(src, responses.clone(), Protocol::Tcp);
-        handler
-            .handle_request::<_, TokioTime>(&request, response)
-            .await;
+        let mut response = ResponseHandle::new(src, responses.clone(), Protocol::Tcp);
+        match Request::from_bytes(bytes, src, Protocol::Tcp) {
+            Ok(request) => {
+                handler
+                    .handle_request::<_, TokioTime>(&request, response)
+                    .await;
+            }
+            // A header with a broken body gets FORMERR.
+            Err(_) => {
+                let Ok(no_queries) = Queries::read(&mut BinDecoder::new(&[]), 0) else {
+                    continue;
+                };
+                let reply = MessageResponseBuilder::new(&no_queries, None)
+                    .error_msg(&header.metadata, ResponseCode::FormErr);
+                // Fails only once the connection is closing.
+                let _ = response.send_response(reply).await;
+            }
+        }
     }
 }
 
