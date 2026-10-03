@@ -340,11 +340,11 @@ pub fn inotify_blind(f_type: u32) -> bool {
     matches!(f_type, NFS | SMB | CIFS | SMB2 | FUSE | CEPH | AFS | KAFS | V9FS | CODA | GFS2 | OCFS2 | LUSTRE)
 }
 
-/// Whether `dir` sits on a filesystem inotify cannot see every change on
+/// Whether `path` sits on a filesystem inotify cannot see every change on
 /// (see [`inotify_blind`]). False when `statfs` fails: the watch setup then
-/// fails on its own.
-fn on_blind_fs(dir: &Path) -> bool {
-    let Ok(c) = CString::new(dir.as_os_str().as_bytes()) else {
+/// fails on its own, and the poll checks again on its next tick.
+fn on_blind_fs(path: &Path) -> bool {
+    let Ok(c) = CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
     let mut st = std::mem::MaybeUninit::<libc::statfs>::zeroed();
@@ -497,9 +497,11 @@ fn try_watch(handle: &LoopHandle<'static, CalloopData>) -> bool {
         let o = watch.drain();
         if o.lost {
             tracing::info!("config watch lost (directory moved, symlink, or queue overflow); polling");
-            bump();
-            data.state.config_file_changed(true);
+            // The poll counts a new generation after taking its stamp; read
+            // after that, so a save that lands in between is not missed and a
+            // failed read here still gets its retry.
             arm_poll(&loop_handle);
+            data.state.config_file_changed(true);
             return Ok(PostAction::Remove);
         }
         if o.changed {
@@ -652,14 +654,23 @@ fn arm_thread_poll(handle: &LoopHandle<'static, CalloopData>, path: PathBuf) -> 
     }
 }
 
+/// Start [`arm_thread_poll`] when the config, or the directory it would be
+/// created in, is on a filesystem inotify cannot see. `statfs` on the file
+/// follows a symlinked config to where it points.
+fn try_thread_poll(handle: &LoopHandle<'static, CalloopData>) -> bool {
+    let Some(path) = crate::shellcfg::config_path() else {
+        return false;
+    };
+    let blind = on_blind_fs(&path) || path.parent().is_some_and(on_blind_fs);
+    blind && arm_thread_poll(handle, path)
+}
+
 /// The fallback: every [`POLL`], try to set the watch up again, and otherwise
 /// stat the config and reload only when the stat changed. No read, no parse
 /// while the file stays as it was.
 fn arm_poll(handle: &LoopHandle<'static, CalloopData>) {
-    if let Some(path) = crate::shellcfg::config_path() {
-        if path.parent().is_some_and(on_blind_fs) && arm_thread_poll(handle, path) {
-            return;
-        }
+    if try_thread_poll(handle) {
+        return;
     }
     let loop_handle = handle.clone();
     let mut last = stamp(crate::shellcfg::config_path().as_deref());
@@ -668,6 +679,11 @@ fn arm_poll(handle: &LoopHandle<'static, CalloopData>) {
     // replaced in between, and the poll compares only against the stamp.
     bump();
     if let Err(e) = handle.insert_source(Timer::from_duration(POLL), move |_, _, data| {
+        // The config may have moved onto a network filesystem since, or the
+        // check failed the last time.
+        if try_thread_poll(&loop_handle) {
+            return TimeoutAction::Drop;
+        }
         if try_watch(&loop_handle) {
             data.state.config_file_changed(true);
             return TimeoutAction::Drop;
