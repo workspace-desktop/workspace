@@ -390,8 +390,12 @@ app.connect('activate', () => {
     win.connect('notify::default-width', measureAdaptive);
     // Monitor enter can land just after map on Wayland: measure once more
     // when the first frame is out. One-shot, not a poll.
+    // Teardown removes the timer, so it never measures a closed window.
+    let mapTimer = 0;
     win.connect('map', () => {
-        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+        if (mapTimer) GLib.source_remove(mapTimer);
+        mapTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+            mapTimer = 0;
             measureAdaptive();
             return GLib.SOURCE_REMOVE;
         });
@@ -399,6 +403,8 @@ app.connect('activate', () => {
     const monitors = Gdk.Display.get_default()?.get_monitors?.();
     const monitorsSig = monitors ? monitors.connect('items-changed', measureAdaptive) : 0;
     ctx.onTeardown(() => {
+        if (mapTimer) GLib.source_remove(mapTimer);
+        mapTimer = 0;
         watchMonitor(null);
         if (monitors && monitorsSig) monitors.disconnect(monitorsSig);
     });
