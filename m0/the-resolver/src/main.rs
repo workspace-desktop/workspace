@@ -148,8 +148,7 @@ fn runtime() -> Result<tokio::runtime::Runtime, ExitCode> {
 /// out the path: the probe's file is a temporary copy the user never sees.
 fn load_strict() -> Result<Config, String> {
     let path = config_path();
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read the config: {e}"))?;
     Config::parse(&text)
 }
 

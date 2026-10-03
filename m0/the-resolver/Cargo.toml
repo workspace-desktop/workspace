@@ -45,8 +45,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 async-trait = "0.1.92"
 # StreamExt, to read TCP queries off hickory's framed stream in our own accept
-# loop. Already in the tree through hickory.
-futures-util = { version = "0.3", default-features = false }
+# loop. Already in the tree through hickory. StreamExt::next needs `alloc`.
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 # geteuid for the control helper's "root runs the installed copy only" check.
 libc = "0.2"
 
