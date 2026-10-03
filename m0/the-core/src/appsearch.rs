@@ -359,11 +359,6 @@ pub enum ExecError {
     UnterminatedQuote,
     /// A `\` at the very end of the line, with nothing to escape.
     TrailingBackslash,
-    /// A `%` at the very end of the line, with no field code letter.
-    TrailingPercent,
-    /// A field code the spec does not define. The spec says such a command
-    /// line "is invalid and must not be processed".
-    UnknownFieldCode(char),
     /// The program name contains `=`, which the spec forbids. A shell would
     /// read `FOO=bar app` as an environment assignment; we run no shell.
     EqualsInProgram,
@@ -375,8 +370,6 @@ impl std::fmt::Display for ExecError {
             Self::Empty => write!(f, "Exec names no program"),
             Self::UnterminatedQuote => write!(f, "Exec has an unterminated quote"),
             Self::TrailingBackslash => write!(f, "Exec ends in a lone backslash"),
-            Self::TrailingPercent => write!(f, "Exec ends in a lone %"),
-            Self::UnknownFieldCode(c) => write!(f, "Exec uses the unknown field code %{c}"),
             Self::EqualsInProgram => write!(f, "Exec program name contains '='"),
         }
     }
@@ -525,33 +518,44 @@ fn split_exec(exec: &str) -> Result<Vec<ExecWord>, ExecError> {
 /// longer argument, `%f`/`%F` take the first file, `%u`/`%U` the first URL,
 /// `%c` the name, `%k` the location, and `%i` nothing.
 ///
-/// In a quoted argument only `%%` expands. The spec leaves the rest undefined
-/// there, and `sh -c "open %f"` is exactly where a file name such as
-/// `$(rm -rf ~)` would run, so quoted value codes expand to nothing.
-fn expand_word(
-    word: &ExecWord,
-    v: &FieldValues<'_>,
-    out: &mut Vec<String>,
-) -> Result<(), ExecError> {
+/// A quoted argument that is one field code and nothing else, such as `"%f"`,
+/// expands as the bare code would. Inside a longer quoted argument only `%%`
+/// expands. The spec leaves the rest undefined there, and `sh -c "open %f"` is
+/// exactly where a file name such as `$(rm -rf ~)` would run, so those codes
+/// expand to nothing.
+///
+/// Like GIO, a `%` followed by a letter the spec does not define is dropped
+/// together with that letter, so `a%20b` becomes `a0b`. A `%` that ends an
+/// argument stays as written.
+fn expand_word(word: &ExecWord, v: &FieldValues<'_>, out: &mut Vec<String>) {
     let urls = if v.urls.is_empty() { v.files } else { v.urls };
     let first_file = v.files.first().map(String::as_str);
     let first_url = urls.first().map(String::as_str);
-    if let [('%', CharKind::Plain), (code, CharKind::Plain)] = word.chars.as_slice() {
+    // `"%f"` reads as `%f`. A backslash-escaped `%` is never a code.
+    let lone_code;
+    let chars = match word.chars.as_slice() {
+        [('%', k), (code, c)] if *k != CharKind::Escaped && *c != CharKind::Escaped => {
+            lone_code = [('%', CharKind::Plain), (*code, CharKind::Plain)];
+            &lone_code[..]
+        }
+        other => other,
+    };
+    if let [('%', CharKind::Plain), (code, CharKind::Plain)] = chars {
         match code {
             'F' => {
                 out.extend(v.files.iter().cloned());
-                return Ok(());
+                return;
             }
             'U' => {
                 out.extend(urls.iter().cloned());
-                return Ok(());
+                return;
             }
             'i' => {
                 if let Some(icon) = v.icon.filter(|i| !i.is_empty()) {
                     out.push("--icon".to_string());
                     out.push(icon.to_string());
                 }
-                return Ok(());
+                return;
             }
             _ => {}
         }
@@ -560,8 +564,8 @@ fn expand_word(
     // Whether the argument has text of its own, beyond field codes. A lone
     // code that expands to nothing then drops the argument, quoted or not;
     // only an explicit `""` stays as an empty argument.
-    let mut literal = word.quoted && word.chars.is_empty();
-    let mut it = word.chars.iter().copied();
+    let mut literal = word.quoted && chars.is_empty();
+    let mut it = chars.iter().copied();
     while let Some((c, kind)) = it.next() {
         if c != '%' || kind == CharKind::Escaped {
             arg.push(c);
@@ -569,7 +573,9 @@ fn expand_word(
             continue;
         }
         let Some((code, _)) = it.next() else {
-            return Err(ExecError::TrailingPercent);
+            arg.push('%');
+            literal = true;
+            break;
         };
         let value = match code {
             '%' => {
@@ -583,9 +589,9 @@ fn expand_word(
             // `%i` belongs alone; inside a longer argument there is no
             // sensible place for two arguments.
             'i' => None,
-            // Deprecated codes: the spec says to drop them.
-            'd' | 'D' | 'n' | 'N' | 'v' | 'm' => None,
-            other => return Err(ExecError::UnknownFieldCode(other)),
+            // Deprecated codes, which the spec says to drop, and codes it
+            // does not define, which GIO drops too.
+            _ => None,
         };
         if kind == CharKind::Quoted && code != '%' {
             continue;
@@ -597,7 +603,6 @@ fn expand_word(
     if literal || !arg.is_empty() {
         out.push(arg);
     }
-    Ok(())
 }
 
 /// Turn a desktop entry's raw `Exec` value into the argv to run, per the
@@ -609,7 +614,7 @@ pub fn exec_argv(exec: &str, values: &FieldValues<'_>) -> Result<Vec<String>, Ex
     let words = split_exec(&unescape_string_value(exec))?;
     let mut argv = Vec::with_capacity(words.len());
     for w in &words {
-        expand_word(w, values, &mut argv)?;
+        expand_word(w, values, &mut argv);
     }
     match argv.first() {
         None => Err(ExecError::Empty),
@@ -946,15 +951,66 @@ mod tests {
     #[test]
     fn exec_percent_in_quotes() {
         assert_eq!(bare(r#"app "100%%""#).unwrap(), v(&["app", "100%"]));
-        // Value codes in quotes are undefined by the spec and expand to nothing.
+        // Value codes inside a longer quoted argument expand to nothing.
         assert_eq!(
             bare(r#"sh -c "echo %c %k %f""#).unwrap(),
             v(&["sh", "-c", "echo   "])
         );
-        // A quoted lone code drops the whole argument, as it does unquoted.
-        assert_eq!(bare(r#"app "%c" z"#).unwrap(), v(&["app", "z"]));
+        // A quoted argument that is one code expands as the bare code does.
+        assert_eq!(bare(r#"app "%c" z"#).unwrap(), v(&["app", "My App", "z"]));
+        assert_eq!(
+            bare("app '%k'").unwrap(),
+            v(&["app", "/usr/share/applications/my.desktop"])
+        );
+        // With nothing to expand to, it drops the argument, as unquoted.
+        assert_eq!(bare(r#"app "%f" z"#).unwrap(), v(&["app", "z"]));
         // An escaped percent is literal and starts no field code.
         assert_eq!(bare(r"app \%c").unwrap(), v(&["app", "%c"]));
+    }
+
+    #[test]
+    fn exec_quoted_lone_file_code_gets_the_file() {
+        let files = v(&["/tmp/a b.txt", "/tmp/$(id).txt"]);
+        let fv = FieldValues {
+            files: &files,
+            name: "N",
+            ..FieldValues::default()
+        };
+        assert_eq!(
+            exec_argv(r#"viewer "%f""#, &fv).unwrap(),
+            v(&["viewer", "/tmp/a b.txt"])
+        );
+        assert_eq!(
+            exec_argv("viewer '%F'", &fv).unwrap(),
+            v(&["viewer", "/tmp/a b.txt", "/tmp/$(id).txt"])
+        );
+        assert_eq!(
+            exec_argv(r#"viewer "%u""#, &fv).unwrap(),
+            v(&["viewer", "/tmp/a b.txt"])
+        );
+        // Inside a longer quoted argument the code still expands to nothing.
+        assert_eq!(
+            exec_argv(r#"viewer "--input=%f""#, &fv).unwrap(),
+            v(&["viewer", "--input="])
+        );
+    }
+
+    #[test]
+    fn exec_unknown_codes_drop_like_gio() {
+        assert_eq!(
+            bare(r#"firefox "https://example.com/a%20b""#).unwrap(),
+            v(&["firefox", "https://example.com/a0b"])
+        );
+        assert_eq!(bare("app %x y").unwrap(), v(&["app", "y"]));
+        assert_eq!(bare("app a%xb").unwrap(), v(&["app", "ab"]));
+        assert_eq!(bare(r#"app "%Y""#).unwrap(), v(&["app"]));
+        // A `%` that ends an argument stays as written.
+        assert_eq!(bare("app 100%").unwrap(), v(&["app", "100%"]));
+        assert_eq!(
+            bare(r#"app --title="100%""#).unwrap(),
+            v(&["app", "--title=100%"])
+        );
+        assert_eq!(bare("app % x").unwrap(), v(&["app", "%", "x"]));
     }
 
     #[test]
@@ -1052,9 +1108,6 @@ mod tests {
         assert_eq!(bare(r#"app "open\"#), Err(ExecError::UnterminatedQuote));
         assert_eq!(bare("app 'open"), Err(ExecError::UnterminatedQuote));
         assert_eq!(bare(r"app x\"), Err(ExecError::TrailingBackslash));
-        assert_eq!(bare("app 100%"), Err(ExecError::TrailingPercent));
-        assert_eq!(bare("app %x"), Err(ExecError::UnknownFieldCode('x')));
-        assert_eq!(bare(r#"app "%Y""#), Err(ExecError::UnknownFieldCode('Y')));
         assert_eq!(bare("FOO=bar app"), Err(ExecError::EqualsInProgram));
         // `env` is the spec-clean way to set a variable.
         assert_eq!(

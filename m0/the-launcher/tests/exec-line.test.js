@@ -28,13 +28,12 @@ function eq(actual, expected, what = '') {
     const b = JSON.stringify(expected);
     if (a !== b) throw new Error(`${what} expected ${b}, got ${a}`);
 }
-function throwsKind(fn, kind, code = null) {
+function throwsKind(fn, kind) {
     try {
         fn();
     } catch (e) {
         if (!(e instanceof ExecError)) throw new Error(`expected ExecError ${kind}, got ${e}`);
         if (e.kind !== kind) throw new Error(`expected ${kind}, got ${e.kind}`);
-        if (code !== null && e.code !== code) throw new Error(`expected code ${code}, got ${e.code}`);
         return;
     }
     throw new Error(`expected ExecError ${kind}, got no error`);
@@ -85,7 +84,11 @@ check('reports file and url codes', () => {
     eq(parseExec('gedit', {}).targets, false);
     eq(parseExec('gedit %U', {}).targets, true);
     eq(parseExec('gedit --x=%f', {}).targets, true);
-    eq(parseExec('sh -c "x %f"', {}).targets, true);
+    // A code inside a longer quoted word expands to nothing, so the files
+    // still get appended.
+    eq(parseExec('sh -c "x %f"', {}).targets, false);
+    eq(parseExec('app "--input=%u"', {}).targets, false);
+    eq(parseExec('viewer "%f"', {}).targets, true);
     eq(parseExec('gedit 100%%f', {}).targets, false);
 });
 
@@ -119,8 +122,32 @@ check('parseExec does not unescape twice', () => {
 check('percent in quotes', () => {
     eq(bare('app "100%%"'), ['app', '100%']);
     eq(bare('sh -c "echo %c %k %f"'), ['sh', '-c', 'echo   ']);
-    eq(bare('app "%c" z'), ['app', 'z']);
+    // A quoted word that is one code expands as the bare code does.
+    eq(bare('app "%c" z'), ['app', 'My App', 'z']);
+    eq(bare('app \'%k\''), ['app', '/usr/share/applications/my.desktop']);
+    // With nothing to expand to, it drops the argument, as unquoted.
+    eq(bare('app "%f" z'), ['app', 'z']);
     eq(bare('app \\%c'), ['app', '%c']);
+});
+
+check('quoted lone file code gets the file', () => {
+    const fv = { files: ['/tmp/a b.txt', '/tmp/$(id).txt'], name: 'N' };
+    eq(execArgv('viewer "%f"', fv), ['viewer', '/tmp/a b.txt']);
+    eq(execArgv('viewer \'%F\'', fv), ['viewer', '/tmp/a b.txt', '/tmp/$(id).txt']);
+    eq(execArgv('viewer "%u"', fv), ['viewer', '/tmp/a b.txt']);
+    // Inside a longer quoted word the code still expands to nothing.
+    eq(execArgv('viewer "--input=%f"', fv), ['viewer', '--input=']);
+});
+
+check('unknown codes drop like GIO', () => {
+    eq(bare('firefox "https://example.com/a%20b"'), ['firefox', 'https://example.com/a0b']);
+    eq(bare('app %x y'), ['app', 'y']);
+    eq(bare('app a%xb'), ['app', 'ab']);
+    eq(bare('app "%Y"'), ['app']);
+    // A `%` that ends a word stays as written.
+    eq(bare('app 100%'), ['app', '100%']);
+    eq(bare('app --title="100%"'), ['app', '--title=100%']);
+    eq(bare('app % x'), ['app', '%', 'x']);
 });
 
 check('metacharacters stay text', () => {
@@ -157,9 +184,6 @@ check('malformed fails cleanly', () => {
     throwsKind(() => bare('app "open\\"'), 'unterminated-quote');
     throwsKind(() => bare('app \'open'), 'unterminated-quote');
     throwsKind(() => bare('app x\\'), 'trailing-backslash');
-    throwsKind(() => bare('app 100%'), 'trailing-percent');
-    throwsKind(() => bare('app %x'), 'unknown-field-code', 'x');
-    throwsKind(() => bare('app "%Y"'), 'unknown-field-code', 'Y');
     throwsKind(() => bare('FOO=bar app'), 'equals-in-program');
     eq(bare('env FOO=bar app'), ['env', 'FOO=bar', 'app']);
 });
@@ -211,6 +235,41 @@ check('spawnOnCore passes hostile names as plain arguments', () => {
     if (GLib.file_test(pwned, GLib.FileTest.EXISTS)) throw new Error('a hostile name ran a command');
     GLib.unlink(out);
     GLib.rmdir(dir);
+});
+
+// A quoted `"%f"` gets the file as its own argument; a code inside a longer
+// quoted word expands to nothing, and the file is appended instead.
+check('spawnOnCore: quoted file codes still deliver the file', () => {
+    GLib.unsetenv('THESHELL_APP_SLICE');
+    const dir = GLib.dir_make_tmp('exec-line-XXXXXX');
+    const out = GLib.build_filenamev([dir, 'out']);
+    const file = GLib.build_filenamev([dir, 'a b.txt']);
+    const run = (args) => {
+        const kf = new GLib.KeyFile();
+        const data = [
+            '[Desktop Entry]',
+            'Type=Application',
+            'Name=Quoted',
+            `Exec=/bin/sh -c 'printf "%%s\\n" "$@" > ${out}.tmp && mv ${out}.tmp ${out}' sh ${args}`,
+            '',
+        ].join('\n');
+        kf.load_from_data(data, data.length, GLib.KeyFileFlags.NONE);
+        spawnOnCore(Gio.DesktopAppInfo.new_from_keyfile(kf), [file]);
+        const deadline = GLib.get_monotonic_time() + 5_000_000;
+        while (!GLib.file_test(out, GLib.FileTest.EXISTS) && GLib.get_monotonic_time() < deadline) {
+            GLib.MainContext.default().iteration(false);
+            GLib.usleep(20_000);
+        }
+        const [, bytes] = GLib.file_get_contents(out);
+        GLib.unlink(out);
+        return new TextDecoder().decode(bytes).split('\n').filter((l) => l !== '');
+    };
+    try {
+        eq(run('"%f"'), [file], 'lone quoted code');
+        eq(run('"--input=%f"'), ['--input=', file], 'code inside a quoted word');
+    } finally {
+        GLib.rmdir(dir);
+    }
 });
 
 check('appSliceArgv: setsid without app.slice, systemd path unchanged', () => {

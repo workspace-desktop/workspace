@@ -9,15 +9,12 @@
 // Pure JS with no gi imports, so the tests run under plain gjs.
 
 // Why an Exec line was refused. `kind` is one of: 'empty',
-// 'unterminated-quote', 'trailing-backslash', 'trailing-percent',
-// 'unknown-field-code', 'equals-in-program'. `code` names the unknown field
-// code letter.
+// 'unterminated-quote', 'trailing-backslash', 'equals-in-program'.
 export class ExecError extends Error {
-    constructor(kind, message, code = null) {
+    constructor(kind, message) {
         super(message);
         this.name = 'ExecError';
         this.kind = kind;
-        this.code = code;
     }
 }
 
@@ -107,17 +104,27 @@ function splitExec(exec) {
 }
 
 // Expand the field codes of one word into zero or more arguments, pushed onto
-// `out`. Returns whether the word held a file or URL code (%f %F %u %U).
+// `out`. Returns whether the word expanded a file or URL code (%f %F %u %U).
 //
 // A word that is exactly `%F` or `%U` becomes one argument per item, and
 // exactly `%i` becomes `--icon <Icon>`. A code that stands alone and expands to
 // nothing drops the argument. Inside a longer word `%f`/`%F` take the first
 // file, `%u`/`%U` the first URL, `%c` the name, `%k` the location, `%i`
-// nothing. In a quoted word only `%%` expands: the spec leaves the rest
-// undefined there, and `sh -c "open %f"` is where a hostile file name would run.
+// nothing. A quoted word that is one code and nothing else, such as `"%f"`,
+// expands as the bare code would. Inside a longer quoted word only `%%`
+// expands: the spec leaves the rest undefined there, and `sh -c "open %f"` is
+// where a hostile file name would run. Such a code does not count as a file
+// code, so the caller appends the files as arguments of their own.
+//
+// Like GIO, a `%` followed by a letter the spec does not define is dropped
+// together with that letter, so `a%20b` becomes `a0b`. A `%` that ends a word
+// stays as written.
 function expandWord(w, v, out) {
     const urls = v.urls.length ? v.urls : v.files;
-    const ch = w.chars;
+    let ch = w.chars;
+    // `"%f"` reads as `%f`. A backslash-escaped `%` is never a code.
+    if (ch.length === 2 && ch[0][0] === '%' && ch[0][1] !== ESCAPED && ch[1][1] !== ESCAPED)
+        ch = [['%', PLAIN], [ch[1][0], PLAIN]];
     if (ch.length === 2 && ch[0][0] === '%' && ch[0][1] === PLAIN && ch[1][1] === PLAIN) {
         const code = ch[1][0];
         if (code === 'F') {
@@ -145,7 +152,11 @@ function expandWord(w, v, out) {
             literal = true;
             continue;
         }
-        if (i + 1 >= ch.length) throw new ExecError('trailing-percent', 'Exec ends in a lone %');
+        if (i + 1 >= ch.length) {
+            arg += '%';
+            literal = true;
+            break;
+        }
         const code = ch[++i][0];
         let value;
         switch (code) {
@@ -154,11 +165,9 @@ function expandWord(w, v, out) {
             value = '%';
             break;
         case 'f': case 'F':
-            targets = true;
             value = v.files[0] ?? null;
             break;
         case 'u': case 'U':
-            targets = true;
             value = urls[0] ?? null;
             break;
         case 'c':
@@ -167,14 +176,14 @@ function expandWord(w, v, out) {
         case 'k':
             value = v.location;
             break;
-        case 'i': // two arguments have no place inside a longer word
-        case 'd': case 'D': case 'n': case 'N': case 'v': case 'm': // deprecated
-            value = null;
-            break;
         default:
-            throw new ExecError('unknown-field-code', `Exec uses the unknown field code %${code}`, code);
+            // %i: two arguments have no place inside a longer word. The
+            // deprecated codes, which the spec says to drop, and codes it does
+            // not define, which GIO drops too.
+            value = null;
         }
         if (kind === QUOTED && code !== '%') continue;
+        if ('fFuU'.includes(code)) targets = true;
         if (value) arg += value;
     }
     if (literal || arg !== '') out.push(arg);
@@ -188,8 +197,8 @@ function expandWord(w, v, out) {
 //   icon     the Icon value, for %i
 //   name     the translated Name, for %c
 //   location the .desktop file's path, for %k
-// Returns { argv, targets }; `targets` says whether the line had a file or URL
-// code, so a caller can append files GIO-style when it had none. Throws
+// Returns { argv, targets }; `targets` says whether the line expanded a file or
+// URL code, so a caller can append files GIO-style when it did not. Throws
 // ExecError on malformed input.
 export function parseExec(exec, values = {}) {
     const v = {
