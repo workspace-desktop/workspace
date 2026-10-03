@@ -97,6 +97,9 @@ pub struct PendingCopy {
     with_damage: bool,
     /// Failed captures since the last one that worked for this copy.
     failures: u8,
+    /// When the retry timer of this copy's last failure lets it try again. Another
+    /// copy's older timer leaves it alone.
+    retry_at: Option<Instant>,
 }
 
 impl PendingCopy {
@@ -475,6 +478,7 @@ impl TheCore {
             data,
             with_damage,
             failures: 0,
+            retry_at: None,
         });
         self.screencopy_arm_drain(true);
     }
@@ -498,7 +502,9 @@ impl TheCore {
         from: Point<f64, Logical>,
         to: Point<f64, Logical>,
     ) {
-        if self.screencopy_held.is_empty() {
+        // A pointer held against a screen edge keeps sending motion that clamps to
+        // the same spot: nothing moved, so nothing to capture.
+        if self.screencopy_held.is_empty() || from == to {
             return;
         }
         self.screencopy_wake(|p| cursor_wakes(&p.data, from, to));
@@ -522,7 +528,7 @@ impl TheCore {
             let Some(at) = state.seat.get_pointer().map(|p| p.current_location()) else {
                 return;
             };
-            state.screencopy_cursor_moved(at, at);
+            state.screencopy_wake(|p| cursor_wakes(&p.data, at, at));
         });
     }
 
@@ -537,10 +543,19 @@ impl TheCore {
         self.screencopy_arm_drain(false);
     }
 
-    /// A client buffer is gone: its damage history goes with it. A later buffer
-    /// with a reused protocol id has a new `ObjectId`, and starts owed the whole
-    /// frame either way.
+    /// A client buffer is gone: copies into it fail now, and its damage history
+    /// goes with it. A held copy would otherwise keep its queue slot and wait for
+    /// damage that a static screen never sends. A later buffer with a reused
+    /// protocol id has a new `ObjectId`, and starts owed the whole frame either way.
     pub(crate) fn screencopy_buffer_destroyed(&mut self, buffer: &WlBuffer) {
+        let into_it = |p: &PendingCopy| &p.buffer == buffer;
+        if self.screencopy_held.iter().chain(&self.screencopy_pending).any(into_it) {
+            let mut dead = take_where(&mut self.screencopy_held, into_it);
+            dead.extend(take_where(&mut self.screencopy_pending, into_it));
+            for p in dead {
+                p.frame.failed();
+            }
+        }
         if self.screencopy_shapes.is_empty() {
             return;
         }
@@ -688,15 +703,18 @@ impl TheCore {
     }
 
     /// Wake the copies a failed capture put back on hold after [`CAPTURE_RETRY`].
-    /// Without a timer they fail now rather than wait for damage that may not come.
+    /// The timer wakes only copies whose `retry_at` has passed, so it never cuts
+    /// short the wait of a copy that failed later. Without a timer they fail now
+    /// rather than wait for damage that may not come.
     fn screencopy_arm_retry(&mut self) {
         let timer = smithay::reexports::calloop::timer::Timer::from_duration(CAPTURE_RETRY);
         if let Err(e) = self.loop_handle.insert_source(timer, |_, _, d| {
-            d.state.screencopy_wake(|p| p.failures > 0);
+            let now = Instant::now();
+            d.state.screencopy_wake(|p| retry_due(p.retry_at, now));
             smithay::reexports::calloop::timer::TimeoutAction::Drop
         }) {
             tracing::warn!(error = %e, "screencopy: no retry timer; failing the copies");
-            for p in take_where(&mut self.screencopy_held, |p| p.failures > 0) {
+            for p in take_where(&mut self.screencopy_held, |p| p.retry_at.is_some()) {
                 p.frame.failed();
             }
         }
@@ -761,6 +779,7 @@ impl CaptureSink for ServeSink<'_> {
         // a stale retry timer leaves them alone.
         for p in &mut hold {
             p.failures = 0;
+            p.retry_at = None;
         }
         self.serve = serve;
         self.hold = hold;
@@ -783,8 +802,10 @@ impl ServeSink<'_> {
     fn finish(self) -> (Vec<PendingCopy>, bool) {
         let mut hold = self.hold;
         let mut retry = false;
+        let retry_at = Instant::now() + CAPTURE_RETRY;
         for mut p in self.waiters.into_iter().chain(self.serve) {
             if retry_after_failure(p.with_damage, &mut p.failures) {
+                p.retry_at = Some(retry_at);
                 hold.push(p);
                 retry = true;
             } else {
@@ -800,6 +821,11 @@ impl ServeSink<'_> {
 fn retry_after_failure(with_damage: bool, failures: &mut u8) -> bool {
     *failures = failures.saturating_add(1);
     with_damage && *failures < MAX_CAPTURE_FAILURES
+}
+
+/// Has the wait after this copy's last failure ended?
+fn retry_due(retry_at: Option<Instant>, now: Instant) -> bool {
+    retry_at.is_some_and(|at| at <= now)
 }
 
 /// Blit one frame and answer it: flags, the owed damage (for `copy_with_damage`),
@@ -951,8 +977,8 @@ fn blit_bottom_up(
 #[cfg(test)]
 mod tests {
     use super::{
-        blit_bottom_up, retry_after_failure, split_ready, take_where, Ledger, Owed,
-        MAX_CAPTURE_FAILURES, MAX_LEDGER_BUFFERS, MAX_OWED_RECTS,
+        blit_bottom_up, retry_after_failure, retry_due, split_ready, take_where, Ledger, Owed,
+        CAPTURE_RETRY, MAX_CAPTURE_FAILURES, MAX_LEDGER_BUFFERS, MAX_OWED_RECTS,
     };
     use smithay::utils::{Buffer as BufferCoord, Rectangle, Size};
 
@@ -974,6 +1000,19 @@ mod tests {
         assert!(!retry_after_failure(true, &mut failures));
         // A plain copy wants an answer now, not after the next change.
         assert!(!retry_after_failure(false, &mut 0));
+    }
+
+    #[test]
+    fn a_retry_timer_skips_copies_that_failed_after_it_was_set() {
+        let t0 = std::time::Instant::now();
+        let first = Some(t0 + CAPTURE_RETRY);
+        let later = Some(t0 + CAPTURE_RETRY + std::time::Duration::from_millis(40));
+        // The first failure's timer fires: only its own copy is due.
+        let fired = t0 + CAPTURE_RETRY;
+        assert!(retry_due(first, fired));
+        assert!(!retry_due(later, fired));
+        // A copy that never failed is never woken by a retry timer.
+        assert!(!retry_due(None, fired));
     }
 
     #[test]
