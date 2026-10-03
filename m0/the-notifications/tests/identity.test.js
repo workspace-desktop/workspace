@@ -330,15 +330,16 @@ async function cacheTests() {
     // queued behind a stalled read is answered by its own deadline, not one
     // timeout after its read starts.
     reads = {};
-    c = fakeCache({ maxReading: 1, timeoutMs: 50 });
+    c = fakeCache({ maxReading: 1, timeoutMs: 200 });
     c.get(null, ':1.92');
     const t0 = GLib.get_monotonic_time();
     let queued = null;
     let waitedMs = 0;
     c.withIdentity(null, ':1.93', (id) => { queued = id; waitedMs = (GLib.get_monotonic_time() - t0) / 1000; });
-    await sleep(120);
+    await sleep(450);
     check('a name queued behind a stalled read is unknown', queued === UNKNOWN);
-    check('by the deadline of its first call', waitedMs < 90);
+    // One timeout after its read started would be 400 ms.
+    check('by the deadline of its first call', waitedMs < 350);
     check('and no read slot stays taken', c.reading === 0 && c.queue.size === 0);
     check('the default deadline is below the 2 s client timeout', new IdentityCache().timeoutMs < 2000);
 }

@@ -191,9 +191,11 @@ async function pidfdAlive(pidfd, pid, readFile) {
 // read would then be the host process's. So the reads count only with a pidfd
 // from the bus (ProcessFD), and only if its process is still alive after
 // them: a pid cannot be reused while its process lives. A bus that sends no
-// pidfd gives UNKNOWN. dbus-daemon sends it from 1.15.8 and dbus-broker from
-// version 34. On an older bus only `notify-send -r` from a new process stops
-// replacing.
+// pidfd gives UNKNOWN to every caller without a snap label. dbus-daemon sends
+// it from 1.16 (1.15.8 in the development series) and dbus-broker from version
+// 34. On an older bus a notification can then be replaced only from the
+// connection that posted it, so `notify-send -r` from a new process, or a
+// Flatpak that reconnects, posts a new one instead.
 export async function readIdentity(conn, sender, {
     credentials = busCredentials, readFile = readSmall,
 } = {}) {
