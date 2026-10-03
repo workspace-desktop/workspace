@@ -144,10 +144,12 @@ fn cached_with<T: Clone>(
 }
 
 /// Events that put new content at the config's name. `IN_CREATE` stays: a
-/// symlink or a hard link made at the name sends nothing else. A file created
-/// and then written in place may be read half-written in between, which
-/// [`cached`] treats as a failed read and keeps the old values for.
-const CONTENT_EVENTS: u32 = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE;
+/// symlink or a hard link made at the name sends nothing else. `IN_ATTRIB`
+/// counts too: a `chmod` or `chown` can make an unreadable config readable
+/// again after its retries ran out. A file created and then written in place
+/// may be read half-written in between, which [`cached`] treats as a failed
+/// read and keeps the old values for.
+const CONTENT_EVENTS: u32 = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_ATTRIB;
 
 /// Events that take the config away. They reload only after [`GRACE`]: a save
 /// that moves the old file aside before writing the new one would otherwise
@@ -320,6 +322,12 @@ pub fn has_repointable_symlink(config: &Path) -> bool {
     false
 }
 
+/// Whether the file at `path` (not following a symlink) has more than one
+/// hard link. False when it is missing.
+fn has_other_links(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.nlink() > 1)
+}
+
 /// Whether a filesystem of type `f_type` (from `statfs`) can change without
 /// inotify hearing of it: network filesystems, where another machine writes,
 /// and FUSE, where the daemon decides what to report.
@@ -383,6 +391,11 @@ impl Watch {
         // A symlink repointed later moves reads elsewhere unseen. Poll those.
         if has_repointable_symlink(config) {
             return Err(Error::new(ErrorKind::Unsupported, "config path goes through a symlink"));
+        }
+        // A write through another hard link to the file sends this directory
+        // no event. Poll those.
+        if has_other_links(config) {
+            return Err(Error::new(ErrorKind::Unsupported, "config has more than one hard link"));
         }
         let file_name = config
             .file_name()
@@ -455,9 +468,12 @@ impl Watch {
             out.removed |= o.removed;
             out.lost |= o.lost;
         }
-        // A symlink put in the config's place: changes to its target would go
-        // unseen, so hand over to the poll.
-        if out.changed && std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_symlink()) {
+        // A symlink or a second hard link put in the config's place: changes
+        // through the other name would go unseen, so hand over to the poll.
+        if out.changed
+            && (std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_symlink())
+                || has_other_links(&self.path))
+        {
             out.lost = true;
         }
         out
@@ -827,6 +843,19 @@ mod tests {
         std::fs::write(&tmp, b"{}").unwrap();
         std::os::unix::fs::symlink(&tmp, &config).unwrap();
         assert!(watch.drain().lost, "a symlinked config drops the watch");
+        // So does a hard link put in its place.
+        std::fs::remove_file(&config).unwrap();
+        let _ = watch.drain();
+        std::fs::hard_link(&tmp, &config).unwrap();
+        assert!(watch.drain().lost, "a hard-linked config drops the watch");
+        assert!(Watch::open(&config).is_err(), "a hard-linked config is polled");
+        std::fs::remove_file(&tmp).unwrap();
+        // A chmod can make an unreadable config readable again.
+        let watch = Watch::open(&config).expect("inotify available");
+        let mut perm = std::fs::metadata(&config).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o600);
+        std::fs::set_permissions(&config, perm).unwrap();
+        assert!(watch.drain().changed, "a chmod of the config is seen");
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(watch.drain().lost, "removing the directory drops the watch");
     }
