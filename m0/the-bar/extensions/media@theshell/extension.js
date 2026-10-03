@@ -6,6 +6,7 @@
 
 const MPRIS_PREFIX = 'org.mpris.MediaPlayer2.';
 const PLAYER_IFACE = 'org.mpris.MediaPlayer2.Player';
+const PROPS_IFACE = 'org.freedesktop.DBus.Properties';
 const MPRIS_PATH = '/org/mpris/MediaPlayer2';
 const MAX_CHARS = 40;
 const RENDER_MS = 100;
@@ -33,11 +34,13 @@ export function enable(ctx) {
     box.append(next);
     box.append(label);
 
-    // busName -> DBusProxy for its Player interface. The proxy fetches the
-    // properties once and then follows the player's PropertiesChanged signals,
-    // so nothing here polls.
+    // busName -> { sub, status, meta, ready, ... } for its Player interface. The
+    // properties are fetched once and then follow the player's PropertiesChanged
+    // signal, so nothing here polls. This is what a Gio.DBusProxy would do, but its
+    // bus match rules live until the proxy is garbage collected, and a browser
+    // registers a new name per launch. A plain subscription is dropped on the spot
+    // when the player leaves. `ready` turns true once the first fetch answered.
     const players = new Map();
-    const pending = new Set(); // names whose proxy is still being built
     let active = null; // busName currently displayed
     // Teardown gate: async D-Bus callbacks landing after dispose must not
     // touch disposed widgets or connect handlers nobody will disconnect.
@@ -58,11 +61,11 @@ export function enable(ctx) {
     // xesam:title as a number or Metadata as the wrong type, so every read is
     // type-checked and falls back to an empty string.
     const str = (v) => (typeof v === 'string' ? v : '');
-    const info = (proxy) => {
+    const info = (p) => {
         try {
-            const statusV = proxy.get_cached_property('PlaybackStatus');
+            const statusV = p.status;
             const status = statusV?.is_of_type(new GLib.VariantType('s')) ? statusV.get_string()[0] : 'Stopped';
-            const metaV = proxy.get_cached_property('Metadata');
+            const metaV = p.meta;
             const meta = metaV?.is_of_type(new GLib.VariantType('a{sv}')) ? metaV.deep_unpack() : {};
             const title = str(meta['xesam:title']?.deep_unpack?.());
             const artists = meta['xesam:artist']?.deep_unpack?.();
@@ -76,8 +79,8 @@ export function enable(ctx) {
     const render = () => {
         if (disposed) return;
         // Pick: the pinned player if alive, else any Playing, else any player.
-        const names = [...players.keys()];
-        const infos = new Map(names.map((n) => [n, info(players.get(n).proxy)]));
+        const names = [...players.keys()].filter((n) => players.get(n).ready);
+        const infos = new Map(names.map((n) => [n, info(players.get(n))]));
         active =
             (pinned && names.find((n) => {
                 const id = n.slice(MPRIS_PREFIX.length).replace(/\.instance[-_]?\d+$/, '');
@@ -113,37 +116,70 @@ export function enable(ctx) {
     };
 
     const removePlayer = (name) => {
-        pending.delete(name);
         const p = players.get(name);
         if (!p) return;
-        try { p.proxy.disconnect(p.hid); } catch (e) { /* already gone */ }
         players.delete(name);
-        render();
+        try { Gio.DBus.session.signal_unsubscribe(p.sub); } catch (e) { /* bus gone */ }
+        if (p.ready) render();
+    };
+
+    // Read PlaybackStatus and Metadata of player `p` (again). An answer older than
+    // one already applied, or one for a player that left, is dropped. Older answers
+    // are not dropped just for being older, so a player that invalidates faster
+    // than it answers still gets shown.
+    const fetch = (name, p) => {
+        const gen = ++p.gen;
+        Gio.DBus.session.call(name, MPRIS_PATH, PROPS_IFACE, 'GetAll',
+            new GLib.Variant('(s)', [PLAYER_IFACE]), new GLib.VariantType('(a{sv})'),
+            Gio.DBusCallFlags.NO_AUTO_START, 5000, cancel, (c, res) => {
+                let props = null;
+                try {
+                    props = c.call_finish(res).get_child_value(0);
+                } catch (e) {
+                    props = null; // no such object: listed by name, shown as stopped
+                }
+                if (disposed || players.get(name) !== p || gen < p.applied) return;
+                p.applied = gen;
+                if (props) {
+                    p.status = props.lookup_value('PlaybackStatus', null);
+                    p.meta = props.lookup_value('Metadata', null);
+                }
+                if (!p.ready) {
+                    p.ready = true;
+                    render();
+                } else {
+                    queueRender();
+                }
+            });
     };
 
     const addPlayer = (name) => {
-        if (disposed || players.has(name) || pending.has(name)) return;
-        pending.add(name);
-        // GET_INVALIDATED_PROPERTIES: a player that only invalidates Metadata
-        // (instead of sending the new value) still gets re-read.
-        const flags = Gio.DBusProxyFlags.DO_NOT_AUTO_START
-            | (Gio.DBusProxyFlags.GET_INVALIDATED_PROPERTIES ?? 0);
-        Gio.DBusProxy.new_for_bus(Gio.BusType.SESSION, flags, null, name, MPRIS_PATH, PLAYER_IFACE,
-            cancel, (_o, res) => {
-                if (disposed || !pending.has(name)) return; // gone while we waited
-                pending.delete(name);
-                let proxy;
+        if (disposed || players.has(name)) return;
+        const p = { sub: 0, status: null, meta: null, ready: false, gen: 0, applied: 0 };
+        // Subscribed before the first fetch, so no change between the two is lost.
+        p.sub = Gio.DBus.session.signal_subscribe(name, PROPS_IFACE, 'PropertiesChanged', MPRIS_PATH,
+            PLAYER_IFACE, Gio.DBusSignalFlags.NONE, (_c, _s, _p, _i, _m, params) => {
+                if (disposed || players.get(name) !== p) return;
                 try {
-                    proxy = Gio.DBusProxy.new_for_bus_finish(res);
+                    const changed = params.get_child_value(1);
+                    const status = changed.lookup_value('PlaybackStatus', null);
+                    const meta = changed.lookup_value('Metadata', null);
+                    if (status) p.status = status;
+                    if (meta) p.meta = meta;
+                    // A player may only invalidate a property instead of sending its
+                    // new value: read both again.
+                    const gone = params.get_child_value(2).get_strv();
+                    if (gone.includes('PlaybackStatus') || gone.includes('Metadata')) {
+                        fetch(name, p);
+                        return;
+                    }
+                    if (p.ready && (status || meta)) queueRender();
                 } catch (e) {
-                    return;
+                    ctx.logError(e, 'media: PropertiesChanged handler threw');
                 }
-                // Connected directly, not with ctx.connect: a player leaving must drop
-                // its handler at once, or the proxy and its match rule stay until reload.
-                const hid = proxy.connect('g-properties-changed', () => queueRender());
-                players.set(name, { proxy, hid });
-                render();
             });
+        players.set(name, p);
+        fetch(name, p);
     };
 
     // Players coming and going. arg0 namespace match: the bus sends us only the
@@ -166,10 +202,9 @@ export function enable(ctx) {
         cancel.cancel();
         Gio.DBus.session.signal_unsubscribe(watchId);
         for (const p of players.values()) {
-            try { p.proxy.disconnect(p.hid); } catch (e) { /* already gone */ }
+            try { Gio.DBus.session.signal_unsubscribe(p.sub); } catch (e) { /* bus gone */ }
         }
         players.clear();
-        pending.clear();
     });
 
     // The players already running when the bar starts. Once, not on a timer:
@@ -177,13 +212,14 @@ export function enable(ctx) {
     Gio.DBus.session.call('org.freedesktop.DBus', '/org/freedesktop/DBus',
         'org.freedesktop.DBus', 'ListNames', null, new GLib.VariantType('(as)'),
         Gio.DBusCallFlags.NONE, -1, cancel, (c, res) => {
-            if (disposed) return;
+            let names = [];
             try {
-                const [names] = c.call_finish(res).deep_unpack();
-                for (const n of names) {
-                    if (n.startsWith(MPRIS_PREFIX)) addPlayer(n);
-                }
+                [names] = c.call_finish(res).deep_unpack();
             } catch (e) { /* bus hiccup: NameOwnerChanged still adds new players */ }
+            if (disposed) return;
+            for (const n of names) {
+                if (typeof n === 'string' && n.startsWith(MPRIS_PREFIX)) addPlayer(n);
+            }
         });
 
     return {
