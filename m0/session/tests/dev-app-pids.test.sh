@@ -103,6 +103,8 @@ dev_app_pids_clear "$FILE"
 #  E leads its group and ignores SIGTERM, as does its child.
 #  F's leader exits on SIGTERM, leaving a child that ignores it. The child is
 #  no longer reachable through the leader, only through the snapshot.
+#  H's leader ignores SIGTERM and forks a child during the grace period. The
+#  child is not in the snapshot; the SIGKILL to H's group reaches it.
 # The record sits in a directory made read-only before shutdown, as a full or
 # unwritable runtime dir would be: nothing in the signal passes may need to
 # write. The .prune copy is unreadable, which must not stop the main record.
@@ -112,11 +114,13 @@ RFILE="$RO/dev-apps.2"
 dev_app_pids_init "$RFILE"
 setsid bash -c 'trap "" TERM; sleep 60 & echo $! >"$1"; wait' _ "$TMP/e-child" & OURS="$OURS $!"; E=$!
 setsid bash -c '(trap "" TERM; exec sleep 60) & echo $! >"$1"; wait' _ "$TMP/f-child" & OURS="$OURS $!"; F=$!
+setsid bash -c 'trap "" TERM; sleep 1.5; sleep 60 & echo $! >"$1"; wait' _ "$TMP/h-child" & OURS="$OURS $!"; H=$!
 start_own; G=$LAST
 for _ in $(seq 1 30); do [ -s "$TMP/e-child" ] && [ -s "$TMP/f-child" ] && break; sleep 0.1; done
 EC=$(cat "$TMP/e-child"); FC=$(cat "$TMP/f-child"); OURS="$OURS $EC $FC"
 echo "$E $(dev_app_start_time "$E")" >>"$RFILE"
 echo "$F $(dev_app_start_time "$F")" >>"$RFILE"
+echo "$H $(dev_app_start_time "$H")" >>"$RFILE"
 echo "$G $(dev_app_start_time "$G")" >"$RFILE.prune"
 chmod 000 "$RFILE.prune"
 chmod 500 "$RO"
@@ -131,7 +135,13 @@ kill -0 "$E" 2>/dev/null || fail "E should still be running after SIGTERM (it ig
 kill -0 "$EC" 2>/dev/null || fail "E's child should still be running after SIGTERM"
 kill -0 "$FC" 2>/dev/null || fail "F's child should still be running after SIGTERM"
 [ -n "$AS_ROOT" ] || kill -0 "$G" 2>/dev/null || fail "G, recorded only in the unreadable copy, was signalled"
+for _ in $(seq 1 30); do [ -s "$TMP/h-child" ] && break; sleep 0.1; done
+HC=$(cat "$TMP/h-child" 2>/dev/null); OURS="$OURS $HC"
+[ -n "$HC" ] || fail "test setup: H did not fork its child"
+snap_has "$HC" && fail "test setup: H's child was forked before the snapshot"
 dev_app_pids_kill
+gone_within "$H" 3 || fail "H survived SIGKILL"
+[ -z "$HC" ] || gone_within "$HC" 3 || fail "H's child, forked during the grace period, survived SIGKILL"
 gone_within "$E" 3 || fail "E survived SIGKILL"
 gone_within "$EC" 3 || fail "E's child survived SIGKILL"
 gone_within "$FC" 3 || fail "F's child survived SIGKILL once its leader was gone"
