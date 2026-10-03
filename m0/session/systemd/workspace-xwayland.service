@@ -50,11 +50,14 @@ Sockets=workspace-x11.socket
 # fine and X11 apps see no display).
 ExecStart=%h/.local/lib/workspace/x11-bridge.sh run
 Restart=on-failure
-# 1 s, growing to 30 s over five restarts (systemd 254 and newer; older versions
-# ignore the two Restart* lines and keep 1 s).
-RestartSec=1s
+# 5 s, growing to 60 s over five restarts (systemd 254 and newer). Older versions
+# ignore the two lines after RestartSec= and restart every 5 s. That base is high
+# on purpose: there is no start limit, so on those versions a bridge that fails at
+# startup forks at this rate until logout. X11 clients that connect meanwhile wait
+# in the socket's backlog.
+RestartSec=5s
 RestartSteps=5
-RestartMaxDelaySec=30s
+RestartMaxDelaySec=60s
 # 127 is "xwayland-satellite is gone" (lib/x11-bridge.sh run): restarting cannot help.
 RestartPreventExitStatus=127
 

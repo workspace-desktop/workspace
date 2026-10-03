@@ -74,6 +74,15 @@ if [ -d /tmp/.X11-unix ] && [ -k /tmp/.X11-unix ] && [ "$(stat -c %u /tmp/.X11-u
     rc=0; run THESHELL_XWS_BIN="$T/old-satellite" bash "$BRIDGE" check 2>/dev/null || rc=$?
     [ "$rc" = 1 ] || fail "check accepted a satellite without -listenfd"
     grep -q 'old satellite started' "$CALLS" && fail "the probe started an old satellite"
+    # A probe that ignores SIGTERM is killed, so the check cannot hold up the login.
+    # It gives up by itself after 30 s, so a regression fails the test instead of
+    # leaving a process behind.
+    printf '#!/usr/bin/env bash\ntrap "" TERM\nfor ((i = 0; i < 30; i++)); do %s 1; done\n' "$(command -v sleep)" > "$T/stuck-satellite"
+    chmod +x "$T/stuck-satellite"
+    start=$SECONDS; rc=0
+    run THESHELL_XWS_BIN="$T/stuck-satellite" bash "$BRIDGE" check 2>/dev/null || rc=$?
+    [ "$rc" = 1 ] || fail "check accepted a probe that never exited (exit $rc)"
+    [ $((SECONDS - start)) -lt 15 ] || fail "a probe that ignores SIGTERM held the check for $((SECONDS - start)) s"
     # A /tmp/.X11-unix owned by another user: a stat that reports uid 1000.
     rm "$T/bin/stat"
     printf '#!/bin/sh\necho 1000\n' > "$T/bin/stat"; chmod +x "$T/bin/stat"

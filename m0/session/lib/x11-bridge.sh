@@ -65,7 +65,9 @@ check)
     fi
     # Satellite 0.7 and newer exit 0 here without starting anything. Older releases
     # reject a second argument and exit with a panic, also without starting anything.
-    if ! timeout 5 "$bin" ":$DISPLAY_NUM" --test-listenfd-support </dev/null >/dev/null 2>&1; then
+    # This runs before the compositor starts, so a probe that ignores SIGTERM is
+    # killed 2 s later rather than holding up the login.
+    if ! timeout --kill-after=2 5 "$bin" ":$DISPLAY_NUM" --test-listenfd-support </dev/null >/dev/null 2>&1; then
         refuse "$bin does not support -listenfd (needs xwayland-satellite 0.7 or newer); no X11 bridge"
     fi
     ;;
