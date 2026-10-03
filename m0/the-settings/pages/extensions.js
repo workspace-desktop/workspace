@@ -487,6 +487,12 @@ async function installZip(zipPath, { expectUuid = null } = {}) {
 async function placeInUserDir(srcRoot, uuid) {
     GLib.mkdir_with_parents(USER_DIR, 0o755);
     const staging = GLib.build_filenamev([USER_DIR, `.staging-${GLib.uuid_string_random()}`]);
+    // Private from the start: the copy keeps the source's file modes until the
+    // chmod below, and a group- or other-writable file in a directory others can
+    // enter could be rewritten after the uuid check, or held open for writing
+    // past the chmod. Nobody else can enter a 0700 directory. copyRecursive
+    // fills the existing directory and leaves its mode alone.
+    if (GLib.mkdir(staging, 0o700) !== 0) throw new Error('Could not create a staging folder for the install.');
     try {
         copyRecursive(srcRoot, staging);
         // The staged copy DROPS symlinks (copyRecursive refuses them), so a
