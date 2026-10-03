@@ -333,19 +333,33 @@ async function cacheTests() {
     const early = await many[50];
     check('an evicted name waiting for its read is unknown', early === UNKNOWN);
 
-    // A read that never finishes frees its slot after the timeout.
+    // A read that never finishes answers UNKNOWN at its deadline but keeps
+    // its slot until it ends, so stuck reads cannot pile up past maxReading.
     reads = {};
     c = fakeCache({ maxReading: 1, timeoutMs: 50 });
     const stuck = c.get(null, ':1.90');
     check('a stalled read times out as unknown', (await stuck) === UNKNOWN);
+    check('and keeps its read slot', c.reading === 1);
     const after = c.get(null, ':1.91');
     await tick();
-    check('the next name is read', !!reads[':1.91']);
-    reads[':1.91'](HOST);
-    check('and resolves', (await after) === HOST);
+    check('the next name is not read while the stalled read holds the slot', !reads[':1.91']);
+    check('a name behind a stalled read is unknown by its deadline', (await after) === UNKNOWN);
+    check('and is never read', !reads[':1.91'] && c.reading === 1 && c.queue.size === 0);
     reads[':1.90']('flatpak:org.example.Late');
     await sleep(10);
     check('a late answer does not replace the timed-out one', c.peek(':1.90') === UNKNOWN);
+    check('the slot is free once the stalled read ends', c.reading === 0);
+    const next = c.get(null, ':1.94');
+    await tick();
+    check('the next name is read then', !!reads[':1.94']);
+    reads[':1.94'](HOST);
+    check('and resolves', (await next) === HOST);
+    // A stalled read that fails later frees its slot too.
+    c = fakeCache({ maxReading: 1, timeoutMs: 50 });
+    await c.get(null, ':1.95');
+    reads[':1.95!'](new Error('EIO'));
+    await sleep(10);
+    check('a stalled read that fails frees its slot', c.reading === 0);
 
     // The timeout counts from the first call, queue time included: a name
     // queued behind a stalled read is answered by its own deadline, not one
@@ -361,7 +375,8 @@ async function cacheTests() {
     check('a name queued behind a stalled read is unknown', queued === UNKNOWN);
     // One timeout after its read started would be 400 ms.
     check('by the deadline of its first call', waitedMs < 350);
-    check('and no read slot stays taken', c.reading === 0 && c.queue.size === 0);
+    check('and leaves the queue', c.queue.size === 0);
+    check('the stalled read still holds the only slot', c.reading === 1);
     check('the default deadline is below the 2 s client timeout', new IdentityCache().timeoutMs < 2000);
 }
 

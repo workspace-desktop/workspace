@@ -279,11 +279,14 @@ async function identityFrom(creds, pidfd, readFile) {
 //  - past `maxCached` names the oldest is forgotten (a name still waiting for
 //    its read gets UNKNOWN);
 //  - at most `maxReading` reads run at once, and the other names wait their
-//    turn in order;
+//    turn in order. A read past its deadline keeps its slot until it really
+//    ends: GIO cannot cancel a read stuck in a worker thread (a hung FUSE
+//    mount), so freeing the slot early would let stuck reads pile up;
 //  - a name not answered `timeoutMs` after its first call, queue time
-//    included, gives UNKNOWN. That is below the 2 s a client such as
-//    the-bar's notify.js waits for its Notify reply, so a call never goes
-//    ahead after its client gave up on it;
+//    included, gives UNKNOWN. That holds when every slot is taken by a stuck
+//    read too. It is below the 2 s a client such as the-bar's notify.js waits
+//    for its Notify reply, so a call never goes ahead after its client gave
+//    up on it;
 //  - at most `maxWaitingPerSender` calls from one name wait for its read. Its
 //    calls past that go ahead at once as UNKNOWN.
 // `read(conn, sender)` and `watch(conn, sender, onGone)` are for the tests;
@@ -353,9 +356,9 @@ export class IdentityCache {
         this.entries.set(sender, entry);
         this.queue.set(sender, entry);
         // The deadline runs from the first call, through the queue and the
-        // read. A read can also stall (a FIFO in place of .flatpak-info, a bus
-        // that does not answer): its slot is freed then, so the names queued
-        // behind it are not held up.
+        // read. A read can stall (a hung mount under /proc/<pid>/root, a bus
+        // that does not answer): its callers get UNKNOWN then, and the read
+        // keeps its slot until it ends.
         entry.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, this.timeoutMs, () => {
             entry.timer = 0;
             this._settle(sender, entry, UNKNOWN);
@@ -377,9 +380,16 @@ export class IdentityCache {
     _start(sender, entry) {
         this.reading += 1;
         entry.reading = true;
+        const ended = (id) => {
+            // The read has really ended: only now its slot is free.
+            entry.reading = false;
+            this.reading -= 1;
+            this._settle(sender, entry, id);
+            this._next();
+        };
         Promise.resolve()
             .then(() => this.read(entry.conn, sender))
-            .then((id) => this._settle(sender, entry, id), () => this._settle(sender, entry, UNKNOWN));
+            .then(ended, () => ended(UNKNOWN));
     }
 
     // Answers `entry` once: from its read, its deadline, or its name leaving.
@@ -389,10 +399,6 @@ export class IdentityCache {
         if (entry.timer) GLib.source_remove(entry.timer);
         entry.timer = 0;
         if (this.queue.get(sender) === entry) this.queue.delete(sender);
-        if (entry.reading) {
-            entry.reading = false;
-            this.reading -= 1;
-        }
         const identity = typeof id === 'string' && id !== '' ? id : UNKNOWN;
         if (this.entries.get(sender) === entry) entry.value = identity;
         entry.resolve(identity);
@@ -412,7 +418,7 @@ export class IdentityCache {
         this.entries.delete(sender);
         // Gone from the bus (or evicted) before its read started: nothing to
         // read, and its calls go ahead as UNKNOWN. A read already running
-        // keeps its slot until it ends or its deadline passes.
+        // keeps its slot until it ends.
         if (this.queue.get(sender) === entry) this._settle(sender, entry, UNKNOWN);
         const unwatch = entry.unwatch;
         entry.unwatch = null;
