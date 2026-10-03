@@ -1652,6 +1652,12 @@ fn paint_surface(
     .into_iter()
     .map(Into::into)
     .collect();
+    // The system modal sits directly under the cursor, above everything else.
+    elements.extend(
+        crate::overview::modal_elements(state, renderer, view_output)
+            .into_iter()
+            .map(|e| UdevOutputElements::Scene(crate::scene::SceneElement::Surface(e))),
+    );
 
     if state.overview_render_active() || { if state.ws_slide.is_some() && !state.ws_slide_anim_active() { state.ws_slide = None; /* ws_slide settled */ } state.ws_slide_active_for(view_output) } {
         // Overview mode: the scene is recomposed (backdrop, the shrunken rounded tile,

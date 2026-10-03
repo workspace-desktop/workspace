@@ -276,6 +276,12 @@ pub fn capture_offscreen(
             .map(Into::into),
         );
     }
+    // The system modal under the cursor and above everything else, as on screen.
+    elements.extend(
+        crate::overview::modal_elements(state, renderer, output)
+            .into_iter()
+            .map(|e| CaptureElements::Scene(crate::scene::SceneElement::Surface(e))),
+    );
     // The exit fade rides on chrome_elements on the normal path; the overview and
     // the slide carry it themselves (as both live renderers do), so a recording of
     // a logout mid-slide fades like the screen.

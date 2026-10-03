@@ -547,6 +547,10 @@ pub struct TheCore {
     /// process. Holding the grab here is what lets [`Self::dismiss_popup_grab`] unwind it
     /// properly instead of orphaning it.
     pub popup_grab: Option<smithay::desktop::PopupGrab<TheCore>>,
+    /// The client that received the latest button or key event, with the serials it
+    /// has received since. An `xdg_popup.grab` must come from that client and name one
+    /// of them.
+    pub recent_inputs: crate::inputserial::RecentInputs<smithay::reexports::wayland_server::backend::ClientId>,
 
     pub seat: Seat<Self>,
 }
@@ -912,6 +916,7 @@ impl TheCore {
             data_device_state,
             popups,
             popup_grab: None,
+            recent_inputs: Default::default(),
             seat,
             udev: None,
         };
@@ -968,7 +973,7 @@ impl TheCore {
                         DbusCmd::Confirm { title, body, reply, mode } => {
                             data.state.spawn_prompt_ui(&title, &body, reply, mode)
                         }
-                        DbusCmd::CancelPrompt => data.state.cancel_prompt(),
+                        DbusCmd::CancelPrompt(owner) => data.state.cancel_prompt(&owner),
                         DbusCmd::ModalResult { choice, ns } => {
                             data.state.deliver_modal_result(choice, ns)
                         }
@@ -1553,11 +1558,11 @@ impl TheCore {
             }
             [] => {
                 // The layer surface hasn't reached us yet; apply on its commit.
-                tracing::info!(namespace = %ns, "modal role pending (surface not mapped yet)");
+                tracing::debug!(namespace = loggable_namespace(&ns), "modal role pending (surface not mapped yet)");
                 self.pending_modal = Some(ns);
             }
             _ => {
-                tracing::warn!(namespace = %ns, "refusing modal role: multiple surfaces claim this namespace");
+                tracing::warn!(namespace = loggable_namespace(&ns), "refusing modal role: multiple surfaces claim this namespace");
                 self.pending_modal = None;
                 self.apply_modal(None);
             }
@@ -1720,7 +1725,7 @@ impl TheCore {
             }
             [] => {} // still not mapped; stay pending
             _ => {
-                tracing::warn!(namespace = %ns, "refusing modal role: multiple surfaces claim this namespace");
+                tracing::warn!(namespace = loggable_namespace(&ns), "refusing modal role: multiple surfaces claim this namespace");
                 self.pending_modal = None;
             }
         }
@@ -3158,9 +3163,16 @@ impl TheCore {
         }
     }
 
-    /// Cancel the one active/pending trusted prompt and resolve its caller immediately.
-    /// The portal reaches this only through its inherited capability fd.
-    pub fn cancel_prompt(&mut self) {
+    /// Cancel the active trusted prompt and resolve its caller immediately, but only if
+    /// that prompt answers `owner`'s request. The portal reaches this only through its
+    /// inherited capability fd. A cancel for a request that was already answered (an
+    /// AUTH refused because the bar's confirm was up, racing its CANCEL_AUTH) or for
+    /// some other request leaves the current prompt alone.
+    pub fn cancel_prompt(&mut self, owner: &async_channel::WeakSender<String>) {
+        if !cancel_owns_pending(self.pending_confirm.as_ref().map(|(r, _)| r), owner) {
+            tracing::debug!("prompt cancel does not match the pending request; ignoring");
+            return;
+        }
         if let Some((reply, _)) = self.pending_confirm.take() {
             let _ = reply.try_send("cancel".to_string());
         }
@@ -4045,35 +4057,8 @@ pub struct ClientState {
     /// May this client bind `zwlr_screencopy_v1`? Decided ONCE, from the connecting
     /// socket's peer credentials, before the client has sent a single request — so the
     /// answer cannot be influenced by anything the client does later. See
-    /// [`crate::authz::pid_is_screencast_portal`].
+    /// [`crate::authz::peer_is_screencast_portal`].
     pub screencast_allowed: bool,
-}
-
-/// The pid on the other end of a connected AF_UNIX socket, or `None`.
-///
-/// `UnixStream::peer_cred` is still nightly-only, so this is the `SO_PEERCRED`
-/// getsockopt it wraps. The kernel fills the struct at CONNECT time, so it cannot be
-/// spoofed by the peer and stays valid even if the peer later execs or exits.
-fn peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
-    use std::os::fd::AsRawFd;
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `cred` is a correctly sized, initialised `ucred` and `len` describes it;
-    // the fd is borrowed from a live `UnixStream` for the duration of the call.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            std::ptr::addr_of_mut!(cred).cast::<libc::c_void>(),
-            &mut len,
-        )
-    };
-    (rc == 0 && cred.pid > 0).then_some(cred.pid as u32)
 }
 
 impl ClientState {
@@ -4081,8 +4066,8 @@ impl ClientState {
     /// screencast permission from the socket's peer credentials while they are still
     /// unambiguous (the peer is alive and has done nothing yet).
     fn for_stream(stream: &std::os::unix::net::UnixStream) -> Self {
-        let screencast_allowed = peer_pid(stream)
-            .is_some_and(crate::authz::pid_is_screencast_portal);
+        use std::os::fd::AsFd;
+        let screencast_allowed = crate::authz::peer_is_screencast_portal(stream.as_fd());
         Self {
             compositor_state: CompositorClientState::default(),
             screencast_allowed,
@@ -4113,6 +4098,33 @@ impl ClientData for ClientState {
     }
 }
 
+/// Does a cancel from `owner` belong to the pending prompt request? Only when the
+/// pending reply channel is the very channel `owner` points at. A dropped owner (its
+/// request was already answered) matches nothing.
+fn cancel_owns_pending(
+    pending: Option<&async_channel::Sender<String>>,
+    owner: &async_channel::WeakSender<String>,
+) -> bool {
+    match (pending, owner.upgrade()) {
+        (Some(pending), Some(owner)) => pending.same_channel(&owner),
+        _ => false,
+    }
+}
+
+/// The public prefix of every modal namespace token.
+const MODAL_NS_PREFIX: &str = "theshell-prompt-";
+
+/// A layer namespace as it may appear in the log. The modal's namespace is a secret
+/// (see [`modal_namespace_token`]) and logs are readable by more than the prompt, so
+/// anything with the modal prefix keeps only the prefix.
+pub(crate) fn loggable_namespace(ns: &str) -> &str {
+    if ns.starts_with(MODAL_NS_PREFIX) {
+        "theshell-prompt-<redacted>"
+    } else {
+        ns
+    }
+}
+
 /// A per-spawn, unguessable namespace for the-prompt's modal layer surface. The security
 /// of the modal role rests on this being secret: 128 bits from `/dev/urandom`, hex-encoded
 /// onto a `theshell-prompt-` prefix (kept for log/debug legibility). A local attacker who
@@ -4135,7 +4147,7 @@ fn modal_namespace_token() -> String {
         let mix = pid.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(nanos);
         buf.copy_from_slice(&mix.to_le_bytes());
     }
-    let mut s = String::from("theshell-prompt-");
+    let mut s = String::from(MODAL_NS_PREFIX);
     for b in buf {
         s.push(char::from_digit((b >> 4) as u32, 16).unwrap());
         s.push(char::from_digit((b & 0xf) as u32, 16).unwrap());
@@ -4145,7 +4157,31 @@ fn modal_namespace_token() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::modal_namespace_token;
+    use super::{cancel_owns_pending, loggable_namespace, modal_namespace_token};
+
+    #[test]
+    fn a_cancel_only_reaches_its_own_request() {
+        let (bar_reply, _bar_rx) = async_channel::bounded::<String>(1);
+        let (auth_reply, _auth_rx) = async_channel::bounded::<String>(1);
+        let auth_owner = auth_reply.downgrade();
+        // The portal's AUTH is the pending prompt: its cancel applies.
+        assert!(cancel_owns_pending(Some(&auth_reply), &auth_owner));
+        // The bar's confirm is pending: the portal's cancel must not touch it.
+        assert!(!cancel_owns_pending(Some(&bar_reply), &auth_owner));
+        // The AUTH was refused and answered (its sender dropped): nothing matches,
+        // not even when nothing else is pending.
+        drop(auth_reply);
+        assert!(!cancel_owns_pending(Some(&bar_reply), &auth_owner));
+        assert!(!cancel_owns_pending(None, &auth_owner));
+    }
+
+    #[test]
+    fn the_modal_namespace_never_reaches_the_log() {
+        let token = modal_namespace_token();
+        assert_eq!(loggable_namespace(&token), "theshell-prompt-<redacted>");
+        assert!(!loggable_namespace(&token).contains(&token[16..]));
+        assert_eq!(loggable_namespace("theshell-bar"), "theshell-bar");
+    }
     use super::RespawnGuard;
 
     #[test]
