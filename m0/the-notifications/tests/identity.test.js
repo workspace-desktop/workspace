@@ -40,6 +40,20 @@ check('an SELinux context is not a snap', parseSnapLabel('unconfined_u:unconfine
 check('an empty label is not a snap', parseSnapLabel('') === null);
 check('a malformed snap label is unknown', parseSnapLabel('snap..x (enforce)') === UNKNOWN);
 check('a snap label with odd characters is unknown', parseSnapLabel('snap.Bad_Name.x') === UNKNOWN);
+check('a parallel snap install keeps its instance key',
+    parseSnapLabel('snap.vlc_test.vlc (enforce)') === 'snap:vlc_test');
+check('a parallel snap install hook keeps its instance key',
+    parseSnapLabel('snap.vlc_2.hook.configure (enforce)') === 'snap:vlc_2');
+check('an empty instance key is unknown', parseSnapLabel('snap.vlc_.vlc (enforce)') === UNKNOWN);
+check('two instance keys are unknown', parseSnapLabel('snap.vlc_a_b.vlc (enforce)') === UNKNOWN);
+check('an instance key over 10 characters is unknown', parseSnapLabel('snap.vlc_abcdefghijk.vlc') === UNKNOWN);
+check('an instance key with upper case is unknown', parseSnapLabel('snap.vlc_Test.vlc') === UNKNOWN);
+check('an instance key alone is unknown', parseSnapLabel('snap._test.vlc') === UNKNOWN);
+check('a snap name with no letter is unknown', parseSnapLabel('snap.123.x') === UNKNOWN);
+check('a snap name ending in a dash is unknown', parseSnapLabel('snap.vlc-.x') === UNKNOWN);
+check('a snap name with a double dash is unknown', parseSnapLabel('snap.v--lc.x') === UNKNOWN);
+check('a snap name over 40 characters is unknown', parseSnapLabel(`snap.${'a'.repeat(41)}.x`) === UNKNOWN);
+check('a snap name of 40 characters is valid', parseSnapLabel(`snap.${'a'.repeat(40)}.x`) === `snap:${'a'.repeat(40)}`);
 check('no label is not a snap', parseSnapLabel(null) === null);
 
 // ---- mayReplace and mayClose
@@ -65,6 +79,13 @@ check('a flatpak may not replace a host notification under its name',
     !mayReplace(osd, { sender: ':1.22', identity: 'flatpak:com.evil.App' }, 'osd'));
 check('a snap may not replace a host notification under its name',
     !mayReplace(osd, { sender: ':1.23', identity: 'snap:evil' }, 'osd'));
+const vlcTest = own(':1.24', parseSnapLabel('snap.vlc_test.vlc (enforce)'), 'VLC');
+check('another process of a parallel snap install may replace its notification',
+    mayReplace(vlcTest, { sender: ':1.25', identity: parseSnapLabel('snap.vlc_test.vlc (enforce)') }, 'VLC'));
+check('the plain install of that snap may not',
+    !mayReplace(vlcTest, { sender: ':1.26', identity: parseSnapLabel('snap.vlc.vlc (enforce)') }, 'VLC'));
+check('another parallel install of that snap may not',
+    !mayReplace(vlcTest, { sender: ':1.27', identity: parseSnapLabel('snap.vlc_other.vlc (enforce)') }, 'VLC'));
 const unknown = own(':1.30', UNKNOWN, 'x');
 check('unknown may replace from its own connection', mayReplace(unknown, { sender: ':1.30', identity: UNKNOWN }, 'x'));
 check('unknown never matches another connection, even under the same app_name',

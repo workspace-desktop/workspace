@@ -5,7 +5,9 @@
 // bus daemon reports each connection's process id and security label, and
 // from those this module reads the identity the way xdg-desktop-portal does.
 //
-//   snap:<name>        the AppArmor label "snap.<name>.<app> (enforce)"
+//   snap:<name>        the AppArmor label "snap.<name>.<app> (enforce)", where
+//                      <name> is the instance name ("vlc", or "vlc_test" for
+//                      a parallel install)
 //   flatpak:<app id>   /proc/<pid>/root/.flatpak-info, [Application] name=
 //   host               neither: an ordinary process of this user
 //   unknown            anything that could not be read for certain
@@ -28,8 +30,17 @@ export const UNKNOWN = 'unknown';
 // Flatpak app ids are reverse-DNS: at least two dot-separated parts of
 // [A-Za-z0-9_-], the first not starting with a digit, at most 255 bytes.
 const FLATPAK_ID = /^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)+$/;
-// Snap names: lower case letters, digits and dashes.
-const SNAP_NAME = /^[a-z0-9][a-z0-9-]*$/;
+// Snap names, as snapd checks them: at most 40 lower case letters, digits and
+// single dashes, not at either end, with at least one letter. A parallel
+// install adds "_" and an instance key of 1 to 10 lower case letters or digits.
+const SNAP_NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+const SNAP_INSTANCE_KEY = /^[a-z0-9]{1,10}$/;
+
+function validSnapInstance(instance) {
+    const [name, key, ...rest] = instance.split('_');
+    return rest.length === 0 && name.length <= 40 && SNAP_NAME.test(name) && /[a-z]/.test(name)
+        && (key === undefined || SNAP_INSTANCE_KEY.test(key));
+}
 
 // The identity in a .flatpak-info file's text: flatpak:<id>, or UNKNOWN when
 // the file has no valid [Application] name (a runtime run on its own has only
@@ -45,16 +56,18 @@ export function parseFlatpakInfo(text) {
     return UNKNOWN;
 }
 
-// The identity in a security label: snap:<name> for a snap's AppArmor label,
-// UNKNOWN for a snap label that does not parse, and null for any other label
-// (unconfined, an SELinux context, empty), which says nothing about a sandbox.
+// The identity in a security label: snap:<instance name> for a snap's AppArmor
+// label, UNKNOWN for a snap label that does not parse, and null for any other
+// label (unconfined, an SELinux context, empty), which says nothing about a
+// sandbox. The instance key stays in the identity, so two installs of one snap
+// do not match each other.
 export function parseSnapLabel(label) {
     if (typeof label !== 'string') return null;
     // "snap.firefox.firefox (enforce)", maybe with a trailing NUL or newline.
     const text = label.replace(/\0.*$/s, '').trim().replace(/\s+\([a-z]+\)$/, '');
     if (!text.startsWith('snap.')) return null;
-    const name = text.split('.')[1] ?? '';
-    return SNAP_NAME.test(name) ? `snap:${name}` : UNKNOWN;
+    const instance = text.split('.')[1] ?? '';
+    return validSnapInstance(instance) ? `snap:${instance}` : UNKNOWN;
 }
 
 // May `caller` ({sender, identity}) replace a notification whose owner
