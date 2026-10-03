@@ -3677,6 +3677,9 @@ exit 0"#;
                 })
             })
         };
+        // This read happens outside a reload, so a failure here needs its own
+        // retry, or the cache keeps the value from before until the next change.
+        crate::cfgwatch::retry_failed_read(&self.loop_handle);
         let Some(file) = file else { return };
         // ONE long-lived reaper (not a thread per ring). The compositor thread
         // only does a non-blocking send — NEVER a wait()/kill() (those can stall
