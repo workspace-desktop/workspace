@@ -280,4 +280,34 @@ mod tests {
             .await;
         assert_eq!(info.response_code, ResponseCode::NoError);
     }
+
+    /// hickory's UDP listener queues every reply on one 32-slot channel, but it
+    /// hands each datagram its own clone of the sender, and the channel always
+    /// takes one message from a fresh sender. So a flood of SERVFAILs cannot
+    /// fill the queue and push real answers out. This pins that down in case a
+    /// hickory upgrade changes it.
+    #[tokio::test]
+    async fn overload_replies_never_fill_the_udp_reply_queue() {
+        let bounded = Bounded::new(Stalls(Arc::new(Notify::new())), 0);
+        let (socket_handle, mut sent) = BufDnsStreamHandle::new(client());
+        for id in 0..200 {
+            let response = ResponseHandle::new(
+                client(),
+                socket_handle.with_remote_addr(client()),
+                Protocol::Udp,
+            );
+            let info = bounded
+                .handle_request::<_, TokioTime>(&query(id), response)
+                .await;
+            assert_eq!(info.response_code, ResponseCode::ServFail);
+        }
+        drop(socket_handle);
+        let mut queued = 0;
+        while let Some(wire) = sent.next().await {
+            let answer = Message::from_vec(wire.bytes()).unwrap();
+            assert_eq!(answer.metadata.id, queued);
+            queued += 1;
+        }
+        assert_eq!(queued, 200);
+    }
 }
