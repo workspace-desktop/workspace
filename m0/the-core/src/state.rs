@@ -3956,7 +3956,7 @@ exit 0"#;
     /// The screen is the one under the window's centre (as for Windows1's
     /// `output`), else the first it overlaps; mirrors are skipped, they only copy
     /// another screen.
-    fn window_scale(&self, window: &smithay::desktop::Window) -> f64 {
+    pub(crate) fn window_scale(&self, window: &smithay::desktop::Window) -> f64 {
         let Some(loc) = self.space.element_location(window) else {
             return 1.0;
         };
@@ -3977,6 +3977,57 @@ exit 0"#;
             })
             .map(|o| o.current_scale().fractional_scale())
             .unwrap_or(1.0)
+    }
+
+    /// The fractional scale a new surface should start at: its window's (by the
+    /// same rule as [`Self::window_scale`], so the per-commit check that skips
+    /// unchanged scales agrees with it), else its layer surface's output, else
+    /// the first screen. Subsurface parents and xdg popup parents lead to the
+    /// window. A surface with no role yet gets the first screen's scale and is
+    /// seeded again when it becomes a popup or a subsurface.
+    pub(crate) fn surface_scale(
+        &self,
+        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    ) -> f64 {
+        use smithay::wayland::compositor::get_parent;
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        if let Some(parent) = self
+            .popups
+            .find_popup(&root)
+            .and_then(|p| smithay::desktop::find_popup_root_surface(&p).ok())
+        {
+            root = parent;
+        }
+        if let Some(w) = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+        {
+            return self.window_scale(w);
+        }
+        self.space
+            .outputs()
+            .find(|o| {
+                smithay::desktop::layer_map_for_output(o)
+                    .layer_for_surface(&root, smithay::desktop::WindowSurfaceType::ALL)
+                    .is_some()
+            })
+            .or_else(|| self.space.outputs().next())
+            .map(|o| o.current_scale().fractional_scale())
+            .unwrap_or(1.0)
+    }
+
+    /// Send a new popup or subsurface (and anything below it) the scale of the
+    /// window it belongs to. Clients often create the fractional-scale object
+    /// before the role, when the parent is not known yet.
+    pub(crate) fn seed_surface_scale(
+        &self,
+        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    ) {
+        set_scale_tree(surface, self.surface_scale(surface));
     }
 
     /// Re-send one window's preferred scale if the output under it has a different

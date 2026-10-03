@@ -68,6 +68,12 @@ impl CompositorHandler for TheCore {
         &mut self.compositor_state
     }
 
+    fn new_subsurface(&mut self, surface: &WlSurface, _parent: &WlSurface) {
+        // Its fractional-scale object may predate the role: send it the scale of
+        // the window it now belongs to.
+        self.seed_surface_scale(surface);
+    }
+
     fn new_surface(&mut self, surface: &WlSurface) {
         // Upstream workaround (smithay 0.7.0): when a client destroys its
         // zwlr_layer_surface role object, smithay resets the surface's cached
@@ -393,7 +399,11 @@ impl XdgShellHandler for TheCore {
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
         self.unconstrain_popup(&surface);
+        let wl = surface.wl_surface().clone();
         let _ = self.popups.track_popup(PopupKind::Xdg(surface));
+        // The fractional-scale object may predate the role: send the popup its
+        // window's scale now that the parent is known.
+        self.seed_surface_scale(&wl);
     }
 
     fn minimize_request(&mut self, surface: ToplevelSurface) {
@@ -2165,33 +2175,10 @@ delegate_output!(TheCore);
 
 impl smithay::wayland::fractional_scale::FractionalScaleHandler for TheCore {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
-        // Seed from the output the surface is ACTUALLY on (walk to the root:
-        // popups/subsurfaces create their own fractional objects). Only a
-        // not-yet-mapped surface falls back to the first output — and gets
-        // corrected by update_preferred_scales the moment it maps.
-        let mut root = surface.clone();
-        while let Some(parent) = get_parent(&root) {
-            root = parent;
-        }
-        let output = self
-            .space
-            .elements()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
-            .and_then(|w| self.space.outputs_for_element(w).first().cloned())
-            .or_else(|| {
-                self.space
-                    .outputs()
-                    .find(|o| {
-                        smithay::desktop::layer_map_for_output(o)
-                            .layer_for_surface(&root, WindowSurfaceType::ALL)
-                            .is_some()
-                    })
-                    .cloned()
-            })
-            .or_else(|| self.space.outputs().next().cloned());
-        let scale = output
-            .map(|o| o.current_scale().fractional_scale())
-            .unwrap_or(1.0);
+        // Seed from the window or layer surface this one belongs to, by the same
+        // rule the later per-window updates use. A surface without a role yet
+        // gets the first screen's scale; new_popup and new_subsurface correct it.
+        let scale = self.surface_scale(&surface);
         with_states(&surface, |states| {
             smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| {
                 fs.set_preferred_scale(scale);
