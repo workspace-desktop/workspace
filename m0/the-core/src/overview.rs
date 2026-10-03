@@ -1517,6 +1517,43 @@ pub fn window_at(
 
 // --- rendering -----------------------------------------------------------------------
 
+/// Is `surface` the live system modal (the-prompt)? Frame builders leave it out of
+/// their own layer passes because [`modal_elements`] draws it on top of everything.
+pub(crate) fn is_live_modal(state: &TheCore, surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface) -> bool {
+    state.modal.as_ref().is_some_and(|m| m.alive() && m == surface)
+}
+
+/// The live system modal's surface tree and popups, if it is mapped on `output`.
+///
+/// Every frame builder (udev, winit, captures) puts these first, under only the
+/// cursor, and every layer pass skips the modal via [`is_live_modal`]. So nothing
+/// else can be drawn over the prompt while it is up: not another client's Overlay
+/// layer or popup, not a fullscreen window, not the overview or the shell chrome.
+pub(crate) fn modal_elements<R>(
+    state: &TheCore,
+    renderer: &mut R,
+    output: &Output,
+) -> Vec<WaylandSurfaceRenderElement<R>>
+where
+    R: Renderer + ImportAll,
+    R::TextureId: Clone + 'static,
+{
+    let mut out = Vec::new();
+    let Some(modal) = state.modal.as_ref().filter(|m| m.alive()) else {
+        return out;
+    };
+    let oscale = output.current_scale().fractional_scale();
+    let map = layer_map_for_output(output);
+    let Some(layer) = map.layer_for_surface(modal, smithay::desktop::WindowSurfaceType::TOPLEVEL) else {
+        return out;
+    };
+    let Some(g) = map.layer_geometry(layer) else {
+        return out;
+    };
+    surface_tree_with_popups(renderer, layer.wl_surface(), g.loc, 1.0, oscale, &mut out);
+    out
+}
+
 /// One surface's rendered tree PLUS its xdg popups, popups on top (front-to-back
 /// element order). Without the popups an open menu would vanish from the shrunken
 /// scene — and for chrome layers it would stay HIT-TESTABLE (chrome_surface_under
@@ -1913,7 +1950,8 @@ where
     {
         let map = layer_map_for_output(output);
         for kind in [WlrLayer::Overlay, WlrLayer::Top] {
-            for l in map.layers().rev().filter(|l| l.layer() == kind) {
+            // The modal is drawn on top by the frame builder (`modal_elements`).
+            for l in map.layers().rev().filter(|l| l.layer() == kind && !is_live_modal(state, l.wl_surface())) {
                 let Some(g) = map.layer_geometry(l) else {
                     continue;
                 };
@@ -2068,8 +2106,11 @@ where
             // an Overlay layer and its freeze is captured a few frames later, so now that
             // mapping no longer closes the overview (handlers::layer_mapped) it would
             // otherwise appear in its own capture. Live renders keep it, obviously.
+            // The modal is drawn on top by the frame builder (`modal_elements`).
             for l in map.layers().rev().filter(|l| {
-                l.layer() == kind && !(for_capture && l.namespace() == "theshell-shot")
+                l.layer() == kind
+                    && !(for_capture && l.namespace() == "theshell-shot")
+                    && !is_live_modal(state, l.wl_surface())
             }) {
                 let Some(g) = map.layer_geometry(l) else {
                     continue;

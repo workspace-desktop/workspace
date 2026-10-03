@@ -117,7 +117,9 @@ function readManifest(dir) {
     }
 }
 
-function scanRoot(root, origin) {
+// `strict` makes a root that exists but cannot be read throw instead of
+// looking empty. A root that does not exist is empty either way.
+function scanRoot(root, origin, { strict = false } = {}) {
     const out = [];
     let en = null;
     try {
@@ -138,7 +140,10 @@ function scanRoot(root, origin) {
                 broken: !manifest,
             });
         }
-    } catch (e) { /* root absent */
+    } catch (e) {
+        const absent = e instanceof GLib.Error && (e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND) ||
+            e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_DIRECTORY));
+        if (strict && !absent) throw new Error(`${root} could not be read (${e.message})`);
     } finally {
         try { en?.close(null); } catch (e) { /* closed */ }
     }
@@ -231,7 +236,194 @@ async function listArchive(zipPath) {
     throw new Error('Could not read the archive (neither bsdtar nor unzip is available).');
 }
 
-async function installZip(zipPath) {
+// The path as the kernel sees it: every symlink component resolved, so the
+// ownership walk below looks at the directories that really hold the files and
+// not at the names that point there. From the first component that does not
+// exist, the rest of the path is kept as given. Every symlink followed on the
+// way is reported too, so its own parents can be judged. Another account can
+// re-point an alias that sits in its directory, whatever the alias points at
+// today. Returns `null` for a link loop.
+function realPath(path, links = []) {
+    // Components are resolved IN FILESYSTEM ORDER: a `..` applies to whatever the
+    // components before it resolved to, links included, never to the name as
+    // written. Normalising `..` away first (canonicalize_filename does) would
+    // turn `pivot/../checkout` with `pivot -> /srv/shared/sub` into a different
+    // directory than the kernel opens (review).
+    const queue = path.split('/').filter(Boolean);
+    let cur = '/';
+    let hops = 0;
+    while (queue.length) {
+        const part = queue.shift();
+        if (part === '.') continue;
+        if (part === '..') { cur = GLib.path_get_dirname(cur); continue; }
+        const next = GLib.build_filenamev([cur, part]);
+        let info;
+        try {
+            info = Gio.File.new_for_path(next).query_info(
+                'standard::is-symlink,standard::symlink-target',
+                Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
+                null
+            );
+        } catch (e) {
+            return { path: GLib.build_filenamev([next, ...queue]), links }; // absent from here on
+        }
+        if (info.get_is_symlink()) {
+            if (++hops > 40) return null;
+            links.push(next);
+            const target = info.get_symlink_target() || '';
+            if (GLib.path_is_absolute(target)) cur = '/';
+            queue.unshift(...target.split('/').filter(Boolean));
+            continue;
+        }
+        cur = next;
+    }
+    return { path: cur, links };
+}
+
+// One path component and everything above it, NOT following links: owned by
+// root or by the user, and (for a directory) not group/other-writable, except
+// a sticky world-writable directory such as /tmp where others may create
+// entries but cannot rename or remove ours. Absent components are skipped:
+// the ancestors that exist decide. Returns the reason it fails, or null.
+function chainProblem(path, { strictLeaf = false } = {}) {
+    let p = path;
+    let leaf = true;
+    for (;;) {
+        let info;
+        try {
+            info = Gio.File.new_for_path(p).query_info(
+                'unix::mode,owner::user,standard::type,standard::is-symlink',
+                Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
+                null
+            );
+        } catch (e) {
+            info = null;
+        }
+        if (info) {
+            const owner = info.get_attribute_string('owner::user');
+            if (owner !== 'root' && owner !== GLib.get_user_name()) return `${p} is owned by ${owner}`;
+            if (!info.get_is_symlink()) {
+                if (info.get_file_type() !== Gio.FileType.DIRECTORY) return `${p} is not a directory`;
+                const mode = info.get_attribute_uint32('unix::mode');
+                // The sticky exception is for ANCESTORS (/tmp): others may add
+                // entries there but not touch ours. The leaf is where the entries
+                // ARE, so a sticky writable root still lets another account add
+                // an extension of its own to it. No exception there.
+                if (mode & 0o022 && !(mode & 0o1000 && !(strictLeaf && leaf))) return `${p} is group/other-writable`;
+            }
+        }
+        leaf = false;
+        const parent = GLib.path_get_dirname(p);
+        if (parent === p) return null;
+        p = parent;
+    }
+}
+
+// The bar's rule (the-bar/extensions.js trustedRoot), kept identical to it
+// until the shared library extraction. A root is only as trustworthy as the
+// directories above it. If another account can write to the root or any
+// ancestor, it can swap the extension directory between the trust check and
+// the import. Three chains are judged: the path as written, every symlink
+// followed on the way (each with its own parents), and the resolved path.
+// Returns the resolved path to use as the root, or throws with the reason.
+export function trustedRoot(root) {
+    const resolved = realPath(root);
+    if (!resolved) throw new Error(`${root}: symlink loop`);
+    for (const chain of resolved.links) {
+        const problem = chainProblem(chain);
+        if (problem) throw new Error(problem);
+    }
+    for (const chain of [root, resolved.path]) {
+        const problem = chainProblem(chain, { strictLeaf: true });
+        if (problem) throw new Error(problem);
+    }
+    return resolved.path;
+}
+
+// The extra roots the bar loads, as the directories they resolve to: the
+// THESHELL_EXTENSION_ROOTS entries trustedRoot accepts, without duplicates and
+// without the fixed roots (built-in, system, user), which keep their own rank
+// (the-bar/extensions.js EXTRA_ROOTS). A fixed root is matched in every
+// spelling that reaches the same directory: as written, canonicalised, and
+// resolved through links. Listing the user dir as an extra root must not make
+// the user's own installs look shipped. `onIgnored(path, error)` hears about
+// each root trustedRoot refuses.
+export function loadedExtraRoots({ onIgnored = () => {} } = {}) {
+    const fixed = new Set();
+    for (const f of [BUILTIN_DIR, ...SYSTEM_DIRS, USER_DIR]) {
+        fixed.add(f);
+        fixed.add(GLib.canonicalize_filename(f, null));
+        const real = realPath(f);
+        if (real) fixed.add(real.path);
+    }
+    const out = [];
+    for (const p of EXTRA_ROOTS) {
+        let resolved;
+        try {
+            resolved = trustedRoot(p);
+        } catch (e) {
+            onIgnored(p, e);
+            continue;
+        }
+        if (!fixed.has(resolved) && !out.includes(resolved)) out.push(resolved);
+    }
+    return out;
+}
+
+// The uuids that ship with the shell, the distribution or the session: every
+// extension in the built-in, system and loaded extra roots, by manifest uuid
+// and by folder name, since the bar keys on the manifest and the folder name
+// is the convention. A user copy outranks all of these roots in the bar.
+// Throws when a root exists but cannot be read: a partial list would let a
+// registry take a uuid it was never checked against.
+export function builtinUuids() {
+    const strict = { strict: true };
+    const out = new Set();
+    for (const e of [
+        scanRoot(BUILTIN_DIR, 'built-in', strict),
+        ...SYSTEM_DIRS.map((r) => scanRoot(r, 'system', strict)),
+        ...loadedExtraRoots().map((r) => scanRoot(r, 'extra', strict)),
+    ].flat()) {
+        out.add(e.uuid);
+        out.add(GLib.path_get_basename(e.path));
+    }
+    return out;
+}
+
+// builtinUuids, or the Error it threw. registryRefusal refuses every uuid when
+// it gets an Error, so a listing still shows the entries but offers none.
+export function reservedUuids() {
+    try {
+        return builtinUuids();
+    } catch (e) {
+        return e;
+    }
+}
+
+// A registry download may not take a built-in's uuid. A user copy of a built-in
+// overrides it, which is fine when the user picked the file, but a registry
+// entry named "Weather" must not be able to replace system-control@theshell.
+// The @theshell suffix is the project's own namespace, so it is refused in any
+// letter case, even when this install does not ship that uuid yet.
+// Returns why a registry entry with this uuid is refused, as a phrase that
+// follows "This registry entry", or null when it may install. Pass `builtins`
+// (from reservedUuids) to check many entries against one scan of the roots.
+export function registryRefusal(uuid, builtins = reservedUuids()) {
+    if (!safeUuid(uuid)) return 'has an invalid uuid';
+    if (builtins instanceof Error) return `cannot be checked, because ${builtins.message}`;
+    if (builtins.has(uuid)) return `uses the uuid ${uuid}, which a built-in, system or session extension already has`;
+    if (uuid.toLowerCase().endsWith('@theshell')) return `uses the uuid ${uuid}, and the @theshell namespace is reserved for the shell's own extensions`;
+    return null;
+}
+
+export function registryMayInstall(uuid, builtins = reservedUuids()) {
+    return registryRefusal(uuid, builtins) === null;
+}
+
+// `expectUuid`, when set, is the uuid the caller was promised (a registry
+// entry's). The archive's own manifest must name the same uuid, or nothing is
+// installed. Local installs leave it unset: the user chose that file.
+async function installZip(zipPath, { expectUuid = null } = {}) {
     // Extract to a staging dir, find the extension root (the dir containing
     // metadata.json — either the zip root or a single top-level folder), then
     // move it into place under its uuid.
@@ -298,6 +490,9 @@ async function installZip(zipPath) {
             extRoot = found.path;
         }
         const manifest = readManifest(extRoot);
+        if (expectUuid !== null && manifest.uuid !== expectUuid) {
+            throw new Error(`The registry lists this extension as ${expectUuid}, but the download contains ${manifest.uuid}. Nothing was installed.`);
+        }
         await placeInUserDir(extRoot, manifest.uuid);
         return manifest;
     } finally {
@@ -312,13 +507,26 @@ async function installZip(zipPath) {
 async function placeInUserDir(srcRoot, uuid) {
     GLib.mkdir_with_parents(USER_DIR, 0o755);
     const staging = GLib.build_filenamev([USER_DIR, `.staging-${GLib.uuid_string_random()}`]);
+    // Private from the start: the copy keeps the source's file modes until the
+    // chmod below, and a group- or other-writable file in a directory others can
+    // enter could be rewritten after the uuid check, or held open for writing
+    // past the chmod. Nobody else can enter a 0700 directory. copyRecursive
+    // fills the existing directory and leaves its mode alone.
+    if (GLib.mkdir(staging, 0o700) !== 0) throw new Error('Could not create a staging folder for the install.');
     try {
         copyRecursive(srcRoot, staging);
         // The staged copy DROPS symlinks (copyRecursive refuses them), so a
         // source whose metadata.json was a symlink stages without a manifest —
         // re-validate the staging dir, not just the source, before swapping.
-        if (!readManifest(staging)) {
+        const staged = readManifest(staging);
+        if (!staged) {
             throw new Error('Staged copy has no valid metadata.json (symlinked or unreadable in the source?).');
+        }
+        // The copy is what lands, so its uuid is the one that must match the
+        // folder it lands in. A source folder edited between the caller's read
+        // and this copy would otherwise install uuid B under the name A.
+        if (staged.uuid !== uuid) {
+            throw new Error(`The extension changed while it was being copied: it now says ${staged.uuid}, not ${uuid}. Nothing was installed.`);
         }
         // The bar's trust gate refuses group/world-writable files; a silently
         // failed chmod would install an extension the bar then won't load.
@@ -489,6 +697,11 @@ export async function fetchIndex() {
 
 export async function installFromRegistry(entry) {
     if (!entry.url || !entry.sha256) throw new Error('Registry entry is missing url/sha256.');
+    if (!safeUuid(entry.uuid)) throw new Error('The registry entry has no valid uuid, so it was not installed.');
+    // Checked before the download as well as by the uuid match after it: an
+    // entry that claims a built-in's uuid is refused without fetching anything.
+    const refusal = registryRefusal(entry.uuid);
+    if (refusal) throw new Error(`This registry entry ${refusal}. Nothing was installed.`);
     // https only — except loopback, so a local dev registry works.
     if (!registryUrlAllowed(entry.url)) {
         throw new Error('Registry downloads must be https (or http to this machine).');
@@ -507,7 +720,7 @@ export async function installFromRegistry(entry) {
         if (sum !== entry.sha256.toLowerCase()) {
             throw new Error('Checksum mismatch. The download does not match the registry, so it was not installed.');
         }
-        return await installZip(tmp);
+        return await installZip(tmp, { expectUuid: entry.uuid });
     } finally {
         try { Gio.File.new_for_path(tmp).delete(null); } catch (e) { /* gone */ }
     }
@@ -741,14 +954,16 @@ function build(ctx) {
                 const installed = new Set(scanRoot(USER_DIR, 'user').map((e) => e.uuid));
                 // Say which registry an entry came from once there are several.
                 const multiRegistry = new Set(entries.map((e) => e.registry)).size > 1;
+                const builtins = reservedUuids();
                 for (const entry of entries) {
                     // A malformed (null/primitive) entry must not abort the loop
                     // and hide every valid extension after it.
                     if (!entry || typeof entry !== 'object' || typeof entry.uuid !== 'string') continue;
                     const compatible = entry['api-version'] === undefined || entry['api-version'] === 1;
+                    const refusal = registryRefusal(entry.uuid, builtins);
                     const btn = new Gtk.Button({
                         label: installed.has(entry.uuid) ? 'Reinstall' : 'Install',
-                        sensitive: compatible,
+                        sensitive: compatible && !refusal,
                     });
                     btn.connect('clicked', guarded(async () => {
                         btn.set_sensitive(false);
@@ -756,7 +971,7 @@ function build(ctx) {
                         try {
                             const m = await installFromRegistry(entry);
                             btn.set_label('Installed ✓');
-                            status.set_label(`Installed ${m.name}. Auto-mount bars pick it up now; add it to opt-in bars from their editor.`);
+                            status.set_label(`Installed ${m.name} (${m.uuid}). Auto-mount bars pick it up now; add it to opt-in bars from their editor.`);
                             rebuild();
                         } catch (e) {
                             btn.set_sensitive(true);
@@ -771,7 +986,8 @@ function build(ctx) {
                         // serving several indexes) must read as two.
                         multiRegistry && entry.registry
                             ? entry.registry.replace(/^https?:\/\//, '').replace(/\/[^/]*$/, '') : null,
-                        compatible ? null : 'needs a newer shell']
+                        compatible ? null : 'needs a newer shell',
+                        refusal ? `${refusal}, so it cannot be installed` : null]
                         .filter(Boolean).join(' · ');
                     const r = row(entry.name || entry.uuid,
                         `${entry.description || ''}${bits ? `\n${bits}` : ''}`, btn);
