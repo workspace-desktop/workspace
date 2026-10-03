@@ -26,19 +26,36 @@ const PANEL_WIDTH = 360;
 // spawn does not stack another one behind it.
 const PROBE_TIMEOUT_MS = 5000;
 
-// The polled status probes go through here (see spawn's `probe`).
+// The indicator status probes go through here (see spawn's `probe`).
 const probeSpawn = (ctx, life, argv, onDone) => spawn(ctx, life, argv, onDone, { probe: true });
+
+// A status read that fails (a non-zero exit, a probe killed at PROBE_TIMEOUT_MS, a
+// D-Bus error) is not an answer. The event sources that replaced the old poll do
+// not fire again for a state that has not changed, so a failure taken as "nothing
+// in use" would stay on screen. The read runs again after each of these delays.
+const PROBE_RETRY_MS = [1000, 2000, 4000, 8000];
+
+// Runs `again` after the delay for `attempt` (0 for the first retry) and returns
+// true, or returns false once every retry is used up.
+function retryLater(ctx, life, attempt, again) {
+    if (attempt >= PROBE_RETRY_MS.length) return false;
+    ctx.timeoutAdd(PROBE_RETRY_MS[attempt], () => {
+        if (life.alive()) again();
+        return ctx.GLib.SOURCE_REMOVE;
+    });
+    return true;
+}
 
 // Spawn argv, capture stdout, call back (ok, stdout). Never throws to the caller, never
 // blocks. `life` gates the completion (a cancelled/disposed instance is a no-op) and its
 // Cancellable aborts the in-flight op on reload. Returns the Subprocess (or null).
 //
-// `{ probe: true }` is for the polled status commands, and ONLY those: the 10 s poll
-// spawned every probe on every tick whether or not the previous one had returned,
-// so a hung nmcli accumulated a child per tick; and a reload cancelled the read but
-// never the child. A probe that is still running is not spawned again — the new
+// `{ probe: true }` is for the indicator status commands, and ONLY those. When they
+// ran on a 10 s poll, every tick spawned every probe whether or not the previous one
+// had returned, so a hung nmcli accumulated a child per tick; and a reload cancelled
+// the read but never the child. A probe that is still running is not spawned again. The new
 // caller's callback is queued on the running one, so its generation still gets
-// the answer — a probe past PROBE_TIMEOUT_MS is killed, and a reload kills every
+// the answer. A probe past PROBE_TIMEOUT_MS is killed, and a reload kills every
 // probe still running. A user action (`nmcli connection up`, `bluetoothctl
 // connect`, `ddcutil setvcp`) legitimately takes longer than that and is never
 // coalesced or killed.
@@ -97,11 +114,418 @@ function spawn(ctx, life, argv, onDone, { probe = false } = {}) {
     return proc;
 }
 
-// Is `exe` on PATH? (gates optional CLI backends like ddcutil.) `exe` is passed as a POSITIONAL
-// arg ($1), never interpolated into the script, so it can't inject a shell even if a future
-// caller passes a config-derived name. `command -v` is a POSIX builtin (needs a shell).
+// Is `exe` on PATH? (gates optional CLI backends like bluetoothctl.) The lookup runs in
+// this process. It only stats the PATH directories, so it forks nothing and every bar
+// can afford it at enable time.
 function hasExe(ctx, life, exe, cb) {
-    spawn(ctx, life, ['sh', '-c', 'command -v "$1" >/dev/null 2>&1', 'sh', exe], (ok) => cb(ok));
+    let found = false;
+    try {
+        found = !!ctx.GLib.find_program_in_path(exe);
+    } catch (e) {
+        found = false;
+    }
+    if (life.alive()) cb(found);
+}
+
+// lineChild reads a child's stdout this many bytes at a time, and drops any line
+// longer than MAX_LINE_BYTES. The lines the bar acts on (pactl subscribe events,
+// pw-mon headers, ids and types) are under 100 bytes.
+const READ_CHUNK_BYTES = 8192;
+export const MAX_LINE_BYTES = 4096;
+
+// Returns a feeder for raw byte chunks that calls onLine(Uint8Array) for each
+// complete line, without its newline. A line longer than maxLen is dropped, along
+// with everything up to its newline, so at most maxLen bytes are ever buffered.
+export function lineSplitter(maxLen, onLine) {
+    let parts = [];
+    let size = 0;
+    let skipping = false;
+    return (chunk) => {
+        let start = 0;
+        while (start < chunk.length) {
+            const nl = chunk.indexOf(0x0a, start);
+            const end = nl === -1 ? chunk.length : nl;
+            if (!skipping) {
+                if (size + end - start > maxLen) {
+                    skipping = true;
+                    parts = [];
+                    size = 0;
+                } else if (end > start) {
+                    // A copy, because the caller may reuse the chunk's memory.
+                    parts.push(chunk.slice(start, end));
+                    size += end - start;
+                }
+            }
+            if (nl === -1) return;
+            if (!skipping) {
+                const line = new Uint8Array(size);
+                let at = 0;
+                for (const part of parts) {
+                    line.set(part, at);
+                    at += part.length;
+                }
+                onLine(line);
+            }
+            parts = [];
+            size = 0;
+            skipping = false;
+            start = nl + 1;
+        }
+    };
+}
+
+// A long-lived child whose stdout is read line by line (`pactl subscribe`, `pw-mon`).
+// When it exits it is started again after a delay that doubles from 5 s up to 5 min,
+// so a PipeWire restart does not leave the bar deaf for the rest of the session. The
+// delay resets once a child has lived for a minute. A program that is not on PATH is
+// never started. A reload kills the child. Lines are decoded without failing on bad
+// UTF-8. pw-mon prints property strings that any PipeWire client can set, and a
+// strict decode would end the stream on every restart. For the same reason a line
+// longer than MAX_LINE_BYTES is dropped unread (see lineSplitter), and stdout is read
+// in chunks at idle priority, so a client that sets a huge property can neither grow
+// the bar's memory nor hold off its redraws. `onStart(restarted)` runs each time a
+// child starts; returns false when the program is missing.
+function lineChild(ctx, life, argv, { onStart = null, onLine }) {
+    const { Gio, GLib } = ctx;
+    let have = false;
+    try {
+        have = !!GLib.find_program_in_path(argv[0]);
+    } catch (e) {
+        have = false;
+    }
+    if (!have) return false;
+    let proc = null;
+    let retryId = 0;
+    let delay = 5;
+    let starts = 0;
+    life.onCleanup(() => {
+        if (retryId) {
+            GLib.source_remove(retryId);
+            retryId = 0;
+        }
+        if (proc) {
+            try { proc.force_exit(); } catch (e) { /* already gone */ }
+            proc = null;
+        }
+    });
+    const decoder = new TextDecoder('utf-8', { fatal: false });
+    const scheduleRetry = () => {
+        if (!life.alive() || retryId) return;
+        retryId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, delay, () => {
+            retryId = 0;
+            start();
+            return GLib.SOURCE_REMOVE;
+        });
+        delay = Math.min(300, delay * 2);
+    };
+    const start = () => {
+        if (!life.alive()) return;
+        let p;
+        try {
+            p = Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
+        } catch (e) {
+            scheduleRetry();
+            return;
+        }
+        proc = p;
+        const startedAt = GLib.get_monotonic_time();
+        try {
+            onStart?.(starts++ > 0);
+        } catch (e) {
+            ctx.logError(e, `${argv[0]}: start handler threw`);
+        }
+        const stdout = p.get_stdout_pipe();
+        const feed = lineSplitter(MAX_LINE_BYTES, (bytes) => {
+            try {
+                onLine(decoder.decode(bytes));
+            } catch (e) {
+                ctx.logError(e, `${argv[0]}: line handler threw`);
+            }
+        });
+        const loop = () => stdout.read_bytes_async(READ_CHUNK_BYTES, GLib.PRIORITY_DEFAULT_IDLE, life.cancel, (s, res) => {
+            if (!life.alive()) return;
+            let chunk = null;
+            try {
+                const bytes = s.read_bytes_finish(res);
+                chunk = bytes && bytes.get_size() > 0 ? bytes.toArray() : null;
+            } catch (e) {
+                chunk = null;
+            }
+            if (chunk === null) {
+                // End of stream or a read error means the child is gone or going.
+                try { p.force_exit(); } catch (e) { /* already gone */ }
+                if (proc === p) proc = null;
+                if (GLib.get_monotonic_time() - startedAt > 60 * 1e6) delay = 5;
+                scheduleRetry();
+                return;
+            }
+            feed(chunk);
+            loop();
+        });
+        loop();
+    };
+    start();
+    return true;
+}
+
+// Every mode string Workspaces1.SetLayout accepts that tiles something, as the
+// core's LayoutKind::from_mode spells them (m0/the-core/src/layout/mod.rs). The
+// Tiling pill sends `layout.tilingMode` from config.json, and a hand-edited value
+// outside this list would only get an InvalidArgs error back, so it falls back to
+// 'mixed' instead.
+export const TILING_MODES = [
+    'tiled', 'bsp', 'mixed', 'mixed-bsp', 'mixed-rows', 'mixed-row', 'rows', 'row',
+    'monocle', 'stack', 'spiral', 'dwindle', 'smeary', 'smeary-horizontal',
+    'smeary-vertical', 'rio',
+];
+
+// The mode the Tiling pill turns on is config's `layout.tilingMode` when the core
+// accepts it, else 'mixed' (the Settings default).
+export function tilingModeFrom(configured) {
+    if (typeof configured !== 'string') return 'mixed';
+    const m = configured.toLowerCase();
+    return TILING_MODES.includes(m) ? m : 'mixed';
+}
+
+// The display numbers in `ddcutil detect --brief` output.
+export function parseDdcDisplays(out) {
+    const displays = [];
+    for (const m of String(out).matchAll(/^Display\s+(\d+)/gm)) {
+        const n = parseInt(m[1], 10);
+        if (Number.isFinite(n) && n > 0 && n < 100 && !displays.includes(n)) displays.push(n);
+    }
+    return displays;
+}
+
+// pw-mon (run with -o -a) prints one block per PipeWire registry event: a header
+// line ("added:", "changed:" or "removed:"), then "\tid: N", and for added objects
+// "\ttype: PipeWire:Interface:<Kind> (version V)". A "removed:" block carries only
+// the id. Returns a line feeder that answers true when a node was added or a known
+// node was removed. Only nodes count, because every pw-cli or wpctl run adds and
+// removes a Client object, so reacting to those would make the privacy probe
+// trigger itself. Past PW_MAX_NODES an added node still triggers but is not stored,
+// so its removal does not. A removal of an unknown id cannot trigger instead,
+// because a "removed:" block carries no type, and every pw-cli run ends with one
+// for its own client, so the probe would trigger itself forever. Opening the panel re-reads privacy anyway.
+const PW_MAX_NODES = 8192;
+export function pwMonNodeEvents() {
+    const nodes = new Set();
+    let kind = null; // header of the block being read, until its id/type is seen
+    let id = null;
+    return (line) => {
+        const head = /^(added|changed|removed):$/.exec(line);
+        if (head) {
+            kind = head[1];
+            id = null;
+            return false;
+        }
+        if (kind === null) return false;
+        if (id === null) {
+            const m = /^\tid: (\d+)$/.exec(line);
+            if (!m) return false;
+            id = m[1];
+            if (kind === 'removed') {
+                kind = null;
+                return nodes.delete(id);
+            }
+            return false;
+        }
+        if (/^\ttype: /.test(line)) {
+            const isNode = /^\ttype: PipeWire:Interface:Node[ (]/.test(line) || line === '\ttype: PipeWire:Interface:Node';
+            const added = kind === 'added';
+            kind = null;
+            if (!isNode || !added) return false;
+            if (nodes.size < PW_MAX_NODES) nodes.add(id);
+            return true;
+        }
+        return false;
+    };
+}
+
+// What life.onAudioEvent listeners get when `pactl subscribe` starts again after
+// it exited, and every AUDIO_POLL_S when there is no pactl to subscribe to.
+// Anything could have changed in between, so re-read everything.
+const AUDIO_RESTART = '\0restart';
+const AUDIO_POLL_S = 10;
+
+// `ddcutil detect` walks every I2C bus and takes seconds. Each bar ran it at enable,
+// so three screens meant three probes of the same buses at login. Now the first bar
+// that needs the answer takes a lock file in $XDG_RUNTIME_DIR/theshell, probes, and
+// writes the output to a cache file. Other bars wait for the lock to go away and read
+// the cache, which stays valid for DDC_CACHE_S. A detect still running after
+// DDC_DETECT_MAX_S is killed, so a lock older than DDC_LOCK_STALE_S belongs to a bar
+// that died mid-probe and is taken over. A waiting bar checks once a second for
+// longer than that, so it either reads the cache or takes the lock over itself, and
+// never gives up on a probe that is still running. Only a successful probe
+// is cached, so a transient I2C failure is not handed to every other bar. `cb` gets
+// the display numbers (an empty list when ddcutil ran and found none), or null when
+// there is no answer. That happens when the probe failed, or when this bar gave up
+// waiting for another bar's probe. The caller then tries again on the next panel open.
+const DDC_CACHE_S = 300;
+const DDC_DETECT_MAX_S = 120;
+const DDC_LOCK_STALE_S = DDC_DETECT_MAX_S + 30;
+const DDC_WAIT_TRIES = DDC_LOCK_STALE_S + 10; // one second apart
+
+function ddcDetect(ctx, life, cb) {
+    const { Gio, GLib } = ctx;
+    const probe = (done) => {
+        let finished = false;
+        const proc = spawn(ctx, life, ['ddcutil', 'detect', '--brief'], (ok, out) => {
+            finished = true;
+            done(ok, ok ? out : '');
+        });
+        if (!proc) return;
+        ctx.timeoutAddSeconds(DDC_DETECT_MAX_S, () => {
+            // Killed, the probe answers as failed and the lock is released.
+            if (!finished) {
+                try { proc.force_exit(); } catch (e) { /* already gone */ }
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+    };
+    let dir = null;
+    try {
+        dir = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'theshell']);
+        if (GLib.mkdir_with_parents(dir, 0o700) !== 0) dir = null;
+    } catch (e) {
+        dir = null;
+    }
+    const answer = (ok, text) => cb(ok ? parseDdcDisplays(text) : null);
+    if (!dir) {
+        probe(answer);
+        return;
+    }
+    const cache = Gio.File.new_for_path(GLib.build_filenamev([dir, 'ddcutil-detect.txt']));
+    const lock = Gio.File.new_for_path(GLib.build_filenamev([dir, 'ddcutil-detect.lock']));
+    // The lock holds a token unique to this attempt. A bar whose probe hung past
+    // DDC_LOCK_STALE_S may have had its lock taken over, and must not delete the
+    // lock of the bar that took it over when its own probe finally returns.
+    const token = `${GLib.get_real_time()}-${GLib.random_int()}`;
+    let held = false;
+    // Whether the lock file still holds this attempt's token. A read of a few bytes
+    // in the user's runtime dir (tmpfs), so it does not block.
+    const owned = () => {
+        try {
+            const [ok, bytes] = GLib.file_get_contents(lock.get_path());
+            return ok && new TextDecoder().decode(bytes) === token;
+        } catch (e) {
+            return false;
+        }
+    };
+    const release = () => {
+        if (!held) return;
+        held = false;
+        if (owned()) {
+            try { lock.delete(null); } catch (e) { /* already gone */ }
+        }
+    };
+    life.onCleanup(release);
+
+    // Seconds since `file` was modified; Infinity when it is missing.
+    const ageOf = (file, done) => file.query_info_async('time::modified', Gio.FileQueryInfoFlags.NONE,
+        GLib.PRIORITY_DEFAULT, life.cancel, (f, res) => {
+            if (!life.alive()) return;
+            let age = Infinity;
+            try {
+                const mtime = f.query_info_finish(res).get_modification_date_time();
+                if (mtime) age = GLib.get_real_time() / 1e6 - mtime.to_unix();
+            } catch (e) { /* missing */ }
+            done(age);
+        });
+    const fresh = (age) => age > -60 && age < DDC_CACHE_S; // a little clock skew is fine
+
+    const readCache = (done) => cache.load_contents_async(life.cancel, (f, res) => {
+        if (!life.alive()) return;
+        try {
+            const [ok, bytes] = f.load_contents_finish(res);
+            done(ok ? new TextDecoder().decode(bytes) : null);
+        } catch (e) {
+            done(null);
+        }
+    });
+
+    const probeAndShare = () => probe((ok, text) => {
+        if (!ok) {
+            release(); // a waiting bar takes the lock and probes for itself
+            cb(null);
+            return;
+        }
+        // A probe that outlived DDC_LOCK_STALE_S may have lost the lock to another
+        // bar, whose newer answer must not be overwritten. Share only while the lock
+        // is still ours. The write goes to a temporary file that is renamed over the
+        // cache, so a reader never sees half of it.
+        if (owned()) {
+            const bytes = new GLib.Bytes(new TextEncoder().encode(text));
+            cache.replace_contents_bytes_async(bytes, null, false, Gio.FileCreateFlags.PRIVATE, null, (f, res) => {
+                try { f.replace_contents_finish(res); } catch (e) { /* the next bar probes itself */ }
+                release();
+            });
+        } else {
+            held = false; // the lock belongs to the bar that took it over
+        }
+        cb(parseDdcDisplays(text));
+    });
+
+    const attempt = (tries) => ageOf(cache, (age) => {
+        if (fresh(age)) {
+            readCache((text) => {
+                if (text !== null) cb(parseDdcDisplays(text));
+                else takeLock(tries);
+            });
+            return;
+        }
+        takeLock(tries);
+    });
+
+    const takeLock = (tries) => lock.create_async(Gio.FileCreateFlags.PRIVATE, GLib.PRIORITY_DEFAULT,
+        life.cancel, (f, res) => {
+            if (!life.alive()) return;
+            let stream = null;
+            try {
+                stream = f.create_finish(res);
+            } catch (e) {
+                if (!(e instanceof GLib.Error) || !e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.EXISTS)) {
+                    probe(answer); // no lock possible: probe unshared
+                    return;
+                }
+                if (tries <= 0) {
+                    cb(null); // another bar's probe outlasted the wait: retry on a later open
+                    return;
+                }
+                ageOf(lock, (lockAge) => {
+                    // A lock dated far in the future (the clock was set back) would
+                    // otherwise never go stale.
+                    if (lockAge !== Infinity && (lockAge > DDC_LOCK_STALE_S || lockAge < -60)) {
+                        try { lock.delete(null); } catch (e2) { /* someone else took it over */ }
+                        attempt(tries - 1);
+                        return;
+                    }
+                    ctx.timeoutAdd(1000, () => {
+                        if (life.alive()) attempt(tries - 1);
+                        return GLib.SOURCE_REMOVE;
+                    });
+                });
+                return;
+            }
+            held = true;
+            try {
+                stream.write_all(new TextEncoder().encode(token), null);
+                stream.close(null);
+            } catch (e) { /* an empty lock still excludes; release() then leaves it to go stale */ }
+            probeAndShare();
+        });
+
+    attempt(DDC_WAIT_TRIES);
+}
+
+// The bar's network icon from NetworkManager's active connections, each
+// { type, state } as Connection.Active reports them. State 2 is ACTIVATED.
+// Wi-Fi wins over wired, as the nmcli version had it.
+export function netKind(conns) {
+    const up = (t) => conns.some((c) => c && c.type === t && c.state === 2);
+    if (up('802-11-wireless')) return 'wifi';
+    if (up('802-3-ethernet')) return 'wired';
+    return 'offline';
 }
 
 // A trailing debounce backed by a RAW GLib timer: kept OUT of the host's tracked-timeout
@@ -125,6 +549,41 @@ function debouncer(ctx, life, delay) {
                     fn();
                 } catch (e) {
                     ctx.logError(e, 'debounced action threw');
+                }
+            }
+            return ctx.GLib.SOURCE_REMOVE;
+        });
+    };
+}
+
+// Like debouncer, but the first call of a burst arms the timer and later calls
+// leave it alone, so fn runs `delay` ms after the burst starts however long the
+// burst goes on, and never sooner than `minGap` ms after the previous run. For
+// triggers an app controls. A PipeWire client creating and destroying nodes faster
+// than a debounce delay would otherwise hold the privacy probe off for as long as
+// it liked, and without the gap a client that never stops could make the bar fork
+// a probe every `delay` ms.
+function throttler(ctx, life, delay, minGap = 0) {
+    let id = 0;
+    let lastRun = -Infinity;
+    life.onCleanup(() => {
+        if (id) {
+            ctx.GLib.source_remove(id);
+            id = 0;
+        }
+    });
+    return (fn) => {
+        if (id) return;
+        const now = ctx.GLib.get_monotonic_time() / 1000;
+        const wait = Math.max(delay, Math.ceil(lastRun + minGap - now));
+        id = ctx.GLib.timeout_add(ctx.GLib.PRIORITY_DEFAULT, wait, () => {
+            id = 0;
+            lastRun = ctx.GLib.get_monotonic_time() / 1000;
+            if (life.alive()) {
+                try {
+                    fn();
+                } catch (e) {
+                    ctx.logError(e, 'throttled action threw');
                 }
             }
             return ctx.GLib.SOURCE_REMOVE;
@@ -487,38 +946,15 @@ function buildVolume(ctx, life) {
         box.set_visible(true);
         refresh();
 
-        // Long-running `pactl subscribe` → debounced refresh on external changes. Only reached
-        // when life is still alive (spawn's callback is gated), so it never spawns post-dispose.
-        let sub;
-        try {
-            sub = ctx.Gio.Subprocess.new(
-                ['pactl', 'subscribe'],
-                ctx.Gio.SubprocessFlags.STDOUT_PIPE | ctx.Gio.SubprocessFlags.STDERR_SILENCE
-            );
-        } catch (e) {
-            return;
-        }
-        life.onCleanup(() => {
-            try {
-                sub.force_exit();
-            } catch (e) {}
-        });
-        const stdout = new ctx.Gio.DataInputStream({ base_stream: sub.get_stdout_pipe() });
+        // External changes arrive on the one `pactl subscribe` child enable() runs for
+        // this bar (life.onAudioEvent). The sliders are only seen while the panel is
+        // open, and opening it refreshes them, so events that land while it is closed
+        // spawn nothing here.
         const bounce = debouncer(ctx, life, 150);
-        const loop = () =>
-            stdout.read_line_async(GLib.PRIORITY_DEFAULT, life.cancel, (s, res) => {
-                if (!life.alive()) return;
-                let line;
-                try {
-                    [line] = s.read_line_finish_utf8(res);
-                } catch (e) {
-                    return; // cancelled on reload
-                }
-                if (line === null) return; // pipe closed / server gone
-                if (/ on (sink|source) | on server /.test(line)) bounce(refresh);
-                loop();
-            });
-        loop();
+        life.onAudioEvent((line) => {
+            if (!life.isOpen()) return;
+            if (line === AUDIO_RESTART || / on (sink|source) | on server /.test(line)) bounce(refresh);
+        });
     });
 
     return box;
@@ -628,40 +1064,49 @@ function buildBrightness(ctx, life) {
     // EXTERNAL monitors via ddcutil (DDC/CI). Slow (i2c) so every call is async + writes are
     // debounced longer. One slider per detected display; the whole external part is absent when
     // ddcutil isn't installed or finds nothing (so a desktop without DDC shows no external row).
-    hasExe(ctx, life, 'ddcutil', (has) => {
-        if (!has || !life.alive()) return;
-        spawn(ctx, life, ['ddcutil', 'detect', '--brief'], (ok, out) => {
-            if (!ok || !life.alive()) return;
-            const displays = [];
-            for (const m of out.matchAll(/^Display\s+(\d+)/gm)) displays.push(parseInt(m[1], 10));
-            for (const d of displays) {
-                const { row, scale } = sliderRow(ctx, 'video-display-symbolic');
-                let uiUpdating = false;
-                const write = debouncer(ctx, life, 250); // a DDC write is hundreds of ms of i2c
-                ctx.connect(scale, 'value-changed', () => {
-                    if (uiUpdating) return;
-                    const v = Math.round(scale.get_value());
-                    write(() => spawn(ctx, life, ['ddcutil', 'setvcp', '10', String(v), '--display', String(d)], null));
-                });
-                box.append(row);
-                box.set_visible(true);
-                // Read VCP feature 10 (luminance) — slow (i2c), so async + best-effort. Re-read when
-                // the panel opens so an external change (another DDC tool, the monitor's OSD) shows.
-                const refresh = () =>
-                    spawn(ctx, life, ['ddcutil', 'getvcp', '10', '--brief', '--display', String(d)], (rok, rout) => {
-                        const m = rok && rout.match(/VCP\s+10\s+\S+\s+(\d+)\s+(\d+)/); // "VCP 10 C <cur> <max>"
-                        if (m) {
-                            const mx = parseInt(m[2], 10) || 100;
-                            uiUpdating = true;
-                            scale.set_value(Math.round((parseInt(m[1], 10) / mx) * 100));
-                            uiUpdating = false;
-                        }
-                    });
-                life.onOpen(refresh);
-                refresh();
-            }
+    // Detection waits for the first time this panel opens, and goes through
+    // ddcDetect, which lets one bar probe at a time and shares the answer.
+    let ddcStarted = false;
+    life.onOpen(() => {
+        if (ddcStarted) return;
+        ddcStarted = true;
+        hasExe(ctx, life, 'ddcutil', (has) => {
+            if (has) ddcDetect(ctx, life, addDdcDisplays);
         });
     });
+    const addDdcDisplays = (displays) => {
+        if (!life.alive()) return;
+        if (displays === null) {
+            ddcStarted = false;
+            return;
+        }
+        for (const d of displays) {
+            const { row, scale } = sliderRow(ctx, 'video-display-symbolic');
+            let uiUpdating = false;
+            const write = debouncer(ctx, life, 250); // a DDC write is hundreds of ms of i2c
+            ctx.connect(scale, 'value-changed', () => {
+                if (uiUpdating) return;
+                const v = Math.round(scale.get_value());
+                write(() => spawn(ctx, life, ['ddcutil', 'setvcp', '10', String(v), '--display', String(d)], null));
+            });
+            box.append(row);
+            box.set_visible(true);
+            // Read VCP feature 10 (luminance). It is slow (i2c), so async + best-effort. Re-read when
+            // the panel opens so an external change (another DDC tool, the monitor's OSD) shows.
+            const refresh = () =>
+                spawn(ctx, life, ['ddcutil', 'getvcp', '10', '--brief', '--display', String(d)], (rok, rout) => {
+                    const m = rok && rout.match(/VCP\s+10\s+\S+\s+(\d+)\s+(\d+)/); // "VCP 10 C <cur> <max>"
+                    if (m) {
+                        const mx = parseInt(m[2], 10) || 100;
+                        uiUpdating = true;
+                        scale.set_value(Math.round((parseInt(m[1], 10) / mx) * 100));
+                        uiUpdating = false;
+                    }
+                });
+            life.onOpen(refresh);
+            refresh();
+        }
+    };
 
     return box;
 }
@@ -970,7 +1415,9 @@ function buildToggleGrid(ctx, life) {
         // once; sync() re-marks the current mode.
         const tilingDetail = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
         const modeRows = new Map(); // mode -> { btn, check }
-        for (const [label, m] of [['Tiling', 'tiling'], ['Mixed', 'mixed'], ['Floating', 'floating']]) {
+        // Mode strings as the core spells them (LayoutKind::from_mode); it rejects
+        // anything else, so 'tiling' here made the Tiling row do nothing.
+        for (const [label, m] of [['Tiling', 'tiled'], ['Mixed', 'mixed'], ['Floating', 'floating']]) {
             const rowBtn = new Gtk.Button();
             rowBtn.add_css_class('flat');
             rowBtn.add_css_class('qs-sub-row');
@@ -996,8 +1443,7 @@ function buildToggleGrid(ctx, life) {
                 const path = GLib.getenv('THESHELL_CONFIG')
                     || GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
                 const [ok, bytes] = GLib.file_get_contents(path);
-                const m = ok ? JSON.parse(new TextDecoder().decode(bytes))?.layout?.tilingMode : null;
-                return typeof m === 'string' && m !== 'floating' ? m : 'mixed';
+                return tilingModeFrom(ok ? JSON.parse(new TextDecoder().decode(bytes))?.layout?.tilingMode : null);
             } catch (e) { return 'mixed'; }
         };
         WsProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Workspaces', (p, err) => {
@@ -1363,6 +1809,286 @@ function nmFields(line) {
     return out;
 }
 
+// --- bar indicators: D-Bus watchers ---------------------------------------------
+// The indicators follow NetworkManager and BlueZ through their D-Bus signals, so
+// nothing is forked while the panel is closed. Each bar subscribes on its own. The
+// extension API has no state shared between bars, and whether two bars get the same
+// copy of this module depends on the host's import cache key, so module-level state
+// cannot carry it. The subscriptions share the process's one system-bus connection,
+// so a second bar costs a match callback, not a process.
+
+const PROPS_IFACE = 'org.freedesktop.DBus.Properties';
+const NM_NAME = 'org.freedesktop.NetworkManager';
+const NM_PATH = '/org/freedesktop/NetworkManager';
+const NM_ACTIVE = 'org.freedesktop.NetworkManager.Connection.Active';
+const NM_WIRELESS = 'org.freedesktop.NetworkManager.Device.Wireless';
+const NM_AP = 'org.freedesktop.NetworkManager.AccessPoint';
+const BLUEZ_NAME = 'org.bluez';
+const BT_DEVICE = 'org.bluez.Device1';
+const BT_MAX_CONNECTED = 256; // far more than an adapter can hold; bounds the set
+
+// Subscribe to a signal for this instance's lifetime. A throw in `cb` is logged
+// here instead of reaching the main loop.
+function busSignal(ctx, life, conn, sender, iface, member, path, arg0, cb) {
+    let id = 0;
+    try {
+        id = conn.signal_subscribe(sender, iface, member, path, arg0, ctx.Gio.DBusSignalFlags.NONE,
+            (_c, _sender, objPath, _iface, _member, params) => {
+                if (!life.alive()) return;
+                try {
+                    cb(objPath, params);
+                } catch (e) {
+                    ctx.logError(e, `[system-control] ${member} handler threw`);
+                }
+            });
+    } catch (e) {
+        ctx.logError(e, `[system-control] could not subscribe to ${member}`);
+        return;
+    }
+    life.onCleanup(() => {
+        try { conn.signal_unsubscribe(id); } catch (e) { /* connection gone */ }
+    });
+}
+
+// NetworkManager -> show(kind, signal). kind is 'hidden' (NM not running),
+// 'offline', 'wired' or 'wifi'; signal is the active access point's strength in
+// percent, or null. Returns a function that re-reads everything.
+export function watchNetwork(ctx, life, show) {
+    const { Gio, GLib } = ctx;
+    const sys = Gio.DBus.system;
+    let gen = 0;
+    let shown = 'hidden';
+    let activeAp = null; // the access point whose Strength updates the icon, or null
+    const set = (kind, signal, ap = null) => {
+        shown = kind;
+        activeAp = ap;
+        show(kind, signal);
+    };
+    const reply = (done, unpack) => (c, res) => {
+        if (!life.alive()) return;
+        let v = null;
+        try {
+            v = unpack(c.call_finish(res));
+        } catch (e) {
+            v = null;
+        }
+        done(v);
+    };
+    // NO_AUTO_START, because a read that lands after NetworkManager stopped (a
+    // queued refresh, a retry) must not start it again through D-Bus activation.
+    const getProp = (path, iface, prop, done) => sys.call(NM_NAME, path, PROPS_IFACE, 'Get',
+        new GLib.Variant('(ss)', [iface, prop]), new GLib.VariantType('(v)'),
+        Gio.DBusCallFlags.NO_AUTO_START, 5000, life.cancel,
+        reply(done, (r) => r.get_child_value(0).get_variant()));
+    const getAll = (path, iface, done) => sys.call(NM_NAME, path, PROPS_IFACE, 'GetAll',
+        new GLib.Variant('(s)', [iface]), new GLib.VariantType('(a{sv})'),
+        Gio.DBusCallFlags.NO_AUTO_START, 5000, life.cancel,
+        reply(done, (r) => r.get_child_value(0)));
+    const str = (v) => (v && v.is_of_type(new GLib.VariantType('s')) ? v.get_string()[0] : '');
+    const u32 = (v) => (v && v.is_of_type(new GLib.VariantType('u')) ? v.get_uint32() : -1);
+    const paths = (v) => (v && v.is_of_type(new GLib.VariantType('ao')) ? v.get_objv() : []);
+
+    const refresh = (attempt = 0) => {
+        const g = ++gen;
+        // A read that failed or timed out says nothing about the network. Keep
+        // the icon as it is and read again. Only NM leaving the bus hides it.
+        const failed = () => retryLater(ctx, life, attempt, () => {
+            if (g === gen) refresh(attempt + 1);
+        });
+        const finish = (conns) => {
+            const kind = netKind(conns);
+            if (kind !== 'wifi') {
+                set(kind, null);
+                return;
+            }
+            const dev = conns.find((c) => c.type === '802-11-wireless' && c.state === 2).devices[0];
+            if (!dev) {
+                set('wifi', null);
+                return;
+            }
+            getProp(dev, NM_WIRELESS, 'ActiveAccessPoint', (ap) => {
+                if (g !== gen) return;
+                if (!ap) {
+                    // The read failed. Wi-Fi is up, so show that without a
+                    // strength and read again.
+                    set('wifi', null);
+                    failed();
+                    return;
+                }
+                const apPath = ap && ap.is_of_type(new GLib.VariantType('o')) ? ap.get_string()[0] : '/';
+                if (apPath === '/') {
+                    // Between access points. There is no strength to show, and a late update
+                    // from the old one must not be shown either.
+                    set('wifi', null);
+                    return;
+                }
+                activeAp = apPath; // its strength updates count from here on
+                getProp(apPath, NM_AP, 'Strength', (s) => {
+                    if (g !== gen) return;
+                    const ok = s && s.is_of_type(new GLib.VariantType('y'));
+                    set('wifi', ok ? s.get_byte() : null, apPath);
+                });
+            });
+        };
+        getProp(NM_PATH, NM_NAME, 'ActiveConnections', (v) => {
+            if (g !== gen) return;
+            if (!v) {
+                failed();
+                return;
+            }
+            const acs = paths(v).slice(0, 64);
+            if (!acs.length) {
+                finish([]);
+                return;
+            }
+            const conns = [];
+            let left = acs.length;
+            let complete = true;
+            for (const p of acs) {
+                getAll(p, NM_ACTIVE, (props) => {
+                    if (g !== gen) return;
+                    // One unread connection could be the one that is up, so
+                    // the whole read counts as failed. A connection that went
+                    // away in between is gone from the list on the next read.
+                    if (props) {
+                        conns.push({
+                            type: str(props.lookup_value('Type', null)),
+                            state: u32(props.lookup_value('State', null)),
+                            devices: paths(props.lookup_value('Devices', null)),
+                        });
+                    } else {
+                        complete = false;
+                    }
+                    if (--left > 0) return;
+                    if (complete) finish(conns);
+                    else failed();
+                });
+            }
+        });
+    };
+
+    const bounce = debouncer(ctx, life, 250);
+    const kick = () => bounce(refresh);
+    for (const [iface, keys] of [
+        [NM_NAME, ['ActiveConnections', 'State', 'PrimaryConnection']],
+        [NM_ACTIVE, ['State', 'Devices']],
+        [NM_WIRELESS, ['ActiveAccessPoint']],
+    ]) {
+        busSignal(ctx, life, sys, NM_NAME, PROPS_IFACE, 'PropertiesChanged', null, iface, (_p, params) => {
+            const changed = params.get_child_value(1);
+            if (keys.some((k) => changed.lookup_value(k, null) !== null)) kick();
+        });
+    }
+    // Every scan updates every access point's strength; only the active one matters,
+    // and its new value is in the signal, so no call is needed.
+    busSignal(ctx, life, sys, NM_NAME, PROPS_IFACE, 'PropertiesChanged', null, NM_AP, (path, params) => {
+        if (shown !== 'wifi' || path !== activeAp) return;
+        const s = params.get_child_value(1).lookup_value('Strength', new GLib.VariantType('y'));
+        if (s) show('wifi', s.get_byte());
+    });
+    busSignal(ctx, life, sys, 'org.freedesktop.DBus', 'org.freedesktop.DBus', 'NameOwnerChanged',
+        '/org/freedesktop/DBus', NM_NAME, (_p, params) => {
+            if (params.get_child_value(2).get_string()[0]) {
+                kick(); // NetworkManager (re)started
+                return;
+            }
+            // NetworkManager stopped. A stale "connected" would lie, and an
+            // answer or a retry still on its way is out of date.
+            gen++;
+            set('hidden', null);
+        });
+    refresh();
+    return () => refresh();
+}
+
+// BlueZ -> show(n), the number of connected devices. Only connected devices are
+// tracked. BlueZ also lists every device it has ever seen, and those do not change
+// the icon. Returns a resync function.
+export function watchBluetooth(ctx, life, show) {
+    const { Gio, GLib } = ctx;
+    const sys = Gio.DBus.system;
+    let connected = new Set(); // object paths of connected devices
+    const emit = () => show(connected.size);
+    const connectedOf = (props) => {
+        const v = props ? props.lookup_value('Connected', new GLib.VariantType('b')) : null;
+        return v ? v.get_boolean() : null;
+    };
+    const apply = (set, path, isConnected) => {
+        if (!isConnected) set.delete(path);
+        else if (set.size < BT_MAX_CONNECTED) set.add(path);
+    };
+    // The changes signals made while a GetManagedObjects call was out. The answer
+    // may predate them, so they are applied again on top of it.
+    let journal = null;
+    const note = (path, isConnected) => {
+        apply(connected, path, isConnected);
+        journal?.push([path, isConnected]);
+        emit();
+    };
+    let gen = 0;
+    const resync = (attempt = 0) => {
+        const g = ++gen;
+        journal = [];
+        sys.call(BLUEZ_NAME, '/', 'org.freedesktop.DBus.ObjectManager', 'GetManagedObjects', null,
+            new GLib.VariantType('(a{oa{sa{sv}}})'), Gio.DBusCallFlags.NONE, 5000, life.cancel, (c, res) => {
+                let next = null;
+                try {
+                    const objs = c.call_finish(res).get_child_value(0);
+                    const found = new Set();
+                    const n = objs.n_children();
+                    for (let i = 0; i < n; i++) {
+                        const entry = objs.get_child_value(i);
+                        const dev = entry.get_child_value(1).lookup_value(BT_DEVICE, null);
+                        if (dev && connectedOf(dev) === true) apply(found, entry.get_child_value(0).get_string()[0], true);
+                    }
+                    next = found;
+                } catch (e) {
+                    next = null; // a timeout or bus error: keep what the signals built
+                }
+                if (!life.alive() || g !== gen) return;
+                const missed = journal;
+                journal = null;
+                if (next === null) {
+                    retryLater(ctx, life, attempt, () => {
+                        if (g === gen) resync(attempt + 1);
+                    });
+                    return;
+                }
+                for (const [path, isConnected] of missed) apply(next, path, isConnected);
+                connected = next;
+                emit();
+            });
+    };
+    busSignal(ctx, life, sys, BLUEZ_NAME, 'org.freedesktop.DBus.ObjectManager', 'InterfacesAdded', null, null,
+        (_p, params) => {
+            const dev = params.get_child_value(1).lookup_value(BT_DEVICE, null);
+            if (dev) note(params.get_child_value(0).get_string()[0], connectedOf(dev) === true);
+        });
+    busSignal(ctx, life, sys, BLUEZ_NAME, 'org.freedesktop.DBus.ObjectManager', 'InterfacesRemoved', null, null,
+        (_p, params) => {
+            if (params.get_child_value(1).get_strv().includes(BT_DEVICE)) note(params.get_child_value(0).get_string()[0], false);
+        });
+    busSignal(ctx, life, sys, BLUEZ_NAME, PROPS_IFACE, 'PropertiesChanged', null, BT_DEVICE, (path, params) => {
+        const now = connectedOf(params.get_child_value(1));
+        if (now !== null) note(path, now);
+    });
+    busSignal(ctx, life, sys, 'org.freedesktop.DBus', 'org.freedesktop.DBus', 'NameOwnerChanged',
+        '/org/freedesktop/DBus', BLUEZ_NAME, (_p, params) => {
+            if (params.get_child_value(2).get_string()[0]) {
+                resync(); // bluetoothd (re)started
+                return;
+            }
+            // bluetoothd stopped. Nothing is connected, and an answer or a retry
+            // still on its way is out of date.
+            gen++;
+            journal = null;
+            connected = new Set();
+            emit();
+        });
+    resync();
+    return () => resync();
+}
+
 export function enable(ctx) {
     const { Gtk } = ctx;
 
@@ -1388,10 +2114,20 @@ export function enable(ctx) {
         close: () => {},
         // Close, then run fn once the popover has actually unmapped (freeze-safe).
         closeThen: (fn) => fn(),
+        // Lines from this bar's one `pactl subscribe` child, plus AUDIO_RESTART when
+        // it starts again after exiting. The indicator and the volume sliders share it.
+        onAudioEvent: (fn) => audioHooks.push(fn),
+        // Whether the quick settings panel is showing. Assigned once the button exists.
+        isOpen: () => false,
     };
+    const audioHooks = [];
+    ctx.onCleanup(() => {
+        audioHooks.length = 0;
+    });
 
     const btn = new Gtk.MenuButton({ icon_name: 'emblem-system-symbolic', tooltip_text: 'System controls' });
     btn.update_property([Gtk.AccessibleProperty.LABEL], ['System controls']);
+    life.isOpen = () => btn.get_active();
 
     // --- the GNOME-style indicator aggregate -------------------------------------
     // The button shows LIVE STATUS icons, GNOME-ordered: camera/screen-capture
@@ -1400,10 +2136,13 @@ export function enable(ctx) {
     // power icon — GNOME's cue that this button is where session/power actions
     // live (it also guarantees the button never goes blank, so no gear
     // fallback is needed).
-    // Self-contained lightweight polling: 10s + on panel open. All probes run
-    // under LC_ALL=C (nmcli localizes STATE, wpctl obeys LC_NUMERIC — "0,50" on
-    // this very machine's German locale), and each indicator carries a
-    // generation counter so a slow stale callback can't overwrite newer state.
+    // Nothing here polls. Network and Bluetooth follow NetworkManager and BlueZ
+    // over D-Bus (watchNetwork / watchBluetooth), volume follows `pactl
+    // subscribe`, and the privacy icons follow `pw-mon`, so a closed panel forks
+    // nothing until something changes. The probes that remain run under LC_ALL=C
+    // (wpctl obeys LC_NUMERIC: "0,50" on a German locale), and each indicator
+    // carries a generation counter so a slow stale callback can't overwrite
+    // newer state.
     {
         const strip = new Gtk.Box({ spacing: 11 }); // GNOME-cluster air between status icons
         const camIcon = new Gtk.Image({ icon_name: 'camera-web-symbolic', pixel_size: 14, visible: false });
@@ -1427,73 +2166,59 @@ export function enable(ctx) {
             return 'network-wireless-signal-none-symbolic';
         };
 
-        let netGen = 0;
-        const refreshNet = () => {
-            const g = ++netGen;
-            probeSpawn(ctx, life, ['env', 'LC_ALL=C', 'nmcli', '-t', '-f', 'TYPE,STATE', 'device'], (ok, out) => {
-                if (g !== netGen) return; // a newer probe owns the icon now
-                if (!ok) {
-                    // NM gone (or restarting): stale "connected" would lie.
-                    netIcon.set_visible(false);
-                    netIcon.set_tooltip_text(null);
-                    return;
-                }
-                const lines = out.trim().split('\n').map((l) => l.split(':'));
-                const wifiUp = lines.some(([t, s]) => t === 'wifi' && s?.startsWith('connected'));
-                const wiredUp = lines.some(([t, s]) =>
-                    (t === 'ethernet' || t === '802-3-ethernet') && s?.startsWith('connected'));
-                netIcon.set_visible(true);
-                if (wifiUp) {
-                    // Active AP strength for the true GNOME look.
-                    probeSpawn(ctx, life, ['env', 'LC_ALL=C', 'nmcli', '-t', '-f', 'IN-USE,SIGNAL', 'dev', 'wifi'], (ok2, out2) => {
-                        if (g !== netGen) return;
-                        let signal = null;
-                        if (ok2) {
-                            const act = out2.trim().split('\n').find((l) => l.startsWith('*'));
-                            const s = parseInt(act?.split(':')[1] ?? '', 10);
-                            if (Number.isFinite(s)) signal = Math.max(0, Math.min(100, s));
-                        }
-                        if (signal === null) {
-                            // Mid-transition / scan unavailable: an honest
-                            // generic beats a fabricated "excellent".
-                            netIcon.set_from_icon_name('network-wireless-symbolic');
-                            netIcon.set_tooltip_text('Wi-Fi');
-                        } else {
-                            netIcon.set_from_icon_name(wifiStrengthIcon(signal));
-                            netIcon.set_tooltip_text(`Wi-Fi ${signal}%`);
-                        }
-                    });
-                } else if (wiredUp) {
-                    netIcon.set_from_icon_name('network-wired-symbolic');
-                    netIcon.set_tooltip_text('Wired');
+        const showNet = (kind, signal) => {
+            if (kind === 'hidden') {
+                netIcon.set_visible(false);
+                netIcon.set_tooltip_text(null);
+                return;
+            }
+            netIcon.set_visible(true);
+            if (kind === 'wifi') {
+                if (!Number.isFinite(signal)) {
+                    // Mid-transition: an honest generic beats a fabricated "excellent".
+                    netIcon.set_from_icon_name('network-wireless-symbolic');
+                    netIcon.set_tooltip_text('Wi-Fi');
                 } else {
-                    netIcon.set_from_icon_name('network-offline-symbolic');
-                    netIcon.set_tooltip_text('Offline');
+                    const pct = Math.max(0, Math.min(100, signal));
+                    netIcon.set_from_icon_name(wifiStrengthIcon(pct));
+                    netIcon.set_tooltip_text(`Wi-Fi ${pct}%`);
                 }
-            });
+            } else if (kind === 'wired') {
+                netIcon.set_from_icon_name('network-wired-symbolic');
+                netIcon.set_tooltip_text('Wired');
+            } else {
+                netIcon.set_from_icon_name('network-offline-symbolic');
+                netIcon.set_tooltip_text('Offline');
+            }
         };
-
-        let btGen = 0;
-        const refreshBt = () => {
-            const g = ++btGen;
-            probeSpawn(ctx, life, ['env', 'LC_ALL=C', 'bluetoothctl', 'devices', 'Connected'], (ok, out) => {
-                if (g !== btGen) return;
-                // GNOME-style conditional: shown only while something is
-                // connected. Count only real device lines (MAC-shaped).
-                const n = ok
-                    ? out.trim().split('\n')
-                        .filter((l) => /^Device ([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2} /.test(l)).length
-                    : 0;
-                btIcon.set_visible(n > 0);
-                btIcon.set_tooltip_text(n > 0 ? `Bluetooth: ${n} device${n === 1 ? '' : 's'}` : null);
-            });
+        // GNOME-style conditional: the Bluetooth icon shows only while something is connected.
+        const showBt = (n) => {
+            btIcon.set_visible(n > 0);
+            btIcon.set_tooltip_text(n > 0 ? `Bluetooth: ${n} device${n === 1 ? '' : 's'}` : null);
         };
+        let refreshNet = () => {};
+        let refreshBt = () => {};
+        try {
+            refreshNet = watchNetwork(ctx, life, showNet);
+        } catch (e) {
+            ctx.logError(e, 'qs: network indicator'); // no system bus: no network icon
+        }
+        try {
+            refreshBt = watchBluetooth(ctx, life, showBt);
+        } catch (e) {
+            ctx.logError(e, 'qs: bluetooth indicator');
+        }
 
         let volGen = 0;
-        const refreshVol = () => {
+        const refreshVol = (attempt = 0) => {
             const g = ++volGen;
             probeSpawn(ctx, life, ['env', 'LC_ALL=C', 'wpctl', 'get-volume', '@DEFAULT_AUDIO_SINK@'], (ok, out) => {
                 if (g !== volGen) return;
+                // Read again before giving up. A failure that lasts (no default
+                // sink, no wpctl) then hides the icon.
+                if (!ok && retryLater(ctx, life, attempt, () => {
+                    if (g === volGen) refreshVol(attempt + 1);
+                })) return;
                 // Comma accepted as defense-in-depth should LC_ALL not stick.
                 const m = ok && out.match(/Volume:\s*([0-9]+[.,]?[0-9]*)(\s*\[MUTED\])?/);
                 if (!m) {
@@ -1516,30 +2241,67 @@ export function enable(ctx) {
         // Stream/Input/Video = something is consuming video (camera or a
         // screen capture). One pw-cli listing covers both.
         let privGen = 0;
-        const refreshPrivacy = () => {
+        const refreshPrivacy = (attempt = 0) => {
             const g = ++privGen;
             probeSpawn(ctx, life, ['env', 'LC_ALL=C', 'pw-cli', 'ls', 'Node'], (ok, out) => {
                 if (g !== privGen) return;
-                const mic = ok && out.includes('Stream/Input/Audio');
-                const cam = ok && out.includes('Stream/Input/Video');
+                if (!ok) {
+                    // No answer is not "nothing is recording". The icons keep their
+                    // last state while the read is tried again.
+                    retryLater(ctx, life, attempt, () => {
+                        if (g === privGen) refreshPrivacy(attempt + 1);
+                    });
+                    return;
+                }
+                const mic = out.includes('Stream/Input/Audio');
+                const cam = out.includes('Stream/Input/Video');
                 micIcon.set_visible(mic);
                 camIcon.set_visible(cam);
             });
         };
 
-        const refreshAll = () => {
+        // When to re-read volume and privacy. The default sink's volume and mute
+        // follow `pactl subscribe` (started at the end of enable(), shared with the
+        // volume sliders). The privacy icons follow `pw-mon`, because a capture stream
+        // starting or stopping adds or removes a PipeWire node, and each burst of
+        // node events is answered with one pw-cli listing (pw-mon prints the
+        // whole graph when it starts, which gives the first listing). pw-mon only
+        // triggers the listing and is never parsed for stream state, because it
+        // prints some client-set property strings unescaped. A client can forge
+        // trigger lines that way, so the probe runs at most once every 2 s.
+        const bounceVol = debouncer(ctx, life, 150);
+        const bouncePriv = throttler(ctx, life, 400, 2000);
+        let privacyLive = false;
+        life.onAudioEvent((line) => {
+            if (line === AUDIO_RESTART || / on (sink|server) /.test(line)) bounceVol(refreshVol);
+            // Without pw-mon, recording streams (source-output) still move the mic icon.
+            if (!privacyLive && (line === AUDIO_RESTART || / on source-output /.test(line))) {
+                bouncePriv(refreshPrivacy);
+            }
+        });
+        let pwFeed = pwMonNodeEvents();
+        privacyLive = lineChild(ctx, life, ['pw-mon', '-o', '-a'], {
+            onStart: (restarted) => {
+                pwFeed = pwMonNodeEvents(); // a new pw-mon lists every node again
+                // A restarted PipeWire may have no nodes to list yet, which would
+                // leave a capture icon from before the restart on screen.
+                if (restarted) bouncePriv(refreshPrivacy);
+            },
+            onLine: (line) => {
+                if (pwFeed(line)) bouncePriv(refreshPrivacy);
+            },
+        });
+        refreshVol();
+        if (!privacyLive) refreshPrivacy();
+        // Opening the panel re-reads everything, event source or not. A read that
+        // failed, or a change no event reports (a capture stream paused without
+        // removing its node), is put right at the latest when the user looks.
+        life.onOpen(() => {
             refreshNet();
             refreshBt();
             refreshVol();
             refreshPrivacy();
-        };
-        refreshAll();
-        ctx.timeoutAddSeconds(10, () => {
-            if (!life.alive()) return ctx.GLib.SOURCE_REMOVE;
-            refreshAll();
-            return ctx.GLib.SOURCE_CONTINUE;
         });
-        life.onOpen(refreshAll); // panel open = freshest icons
 
         // Do Not Disturb — event-driven from the notification daemon's shell
         // interface (Changed fires on every DND flip); one initial fetch.
@@ -1609,6 +2371,32 @@ export function enable(ctx) {
             ctx.logError(e, 'section builder threw');
         }
         if (w) panel.append(w);
+    }
+
+    // One `pactl subscribe` for this bar, fanned out to the indicator and the
+    // volume sliders through life.onAudioEvent. Without pactl (wpctl alone) no
+    // event reports a volume change, so the readers poll at the old 10 s rate.
+    const audioLive = lineChild(ctx, life, ['pactl', 'subscribe'], {
+        onStart: (restarted) => {
+            if (restarted) fanAudio(AUDIO_RESTART);
+        },
+        onLine: (line) => fanAudio(line),
+    });
+    if (!audioLive) {
+        ctx.timeoutAddSeconds(AUDIO_POLL_S, () => {
+            if (!life.alive()) return ctx.GLib.SOURCE_REMOVE;
+            fanAudio(AUDIO_RESTART);
+            return ctx.GLib.SOURCE_CONTINUE;
+        });
+    }
+    function fanAudio(line) {
+        for (const h of audioHooks) {
+            try {
+                h(line);
+            } catch (e) {
+                ctx.logError(e, 'audio event handler threw');
+            }
+        }
     }
 
     pop.set_child(panel);

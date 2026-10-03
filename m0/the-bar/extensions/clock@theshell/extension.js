@@ -12,12 +12,27 @@
 // The popover toggles override them, persisted per-instance in dataDir
 // (clock-prefs.json) — same local-state pattern as the dock's pins.
 //
-// Ticks once per second either way; renders only when the visible text would
-// change (every tick with seconds on, on the minute otherwise), so DST jumps
-// and manual clock changes are always picked up within a second.
+// With seconds shown it ticks every second. Without, it sleeps until just past
+// the next minute boundary, so an idle bar wakes once a minute instead of 60
+// times. GLib timers run on the monotonic clock, which stops during suspend and
+// ignores wall clock changes, so a resume (logind PrepareForSleep) re-renders
+// and re-aligns at once. Every tick computes the next delay from the wall clock
+// again, so a manual clock change or an NTP step shows within a minute, and at
+// once when the calendar opens. GLib has no signal for a wall clock step. A DST
+// change needs nothing, because it does not move UTC time, and the tick at the minute
+// boundary renders the new local time.
+
+// Milliseconds from `now` (a GLib.DateTime) to just past the next minute
+// boundary. The 50 ms margin keeps a timer that fires a hair early from
+// rendering the old minute; a timer is never armed for less than 50 ms.
+export function msToNextMinute(now) {
+    const secs = now.get_seconds(); // includes the fraction
+    const ms = Math.ceil((60 - secs) * 1000) + 50;
+    return Math.min(60_050, Math.max(50, ms));
+}
 
 export function enable(ctx) {
-    const { Gtk, GLib } = ctx;
+    const { Gtk, GLib, Gio } = ctx;
 
     // KNOWN LIMIT: dataDir is per-UUID, so multiple clock placements share one
     // prefs file (last write wins). Proper isolation rides on the per-placement
@@ -63,24 +78,56 @@ export function enable(ctx) {
         GLib.DateTime.new_now_local().format(fmtOf()).replace(/\s+/g, ' ').trim();
     let lastLabel = '';
     const render = () => {
-        lastLabel = fmtNow();
-        label.set_label(lastLabel);
+        const text = fmtNow();
+        if (text === lastLabel) return;
+        lastLabel = text;
+        label.set_label(text);
+    };
+
+    // One timer at a time. Arming a new one bumps `timerGen`; an older timer that
+    // still fires sees the mismatch and removes itself. That avoids source_remove
+    // on host-tracked ids, which the host prunes on its own.
+    let timerGen = 0;
+    const arm = () => {
+        const gen = ++timerGen;
+        if (prefs.seconds) {
+            ctx.timeoutAddSeconds(1, () => {
+                if (gen !== timerGen) return GLib.SOURCE_REMOVE;
+                render();
+                return GLib.SOURCE_CONTINUE;
+            });
+            return;
+        }
+        ctx.timeoutAdd(msToNextMinute(GLib.DateTime.new_now_local()), () => {
+            if (gen === timerGen) {
+                render();
+                arm();
+            }
+            return GLib.SOURCE_REMOVE;
+        });
     };
     render();
-    ctx.timeoutAddSeconds(1, () => {
-        if (prefs.seconds) {
-            render();
-        } else {
-            // Compare the FORMATTED value, not just the minute: an hour/day/DST/
-            // manual time change can keep the same minute yet need a redraw
-            // (bot review).
-            const label = fmtNow();
-            if (label !== lastLabel) {
-                lastLabel = label;
-                render();
-            }
-        }
-        return GLib.SOURCE_CONTINUE;
+    arm();
+
+    // Re-render on resume from suspend. The monotonic timer above did not count
+    // the time asleep.
+    let sleepSub = 0;
+    try {
+        sleepSub = Gio.DBus.system.signal_subscribe('org.freedesktop.login1',
+            'org.freedesktop.login1.Manager', 'PrepareForSleep', '/org/freedesktop/login1', null,
+            Gio.DBusSignalFlags.NONE, (_c, _s, _p, _i, _m, params) => {
+                try {
+                    if (params.get_child_value(0).get_boolean()) return; // going to sleep
+                    render();
+                    arm();
+                } catch (e) {
+                    ctx.logError(e, 'clock: resume handler threw');
+                }
+            });
+    } catch (e) { /* no system bus: wall clock still right at the next minute */ }
+    ctx.onCleanup(() => {
+        timerGen++;
+        if (sleepSub) Gio.DBus.system.signal_unsubscribe(sleepSub);
     });
 
     // --- calendar popover ---
@@ -111,6 +158,7 @@ export function enable(ctx) {
                     prefs[key] = sw.get_active();
                     savePrefs();
                     render();
+                    if (key === 'seconds') arm();
                     extra?.();
                 });
                 row.append(l);
@@ -139,6 +187,8 @@ export function enable(ctx) {
             popover.popdown();
             return;
         }
+        render(); // the wall clock may have been set since the last tick
+        arm();
         const now = GLib.DateTime.new_now_local();
         headerDay.set_label(now.format('%A %e %B %Y').replace(/\s+/g, ' ').trim());
         calendar.set_date(now); // re-center on today at every open

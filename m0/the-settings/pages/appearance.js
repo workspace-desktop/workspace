@@ -15,6 +15,17 @@ import {
 import { trialApply } from '../lib/trial.js';
 import { resolveLink } from '../lib/snapshots.js';
 
+/**
+ * The `wallpaper.folder` value after "Choose Folder" picks `path` for both themes.
+ * The slideshow settings (rotation, interval, fade) live in the same object, and
+ * patchWp merges only the top level of `wallpaper`, so they have to be carried over
+ * here or the pick resets them. A legacy string folder has none to keep.
+ */
+export function folderWithPath(current, path) {
+    const keep = current && typeof current === 'object' && !Array.isArray(current) ? current : {};
+    return { ...keep, light: path, dark: path };
+}
+
 const THEME_TARGET =
     GLib.getenv('THESHELL_THEME') ||
     GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'theme.css']);
@@ -474,7 +485,7 @@ function build(ctx) {
         dialog.select_folder(ctx.getWindow(), null, (d, res) => {
             try {
                 const path = d.select_folder_finish(res)?.get_path();
-                if (path) patchWp({ source: 'folder', folder: { light: path, dark: path } });
+                if (path) patchWp({ source: 'folder', folder: folderWithPath(wp().folder, path) });
             } catch (e) { /* dismissed */ }
         });
     });
