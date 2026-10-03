@@ -117,9 +117,10 @@ Check `journalctl -u workspace-resolver -n 20` for `the-resolver: reloaded` or
 
 ## Limits and logging
 
-The resolver answers at most 512 lookups at once, across UDP and TCP. Lookups
-past that get an immediate SERVFAIL, and the journal gets one warning per 10
-seconds while that lasts. At most 128 TCP connections can be open at once.
+The resolver answers at most 512 lookups at once, across UDP and TCP. Past
+that, UDP lookups get no reply and the client asks again after its own
+timeout, and TCP lookups get an immediate SERVFAIL. The journal gets one
+warning per 10 seconds while that lasts. At most 128 TCP connections can be open at once.
 Past that the resolver stops accepting, and new connections wait in the
 kernel's queue until one closes. A TCP connection closes after 10 seconds
 without a query. These limits keep a flood from a local process, including a
