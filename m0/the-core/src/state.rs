@@ -1094,7 +1094,7 @@ impl TheCore {
         // waiting signal per kind (see `bus::SignalSender`): a newer `Changed` replaces
         // an unsent one, so a wedged bus holds at most a handful of entries however
         // fast a client changes its title. If the thread can't spawn, we degrade to
-        // no signals rather than aborting — method calls still work.
+        // no signals rather than aborting. Method calls still work.
         let (sig_tx, sig_rx) = bus::signal_queue();
         match std::thread::Builder::new()
             .name("the-core-bus-emit".into())
