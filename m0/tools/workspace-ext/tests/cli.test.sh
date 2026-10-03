@@ -73,12 +73,12 @@ check "roots include the extra root" "$T/extra" \
 check "registries prints the loopback index" "$THESHELL_EXTENSION_INDEX" "$(gjs -m "$CLI" registries)"
 check "the registry offer is listed" from-registry@example \
     "$(gjs -m "$CLI" available --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["uuid"])')"
-check "available marks a built-in uuid as refused" "uses the built-in uuid clock@theshell" \
+check "available marks a built-in uuid as refused" "uses the uuid clock@theshell, which a built-in, system or session extension already has" \
     "$(gjs -m "$CLI" available --json | python3 -c 'import json,sys; print(next(e["refused"] for e in json.load(sys.stdin) if e["uuid"]=="clock@theshell"))')"
 check "available leaves an installable entry unrefused" None \
     "$(gjs -m "$CLI" available --json | python3 -c 'import json,sys; print(next(e["refused"] for e in json.load(sys.stdin) if e["uuid"]=="from-registry@example"))')"
 check "the human listing says so too" 1 \
-    "$(gjs -m "$CLI" available | grep -c '^clock@theshell .*refused: uses the built-in uuid')"
+    "$(gjs -m "$CLI" available | grep -c '^clock@theshell .*refused: uses the uuid clock@theshell, which')"
 gjs -m "$CLI" install from-registry@example >/dev/null
 check "registry install verifies and lands" 3 \
     "$(gjs -m "$CLI" list --json | python3 -c 'import json,sys; print(next(e["version"] for e in json.load(sys.stdin) if e["uuid"]=="from-registry@example"))')"
@@ -88,7 +88,7 @@ else echo "FAIL the uuid mismatch refused for another reason: $(cat "$T/weather.
 check "and nothing lands under the archive's uuid or the entry's" 0 \
     "$([ -e "$XDG_DATA_HOME/theshell/bar/extensions/system-control@theshell" ] || [ -e "$XDG_DATA_HOME/theshell/bar/extensions/weather@example" ] && echo 1 || echo 0)"
 if gjs -m "$CLI" install clock@theshell >/dev/null 2>"$T/clock.err"; then echo "FAIL a registry entry with a built-in uuid must refuse"; fail=1
-elif grep -q 'ships with the shell' "$T/clock.err"; then echo "ok   a registry entry with a built-in uuid refuses"
+elif grep -q 'This registry entry uses the uuid clock@theshell, which a built-in, system or session extension already has' "$T/clock.err"; then echo "ok   a registry entry with a built-in uuid refuses"
 else echo "FAIL the built-in uuid refused for another reason: $(cat "$T/clock.err")"; fail=1; fi
 check "and nothing lands under the built-in uuid" 0 \
     "$([ -e "$XDG_DATA_HOME/theshell/bar/extensions/clock@theshell" ] && echo 1 || echo 0)"

@@ -117,7 +117,9 @@ function readManifest(dir) {
     }
 }
 
-function scanRoot(root, origin) {
+// `strict` makes a root that exists but cannot be read throw instead of
+// looking empty. A root that does not exist is empty either way.
+function scanRoot(root, origin, { strict = false } = {}) {
     const out = [];
     let en = null;
     try {
@@ -138,7 +140,10 @@ function scanRoot(root, origin) {
                 broken: !manifest,
             });
         }
-    } catch (e) { /* root absent */
+    } catch (e) {
+        const absent = e instanceof GLib.Error && (e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND) ||
+            e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_DIRECTORY));
+        if (strict && !absent) throw new Error(`${root} could not be read (${e.message})`);
     } finally {
         try { en?.close(null); } catch (e) { /* closed */ }
     }
@@ -233,11 +238,11 @@ async function listArchive(zipPath) {
 
 // The path as the kernel sees it: every symlink component resolved, so the
 // ownership walk below looks at the directories that really hold the files and
-// not at the names that point there . Absent components are kept as
-// given from the first one that does not exist. Every symlink followed on the
-// way is reported too, so its own parents can be judged: an alias sitting in
-// another account's directory can be re-pointed at will, however sound its
-// current target . `null` for a link loop.
+// not at the names that point there. From the first component that does not
+// exist, the rest of the path is kept as given. Every symlink followed on the
+// way is reported too, so its own parents can be judged. Another account can
+// re-point an alias that sits in its directory, whatever the alias points at
+// today. Returns `null` for a link loop.
 function realPath(path, links = []) {
     // Components are resolved IN FILESYSTEM ORDER: a `..` applies to whatever the
     // components before it resolved to, links included, never to the name as
@@ -316,12 +321,11 @@ function chainProblem(path, { strictLeaf = false } = {}) {
 
 // The bar's rule (the-bar/extensions.js trustedRoot), kept identical to it
 // until the shared library extraction. A root is only as trustworthy as the
-// directories above it: an extension
-// directory whose root, or any ancestor of it, another account can write to
-// could be swapped between the trust check and the import . Three
-// chains are judged: the path as written, every symlink followed on the way
-// (each with its own parents), and the resolved path. Returns the resolved
-// path to use as the root, or throws with the reason.
+// directories above it. If another account can write to the root or any
+// ancestor, it can swap the extension directory between the trust check and
+// the import. Three chains are judged: the path as written, every symlink
+// followed on the way (each with its own parents), and the resolved path.
+// Returns the resolved path to use as the root, or throws with the reason.
 export function trustedRoot(root) {
     const resolved = realPath(root);
     if (!resolved) throw new Error(`${root}: symlink loop`);
@@ -370,12 +374,15 @@ export function loadedExtraRoots({ onIgnored = () => {} } = {}) {
 // extension in the built-in, system and loaded extra roots, by manifest uuid
 // and by folder name, since the bar keys on the manifest and the folder name
 // is the convention. A user copy outranks all of these roots in the bar.
+// Throws when a root exists but cannot be read: a partial list would let a
+// registry take a uuid it was never checked against.
 export function builtinUuids() {
+    const strict = { strict: true };
     const out = new Set();
     for (const e of [
-        scanRoot(BUILTIN_DIR, 'built-in'),
-        ...SYSTEM_DIRS.map((r) => scanRoot(r, 'system')),
-        ...loadedExtraRoots().map((r) => scanRoot(r, 'extra')),
+        scanRoot(BUILTIN_DIR, 'built-in', strict),
+        ...SYSTEM_DIRS.map((r) => scanRoot(r, 'system', strict)),
+        ...loadedExtraRoots().map((r) => scanRoot(r, 'extra', strict)),
     ].flat()) {
         out.add(e.uuid);
         out.add(GLib.path_get_basename(e.path));
@@ -383,20 +390,33 @@ export function builtinUuids() {
     return out;
 }
 
+// builtinUuids, or the Error it threw. registryRefusal refuses every uuid when
+// it gets an Error, so a listing still shows the entries but offers none.
+export function reservedUuids() {
+    try {
+        return builtinUuids();
+    } catch (e) {
+        return e;
+    }
+}
+
 // A registry download may not take a built-in's uuid. A user copy of a built-in
 // overrides it, which is fine when the user picked the file, but a registry
 // entry named "Weather" must not be able to replace system-control@theshell.
 // The @theshell suffix is the project's own namespace, so it is refused in any
 // letter case, even when this install does not ship that uuid yet.
-// Returns why a registry entry with this uuid is refused, or null when it may
-// install. Pass `builtins` to check many entries against one scan of the roots.
-export function registryRefusal(uuid, builtins = builtinUuids()) {
+// Returns why a registry entry with this uuid is refused, as a phrase that
+// follows "This registry entry", or null when it may install. Pass `builtins`
+// (from reservedUuids) to check many entries against one scan of the roots.
+export function registryRefusal(uuid, builtins = reservedUuids()) {
     if (!safeUuid(uuid)) return 'has an invalid uuid';
-    if (uuid.toLowerCase().endsWith('@theshell') || builtins.has(uuid)) return `uses the built-in uuid ${uuid}`;
+    if (builtins instanceof Error) return `cannot be checked, because ${builtins.message}`;
+    if (builtins.has(uuid)) return `uses the uuid ${uuid}, which a built-in, system or session extension already has`;
+    if (uuid.toLowerCase().endsWith('@theshell')) return `uses the uuid ${uuid}, and the @theshell namespace is reserved for the shell's own extensions`;
     return null;
 }
 
-export function registryMayInstall(uuid, builtins = builtinUuids()) {
+export function registryMayInstall(uuid, builtins = reservedUuids()) {
     return registryRefusal(uuid, builtins) === null;
 }
 
@@ -680,9 +700,8 @@ export async function installFromRegistry(entry) {
     if (!safeUuid(entry.uuid)) throw new Error('The registry entry has no valid uuid, so it was not installed.');
     // Checked before the download as well as by the uuid match after it: an
     // entry that claims a built-in's uuid is refused without fetching anything.
-    if (!registryMayInstall(entry.uuid)) {
-        throw new Error(`${entry.uuid} is the uuid of an extension that ships with the shell. A registry cannot replace it, so nothing was installed.`);
-    }
+    const refusal = registryRefusal(entry.uuid);
+    if (refusal) throw new Error(`This registry entry ${refusal}. Nothing was installed.`);
     // https only — except loopback, so a local dev registry works.
     if (!registryUrlAllowed(entry.url)) {
         throw new Error('Registry downloads must be https (or http to this machine).');
@@ -935,7 +954,7 @@ function build(ctx) {
                 const installed = new Set(scanRoot(USER_DIR, 'user').map((e) => e.uuid));
                 // Say which registry an entry came from once there are several.
                 const multiRegistry = new Set(entries.map((e) => e.registry)).size > 1;
-                const builtins = builtinUuids();
+                const builtins = reservedUuids();
                 for (const entry of entries) {
                     // A malformed (null/primitive) entry must not abort the loop
                     // and hide every valid extension after it.

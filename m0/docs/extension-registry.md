@@ -42,7 +42,9 @@ root, the system roots or the `THESHELL_EXTENSION_ROOTS` roots the bar loads
 nothing), nor any uuid
 ending in `@theshell` in any letter case, which is the project's own namespace. The client refuses those
 before it downloads anything, and `workspace-ext available` and the
-Browse list mark them as refused. A user can still override a built-in by
+Browse list mark them as refused. If one of those roots exists but cannot be
+read, the client cannot know its uuids and refuses every registry entry until
+the root is readable again. A user can still override a built-in by
 installing a local folder or archive. The client ignores unknown fields (additive evolution). It greys out
 entries whose `api-version` doesn't match the bar's, with a "needs a newer
 shell" note.

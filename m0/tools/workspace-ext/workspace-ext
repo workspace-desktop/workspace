@@ -20,7 +20,7 @@ import Gio from 'gi://Gio';
 
 import {
     fetchIndex, installFromRegistry, installZip, readManifest, deleteRecursive, registryUrls,
-    registryRefusal, builtinUuids, loadedExtraRoots,
+    registryRefusal, reservedUuids, loadedExtraRoots,
 } from '../../the-settings/pages/extensions.js';
 
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
@@ -159,7 +159,7 @@ async function main() {
             const installed = new Map(scan().filter((e) => e.active).map((e) => [e.uuid, e]));
             // The same rule `install` applies, so the listing never offers an
             // entry that install would refuse (built-in uuids, @theshell).
-            const builtins = builtinUuids();
+            const builtins = reservedUuids();
             const entries = (await fetchIndex()).map((e) => ({
                 uuid: e.uuid,
                 name: e.name || e.uuid,

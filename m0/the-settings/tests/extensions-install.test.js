@@ -4,7 +4,10 @@
 // extension dir (XDG_DATA_HOME is a temp dir), a parent-directory path is
 // refused. Exit status is the verdict.
 import GLib from 'gi://GLib';
-import { listArchive, installZip, registryUrlAllowed, registryMayInstall, installFromRegistry } from '../pages/extensions.js';
+import Gio from 'gi://Gio';
+import {
+    listArchive, installZip, registryUrlAllowed, registryMayInstall, registryRefusal, installFromRegistry,
+} from '../pages/extensions.js';
 
 const dir = ARGV[0];
 let fail = 0;
@@ -73,13 +76,41 @@ const loop = new GLib.MainLoop(null, false);
             if (got === want) print(`ok   registry uuid ${want ? 'allowed' : 'refused'}: ${uuid}`);
             else { print(`FAIL registry uuid ${uuid}: got ${got}, want ${want}`); fail = 1; }
         }
-        // Refused before any download: the url points nowhere reachable.
-        try {
-            await installFromRegistry({ uuid: 'clock@theshell', url: 'https://registry.invalid/x.zip', sha256: '00' });
-            print('FAIL built-in uuid from a registry: installed'); fail = 1;
-        } catch (e) {
-            if (`${e.message}`.includes('ships with the shell')) print(`ok   built-in uuid from a registry: ${e.message}`);
-            else { print(`FAIL built-in uuid from a registry: wrong error: ${e.message}`); fail = 1; }
+        // Refused before any download: the url points nowhere reachable. Each
+        // reason has its own message.
+        for (const [label, uuid, needle] of [
+            ['built-in uuid from a registry', 'builtin-only@example', 'which a built-in, system or session extension already has'],
+            ['@theshell uuid from a registry', 'clock@theshell', 'the @theshell namespace is reserved'],
+        ]) {
+            try {
+                await installFromRegistry({ uuid, url: 'https://registry.invalid/x.zip', sha256: '00' });
+                print(`FAIL ${label}: installed`); fail = 1;
+            } catch (e) {
+                if (`${e.message}`.includes(needle)) print(`ok   ${label}: ${e.message}`);
+                else { print(`FAIL ${label}: wrong error: ${e.message}`); fail = 1; }
+            }
+        }
+
+        // A reserved root that exists but cannot be read refuses every entry:
+        // its uuids are unknown. A missing system root (the usual case here)
+        // refuses nothing, as the allowed cases above show. Root reads anything.
+        if (GLib.get_user_name() !== 'root') {
+            const extra = `${dir}/extra`;
+            GLib.chmod(extra, 0o000);
+            try {
+                const refusal = registryRefusal('weather@example');
+                if (refusal?.includes('could not be read')) print(`ok   unreadable root refuses: ${refusal}`);
+                else { print(`FAIL unreadable root: got ${refusal}`); fail = 1; }
+                try {
+                    await installFromRegistry({ uuid: 'weather@example', url: 'https://registry.invalid/x.zip', sha256: '00' });
+                    print('FAIL unreadable root: installed'); fail = 1;
+                } catch (e) {
+                    if (`${e.message}`.includes('cannot be checked')) print(`ok   unreadable root refuses the install: ${e.message}`);
+                    else { print(`FAIL unreadable root: wrong error: ${e.message}`); fail = 1; }
+                }
+            } finally {
+                GLib.chmod(extra, 0o755);
+            }
         }
 
         // The local path is unchanged: no expected uuid, and a built-in's uuid
@@ -88,6 +119,13 @@ const loop = new GLib.MainLoop(null, false);
         const installed = GLib.build_filenamev([GLib.get_user_data_dir(), 'theshell', 'bar', 'extensions', manifest.uuid, 'extension.js']);
         if (GLib.file_test(installed, GLib.FileTest.IS_REGULAR)) print(`ok   clean archive installed as ${manifest.uuid}`);
         else { print(`FAIL clean archive: ${installed} missing`); fail = 1; }
+        // The copy was staged in a directory only the user can enter, and it
+        // lands as that directory.
+        const mode = Gio.File.new_for_path(GLib.path_get_dirname(installed))
+            .query_info('unix::mode', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null)
+            .get_attribute_uint32('unix::mode') & 0o777;
+        if (mode === 0o700) print('ok   the installed folder is private (0700)');
+        else { print(`FAIL installed folder mode ${mode.toString(8)}, want 700`); fail = 1; }
     } catch (e) {
         print(`FAIL unexpected: ${e.message}`); fail = 1;
     }
