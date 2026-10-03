@@ -87,7 +87,9 @@ const MAX_READ = 64 * 1024;
 
 // The first MAX_READ bytes of a regular file as text. Rejects with the GIO
 // error. Anything else (a FIFO in place of .flatpak-info would block the read
-// in a GIO worker for good) is refused before it is opened.
+// in a GIO worker for good) is refused before it is opened. A swap between
+// the check and the open needs control of the mount, which a Flatpak or snap
+// app does not have over its own /.flatpak-info.
 function readSmall(path) {
     return new Promise((resolve, reject) => {
         const file = Gio.File.new_for_path(path);

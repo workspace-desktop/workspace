@@ -121,6 +121,7 @@ check "no call is refused" "errors=0" "$conc"
 check "concurrent ids are unique and non-zero" "ids_unique=true" "$conc"
 # Each identity read closes the fds the bus sent with the credentials (the
 # pidfd): 40 new connections leave the daemon's fd count where it was.
+sleep 0.5 # let earlier connections finish closing
 before="$(ls /proc/$DAEMON/fd | wc -l)"
 for i in $(seq 1 40); do busn fds 0 "fd check $i" >/dev/null; done
 after="$(ls /proc/$DAEMON/fd | wc -l)"
