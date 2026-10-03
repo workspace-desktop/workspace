@@ -143,15 +143,16 @@ if [ "$BACKEND" = tty ]; then
     unset _state_base
     # Private: the log records app names, window titles and file paths. Log to the
     # file only once the directory is 0700 and the log 0600, also when an older run
-    # created them world-readable. If either chmod fails, or the log is a symlink or
-    # not a regular file, write nothing to it: one warning goes to the journal and
-    # the output is discarded. Never keep GDM's pipe either: if it fills, a log
-    # write blocks the supervisor mid-cleanup and the session never ends. A FIFO
-    # would block the same way, on open. umask only in subshells: the session's
+    # created them world-readable. If either chmod fails, or the log is a symlink, a
+    # hard link or not a regular file, write nothing to it: one warning goes to the
+    # journal and the output is discarded. Never keep GDM's pipe either: if it fills,
+    # a log write blocks the supervisor mid-cleanup and the session never ends. A
+    # FIFO would block the same way, on open. umask only in subshells: the session's
     # apps inherit ours.
     _log_ok=0
     if [ -n "$LOG_DIR" ] && (umask 077 && mkdir -p "$LOG_DIR") 2>/dev/null && chmod 0700 "$LOG_DIR" 2>/dev/null \
-        && [ ! -L "$LOG_FILE" ] && { [ ! -e "$LOG_FILE" ] || [ -f "$LOG_FILE" ]; }; then
+        && [ ! -L "$LOG_FILE" ] && { [ ! -e "$LOG_FILE" ] || [ -f "$LOG_FILE" ]; } \
+        && [ "$(stat -c %h "$LOG_FILE" 2>/dev/null || echo 1)" = 1 ]; then
         # Bound growth: the log appends across session restarts, and verbose Core
         # tracing would otherwise grow it without limit. Keep one 10MB generation.
         if [ "$(stat -c %s "$LOG_FILE" 2>/dev/null || echo 0)" -gt 10485760 ]; then

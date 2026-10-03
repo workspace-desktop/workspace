@@ -52,6 +52,14 @@ run
 [ "$(grep -c '^logger -t workspace-supervisor' "$CALLS")" = 1 ] || fail "no single warning for a symlinked log"
 rm "$log"
 
+# A hard-linked log: neither appended to nor chmodded, one warning.
+printf 'keep\n' > "$T/linked"; chmod 0644 "$T/linked"; ln "$T/linked" "$log"
+run
+[ "$(cat "$T/linked")" = keep ] || fail "wrote through a hard-linked log"
+[ "$(stat -c %a "$T/linked")" = 644 ] || fail "chmodded a hard-linked log"
+[ "$(grep -c '^logger -t workspace-supervisor' "$CALLS")" = 1 ] || fail "no single warning for a hard-linked log"
+rm "$log"
+
 # chmod fails: no file logging even though the file could be opened.
 printf '#!/bin/sh\nexit 1\n' > "$T/bin/chmod"; chmod +x "$T/bin/chmod"
 run

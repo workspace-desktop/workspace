@@ -157,10 +157,11 @@ export function takeSnapshot(reason, { protect = null, allowEmpty = false } = {}
         const isClosed = (path) => (Gio.File.new_for_path(path)
             .query_info('unix::mode', Gio.FileQueryInfoFlags.NONE, null)
             .get_attribute_uint32('unix::mode') & 0o077) === 0;
-        // A symlinked snapshots directory is reached through its target, not through
-        // the state directory, so then the target itself has to be closed.
+        // The state directory has to be closed, or another user could swap the
+        // snapshots directory for a symlink. A symlinked snapshots directory is
+        // reached through its target, so then the target has to be closed as well.
         const snapIsLink = GLib.file_test(SNAP_ROOT, GLib.FileTest.IS_SYMLINK);
-        if (!isClosed(SNAP_ROOT) && (snapIsLink || !isClosed(stateDir))) {
+        if (!isClosed(stateDir) || (snapIsLink && !isClosed(SNAP_ROOT))) {
             console.warn(`the-settings: ${SNAP_ROOT} is open to other users and cannot be made private; no restore point taken`);
             return null;
         }
