@@ -159,7 +159,6 @@ function writeCrumb(text) {
         }
     }
     if (text === _lastWritten) return; // no-op: state unchanged
-    _lastWritten = text;
     try {
         // Always write at least one byte (a trailing newline): g_file_replace_contents
         // asserts on a NULL/zero-length buffer, and an empty clear must still land as
@@ -167,6 +166,8 @@ function writeCrumb(text) {
         crumbFile().replace_contents(
             new TextEncoder().encode(text + '\n'), null, false,
             Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+        // Only a record that landed counts, so a failed write is retried next time.
+        _lastWritten = text;
     } catch (e) {
         // A breadcrumb we can't write just means this crash won't be attributed —
         // never a reason to disrupt the extension.
