@@ -255,11 +255,11 @@ export function enable(ctx) {
     // The indicator areas of the current render, redrawn when the running state
     // changes; a window-list update never rebuilds the pins themselves.
     let indicators = [];
-    // The refill functions of open hover lists. A list built from an older window
-    // list would show closed windows and activate ids that no longer exist.
-    const hoverLists = new Set();
+    // Open hover lists, popover to refill function. A list built from an older
+    // window list would show closed windows and activate ids that no longer exist.
+    const hoverLists = new Map();
     const refreshHoverLists = () => {
-        for (const refill of [...hoverLists]) refill();
+        for (const refill of [...hoverLists.values()]) refill();
     };
     let disposed = false;
     const refresher = makeRefresher({
@@ -333,6 +333,13 @@ export function enable(ctx) {
 
     const render = () => {
         box.set_orientation(vertical() ? Gtk.Orientation.VERTICAL : Gtk.Orientation.HORIZONTAL);
+        // Removing a button does not close its popover or emit 'closed'. popdown()
+        // does, and the 'closed' handler unparents it. The delete covers a popover
+        // that never mapped, which emits no 'closed'.
+        for (const pop of [...hoverLists.keys()]) {
+            pop.popdown();
+            hoverLists.delete(pop);
+        }
         for (let c = box.get_first_child(); c; c = box.get_first_child()) box.remove(c);
         indicators = [];
         rendered = settings.reverse ? [...pins].reverse() : pins;
@@ -453,9 +460,9 @@ export function enable(ctx) {
                         fill();
                         pop.set_child(vbox);
                         pop.set_parent(btn);
-                        hoverLists.add(fill);
+                        hoverLists.set(pop, fill);
                         pop.connect('closed', () => {
-                            hoverLists.delete(fill);
+                            hoverLists.delete(pop);
                             pop.unparent();
                             if (btn._hoverPop === pop) btn._hoverPop = null;
                         });
