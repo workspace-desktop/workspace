@@ -2,10 +2,12 @@
 //!
 //! A popup grab takes the keyboard focus (and with it the clipboard offer). The
 //! protocol makes the client name the input event that justifies it, and smithay's
-//! `grab_popup` does not check that serial, so the compositor does: the serial has to
-//! be one of the last few button or key events the shell delivered to that same
-//! client, and not an old one. A client that has not been clicked or typed into
-//! lately has no such serial and cannot open a grabbing popup.
+//! `grab_popup` does not check that serial, so the compositor does. The serial has to
+//! name a recent button or key event the shell delivered to that client, and the
+//! user must not have given input to anyone else since. The client that received the
+//! latest input is the input owner. Only the owner can use its serials, and only those
+//! it received since it became the owner. A click or key press that goes to another
+//! client, or to no client, ends that right at once.
 //!
 //! Serials are sequential, so a client could guess the number of an event that went
 //! to someone else. Recording the receiving client with each serial makes that guess
@@ -16,46 +18,104 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// How many delivered input events to remember, across all clients. Input that goes
-/// to other clients pushes a client's serials out, which is the point: a client the
-/// user has moved away from loses the right to grab.
-pub const RECENT_INPUTS: usize = 16;
+/// The most serials kept for the input owner. Serials older than
+/// [`GRAB_SERIAL_MAX_AGE`] are dropped first, so this cap only matters above 50
+/// events a second sustained for the whole age window, which is faster than anyone
+/// types. Past it the oldest serial goes.
+pub const MAX_OWNER_INPUTS: usize = 512;
 
 /// The oldest serial a fresh popup grab may name. Menus open within milliseconds of
 /// the click or key that asks for them; ten seconds leaves room for a slow client
 /// on a loaded machine.
 pub const GRAB_SERIAL_MAX_AGE: Duration = Duration::from_secs(10);
 
-/// The last [`RECENT_INPUTS`] button and key events delivered to clients, newest last.
-/// `C` identifies the client (a `ClientId` in the compositor, anything comparable in
-/// tests).
+/// The client that received the latest button or key event, with the serials it has
+/// received since then, oldest first. `C` identifies the client (a `ClientId` in the
+/// compositor, anything comparable in tests).
 pub struct RecentInputs<C> {
-    ring: VecDeque<(u32, C, Instant)>,
+    owner: Option<C>,
+    serials: VecDeque<(u32, Instant)>,
 }
 
 impl<C> Default for RecentInputs<C> {
     fn default() -> Self {
         Self {
-            ring: VecDeque::with_capacity(RECENT_INPUTS),
+            owner: None,
+            serials: VecDeque::new(),
         }
     }
 }
 
 impl<C: PartialEq> RecentInputs<C> {
-    /// Remember that the event with `serial` went to `client`.
+    /// Remember that the event with `serial` went to `client`. Input to a new client
+    /// makes it the owner and forgets the serials of the previous one.
     pub fn record(&mut self, serial: u32, client: C, now: Instant) {
-        if self.ring.len() == RECENT_INPUTS {
-            self.ring.pop_front();
+        if self.owner.as_ref() != Some(&client) {
+            self.owner = Some(client);
+            self.serials.clear();
         }
-        self.ring.push_back((serial, client, now));
+        while self
+            .serials
+            .front()
+            .is_some_and(|(_, at)| now.saturating_duration_since(*at) > GRAB_SERIAL_MAX_AGE)
+        {
+            self.serials.pop_front();
+        }
+        if self.serials.len() >= MAX_OWNER_INPUTS {
+            self.serials.pop_front();
+        }
+        self.serials.push_back((serial, now));
     }
 
-    /// Does `serial` name a recent input event that went to `client`?
-    pub fn permits_grab(&self, serial: u32, client: &C, now: Instant) -> bool {
-        self.ring.iter().any(|(s, c, at)| {
-            *s == serial && c == client && now.saturating_duration_since(*at) <= GRAB_SERIAL_MAX_AGE
-        })
+    /// Input went to no client: the compositor took it, or nothing had focus. The user
+    /// has moved on, so no client keeps the right to grab.
+    pub fn revoke(&mut self) {
+        self.owner = None;
+        self.serials.clear();
     }
+
+    /// Note where the event with `serial` went: to `client`, or to no client.
+    pub fn note(&mut self, serial: u32, client: Option<C>, now: Instant) {
+        match client {
+            Some(c) => self.record(serial, c, now),
+            None => self.revoke(),
+        }
+    }
+
+    /// Note a button event that ran through `grab`, with `focus` the client that has
+    /// pointer focus after the event. See [`button_reached_focus`].
+    pub fn note_button(&mut self, serial: u32, grab: ButtonGrab, focus: Option<C>, now: Instant) {
+        self.note(serial, focus.filter(|_| button_reached_focus(grab)), now);
+    }
+
+    /// Is `client` the input owner, and does `serial` name a recent event it received?
+    /// Serials are compared for equality only, so wraparound does not matter.
+    pub fn permits_grab(&self, serial: u32, client: &C, now: Instant) -> bool {
+        self.owner.as_ref() == Some(client)
+            && self.serials.iter().any(|(s, at)| {
+                *s == serial && now.saturating_duration_since(*at) <= GRAB_SERIAL_MAX_AGE
+            })
+    }
+}
+
+/// The pointer grab a button event runs through, as far as delivery goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonGrab {
+    /// No grab: smithay's default handling sends the event to the pointer focus.
+    None,
+    /// smithay's implicit grab between a press and its release, or a client's popup
+    /// grab. Both send the event to the pointer focus.
+    ToFocus,
+    /// Any other grab: a window move or resize, a gutter drag, rio, drag and drop. The
+    /// compositor keeps the event, and when the grab ends on the release, pointer focus
+    /// moves back to whatever is under the cursor, a client that never saw the button.
+    Other,
+}
+
+/// Did a button event that ran through `grab` reach the pointer focus it left behind?
+/// Only then may its serial be recorded for that focus's client.
+pub fn button_reached_focus(grab: ButtonGrab) -> bool {
+    matches!(grab, ButtonGrab::None | ButtonGrab::ToFocus)
 }
 
 /// May a client start a popup grab? Either the serial names recent input that client
@@ -93,17 +153,99 @@ mod tests {
     }
 
     #[test]
-    fn input_to_other_clients_pushes_a_serial_out() {
+    fn input_to_another_client_revokes_a_serial_at_once() {
         let t0 = Instant::now();
         let mut r = RecentInputs::default();
         r.record(1, "app", t0);
-        for s in 2..=RECENT_INPUTS as u32 {
-            r.record(s, "editor", t0);
-        }
-        // Still among the last RECENT_INPUTS events.
+        r.record(2, "app", t0);
         assert!(r.permits_grab(1, &"app", t0));
-        r.record(999, "editor", t0);
+        // One click into another client is enough.
+        r.record(3, "editor", t0);
         assert!(!r.permits_grab(1, &"app", t0));
+        assert!(!r.permits_grab(2, &"app", t0));
+        assert!(r.permits_grab(3, &"editor", t0));
+        // Coming back to the first client does not bring its old serials back.
+        r.record(4, "app", t0);
+        assert!(!r.permits_grab(1, &"app", t0));
+        assert!(r.permits_grab(4, &"app", t0));
+    }
+
+    #[test]
+    fn input_to_no_client_revokes_every_serial() {
+        let t0 = Instant::now();
+        let mut r = RecentInputs::default();
+        r.record(1, "app", t0);
+        r.revoke();
+        assert!(!r.permits_grab(1, &"app", t0));
+        r.record(2, "app", t0);
+        assert!(!r.permits_grab(1, &"app", t0));
+        assert!(r.permits_grab(2, &"app", t0));
+    }
+
+    #[test]
+    fn typing_on_in_the_same_client_keeps_the_press_serial() {
+        let t0 = Instant::now();
+        let mut r = RecentInputs::default();
+        // A press and its release open a menu; the menu is slow to appear while the
+        // user types 40 more keys (a press and a release each) into the same app.
+        r.record(10, "app", t0);
+        r.record(11, "app", t0);
+        for s in 0..80u32 {
+            r.record(12 + s, "app", t0 + Duration::from_millis(u64::from(s) * 50));
+        }
+        let now = t0 + Duration::from_secs(5);
+        assert!(r.permits_grab(10, &"app", now));
+        assert!(r.permits_grab(11, &"app", now));
+        // The age bound still applies.
+        assert!(!r.permits_grab(10, &"app", t0 + GRAB_SERIAL_MAX_AGE + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn serials_across_the_wrap_still_match() {
+        let t0 = Instant::now();
+        let mut r = RecentInputs::default();
+        r.record(u32::MAX, "app", t0);
+        r.record(0, "app", t0);
+        r.record(1, "app", t0);
+        assert!(r.permits_grab(u32::MAX, &"app", t0));
+        assert!(r.permits_grab(0, &"app", t0));
+        assert!(!r.permits_grab(2, &"app", t0));
+    }
+
+    #[test]
+    fn memory_stays_bounded() {
+        let t0 = Instant::now();
+        let mut r = RecentInputs::default();
+        // Expired serials go first.
+        r.record(0, "app", t0);
+        r.record(1, "app", t0 + GRAB_SERIAL_MAX_AGE + Duration::from_millis(1));
+        assert_eq!(r.serials.len(), 1);
+        // Within the age window the cap holds, and the oldest serial gives way.
+        let t1 = t0 + GRAB_SERIAL_MAX_AGE + Duration::from_millis(2);
+        for s in 0..(MAX_OWNER_INPUTS as u32 + 10) {
+            r.record(100 + s, "app", t1);
+        }
+        assert_eq!(r.serials.len(), MAX_OWNER_INPUTS);
+        assert!(!r.permits_grab(100, &"app", t1));
+        assert!(r.permits_grab(100 + MAX_OWNER_INPUTS as u32 + 9, &"app", t1));
+    }
+
+    #[test]
+    fn a_release_after_a_compositor_drag_grants_no_serial() {
+        // A Super-drag, gutter drag or resize ends on the release, and pointer focus
+        // moves to the window under the cursor, which never saw the button.
+        let t0 = Instant::now();
+        let mut r = RecentInputs::default();
+        r.record(1, "app", t0);
+        r.note_button(2, ButtonGrab::Other, Some("editor"), t0);
+        assert!(!r.permits_grab(2, &"editor", t0));
+        // The user moved on from "app" too.
+        assert!(!r.permits_grab(1, &"app", t0));
+        // Plain clicks and clicks into an open menu reach the focus.
+        r.note_button(3, ButtonGrab::None, Some("editor"), t0);
+        r.note_button(4, ButtonGrab::ToFocus, Some("editor"), t0);
+        assert!(r.permits_grab(3, &"editor", t0));
+        assert!(r.permits_grab(4, &"editor", t0));
     }
 
     #[test]

@@ -223,16 +223,49 @@ impl TheCore {
             .find(|w| w.toplevel().is_some_and(|t| *t.wl_surface() == focus))
             .cloned()
     }
-    /// Remember that the input event with `serial` just went to `focus`'s client, so a
+    /// Remember that the key event with `serial` just went to `focus`'s client, so a
     /// popup grab that client asks for with this serial is accepted (see
     /// [`crate::inputserial`]). Call it after the event was delivered, with the focus
-    /// it was delivered to; an event nobody received records nothing.
+    /// it was delivered to. An event nobody received (`None`) revokes every serial.
     fn note_input_delivered(&mut self, serial: smithay::utils::Serial, focus: Option<WlSurface>) {
-        let Some(client) = focus.and_then(|s| smithay::reexports::wayland_server::Resource::client(&s)) else {
-            return;
-        };
+        let client = focus
+            .and_then(|s| smithay::reexports::wayland_server::Resource::client(&s))
+            .map(|c| c.id());
         self.recent_inputs
-            .record(serial.into(), client.id(), std::time::Instant::now());
+            .note(serial.into(), client, std::time::Instant::now());
+    }
+    /// The same for a button event, with `grab` the pointer grab it ran through,
+    /// taken from [`Self::button_grab`] just before `pointer.button`.
+    fn note_button_delivered(
+        &mut self,
+        serial: smithay::utils::Serial,
+        grab: crate::inputserial::ButtonGrab,
+        focus: Option<WlSurface>,
+    ) {
+        let client = focus
+            .and_then(|s| smithay::reexports::wayland_server::Resource::client(&s))
+            .map(|c| c.id());
+        self.recent_inputs
+            .note_button(serial.into(), grab, client, std::time::Instant::now());
+    }
+    /// Which kind of pointer grab the next button event will run through. Only
+    /// smithay's implicit click grab and a client's popup grab hand the event to the
+    /// pointer focus; every other grab is the compositor's own (move, resize, gutter,
+    /// rio) or a drag and drop, and a release that ends one restores pointer focus to a
+    /// client that never saw the button. Call it outside any grab callback.
+    fn button_grab(pointer: &smithay::input::pointer::PointerHandle<TheCore>) -> crate::inputserial::ButtonGrab {
+        use crate::inputserial::ButtonGrab;
+        pointer
+            .with_grab(|_, g| {
+                if g.is::<smithay::input::pointer::ClickGrab<TheCore>>()
+                    || g.is::<smithay::desktop::PopupPointerGrab<TheCore>>()
+                {
+                    ButtonGrab::ToFocus
+                } else {
+                    ButtonGrab::Other
+                }
+            })
+            .unwrap_or(ButtonGrab::None)
     }
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         match event {
@@ -604,9 +637,9 @@ impl TheCore {
                         FilterResult::Forward
                     },
                 );
-                if intercepted.is_none() {
-                    self.note_input_delivered(serial, keyboard.current_focus());
-                }
+                // A key the compositor kept went to no client: that revokes too.
+                let delivered_to = if intercepted.is_none() { keyboard.current_focus() } else { None };
+                self.note_input_delivered(serial, delivered_to);
                 // Escape asked to end a rio interaction: drop its pointer grab here,
                 // with the keyboard filter off the stack.
                 if self.rio_cancel_pending {
@@ -771,6 +804,7 @@ impl TheCore {
                 // skip every compositor click path — overview hit-testing, the launcher
                 // guard, Super+drag window move/resize, tab clicks, window activation.
                 if self.modal.as_ref().is_some_and(|s| s.alive()) {
+                    let grab = Self::button_grab(&pointer);
                     pointer.button(
                         self,
                         &ButtonEvent {
@@ -781,7 +815,7 @@ impl TheCore {
                         },
                     );
                     pointer.frame(self);
-                    self.note_input_delivered(serial, pointer.current_focus());
+                    self.note_button_delivered(serial, grab, pointer.current_focus());
                     // If that release ended a grab left over from before the modal opened,
                     // pointer focus is still on the old surface — snap it to the modal now
                     // (deferred by apply_modal via needs_pointer_refresh) so a stationary
@@ -1275,6 +1309,7 @@ impl TheCore {
                     }
                 }
 
+                let grab = Self::button_grab(&pointer);
                 pointer.button(
                     self,
                     &ButtonEvent {
@@ -1285,7 +1320,7 @@ impl TheCore {
                     },
                 );
                 pointer.frame(self);
-                self.note_input_delivered(serial, pointer.current_focus());
+                self.note_button_delivered(serial, grab, pointer.current_focus());
 
                 // A grab teardown during the button dispatch (e.g. a drag drop) moved
                 // tiles under the cursor but couldn't refresh focus itself without

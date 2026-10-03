@@ -547,8 +547,9 @@ pub struct TheCore {
     /// process. Holding the grab here is what lets [`Self::dismiss_popup_grab`] unwind it
     /// properly instead of orphaning it.
     pub popup_grab: Option<smithay::desktop::PopupGrab<TheCore>>,
-    /// Button and key events recently delivered to clients, by serial. An
-    /// `xdg_popup.grab` must name one of these that went to its own client.
+    /// The client that received the latest button or key event, with the serials it
+    /// has received since. An `xdg_popup.grab` must come from that client and name one
+    /// of them.
     pub recent_inputs: crate::inputserial::RecentInputs<smithay::reexports::wayland_server::backend::ClientId>,
 
     pub seat: Seat<Self>,

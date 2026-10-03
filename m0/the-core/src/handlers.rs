@@ -871,7 +871,7 @@ impl XdgShellHandler for TheCore {
         }
 
         // The serial must name input the user gave THIS client: a recent button or key
-        // event the shell delivered to it. smithay's `grab_popup` takes any serial, and
+        // event the shell delivered to it, with no input to anyone else since. smithay's `grab_popup` takes any serial, and
         // with no grab on the seat the device checks further down pass too, so without
         // this any client (one on another workspace included) could take the keyboard
         // focus and the clipboard offer whenever it liked. Checked before anything is
