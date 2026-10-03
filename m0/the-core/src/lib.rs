@@ -20,12 +20,14 @@
 pub mod appsearch;
 pub mod authz;
 pub mod bus;
+pub mod cfgwatch;
 pub mod control;
 pub mod cursor;
 pub mod displays;
 pub mod edid;
 pub mod grabs;
 pub mod handlers;
+pub mod iconload;
 pub mod icons;
 pub mod input;
 pub mod inputcfg;

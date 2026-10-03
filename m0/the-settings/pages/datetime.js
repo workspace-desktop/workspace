@@ -207,9 +207,19 @@ function build(ctx) {
         dateRow._value.set_label(now.format('%A, %e %B %Y'));
         return GLib.SOURCE_CONTINUE;
     };
-    tick();
-    const timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, tick);
-    ctx.onTeardown(() => GLib.source_remove(timer));
+    // Tick only while the page is on screen: the stack unmaps the pages it is
+    // not showing, and closing the window unmaps them all.
+    let timer = 0;
+    const stopTicking = () => {
+        if (timer) GLib.source_remove(timer);
+        timer = 0;
+    };
+    widget.connect('map', () => {
+        tick();
+        if (!timer) timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, tick);
+    });
+    widget.connect('unmap', stopTicking);
+    ctx.onTeardown(stopTicking);
 
     let currentTz = null;
     let ntpSyncing = false;

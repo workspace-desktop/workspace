@@ -2681,23 +2681,18 @@ impl TheCore {
     pub fn toggle_launcher(&mut self) {
         self.reap_launchers();
         if let Some(pid) = self.launcher_children.first().map(|c| c.id()) {
-            // SIGUSR1 toggles the resident launcher's window. Shell out to `kill` (no
-            // unsafe, no extra dep); `status()` reaps the short-lived `kill`.
-            match std::process::Command::new("kill")
-                .arg("-USR1")
-                .arg(pid.to_string())
-                .status()
-            {
-                Ok(s) if s.success() => return, // toggled the resident launcher
-                // Either failure means the signal didn't land. Drop the stale handle
-                // unconditionally (don't rely on `try_wait` observing the exit) so the
-                // spawn guard below can't block the replacement, then spawn one shown.
-                Ok(_) => {
-                    tracing::warn!(pid, "launcher SIGUSR1 not delivered (pid gone); respawning");
-                    self.launcher_children.clear();
-                }
+            // SIGUSR1 toggles the resident launcher's window. The pid is our own
+            // child, which `reap_launchers` just found not yet reaped, so it cannot
+            // have been reused: an exited child stays a zombie holding its pid until
+            // we wait for it. Signalled directly; the old `kill` subprocess was a
+            // fork, an exec through PATH and a blocking wait on this thread.
+            match signal_child(pid, libc::SIGUSR1) {
+                Ok(()) => return, // toggled the resident launcher
+                // The signal didn't land. Drop the stale handle unconditionally
+                // (don't rely on `try_wait` observing the exit) so the spawn guard
+                // below can't block the replacement, then spawn one shown.
                 Err(e) => {
-                    tracing::warn!(pid, error = %e, "failed to run kill; respawning the launcher");
+                    tracing::warn!(pid, error = %e, "launcher SIGUSR1 not delivered; respawning");
                     self.launcher_children.clear();
                 }
             }
@@ -2767,16 +2762,20 @@ impl TheCore {
         }
         match command.spawn() {
             Ok(child) => {
+                let pid = child.id();
                 self.launcher_children.push(child);
-                // Poll once shortly after spawning so a launcher that dies on startup
-                // (bad shebang, missing dep, startup exception) is reported at roughly
-                // the time it fails rather than only on the next Super+Space. The
-                // backstop reap at the next spawn still covers later exits.
-                let timer = Timer::from_duration(Duration::from_millis(800));
-                let _ = self.loop_handle.insert_source(timer, |_, _, data| {
-                    data.state.reap_launchers();
-                    TimeoutAction::Drop
-                });
+                // Reap it the moment it exits, so a launcher that dies on startup
+                // (bad shebang, missing dep, startup exception) is reported when it
+                // fails rather than on the next Super+Space. Without a pidfd, poll
+                // once shortly after spawning; the backstop reap at the next spawn
+                // still covers later exits.
+                if !self.watch_child_exit(pid) {
+                    let timer = Timer::from_duration(Duration::from_millis(800));
+                    let _ = self.loop_handle.insert_source(timer, |_, _, data| {
+                        data.state.reap_launchers();
+                        TimeoutAction::Drop
+                    });
+                }
             }
             Err(e) => tracing::warn!(?script, error = %e, "failed to spawn the app launcher"),
         }
@@ -2816,9 +2815,12 @@ impl TheCore {
         }
         match command.spawn() {
             Ok(child) => {
+                let pid = child.id();
                 self.grid_children.push(child);
                 self.grid_guard.note_spawn();
-                self.arm_reap_watch();
+                if !self.watch_child_exit(pid) {
+                    self.arm_reap_watch();
+                }
             }
             Err(e) => tracing::warn!(?script, error = %e, "failed to spawn the app grid"),
         }
@@ -2836,6 +2838,42 @@ impl TheCore {
     /// happens to reap.
     fn arm_reap_watch(&mut self) {
         self.arm_reap_watch_in(Duration::from_millis(800));
+    }
+
+    /// Reap as soon as child `pid` exits: its pidfd turns readable at exit, so
+    /// nothing polls while the child lives. False when no pidfd can be had
+    /// (kernel before 5.3, or a sandbox that blocks the call); the caller then
+    /// arms the reap timer instead.
+    fn watch_child_exit(&mut self, pid: u32) -> bool {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        if pid <= 0 {
+            return false;
+        }
+        // SAFETY: plain syscall with no pointers; the fd is owned below. The pid
+        // is our unreaped child, so it names that process and no other.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        let Ok(fd) = std::os::fd::RawFd::try_from(fd) else {
+            return false;
+        };
+        if fd < 0 {
+            return false;
+        }
+        // SAFETY: `fd` is a fresh descriptor nothing else owns.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let source = Generic::new(pidfd, Interest::READ, Mode::Level);
+        match self.loop_handle.insert_source(source, |_, _, data| {
+            data.state.reap_launchers();
+            Ok(PostAction::Remove)
+        }) {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "child exit watch failed to register; polling instead");
+                false
+            }
+        }
     }
 
     fn arm_reap_watch_in(&mut self, delay: Duration) {
@@ -3314,6 +3352,7 @@ impl TheCore {
         };
         match command.spawn() {
             Ok(child) => {
+                let pid = child.id();
                 self.portal_child = Some(child);
                 self.portal_guard.note_spawn();
                 let (core_end, child_end) = control_pair;
@@ -3321,9 +3360,12 @@ impl TheCore {
                     drop(child_end);
                     crate::control::serve(core_end, tx, crate::control::Channel::Portal, None);
                 }
-                // Arm the post-spawn reap watch so an immediate crash is observed
-                // promptly (and the crash-loop guard applied) — see arm_reap_watch.
-                self.arm_reap_watch();
+                // Watch for its exit so a crash is observed promptly (and the
+                // crash-loop guard applied); the reap timer when no pidfd is
+                // available, see arm_reap_watch.
+                if !self.watch_child_exit(pid) {
+                    self.arm_reap_watch();
+                }
             }
             Err(e) => tracing::warn!(?script, error = %e, "failed to spawn the-portal"),
         }
@@ -3646,45 +3688,37 @@ exit 0"#;
     /// cost the compositor anything.
     pub fn ring_bell(&mut self) {
         use std::sync::{mpsc, Mutex, OnceLock};
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
         let now = self.start_time.elapsed();
         if now.saturating_sub(self.last_bell.get()) < Duration::from_millis(300) {
             return;
         }
         self.last_bell.set(now);
-        // Config-chosen sound, TTL-cached so a bell never does file I/O on the
-        // compositor thread more than once per 2s. THREE states matter: an
+        // Config-chosen sound, cached until the config changes (or for 2s while
+        // the config watch polls) so a bell does no file I/O on the compositor
+        // thread per ring. THREE states matter: an
         // explicit "none" is SILENCE (not the default!), a configured file
         // plays, and unset/missing falls back to GNOME's click.
-        /// When the setting was last read, and the file it named. The inner Option is
-        /// meaningful on its own: `None` is an explicit "silence", not "unread".
-        type SoundCache = Mutex<Option<(Instant, Option<String>)>>;
-        static SOUND: OnceLock<SoundCache> = OnceLock::new();
-        let cache = SOUND.get_or_init(|| Mutex::new(None));
+        /// The file the setting named. The inner Option is meaningful on its
+        /// own: `None` is an explicit "silence", not "unread".
+        static SOUND: Mutex<Option<crate::cfgwatch::Cached<Option<String>>>> = Mutex::new(None);
         let file = {
-            let mut guard = cache.lock().unwrap();
-            match guard.as_ref() {
-                Some((at, v)) if at.elapsed() < Duration::from_secs(2) => v.clone(),
-                _ => {
-                    let resolved = (|| {
-                        let cfg = crate::shellcfg::read_json()?;
-                        match cfg.get("shell")?.get("alertSound")?.as_str()? {
-                            "none" => Some(None), // explicit silence
-                            p if std::path::Path::new(p).exists() => {
-                                Some(Some(p.to_string()))
-                            }
-                            _ => None, // configured but missing → default below
-                        }
-                    })()
-                    .unwrap_or_else(|| {
-                        let d = "/usr/share/sounds/gnome/default/alerts/click.ogg";
-                        Some(d.to_string()).filter(|p| std::path::Path::new(p).exists())
-                    });
-                    *guard = Some((Instant::now(), resolved.clone()));
-                    resolved
-                }
-            }
+            let mut guard = SOUND.lock().unwrap_or_else(|e| e.into_inner());
+            crate::cfgwatch::cached(&mut guard, |doc| {
+                (|| match doc?.get("shell")?.get("alertSound")?.as_str()? {
+                    "none" => Some(None), // explicit silence
+                    p if std::path::Path::new(p).exists() => Some(Some(p.to_string())),
+                    _ => None, // configured but missing → default below
+                })()
+                .unwrap_or_else(|| {
+                    let d = "/usr/share/sounds/gnome/default/alerts/click.ogg";
+                    Some(d.to_string()).filter(|p| std::path::Path::new(p).exists())
+                })
+            })
         };
+        // This read happens outside a reload, so a failure here needs its own
+        // retry, or the cache keeps the value from before until the next change.
+        crate::cfgwatch::retry_failed_read(&self.loop_handle);
         let Some(file) = file else { return };
         // ONE long-lived reaper (not a thread per ring). The compositor thread
         // only does a non-blocking send — NEVER a wait()/kill() (those can stall
@@ -3927,30 +3961,41 @@ exit 0"#;
     }
 
     /// Re-arrange when `layout.gap` or `layout.outputs` change on disk, so a
-    /// Settings change lands within a couple of seconds on an idle desktop too,
-    /// not only on the next window or screen event. Polls the TTL-cached config,
-    /// which is one small JSON read every two seconds.
+    /// Settings change lands on an idle desktop too, not only on the next window
+    /// or screen event. An inotify watch reports changes (see
+    /// [`crate::cfgwatch`]); without one, a two-second poll does.
     pub fn arm_layout_config_watch(&mut self) {
-        let timer = Timer::from_duration(Duration::from_secs(2));
-        if let Err(e) = self.loop_handle.insert_source(timer, |_, _, data| {
-            static SEEN: std::sync::Mutex<Option<SeenLayoutCfg>> = std::sync::Mutex::new(None);
-            let cfg = layout_config();
-            let now = (cfg.gap, cfg.output_modes.as_ref().clone());
-            let changed = {
-                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                let changed = seen.as_ref().is_some_and(|s| *s != now);
-                *seen = Some(now);
-                changed
-            };
-            if changed {
-                tracing::info!("layout: config changed on disk, re-arranging");
-                data.state.arrange_all();
-                data.state.queue_redraw();
-            }
-            TimeoutAction::ToDuration(Duration::from_secs(2))
-        }) {
-            tracing::warn!(error = ?e, "layout: config watch failed to arm");
+        crate::cfgwatch::start(&self.loop_handle);
+        // Record what the gap and modes are now, so the first change after
+        // startup is compared against something and re-arranges.
+        self.config_file_changed(false);
+    }
+
+    /// `config.json` may have changed: re-arrange if the gap or the per-screen
+    /// modes did. `observed` is true when a watch saw the file change (as
+    /// opposed to a poll tick), and then the next frame picks up the rest of the
+    /// config too, such as the window corner radius. A read that failed is
+    /// tried again later (see [`crate::cfgwatch::retry_failed_read`]).
+    pub fn config_file_changed(&mut self, observed: bool) {
+        static SEEN: std::sync::Mutex<Option<SeenLayoutCfg>> = std::sync::Mutex::new(None);
+        let cfg = layout_config();
+        // Read now as well, so a failed read of either is retried below.
+        let _ = crate::scene::windows_config();
+        let now = (cfg.gap, cfg.output_modes.as_ref().clone());
+        let changed = {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = seen.as_ref().is_some_and(|s| *s != now);
+            *seen = Some(now);
+            changed
+        };
+        if changed {
+            tracing::info!("layout: config changed on disk, re-arranging");
+            self.arrange_all();
         }
+        if changed || observed {
+            self.queue_redraw();
+        }
+        crate::cfgwatch::retry_failed_read(&self.loop_handle);
     }
 
     /// Push every mapped surface's preferred FRACTIONAL scale (windows by the
@@ -4278,8 +4323,9 @@ mod tests {
 
 
 /// `layout` config section (`config.json`): tile gap + the mode NEW workspaces
-/// start in. TTL-cached like the alert-sound lookup — the compositor must
-/// never sync-read a file per layout pass.
+/// start in. Cached until [`crate::cfgwatch`] reports a change (or for two
+/// seconds while it polls): the compositor must never sync-read a file per
+/// layout pass.
 #[derive(Clone)]
 pub struct LayoutCfg {
     pub gap: i32,
@@ -4338,24 +4384,21 @@ impl MaximizeMode {
     }
 }
 
-/// What the layout config watch compares between polls: the gap and the
+/// What [`TheCore::config_file_changed`] compares between reads: the gap and the
 /// per-screen modes, the two values a change of which re-arranges.
 type SeenLayoutCfg = (i32, Vec<(String, crate::layout::LayoutKind)>);
 
 pub fn layout_config() -> LayoutCfg {
-    use std::sync::{Mutex, OnceLock};
-    use std::time::{Duration, Instant};
-    static CACHE: OnceLock<Mutex<Option<(Instant, LayoutCfg)>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, v)) = guard.as_ref() {
-        if at.elapsed() < Duration::from_secs(2) {
-            return v.clone();
-        }
-    }
-    let cfg = (|| {
-        let v = crate::shellcfg::read_json()?;
-        let l = v.get("layout")?;
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<crate::cfgwatch::Cached<LayoutCfg>>> = Mutex::new(None);
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    crate::cfgwatch::cached(&mut guard, parse_layout_cfg)
+}
+
+/// The `layout` section of a config document; defaults for anything missing.
+fn parse_layout_cfg(doc: Option<&serde_json::Value>) -> LayoutCfg {
+    (|| {
+        let l = doc?.get("layout")?;
         let gap = l.get("gap").and_then(|g| g.as_i64()).map(|g| g.clamp(0, 128) as i32);
         let mode = l
             .get("newWorkspaces")
@@ -4400,11 +4443,25 @@ pub fn layout_config() -> LayoutCfg {
         maximize: MaximizeMode::Auto,
         output_modes: std::sync::Arc::new(Vec::new()),
         workspace_strip: None,
-    });
-    *guard = Some((Instant::now(), cfg.clone()));
-    cfg
+    })
 }
 
+
+/// Send `sig` to child process `pid`. The caller must hold the unreaped
+/// [`std::process::Child`] for `pid`, so the pid cannot name another process.
+/// Refuses pids that `kill(2)` would read as a process group or "everyone".
+fn signal_child(pid: u32, sig: libc::c_int) -> std::io::Result<()> {
+    let pid = libc::pid_t::try_from(pid)
+        .ok()
+        .filter(|p| *p > 0)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a single process id"))?;
+    // SAFETY: plain syscall with no pointers.
+    if unsafe { libc::kill(pid, sig) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
 
 /// Resolve a shell component's launch script: an explicit per-component env
 /// override wins; else `$THESHELL_ROOT/<rel>` (the installed prefix — the fix
@@ -4642,5 +4699,29 @@ mod hotplug_pulse_tests {
         // the-bar: 250 ms debounce after the monitor set changes, then a 380 ms
         // slide-in. Those must land while the screens are still small.
         assert!(HOLD >= Duration::from_millis(250 + 380));
+    }
+}
+
+#[cfg(test)]
+mod signal_child_tests {
+    use super::signal_child;
+
+    #[test]
+    fn group_and_broadcast_pids_are_refused() {
+        // kill(0, ..) signals our own process group and kill(-1, ..) everyone we
+        // may signal; u32::MAX wraps to -1 as a pid_t.
+        assert!(signal_child(0, 0).is_err());
+        assert!(signal_child(u32::MAX, 0).is_err());
+        assert!(signal_child(i32::MAX as u32 + 1, 0).is_err());
+    }
+
+    #[test]
+    fn signals_reach_our_own_child() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep");
+        // Signal 0 checks the pid without delivering anything.
+        assert!(signal_child(child.id(), 0).is_ok());
+        assert!(signal_child(child.id(), libc::SIGTERM).is_ok());
+        let status = child.wait().expect("reap sleep");
+        assert!(!status.success());
     }
 }

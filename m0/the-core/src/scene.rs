@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use smithay::backend::renderer::element::surface::{
     render_elements_from_surface_tree, WaylandSurfaceRenderElement,
@@ -81,23 +81,14 @@ pub fn parse_windows_cfg(doc: &serde_json::Value) -> WindowsCfg {
     }
 }
 
-/// The `windows` settings, re-read from disk at most every two seconds, the way
-/// [`crate::state::layout_config`] keeps `layout` live without a watcher.
+/// The `windows` settings, re-read from disk only after [`crate::cfgwatch`]
+/// reports a change (or every two seconds while it polls), like
+/// [`crate::state::layout_config`].
 pub fn windows_config() -> WindowsCfg {
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<Option<(Instant, WindowsCfg)>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, v)) = guard.as_ref() {
-        if at.elapsed() < Duration::from_secs(2) {
-            return *v;
-        }
-    }
-    let cfg = crate::shellcfg::read_json()
-        .map(|v| parse_windows_cfg(&v))
-        .unwrap_or_default();
-    *guard = Some((Instant::now(), cfg));
-    cfg
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<crate::cfgwatch::Cached<WindowsCfg>>> = Mutex::new(None);
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    crate::cfgwatch::cached(&mut guard, |doc| doc.map(parse_windows_cfg).unwrap_or_default())
 }
 
 // ---------------------------------------------------------------------------
@@ -304,6 +295,14 @@ impl Polish {
                 }
             }
         }
+    }
+
+    /// End of `output`'s live pass: drop its pictures of windows that pass did
+    /// not draw (`drawn` holds the ones it did). A window moved to another
+    /// screen otherwise kept a texture on the old one until it closed, and its
+    /// close animation played on a screen it had already left.
+    pub fn prune_snapshots(&mut self, output: &str, drawn: &HashSet<WinId>) {
+        self.snapshots.retain(|(w, o), _| o != output || drawn.contains(w));
     }
 
     /// Forget a window without animating (stashed with its workspace, minimised):
@@ -709,6 +708,8 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
     // The stack, top-most first, windows on this output only.
     let windows: Vec<Window> = state.space.elements().rev().cloned().collect();
     let mut depth = 0usize;
+    // The windows this pass draws, so pictures of the others can be dropped.
+    let mut drawn: HashSet<WinId> = HashSet::new();
     for window in windows {
         while closing.peek().is_some_and(|(d, _)| *d <= depth) {
             let (_, els) = closing.next().unwrap();
@@ -726,6 +727,9 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
             continue;
         }
         depth += 1;
+        if let Some(id) = id {
+            drawn.insert(id);
+        }
         // Render location: the surface's origin, output-local physical.
         let loc = (actual.loc - window.geometry().loc - output_geo.loc).to_physical_precise_round(scale);
         let Some(toplevel) = window.toplevel() else {
@@ -821,6 +825,9 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
     for (_, els) in closing {
         out.extend(els);
     }
+    if record {
+        state.polish.prune_snapshots(&out_name, &drawn);
+    }
 
     layer_elements(renderer, &map, &lower, scale, &mut out);
     out
@@ -829,6 +836,7 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn config_defaults_and_clamps() {
@@ -902,5 +910,37 @@ mod tests {
         p.note_closed(1, true);
         assert!(p.closing.is_empty(), "no picture was kept, so nothing shrinks");
         assert!(p.opened.is_empty());
+    }
+
+    fn snap(output: &str) -> Snapshot {
+        Snapshot {
+            output: output.to_string(),
+            context: smithay::backend::renderer::ContextId::new(),
+            rect: Rectangle::new((0, 0).into(), (10, 10).into()),
+            depth: 0,
+            radius: 0.0,
+            elements: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_window_that_left_a_screen_loses_its_picture_there() {
+        let mut p = Polish::default();
+        // Window 1 was drawn on both screens (it straddled them), window 2 on A.
+        p.snapshots.insert((1, "A".into()), snap("A"));
+        p.snapshots.insert((1, "B".into()), snap("B"));
+        p.snapshots.insert((2, "A".into()), snap("A"));
+        // Window 1 moved fully onto B: A's pass draws only window 2.
+        p.prune_snapshots("A", &HashSet::from([2]));
+        assert!(!p.snapshots.contains_key(&(1, "A".into())), "stale picture on A dropped");
+        assert!(p.snapshots.contains_key(&(1, "B".into())), "B's picture is B's pass to judge");
+        assert!(p.snapshots.contains_key(&(2, "A".into())));
+        // B's pass draws window 1: nothing on B goes.
+        p.prune_snapshots("B", &HashSet::from([1]));
+        assert!(p.snapshots.contains_key(&(1, "B".into())));
+        // Closing now shrinks it away on B only.
+        p.note_closed(1, true);
+        assert_eq!(p.closing.len(), 1);
+        assert_eq!(p.closing[0].snap.output, "B");
     }
 }
