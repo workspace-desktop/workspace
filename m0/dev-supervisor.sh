@@ -134,8 +134,13 @@ echo "[supervisor] backend: $BACKEND"
 # ends. (Nested keeps the terminal.) Children inherit the fd, so the Core's tracing
 # lands here too.
 if [ "$BACKEND" = tty ]; then
-    LOG_DIR="${XDG_STATE_HOME:-${HOME:-/tmp}/.local/state}/theshell"
+    # No /tmp fallback when HOME is unset: another user can plant symlinks there,
+    # and mkdir and chmod would follow them. An empty LOG_DIR fails the checks
+    # below, so the output is discarded with one warning.
+    _state_base="${XDG_STATE_HOME:-${HOME:+$HOME/.local/state}}"
+    LOG_DIR="${_state_base:+$_state_base/theshell}"
     LOG_FILE="$LOG_DIR/session.log"
+    unset _state_base
     # Private: the log records app names, window titles and file paths. Log to the
     # file only once the directory is 0700 and the log 0600, also when an older run
     # created them world-readable. If either chmod fails, or the log is a symlink or
@@ -145,12 +150,12 @@ if [ "$BACKEND" = tty ]; then
     # would block the same way, on open. umask only in subshells: the session's
     # apps inherit ours.
     _log_ok=0
-    if (umask 077 && mkdir -p "$LOG_DIR") 2>/dev/null && chmod 0700 "$LOG_DIR" 2>/dev/null \
+    if [ -n "$LOG_DIR" ] && (umask 077 && mkdir -p "$LOG_DIR") 2>/dev/null && chmod 0700 "$LOG_DIR" 2>/dev/null \
         && [ ! -L "$LOG_FILE" ] && { [ ! -e "$LOG_FILE" ] || [ -f "$LOG_FILE" ]; }; then
         # Bound growth: the log appends across session restarts, and verbose Core
         # tracing would otherwise grow it without limit. Keep one 10MB generation.
         if [ "$(stat -c %s "$LOG_FILE" 2>/dev/null || echo 0)" -gt 10485760 ]; then
-            mv -f "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || true
+            mv -fT "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || true
         fi
         # Creating the file also proves it is writable.
         if (umask 077 && : >>"$LOG_FILE") 2>/dev/null && chmod 0600 "$LOG_FILE" 2>/dev/null; then

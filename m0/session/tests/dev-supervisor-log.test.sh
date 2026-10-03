@@ -60,4 +60,15 @@ grep -q 'after the redirect' "$log" 2>/dev/null && fail "logged without proving 
 [ ! -s "$T/out" ] || fail "output leaked to the caller when chmod failed"
 grep -q '^logger -t workspace-supervisor' "$CALLS" || fail "no warning when chmod failed"
 
+# Neither HOME nor XDG_STATE_HOME: no log under /tmp, where another user could
+# plant a symlink. Output is discarded with one warning.
+tmp_existed=0; [ -e /tmp/.local/state/theshell ] && tmp_existed=1
+: > "$CALLS"
+env -u HOME -u XDG_STATE_HOME BACKEND=tty PATH="$T/bin:$PATH" bash "$T/section.sh" > "$T/out" 2>&1
+[ ! -s "$T/out" ] || fail "output leaked to the caller without HOME"
+[ "$(grep -c '^logger -t workspace-supervisor' "$CALLS")" = 1 ] || fail "no single warning without HOME"
+if [ "$tmp_existed" = 0 ] && [ -e /tmp/.local/state/theshell ]; then
+    fail "created a log directory under /tmp without HOME"
+fi
+
 echo "dev-supervisor-log: all checks passed"
