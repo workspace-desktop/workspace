@@ -55,6 +55,10 @@ const MAX_OWED_RECTS: usize = 32;
 /// buffers. The least recently filled beyond this is forgotten, which only means its
 /// next copy reports the whole frame as damaged.
 const MAX_LEDGER_BUFFERS: usize = 32;
+/// Failed captures a `copy_with_damage` waits out before it fails. A failure is
+/// usually a GPU or output change, and the full redraw that follows wakes the copy
+/// again; failing it instead ends the client's stream (OBS, the portal).
+const MAX_CAPTURE_FAILURES: u8 = 3;
 
 /// Per-frame state: the requested region (`None` = whole output). A frame is single-use —
 /// created, one `copy`, gone.
@@ -89,6 +93,8 @@ pub struct PendingCopy {
     data: FrameState,
     /// `copy_with_damage`: wait for a change, and send damage events before `ready`.
     with_damage: bool,
+    /// Captures that failed while this copy waited on them.
+    failures: u8,
 }
 
 impl PendingCopy {
@@ -466,6 +472,7 @@ impl TheCore {
             buffer,
             data,
             with_damage,
+            failures: 0,
         });
         self.screencopy_arm_drain(true);
     }
@@ -711,7 +718,7 @@ impl TheCore {
 /// Serves one shape's waiters from inside the capture: decides who is due once the
 /// damage is known, and blits straight from the GPU mapping.
 struct ServeSink<'a> {
-    /// Not decided yet (the capture never got as far as its damage report).
+    /// Not decided yet (the capture failed before its damage report).
     waiters: Vec<PendingCopy>,
     /// Due, waiting for the pixels.
     serve: Vec<PendingCopy>,
@@ -743,13 +750,28 @@ impl CaptureSink for ServeSink<'_> {
 }
 
 impl ServeSink<'_> {
-    /// Fail what the capture left unanswered; hand back the copies to hold.
+    /// Answer what the failed capture left unanswered, if anything; hand back the
+    /// copies to hold. A `copy_with_damage` goes back on hold until its output's
+    /// next damage, a plain copy or one out of retries fails. The ledger needs no
+    /// fix-up: a copy that never got its pixels never took what it was owed.
     fn finish(self) -> Vec<PendingCopy> {
-        for p in self.waiters.into_iter().chain(self.serve) {
-            p.frame.failed();
+        let mut hold = self.hold;
+        for mut p in self.waiters.into_iter().chain(self.serve) {
+            if retry_after_failure(p.with_damage, &mut p.failures) {
+                hold.push(p);
+            } else {
+                p.frame.failed();
+            }
         }
-        self.hold
+        hold
     }
+}
+
+/// A capture failed with this copy waiting: may it wait for the next one? Counts
+/// the failure.
+fn retry_after_failure(with_damage: bool, failures: &mut u8) -> bool {
+    *failures = failures.saturating_add(1);
+    with_damage && *failures < MAX_CAPTURE_FAILURES
 }
 
 /// Blit one frame and answer it: flags, the owed damage (for `copy_with_damage`),
@@ -900,7 +922,10 @@ fn blit_bottom_up(
 
 #[cfg(test)]
 mod tests {
-    use super::{blit_bottom_up, split_ready, take_where, Ledger, Owed, MAX_LEDGER_BUFFERS, MAX_OWED_RECTS};
+    use super::{
+        blit_bottom_up, retry_after_failure, split_ready, take_where, Ledger, Owed,
+        MAX_CAPTURE_FAILURES, MAX_LEDGER_BUFFERS, MAX_OWED_RECTS,
+    };
     use smithay::utils::{Buffer as BufferCoord, Rectangle, Size};
 
     fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, BufferCoord> {
@@ -909,6 +934,18 @@ mod tests {
 
     fn frame() -> Size<i32, BufferCoord> {
         (100, 50).into()
+    }
+
+    #[test]
+    fn a_held_copy_survives_a_few_failed_captures_and_a_plain_copy_none() {
+        let mut failures = 0;
+        for _ in 1..MAX_CAPTURE_FAILURES {
+            assert!(retry_after_failure(true, &mut failures));
+        }
+        // Out of retries: a permanent failure still fails the copy.
+        assert!(!retry_after_failure(true, &mut failures));
+        // A plain copy wants an answer now, not after the next change.
+        assert!(!retry_after_failure(false, &mut 0));
     }
 
     #[test]
