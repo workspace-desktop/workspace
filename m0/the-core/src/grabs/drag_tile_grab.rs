@@ -62,6 +62,9 @@ impl PointerGrab<TheCore> for DragTileGrab {
         let new_location = self.initial_window_location.to_f64() + delta;
         data.space
             .map_element(self.window.clone(), new_location.to_i32_round(), true);
+        // Crossing onto a screen with another scale: tell the client now, not at
+        // the next commit (it may not draw while it is dragged).
+        data.update_preferred_scale_of(&self.window);
         self.last_location = event.location;
 
         // Update the drop-zone preview pill under the cursor (no-op repaint if the
@@ -222,6 +225,10 @@ impl PointerGrab<TheCore> for DragTileGrab {
             // and rearrange the workspace.
             data.queue_redraw();
         }
+        // Wherever it ended up (dropped on another screen, or snapped back to the one
+        // it left), it may now sit under another scale than the motion last sent.
+        // No commit has to follow a snap-back, so the commit path would not catch it.
+        data.update_preferred_scale_of(&self.window);
 
         // Drag is over — remove the preview pill.
         data.clear_drag_preview();

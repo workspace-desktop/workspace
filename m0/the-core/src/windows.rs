@@ -4,11 +4,13 @@
 //!
 //! The snapshot covers EVERY workspace (the active one's windows live in the Space,
 //! inactive ones in their stashes) and is rebuilt by [`TheCore::refresh_windows_snapshot`]
-//! from a handful of coarse call sites: toplevel map/unmap, every toplevel commit
-//! (title/app_id changes arrive as commits; the rebuild is a dozen small structs, and
-//! the diff-guard below means no bus traffic unless something actually changed),
-//! workspace switches, and the Windows1 actions themselves. Focus changes reach it
-//! indirectly too: focusing sends an activation configure, whose ack is a commit.
+//! from a handful of coarse call sites: toplevel map/unmap, workspace switches, the
+//! Windows1 actions themselves, and toplevel commits that changed the window's record
+//! (title/app_id changes arrive as commits). Commit-driven rebuilds go through the
+//! [`WindowsThrottle`], so a client that retitles itself every frame, or a resize
+//! drag, costs a few rebuilds a second instead of one per commit. Focus changes
+//! reach it through commits too: focusing sends an activation configure, whose ack
+//! is a commit, and those are published at once.
 
 use smithay::desktop::Window;
 use smithay::utils::IsAlive;
@@ -94,40 +96,189 @@ fn record(
     })
 }
 
-/// A window's Windows1 record as its last commit saw it — title, app_id, the
+/// A window's Windows1 record as its last commit saw it: title, app_id, the
 /// fullscreen state, geometry, whether it holds the keyboard, the screen it is
-/// on — kept on the surface by [`TheCore::toplevel_snapshot_changed`]. Focus and
+/// on. [`TheCore::toplevel_snapshot_change`] keeps it on the surface. Focus and
 /// placement are in here because commits are how they become visible: a click
 /// sets focus and sends a configure, and it is the client's acknowledging commit
 /// that used to publish FocusChanged. A commit that changed none of it (every
 /// frame of a video, a cursor blink) does not rebuild and diff the whole
 /// snapshot and walk every surface tree for scales.
 struct SnapshotSeen(std::cell::RefCell<Option<SnapshotKey>>);
-// title, app_id, fullscreen, maximised, tiled, (x, y, w, h), focused, output.
-type SnapshotKey = (String, String, bool, bool, bool, (i32, i32, i32, i32), bool, String);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnapshotKey {
+    title: String,
+    app_id: String,
+    fullscreen: bool,
+    maximized: bool,
+    tiled: bool,
+    geometry: (i32, i32, i32, i32),
+    focused: bool,
+    output: String,
+}
+
+/// What kind of change a commit made to a window's Windows1 record, in rising
+/// order of how soon the bus should hear about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WindowsChange {
+    /// Only the position or size moved. Every frame of a drag or a resize is one
+    /// of these, and no consumer draws geometry live: the workspace pager and the
+    /// app grid draw small window outlines from it, the screenshot tool reads it
+    /// on demand.
+    Geometry,
+    /// Title, app_id, states, output, or a window seen for the first time.
+    Metadata,
+    /// The window gained or lost the keyboard. The taskbar shows this at once.
+    Focus,
+}
+
+/// How the record changed between two commits, or `None` if it did not.
+fn classify(old: Option<&SnapshotKey>, new: &SnapshotKey) -> Option<WindowsChange> {
+    let Some(old) = old else {
+        return Some(WindowsChange::Metadata);
+    };
+    if old.focused != new.focused {
+        Some(WindowsChange::Focus)
+    } else if old.title != new.title
+        || old.app_id != new.app_id
+        || old.fullscreen != new.fullscreen
+        || old.maximized != new.maximized
+        || old.tiled != new.tiled
+        || old.output != new.output
+    {
+        Some(WindowsChange::Metadata)
+    } else if old.geometry != new.geometry {
+        Some(WindowsChange::Geometry)
+    } else {
+        None
+    }
+}
+
+/// Rate limit for commit-driven Windows1 publishes. A client that changes its
+/// title on every commit, or a window being resized, used to rebuild the snapshot
+/// and broadcast `Changed` once per commit, and every bar on every screen
+/// re-read the window list each time.
+///
+/// A change is published at once if the last commit-driven publish is old enough
+/// (the leading edge), so a single title change or a click is not delayed. Changes
+/// inside the interval wait for one trailing publish at its end, which carries all
+/// of them. Focus always goes out at once.
+#[derive(Debug, Default)]
+pub struct WindowsThrottle {
+    last_publish: Option<std::time::Instant>,
+    pending: Option<WindowsChange>,
+}
+
+/// What [`WindowsThrottle::note`] asks the caller to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThrottleStep {
+    PublishNow,
+    PublishAt(std::time::Instant),
+}
+
+impl WindowsThrottle {
+    /// At most ten metadata publishes a second.
+    pub const METADATA_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+    /// At most two geometry-only publishes a second. The pager outlines are a few
+    /// pixels wide; half a second behind a drag is not visible there.
+    pub const GEOMETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+    /// Record a change seen at `now` and say when to publish it.
+    pub fn note(&mut self, change: WindowsChange, now: std::time::Instant) -> ThrottleStep {
+        let pending = self.pending.map_or(change, |p| p.max(change));
+        self.pending = Some(pending);
+        match self.due(now) {
+            Some(at) if at > now => ThrottleStep::PublishAt(at),
+            _ => ThrottleStep::PublishNow,
+        }
+    }
+
+    /// When the waiting change may go out, or `None` if nothing is waiting.
+    pub fn due(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        let interval = match self.pending? {
+            WindowsChange::Focus => return Some(now),
+            WindowsChange::Metadata => Self::METADATA_INTERVAL,
+            WindowsChange::Geometry => Self::GEOMETRY_INTERVAL,
+        };
+        Some(
+            self.last_publish
+                .and_then(|t| t.checked_add(interval))
+                .map_or(now, |at| at.max(now)),
+        )
+    }
+
+    /// A commit-driven publish happened at `now`; it carried everything waiting.
+    pub fn published(&mut self, now: std::time::Instant) {
+        self.last_publish = Some(now);
+        self.pending = None;
+    }
+
+    /// Some other refresh (a map, a workspace switch) carried what was waiting.
+    /// It does not count against the rate: those are one per user action, and
+    /// counting a map would hold back the title the new window sets on its next
+    /// commit.
+    pub fn carried(&mut self) {
+        self.pending = None;
+    }
+}
+
+/// Where a window in the Windows1 snapshot lives, and so where its record's
+/// location and output come from.
+#[derive(Debug, PartialEq)]
+enum Home<'a, P> {
+    /// Mapped in the Space (the active workspace): the Space has both.
+    Space,
+    /// Stashed on an inactive workspace at this location, on no screen.
+    Stash(&'a P),
+    /// Minimised: the location and screen it will be restored to.
+    Minimized(&'a P, &'a str),
+}
+
+/// Find the window `is_it` picks, looking where the snapshot does and in the same
+/// order: the Space, then every workspace's stash, then the minimised list.
+/// Generic so the search can be tested without Wayland windows.
+fn find_home<'a, W: 'a, P: 'a>(
+    is_it: impl Fn(&W) -> bool,
+    space: impl IntoIterator<Item = &'a W>,
+    stashes: impl IntoIterator<Item = &'a (W, P)>,
+    minimized: impl IntoIterator<Item = (&'a W, &'a P, &'a str)>,
+) -> Option<(&'a W, Home<'a, P>)> {
+    if let Some(w) = space.into_iter().find(|w| is_it(w)) {
+        return Some((w, Home::Space));
+    }
+    if let Some((w, loc)) = stashes.into_iter().find(|(w, _)| is_it(w)) {
+        return Some((w, Home::Stash(loc)));
+    }
+    minimized
+        .into_iter()
+        .find(|(w, _, _)| is_it(w))
+        .map(|(w, loc, out)| (w, Home::Minimized(loc, out)))
+}
 
 impl TheCore {
-    /// Did this toplevel's commit change anything the Windows1 snapshot shows?
-    /// True for a surface with no mapped window (conservative: let the refresh
-    /// decide) and the first time a window is seen.
-    pub fn toplevel_snapshot_changed(
+    /// How this toplevel's commit changed its Windows1 record, if at all. Covers
+    /// every window the snapshot lists: mapped, stashed on another workspace (the
+    /// taskbar shows those titles too) and minimised. `None` for a surface the
+    /// snapshot does not know; map and unmap refresh explicitly.
+    pub fn toplevel_snapshot_change(
         &self,
         surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
-    ) -> bool {
+    ) -> Option<WindowsChange> {
         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
-        // A window that is not mapped in the space (stashed on another
-        // workspace, or not mapped yet) is not in the snapshot: its commits
-        // change nothing there. Map and unmap refresh explicitly (review).
-        let Some(window) = self
-            .space
-            .elements()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
-        else {
-            return false;
-        };
-        let Some(toplevel) = window.toplevel() else {
-            return false;
-        };
+        let (window, home) = find_home(
+            |w: &Window| w.alive() && w.toplevel().is_some_and(|t| t.wl_surface() == surface),
+            self.space.elements(),
+            self.workspaces
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != self.active_workspace)
+                .flat_map(|(_, ws)| ws.stashed.iter()),
+            self.minimized
+                .iter()
+                .map(|m| (&m.window, &m.loc, m.output.as_str())),
+        )?;
+        let toplevel = window.toplevel()?;
         let fullscreen = toplevel.current_state().states.contains(State::Fullscreen);
         let maximized = toplevel.current_state().states.contains(State::Maximized);
         // The placement is decided by the layout, not the client, and can change
@@ -135,49 +286,114 @@ impl TheCore {
         // is known): Windows1 reports it, so it is part of what "changed" means.
         let tiled = crate::layout::window_state(window)
             .is_some_and(|st| matches!(st.placement, crate::layout::Placement::Tiled(_)));
-        let loc = self.space.element_location(window).unwrap_or_default();
+        // The same location and output `refresh_windows_snapshot` records.
+        let (loc, output) = match home {
+            Home::Space => (
+                self.space.element_location(window).unwrap_or_default(),
+                self.output_under_window(window).unwrap_or_default(),
+            ),
+            Home::Stash(loc) => (*loc, String::new()),
+            Home::Minimized(loc, out) => (*loc, out.to_string()),
+        };
         let size = window.geometry().size;
         let focused = self
             .seat
             .get_keyboard()
             .and_then(|k| k.current_focus())
             .is_some_and(|f| &f == surface);
-        let output = self.output_under_window(window).unwrap_or_default();
         smithay::wayland::compositor::with_states(surface, |states| {
-            let (title, app_id) = states
-                .data_map
-                .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
-                .map(|d| {
-                    let g = d.lock().unwrap();
-                    (
-                        g.title.clone().unwrap_or_default(),
-                        g.app_id.clone().unwrap_or_default(),
-                    )
-                })
-                .unwrap_or_default();
-            let now: SnapshotKey = (
-                title,
-                app_id,
-                fullscreen,
-                maximized,
-                tiled,
-                (loc.x, loc.y, size.w, size.h),
-                focused,
-                output,
-            );
             states
                 .data_map
                 .insert_if_missing(|| SnapshotSeen(std::cell::RefCell::new(None)));
             let Some(seen) = states.data_map.get::<SnapshotSeen>() else {
-                return true;
+                return Some(WindowsChange::Metadata);
             };
             let mut last = seen.0.borrow_mut();
-            if last.as_ref() == Some(&now) {
-                return false;
+            // Compare the strings in place: a commit that changed nothing (most
+            // of them) then allocates nothing.
+            let toplevel_data = states
+                .data_map
+                .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                .map(|d| d.lock().unwrap_or_else(|e| e.into_inner()));
+            let title = toplevel_data.as_ref().and_then(|g| g.title.as_deref()).unwrap_or("");
+            let app_id = toplevel_data.as_ref().and_then(|g| g.app_id.as_deref()).unwrap_or("");
+            let geometry = (loc.x, loc.y, size.w, size.h);
+            if let Some(old) = last.as_ref() {
+                if old.title == title
+                    && old.app_id == app_id
+                    && old.fullscreen == fullscreen
+                    && old.maximized == maximized
+                    && old.tiled == tiled
+                    && old.geometry == geometry
+                    && old.focused == focused
+                    && old.output == output
+                {
+                    return None;
+                }
             }
+            let now = SnapshotKey {
+                title: title.to_string(),
+                app_id: app_id.to_string(),
+                fullscreen,
+                maximized,
+                tiled,
+                geometry,
+                focused,
+                output,
+            };
+            let change = classify(last.as_ref(), &now);
             *last = Some(now);
-            true
+            change
         })
+    }
+
+    /// Publish a commit-driven change through the [`WindowsThrottle`]: now if the
+    /// last publish is old enough, else from a timer at the end of the interval.
+    pub fn note_windows_change(&mut self, change: WindowsChange) {
+        let now = std::time::Instant::now();
+        match self.windows_throttle.note(change, now) {
+            ThrottleStep::PublishNow => self.publish_throttled(now),
+            ThrottleStep::PublishAt(at) => self.arm_windows_publish(at),
+        }
+    }
+
+    /// A publish the throttle asked for: it counts against the rate.
+    fn publish_throttled(&mut self, now: std::time::Instant) {
+        self.refresh_windows_snapshot();
+        self.windows_throttle.published(now);
+    }
+
+    /// Make sure a timer fires at `at` or earlier to publish what is waiting.
+    fn arm_windows_publish(&mut self, at: std::time::Instant) {
+        use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+        if let Some((token, armed)) = self.windows_publish_timer {
+            if armed <= at {
+                return;
+            }
+            self.loop_handle.remove(token);
+            self.windows_publish_timer = None;
+        }
+        let timer = Timer::from_deadline(at);
+        match self.loop_handle.insert_source(timer, |_, _, data| {
+            data.state.windows_publish_timer = None;
+            let now = std::time::Instant::now();
+            match data.state.windows_throttle.due(now) {
+                Some(due) if due <= now => data.state.publish_throttled(now),
+                // Armed for an earlier deadline than the one now waiting (a publish
+                // in between moved it): wait for the right one.
+                Some(due) => data.state.arm_windows_publish(due),
+                // A direct refresh already carried it.
+                None => {}
+            }
+            TimeoutAction::Drop
+        }) {
+            Ok(token) => self.windows_publish_timer = Some((token, at)),
+            Err(e) => {
+                // No timer means no trailing publish: send it now instead of losing it.
+                tracing::warn!(error = %e, "could not arm the Windows1 publish timer");
+                self.publish_throttled(std::time::Instant::now());
+            }
+        }
     }
 
     /// Rebuild the Windows1 snapshot and, when it actually changed, publish it and
@@ -251,6 +467,8 @@ impl TheCore {
                 tracing::warn!("bus-emit thread gone; dropped Windows1.FocusChanged");
             }
         }
+        // Everything waiting in the throttle went out with this rebuild.
+        self.windows_throttle.carried();
         // Windows move outputs through commits (map, tiling, drags): keep
         // each surface's preferred fractional scale current. Dedup'd sends —
         // smithay only emits on an actual change, so this is cheap.
@@ -930,5 +1148,143 @@ mod placeholder_tests {
         assert!(!app_id_matches("org.gnome.Nautilus.desktop", "org.gnome.Console"));
         assert!(!app_id_matches("", "org.gnome.Console"));
         assert!(!app_id_matches("org.gnome.Console", ""));
+    }
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::{find_home, Home};
+
+    #[test]
+    fn a_stashed_or_minimised_window_is_found_as_well_as_a_mapped_one() {
+        let space = [1, 2];
+        let stashes = [(3, (30, 30)), (4, (40, 40))];
+        let minimized = [(5, (50, 50), "DP-2".to_string())];
+        let find = |id: i32| {
+            find_home(
+                |w: &i32| *w == id,
+                space.iter(),
+                stashes.iter(),
+                minimized.iter().map(|(w, p, o)| (w, p, o.as_str())),
+            )
+        };
+        assert_eq!(find(2), Some((&2, Home::Space)));
+        // A window on another workspace: its stash location, no screen.
+        assert_eq!(find(4), Some((&4, Home::Stash(&(40, 40)))));
+        assert_eq!(find(5), Some((&5, Home::Minimized(&(50, 50), "DP-2"))));
+        assert_eq!(find(9), None);
+    }
+
+    #[test]
+    fn the_space_wins_over_a_stale_stash_entry() {
+        let space = [7];
+        let stashes = [(7, (1, 1))];
+        let found = find_home(|w: &i32| *w == 7, space.iter(), stashes.iter(), std::iter::empty());
+        assert_eq!(found, Some((&7, Home::Space)));
+    }
+}
+
+#[cfg(test)]
+mod throttle_tests {
+    use super::{classify, SnapshotKey, ThrottleStep, WindowsChange, WindowsThrottle};
+    use std::time::{Duration, Instant};
+
+    fn key() -> SnapshotKey {
+        SnapshotKey {
+            title: "Files".into(),
+            app_id: "org.gnome.Nautilus".into(),
+            fullscreen: false,
+            maximized: false,
+            tiled: true,
+            geometry: (0, 0, 800, 600),
+            focused: false,
+            output: "DP-1".into(),
+        }
+    }
+
+    #[test]
+    fn classify_ranks_focus_over_metadata_over_geometry() {
+        let old = key();
+        assert_eq!(classify(Some(&old), &old.clone()), None);
+        assert_eq!(classify(None, &old), Some(WindowsChange::Metadata));
+        let moved = SnapshotKey { geometry: (5, 5, 810, 600), ..key() };
+        assert_eq!(classify(Some(&old), &moved), Some(WindowsChange::Geometry));
+        let retitled = SnapshotKey { title: "Home".into(), ..moved.clone() };
+        assert_eq!(classify(Some(&old), &retitled), Some(WindowsChange::Metadata));
+        let focused = SnapshotKey { focused: true, ..retitled };
+        assert_eq!(classify(Some(&old), &focused), Some(WindowsChange::Focus));
+    }
+
+    #[test]
+    fn the_first_change_goes_out_at_once_and_a_burst_waits_for_the_interval() {
+        let t0 = Instant::now();
+        let mut th = WindowsThrottle::default();
+        assert_eq!(th.note(WindowsChange::Metadata, t0), ThrottleStep::PublishNow);
+        th.published(t0);
+        // A title flipping every frame for the next 100 ms: one trailing publish.
+        let due = t0 + WindowsThrottle::METADATA_INTERVAL;
+        for ms in 1..100 {
+            let now = t0 + Duration::from_millis(ms);
+            assert_eq!(th.note(WindowsChange::Metadata, now), ThrottleStep::PublishAt(due));
+        }
+        assert_eq!(th.due(due), Some(due));
+        th.published(due);
+        assert_eq!(th.due(due), None);
+    }
+
+    #[test]
+    fn geometry_waits_longer_and_metadata_pulls_it_forward() {
+        let t0 = Instant::now();
+        let mut th = WindowsThrottle::default();
+        th.published(t0);
+        let now = t0 + Duration::from_millis(10);
+        assert_eq!(
+            th.note(WindowsChange::Geometry, now),
+            ThrottleStep::PublishAt(t0 + WindowsThrottle::GEOMETRY_INTERVAL)
+        );
+        // A title change during the drag shortens the wait for both.
+        assert_eq!(
+            th.note(WindowsChange::Metadata, now),
+            ThrottleStep::PublishAt(t0 + WindowsThrottle::METADATA_INTERVAL)
+        );
+        // And a later geometry change does not lengthen it again.
+        assert_eq!(
+            th.note(WindowsChange::Geometry, now),
+            ThrottleStep::PublishAt(t0 + WindowsThrottle::METADATA_INTERVAL)
+        );
+    }
+
+    #[test]
+    fn focus_is_never_held_back() {
+        let t0 = Instant::now();
+        let mut th = WindowsThrottle::default();
+        th.published(t0);
+        let now = t0 + Duration::from_millis(1);
+        assert!(matches!(th.note(WindowsChange::Geometry, now), ThrottleStep::PublishAt(_)));
+        assert_eq!(th.note(WindowsChange::Focus, now), ThrottleStep::PublishNow);
+    }
+
+    #[test]
+    fn a_refresh_outside_the_throttle_clears_the_wait_but_not_the_rate() {
+        let t0 = Instant::now();
+        let mut th = WindowsThrottle::default();
+        // A window maps (a direct refresh), then sets its title on the next commit.
+        th.carried();
+        assert_eq!(th.note(WindowsChange::Metadata, t0), ThrottleStep::PublishNow);
+        th.published(t0);
+        let now = t0 + Duration::from_millis(5);
+        assert!(matches!(th.note(WindowsChange::Metadata, now), ThrottleStep::PublishAt(_)));
+        // A workspace switch carries it: nothing waits any more.
+        th.carried();
+        assert_eq!(th.due(now), None);
+    }
+
+    #[test]
+    fn a_change_after_a_quiet_interval_is_published_at_once() {
+        let t0 = Instant::now();
+        let mut th = WindowsThrottle::default();
+        th.published(t0);
+        let later = t0 + WindowsThrottle::GEOMETRY_INTERVAL;
+        assert_eq!(th.note(WindowsChange::Geometry, later), ThrottleStep::PublishNow);
     }
 }

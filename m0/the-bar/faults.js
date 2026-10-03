@@ -81,9 +81,84 @@ function crumbFile() {
     return _crumbFile;
 }
 
+// Every guarded callback writes the breadcrumb twice (mark, then clear), and the
+// bar runs many callbacks a second. Replacing the file each time cost a temp-file
+// create, a write, a close and a rename. Instead the file stays open and each
+// record is written over it in place at offset 0, padded with spaces to the
+// longest record so far, and crumbReadStale trims the padding. A record is a few
+// hundred bytes at most, which one write() to the runtime tmpfs lands whole, so a
+// killed process leaves the old record or the new one. (A split write, which
+// write_all would retry, could leave a mix that names no installed extension:
+// the crash then goes unattributed, never blamed on the wrong one.)
+// `_crumbInPlace` turns false after an in-place write failed: back to replacing.
+let _crumbStream = null;
+let _crumbInPlace = true;
+let _crumbHigh = 0; // bytes in the file, at least as long as any record written
+// Something else may delete or replace the file while it is open (a cleaner, an
+// older bar mid-update writing it the old way), and writes would then go to an
+// inode nobody reads. So every write first checks that the path still names the
+// inode the stream has open, and reopens if not. One lstat: about 5 us, measured
+// in gjs on tmpfs; the in-place write is about 4 us, the old replace about 19 us.
+let _crumbIno = null;
+
+function pathInode() {
+    try {
+        return crumbFile()
+            .query_info('unix::inode', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null)
+            .get_attribute_uint64('unix::inode');
+    } catch (e) {
+        return null; // deleted
+    }
+}
+
+function crumbStream() {
+    if (_crumbStream) {
+        if (_crumbIno !== null && pathInode() === _crumbIno) return _crumbStream;
+        try { _crumbStream.close(null); } catch (e) { /* already gone */ }
+        _crumbStream = null;
+    }
+    const f = crumbFile();
+    if (!f.query_exists(null)) {
+        f.replace_contents(new TextEncoder().encode('\n'), null, false,
+            Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+    }
+    const stream = f.open_readwrite(null);
+    const info = stream.query_info('unix::inode,standard::size', null);
+    _crumbIno = info.get_attribute_uint64('unix::inode');
+    // A previous process's record may be longer than any we write: cover it.
+    _crumbHigh = info.get_size();
+    _crumbStream = stream;
+    // A new or replaced file does not hold our last record: write it again.
+    _lastWritten = null;
+    return stream;
+}
+
+function writeCrumbInPlace(stream, text) {
+    const record = new TextEncoder().encode(text + '\n');
+    const buf = new Uint8Array(Math.max(record.length, _crumbHigh)).fill(0x20);
+    buf.set(record);
+    stream.seek(0, GLib.SeekType.SET, null);
+    const [ok, written] = stream.get_output_stream().write_all(buf, null);
+    if (!ok || written !== buf.length) throw new Error('short breadcrumb write');
+    _crumbHigh = buf.length;
+}
+
 function writeCrumb(text) {
+    if (_crumbInPlace) {
+        try {
+            // Checks the path first, so a deleted file gets even an unchanged record.
+            const stream = crumbStream();
+            if (text === _lastWritten) return; // no-op: state unchanged
+            writeCrumbInPlace(stream, text);
+            _lastWritten = text;
+            return;
+        } catch (e) {
+            _crumbInPlace = false;
+            try { _crumbStream?.close(null); } catch (e2) { /* already gone */ }
+            _crumbStream = null;
+        }
+    }
     if (text === _lastWritten) return; // no-op: state unchanged
-    _lastWritten = text;
     try {
         // Always write at least one byte (a trailing newline): g_file_replace_contents
         // asserts on a NULL/zero-length buffer, and an empty clear must still land as
@@ -91,6 +166,8 @@ function writeCrumb(text) {
         crumbFile().replace_contents(
             new TextEncoder().encode(text + '\n'), null, false,
             Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+        // Only a record that landed counts, so a failed write is retried next time.
+        _lastWritten = text;
     } catch (e) {
         // A breadcrumb we can't write just means this crash won't be attributed —
         // never a reason to disrupt the extension.

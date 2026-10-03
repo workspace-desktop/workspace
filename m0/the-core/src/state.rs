@@ -400,7 +400,7 @@ pub struct TheCore {
     /// here and that thread does the blocking zbus emit (`ActiveChanged`,
     /// `Overview1.StateChanged`) — which must NOT run on the calloop thread. `None` if
     /// no session bus was available at startup (or the emit thread couldn't spawn).
-    pub bus_signal_tx: Option<std::sync::mpsc::Sender<BusSignal>>,
+    pub bus_signal_tx: Option<bus::SignalSender>,
     /// A clone of the calloop `DbusCmd` sender, so the private control channel's reader
     /// thread (see [`crate::control`]) can marshal privileged captures onto the same
     /// compositor-thread dispatch the session bus uses. `None` if the bus never started.
@@ -456,6 +456,15 @@ pub struct TheCore {
     /// The armed confirm-window watchdog for an unconfirmed `Outputs1.Apply`
     /// (fires [`Self::revert_pending_outputs`]). At most one outstanding.
     pub display_revert_timer: Option<smithay::reexports::calloop::RegistrationToken>,
+    /// Rate limit for commit-driven Windows1 publishes (see [`crate::windows`]).
+    pub windows_throttle: crate::windows::WindowsThrottle,
+    /// The timer that sends the trailing Windows1 publish, and when it fires.
+    pub windows_publish_timer:
+        Option<(smithay::reexports::calloop::RegistrationToken, std::time::Instant)>,
+    /// Bumped by every [`Self::arrange_all`]. A window's per-commit autofloat check
+    /// runs again after a change here, since an arrange can hand it to a layout
+    /// that has not decided its placement yet.
+    pub layout_epoch: u64,
 
     /// Session-exit fade: set (to the start instant, as start_time elapsed) by
     /// `Core1.Quit`; the scene fades to black over ~320ms, THEN the loop stops.
@@ -898,6 +907,9 @@ impl TheCore {
             portal_guard: RespawnGuard::default(),
             displays: crate::displays::DisplayState::new(),
             display_revert_timer: None,
+            windows_throttle: Default::default(),
+            windows_publish_timer: None,
+            layout_epoch: 0,
             shutdown_fade_started: None,
             hotplug_pulse_started: None,
             shutdown_fade_buffer: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 1.0]),
@@ -951,7 +963,7 @@ impl TheCore {
         event_loop: &mut EventLoop<'static, CalloopData>,
         shared: Arc<SharedState>,
     ) -> (
-        Option<std::sync::mpsc::Sender<BusSignal>>,
+        Option<bus::SignalSender>,
         Option<calloop::channel::Sender<DbusCmd>>,
     ) {
         let (cmd_tx, cmd_channel) = channel::<DbusCmd>();
@@ -1094,20 +1106,18 @@ impl TheCore {
         // stall the single calloop thread — freezing input AND render — if the bus
         // socket buffer were full (a slow/wedged dbus-daemon or an unresponsive peer).
         // The compositor just sends a BusSignal down this channel (non-blocking); this
-        // thread owns the connection and does the blocking emit. Strict FIFO (single
-        // producer + consumer), so signals are never reordered. The channel is
-        // UNBOUNDED: under a wedged bus it grows, but each entry is tiny and the
-        // emission rate is human-driven, so this is the deliberate tradeoff vs.
-        // stalling the calloop thread. (If a client ever drives changes fast enough to
-        // matter, coalesce to the latest pending end-state.) If the thread can't
-        // spawn, we degrade to no signals rather than aborting — method calls still work.
-        let (sig_tx, sig_rx) = std::sync::mpsc::channel::<BusSignal>();
+        // thread owns the connection and does the blocking emit. The queue keeps one
+        // waiting signal per kind (see `bus::SignalSender`): a newer `Changed` replaces
+        // an unsent one, so a wedged bus holds at most a handful of entries however
+        // fast a client changes its title. If the thread can't spawn, we degrade to
+        // no signals rather than aborting. Method calls still work.
+        let (sig_tx, sig_rx) = bus::signal_queue();
         match std::thread::Builder::new()
             .name("the-core-bus-emit".into())
             .spawn(move || {
                 // recv() blocks (keeping `conn` alive) until the compositor drops the
                 // Sender at shutdown, then the loop ends and the connection is dropped.
-                while let Ok(sig) = sig_rx.recv() {
+                while let Some(sig) = sig_rx.recv() {
                     let res = match &sig {
                         BusSignal::ActiveChanged(id) => bus::emit_active_changed(&conn, *id),
                         BusSignal::WorkspacesChanged(count) => {
@@ -2103,6 +2113,7 @@ impl TheCore {
     /// Arrange EVERY output's layout. Replaces the old single `arrange`, which laid
     /// every window in the session out over one screen's rect.
     pub fn arrange_all(&mut self) {
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
         // Prune layouts for monitors that are gone first, or every connector name ever
         // seen would keep a layout (and its per-window state) alive for the session.
         let live: std::collections::HashSet<String> =
@@ -4003,23 +4014,6 @@ exit 0"#;
     /// output (re)configuration so a scale change reaches fractional-scale
     /// clients without a remap; integer-scale clients follow wl_output.
     pub fn update_preferred_scales(&mut self) {
-        use smithay::desktop::utils::with_surfaces_surface_tree;
-        use smithay::wayland::fractional_scale::with_fractional_scale;
-        // Whole TREES, not just the root: subsurfaces and xdg popups carry
-        // their own wp_fractional_scale objects.
-        fn set_tree(
-            surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
-            scale: f64,
-        ) {
-            with_surfaces_surface_tree(surface, |_, states| {
-                with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
-            });
-            for (popup, _) in smithay::desktop::PopupManager::popups_for_surface(surface) {
-                with_surfaces_surface_tree(popup.wl_surface(), |_, states| {
-                    with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
-                });
-            }
-        }
         let outputs: Vec<Output> = self.space.outputs().cloned().collect();
         for output in &outputs {
             let scale = output.current_scale().fractional_scale();
@@ -4028,21 +4022,112 @@ exit 0"#;
                 .map(|l| l.wl_surface().clone())
                 .collect();
             for surface in layers {
-                set_tree(&surface, scale);
+                set_scale_tree(&surface, scale);
             }
         }
         let windows: Vec<smithay::desktop::Window> = self.space.elements().cloned().collect();
         for w in windows {
-            let Some(surface) = w.toplevel().map(|t| t.wl_surface().clone()) else {
-                continue;
-            };
-            let scale = self
-                .space
-                .outputs_for_element(&w)
-                .first()
-                .map(|o| o.current_scale().fractional_scale())
-                .unwrap_or(1.0);
-            set_tree(&surface, scale);
+            let scale = self.window_scale(&w);
+            apply_window_scale(&w, scale);
+        }
+    }
+
+    /// The fractional scale `window` should render at, 1.0 when it is on no screen.
+    ///
+    /// Computed from where the Space has the window NOW, not from
+    /// `outputs_for_element`, which only catches up at the next `space.refresh()`:
+    /// right after a drag or a Rio move it still names the screen the window left.
+    /// The screen is the one under the window's centre (as for Windows1's
+    /// `output`), else the first it overlaps; mirrors are skipped, they only copy
+    /// another screen.
+    pub(crate) fn window_scale(&self, window: &smithay::desktop::Window) -> f64 {
+        let Some(loc) = self.space.element_location(window) else {
+            return 1.0;
+        };
+        let size = window.geometry().size;
+        let rect = Rectangle::new(loc, size);
+        let centre = loc + Point::<i32, Logical>::from((size.w / 2, size.h / 2));
+        let shown = |o: &&Output| !self.displays.mirrors.contains_key(&o.name());
+        let geo = |o: &Output| self.space.output_geometry(o);
+        self.space
+            .outputs()
+            .filter(shown)
+            .find(|o| geo(o).is_some_and(|g| g.contains(centre)))
+            .or_else(|| {
+                self.space
+                    .outputs()
+                    .filter(shown)
+                    .find(|o| geo(o).is_some_and(|g| g.overlaps(rect)))
+            })
+            .map(|o| o.current_scale().fractional_scale())
+            .unwrap_or(1.0)
+    }
+
+    /// The fractional scale a new surface should start at: its window's (by the
+    /// same rule as [`Self::window_scale`], so the per-commit check that skips
+    /// unchanged scales agrees with it), else its layer surface's output, else
+    /// the first screen. Subsurface parents and xdg popup parents lead to the
+    /// window. A surface with no role yet gets the first screen's scale and is
+    /// seeded again when it becomes a popup or a subsurface.
+    pub(crate) fn surface_scale(
+        &self,
+        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    ) -> f64 {
+        use smithay::wayland::compositor::get_parent;
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        if let Some(parent) = self
+            .popups
+            .find_popup(&root)
+            .and_then(|p| smithay::desktop::find_popup_root_surface(&p).ok())
+        {
+            root = parent;
+        }
+        if let Some(w) = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+        {
+            return self.window_scale(w);
+        }
+        self.space
+            .outputs()
+            .find(|o| {
+                smithay::desktop::layer_map_for_output(o)
+                    .layer_for_surface(&root, smithay::desktop::WindowSurfaceType::ALL)
+                    .is_some()
+            })
+            .or_else(|| self.space.outputs().next())
+            .map(|o| o.current_scale().fractional_scale())
+            .unwrap_or(1.0)
+    }
+
+    /// Send a new popup or subsurface (and anything below it) the scale of the
+    /// window it belongs to. Clients often create the fractional-scale object
+    /// before the role, when the parent is not known yet.
+    pub(crate) fn seed_surface_scale(
+        &self,
+        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    ) {
+        set_scale_tree(surface, self.surface_scale(surface));
+    }
+
+    /// Re-send one window's preferred scale if the output under it has a different
+    /// one than it was last sent. For the commit path: a window dragged onto
+    /// another screen gets that screen's scale at once, while the Windows1
+    /// snapshot (and the full [`Self::update_preferred_scales`] walk that comes
+    /// with it) is rate-limited. Costs an output scan per call and walks the
+    /// surface tree only when the scale changed.
+    pub fn update_preferred_scale_of(&mut self, window: &smithay::desktop::Window) {
+        let scale = self.window_scale(window);
+        let sent = window
+            .user_data()
+            .get::<SentScale>()
+            .map(|s| s.0.get());
+        if sent != Some(scale) {
+            apply_window_scale(window, scale);
         }
     }
 
@@ -4723,5 +4808,41 @@ mod signal_child_tests {
         assert!(signal_child(child.id(), libc::SIGTERM).is_ok());
         let status = child.wait().expect("reap sleep");
         assert!(!status.success());
+    }
+}
+
+/// The preferred scale last sent to a window's surface tree, so the per-commit
+/// check in [`TheCore::update_preferred_scale_of`] can skip the walk.
+struct SentScale(std::cell::Cell<f64>);
+
+/// Send `scale` to a window's whole surface tree and remember it.
+fn apply_window_scale(window: &smithay::desktop::Window, scale: f64) {
+    let Some(surface) = window.toplevel().map(|t| t.wl_surface().clone()) else {
+        return;
+    };
+    set_scale_tree(&surface, scale);
+    window
+        .user_data()
+        .insert_if_missing(|| SentScale(std::cell::Cell::new(scale)));
+    if let Some(sent) = window.user_data().get::<SentScale>() {
+        sent.0.set(scale);
+    }
+}
+
+/// Whole TREES, not just the root: subsurfaces and xdg popups carry their own
+/// wp_fractional_scale objects. Smithay only sends on an actual change.
+fn set_scale_tree(
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    scale: f64,
+) {
+    use smithay::desktop::utils::with_surfaces_surface_tree;
+    use smithay::wayland::fractional_scale::with_fractional_scale;
+    with_surfaces_surface_tree(surface, |_, states| {
+        with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
+    });
+    for (popup, _) in smithay::desktop::PopupManager::popups_for_surface(surface) {
+        with_surfaces_surface_tree(popup.wl_surface(), |_, states| {
+            with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
+        });
     }
 }

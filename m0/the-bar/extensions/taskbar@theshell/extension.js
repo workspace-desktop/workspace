@@ -33,6 +33,8 @@ import {
     makeIndicator,
     normalizeIndicators,
 } from '../../indicators.js';
+import { appIcon, appInfoMonitor, desktopAppInfo } from '../../appinfo.js';
+import { idKey, makeRefresher, planKeyed, taskbarEntries } from '../../winlist.js';
 
 const CORE_IFACE = `
 <node>
@@ -129,7 +131,7 @@ export function enable(ctx) {
                 } catch (e) {
                     settings = { reverse: false, group: false, indicators: normalizeIndicators(ctx.settings?.indicators) };
                 }
-                render();
+                rebuild();
                 return GLib.SOURCE_REMOVE;
             });
         });
@@ -143,18 +145,7 @@ export function enable(ctx) {
     const CoreProxy = Gio.DBusProxy.makeProxyWrapper(CORE_IFACE);
     const core = CoreProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Core');
 
-    const iconFor = (appId) => {
-        if (appId) {
-            const info = Gio.DesktopAppInfo.new(`${appId}.desktop`);
-            const icon = info && info.get_icon();
-            if (icon) return icon;
-        }
-        // Many app_ids double as icon names; the themed lookup falls back cleanly.
-        return Gio.ThemedIcon.new_from_names(appId ? [appId, 'application-x-executable'] : ['application-x-executable']);
-    };
-
-    // idKey mirrors the pinned-dock's fuzzy app-id match.
-    const idKey = (id) => (id || '').toLowerCase().replace(/\.desktop$/, '');
+    // idKey (winlist.js) mirrors the pinned-dock's fuzzy app-id match.
     const pinsDir = GLib.build_filenamev([GLib.get_user_state_dir(), 'theshell', 'bar', PINS_UUID]);
     const pinsPath = GLib.build_filenamev([pinsDir, 'pins.json']);
     let pinnedIds = new Set();
@@ -189,87 +180,157 @@ export function enable(ctx) {
         ctx.logError(e, 'taskbar: could not watch pins.json (pin filtering needs a reload)');
     }
 
+    // One button per entry, kept across window-list updates and keyed by the
+    // entry's key (the window id, or the app when grouped). A title change updates
+    // a tooltip; it does not rebuild the row. key -> { btn, img, indicator, entry,
+    // appId, tooltip, minimised, mark }.
+    const buttons = new Map();
+    let shownKeys = []; // the keys of `rendered`, in on-screen order
+    let builtFor = '';
+
+    const indicatorState = (rec) => ({
+        running: true,
+        focused: !!rec.entry.focused,
+        count: rec.entry.wins.length,
+        position: settings.indicators.position,
+        styleFocused: settings.indicators.focused,
+        styleRunning: settings.indicators.running,
+    });
+
+    const makeButton = (entry) => {
+        const rec = { entry, appId: null, tooltip: null, minimised: null, mark: '' };
+        const btn = new Gtk.Button();
+        btn.add_css_class('flat');
+        btn.add_css_class('taskbar-item');
+        // Stay square: the slot box stretches children across the bar's thickness,
+        // which turns icons into wide rows on a thick dock.
+        btn.set_halign(Gtk.Align.CENTER);
+        btn.set_valign(Gtk.Align.CENTER);
+        const side = iconSide();
+        const img = new Gtk.Image();
+        img.set_pixel_size(Math.max(16, side - 6)); // 16 = icon-theme floor
+        btn.set_size_request(side, side);
+        // Dash-to-Dock style indicator: position + per-state style from
+        // settings, drawn over the button, never intercepting clicks.
+        const overlay = new Gtk.Overlay();
+        overlay.set_child(img);
+        const indicator = makeIndicator({ Gtk, GLib }, () => indicatorState(rec));
+        overlay.add_overlay(indicator);
+        btn.set_child(overlay);
+        btn.connect('clicked', () => {
+            const w = rec.entry;
+            // Grouped: focus the group; repeat clicks cycle its windows.
+            // A visible member first: in a mixed group the snapshot may list a
+            // minimised window before a shown one, and a click should not pull
+            // the hidden one back (CodeRabbit). A fully minimised group restores.
+            let target = w.wins.find((x) => !x.minimized) || w.wins[0];
+            if (w.wins.length > 1 && w.focused) {
+                const cur = w.wins.findIndex((x) => x.focused);
+                target = w.wins[(cur + 1) % w.wins.length];
+            }
+            proxy.ActivateRemote(target.id, 0, (_r, err) => {
+                if (err) ctx.logError(err, 'taskbar: Activate failed');
+            });
+        });
+        Object.assign(rec, { btn, img, indicator });
+        return rec;
+    };
+
+    // Bring one button up to date with its entry, touching only what changed.
+    const updateButton = (rec, w) => {
+        rec.entry = w;
+        if (rec.appId !== w.app_id) {
+            rec.appId = w.app_id;
+            rec.img.set_from_gicon(appIcon(w.app_id));
+        }
+        // Every window of the group minimised: the icon stays, dimmed, and a click
+        // restores it (Activate on a minimised window is how it comes back).
+        const allMinimised = w.wins.length > 0 && w.wins.every((x) => x.minimized);
+        if (rec.minimised !== allMinimised) {
+            rec.minimised = allMinimised;
+            rec.btn.set_opacity(allMinimised ? 0.45 : 1);
+            if (allMinimised) rec.btn.add_css_class('taskbar-minimized');
+            else rec.btn.remove_css_class('taskbar-minimized');
+        }
+        const tooltip = w.wins.length > 1
+            ? w.wins.map((x) => x.title || x.app_id).join('\n')
+            : w.title || w.app_id || `window ${w.id}`;
+        if (rec.tooltip !== tooltip) {
+            rec.tooltip = tooltip;
+            rec.btn.set_tooltip_text(tooltip);
+        }
+        const mark = `${!!w.focused}/${w.wins.length}`;
+        if (rec.mark !== mark) {
+            rec.mark = mark;
+            rec.indicator.queue_draw();
+        }
+    };
+
+    // Drop every button; the next render builds them fresh. For changes that touch
+    // all of them at once: icon size, bar edge, indicator styles, grouping.
+    const rebuild = () => {
+        builtFor = '';
+        render();
+    };
+
     const render = () => {
         const vert = vertical();
-        box.set_orientation(vert ? Gtk.Orientation.VERTICAL : Gtk.Orientation.HORIZONTAL);
-        for (let c = box.get_first_child(); c; c = box.get_first_child()) box.remove(c);
+        const shape = `${vert}/${iconSide()}/${settings.group}`;
+        if (shape !== builtFor) {
+            for (const rec of buttons.values()) box.remove(rec.btn);
+            buttons.clear();
+            shownKeys = [];
+            builtFor = shape;
+            box.set_orientation(vert ? Gtk.Orientation.VERTICAL : Gtk.Orientation.HORIZONTAL);
+        }
         // Only windows of UNPINNED apps get taskbar entries while the pinned
         // dock is present — its pins carry the indicator for the rest.
-        const shown = dockActive()
-            ? wins.filter((w) => !pinnedIds.has(idKey(w.app_id)))
-            : wins;
-        let entries;
-        if (settings.group) {
-            const byApp = new Map();
-            for (const w of shown) {
-                const k = idKey(w.app_id) || `win:${w.id}`;
-                if (!byApp.has(k)) byApp.set(k, { ...w, wins: [] });
-                byApp.get(k).wins.push(w);
-                if (w.focused) byApp.get(k).focused = true;
-            }
-            entries = [...byApp.values()];
-        } else {
-            entries = shown.map((w) => ({ ...w, wins: [w] }));
+        rendered = taskbarEntries(wins, {
+            group: settings.group,
+            reverse: settings.reverse,
+            pinned: dockActive() ? pinnedIds : null,
+        });
+        const keys = rendered.map((e) => e.key);
+        const plan = planKeyed(shownKeys, keys);
+        shownKeys = keys;
+        for (const key of plan.remove) {
+            box.remove(buttons.get(key).btn);
+            buttons.delete(key);
         }
-        rendered = settings.reverse ? [...entries].reverse() : entries;
         for (const w of rendered) {
-            const btn = new Gtk.Button();
-            btn.add_css_class('flat');
-            btn.add_css_class('taskbar-item');
-            // Stay square: the slot box stretches children across the bar's thickness,
-            // which turns icons into wide rows on a thick dock.
-            btn.set_halign(Gtk.Align.CENTER);
-            btn.set_valign(Gtk.Align.CENTER);
-            const side = iconSide();
-            const img = Gtk.Image.new_from_gicon(iconFor(w.app_id));
-            img.set_pixel_size(Math.max(16, side - 6)); // 16 = icon-theme floor
-            btn.set_size_request(side, side);
-            // Dash-to-Dock style indicator: position + per-state style from
-            // settings, drawn over the button, never intercepting clicks.
-            const overlay = new Gtk.Overlay();
-            overlay.set_child(img);
-            overlay.add_overlay(makeIndicator({ Gtk, GLib }, () => ({
-                running: true,
-                focused: w.focused,
-                count: w.wins.length,
-                position: settings.indicators.position,
-                styleFocused: settings.indicators.focused,
-                styleRunning: settings.indicators.running,
-            })));
-            btn.set_child(overlay);
-            // Every window of the group minimised: the icon stays, dimmed, and a click
-            // restores it (Activate on a minimised window is how it comes back).
-            const allMinimised = w.wins.length > 0 && w.wins.every((x) => x.minimized);
-            btn.set_opacity(allMinimised ? 0.45 : 1);
-            if (allMinimised) btn.add_css_class('taskbar-minimized');
-            else btn.remove_css_class('taskbar-minimized');
-            btn.set_tooltip_text(
-                w.wins.length > 1
-                    ? w.wins.map((x) => x.title || x.app_id).join('\n')
-                    : w.title || w.app_id || `window ${w.id}`
-            );
-            btn.connect('clicked', () => {
-                // Grouped: focus the group; repeat clicks cycle its windows.
-                // A visible member first: in a mixed group the snapshot may list a
-                // minimised window before a shown one, and a click should not pull
-                // the hidden one back (CodeRabbit). A fully minimised group restores.
-                let target = w.wins.find((x) => !x.minimized) || w.wins[0];
-                if (w.wins.length > 1 && w.focused) {
-                    const cur = w.wins.findIndex((x) => x.focused);
-                    target = w.wins[(cur + 1) % w.wins.length];
-                }
-                proxy.ActivateRemote(target.id, 0, (_r, err) => {
-                    if (err) ctx.logError(err, 'taskbar: Activate failed');
-                });
-            });
-            box.append(btn);
+            let rec = buttons.get(w.key);
+            if (!rec) {
+                rec = makeButton(w);
+                buttons.set(w.key, rec);
+                box.append(rec.btn);
+            }
+            updateButton(rec, w);
+        }
+        if (plan.reordered) {
+            // On-screen order must match `rendered`: the context-menu hit test
+            // indexes it by child position.
+            let prev = null;
+            for (const w of rendered) {
+                const btn = buttons.get(w.key).btn;
+                if (btn.get_prev_sibling() !== prev) box.reorder_child_after(btn, prev);
+                prev = btn;
+            }
         }
     };
 
     // The Windows property is served non-cached (EmitsChangedSignal=false), so read it
     // through Properties.Get on every Changed — never through the proxy's stale cache.
-    const readWindows = () => {
-        Gio.DBus.session.call(
+    // A focus change sends both FocusChanged and Changed, and a busy window sends
+    // Changed several times a second: the refresher reads once per main-loop turn
+    // and never runs two reads at once.
+    let lastList = '';
+    let disposed = false;
+    const refresher = makeRefresher({
+        schedule: (run) => ctx.timeoutAdd(0, () => {
+            run();
+            return GLib.SOURCE_REMOVE;
+        }),
+        fetch: (done) => Gio.DBus.session.call(
             'org.theshell.Core',
             '/org/theshell/Windows',
             'org.freedesktop.DBus.Properties',
@@ -281,31 +342,50 @@ export function enable(ctx) {
             null,
             (conn, res) => {
                 try {
-                    const [value] = conn.call_finish(res).deepUnpack();
-                    const list = value.deepUnpack();
-                    wins = list.map((entry) => {
-                        const get = (k) => (entry[k] !== undefined ? entry[k].deepUnpack() : undefined);
-                        return {
-                            id: get('id'),
-                            title: get('title') || '',
-                            app_id: get('app_id') || '',
-                            workspace: get('workspace'),
-                            focused: get('focused') === true,
-                            // 0 on an older Core; execForPid handles that.
-                            pid: get('pid') || 0,
-                            // Absent on an older Core. `minimized` = hidden by the
-                            // user; Activate brings it back.
-                            minimized: (get('states') || []).includes('minimized'),
-                        };
-                    });
-                } catch (e) {
-                    // Windows1 absent (older Core / bus down): empty taskbar, no noise.
-                    wins = [];
+                    // Torn down while the read was out: no widgets to update.
+                    if (disposed) return;
+                    let next;
+                    try {
+                        const [value] = conn.call_finish(res).deepUnpack();
+                        const list = value.deepUnpack();
+                        next = list.map((entry) => {
+                            const get = (k) => (entry[k] !== undefined ? entry[k].deepUnpack() : undefined);
+                            return {
+                                id: get('id'),
+                                title: get('title') || '',
+                                app_id: get('app_id') || '',
+                                workspace: get('workspace'),
+                                focused: get('focused') === true,
+                                // 0 on an older Core; execForPid handles that.
+                                pid: get('pid') || 0,
+                                // Absent on an older Core. `minimized` = hidden by the
+                                // user; Activate brings it back.
+                                minimized: (get('states') || []).includes('minimized'),
+                            };
+                        });
+                    } catch (e) {
+                        // Windows1 absent (older Core / bus down): empty taskbar, no noise.
+                        next = [];
+                    }
+                    // Geometry-only changes (a window being dragged) leave every
+                    // field above alone: nothing to redraw.
+                    const sig = JSON.stringify(next);
+                    if (sig !== lastList) {
+                        lastList = sig;
+                        wins = next;
+                        render();
+                    }
+                } finally {
+                    done();
                 }
-                render();
             }
-        );
-    };
+        ),
+    });
+    ctx.onCleanup(() => {
+        disposed = true;
+        refresher.dispose();
+    });
+    const readWindows = () => refresher.request();
 
     readWindows();
     ctx.subscribeSignal(proxy, 'Changed', () => readWindows());
@@ -375,7 +455,7 @@ export function enable(ctx) {
         if (pins.some((p) => p && p.kind === 'app' && p.app === appId)) return;
         const entry = { kind: 'app', app: appId };
         // Only for apps the desktop database can't launch on its own.
-        if (exec && !Gio.DesktopAppInfo.new(`${appId}.desktop`)) entry.exec = exec;
+        if (exec && !desktopAppInfo(appId, { fresh: true })) entry.exec = exec;
         pins.push(entry);
         writePins(pins);
     };
@@ -398,7 +478,24 @@ export function enable(ctx) {
     };
 
     // Icons re-stack when the bar moves to/from a side edge.
-    ctx.onBarChanged(() => render());
+    ctx.onBarChanged(() => rebuild());
+
+    // An app installed, removed or edited: its .desktop icon may have changed.
+    // Buttons only reload an icon when their app id changes, so forget the ones
+    // shown and redraw. Installs come in bursts: one redraw per burst.
+    const apps = appInfoMonitor();
+    if (apps) {
+        let pending = 0;
+        ctx.connect(apps, 'changed', () => {
+            if (pending) return;
+            pending = ctx.timeoutAdd(250, () => {
+                pending = 0;
+                for (const rec of buttons.values()) rec.appId = null;
+                render();
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+    }
 
     const cycle = (list, cur) => list[(list.indexOf(cur) + 1) % list.length];
     const indicatorEntries = () => [
@@ -407,7 +504,7 @@ export function enable(ctx) {
             activate: () => {
                 settings.indicators.position = cycle(INDICATOR_POSITIONS, settings.indicators.position);
                 writeSettings();
-                render();
+                rebuild();
             },
         },
         {
@@ -415,7 +512,7 @@ export function enable(ctx) {
             activate: () => {
                 settings.indicators.focused = cycle(INDICATOR_STYLES, settings.indicators.focused);
                 writeSettings();
-                render();
+                rebuild();
             },
         },
         {
@@ -423,7 +520,7 @@ export function enable(ctx) {
             activate: () => {
                 settings.indicators.running = cycle(INDICATOR_STYLES, settings.indicators.running);
                 writeSettings();
-                render();
+                rebuild();
             },
         },
     ];
@@ -457,7 +554,7 @@ export function enable(ctx) {
             const entries = [];
             if (w.app_id && ctx.extensionEnabled && ctx.extensionEnabled(PINS_UUID)) {
                 // Human name over raw reverse-DNS app_id where a .desktop provides one.
-                const info = Gio.DesktopAppInfo.new(`${w.app_id}.desktop`);
+                const info = desktopAppInfo(w.app_id);
                 const name = (info && info.get_display_name()) || w.app_id;
                 entries.push({
                     // The id is what survives a re-render while this menu is open. The
@@ -471,7 +568,7 @@ export function enable(ctx) {
                 });
             }
             if (w.app_id) {
-                const info = Gio.DesktopAppInfo.new(`${w.app_id}.desktop`);
+                const info = desktopAppInfo(w.app_id);
                 if (info) {
                     entries.push({
                         label: 'New Window',

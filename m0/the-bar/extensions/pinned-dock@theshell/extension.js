@@ -16,6 +16,8 @@ import {
     makeIndicator,
     normalizeIndicators,
 } from '../../indicators.js';
+import { appIcon, appInfoMonitor, desktopAppInfo } from '../../appinfo.js';
+import { idKey, indicatorKey, makeRefresher, runningByApp as runningOf, sameRunning } from '../../winlist.js';
 
 export function enable(ctx) {
     const { Gtk, Gdk, Gio, GLib } = ctx;
@@ -108,18 +110,14 @@ export function enable(ctx) {
 
     const nameOf = (p) => {
         if (p.kind === 'app') {
-            const info = Gio.DesktopAppInfo.new(`${p.app}.desktop`);
+            const info = desktopAppInfo(p.app);
             return (info && info.get_display_name()) || p.app;
         }
         return GLib.path_get_basename(p.path);
     };
 
     const iconOf = (p) => {
-        if (p.kind === 'app') {
-            const info = Gio.DesktopAppInfo.new(`${p.app}.desktop`);
-            const icon = info && info.get_icon();
-            return icon || Gio.ThemedIcon.new_from_names([p.app, 'application-x-executable']);
-        }
+        if (p.kind === 'app') return appIcon(p.app);
         try {
             const f = Gio.File.new_for_path(p.path);
             const info = f.query_info('standard::content-type', Gio.FileQueryInfoFlags.NONE, null);
@@ -207,7 +205,7 @@ export function enable(ctx) {
     const launch = (p) => {
         try {
             if (p.kind === 'app') {
-                const info = Gio.DesktopAppInfo.new(`${p.app}.desktop`);
+                const info = desktopAppInfo(p.app, { fresh: true });
                 if (info) {
                     ctx.launchApp(info);
                     markLaunching(p);
@@ -254,9 +252,22 @@ export function enable(ctx) {
         for (const id of hoverTimers) { try { GLib.source_remove(id); } catch (e) { /* fired */ } }
         hoverTimers.clear();
     });
-    const idKey = (id) => (id || '').toLowerCase().replace(/\.desktop$/, '');
-    const readWindows = () => {
-        Gio.DBus.session.call(
+    // The indicator areas of the current render, redrawn when the running state
+    // changes; a window-list update never rebuilds the pins themselves.
+    let indicators = [];
+    // Open hover lists, popover to refill function. A list built from an older
+    // window list would show closed windows and activate ids that no longer exist.
+    const hoverLists = new Map();
+    const refreshHoverLists = () => {
+        for (const refill of [...hoverLists.values()]) refill();
+    };
+    let disposed = false;
+    const refresher = makeRefresher({
+        schedule: (run) => ctx.timeoutAdd(0, () => {
+            run();
+            return GLib.SOURCE_REMOVE;
+        }),
+        fetch: (done) => Gio.DBus.session.call(
             'org.theshell.Core',
             '/org/theshell/Windows',
             'org.freedesktop.DBus.Properties',
@@ -268,34 +279,48 @@ export function enable(ctx) {
             null,
             (conn, res) => {
                 try {
+                    if (disposed) return;
                     const [v] = conn.call_finish(res).deepUnpack();
-                    const wins = v.deepUnpack();
-                    const map = new Map();
-                    for (const wv of wins) {
+                    const wins = v.deepUnpack().map((wv) => {
                         const w = wv.deepUnpack?.() ?? wv;
                         const get = (k) => w[k]?.deepUnpack?.() ?? w[k];
-                        const app = idKey(get('app_id'));
-                        if (!app) continue;
-                        const cur = map.get(app) || { count: 0, focused: false, ids: [], titles: [], focusedId: 0 };
-                        cur.count += 1;
-                        cur.ids.push(get('id'));
-                        cur.titles.push(get('title') || '');
-                        if (get('focused') === true) {
-                            cur.focused = true;
-                            cur.focusedId = get('id');
-                        }
-                        map.set(app, cur);
-                    }
-                    runningByApp = map;
+                        return { id: get('id'), app_id: get('app_id'), title: get('title'), focused: get('focused') === true };
+                    });
+                    const map = runningOf(wins);
                     // A window appeared for something we started: drop its spinner.
+                    let cleared = false;
                     for (const key of [...launching.keys()]) {
-                        if (key.startsWith('app:') && map.has(key.slice(4))) clearLaunching(key);
+                        if (key.startsWith('app:') && map.has(key.slice(4))) {
+                            clearLaunching(key);
+                            cleared = true;
+                        }
                     }
-                    render();
-                } catch (e) { /* Core gone mid-call: keep the last state */ }
+                    if (cleared) {
+                        runningByApp = map;
+                        refreshHoverLists();
+                        render();
+                        return;
+                    }
+                    // A geometry change of a window: nothing the dock keeps.
+                    if (sameRunning(map, runningByApp)) return;
+                    // A title change: the hover list reads it, the indicators do not.
+                    const redraw = indicatorKey(map) !== indicatorKey(runningByApp);
+                    runningByApp = map;
+                    refreshHoverLists();
+                    if (redraw) for (const area of indicators) area.queue_draw();
+                } catch (e) {
+                    /* Core gone mid-call: keep the last state */
+                } finally {
+                    done();
+                }
             }
-        );
-    };
+        ),
+    });
+    ctx.onCleanup(() => {
+        disposed = true;
+        refresher.dispose();
+    });
+    const readWindows = () => refresher.request();
     try {
         const WinProxy = Gio.DBusProxy.makeProxyWrapper(`
 <node><interface name="org.theshell.Windows1"><signal name="Changed"/></interface></node>`);
@@ -308,7 +333,15 @@ export function enable(ctx) {
 
     const render = () => {
         box.set_orientation(vertical() ? Gtk.Orientation.VERTICAL : Gtk.Orientation.HORIZONTAL);
+        // Removing a button does not close its popover or emit 'closed'. popdown()
+        // does, and the 'closed' handler unparents it. The delete covers a popover
+        // that never mapped, which emits no 'closed'.
+        for (const pop of [...hoverLists.keys()]) {
+            pop.popdown();
+            hoverLists.delete(pop);
+        }
         for (let c = box.get_first_child(); c; c = box.get_first_child()) box.remove(c);
+        indicators = [];
         rendered = settings.reverse ? [...pins].reverse() : pins;
         for (const p of rendered) {
             const btn = new Gtk.Button();
@@ -336,7 +369,7 @@ export function enable(ctx) {
                 overlay.add_overlay(spin);
             }
             const appKey = p.kind === 'app' ? idKey(p.app) : null;
-            overlay.add_overlay(makeIndicator({ Gtk, GLib }, () => {
+            const indicator = makeIndicator({ Gtk, GLib }, () => {
                 const st = appKey ? runningByApp.get(appKey) : null;
                 return {
                     running: !!st,
@@ -346,7 +379,9 @@ export function enable(ctx) {
                     styleFocused: settings.indicators.focused,
                     styleRunning: settings.indicators.running,
                 };
-            }));
+            });
+            overlay.add_overlay(indicator);
+            indicators.push(indicator);
             btn.set_child(overlay);
             btn.set_tooltip_text(nameOf(p));
             btn.connect('clicked', () => {
@@ -393,24 +428,41 @@ export function enable(ctx) {
                         const pop = new Gtk.Popover({ autohide: false, has_arrow: true });
                         pop.add_css_class('theshell-menu');
                         const vbox = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
-                        for (const [wi, id] of st2.ids.entries()) {
-                            const title = (st2.titles && st2.titles[wi]) || `${nameOf(p)} · window ${wi + 1}`;
-                            const rowB = new Gtk.Button({ label: title.slice(0, 48) });
-                            rowB.add_css_class('flat');
-                            rowB.connect('clicked', () => {
+                        // Rows from the current window list. A change that leaves
+                        // this app's windows and titles alone keeps the rows.
+                        let shown = '';
+                        const fill = () => {
+                            const st3 = runningByApp.get(appKey);
+                            if (!st3 || !st3.ids.length) {
                                 pop.popdown();
-                                Gio.DBus.session.call('org.theshell.Core', '/org/theshell/Windows',
-                                    'org.theshell.Windows1', 'Activate',
-                                    new GLib.Variant('(uu)', [id, 0]), null,
-                                    Gio.DBusCallFlags.NONE, -1, null, (c, r) => {
-                                        try { c.call_finish(r); } catch (e) { /* gone */ }
-                                    });
-                            });
-                            vbox.append(rowB);
-                        }
+                                return;
+                            }
+                            const key = JSON.stringify([st3.ids, st3.titles]);
+                            if (key === shown) return;
+                            shown = key;
+                            for (let c = vbox.get_first_child(); c; c = vbox.get_first_child()) vbox.remove(c);
+                            for (const [wi, id] of st3.ids.entries()) {
+                                const title = (st3.titles && st3.titles[wi]) || `${nameOf(p)} · window ${wi + 1}`;
+                                const rowB = new Gtk.Button({ label: title.slice(0, 48) });
+                                rowB.add_css_class('flat');
+                                rowB.connect('clicked', () => {
+                                    pop.popdown();
+                                    Gio.DBus.session.call('org.theshell.Core', '/org/theshell/Windows',
+                                        'org.theshell.Windows1', 'Activate',
+                                        new GLib.Variant('(uu)', [id, 0]), null,
+                                        Gio.DBusCallFlags.NONE, -1, null, (c, r) => {
+                                            try { c.call_finish(r); } catch (e) { /* gone */ }
+                                        });
+                                });
+                                vbox.append(rowB);
+                            }
+                        };
+                        fill();
                         pop.set_child(vbox);
                         pop.set_parent(btn);
+                        hoverLists.set(pop, fill);
                         pop.connect('closed', () => {
+                            hoverLists.delete(pop);
                             pop.unparent();
                             if (btn._hoverPop === pop) btn._hoverPop = null;
                         });
@@ -550,6 +602,21 @@ export function enable(ctx) {
 
     // Icons re-stack when the bar moves to/from a side edge.
     ctx.onBarChanged(() => render());
+
+    // An app installed, removed or edited: a pin's icon and name come from its
+    // .desktop entry, so rebuild the pins. Installs come in bursts: one rebuild.
+    const apps = appInfoMonitor();
+    if (apps) {
+        let pending = 0;
+        ctx.connect(apps, 'changed', () => {
+            if (pending) return;
+            pending = ctx.timeoutAdd(250, () => {
+                pending = 0;
+                render();
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+    }
 
     // Flow toggle: normal follows the bar (top-down / left-to-right), reverse anchors
     // the other way (bottom-up / right-to-left) — Ubuntu-dock top-down is a left bar

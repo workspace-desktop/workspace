@@ -1,0 +1,294 @@
+// GTK check of the taskbar and the pinned dock against a fake org.theshell.Core on a
+// PRIVATE bus and a private headless display (gtk4-broadwayd): a burst of
+// Windows1.Changed costs one or two property reads, and a title change updates the
+// existing buttons instead of rebuilding the row.
+// Run: dbus-run-session -- gjs -m m0/the-bar/tests/taskbar.test.gjs
+// Without gtk4-broadwayd it prints "SKIP:" and exits 77 (the automake skip code),
+// so a missing dependency never reads as a pass.
+
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import System from 'system';
+
+function assert(condition, message) {
+    if (!condition) throw new Error(message);
+}
+
+const CHILD = 'THESHELL_TASKBAR_TEST_CHILD';
+if (!GLib.getenv(CHILD)) {
+    // The taskbar writes under XDG_STATE_HOME and GTK needs a display. GLib reads
+    // both once per process, so the test runs itself again in a child with a
+    // scratch state dir and its own broadway display, never the live session's.
+    const broadwayd = GLib.find_program_in_path('gtk4-broadwayd');
+    if (!broadwayd) {
+        printerr('SKIP: taskbar.test.gjs needs gtk4-broadwayd (Debian/Ubuntu: libgtk-4-bin)');
+        System.exit(77);
+    } else {
+        const scratch = GLib.dir_make_tmp('theshell-taskbar-test-XXXXXX');
+        // A display number another broadwayd already holds makes ours exit at once:
+        // try a few.
+        let display = null;
+        let server = null;
+        for (let i = 0; i < 5 && !server; i++) {
+            display = `:${40 + Math.floor(Math.random() * 400)}`;
+            const s = Gio.Subprocess.new([broadwayd, display],
+                Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
+            GLib.usleep(300 * 1000); // broadwayd listens within a few ms
+            // Let GSubprocess notice an exit (its child watch runs on the main context).
+            while (GLib.MainContext.default().iteration(false)) { /* drain */ }
+            if (s.get_identifier() !== null) server = s; // still running
+            else s.wait(null);
+        }
+        if (!server) throw new Error('could not start gtk4-broadwayd');
+        try {
+            let env = GLib.get_environ();
+            for (const [k, v] of [
+                [CHILD, '1'], ['XDG_STATE_HOME', scratch], ['GIO_USE_VFS', 'local'],
+                ['XDG_DATA_HOME', `${scratch}/data`],
+                ['GDK_BACKEND', 'broadway'], ['BROADWAY_DISPLAY', display],
+            ]) env = GLib.environ_setenv(env, k, v, true);
+            env = GLib.environ_unsetenv(env, 'WAYLAND_DISPLAY');
+            env = GLib.environ_unsetenv(env, 'DISPLAY');
+            const self = GLib.filename_from_uri(import.meta.url)[0];
+            const [, out, err, status] = GLib.spawn_sync(null,
+                [GLib.find_program_in_path('gjs') ?? 'gjs', '-m', self], env, GLib.SpawnFlags.DEFAULT, null);
+            const text = (bytes) => new TextDecoder().decode(bytes).trim();
+            if (text(out)) print(text(out));
+            if (text(err)) printerr(text(err));
+            GLib.spawn_check_wait_status(status);
+        } finally {
+            // Only the broadwayd this test started, by its own handle.
+            server.force_exit();
+            server.wait(null);
+            Gio.Subprocess.new(['rm', '-rf', '--', scratch], Gio.SubprocessFlags.NONE).wait(null);
+        }
+    }
+} else if (GLib.getenv('THESHELL_TASKBAR_TEST_ROLE') === 'core') {
+    await runFakeCore();
+} else {
+    await runChild();
+}
+
+// The fake org.theshell.Core, in its own process: the taskbar builds its proxies
+// with blocking calls, which would wait on themselves if the server shared their
+// main loop. org.theshell.Test1 lets the test set the window list, emit signals
+// and count property reads.
+async function runFakeCore() {
+    const XML = `<node>
+<interface name="org.theshell.Windows1">
+  <method name="Activate"><arg type="u" direction="in"/><arg type="u" direction="in"/></method>
+  <method name="Close"><arg type="u" direction="in"/></method>
+  <property name="Windows" type="aa{sv}" access="read"/>
+  <signal name="Changed"/>
+  <signal name="FocusChanged"><arg type="u"/></signal>
+</interface></node>`;
+    const CORE_XML = '<node><interface name="org.theshell.Core1"><signal name="Ready"/></interface></node>';
+    const TEST_XML = `<node><interface name="org.theshell.Test1">
+  <method name="SetWindows"><arg type="s" direction="in"/></method>
+  <method name="Emit"><arg type="u" direction="in"/><arg type="u" direction="in"/></method>
+  <method name="TakeReads"><arg type="u" direction="out"/></method>
+</interface></node>`;
+    let windows = [];
+    let reads = 0;
+    const exported = Gio.DBusExportedObject.wrapJSObject(XML, {
+        get Windows() {
+            reads += 1;
+            return new GLib.Variant('aa{sv}', windows.map((w) => ({
+                id: new GLib.Variant('u', w.id),
+                title: new GLib.Variant('s', w.title),
+                app_id: new GLib.Variant('s', w.app_id),
+                workspace: new GLib.Variant('u', 0),
+                focused: new GLib.Variant('b', !!w.focused),
+                states: new GLib.Variant('as', []),
+                geometry: new GLib.Variant('(iiii)', w.geometry ?? [0, 0, 100, 100]),
+                pid: new GLib.Variant('u', 0),
+            })));
+        },
+        Activate() {},
+        Close() {},
+    });
+    const control = Gio.DBusExportedObject.wrapJSObject(TEST_XML, {
+        SetWindows(json) {
+            windows = JSON.parse(json);
+        },
+        Emit(changed, focus) {
+            for (let i = 0; i < changed; i++) exported.emit_signal('Changed', null);
+            if (focus) exported.emit_signal('FocusChanged', new GLib.Variant('(u)', [focus]));
+        },
+        TakeReads() {
+            const n = reads;
+            reads = 0;
+            return n;
+        },
+    });
+    const core = Gio.DBusExportedObject.wrapJSObject(CORE_XML, {});
+    const loop = new GLib.MainLoop(null, false);
+    Gio.DBus.session.own_name('org.theshell.Core', Gio.BusNameOwnerFlags.DO_NOT_QUEUE,
+        () => {
+            exported.export(Gio.DBus.session, '/org/theshell/Windows');
+            core.export(Gio.DBus.session, '/org/theshell/Core');
+            control.export(Gio.DBus.session, '/org/theshell/Test');
+        },
+        () => {
+            printerr('fake core: org.theshell.Core is taken (not a private bus?)');
+            loop.quit();
+        });
+    loop.run();
+}
+async function runChild() {
+    const state = GLib.get_user_state_dir();
+    if (!GLib.path_get_basename(state).startsWith('theshell-taskbar-test-'))
+        throw new Error('not running in the scratch state dir; refusing to touch real bar state');
+    const Gtk = (await import('gi://Gtk?version=4.0')).default;
+    const Gdk = (await import('gi://Gdk?version=4.0')).default;
+    Gtk.init();
+
+    // --- the fake Core, in a process of its own --------------------------------------
+    const self = GLib.filename_from_uri(import.meta.url)[0];
+    const launcher = new Gio.SubprocessLauncher({ flags: Gio.SubprocessFlags.NONE });
+    launcher.setenv('THESHELL_TASKBAR_TEST_ROLE', 'core', true);
+    const fakeCore = launcher.spawnv([GLib.find_program_in_path('gjs') ?? 'gjs', '-m', self]);
+    try {
+        const call = (method, args, type = null) => new Promise((resolve, reject) => {
+            Gio.DBus.session.call('org.theshell.Core', '/org/theshell/Test', 'org.theshell.Test1', method,
+                args, type ? new GLib.VariantType(type) : null, Gio.DBusCallFlags.NONE, 5000, null, (c, r) => {
+                    try { resolve(c.call_finish(r)); } catch (e) { reject(e); }
+                });
+        });
+        const setWindows = (list) => call('SetWindows', new GLib.Variant('(s)', [JSON.stringify(list)]));
+        const emit = (changed, focus = 0) => call('Emit', new GLib.Variant('(uu)', [changed, focus]));
+        const takeReads = async () => (await call('TakeReads', null, '(u)')).deepUnpack()[0];
+        const win = (id, app_id, title, extra = {}) => ({ id, app_id, title, focused: false, ...extra });
+
+        const wait = (ms) => new Promise((resolve) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+            resolve();
+            return GLib.SOURCE_REMOVE;
+        }));
+
+        // --- a minimal extension context ----------------------------------------------------
+        const cleanups = [];
+        GLib.mkdir_with_parents(GLib.build_filenamev([GLib.get_user_data_dir(), 'applications']), 0o700);
+    const dataDir = GLib.build_filenamev([state, 'taskbar-data']);
+        GLib.mkdir_with_parents(dataDir, 0o700);
+        const ctx = {
+            Gtk, Gdk, Gio, GLib,
+            dataDir,
+            barEdge: 'bottom',
+            barSize: 48,
+            settings: {},
+            timeoutAdd: (ms, cb) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, cb),
+            connect: (obj, sig, cb) => obj.connect(sig, cb),
+            subscribeSignal: (proxy, name, cb) => proxy.connectSignal(name, cb),
+            onCleanup: (fn) => cleanups.push(fn),
+            onBarChanged: () => {},
+            extensionEnabled: () => false,
+            launchApp: () => {},
+            log: (...a) => print(...a),
+            logError: (e, m) => printerr(`${m}: ${e}`),
+        };
+
+        let up = false;
+        for (let i = 0; i < 50 && !up; i++) {
+            try {
+                await takeReads();
+                up = true;
+            } catch (e) {
+                await wait(100);
+            }
+        }
+        assert(up, 'the fake core did not come up');
+        let windows = [win(1, 'firefox', 'one'), win(2, 'foot', 'two')];
+        await setWindows(windows);
+
+        const { enable } = await import('../extensions/taskbar@theshell/extension.js');
+        const { widget: box } = enable(ctx);
+        await wait(200);
+        const children = () => {
+            const out = [];
+            for (let c = box.get_first_child(); c; c = c.get_next_sibling()) out.push(c);
+            return out;
+        };
+        let first = children();
+        assert(first.length === 2, `two windows, two buttons (got ${first.length})`);
+        assert(first[0].get_tooltip_text() === 'one', `tooltip: ${first[0].get_tooltip_text()}`);
+
+        // A burst of signals: one read for the burst, at most one more for whatever
+        // arrived while it was out, and the same buttons, retitled.
+        windows[0].title = 'one, retitled';
+        await setWindows(windows);
+        await takeReads();
+        await emit(20, 1);
+        await wait(300);
+        const reads = await takeReads();
+        assert(reads >= 1 && reads <= 2, `20 Changed + FocusChanged should be one or two reads (got ${reads})`);
+        let now = children();
+        assert(now.length === 2 && now[0] === first[0] && now[1] === first[1], 'a title change keeps the buttons');
+        assert(now[0].get_tooltip_text() === 'one, retitled', `retitled tooltip: ${now[0].get_tooltip_text()}`);
+
+        // A geometry-only change: read, nothing replaced.
+        windows[1].geometry = [10, 10, 300, 200];
+        await setWindows(windows);
+        await emit(1);
+        await wait(200);
+        now = children();
+        assert(now[0] === first[0] && now[1] === first[1], 'a geometry change keeps the buttons');
+
+        // A window closes and another opens: the survivor keeps its button, order follows the list.
+        windows = [win(3, 'gimp', 'three'), windows[0]];
+        await setWindows(windows);
+        await emit(1);
+        await wait(200);
+        now = children();
+        assert(now.length === 2, `two buttons after close+open (got ${now.length})`);
+        assert(now[1] === first[0], 'the surviving window keeps its button');
+        assert(now[0] !== first[1] && now[0].get_tooltip_text() === 'three', 'the new window is first');
+
+        // The pinned dock: window changes redraw indicators, never the pins.
+        const dockDir = GLib.build_filenamev([state, 'dock-data']);
+        GLib.mkdir_with_parents(dockDir, 0o700);
+        GLib.file_set_contents(GLib.build_filenamev([dockDir, 'pins.json']),
+            JSON.stringify([{ kind: 'app', app: 'gimp' }]));
+        const dock = await import('../extensions/pinned-dock@theshell/extension.js');
+        const { widget: dockBox } = dock.enable({ ...ctx, dataDir: dockDir });
+        await wait(200);
+        const pin = dockBox.get_first_child();
+        assert(pin && !pin.get_next_sibling(), 'one pin, one button');
+        windows[0].title = 'three, retitled';
+        await setWindows(windows);
+        await emit(3, 3);
+        await wait(200);
+        assert(dockBox.get_first_child() === pin, 'a title change keeps the pin button');
+        windows = [windows[1]];
+        await setWindows(windows);
+        await emit(1);
+        await wait(200);
+        assert(dockBox.get_first_child() === pin, 'its app closing keeps the pin button');
+
+        // An app is installed while its window is open: the button picks up the
+        // icon from the new .desktop entry without being rebuilt.
+        const appsDir = GLib.build_filenamev([GLib.get_user_data_dir(), 'applications']);
+        assert(appsDir.startsWith(state), `scratch data dir: ${appsDir}`);
+        windows = [win(5, 'org.theshell.TestApp', 'five')];
+        await setWindows(windows);
+        await emit(1);
+        await wait(300);
+        const appBtn = box.get_first_child();
+        const iconOf = (btn) => btn.get_child().get_child().get_gicon()?.to_string() ?? '';
+        assert(!iconOf(appBtn).includes('theshell-test-icon'), `icon before install: ${iconOf(appBtn)}`);
+        GLib.file_set_contents(GLib.build_filenamev([appsDir, 'org.theshell.TestApp.desktop']),
+            '[Desktop Entry]\nType=Application\nName=Test\nExec=true\nIcon=theshell-test-icon\n');
+        let installed = false;
+        for (let i = 0; i < 40 && !installed; i++) {
+            await wait(100);
+            installed = iconOf(box.get_first_child()).includes('theshell-test-icon');
+        }
+        assert(installed, `icon after install: ${iconOf(box.get_first_child())}`);
+        assert(box.get_first_child() === appBtn, 'the install keeps the button');
+
+        for (const fn of cleanups) fn();
+        print('taskbar.test.gjs: all assertions passed');
+    } finally {
+        // Only the fake core this test started, by its own handle.
+        fakeCore.force_exit();
+    }
+}

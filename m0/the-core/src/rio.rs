@@ -313,7 +313,9 @@ impl TheCore {
                 let delta = pos - *start;
                 let loc = (initial.to_f64() + delta).to_i32_round();
                 let window = window.clone();
-                self.space.map_element(window, loc, true);
+                self.space.map_element(window.clone(), loc, true);
+                // Moved without a commit: the scale follows the screen now.
+                self.update_preferred_scale_of(&window);
                 self.queue_redraw();
             }
             _ => {}
@@ -468,6 +470,7 @@ impl TheCore {
     fn place_window_at(&mut self, window: &Window, rect: Rectangle<i32, Logical>) {
         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
         self.space.map_element(window.clone(), rect.loc, true);
+        self.update_preferred_scale_of(window);
         crate::layout::set_premaximize_geometry(window, None);
         if let Some(t) = window.toplevel() {
             t.with_pending_state(|state| {

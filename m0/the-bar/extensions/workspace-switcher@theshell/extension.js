@@ -13,6 +13,8 @@
 // Styling lives in the bar's stylesheet / user theme via .ws-pill, .ws-dot,
 // .ws-pager-cell (+ .active) so themes can restyle both looks.
 
+import { makeRefresher } from '../../winlist.js';
+
 const WS_FALLBACK = 4; // used until Workspaces1 answers (and without a Core)
 
 const WINDOWS_IFACE = `
@@ -223,23 +225,48 @@ export function enable(ctx) {
         syncPager();
         };
         rebuildCells();
-        const refreshWindows = () => {
-            if (!proxy) return;
-            proxy.call('org.freedesktop.DBus.Properties.Get',
-                new GLib.Variant('(ss)', ['org.theshell.Windows1', 'Windows']),
-                Gio.DBusCallFlags.NONE, -1, null, (p, res) => {
-                    try {
-                        const [v] = p.call_finish(res).deep_unpack();
-                        windows = v.deep_unpack().map((w) => ({
-                            workspace: w.workspace?.deep_unpack?.() ?? 0,
-                            geometry: (w.geometry?.deep_unpack?.() || [0, 0, 0, 0]).map(Number),
-                        }));
-                        syncPager();
-                    } catch (e) { /* Core absent: empty cells */ }
-                });
-        };
+        // One read per main-loop turn however many Changed arrive, and a redraw
+        // only when a window outline moved: a title change redraws nothing.
+        let shown = '';
         let disposed = false;
-        ctx.onCleanup(() => { disposed = true; });
+        const refresher = makeRefresher({
+            schedule: (run) => ctx.timeoutAdd(0, () => {
+                run();
+                return GLib.SOURCE_REMOVE;
+            }),
+            fetch: (done) => {
+                if (!proxy || disposed) {
+                    done();
+                    return;
+                }
+                proxy.call('org.freedesktop.DBus.Properties.Get',
+                    new GLib.Variant('(ss)', ['org.theshell.Windows1', 'Windows']),
+                    Gio.DBusCallFlags.NONE, -1, null, (p, res) => {
+                        try {
+                            if (disposed) return;
+                            const [v] = p.call_finish(res).deep_unpack();
+                            const next = v.deep_unpack().map((w) => ({
+                                workspace: w.workspace?.deep_unpack?.() ?? 0,
+                                geometry: (w.geometry?.deep_unpack?.() || [0, 0, 0, 0]).map(Number),
+                            }));
+                            const sig = JSON.stringify(next);
+                            if (sig === shown) return;
+                            shown = sig;
+                            windows = next;
+                            syncPager();
+                        } catch (e) {
+                            /* Core absent: empty cells */
+                        } finally {
+                            done();
+                        }
+                    });
+            },
+        });
+        const refreshWindows = () => refresher.request();
+        ctx.onCleanup(() => {
+            disposed = true;
+            refresher.dispose();
+        });
         try {
             const WindowsProxy = Gio.DBusProxy.makeProxyWrapper(WINDOWS_IFACE);
             WindowsProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Windows',
