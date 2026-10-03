@@ -179,21 +179,8 @@ async function pidfdAlive(pidfd, pid, readFile) {
     }
 }
 
-function busCall(conn, method, args, type) {
-    return new Promise((resolve, reject) => {
-        conn.call('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', method,
-            args, new GLib.VariantType(type), Gio.DBusCallFlags.NONE, 2000, null, (c, res) => {
-                try {
-                    resolve(c.call_finish(res));
-                } catch (e) {
-                    reject(e);
-                }
-            });
-    });
-}
-
-// Reads the identity of the process behind `sender`. `credentials`, `call`
-// and `readFile` are for the tests.
+// Reads the identity of the process behind `sender`. `credentials` and
+// `readFile` are for the tests.
 //
 // The bus daemon reports the connection's security label and pid
 // (GetConnectionCredentials), both recorded when the connection was made. A
@@ -201,15 +188,14 @@ function busCall(conn, method, args, type) {
 // there. Otherwise the pid leads to /proc, and the pid can be stale: a
 // sandboxed app can fork, keep the connection in the child, let the process
 // that opened it exit, and wait for a host process to get its pid. The files
-// read would then be the host process's. So the reads must be shown to come
-// from the process that made the connection:
-//  - With a pidfd from the bus (ProcessFD), the process must still be alive
-//    after the reads. A pid cannot be reused while its process lives.
-//  - Without one, the name must still be on the bus after the reads, which
-//    catches a connection that closed with its process but not the fork
-//    above. Current dbus-daemon and dbus-broker send the pidfd.
+// read would then be the host process's. So the reads count only with a pidfd
+// from the bus (ProcessFD), and only if its process is still alive after
+// them: a pid cannot be reused while its process lives. A bus that sends no
+// pidfd gives UNKNOWN. dbus-daemon sends it from 1.15.8 and dbus-broker from
+// version 34. On an older bus only `notify-send -r` from a new process stops
+// replacing.
 export async function readIdentity(conn, sender, {
-    credentials = busCredentials, call = busCall, readFile = readSmall,
+    credentials = busCredentials, readFile = readSmall,
 } = {}) {
     let got;
     try {
@@ -218,13 +204,13 @@ export async function readIdentity(conn, sender, {
         return UNKNOWN;
     }
     try {
-        return await identityFrom(conn, sender, got.creds, got.pidfd, call, readFile);
+        return await identityFrom(got.creds, got.pidfd, readFile);
     } finally {
         got.release?.();
     }
 }
 
-async function identityFrom(conn, sender, creds, pidfd, call, readFile) {
+async function identityFrom(creds, pidfd, readFile) {
     let label = null;
     try {
         const raw = creds.LinuxSecurityLabel?.deep_unpack?.();
@@ -242,6 +228,7 @@ async function identityFrom(conn, sender, creds, pidfd, call, readFile) {
         return UNKNOWN;
     }
     if (!Number.isInteger(pid) || pid <= 0) return UNKNOWN;
+    if (!Number.isInteger(pidfd) || pidfd < 0) return UNKNOWN;
     try {
         // A missing /proc/<pid> would make every read below look like "no such
         // file", so the process must be there first.
@@ -266,16 +253,7 @@ async function identityFrom(conn, sender, creds, pidfd, call, readFile) {
             }
         }
     }
-    if (Number.isInteger(pidfd) && pidfd >= 0) {
-        if (!await pidfdAlive(pidfd, pid, readFile)) return UNKNOWN;
-    } else {
-        try {
-            const [owned] = (await call(conn, 'NameHasOwner', new GLib.Variant('(s)', [sender]), '(b)')).deep_unpack();
-            if (!owned) return UNKNOWN;
-        } catch (e) {
-            return UNKNOWN;
-        }
-    }
+    if (!await pidfdAlive(pidfd, pid, readFile)) return UNKNOWN;
     return identity ?? HOST;
 }
 
@@ -287,7 +265,10 @@ async function identityFrom(conn, sender, creds, pidfd, call, readFile) {
 //    its read gets UNKNOWN);
 //  - at most `maxReading` reads run at once, and the other names wait their
 //    turn in order;
-//  - a read that takes longer than `timeoutMs` gives UNKNOWN;
+//  - a name not answered `timeoutMs` after its first call, queue time
+//    included, gives UNKNOWN. That is below the 2 s a client such as
+//    the-bar's notify.js waits for its Notify reply, so a call never goes
+//    ahead after its client gave up on it;
 //  - at most `maxWaitingPerSender` calls from one name wait for its read. Its
 //    calls past that go ahead at once as UNKNOWN.
 // `read(conn, sender)` and `watch(conn, sender, onGone)` are for the tests;
@@ -299,7 +280,7 @@ export class IdentityCache {
         maxCached = 512,
         maxReading = 16,
         maxWaitingPerSender = 64,
-        timeoutMs = 3000,
+        timeoutMs = 1500,
     } = {}) {
         this.read = read;
         this.watch = watch;
@@ -307,7 +288,7 @@ export class IdentityCache {
         this.maxReading = maxReading;
         this.maxWaitingPerSender = maxWaitingPerSender;
         this.timeoutMs = timeoutMs;
-        // sender -> {value, promise, resolve, conn, unwatch, waiting}
+        // sender -> {value, promise, resolve, conn, unwatch, waiting, timer, reading, done}
         this.entries = new Map();
         this.reading = 0;
         this.queue = new Map(); // sender -> entry, waiting for a read slot, oldest first
@@ -349,10 +330,22 @@ export class IdentityCache {
         if (typeof sender !== 'string' || !sender.startsWith(':')) return Promise.resolve(UNKNOWN);
         const hit = this.entries.get(sender);
         if (hit) return hit.value !== undefined ? Promise.resolve(hit.value) : hit.promise;
-        const entry = { value: undefined, promise: null, resolve: null, conn, unwatch: null, waiting: 0 };
+        const entry = {
+            value: undefined, promise: null, resolve: null, conn, unwatch: null, waiting: 0,
+            timer: 0, reading: false, done: false,
+        };
         entry.promise = new Promise((resolve) => { entry.resolve = resolve; });
         this.entries.set(sender, entry);
         this.queue.set(sender, entry);
+        // The deadline runs from the first call, through the queue and the
+        // read. A read can also stall (a FIFO in place of .flatpak-info, a bus
+        // that does not answer): its slot is freed then, so the names queued
+        // behind it are not held up.
+        entry.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, this.timeoutMs, () => {
+            entry.timer = 0;
+            this._settle(sender, entry, UNKNOWN);
+            return GLib.SOURCE_REMOVE;
+        });
         // Forget the name when it leaves the bus. If it has left already, the
         // watch reports that at once.
         const unwatch = this.watch(conn, sender, () => this.forget(sender, entry));
@@ -368,29 +361,27 @@ export class IdentityCache {
 
     _start(sender, entry) {
         this.reading += 1;
-        let done = false;
-        let timer = 0;
-        const finish = (id) => {
-            if (done) return;
-            done = true;
-            if (timer) GLib.source_remove(timer);
-            this.reading -= 1;
-            const identity = typeof id === 'string' && id !== '' ? id : UNKNOWN;
-            if (this.entries.get(sender) === entry) entry.value = identity;
-            entry.resolve(identity);
-            this._next();
-        };
-        // A read can stall (a FIFO in place of .flatpak-info, a bus that does
-        // not answer). Its slot is freed after the timeout, so the names
-        // queued behind it are not held up.
-        timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, this.timeoutMs, () => {
-            timer = 0;
-            finish(UNKNOWN);
-            return GLib.SOURCE_REMOVE;
-        });
+        entry.reading = true;
         Promise.resolve()
             .then(() => this.read(entry.conn, sender))
-            .then(finish, () => finish(UNKNOWN));
+            .then((id) => this._settle(sender, entry, id), () => this._settle(sender, entry, UNKNOWN));
+    }
+
+    // Answers `entry` once: from its read, its deadline, or its name leaving.
+    _settle(sender, entry, id) {
+        if (entry.done) return;
+        entry.done = true;
+        if (entry.timer) GLib.source_remove(entry.timer);
+        entry.timer = 0;
+        if (this.queue.get(sender) === entry) this.queue.delete(sender);
+        if (entry.reading) {
+            entry.reading = false;
+            this.reading -= 1;
+        }
+        const identity = typeof id === 'string' && id !== '' ? id : UNKNOWN;
+        if (this.entries.get(sender) === entry) entry.value = identity;
+        entry.resolve(identity);
+        this._next();
     }
 
     _next() {
@@ -404,12 +395,10 @@ export class IdentityCache {
     forget(sender, entry) {
         if (this.entries.get(sender) !== entry) return;
         this.entries.delete(sender);
-        if (this.queue.get(sender) === entry) {
-            // Gone from the bus (or evicted) before its read started: nothing
-            // to read, and its calls go ahead as UNKNOWN.
-            this.queue.delete(sender);
-            entry.resolve(UNKNOWN);
-        }
+        // Gone from the bus (or evicted) before its read started: nothing to
+        // read, and its calls go ahead as UNKNOWN. A read already running
+        // keeps its slot until it ends or its deadline passes.
+        if (this.queue.get(sender) === entry) this._settle(sender, entry, UNKNOWN);
         const unwatch = entry.unwatch;
         entry.unwatch = null;
         unwatch?.();

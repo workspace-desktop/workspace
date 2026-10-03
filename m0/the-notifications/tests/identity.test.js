@@ -85,7 +85,7 @@ const notFound = () => new GLib.Error(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND
 const denied = () => new GLib.Error(Gio.IOErrorEnum, Gio.IOErrorEnum.PERMISSION_DENIED, 'denied');
 // `creds` is {pid, label, pidfd}; `files` maps a path to its text or to an
 // error. `pidfd` is -1 (the bus sent none) unless given.
-function fakeSystem({ creds, files = {}, owned = true }) {
+function fakeSystem({ creds, files = {} }) {
     const calls = [];
     let released = 0;
     const credentials = () => {
@@ -97,11 +97,6 @@ function fakeSystem({ creds, files = {}, owned = true }) {
         }
         return Promise.resolve({ creds: dict, pidfd: creds.pidfd ?? -1, release: () => { released += 1; } });
     };
-    const call = (conn, method) => {
-        calls.push(method);
-        if (method === 'NameHasOwner') return Promise.resolve(new GLib.Variant('(b)', [owned]));
-        return Promise.reject(new Error(`unexpected ${method}`));
-    };
     const reads = [];
     const readFile = (path) => {
         reads.push(path);
@@ -110,8 +105,13 @@ function fakeSystem({ creds, files = {}, owned = true }) {
         if (f instanceof Error) return Promise.reject(f);
         return Promise.resolve(f);
     };
-    return { credentials, call, readFile, calls, reads, released: () => released };
+    return { credentials, readFile, calls, reads, released: () => released };
 }
+
+// The fdinfo of a pidfd for `pid`, -1 once that process has exited.
+const fdinfo = (pid) => `pos:\t0\nflags:\t02000002\nPid:\t${pid}\nNSpid:\t${pid}\n`;
+// A process 4242 that is alive, with pidfd 9 from the bus, and `files`.
+const live = (files = {}) => ({ '/proc/4242/stat': 'x', '/proc/self/fdinfo/9': fdinfo(4242), ...files });
 
 async function readTests() {
     // A snap whose process has exited: the bus label alone decides.
@@ -123,41 +123,47 @@ async function readTests() {
     sys = fakeSystem({ creds: { pid: 4242, label: 'snap..x (enforce)' } });
     check('a malformed snap label is unknown', await readIdentity(null, ':1.80', sys) === UNKNOWN);
 
-    sys = fakeSystem({ creds: { pid: 4242, label: 'unconfined' }, files: { '/proc/4242/stat': 'x' } });
+    sys = fakeSystem({ creds: { pid: 4242, label: 'unconfined', pidfd: 9 }, files: live() });
     check('no sandbox reads as host', await readIdentity(null, ':1.81', sys) === HOST);
     check('a reported label is not read again from /proc', !sys.reads.some((p) => p.includes('/attr/')));
     sys = fakeSystem({
-        creds: { pid: 4242, label: 'unconfined' },
-        files: { '/proc/4242/stat': 'x', '/proc/4242/root/.flatpak-info': '[Application]\nname=org.gnome.Fractal\n' },
+        creds: { pid: 4242, label: 'unconfined', pidfd: 9 },
+        files: live({ '/proc/4242/root/.flatpak-info': '[Application]\nname=org.gnome.Fractal\n' }),
     });
     check('a flatpak is read from its .flatpak-info', await readIdentity(null, ':1.82', sys) === 'flatpak:org.gnome.Fractal');
-    sys = fakeSystem({ creds: { pid: 4242, label: 'unconfined' } });
+    sys = fakeSystem({ creds: { pid: 4242, label: 'unconfined', pidfd: 9 } });
     check('a pid that is gone, with no snap label, is unknown', await readIdentity(null, ':1.83', sys) === UNKNOWN);
     sys = fakeSystem({
-        creds: { pid: 4242, label: 'unconfined' },
-        files: { '/proc/4242/stat': 'x', '/proc/4242/root/.flatpak-info': denied() },
+        creds: { pid: 4242, label: 'unconfined', pidfd: 9 },
+        files: live({ '/proc/4242/root/.flatpak-info': denied() }),
     });
     check('a .flatpak-info that cannot be read is unknown, not host', await readIdentity(null, ':1.84', sys) === UNKNOWN);
     sys = fakeSystem({
-        creds: { pid: 4242 },
-        files: { '/proc/4242/stat': 'x', '/proc/4242/attr/apparmor/current': 'snap.vlc.vlc (enforce)\n' },
+        creds: { pid: 4242, pidfd: 9 },
+        files: live({ '/proc/4242/attr/apparmor/current': 'snap.vlc.vlc (enforce)\n' }),
     });
     check('with no label from the bus, /proc gives it', await readIdentity(null, ':1.85', sys) === 'snap:vlc');
-    sys = fakeSystem({ creds: { pid: 4242, label: 'unconfined' }, files: { '/proc/4242/stat': 'x' }, owned: false });
-    check('a name that left the bus during the read is unknown', await readIdentity(null, ':1.86', sys) === UNKNOWN);
+
+    // A bus that sends no pidfd: the pid may belong to another process by
+    // now, so nothing under /proc counts. Only a snap label decides.
+    sys = fakeSystem({ creds: { pid: 4242, label: 'unconfined' }, files: live() });
+    check('no pidfd from the bus is unknown, not host', await readIdentity(null, ':1.86', sys) === UNKNOWN);
+    check('and reads nothing from /proc', sys.reads.length === 0);
+    sys = fakeSystem({
+        creds: { pid: 4242, label: 'unconfined' },
+        files: live({ '/proc/4242/root/.flatpak-info': '[Application]\nname=org.gnome.Fractal\n' }),
+    });
+    check('no pidfd from the bus is unknown for a flatpak too', await readIdentity(null, ':1.86', sys) === UNKNOWN);
+    sys = fakeSystem({ creds: { pid: 4242, label: 'snap.chat.chat (enforce)' } });
+    check('no pidfd from the bus still names a snap from its label', await readIdentity(null, ':1.86', sys) === 'snap:chat');
     check('no pid and no snap label is unknown',
         await readIdentity(null, ':1.87', fakeSystem({ creds: { label: 'unconfined' } })) === UNKNOWN);
 
     // With a pidfd from the bus, the process must still be alive after the
     // reads. Its pid cannot have gone to another process then.
-    const fdinfo = (pid) => `pos:\t0\nflags:\t02000002\nPid:\t${pid}\nNSpid:\t${pid}\n`;
-    sys = fakeSystem({
-        creds: { pid: 4242, label: 'unconfined', pidfd: 9 },
-        files: { '/proc/4242/stat': 'x', '/proc/self/fdinfo/9': fdinfo(4242) },
-        owned: false,
-    });
+    sys = fakeSystem({ creds: { pid: 4242, label: 'unconfined', pidfd: 9 }, files: live() });
     check('a live pidfd confirms the reads', await readIdentity(null, ':1.88', sys) === HOST);
-    check('the pidfd replaces the NameHasOwner check', !sys.calls.includes('NameHasOwner'));
+    check('the pidfd is checked after the reads', sys.reads.at(-1) === '/proc/self/fdinfo/9');
     check('the credentials are released', sys.released() === 1);
     sys = fakeSystem({
         creds: { pid: 4242, label: 'unconfined', pidfd: 9 },
@@ -310,15 +316,31 @@ async function cacheTests() {
     reads = {};
     c = fakeCache({ maxReading: 1, timeoutMs: 50 });
     const stuck = c.get(null, ':1.90');
-    const behind = c.get(null, ':1.91');
     check('a stalled read times out as unknown', (await stuck) === UNKNOWN);
+    const after = c.get(null, ':1.91');
     await tick();
-    check('the name behind it is read', !!reads[':1.91']);
+    check('the next name is read', !!reads[':1.91']);
     reads[':1.91'](HOST);
-    check('and resolves', (await behind) === HOST);
+    check('and resolves', (await after) === HOST);
     reads[':1.90']('flatpak:org.example.Late');
     await sleep(10);
     check('a late answer does not replace the timed-out one', c.peek(':1.90') === UNKNOWN);
+
+    // The timeout counts from the first call, queue time included: a name
+    // queued behind a stalled read is answered by its own deadline, not one
+    // timeout after its read starts.
+    reads = {};
+    c = fakeCache({ maxReading: 1, timeoutMs: 50 });
+    c.get(null, ':1.92');
+    const t0 = GLib.get_monotonic_time();
+    let queued = null;
+    let waitedMs = 0;
+    c.withIdentity(null, ':1.93', (id) => { queued = id; waitedMs = (GLib.get_monotonic_time() - t0) / 1000; });
+    await sleep(120);
+    check('a name queued behind a stalled read is unknown', queued === UNKNOWN);
+    check('by the deadline of its first call', waitedMs < 90);
+    check('and no read slot stays taken', c.reading === 0 && c.queue.size === 0);
+    check('the default deadline is below the 2 s client timeout', new IdentityCache().timeoutMs < 2000);
 }
 
 const loop = new GLib.MainLoop(null, false);
