@@ -26,10 +26,17 @@ start_plain() { sleep 60 & OURS="$OURS $!"; LAST=$!; }
 gone_within() { # pid seconds: true once the pid has exited
     local i
     for i in $(seq 1 $(( $2 * 10 ))); do
-        kill -0 "$1" 2>/dev/null || return 0
+        dead "$1" && return 0
         sleep 0.1
     done
     return 1
+}
+dead() { # pid: true when it has exited, a zombie included (a PID 1 that does
+    # not reap leaves killed children in state Z, and kill -0 still succeeds)
+    local stat
+    read -r stat 2>/dev/null <"/proc/$1/stat" || return 0
+    stat=${stat##*) }
+    [ "${stat%% *}" = Z ]
 }
 py_start() { # field 22 the slow, independent way
     python3 -c "import sys; s=open('/proc/%s/stat' % sys.argv[1]).read(); print(s[s.rindex(')')+2:].split()[19])" "$1"
@@ -85,6 +92,24 @@ want=$(printf '%s\n' "$A $sA" "$D $sD" | sort | tr '\n' ';')
 [ "$got" = "$want" ] || fail "after prune got '$got', want '$want'"
 [ "$(stat -c %a "$FILE")" = 600 ] || fail "pruned record file mode changed"
 
+# A rebuild that cannot write keeps the .prune copy: it is then the only record
+# of A and D. Root ignores file modes, so this needs a non-root user.
+if [ "$(id -u)" -ne 0 ]; then
+    PDIR="$TMP/prune-ro"
+    mkdir "$PDIR"
+    PFILE="$PDIR/dev-apps.p"
+    cp "$FILE" "$PFILE"
+    dev_app_pids_prune_begin "$PFILE"
+    chmod 500 "$PDIR"
+    dev_app_pids_prune_finish "$PFILE" && fail "a failed rebuild reported success"
+    [ -e "$PFILE.prune" ] || fail "a failed rebuild deleted the .prune copy"
+    chmod 700 "$PDIR"
+    dev_app_pids_prune_finish "$PFILE" || fail "the retried rebuild failed"
+    [ -e "$PFILE.prune" ] && fail "the retried rebuild left its copy behind"
+    [ "$(sort "$PFILE" | tr '\n' ';')" = "$want" ] || fail "the retried rebuild lost entries"
+    rm -rf "$PDIR"
+fi
+
 snap_has() { case "$DEV_APP_PIDS_SNAPSHOT" in *"$1 "*) return 0 ;; esac; return 1; }
 
 # Stop: A and D get SIGTERM (as group leaders), B is left alone.
@@ -92,10 +117,10 @@ echo "$B $((sB + 1))" >>"$FILE"
 dev_app_pids_term "$FILE"
 gone_within "$A" 3 || fail "recorded app A still running after SIGTERM"
 gone_within "$D" 3 || fail "recorded app D still running after SIGTERM"
-kill -0 "$B" 2>/dev/null || fail "a pid with a mismatched start time was signalled"
+! dead "$B" || fail "a pid with a mismatched start time was signalled"
 snap_has "$B" && fail "a pid with a mismatched start time is in the snapshot"
 dev_app_pids_kill
-kill -0 "$B" 2>/dev/null || fail "SIGKILL reached a pid with a mismatched start time"
+! dead "$B" || fail "SIGKILL reached a pid with a mismatched start time"
 dev_app_pids_clear "$FILE"
 [ -e "$FILE" ] || [ -e "$FILE.prune" ] && fail "clear left a file behind"
 
@@ -131,10 +156,10 @@ AS_ROOT=; [ "$(id -u)" -eq 0 ] && AS_ROOT=1 && echo "SKIP: permission cases need
 dev_app_pids_term "$RFILE"
 gone_within "$F" 3 || fail "F's leader got no SIGTERM with an unwritable runtime dir"
 sleep 0.5
-kill -0 "$E" 2>/dev/null || fail "E should still be running after SIGTERM (it ignores it)"
-kill -0 "$EC" 2>/dev/null || fail "E's child should still be running after SIGTERM"
-kill -0 "$FC" 2>/dev/null || fail "F's child should still be running after SIGTERM"
-[ -n "$AS_ROOT" ] || kill -0 "$G" 2>/dev/null || fail "G, recorded only in the unreadable copy, was signalled"
+! dead "$E" || fail "E should still be running after SIGTERM (it ignores it)"
+! dead "$EC" || fail "E's child should still be running after SIGTERM"
+! dead "$FC" || fail "F's child should still be running after SIGTERM"
+[ -n "$AS_ROOT" ] || ! dead "$G" || fail "G, recorded only in the unreadable copy, was signalled"
 for _ in $(seq 1 30); do [ -s "$TMP/h-child" ] && break; sleep 0.1; done
 HC=$(cat "$TMP/h-child" 2>/dev/null); OURS="$OURS $HC"
 [ -n "$HC" ] || fail "test setup: H did not fork its child"

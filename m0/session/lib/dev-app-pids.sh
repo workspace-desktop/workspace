@@ -56,16 +56,19 @@ dev_app_pids_prune_begin() {
     [ -e "$file.prune" ] && return 0
     mv -f "$file" "$file.prune" 2>/dev/null
 }
+# The .prune copy goes only once every live entry is back in the record: when
+# the append fails (a full disk), it stays, and dev_app_pids_term still reads it.
 dev_app_pids_prune_finish() {
     local file="$1" pid start
     [ -e "$file.prune" ] || return 0
     (
         umask 077
         while read -r pid start _; do
-            dev_app_alive "$pid" "$start" && printf '%s %s\n' "$pid" "$start"
+            if dev_app_alive "$pid" "$start"; then
+                printf '%s %s\n' "$pid" "$start" || exit 1
+            fi
         done <"$file.prune" >>"$file"
-    )
-    rm -f "$file.prune"
+    ) 2>/dev/null && rm -f "$file.prune"
 }
 
 # Stopping is two calls around the supervisor's grace period, then cleanup:
