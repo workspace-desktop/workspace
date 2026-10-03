@@ -233,9 +233,9 @@ pub struct SurfaceData {
     /// NEWER flip already in flight — that would `frame_submitted()` a frame
     /// early for the wrong generation.
     pub synthetic_flips: u32,
-    /// The primary plane's damage commit at the last non-empty frame. A frame that
-    /// leaves it unchanged only moved planes, see [`frame_changes_content`].
-    pub last_primary_commit: Option<smithay::backend::renderer::utils::CommitCounter>,
+    /// What the planes other than the cursor showed at the last non-empty frame,
+    /// see [`PlaneCommits`].
+    pub last_planes: Option<PlaneCommits>,
     global: GlobalId,
 }
 
@@ -1421,7 +1421,7 @@ fn create_connector_surface(
             vblank_streak: 0,
             vblankless: false,
             synthetic_flips: 0,
-            last_primary_commit: None,
+            last_planes: None,
             global,
         },
     ))
@@ -1531,17 +1531,43 @@ pub(crate) fn capture_with<T>(
     Some(out)
 }
 
+/// The content of each non-cursor plane in one DRM frame: the primary plane's
+/// damage commit when it was rendered into (no element id, no geometry), else the
+/// scanned-out element's id, commit and place, then each overlay plane's element.
+/// Commits only move forward, so two frames with equal lists show the same content
+/// outside the cursor plane.
+pub type PlaneCommits = Vec<(
+    Option<smithay::backend::renderer::element::Id>,
+    smithay::backend::renderer::utils::CommitCounter,
+    smithay::utils::Rectangle<i32, smithay::utils::Physical>,
+)>;
+
+fn plane_commits<B, F, E>(
+    frame: &smithay::backend::drm::compositor::RenderFrameResult<'_, B, F, E>,
+) -> PlaneCommits
+where
+    B: smithay::backend::allocator::Buffer,
+    F: smithay::backend::drm::Framebuffer,
+    E: smithay::backend::renderer::element::Element,
+{
+    use smithay::backend::drm::compositor::PrimaryPlaneElement;
+    // A moved element keeps its commit; its geometry tells the frames apart. Scale 1
+    // is enough for that, the planes hold physical positions already.
+    let one = smithay::utils::Scale::from(1.0);
+    let element = |e: &E| (Some(e.id().clone()), e.current_commit(), e.geometry(one));
+    let primary = match &frame.primary_element {
+        PrimaryPlaneElement::Swapchain(e) => (None, e.damage.current_commit(), Default::default()),
+        PrimaryPlaneElement::Element(e) => element(e),
+    };
+    std::iter::once(primary)
+        .chain(frame.overlay_elements.iter().map(|e| element(e)))
+        .collect()
+}
+
 /// Did a non-empty DRM frame change what an offscreen capture without the cursor
-/// shows? The primary plane's damage commit moves on every render into it, so an
-/// unchanged commit with no overlay planes means only the cursor plane changed.
-/// Direct scan-out on the primary plane (`primary` is `None`) and overlay planes
-/// count as changed: their content updates bypass that commit.
-fn frame_changes_content(
-    primary: Option<smithay::backend::renderer::utils::CommitCounter>,
-    last: Option<smithay::backend::renderer::utils::CommitCounter>,
-    has_overlays: bool,
-) -> bool {
-    has_overlays || primary.is_none() || primary != last
+/// shows? Not if no plane but the cursor plane changed since the last one.
+fn frame_changes_content(now: &PlaneCommits, last: Option<&PlaneCommits>) -> bool {
+    last != Some(now)
 }
 
 /// Render every surface that has pending damage and isn't mid-flip. Scheduled by
@@ -1902,27 +1928,28 @@ fn paint_surface(
         }
     }
     let frame_is_empty = frame.is_empty;
-    let primary_commit = match &frame.primary_element {
-        smithay::backend::drm::compositor::PrimaryPlaneElement::Swapchain(e) => {
-            Some(e.damage.current_commit())
-        }
-        smithay::backend::drm::compositor::PrimaryPlaneElement::Element(_) => None,
-    };
-    let has_overlays = !frame.overlay_elements.is_empty();
+    let planes = (!frame_is_empty).then(|| plane_commits(&frame));
     drop(frame); // release the &compositor borrow before re-borrowing state.udev below
-    if !frame_is_empty {
-        let last = state
+    if let Some(planes) = planes {
+        let changed = match state
             .udev
             .as_mut()
             .and_then(|u| u.backends.get_mut(&node))
             .and_then(|b| b.surfaces.get_mut(&crtc))
-            .and_then(|s| std::mem::replace(&mut s.last_primary_commit, primary_commit));
+        {
+            Some(s) => {
+                let changed = frame_changes_content(&planes, s.last_planes.as_ref());
+                s.last_planes = Some(planes);
+                changed
+            }
+            None => true,
+        };
         // Wakes copy_with_damage requests held for this output (a timer serves
         // them; the renderer is checked out right now). A frame that only moved the
         // hardware cursor wakes nothing here: captures without the cursor would
         // rebuild the scene to find no damage, and `screencopy_cursor_moved` already
         // wakes the ones that draw it.
-        if frame_changes_content(primary_commit, last, has_overlays) {
+        if changed {
             state.screencopy_output_damaged(output);
         }
     }
@@ -3292,18 +3319,31 @@ mod tests {
     #[test]
     fn a_cursor_only_frame_changes_no_capture_content() {
         use super::frame_changes_content;
-        use smithay::backend::renderer::utils::CommitCounter;
+        use smithay::backend::renderer::{element::Id, utils::CommitCounter};
+        use smithay::utils::{Physical, Rectangle};
         let a = CommitCounter::default();
         let mut b = a;
         b.increment();
+        let (window, bar) = (Id::new(), Id::new());
+        let at = |x: i32| Rectangle::<i32, Physical>::new((x, 0).into(), (10, 10).into());
+        let whole = Rectangle::default();
         // The primary plane skipped its render: only the cursor plane moved.
-        assert!(!frame_changes_content(Some(a), Some(a), false));
+        let rendered = vec![(None, a, whole)];
+        assert!(!frame_changes_content(&rendered, Some(&rendered)));
         // The primary plane rendered damage, or this is the first frame.
-        assert!(frame_changes_content(Some(b), Some(a), false));
-        assert!(frame_changes_content(Some(a), None, false));
-        // Direct scan-out and overlay planes update content outside that commit.
-        assert!(frame_changes_content(None, None, false));
-        assert!(frame_changes_content(Some(a), Some(a), true));
+        assert!(frame_changes_content(&vec![(None, b, whole)], Some(&rendered)));
+        assert!(frame_changes_content(&rendered, None));
+        // Direct scan-out and an overlay plane, both unchanged, then a new buffer,
+        // then the same buffer moved.
+        let scanout = vec![(Some(window.clone()), a, at(0)), (Some(bar.clone()), a, at(0))];
+        assert!(!frame_changes_content(&scanout, Some(&scanout)));
+        let new_bar = vec![(Some(window.clone()), a, at(0)), (Some(bar.clone()), b, at(0))];
+        assert!(frame_changes_content(&new_bar, Some(&scanout)));
+        let moved_bar = vec![(Some(window.clone()), a, at(0)), (Some(bar), a, at(5))];
+        assert!(frame_changes_content(&moved_bar, Some(&scanout)));
+        // The window left direct scan-out: the primary plane is rendered again.
+        let left = vec![(Some(window), a, at(0))];
+        assert!(frame_changes_content(&vec![(None, a, whole)], Some(&left)));
     }
 
     #[test]
