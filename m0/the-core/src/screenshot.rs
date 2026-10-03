@@ -21,7 +21,8 @@ use smithay::backend::renderer::element::{
     render_elements,
     utils::{Relocate, RelocateRenderElement},
 };
-use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
+use smithay::backend::renderer::gles::GlesTexture;
+use smithay::backend::renderer::{Bind, ContextId, ExportMem, Offscreen, Renderer};
 // (space elements now come from crate::scene)
 use smithay::output::Output;
 use smithay::utils::{Buffer as BufferCoord, Logical, Physical, Rectangle, Size, Transform};
@@ -155,11 +156,65 @@ pub fn region_to_upright_rect(
     ))
 }
 
-/// Render the scene offscreen and return the RAW read-back pixels (`Abgr8888`, one extra
-/// full render) plus their size. Rows are BOTTOM-UP (GL read-back + the `Flipped180`
-/// tracker) — consumers flip as needed (`write_png` and the screencopy blit both do). This
-/// is the shared capture the PNG screenshot ([`capture_to_png`]) and `zwlr_screencopy`
-/// (see [`crate::screencopy`]) both build on. Returns `None` (logged) on any failure.
+/// Map tracker damage onto the frame a capture hands out. `damage` is what
+/// `OutputDamageTracker::render_output` reports: physical pixels in the output's
+/// logical orientation, top-down. The frame is the render buffer of `size`, turned by
+/// `rotation` (the one [`capture_offscreen`] rendered with), rows top-down, then
+/// cropped to `crop` (also top-down). The rotation step is the one
+/// [`region_to_buffer_rect`] takes, so a damaged region and a requested region of the
+/// same rectangle land on the same pixels. Rectangles outside the crop are dropped.
+pub fn damage_to_frame(
+    damage: &[Rectangle<i32, Physical>],
+    rotation: Transform,
+    size: Size<i32, BufferCoord>,
+    crop: Rectangle<i32, BufferCoord>,
+) -> Vec<Rectangle<i32, BufferCoord>> {
+    let extent: Size<i32, Physical> = rotation.transform_size(Size::from((size.w, size.h)));
+    let inv = rotation.invert();
+    damage
+        .iter()
+        .filter_map(|d| {
+            let r = inv.transform_rect_in(*d, &extent);
+            let r: Rectangle<i32, BufferCoord> =
+                Rectangle::new((r.loc.x, r.loc.y).into(), (r.size.w, r.size.h).into());
+            let hit = r.intersection(crop)?;
+            (hit.size.w > 0 && hit.size.h > 0)
+                .then(|| Rectangle::new(hit.loc - crop.loc, hit.size))
+        })
+        .collect()
+}
+
+/// The receiving end of [`capture_offscreen`]. The capture first reports what changed,
+/// so the caller can skip the read-back when nothing it serves changed, then hands
+/// over the pixels straight from the GPU mapping, without copying them into an owned
+/// buffer first.
+pub trait CaptureSink {
+    /// Called once after the render. `damage` lists what changed since the target's
+    /// previous render, in frame coordinates (see [`damage_to_frame`]); a new target
+    /// reports the whole frame, and an unchanged scene reports nothing. `frame` is
+    /// the size the pixels will have. Return false to skip the read-back.
+    fn damage(&mut self, damage: &[Rectangle<i32, BufferCoord>], frame: Size<i32, BufferCoord>)
+        -> bool;
+    /// The read-back (`Abgr8888`). Rows are BOTTOM-UP: GL reads framebuffers from
+    /// the bottom (see [`capture_transform`]), so consumers flip while copying.
+    fn pixels(&mut self, pixels: &[u8], size: Size<i32, BufferCoord>);
+}
+
+/// An offscreen texture and the damage tracker that last rendered into it, kept
+/// between captures of one shape (screencopy keeps one per output, region and
+/// cursor setting). Reusing both means a repeat capture allocates nothing, redraws
+/// only what changed (buffer age 1) and reports exactly that as damage.
+pub struct CaptureTarget {
+    texture: GlesTexture,
+    tracker: OutputDamageTracker,
+    /// Textures only work in the GL context that made them. On the DRM backend the
+    /// output may move to another GPU between captures.
+    context: ContextId<GlesTexture>,
+    size: Size<i32, BufferCoord>,
+    scale: f64,
+    transform: Transform,
+}
+
 /// What a capture composes beyond the scene itself.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CaptureScene {
@@ -190,16 +245,27 @@ render_elements! {
     Overview=crate::overview::OverviewElement<GlesRenderer>,
 }
 
+/// Render the scene offscreen and hand the result to `sink` (one extra render of the
+/// output). This is the shared capture the PNG screenshot ([`capture_to_png`]) and
+/// `zwlr_screencopy` (see [`crate::screencopy`]) both build on.
+///
+/// `cache` is the caller's [`CaptureTarget`] slot for repeat captures: a matching
+/// target is reused and only its damage is redrawn, anything else (first use, a
+/// resize, another GPU) gets a new one stored there. `None` renders into a temporary
+/// texture that is dropped afterwards. Returns false (logged) on any failure; true
+/// once the sink got its damage report, and its pixels unless it declined them.
 pub fn capture_offscreen(
     state: &mut TheCore,
     renderer: &mut GlesRenderer,
     output: &Output,
     region: Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
     scene: CaptureScene,
-) -> Option<(Vec<u8>, Size<i32, BufferCoord>)> {
+    cache: Option<&mut Option<CaptureTarget>>,
+    sink: &mut dyn CaptureSink,
+) -> bool {
     let Some(mode) = output.current_mode() else {
         tracing::warn!("screenshot: output has no mode");
-        return None;
+        return false;
     };
     // The buffer's shape is decided HERE, before it is allocated (review): the panel
     // for screencopy; for an upright capture the output's logical extent (a 90°
@@ -215,28 +281,9 @@ pub fn capture_offscreen(
     };
     if size.w <= 0 || size.h <= 0 {
         tracing::warn!(?size, "screenshot: degenerate output size");
-        return None;
+        return false;
     }
 
-    let mut texture: smithay::backend::renderer::gles::GlesTexture =
-        match Offscreen::create_buffer(renderer, Fourcc::Abgr8888, size) {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::warn!(error = ?e, "screenshot: offscreen buffer failed");
-                return None;
-            }
-        };
-    let mut fb = match renderer.bind(&mut texture) {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::warn!(error = ?e, "screenshot: offscreen bind failed");
-            return None;
-        }
-    };
-
-    // Fresh tracker + age 0 = a full, damage-independent render of the same element
-    // sources the live path uses (the shell overlays — drop pill, tab chrome — are
-    // frame-transient and skipped).
     // Tracker at the OUTPUT's scale: element geometry resolves in physical
     // pixels, matching the mode-sized buffer (a 150% output otherwise renders
     // logical-sized elements into a physical-sized buffer — misaligned).
@@ -244,11 +291,53 @@ pub fn capture_offscreen(
     // `capture_transform`): a 90°/270° output otherwise renders unrotated into a
     // panel-shaped buffer and the capture comes out clipped and misplaced.
     let oscale = output.current_scale().fractional_scale();
-    let mut tracker = OutputDamageTracker::new(
-        (size.w, size.h),
-        oscale,
-        capture_transform(rotation),
-    );
+    let transform = capture_transform(rotation);
+    let context = renderer.context_id();
+    let mut scratch: Option<CaptureTarget> = None;
+    let slot: &mut Option<CaptureTarget> = match cache {
+        Some(slot) => slot,
+        None => &mut scratch,
+    };
+    // A kept target is only valid if nothing about the render changed: its texture
+    // holds the previous frame, which is what age 1 tells the tracker. A new target
+    // starts at age 0, a full render of the same element sources the live path uses.
+    let reusable = slot.as_ref().is_some_and(|t| {
+        t.context == context && t.size == size && t.scale == oscale && t.transform == transform
+    });
+    let age = if reusable {
+        1
+    } else {
+        // Free the old texture before allocating its replacement.
+        *slot = None;
+        let texture: GlesTexture =
+            match Offscreen::create_buffer(renderer, Fourcc::Abgr8888, size) {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!(error = ?e, "screenshot: offscreen buffer failed");
+                    return false;
+                }
+            };
+        *slot = Some(CaptureTarget {
+            texture,
+            tracker: OutputDamageTracker::new((size.w, size.h), oscale, transform),
+            context,
+            size,
+            scale: oscale,
+            transform,
+        });
+        0
+    };
+    let Some(target) = slot.as_mut() else {
+        return false;
+    };
+    let tracker = &mut target.tracker;
+    let mut fb = match renderer.bind(&mut target.texture) {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!(error = ?e, "screenshot: offscreen bind failed");
+            return false;
+        }
+    };
     // The same elements, in the same order, as the live render of this output
     // (udev's paint_surface / the winit loop) — so a recording shows what the
     // screen shows: cursor first when asked for, then the overview or the slide,
@@ -337,22 +426,29 @@ pub fn capture_offscreen(
                 .map(Into::into),
         );
     }
+    // Owned right away: the tracker lends its damage list only until its next use.
     let rendered = tracker
-        .render_output(renderer, &mut fb, 0, &elements, [0.1, 0.1, 0.1, 1.0])
-        .map(|_| ())
+        .render_output(renderer, &mut fb, age, &elements, [0.1, 0.1, 0.1, 1.0])
+        .map(|r| r.damage.cloned().unwrap_or_default())
         .map_err(|e| format!("{e:?}"));
-    if let Err(e) = rendered {
-        tracing::warn!(error = %e, "screenshot: offscreen render failed");
-        return None;
-    }
+    drop(elements);
+    let damage = match rendered {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(error = %e, "screenshot: offscreen render failed");
+            // The texture may hold a half-drawn frame now; the next capture
+            // starts over.
+            drop(fb);
+            *slot = None;
+            return false;
+        }
+    };
 
     // Crop AFTER rendering the full scene. The region arrives LOGICAL and
     // output-local; `region_to_buffer_rect` scales it, maps it through the
     // output's rotation and clamps it — the same mapping screencopy advertised
-    // its frame size from, so the two cannot disagree. Framebuffer rows are
-    // stored bottom-up (see `capture_transform`), so the copy rect's Y is
-    // mirrored for an on-screen-top region to come out top.
-    let copy_rect = match region {
+    // its frame size from, so the two cannot disagree. `crop` is top-down.
+    let crop = match region {
         Some(r) => {
             let mapped = if scene.upright {
                 region_to_upright_rect(output, visible, r)
@@ -361,20 +457,26 @@ pub fn capture_offscreen(
             };
             let Some(clamped) = mapped else {
                 tracing::warn!(?r, "screenshot: region outside the output");
-                return None;
+                return false;
             };
-            Rectangle::new(
-                (clamped.loc.x, size.h - clamped.loc.y - clamped.size.h).into(),
-                clamped.size,
-            )
+            clamped
         }
         None => Rectangle::new((0, 0).into(), size),
     };
+    if !sink.damage(&damage_to_frame(&damage, rotation, size, crop), crop.size) {
+        return true; // nothing the caller serves changed: no read-back
+    }
+    // Framebuffer rows are stored bottom-up (see `capture_transform`), so the copy
+    // rect's Y is mirrored for an on-screen-top region to come out top.
+    let copy_rect = Rectangle::new(
+        (crop.loc.x, size.h - crop.loc.y - crop.size.h).into(),
+        crop.size,
+    );
     let mapping = match renderer.copy_framebuffer(&fb, copy_rect, Fourcc::Abgr8888) {
         Ok(m) => m,
         Err(e) => {
             tracing::warn!(error = ?e, "screenshot: copy_framebuffer failed");
-            return None;
+            return false;
         }
     };
     drop(fb);
@@ -382,14 +484,15 @@ pub fn capture_offscreen(
         Ok(b) => b,
         Err(e) => {
             tracing::warn!(error = ?e, "screenshot: map_texture failed");
-            return None;
+            return false;
         }
     };
-    Some((bytes.to_vec(), copy_rect.size))
+    sink.pixels(bytes, copy_rect.size);
+    true
 }
 
 /// Render the scene and write it as a PNG (the `Core1.Screenshot` path). Thin wrapper over
-/// [`capture_offscreen`] + [`write_png`].
+/// [`capture_offscreen`] + [`write_png`], with a throwaway target: screenshots are rare.
 pub fn capture_to_png(
     state: &mut TheCore,
     renderer: &mut GlesRenderer,
@@ -400,9 +503,16 @@ pub fn capture_to_png(
     // A screenshot is a picture for a person: upright, never the panel-shaped
     // scanout of a rotated monitor.
     let scene = CaptureScene { cursor: false, upright: true };
-    if let Some((bytes, size)) = capture_offscreen(state, renderer, output, region, scene) {
-        write_png(&bytes, size, path);
+    struct PngSink<'p>(&'p Path);
+    impl CaptureSink for PngSink<'_> {
+        fn damage(&mut self, _: &[Rectangle<i32, BufferCoord>], _: Size<i32, BufferCoord>) -> bool {
+            true
+        }
+        fn pixels(&mut self, pixels: &[u8], size: Size<i32, BufferCoord>) {
+            write_png(pixels, size, self.0);
+        }
     }
+    capture_offscreen(state, renderer, output, region, scene, None, &mut PngSink(path));
 }
 
 /// Encode RGBA read-back bytes as a top-down opaque PNG. GL read-back is bottom-up,
@@ -608,6 +718,37 @@ mod tests {
         let r = region_to_buffer_rect(&o, Transform::Normal, Rectangle::new((0, 0).into(), (100, 50).into()));
         assert_eq!(r.map(tuple), Some((0, 0, 100, 50)));
     }
+    #[test]
+    fn damage_lands_where_the_same_region_would() {
+        // A damaged rectangle and a requested region of the same rectangle must map
+        // onto the same frame pixels, at every rotation and at scale 2.
+        let o = output(1920, 1080, 2.0);
+        let panel: Size<i32, BufferCoord> = (1920, 1080).into();
+        let full = Rectangle::from_size(panel);
+        let logical = Rectangle::<i32, Logical>::new((30, 40).into(), (100, 60).into());
+        let physical = Rectangle::<i32, Physical>::new((60, 80).into(), (200, 120).into());
+        for t in ALL {
+            let want = region_to_buffer_rect(&o, t, logical).map(tuple);
+            let got = damage_to_frame(&[physical], t, panel, full);
+            assert_eq!(got.into_iter().map(tuple).collect::<Vec<_>>(), want.into_iter().collect::<Vec<_>>(), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn damage_is_cropped_to_the_region_and_made_region_local() {
+        let panel: Size<i32, BufferCoord> = (1920, 1080).into();
+        let crop = Rectangle::<i32, BufferCoord>::new((100, 100).into(), (200, 200).into());
+        let d = |x, y, w, h| Rectangle::<i32, Physical>::new((x, y).into(), (w, h).into());
+        let got = damage_to_frame(
+            &[d(150, 150, 10, 10), d(250, 280, 100, 100), d(0, 0, 50, 50), d(300, 100, 10, 10)],
+            Transform::Normal,
+            panel,
+            crop,
+        );
+        // Inside, clipped at the crop edge, outside, and touching only the edge.
+        assert_eq!(got.into_iter().map(tuple).collect::<Vec<_>>(), vec![(50, 50, 10, 10), (150, 180, 50, 20)]);
+    }
+
     #[test]
     fn upright_region_uses_the_logical_extent() {
         // A 1920x1080 panel turned 90° is 1080 wide and 1920 tall to the user; an

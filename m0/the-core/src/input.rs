@@ -679,7 +679,8 @@ impl TheCore {
                     return;
                 };
 
-                let pos = self.clamp_to_outputs(pointer.current_location() + event.delta());
+                let from = pointer.current_location();
+                let pos = self.clamp_to_outputs(from + event.delta());
                 self.check_hot_corner(pos);
                 self.note_attention_at(pos);
                 // The overview drag must follow RELATIVE motion too (libinput mice
@@ -705,6 +706,7 @@ impl TheCore {
                 );
                 pointer.frame(self);
                 self.update_resize_hint(pos);
+                self.screencopy_cursor_moved(from, pointer.current_location());
                 // The udev backend draws the cursor itself — every motion is damage.
                 if self.udev.is_some() {
                     self.queue_redraw();
@@ -748,6 +750,7 @@ impl TheCore {
 
                 let serial = SERIAL_COUNTER.next_serial();
                 let pointer = self.seat.get_pointer().unwrap();
+                let from = pointer.current_location();
                 let under = self.pointer_surface_under(pos);
 
                 pointer.motion(
@@ -761,6 +764,7 @@ impl TheCore {
                 );
                 pointer.frame(self);
                 self.update_resize_hint(pos);
+                self.screencopy_cursor_moved(from, pointer.current_location());
                 // The udev backend draws the cursor itself — every motion is damage.
                 // (The drag-redraw above covers the overview case; this is the normal one.)
                 if self.udev.is_some() {

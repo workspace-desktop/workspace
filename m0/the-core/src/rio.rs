@@ -536,6 +536,7 @@ impl TheCore {
             Some(i) => CursorImageStatus::Named(i),
             None => CursorImageStatus::default_named(),
         };
+        self.screencopy_cursor_image_changed();
     }
 
     /// The grab ended (done or cancelled): clear everything the menu showed.
@@ -544,6 +545,7 @@ impl TheCore {
         self.rio.held.clear();
         self.rio.labels.clear();
         self.cursor_status = CursorImageStatus::default_named();
+        self.screencopy_cursor_image_changed();
         self.queue_redraw();
     }
 

@@ -174,10 +174,11 @@ pub struct TheCore {
         Rc<dyn Fn(&mut TheCore, Option<Rectangle<i32, Logical>>, &std::path::Path, Option<&str>)>,
     >,
     /// The raw-pixel capture for `zwlr_screencopy` (see [`crate::screencopy`]): renders the
-    /// scene and returns the `Abgr8888` read-back (top-down rows, matching the screencopy
-    /// blit) + its size, or `None`. Same backend-renderer bridge as [`screenshot_hook`];
-    /// `None` until a backend installs it. The region is in GLOBAL space coordinates
-    /// (multi-output backends resolve + translate it; single-output global == local).
+    /// scene into the given reusable target and hands the damage and the `Abgr8888`
+    /// read-back to the sink (see [`crate::screenshot::capture_offscreen`]). False on
+    /// failure. Same backend-renderer bridge as [`screenshot_hook`]; `None` until a
+    /// backend installs it. The region is in GLOBAL space coordinates (multi-output
+    /// backends resolve + translate it; single-output global == local).
     #[allow(clippy::type_complexity)]
     pub capture_hook: Option<
         Rc<
@@ -185,7 +186,9 @@ pub struct TheCore {
                 &mut TheCore,
                 Option<Rectangle<i32, Logical>>,
                 bool, // overlay the cursor (screencopy's `overlay_cursor`)
-            ) -> Option<(Vec<u8>, smithay::utils::Size<i32, smithay::utils::Buffer>)>,
+                &mut Option<crate::screenshot::CaptureTarget>,
+                &mut dyn crate::screenshot::CaptureSink,
+            ) -> bool,
         >,
     >,
     /// Armed on a bare Super press; any other key (or a pointer button) turns the tap
@@ -296,14 +299,18 @@ pub struct TheCore {
     pub shutdown_retry_armed: bool,
     /// Screencopy requests parked for the next drain tick (see
     /// `TheCore::screencopy_enqueue` for why they are not served inline).
-    pub screencopy_pending: Vec<(
-        smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
-        smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
-        crate::screencopy::FrameState,
-        bool, // copy_with_damage: a damage event is owed before ready
-    )>,
+    pub screencopy_pending: Vec<crate::screencopy::PendingCopy>,
+    /// `copy_with_damage` requests waiting for their output to change (see
+    /// `TheCore::screencopy_output_damaged`).
+    pub screencopy_held: Vec<crate::screencopy::PendingCopy>,
+    /// Kept render targets and per-client damage, one per capture shape.
+    pub screencopy_shapes: Vec<crate::screencopy::Shape>,
     /// One screencopy drain timer at a time.
     pub screencopy_drain_armed: bool,
+    /// One idle-target eviction timer at a time.
+    pub screencopy_evict_armed: bool,
+    /// A cursor-image wake for held captures is queued on the idle list.
+    pub screencopy_cursor_wake_queued: bool,
     /// The keyboard-interactive layer surface we currently treat as the keyboard-focus
     /// owner (e.g. the launcher), if any. Tracked so focus is only (re)assigned when
     /// the *owning layer* changes, never re-grabbed out from under a focus the user
@@ -852,7 +859,11 @@ impl TheCore {
             apps_teardown: None,
             shutdown_retry_armed: false,
             screencopy_pending: Vec::new(),
+            screencopy_held: Vec::new(),
+            screencopy_shapes: Vec::new(),
             screencopy_drain_armed: false,
+            screencopy_evict_armed: false,
+            screencopy_cursor_wake_queued: false,
             focused_layer: None,
             attention_output: None,
             focus_before_layer: None,
