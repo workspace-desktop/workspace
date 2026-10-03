@@ -42,6 +42,8 @@ node m0/the-bar/tests/ext-helpers.test.js
 dbus-run-session -- gjs -m m0/the-bar/tests/media.test.gjs
 dbus-run-session -- sh -c 'DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS gjs -m m0/the-bar/tests/bluetooth.test.gjs'
 dbus-run-session -- gjs -m m0/the-settings/tests/page-patches.test.js
+dbus-run-session -- gjs -m m0/the-notifications/tests/limits.test.js
+dbus-run-session -- gjs -m m0/the-notifications/tests/identity.test.js
 bash m0/the-notifications/tests/authz.test.sh
 bash m0/the-notifications/tests/daemon.test.sh
 bash m0/the-settings/tests/extensions-install.test.sh
