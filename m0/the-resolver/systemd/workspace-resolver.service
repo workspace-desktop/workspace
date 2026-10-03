@@ -45,6 +45,10 @@ RestartMaxDelaySec=10
 # for many huge answers on purpose can still get here, and a restart with an
 # empty cache beats a machine with no memory.
 MemoryMax=512M
+# No swap. With swap allowed the kernel pages the resolver out at MemoryMax
+# instead of killing it, so the restart above never comes and the desktop
+# thrashes instead.
+MemorySwapMax=0
 # Every lookup in flight can hold one upstream socket per raced server, on top
 # of the client TCP connections. The default soft limit of 1024 is too close to
 # those caps; this leaves room.
