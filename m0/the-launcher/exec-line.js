@@ -104,47 +104,63 @@ function splitExec(exec) {
 }
 
 // Expand the field codes of one word into zero or more arguments, pushed onto
-// `out`. Returns whether the word expanded a file or URL code (%f %F %u %U).
+// `out`. Returns NONE, ONE when the word expanded %f or %u, or ALL when it was
+// a lone %F or %U.
 //
 // A word that is exactly `%F` or `%U` becomes one argument per item, and
 // exactly `%i` becomes `--icon <Icon>`. A code that stands alone and expands to
 // nothing drops the argument. Inside a longer word `%f`/`%F` take the first
 // file, `%u`/`%U` the first URL, `%c` the name, `%k` the location, `%i`
 // nothing. A quoted word that is one code and nothing else, such as `"%f"`,
-// expands as the bare code would. Inside a longer quoted word only `%%`
-// expands: the spec leaves the rest undefined there, and `sh -c "open %f"` is
-// where a hostile file name would run. Such a code does not count as a file
-// code, so the caller appends the files as arguments of their own.
+// expands as the bare code would, unless the argument before it is an option
+// cluster with `c` in it (`-c`, `-lc`). There `sh -c "%f"` would hand a file
+// name such as `$(rm -rf ~)` to the shell as its script, so the word is quoted
+// text like any other. In quoted text only `%%` expands: the spec leaves the
+// rest undefined there, and `sh -c "open %f"` is where a hostile file name
+// would run. Such a code does not count as a file code, so the caller appends
+// the files as arguments of their own, and the quoted word stays an argument
+// even when nothing is left of it, so `sh -c "%f"` never becomes `sh -c <file>`.
 //
 // Like GIO, a `%` followed by a letter the spec does not define is dropped
 // together with that letter, so `a%20b` becomes `a0b`. A `%` that ends a word
 // stays as written.
+const NONE = 0;
+const ONE = 1;
+const ALL = 2;
+
+// `-c`, `-lc`, `-ec`: the option that makes a shell (or python) run the next
+// argument as code.
+const SCRIPT_FLAG = /^-[A-Za-z]*c[A-Za-z]*$/;
+
 function expandWord(w, v, out) {
     const urls = v.urls.length ? v.urls : v.files;
     let ch = w.chars;
-    // `"%f"` reads as `%f`. A backslash-escaped `%` is never a code.
-    if (ch.length === 2 && ch[0][0] === '%' && ch[0][1] !== ESCAPED && ch[1][1] !== ESCAPED)
+    // `"%f"` reads as `%f`, except right after `-c`. A backslash-escaped `%` is
+    // never a code.
+    if (ch.length === 2 && ch[0][0] === '%' && ch[0][1] !== ESCAPED && ch[1][1] !== ESCAPED &&
+        !SCRIPT_FLAG.test(out.at(-1) ?? ''))
         ch = [['%', PLAIN], [ch[1][0], PLAIN]];
     if (ch.length === 2 && ch[0][0] === '%' && ch[0][1] === PLAIN && ch[1][1] === PLAIN) {
         const code = ch[1][0];
         if (code === 'F') {
             out.push(...v.files);
-            return true;
+            return ALL;
         }
         if (code === 'U') {
             out.push(...urls);
-            return true;
+            return ALL;
         }
         if (code === 'i') {
             if (v.icon) out.push('--icon', v.icon);
-            return false;
+            return NONE;
         }
     }
     let arg = '';
-    let targets = false;
-    // Whether the word has text of its own beyond field codes; only an
-    // explicit `""` stays as an empty argument.
-    let literal = w.quoted && ch.length === 0;
+    let targets = NONE;
+    // Whether the word has text of its own beyond field codes. A quoted word
+    // stays an argument even when it ends up empty, unless it was a lone code
+    // read as bare above.
+    let literal = w.quoted && ch === w.chars;
     for (let i = 0; i < ch.length; i++) {
         const [c, kind] = ch[i];
         if (c !== '%' || kind === ESCAPED) {
@@ -183,7 +199,7 @@ function expandWord(w, v, out) {
             value = null;
         }
         if (kind === QUOTED && code !== '%') continue;
-        if ('fFuU'.includes(code)) targets = true;
+        if ('fFuU'.includes(code)) targets = ONE;
         if (value) arg += value;
     }
     if (literal || arg !== '') out.push(arg);
@@ -197,9 +213,11 @@ function expandWord(w, v, out) {
 //   icon     the Icon value, for %i
 //   name     the translated Name, for %c
 //   location the .desktop file's path, for %k
-// Returns { argv, targets }; `targets` says whether the line expanded a file or
-// URL code, so a caller can append files GIO-style when it did not. Throws
-// ExecError on malformed input.
+// Returns { argv, targets, perTarget }. `targets` says whether the line
+// expanded a file or URL code, so a caller can append files GIO-style when it
+// did not. `perTarget` says the line has only %f or %u, which take one item:
+// to open several, the caller starts the app once per item, as GIO does.
+// Throws ExecError on malformed input.
 export function parseExec(exec, values = {}) {
     const v = {
         files: Array.isArray(values.files) ? values.files.map(String) : [],
@@ -209,13 +227,11 @@ export function parseExec(exec, values = {}) {
         location: values.location ? String(values.location) : null,
     };
     const argv = [];
-    let targets = false;
-    for (const w of splitExec(String(exec ?? ''))) {
-        if (expandWord(w, v, argv)) targets = true;
-    }
+    let targets = NONE;
+    for (const w of splitExec(String(exec ?? ''))) targets = Math.max(targets, expandWord(w, v, argv));
     if (argv.length === 0 || argv[0] === '') throw new ExecError('empty', 'Exec names no program');
     if (argv[0].includes('=')) throw new ExecError('equals-in-program', "Exec program name contains '='");
-    return { argv, targets };
+    return { argv, targets: targets !== NONE, perTarget: targets === ONE };
 }
 
 // parseExec's argv alone.

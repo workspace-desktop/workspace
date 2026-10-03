@@ -519,10 +519,14 @@ fn split_exec(exec: &str) -> Result<Vec<ExecWord>, ExecError> {
 /// `%c` the name, `%k` the location, and `%i` nothing.
 ///
 /// A quoted argument that is one field code and nothing else, such as `"%f"`,
-/// expands as the bare code would. Inside a longer quoted argument only `%%`
-/// expands. The spec leaves the rest undefined there, and `sh -c "open %f"` is
-/// exactly where a file name such as `$(rm -rf ~)` would run, so those codes
-/// expand to nothing.
+/// expands as the bare code would, unless the argument before it is an option
+/// cluster with `c` in it (`-c`, `-lc`). There `sh -c "%f"` would hand a file
+/// name such as `$(rm -rf ~)` to the shell as its script, so the argument is
+/// quoted text like any other. In quoted text only `%%` expands. The spec
+/// leaves the rest undefined there, and `sh -c "open %f"` is exactly where
+/// such a file name would run, so those codes expand to nothing. A quoted
+/// argument stays an argument even when nothing is left of it, so
+/// `sh -c "%f"` never becomes `sh -c <file>` once a launcher appends files.
 ///
 /// Like GIO, a `%` followed by a letter the spec does not define is dropped
 /// together with that letter, so `a%20b` becomes `a0b`. A `%` that ends an
@@ -531,11 +535,17 @@ fn expand_word(word: &ExecWord, v: &FieldValues<'_>, out: &mut Vec<String>) {
     let urls = if v.urls.is_empty() { v.files } else { v.urls };
     let first_file = v.files.first().map(String::as_str);
     let first_url = urls.first().map(String::as_str);
-    // `"%f"` reads as `%f`. A backslash-escaped `%` is never a code.
+    // `"%f"` reads as `%f`, except right after `-c`. A backslash-escaped `%`
+    // is never a code.
+    let after_script_flag = out.last().is_some_and(|p| is_script_flag(p));
     let lone_code;
+    let mut read_as_bare = false;
     let chars = match word.chars.as_slice() {
-        [('%', k), (code, c)] if *k != CharKind::Escaped && *c != CharKind::Escaped => {
+        [('%', k), (code, c)]
+            if *k != CharKind::Escaped && *c != CharKind::Escaped && !after_script_flag =>
+        {
             lone_code = [('%', CharKind::Plain), (*code, CharKind::Plain)];
+            read_as_bare = true;
             &lone_code[..]
         }
         other => other,
@@ -561,10 +571,10 @@ fn expand_word(word: &ExecWord, v: &FieldValues<'_>, out: &mut Vec<String>) {
         }
     }
     let mut arg = String::new();
-    // Whether the argument has text of its own, beyond field codes. A lone
-    // code that expands to nothing then drops the argument, quoted or not;
-    // only an explicit `""` stays as an empty argument.
-    let mut literal = word.quoted && chars.is_empty();
+    // Whether the argument has text of its own, beyond field codes. A quoted
+    // argument stays even when it ends up empty, unless it was a lone code
+    // read as bare above.
+    let mut literal = word.quoted && !read_as_bare;
     let mut it = chars.iter().copied();
     while let Some((c, kind)) = it.next() {
         if c != '%' || kind == CharKind::Escaped {
@@ -603,6 +613,13 @@ fn expand_word(word: &ExecWord, v: &FieldValues<'_>, out: &mut Vec<String>) {
     if literal || !arg.is_empty() {
         out.push(arg);
     }
+}
+
+/// `-c`, `-lc`, `-ec`: the option that makes a shell (or python) run the next
+/// argument as code.
+fn is_script_flag(arg: &str) -> bool {
+    arg.strip_prefix('-')
+        .is_some_and(|rest| rest.contains('c') && rest.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
 /// Turn a desktop entry's raw `Exec` value into the argv to run, per the
@@ -993,6 +1010,53 @@ mod tests {
             exec_argv(r#"viewer "--input=%f""#, &fv).unwrap(),
             v(&["viewer", "--input="])
         );
+        // A quoted argument left empty stays an argument.
+        assert_eq!(
+            exec_argv(r#"viewer "%f%u" z"#, &fv).unwrap(),
+            v(&["viewer", "", "z"])
+        );
+    }
+
+    #[test]
+    fn exec_quoted_lone_code_after_dash_c_is_quoted_text() {
+        let files = v(&["/tmp/$(id).txt"]);
+        let urls = v(&["file:///tmp/$(id).txt"]);
+        let fv = FieldValues {
+            files: &files,
+            urls: &urls,
+            icon: Some("$(id)"),
+            name: "$(id)",
+            location: Some("/tmp/$(id).desktop"),
+        };
+        for code in ["%f", "%F", "%u", "%U", "%c", "%k", "%i"] {
+            for exec in [format!(r#"sh -c "{code}""#), format!("sh -c '{code}'")] {
+                assert_eq!(
+                    exec_argv(&exec, &fv).unwrap(),
+                    v(&["sh", "-c", ""]),
+                    "{exec}"
+                );
+            }
+        }
+        assert_eq!(
+            exec_argv(r#"bash -lc "%f""#, &fv).unwrap(),
+            v(&["bash", "-lc", ""])
+        );
+        assert_eq!(
+            exec_argv(r#"python3 -c "%f""#, &fv).unwrap(),
+            v(&["python3", "-c", ""])
+        );
+        // `%%` is still a percent sign there.
+        assert_eq!(
+            exec_argv(r#"sh -c "%%""#, &fv).unwrap(),
+            v(&["sh", "-c", "%"])
+        );
+        // Not an option cluster with c: the lone code expands.
+        for flag in ["--c", "-x", "-c1"] {
+            assert_eq!(
+                exec_argv(&format!(r#"app {flag} "%f""#), &fv).unwrap(),
+                v(&["app", flag, "/tmp/$(id).txt"])
+            );
+        }
     }
 
     #[test]

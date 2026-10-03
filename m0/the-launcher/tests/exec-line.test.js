@@ -90,6 +90,12 @@ check('reports file and url codes', () => {
     eq(parseExec('app "--input=%u"', {}).targets, false);
     eq(parseExec('viewer "%f"', {}).targets, true);
     eq(parseExec('gedit 100%%f', {}).targets, false);
+    // %f and %u take one item; %F and %U take them all.
+    eq(parseExec('viewer %f', {}).perTarget, true);
+    eq(parseExec('viewer --x=%u', {}).perTarget, true);
+    eq(parseExec('viewer %F', {}).perTarget, false);
+    eq(parseExec('viewer %f %U', {}).perTarget, false);
+    eq(parseExec('gedit', {}).perTarget, false);
 });
 
 check('flatpak forwarding survives', () => {
@@ -137,6 +143,25 @@ check('quoted lone file code gets the file', () => {
     eq(execArgv('viewer "%u"', fv), ['viewer', '/tmp/a b.txt']);
     // Inside a longer quoted word the code still expands to nothing.
     eq(execArgv('viewer "--input=%f"', fv), ['viewer', '--input=']);
+    // A quoted word left empty stays an argument.
+    eq(execArgv('viewer "%f%u" z', fv), ['viewer', '', 'z']);
+});
+
+check('quoted lone code after -c is quoted text', () => {
+    const fv = { files: ['/tmp/$(id).txt'], urls: ['file:///tmp/$(id).txt'], name: '$(id)' };
+    for (const code of ['%f', '%F', '%u', '%U', '%c', '%k', '%i']) {
+        eq(execArgv(`sh -c "${code}"`, fv), ['sh', '-c', ''], `"${code}"`);
+        eq(execArgv(`sh -c '${code}'`, fv), ['sh', '-c', ''], `'${code}'`);
+        eq(parseExec(`sh -c "${code}"`, fv).targets, false, `targets of "${code}"`);
+    }
+    eq(execArgv('bash -lc "%f"', fv), ['bash', '-lc', '']);
+    eq(execArgv('python3 -c "%f"', fv), ['python3', '-c', '']);
+    // `%%` is still a percent sign there.
+    eq(execArgv('sh -c "%%"', fv), ['sh', '-c', '%']);
+    // Not an option cluster with c: the lone code expands.
+    eq(execArgv('app --c "%f"', fv), ['app', '--c', '/tmp/$(id).txt']);
+    eq(execArgv('app -x "%f"', fv), ['app', '-x', '/tmp/$(id).txt']);
+    eq(execArgv('app -c1 "%f"', fv), ['app', '-c1', '/tmp/$(id).txt']);
 });
 
 check('unknown codes drop like GIO', () => {
@@ -268,6 +293,64 @@ check('spawnOnCore: quoted file codes still deliver the file', () => {
         eq(run('"%f"'), [file], 'lone quoted code');
         eq(run('"--input=%f"'), ['--input=', file], 'code inside a quoted word');
     } finally {
+        GLib.rmdir(dir);
+    }
+});
+
+// `sh -c "%f"` with a hostile file name: the shell gets an empty script and the
+// file only as $0, so nothing in the name runs.
+check('spawnOnCore: sh -c "%f" does not run the file name', () => {
+    GLib.unsetenv('THESHELL_APP_SLICE');
+    const dir = GLib.dir_make_tmp('exec-line-XXXXXX');
+    const pwned = GLib.build_filenamev([dir, 'pwned']);
+    const kf = new GLib.KeyFile();
+    const data = ['[Desktop Entry]', 'Type=Application', 'Name=Shell', 'Exec=/bin/sh -c "%f"', ''].join('\n');
+    kf.load_from_data(data, data.length, GLib.KeyFileFlags.NONE);
+    const pid = spawnOnCore(Gio.DesktopAppInfo.new_from_keyfile(kf), [`$(touch ${pwned})`]);
+    // The shell exits at once; give it time to run anything it would run.
+    const deadline = GLib.get_monotonic_time() + 1_000_000;
+    while (GLib.get_monotonic_time() < deadline &&
+        (pid <= 0 || GLib.file_test(`/proc/${pid}`, GLib.FileTest.EXISTS))) {
+        GLib.MainContext.default().iteration(false);
+        GLib.usleep(20_000);
+    }
+    const ran = GLib.file_test(pwned, GLib.FileTest.EXISTS);
+    if (ran) GLib.unlink(pwned);
+    GLib.rmdir(dir);
+    if (ran) throw new Error('a hostile file name ran as a shell script');
+});
+
+// %f takes one file, so two files start the app twice, one file each.
+check('spawnOnCore: %f with several files starts one app per file', () => {
+    GLib.unsetenv('THESHELL_APP_SLICE');
+    const dir = GLib.dir_make_tmp('exec-line-XXXXXX');
+    const files = [GLib.build_filenamev([dir, 'a b.txt']), GLib.build_filenamev([dir, 'c.txt'])];
+    const kf = new GLib.KeyFile();
+    const data = [
+        '[Desktop Entry]',
+        'Type=Application',
+        'Name=PerFile',
+        `Exec=/bin/sh -c 'printf "%%s\\n" "$#:$1" > "$1.out"' sh %f`,
+        '',
+    ].join('\n');
+    kf.load_from_data(data, data.length, GLib.KeyFileFlags.NONE);
+    spawnOnCore(Gio.DesktopAppInfo.new_from_keyfile(kf), files);
+    const outs = files.map((f) => `${f}.out`);
+    const deadline = GLib.get_monotonic_time() + 5_000_000;
+    while (!outs.every((o) => GLib.file_test(o, GLib.FileTest.EXISTS)) &&
+        GLib.get_monotonic_time() < deadline) {
+        GLib.MainContext.default().iteration(false);
+        GLib.usleep(20_000);
+    }
+    GLib.usleep(100_000);
+    try {
+        files.forEach((f, i) => {
+            if (!GLib.file_test(outs[i], GLib.FileTest.EXISTS)) throw new Error(`no launch for ${f}`);
+            const [, bytes] = GLib.file_get_contents(outs[i]);
+            eq(new TextDecoder().decode(bytes).trim(), `1:${f}`, `launch for ${f}`);
+        });
+    } finally {
+        for (const o of outs) if (GLib.file_test(o, GLib.FileTest.EXISTS)) GLib.unlink(o);
         GLib.rmdir(dir);
     }
 });

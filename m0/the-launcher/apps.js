@@ -99,27 +99,36 @@ export function spawnOnCore(info, paths = [], uris = [], extraEnv = [], launchCt
         : null;
     const desktopPath = typeof info.get_filename === 'function' ? info.get_filename() : null;
     const fileUris = paths.map((p) => Gio.File.new_for_path(p).get_uri());
-    let parsed;
-    try {
-        // get_commandline() comes from GKeyFile, which already undid the
-        // string escapes, so parseExec gets the value as is.
-        parsed = parseExec(cmd, {
-            files: paths,
-            urls: [...fileUris, ...uris],
-            icon: iconName,
-            name: info.get_name(),
-            location: desktopPath,
-        });
-    } catch (e) {
-        if (e instanceof ExecError) throw new Error(`unparseable Exec for ${info.get_id() || '?'}: ${e.message}`);
-        throw e;
-    }
-    const { argv } = parsed;
-    // An Exec with no file/URL field code still gets what it was asked to open,
-    // appended — GIO's rule (`Exec=gedit` opens the file handed to it). URIs as
-    // given when there are any, else the paths.
+    // get_commandline() comes from GKeyFile, which already undid the string
+    // escapes, so parseExec gets the value as is.
+    const parse = (files, urls) => {
+        try {
+            return parseExec(cmd, {
+                files,
+                urls,
+                icon: iconName,
+                name: info.get_name(),
+                location: desktopPath,
+            });
+        } catch (e) {
+            if (e instanceof ExecError) throw new Error(`unparseable Exec for ${info.get_id() || '?'}: ${e.message}`);
+            throw e;
+        }
+    };
+    const parsed = parse(paths, [...fileUris, ...uris]);
+    let argvs = [parsed.argv];
     if (!parsed.targets && (paths.length || uris.length)) {
-        argv.push(...(uris.length ? [...fileUris, ...uris] : paths));
+        // An Exec with no file/URL field code still gets what it was asked to
+        // open, appended. That is GIO's rule (`Exec=gedit` opens the file
+        // handed to it). URIs as given when there are any, else the paths.
+        parsed.argv.push(...(uris.length ? [...fileUris, ...uris] : paths));
+    } else if (parsed.perTarget && paths.length + uris.length > 1) {
+        // %f and %u take one item, so the app starts once per item, as GIO
+        // does, instead of opening only the first.
+        argvs = [
+            ...paths.map((p, i) => parse([p], [fileUris[i]]).argv),
+            ...uris.map((u) => parse([], [u]).argv),
+        ];
     }
     // Path= is the directory the entry asked to start in (GIO honoured it too).
     // One that is relative, missing or not a directory is ignored, as the-core
@@ -127,7 +136,12 @@ export function spawnOnCore(info, paths = [], uris = [], extraEnv = [], launchCt
     const path = typeof info.get_string === 'function' ? info.get_string('Path') : null;
     const workDir = path && GLib.path_is_absolute(path) && GLib.file_test(path, GLib.FileTest.IS_DIR)
         ? path : null;
-    return spawnArgvOnCore(argv, info.get_id() || '?', workDir, extraEnv);
+    let pid = 0;
+    for (const argv of argvs) {
+        const p = spawnArgvOnCore(argv, info.get_id() || '?', workDir, extraEnv);
+        pid ||= p;
+    }
+    return pid;
 }
 
 // Spawn an argv the way spawnOnCore does — the layer-shell preload stripped, into
