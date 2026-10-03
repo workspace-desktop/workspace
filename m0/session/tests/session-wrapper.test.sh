@@ -39,7 +39,7 @@ FAKE
 cat > "$T/bin/dbus-update-activation-environment" <<'FAKE'
 #!/usr/bin/env bash
 echo "dbus $* DISPLAY=${DISPLAY:-unset}" >> "$CALLS"
-# DBUS_FAIL=1: the session bus never answers.
+# DBUS_FAIL=1: every D-Bus update fails (a timeout ends the same way).
 [ "${DBUS_FAIL:-0}" = 1 ] && exit 1
 exit 0
 FAKE
@@ -139,7 +139,7 @@ res=$(first 'start workspace-x11.socket'); tgt=$(first 'start workspace-session.
 sed -n "${res},${tgt}p" "$T/calls" | grep -q '^dbus DISPLAY= ' \
     || fail "D-Bus DISPLAY not cleared after a failed reservation"
 
-# A session bus that never answers does not block the login. With :12 reserved a
+# A D-Bus update that always fails does not block the login. With :12 reserved a
 # stale DISPLAY=:12 in D-Bus points at our own socket, so nothing is logged.
 DBUS_FAIL=1 run_wrapper 1
 grep -q 'start workspace-session.target' "$T/calls" || fail "a dead session bus blocked the login"
@@ -162,7 +162,7 @@ tgt=$(first 'start workspace-session.target'); stop=$(last 'stop workspace-sessi
 clear=$(grep -n '^dbus DISPLAY= ' "$T/calls" | cut -d: -f1 | awk -v t="$tgt" '$1 > t' | head -1)
 [ -n "$clear" ] && [ "$clear" -lt "$stop" ] || fail "DISPLAY not cleared from D-Bus before :12 was released"
 grep -q 'reach another user' "$T/err" && fail "warned at a normal logout"
-# A bus that stays silent through logout is retried after the release and logged.
+# A clear that fails through logout is retried after the release and logged.
 DBUS_FAIL=1 run_wrapper 1
 grep -q 'before releasing display :12' "$T/err" || fail "a failed D-Bus clear at logout was not logged"
 
