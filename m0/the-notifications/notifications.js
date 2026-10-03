@@ -682,7 +682,7 @@ const fdoService = {
         // closes one when it no longer applies (a call was answered, a message
         // was read elsewhere).
         const [id] = params;
-        withCaller(invocation, (caller) => {
+        const close = (caller) => {
             if (mayCloseId(id, caller)) {
                 const idx = history.findIndex((e) => e.id === id);
                 if (idx >= 0) history.splice(idx, 1);
@@ -693,7 +693,13 @@ const fdoService = {
                 if (idx >= 0) emitChanged();
             }
             invocation.return_value(null);
-        });
+        };
+        // The decision needs only the sender, so a close does not start an
+        // identity read. While one runs for this sender, the close waits
+        // behind that sender's earlier calls, keeping their order.
+        const sender = invocation.get_sender();
+        if (identities.pending(sender)) withCaller(invocation, close);
+        else close({ sender, identity: null });
     },
     GetCapabilities() {
         return ['body', 'actions', 'persistence', 'icon-static'];

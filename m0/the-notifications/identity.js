@@ -241,6 +241,12 @@ export class IdentityCache {
         return this.entries.get(sender)?.value;
     }
 
+    // True while `sender`'s identity is being read or waits to be.
+    pending(sender) {
+        const e = this.entries.get(sender);
+        return e !== undefined && e.value === undefined;
+    }
+
     // Calls `then(identity)` with `sender`'s identity: at once when it is
     // known, else after its read. Calls from one name keep their order while
     // they wait.
@@ -272,7 +278,9 @@ export class IdentityCache {
         this.queue.set(sender, entry);
         // Forget the name when it leaves the bus. If it has left already, the
         // watch reports that at once.
-        entry.unwatch = this.watch(conn, sender, () => this.forget(sender, entry));
+        const unwatch = this.watch(conn, sender, () => this.forget(sender, entry));
+        if (this.entries.get(sender) === entry) entry.unwatch = unwatch;
+        else unwatch?.(); // the watch reported the name gone before it returned
         while (this.entries.size > this.maxCached) {
             const [oldest, e] = this.entries.entries().next().value;
             this.forget(oldest, e);

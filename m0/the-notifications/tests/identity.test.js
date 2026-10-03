@@ -228,6 +228,26 @@ async function cacheTests() {
     gone[':1.52']();
     check('a name that left the bus is forgotten', c.peek(':1.52') === undefined);
 
+    // pending() is true only while a read is due.
+    reads = {};
+    c = fakeCache();
+    check('a name never seen is not pending', !c.pending(':1.55'));
+    const pp = c.get(null, ':1.55');
+    check('a name being read is pending', c.pending(':1.55'));
+    await tick();
+    reads[':1.55'](HOST);
+    await pp;
+    check('a name read is no longer pending', !c.pending(':1.55'));
+
+    // A watch that reports the name gone before it returns is stopped at once.
+    let stopped = 0;
+    c = new IdentityCache({
+        read: () => new Promise(() => {}),
+        watch: (conn, sender, onGone) => { onGone(); return () => { stopped += 1; }; },
+    });
+    check('a name gone at once resolves as unknown', (await c.get(null, ':1.56')) === UNKNOWN);
+    check('and its watch is stopped', stopped === 1 && c.entries.size === 0);
+
     // A queued name that leaves before its turn is not read.
     reads = {};
     c = fakeCache({ maxReading: 1 });
