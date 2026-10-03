@@ -1664,7 +1664,13 @@ impl TheCore {
     /// Same token + `modal_claimed` gate as [`deliver_modal_result`]. The secret is RELAYED
     /// AS BASE64 (`SECRET:<base64>`) and is never decoded, logged, or otherwise inspected
     /// here — the Core only forwards it from the trusted modal to the trusted caller.
+    /// Every copy the Core made is zeroed once it is handed on or dropped.
     pub fn deliver_modal_secret(&mut self, secret_b64: String, ns: String) {
+        self.relay_modal_secret(&secret_b64, &ns);
+        crate::control::wipe_string(secret_b64);
+    }
+
+    fn relay_modal_secret(&mut self, secret_b64: &str, ns: &str) {
         match &self.pending_confirm {
             Some((_, expected)) if *expected == ns => {}
             Some(_) => {
@@ -1680,7 +1686,13 @@ impl TheCore {
             let _ = reply.try_send("cancel".to_string());
             return;
         }
-        let _ = reply.try_send(format!("SECRET:{secret_b64}"));
+        // Sized up front, so the string never reallocates and leaves a copy behind.
+        let mut answer = String::with_capacity("SECRET:".len() + secret_b64.len());
+        answer.push_str("SECRET:");
+        answer.push_str(secret_b64);
+        if let Err(e) = reply.try_send(answer) {
+            crate::control::wipe_string(e.into_inner());
+        }
     }
 
     /// Live, MAPPED layer surfaces whose namespace equals `ns`, across every output. The

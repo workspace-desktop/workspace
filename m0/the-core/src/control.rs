@@ -50,6 +50,8 @@ const MAX_LINE: usize = 4096;
 /// Returns the number of bytes consumed (including the newline): `Ok(0)` means clean EOF
 /// with nothing pending; `Err(InvalidData)` means the cap was exceeded (drop the peer).
 fn read_line_capped<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> std::io::Result<usize> {
+    // The previous line may have been a typed secret (`SECRET` on the modal channel).
+    wipe(buf);
     buf.clear();
     let mut byte = [0u8; 1];
     let mut consumed = 0usize;
@@ -69,6 +71,21 @@ fn read_line_capped<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> std::io::Result<us
         }
         buf.push(byte[0]);
     }
+}
+
+/// Overwrite bytes that may hold a typed secret before the buffer is reused or freed,
+/// so a core dump of the-core taken later does not carry it in freed heap memory.
+/// Best effort: `black_box` keeps the compiler from dropping the writes as dead stores.
+/// A dump taken while a relay is in flight can still contain the secret.
+pub(crate) fn wipe(buf: &mut [u8]) {
+    buf.fill(0);
+    std::hint::black_box(&*buf);
+}
+
+/// [`wipe`] for an owned string, which is then freed.
+pub(crate) fn wipe_string(s: String) {
+    let mut bytes = s.into_bytes();
+    wipe(&mut bytes);
 }
 
 /// A `<name>` is safe iff it's a non-empty bare filename: no path separators, no `..`,
@@ -396,8 +413,17 @@ pub fn serve(
                     return;
                 }
             };
-            let mut reader = BufReader::new(stream);
-            let mut buf = Vec::new();
+            // The modal channel carries typed secrets. A 1-byte BufReader hands each
+            // read straight to `read_line_capped`, so no second copy sits in its buffer.
+            // MAX_LINE capacity up front: `buf` never reallocates and leaves no old copy
+            // behind in freed memory.
+            let capacity = if channel == Channel::Modal {
+                1
+            } else {
+                8 * 1024
+            };
+            let mut reader = BufReader::with_capacity(capacity, stream);
+            let mut buf = Vec::with_capacity(MAX_LINE);
             let auth_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             loop {
                 match read_line_capped(&mut reader, &mut buf) {
@@ -448,6 +474,7 @@ pub fn serve(
                                     // Never log `outcome`: it may contain the base64 secret.
                                     pending.store(false, std::sync::atomic::Ordering::SeqCst);
                                     let _ = writeln!(auth_writer, "OK {outcome}");
+                                    wipe_string(outcome);
                                 });
                             if spawned.is_err() {
                                 auth_pending.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -472,6 +499,7 @@ pub fn serve(
                     break;
                 }
             }
+            wipe(&mut buf);
             if channel == Channel::Portal && auth_pending.load(std::sync::atomic::Ordering::SeqCst)
             {
                 let _ = cmd_tx.send(DbusCmd::CancelPrompt);
@@ -489,13 +517,36 @@ pub fn serve(
 
 #[cfg(test)]
 mod tests {
-    use super::{handle, serve, valid_name, Channel};
+    use super::{handle, read_line_capped, serve, valid_name, wipe, Channel};
     use crate::bus::{DbusCmd, PromptMode};
     use calloop::channel::{channel, Event};
     use calloop::EventLoop;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
+
+    /// A secret line does not survive in the line buffer: the next read zeroes it
+    /// before reusing the allocation, and `wipe` zeroes what is left at the end.
+    #[test]
+    fn secret_lines_are_wiped_from_the_line_buffer() {
+        let mut buf = Vec::with_capacity(super::MAX_LINE);
+        let mut input: &[u8] = b"SECRET ns c2VjcmV0\nRESULT x\n";
+        read_line_capped(&mut input, &mut buf).unwrap();
+        assert_eq!(buf, b"SECRET ns c2VjcmV0");
+        let ptr = buf.as_ptr();
+        read_line_capped(&mut input, &mut buf).unwrap();
+        assert_eq!(buf, b"RESULT x");
+        assert_eq!(ptr, buf.as_ptr(), "the buffer must not reallocate");
+        // SAFETY: same allocation, and its first 18 bytes were initialized by the
+        // first line; the second line overwrote only the first 8.
+        let spare = unsafe { std::slice::from_raw_parts(buf.as_ptr(), 18) };
+        assert!(
+            spare[8..].iter().all(|&b| b == 0),
+            "old secret bytes left: {spare:?}"
+        );
+        wipe(&mut buf);
+        assert!(buf.iter().all(|&b| b == 0));
+    }
 
     /// `FULL <name>` keeps meaning "you choose"; `FULL <output> <name>` names a screen.
     /// Before this there was no way to ask for a particular monitor at all, so the only
