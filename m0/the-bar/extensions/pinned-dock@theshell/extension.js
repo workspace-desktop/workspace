@@ -255,6 +255,12 @@ export function enable(ctx) {
     // The indicator areas of the current render, redrawn when the running state
     // changes; a window-list update never rebuilds the pins themselves.
     let indicators = [];
+    // The refill functions of open hover lists. A list built from an older window
+    // list would show closed windows and activate ids that no longer exist.
+    const hoverLists = new Set();
+    const refreshHoverLists = () => {
+        for (const refill of [...hoverLists]) refill();
+    };
     let disposed = false;
     const refresher = makeRefresher({
         schedule: (run) => ctx.timeoutAdd(0, () => {
@@ -291,6 +297,7 @@ export function enable(ctx) {
                     }
                     if (cleared) {
                         runningByApp = map;
+                        refreshHoverLists();
                         render();
                         return;
                     }
@@ -299,6 +306,7 @@ export function enable(ctx) {
                     // A title change: the hover list reads it, the indicators do not.
                     const redraw = indicatorKey(map) !== indicatorKey(runningByApp);
                     runningByApp = map;
+                    refreshHoverLists();
                     if (redraw) for (const area of indicators) area.queue_draw();
                 } catch (e) {
                     /* Core gone mid-call: keep the last state */
@@ -413,24 +421,41 @@ export function enable(ctx) {
                         const pop = new Gtk.Popover({ autohide: false, has_arrow: true });
                         pop.add_css_class('theshell-menu');
                         const vbox = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
-                        for (const [wi, id] of st2.ids.entries()) {
-                            const title = (st2.titles && st2.titles[wi]) || `${nameOf(p)} · window ${wi + 1}`;
-                            const rowB = new Gtk.Button({ label: title.slice(0, 48) });
-                            rowB.add_css_class('flat');
-                            rowB.connect('clicked', () => {
+                        // Rows from the current window list. A change that leaves
+                        // this app's windows and titles alone keeps the rows.
+                        let shown = '';
+                        const fill = () => {
+                            const st3 = runningByApp.get(appKey);
+                            if (!st3 || !st3.ids.length) {
                                 pop.popdown();
-                                Gio.DBus.session.call('org.theshell.Core', '/org/theshell/Windows',
-                                    'org.theshell.Windows1', 'Activate',
-                                    new GLib.Variant('(uu)', [id, 0]), null,
-                                    Gio.DBusCallFlags.NONE, -1, null, (c, r) => {
-                                        try { c.call_finish(r); } catch (e) { /* gone */ }
-                                    });
-                            });
-                            vbox.append(rowB);
-                        }
+                                return;
+                            }
+                            const key = JSON.stringify([st3.ids, st3.titles]);
+                            if (key === shown) return;
+                            shown = key;
+                            for (let c = vbox.get_first_child(); c; c = vbox.get_first_child()) vbox.remove(c);
+                            for (const [wi, id] of st3.ids.entries()) {
+                                const title = (st3.titles && st3.titles[wi]) || `${nameOf(p)} · window ${wi + 1}`;
+                                const rowB = new Gtk.Button({ label: title.slice(0, 48) });
+                                rowB.add_css_class('flat');
+                                rowB.connect('clicked', () => {
+                                    pop.popdown();
+                                    Gio.DBus.session.call('org.theshell.Core', '/org/theshell/Windows',
+                                        'org.theshell.Windows1', 'Activate',
+                                        new GLib.Variant('(uu)', [id, 0]), null,
+                                        Gio.DBusCallFlags.NONE, -1, null, (c, r) => {
+                                            try { c.call_finish(r); } catch (e) { /* gone */ }
+                                        });
+                                });
+                                vbox.append(rowB);
+                            }
+                        };
+                        fill();
                         pop.set_child(vbox);
                         pop.set_parent(btn);
+                        hoverLists.add(fill);
                         pop.connect('closed', () => {
+                            hoverLists.delete(fill);
                             pop.unparent();
                             if (btn._hoverPop === pop) btn._hoverPop = null;
                         });
