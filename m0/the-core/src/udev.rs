@@ -233,6 +233,9 @@ pub struct SurfaceData {
     /// NEWER flip already in flight — that would `frame_submitted()` a frame
     /// early for the wrong generation.
     pub synthetic_flips: u32,
+    /// The primary plane's damage commit at the last non-empty frame. A frame that
+    /// leaves it unchanged only moved planes, see [`frame_changes_content`].
+    pub last_primary_commit: Option<smithay::backend::renderer::utils::CommitCounter>,
     global: GlobalId,
 }
 
@@ -1418,6 +1421,7 @@ fn create_connector_surface(
             vblank_streak: 0,
             vblankless: false,
             synthetic_flips: 0,
+            last_primary_commit: None,
             global,
         },
     ))
@@ -1525,6 +1529,19 @@ pub(crate) fn capture_with<T>(
         backend.renderer = Some(renderer);
     }
     Some(out)
+}
+
+/// Did a non-empty DRM frame change what an offscreen capture without the cursor
+/// shows? The primary plane's damage commit moves on every render into it, so an
+/// unchanged commit with no overlay planes means only the cursor plane changed.
+/// Direct scan-out on the primary plane (`primary` is `None`) and overlay planes
+/// count as changed: their content updates bypass that commit.
+fn frame_changes_content(
+    primary: Option<smithay::backend::renderer::utils::CommitCounter>,
+    last: Option<smithay::backend::renderer::utils::CommitCounter>,
+    has_overlays: bool,
+) -> bool {
+    has_overlays || primary.is_none() || primary != last
 }
 
 /// Render every surface that has pending damage and isn't mid-flip. Scheduled by
@@ -1885,11 +1902,29 @@ fn paint_surface(
         }
     }
     let frame_is_empty = frame.is_empty;
+    let primary_commit = match &frame.primary_element {
+        smithay::backend::drm::compositor::PrimaryPlaneElement::Swapchain(e) => {
+            Some(e.damage.current_commit())
+        }
+        smithay::backend::drm::compositor::PrimaryPlaneElement::Element(_) => None,
+    };
+    let has_overlays = !frame.overlay_elements.is_empty();
     drop(frame); // release the &compositor borrow before re-borrowing state.udev below
     if !frame_is_empty {
+        let last = state
+            .udev
+            .as_mut()
+            .and_then(|u| u.backends.get_mut(&node))
+            .and_then(|b| b.surfaces.get_mut(&crtc))
+            .and_then(|s| std::mem::replace(&mut s.last_primary_commit, primary_commit));
         // Wakes copy_with_damage requests held for this output (a timer serves
-        // them; the renderer is checked out right now).
-        state.screencopy_output_damaged(output);
+        // them; the renderer is checked out right now). A frame that only moved the
+        // hardware cursor wakes nothing here: captures without the cursor would
+        // rebuild the scene to find no damage, and `screencopy_cursor_moved` already
+        // wakes the ones that draw it.
+        if frame_changes_content(primary_commit, last, has_overlays) {
+            state.screencopy_output_damaged(output);
+        }
     }
     // `throttle` is inert here (the scanout closure always matches) — just future-proofing; the
     // real anti-spin is the vblank-gated queue_frame loop below.
@@ -3252,6 +3287,23 @@ mod tests {
     const HDMI: Interface = Interface::HDMIA;
     const NONE: (u32, u32) = (0, 0);
     const LG: (u32, u32) = (600, 340);
+
+    #[test]
+    fn a_cursor_only_frame_changes_no_capture_content() {
+        use super::frame_changes_content;
+        use smithay::backend::renderer::utils::CommitCounter;
+        let a = CommitCounter::default();
+        let mut b = a;
+        b.increment();
+        // The primary plane skipped its render: only the cursor plane moved.
+        assert!(!frame_changes_content(Some(a), Some(a), false));
+        // The primary plane rendered damage, or this is the first frame.
+        assert!(frame_changes_content(Some(b), Some(a), false));
+        assert!(frame_changes_content(Some(a), None, false));
+        // Direct scan-out and overlay planes update content outside that commit.
+        assert!(frame_changes_content(None, None, false));
+        assert!(frame_changes_content(Some(a), Some(a), true));
+    }
 
     #[test]
     fn only_the_kernels_own_no_edid_counts_as_evidence() {
