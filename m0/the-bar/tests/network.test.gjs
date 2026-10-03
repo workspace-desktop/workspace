@@ -47,10 +47,10 @@ const next = (method) => {
 const answer = (method, value) => next(method).cb(sys, { value });
 const fail = (method) => next(method).cb(sys, { error: 'org.freedesktop.DBus.Error.NoReply' });
 const activeConnections = (paths) => new GLib.Variant('(v)', [new GLib.Variant('ao', paths)]);
-const active = (type) => new GLib.Variant('(a{sv})', [{
+const active = (type, devices = []) => new GLib.Variant('(a{sv})', [{
     Type: new GLib.Variant('s', type),
     State: new GLib.Variant('u', 2),
-    Devices: new GLib.Variant('ao', []),
+    Devices: new GLib.Variant('ao', devices),
 }]);
 const ownerChanged = (owner) => {
     for (const s of signals) {
@@ -71,8 +71,10 @@ const ctx = {
     logError: (e, m) => printerr(`${m}: ${e}`),
 };
 let shown = null;
-const refresh = watchNetwork(ctx, life, (kind) => {
+let strength = null;
+const refresh = watchNetwork(ctx, life, (kind, signal) => {
     shown = kind;
+    strength = signal;
 });
 
 answer('Get', activeConnections(['/ac/1']));
@@ -94,6 +96,19 @@ check(shown === 'wired', `a failed GetAll keeps the icon: ${shown}`);
 spin(2200);
 answer('Get', activeConnections([]));
 check(shown === 'offline', `the retry shows the new state: ${shown}`);
+
+// A failed ActiveAccessPoint read shows Wi-Fi without a strength and reads again.
+refresh();
+answer('Get', activeConnections(['/ac/4']));
+answer('GetAll', active('802-11-wireless', ['/dev/1']));
+fail('Get');
+check(shown === 'wifi' && strength === null, `a failed access point read: ${shown} ${strength}`);
+spin(1200);
+answer('Get', activeConnections(['/ac/4']));
+answer('GetAll', active('802-11-wireless', ['/dev/1']));
+answer('Get', new GLib.Variant('(v)', [new GLib.Variant('o', '/ap/1')]));
+answer('Get', new GLib.Variant('(v)', [new GLib.Variant('y', 70)]));
+check(shown === 'wifi' && strength === 70, `the retry reads the strength: ${shown} ${strength}`);
 
 // NetworkManager leaving the bus hides the icon at once, and an answer still on
 // its way does not bring it back.

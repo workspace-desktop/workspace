@@ -1908,9 +1908,16 @@ export function watchNetwork(ctx, life, show) {
             }
             getProp(dev, NM_WIRELESS, 'ActiveAccessPoint', (ap) => {
                 if (g !== gen) return;
+                if (!ap) {
+                    // The read failed. Wi-Fi is up, so show that without a
+                    // strength and read again.
+                    set('wifi', null);
+                    failed();
+                    return;
+                }
                 const apPath = ap && ap.is_of_type(new GLib.VariantType('o')) ? ap.get_string()[0] : '/';
                 if (apPath === '/') {
-                    // Between access points: no strength to show, and a late update
+                    // Between access points. There is no strength to show, and a late update
                     // from the old one must not be shown either.
                     set('wifi', null);
                     return;
