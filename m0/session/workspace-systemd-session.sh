@@ -49,12 +49,14 @@ chmod 0700 "$_state_dir" 2>/dev/null || true
 # the same unbounded growth into .1, .2, .3.
 _log="$_state_dir/session.log"
 _log_max=$((256 * 1024 * 1024))
-# Only a plain file may sit at either log path. A symlink would send the log, and
-# every unit's StandardOutput=append:, wherever it points; a FIFO would block the
-# append below until a reader appears, and the login with it. Remove either before
-# anything opens the path. A directory is left alone and the writes just fail.
+# Only a plain file with a single name may sit at either log path. A symlink would
+# send the log, and every unit's StandardOutput=append:, wherever it points; a hard
+# link would append to and chmod another file; a FIFO would block the append below
+# until a reader appears, and the login with it. Remove the name before anything
+# opens the path. A directory is left alone and the writes just fail.
 for _f in "$_log" "$_log.1"; do
-    if [ -L "$_f" ] || { [ -e "$_f" ] && [ ! -f "$_f" ] && [ ! -d "$_f" ]; }; then
+    if [ -L "$_f" ] || { [ -e "$_f" ] && [ ! -f "$_f" ] && [ ! -d "$_f" ]; } \
+        || { [ -f "$_f" ] && [ "$(stat -c %h "$_f" 2>/dev/null || echo 1)" != 1 ]; }; then
         rm -f "$_f" 2>/dev/null || true
     fi
 done
@@ -255,8 +257,13 @@ if [ -n "${THESHELL_XWS_BIN:-}" ]; then
         && systemctl --user is-active --quiet workspace-x11.socket 2>/dev/null; then
         export DISPLAY=:12
         systemctl --user import-environment DISPLAY 2>/dev/null || true
+        # 20 s like the bulk update above, which left an empty DISPLAY there: a
+        # publish that times out leaves D-Bus-activated X11 clients without :12.
         if command -v dbus-update-activation-environment >/dev/null 2>&1; then
-            timeout 5 dbus-update-activation-environment DISPLAY 2>/dev/null || true
+            if ! timeout 20 dbus-update-activation-environment DISPLAY 2>/dev/null; then
+                echo "workspace: could not give DISPLAY=:12 to D-Bus activation;" \
+                     "D-Bus-activated X11 apps will not find a display" >&2
+            fi
         fi
     else
         unpublish_display

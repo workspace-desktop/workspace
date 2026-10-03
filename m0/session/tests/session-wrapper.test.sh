@@ -88,6 +88,14 @@ run_wrapper 1
 [ -f "$state/session.log" ] && [ ! -L "$state/session.log" ] || fail "a symlinked session.log was not replaced"
 [ "$(stat -c %a "$state/session.log")" = 600 ] || fail "the replaced session.log is $(stat -c %a "$state/session.log")"
 
+# A hard-linked log is unlinked, not appended to: the other name keeps its bytes and mode.
+rm -f "$state/session.log"; printf 'keep\n' > "$T/linked"; chmod 0644 "$T/linked"
+ln "$T/linked" "$state/session.log"
+run_wrapper 1
+[ "$(cat "$T/linked")" = keep ] || fail "the wrapper appended to a hard-linked session.log"
+[ "$(stat -c %a "$T/linked")" = 644 ] || fail "the wrapper chmodded a hard-linked session.log"
+[ "$(stat -c %h "$state/session.log")" = 1 ] || fail "a hard-linked session.log was not replaced"
+
 # A FIFO at the log path must not block the login.
 rm -f "$state/session.log"; mkfifo "$state/session.log"
 rc=0; timeout 30 env -i PATH="$T/bin" HOME="$T/home" CALLS="$T/calls" X11_UP=1 TARGET_FAIL=0 CRASHES=0 \

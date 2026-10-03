@@ -155,7 +155,9 @@ if [ "$BACKEND" = tty ]; then
         # Bound growth: the log appends across session restarts, and verbose Core
         # tracing would otherwise grow it without limit. Keep one 10MB generation.
         if [ "$(stat -c %s "$LOG_FILE" 2>/dev/null || echo 0)" -gt 10485760 ]; then
-            mv -fT "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || true
+            # -T: never into a directory at the .1 path. Truncate instead, so the
+            # 10MB bound holds either way.
+            mv -fT "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || : >"$LOG_FILE" 2>/dev/null || true
         fi
         # Creating the file also proves it is writable.
         if (umask 077 && : >>"$LOG_FILE") 2>/dev/null && chmod 0600 "$LOG_FILE" 2>/dev/null; then

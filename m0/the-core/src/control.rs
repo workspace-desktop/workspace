@@ -227,7 +227,12 @@ fn handle(line: &str, cmd_tx: &Sender<DbusCmd>, channel: Channel) -> String {
             ns: ns.to_string(),
         }) {
             Ok(()) => "OK".into(),
-            Err(_) => "ERR compositor gone".into(),
+            Err(e) => {
+                if let DbusCmd::ModalSecret { secret_b64, .. } = e.0 {
+                    wipe_string(secret_b64);
+                }
+                "ERR compositor gone".into()
+            }
         };
     }
 
