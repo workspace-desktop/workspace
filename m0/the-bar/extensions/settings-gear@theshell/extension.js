@@ -71,13 +71,11 @@ export function enable(ctx) {
         ctx.connect(wpBtn, 'clicked', () => {
             pop.popdown();
             try {
-                // setsid → its own session/group, so the dialog isn't tied to the bar's
-                // process group (the bar respawns on every config edit; an in-group dialog
-                // would be orphaned from teardown). It self-closes when the Core exits.
-                ctx.Gio.Subprocess.new(
-                    ['setsid', 'gjs', '-m', wpSettings],
-                    ctx.Gio.SubprocessFlags.NONE
-                );
+                // spawnDetached starts it outside the bar's cgroup, so a bar restart
+                // (every config edit) leaves the dialog open, and without the bar's
+                // layer-shell preload, which this plain GTK window does not use.
+                // It self-closes when the Core exits.
+                ctx.spawnDetached(['gjs', '-m', wpSettings], 'settings-gear: wallpaper settings');
             } catch (e) {
                 logError(e, '[settings-gear] could not launch wallpaper settings');
             }

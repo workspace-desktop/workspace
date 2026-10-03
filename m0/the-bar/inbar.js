@@ -29,6 +29,7 @@ import {
     extMoveToSlot,
 } from './items.js';
 import { makeTitle, makeChoiceRow } from './editor.js';
+import { spawnArgvOnCore, spawnOnCore } from '../the-launcher/apps.js';
 
 // Fixed-spacer stepper bounds — the same range the popup editor offers.
 const SPACER_MIN = 8;
@@ -169,10 +170,14 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
 
     function appendSystemEntries(list, close) {
         list.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL }));
+        // Through the launcher's helper, not a plain subprocess: that would leave
+        // the app in the bar's cgroup, where a bar restart kills it, and hand it
+        // the bar's gtk4-layer-shell LD_PRELOAD. The helper strips the preload and
+        // starts the app in app.slice under a systemd session, or in a session of
+        // its own (setsid) without one.
         const spawnDetached = (argv) => {
             try {
-                const launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE);
-                launcher.spawnv(['setsid', ...argv]);
+                spawnArgvOnCore(argv, `bar menu: ${GLib.path_get_basename(argv[0])}`);
             } catch (e) {
                 logError(e, 'bar: system menu spawn failed');
             }
@@ -204,7 +209,7 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
                 close();
                 if (tm.info) {
                     try {
-                        tm.info.launch([], null);
+                        spawnOnCore(tm.info);
                     } catch (e) {
                         logError(e, 'bar: task manager launch failed');
                     }

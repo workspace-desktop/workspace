@@ -12,6 +12,8 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
+import { ExecError, isScriptFlag, parseExec } from './exec-line.js';
+
 // Classify by how the .desktop's command launches it (for labels only).
 export function classify(commandline) {
     if (!commandline) return 'app';
@@ -53,6 +55,7 @@ export function reap(pid) {
 // non-file URIs for %u/%U, for a scheme handler (a browser for https:).
 // Returns the launched process's pid when the launch gave one (a direct spawn, or a
 // GIO launch that forked), else 0: a DBus activation hands the app to the session.
+// When the app starts once per file, that is the first one's pid.
 // `ctx`, when given, is the caller's launch context (a GdkAppLaunchContext from the
 // placeholder): the GIO paths launch through it, so a DBus activation carries the
 // token that context minted rather than none.
@@ -85,40 +88,64 @@ export function spawnOnCore(info, paths = [], uris = [], extraEnv = [], launchCt
         if (!info.launch(files, ctx)) throw new Error(`launch failed for ${info.get_id()}`);
         return ctx._launchedPid || 0;
     }
-    // Exec field codes per the Desktop Entry spec: file/URL ones are stripped (we
-    // launch with no files); %i %c %k expand; %% is a literal %.
+    // Split Exec into argv per the Desktop Entry spec and expand its field codes
+    // one argument at a time (exec-line.js; the-core's launch uses the same
+    // rules). Paths fill %f/%F; %u/%U get them as file:// URIs plus any `uris`.
+    // Every value becomes its own argv element and no shell runs, so a file
+    // name like `$(rm -rf ~)` stays a file name.
     const icon = info.get_icon();
     const iconName =
         icon instanceof Gio.ThemedIcon ? icon.get_names()[0]
         : icon instanceof Gio.FileIcon ? icon.get_file().get_path()
         : null;
     const desktopPath = typeof info.get_filename === 'function' ? info.get_filename() : null;
-    const name = info.get_name();
-    const qPaths = paths.map((p) => GLib.shell_quote(p)).join(' ');
-    const qUris = [...paths.map((p) => Gio.File.new_for_path(p).get_uri()), ...uris]
-        .map((u) => GLib.shell_quote(u))
-        .join(' ');
-    const stripped = cmd
-        .replace(/%%/g, '\x00')
-        .replace(/%i/g, iconName ? `--icon ${GLib.shell_quote(iconName)}` : '')
-        .replace(/%c/g, name ? GLib.shell_quote(name) : '')
-        .replace(/%k/g, desktopPath ? GLib.shell_quote(desktopPath) : '')
-        .replace(/%[fF]/g, qPaths)
-        .replace(/%[uU]/g, qUris)
-        .replace(/%[dDnNvm]/g, '')
-        .replace(/\x00/g, '%')
-        .trim();
-    const [ok, argv] = GLib.shell_parse_argv(stripped);
-    if (!ok || argv.length === 0) throw new Error(`unparseable Exec: ${cmd}`);
-    // An Exec with no file/URL field code still gets what it was asked to open,
-    // appended — GIO's rule (`Exec=gedit` opens the file handed to it). URIs as
-    // given when there are any, else the paths.
-    if (!/%[fFuU]/.test(cmd.replace(/%%/g, '')) && (paths.length || uris.length)) {
-        argv.push(...(uris.length ? [...paths.map((p) => Gio.File.new_for_path(p).get_uri()), ...uris] : paths));
+    const fileUris = paths.map((p) => Gio.File.new_for_path(p).get_uri());
+    // get_commandline() comes from GKeyFile, which already undid the string
+    // escapes, so parseExec gets the value as is.
+    const parse = (files, urls) => {
+        try {
+            return parseExec(cmd, {
+                files,
+                urls,
+                icon: iconName,
+                name: info.get_name(),
+                location: desktopPath,
+            });
+        } catch (e) {
+            if (e instanceof ExecError) throw new Error(`unparseable Exec for ${info.get_id() || '?'}: ${e.message}`);
+            throw e;
+        }
+    };
+    const parsed = parse(paths, [...fileUris, ...uris]);
+    let argvs = [parsed.argv];
+    if (!parsed.targets && (paths.length || uris.length)) {
+        // An Exec with no file/URL field code still gets what it was asked to
+        // open, appended. That is GIO's rule (`Exec=gedit` opens the file
+        // handed to it). URIs as given when there are any, else the paths.
+        // A line that ends in `-c` (`sh -c`, `sh -c"%f"`) gets an empty script
+        // first, so a file name never becomes the shell's script.
+        if (isScriptFlag(parsed.argv.at(-1))) parsed.argv.push('');
+        parsed.argv.push(...(uris.length ? [...fileUris, ...uris] : paths));
+    } else if (parsed.perTarget && paths.length + uris.length > 1) {
+        // %f and %u take one item, so the app starts once per item, as GIO
+        // does, instead of opening only the first.
+        argvs = [
+            ...paths.map((p, i) => parse([p], [fileUris[i]]).argv),
+            ...uris.map((u) => parse([], [u]).argv),
+        ];
     }
     // Path= is the directory the entry asked to start in (GIO honoured it too).
-    const workDir = typeof info.get_string === 'function' ? info.get_string('Path') : null;
-    return spawnArgvOnCore(argv, info.get_id() || '?', workDir || null, extraEnv);
+    // One that is relative, missing or not a directory is ignored, as the-core
+    // does: the app still starts, from our directory, instead of failing.
+    const path = typeof info.get_string === 'function' ? info.get_string('Path') : null;
+    const workDir = path && GLib.path_is_absolute(path) && GLib.file_test(path, GLib.FileTest.IS_DIR)
+        ? path : null;
+    let pid = 0;
+    for (const argv of argvs) {
+        const p = spawnArgvOnCore(argv, info.get_id() || '?', workDir, extraEnv);
+        pid ||= p;
+    }
+    return pid;
 }
 
 // Spawn an argv the way spawnOnCore does — the layer-shell preload stripped, into
@@ -180,9 +207,10 @@ export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null, ex
     // read, pasted into bug reports and shipped around — "did it even try, and with what
     // program" is what this has to answer, and it does not need the names of somebody's
     // documents to answer it.
+    // The app's own program, not the systemd-run or setsid wrapper in front of it.
     log(
-        `spawnOnCore: ${label} -> ${launchArgv[0] || '?'}`
-        + ` (${Math.max(0, launchArgv.length - 1)} arg(s))`
+        `spawnOnCore: ${label} -> ${argv[0] || '?'}`
+        + ` (${Math.max(0, argv.length - 1)} arg(s))`
     );
     // Detach the app's stdio from ours (mirrors the-core's launch). Every shell
     // component writes to the session's single session.log, so an app that inherits
@@ -198,7 +226,9 @@ export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null, ex
             | GLib.SpawnFlags.STDERR_TO_DEV_NULL,
         null
     );
-    return ok && Number.isInteger(pid) && pid > 0 ? pid : 0;
+    if (!ok || !Number.isInteger(pid) || pid <= 0) return 0;
+    if (!usesAppSlice()) recordLaunchedApp(pid);
+    return pid;
 }
 
 // Open a file or URI with its default handler, ON the Core: the handler is
@@ -236,11 +266,17 @@ export function openUriOnCore(uri) {
 }
 
 // Prefix argv with `systemd-run --user --scope --slice=app.slice` when the
-// session is systemd-managed (THESHELL_APP_SLICE=1) and systemd-run exists;
-// otherwise return argv unchanged (nested / dev-supervisor path).
+// session is systemd-managed (THESHELL_APP_SLICE=1) and systemd-run exists.
+// Otherwise (nested / dev-supervisor path) prefix `setsid` when it exists: the
+// dev supervisor restarts a component by killing its whole process group, and
+// an app left in the bar's or wallpaper's group would die with it. A freshly
+// spawned child is never a group leader, so setsid execs in place and the pid
+// the caller gets back is still the app's.
+// The dev supervisor still stops these apps at shutdown: see recordLaunchedApp.
 export function appSliceArgv(argv) {
-    if (GLib.getenv('THESHELL_APP_SLICE') !== '1') return argv;
-    if (!GLib.find_program_in_path('systemd-run')) return argv;
+    if (!usesAppSlice()) {
+        return GLib.find_program_in_path('setsid') ? ['setsid', '--', ...argv] : argv;
+    }
     return ['systemd-run', '--user', '--scope', '--quiet', '--collect',
         '--slice=app.slice',
         // Reaped on logout (BindsTo the session), untouched by a compositor
@@ -248,6 +284,53 @@ export function appSliceArgv(argv) {
         '--property=After=workspace-session.target',
         '--property=BindsTo=workspace-session.target',
         '--', ...argv];
+}
+
+// Whether launches go into app.slice (a systemd session with systemd-run).
+export function usesAppSlice() {
+    return GLib.getenv('THESHELL_APP_SLICE') === '1' && GLib.find_program_in_path('systemd-run') !== null;
+}
+
+// Field 22 of /proc/<pid>/stat: the start time in clock ticks since boot, as a
+// string, or null when the process is gone. Fields are counted after the last
+// ')', because the command name may hold spaces and parentheses.
+export function procStartTime(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return null;
+    try {
+        const [ok, bytes] = GLib.file_get_contents(`/proc/${pid}/stat`);
+        if (!ok) return null;
+        const text = new TextDecoder().decode(bytes);
+        const fields = text.slice(text.lastIndexOf(')') + 2).trim().split(' ');
+        const start = fields[19]; // fields[0] is field 3
+        return start && /^[0-9]+$/.test(start) ? start : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+// Record a launched app for the dev supervisor, which exports
+// THESHELL_APP_PIDS_FILE. Without app.slice the app runs in a session of its
+// own, outside the process groups the supervisor kills at shutdown, so the
+// supervisor reads "<pid> <starttime>" lines from this file and stops each app
+// whose start time still matches (m0/session/lib/dev-app-pids.sh). The file is
+// created private (0600); each record is one short append. Returns whether a
+// line was written. Never throws: a launch must not fail over bookkeeping.
+export function recordLaunchedApp(pid, file = GLib.getenv('THESHELL_APP_PIDS_FILE')) {
+    if (!file || !GLib.path_is_absolute(file)) return false;
+    const start = procStartTime(pid);
+    if (start === null) return false; // already gone: nothing to stop later
+    try {
+        const stream = Gio.File.new_for_path(file).append_to(Gio.FileCreateFlags.PRIVATE, null);
+        try {
+            stream.write_all(new TextEncoder().encode(`${pid} ${start}\n`), null);
+        } finally {
+            stream.close(null);
+        }
+        return true;
+    } catch (e) {
+        logError(e, 'apps: could not record a launched app for the supervisor');
+        return false;
+    }
 }
 
 // mtime (unix seconds) of a path, or 0 when unreadable — sorts degrade, never throw.
@@ -358,6 +441,7 @@ export function scanAppImages(apps) {
                         null
                     );
                     reap(pid); // no zombies in a resident process
+                    if (!usesAppSlice()) recordLaunchedApp(pid);
                     return Number.isInteger(pid) && pid > 0 ? pid : 0;
                 },
             });
