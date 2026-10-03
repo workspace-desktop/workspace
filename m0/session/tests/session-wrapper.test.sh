@@ -78,6 +78,23 @@ run_wrapper 1
 [ "$(stat -c %a "$state")" = 700 ] || fail "new state dir is $(stat -c %a "$state")"
 [ "$(stat -c %a "$state/session.log")" = 600 ] || fail "new session.log is $(stat -c %a "$state/session.log")"
 
+# A symlinked log is replaced, not followed: nothing reaches the target, which keeps
+# its mode, and the new log is a private regular file.
+rm -f "$state/session.log"; : > "$T/elsewhere"; chmod 0644 "$T/elsewhere"
+ln -s "$T/elsewhere" "$state/session.log"
+run_wrapper 1
+[ ! -s "$T/elsewhere" ] || fail "the wrapper wrote through a symlinked session.log"
+[ "$(stat -c %a "$T/elsewhere")" = 644 ] || fail "the wrapper changed a symlink target's mode"
+[ -f "$state/session.log" ] && [ ! -L "$state/session.log" ] || fail "a symlinked session.log was not replaced"
+[ "$(stat -c %a "$state/session.log")" = 600 ] || fail "the replaced session.log is $(stat -c %a "$state/session.log")"
+
+# A FIFO at the log path must not block the login.
+rm -f "$state/session.log"; mkfifo "$state/session.log"
+rc=0; timeout 30 env -i PATH="$T/bin" HOME="$T/home" CALLS="$T/calls" X11_UP=1 TARGET_FAIL=0 CRASHES=0 \
+    XDG_RUNTIME_DIR="$T/run" bash "$WRAPPER" >/dev/null 2>&1 || rc=$?
+[ "$rc" = 0 ] || fail "a FIFO session.log blocked or failed the login (exit $rc)"
+[ -f "$state/session.log" ] || fail "a FIFO session.log was not replaced"
+
 # --- DISPLAY --------------------------------------------------------------------
 run_wrapper 1
 scrub=$(first 'unset-environment DISPLAY$'); imp=$(first 'import-environment')
@@ -96,6 +113,12 @@ grep 'import-environment' "$T/calls" | grep -v 'import-environment DISPLAY$' | g
 # before the reservation is attempted.
 clear=$(first 'dbus DISPLAY= '); res=$(first 'start workspace-x11.socket')
 [ -n "$clear" ] && [ "$clear" -lt "$res" ] || fail "D-Bus DISPLAY not cleared before reserving :12"
+# The 20 s bulk update clears it as well, so one successful D-Bus call is enough,
+# and the empty value --systemd sets in the user manager is unset right after.
+bulk=$(first '^dbus --systemd ')
+[ -n "$bulk" ] && sed -n "${bulk}p" "$T/calls" | grep -q ' DISPLAY= ' || fail "the bulk D-Bus update does not clear DISPLAY"
+sed -n "$((bulk + 1))p" "$T/calls" | grep -qx 'systemctl --user unset-environment DISPLAY' \
+    || fail "DISPLAY= from the bulk update was left in the user manager"
 
 run_wrapper 0
 grep -q 'import-environment DISPLAY$' "$T/calls" && fail "DISPLAY published without the socket"

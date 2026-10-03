@@ -49,8 +49,18 @@ chmod 0700 "$_state_dir" 2>/dev/null || true
 # the same unbounded growth into .1, .2, .3.
 _log="$_state_dir/session.log"
 _log_max=$((256 * 1024 * 1024))
+# Only a plain file may sit at either log path. A symlink would send the log, and
+# every unit's StandardOutput=append:, wherever it points; a FIFO would block the
+# append below until a reader appears, and the login with it. Remove either before
+# anything opens the path. A directory is left alone and the writes just fail.
+for _f in "$_log" "$_log.1"; do
+    if [ -L "$_f" ] || { [ -e "$_f" ] && [ ! -f "$_f" ] && [ ! -d "$_f" ]; }; then
+        rm -f "$_f" 2>/dev/null || true
+    fi
+done
 if _sz=$(stat -c %s "$_log" 2>/dev/null) && [ "$_sz" -gt "$_log_max" ] 2>/dev/null; then
-    mv -f "$_log" "$_log.1" 2>/dev/null || : > "$_log" 2>/dev/null || true
+    # -T: never move the log INTO a directory that sits at the .1 path.
+    mv -fT "$_log" "$_log.1" 2>/dev/null || : > "$_log" 2>/dev/null || true
 fi
 # A start marker, so "did the session script even run?" is answerable from the log
 # alone. A login that fails BEFORE this line failed outside Workspace (the display
@@ -115,11 +125,18 @@ if command -v dbus-update-activation-environment >/dev/null 2>&1; then
     # slow should still get the new values: 20 s covers a loaded login, and a
     # failure is logged, because D-Bus-activated services (portals among them)
     # would then start with the previous session's display values.
+    #
+    # DISPLAY= goes along too. The 5 s clear in unpublish_display above may have
+    # timed out on the same slow bus, and then a previous session's DISPLAY=:12
+    # would survive here, pointing D-Bus-activated X11 clients at a display that is
+    # not ours until part 2 reserves it. --systemd sets the empty value in the user
+    # manager as well, so it is unset there again right after.
     # shellcheck disable=SC2086  # word-splitting $vars into args is intentional
-    if ! timeout 20 dbus-update-activation-environment --systemd $vars 2>/dev/null; then
+    if ! timeout 20 dbus-update-activation-environment --systemd $vars DISPLAY= 2>/dev/null; then
         echo "workspace-session: could not update the D-Bus activation environment;" \
              "D-Bus-activated services may not find this session's display" >&2
     fi
+    systemctl --user unset-environment DISPLAY 2>/dev/null || true
 fi
 
 # Teardown must be armed BEFORE anything starts: the failed-start exit below is
