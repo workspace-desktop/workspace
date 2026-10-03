@@ -19,9 +19,11 @@ const check = (c, m) => {
 };
 
 const calls = [];
+let noAutoStart = true; // every call so far asked D-Bus not to start NetworkManager
 const signals = [];
 const sys = {
-    call(_name, path, _iface, method, _params, _type, _flags, _timeout, _cancel, cb) {
+    call(_name, path, _iface, method, _params, _type, flags, _timeout, _cancel, cb) {
+        if (!(flags & Gio.DBusCallFlags.NO_AUTO_START)) noAutoStart = false;
         calls.push({ path, method, cb });
     },
     call_finish(res) {
@@ -107,6 +109,7 @@ spin(400);
 answer('Get', activeConnections(['/ac/3']));
 answer('GetAll', active('802-3-ethernet'));
 check(shown === 'wired', `NetworkManager back: ${shown}`);
+check(noAutoStart, 'no read can start NetworkManager');
 
 cancel.cancel();
 for (const f of cleanups) f();

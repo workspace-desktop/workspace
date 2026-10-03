@@ -1872,13 +1872,15 @@ export function watchNetwork(ctx, life, show) {
         }
         done(v);
     };
+    // NO_AUTO_START: a read that lands after NetworkManager stopped (a queued
+    // refresh, a retry) must not start it again through D-Bus activation.
     const getProp = (path, iface, prop, done) => sys.call(NM_NAME, path, PROPS_IFACE, 'Get',
         new GLib.Variant('(ss)', [iface, prop]), new GLib.VariantType('(v)'),
-        Gio.DBusCallFlags.NONE, 5000, life.cancel,
+        Gio.DBusCallFlags.NO_AUTO_START, 5000, life.cancel,
         reply(done, (r) => r.get_child_value(0).get_variant()));
     const getAll = (path, iface, done) => sys.call(NM_NAME, path, PROPS_IFACE, 'GetAll',
         new GLib.Variant('(s)', [iface]), new GLib.VariantType('(a{sv})'),
-        Gio.DBusCallFlags.NONE, 5000, life.cancel,
+        Gio.DBusCallFlags.NO_AUTO_START, 5000, life.cancel,
         reply(done, (r) => r.get_child_value(0)));
     const str = (v) => (v && v.is_of_type(new GLib.VariantType('s')) ? v.get_string()[0] : '');
     const u32 = (v) => (v && v.is_of_type(new GLib.VariantType('u')) ? v.get_uint32() : -1);
