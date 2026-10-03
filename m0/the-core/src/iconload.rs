@@ -201,7 +201,8 @@ fn rasterise(key: &IconKey) -> Option<Vec<u8>> {
 pub struct IconWorker {
     requests: Option<SyncSender<IconKey>>,
     /// Set when the worker could not be started (thread or event source). Icons
-    /// then stay placeholders instead of retrying the setup every frame.
+    /// then stay placeholders instead of retrying the setup every frame; a
+    /// request returns [`Requested::Unavailable`] at once.
     failed: bool,
 }
 
@@ -212,7 +213,7 @@ pub enum Requested {
     Queued,
     /// The queue is full: ask again on a later frame.
     Busy,
-    /// No worker can run: treat the icon as missing.
+    /// No worker can run: keep drawing the placeholder.
     Unavailable,
 }
 

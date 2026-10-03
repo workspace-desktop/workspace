@@ -326,7 +326,9 @@ pub struct OverviewChrome {
     sel_round: Option<((i32, i32, bool), MemoryRenderBuffer)>,
     /// The rounded square an app tile shows while its icon is still loading,
     /// keyed by (theme, buffer scale) so it is as sharp as the icon after it.
-    icon_placeholder: Option<((bool, i32), MemoryRenderBuffer)>,
+    /// One per scale, so screens of different scales do not redraw it in
+    /// turn every frame; entries for the other theme are dropped.
+    icon_placeholder: Vec<((bool, i32), MemoryRenderBuffer)>,
     /// Full-screen dim while a query is live (GNOME darkens behind results).
     search_dim: SolidColorBuffer,
     /// Inverse-rounded corner patches (TL, TR, BL, BR) in the backdrop color,
@@ -354,7 +356,7 @@ impl Default for OverviewChrome {
             search_ring: SolidColorBuffer::new((0, 0), [0.0; 4]),
             pill_round: None,
             sel_round: None,
-            icon_placeholder: None,
+            icon_placeholder: Vec::new(),
             search_dim: SolidColorBuffer::new((0, 0), [0.0; 4]),
             tile_corners: None,
             peek_fills: Vec::new(),
@@ -2263,19 +2265,21 @@ where
                             match state.overview.icon_worker.request(&icon_key, &state.loop_handle) {
                                 Requested::Queued => state.overview.app_icons.mark_pending(icon_key),
                                 // Asked again on a later frame; replies in flight bring one.
-                                Requested::Busy => {}
-                                Requested::Unavailable => {
-                                    state.overview.app_icons.insert(icon_key, None);
-                                    placeholder = false;
-                                }
+                                // Without a worker the tile keeps the placeholder:
+                                // asking again returns at once.
+                                Requested::Busy | Requested::Unavailable => {}
                             }
                         }
                     }
                 }
                 if placeholder {
                     let key = (dark, icon_scale);
-                    let stale = !matches!(&state.overview.chrome.icon_placeholder, Some((k, _)) if *k == key);
-                    if stale {
+                    let cache = &mut state.overview.chrome.icon_placeholder;
+                    if !cache.iter().any(|(k, _)| *k == key) {
+                        cache.retain(|((d, _), _)| *d == dark);
+                        if cache.len() >= 4 {
+                            cache.remove(0);
+                        }
                         let col = if dark { [1.0, 1.0, 1.0, 0.10] } else { [0.0, 0.0, 0.0, 0.08] };
                         let px = APP_ICON * icon_scale;
                         let rgba = rounded_rect_rgba(px, px, 10.0 * icon_scale as f32, col);
@@ -2287,9 +2291,9 @@ where
                             Transform::Normal,
                             None,
                         );
-                        state.overview.chrome.icon_placeholder = Some((key, buf));
+                        cache.push((key, buf));
                     }
-                    if let Some((_, buf)) = &state.overview.chrome.icon_placeholder {
+                    if let Some((_, buf)) = cache.iter().find(|(k, _)| *k == key) {
                         if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                             renderer,
                             icon_loc,
