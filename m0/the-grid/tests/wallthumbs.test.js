@@ -4,7 +4,7 @@
 // every async ordering below is exact: a reopen while a decode runs, a file
 // changing or going away mid-decode, two card sizes for one path.
 import System from 'system';
-import { createWallThumbs } from '../wallthumbs.js';
+import { createWallThumbs, oneAtATime } from '../wallthumbs.js';
 
 let failures = 0;
 const check = (name, ok) => { if (ok) print(`ok - ${name}`); else { failures++; print(`FAIL - ${name}`); } };
@@ -221,6 +221,24 @@ function harness() {
     b.beginOpen();
     for (const p of ['/a', '/b', '/c', '/d', '/e']) b.request(p, 96, () => {});
     check('the cache is bounded', b.size() === 3);
+}
+
+{
+    // Decodes run one at a time, in order; a run that throws lets the next start.
+    const running = [];
+    const got = [];
+    const serial = oneAtATime((name, done) => {
+        if (name === 'boom') throw new Error('test: decode throws');
+        running.push({ name, done });
+    });
+    for (const n of ['a', 'boom', 'b']) serial(n, (r) => got.push(`${n}=${r}`));
+    check('only the first decode starts', running.length === 1 && running[0].name === 'a');
+    running.shift().done('A');
+    check('a throwing decode ends with null and the next starts',
+        got.join(',') === 'a=A,boom=null' && running.length === 1 && running[0].name === 'b');
+    running[0].done('B');
+    running[0].done('again');
+    check('a second done call is ignored', got.join(',') === 'a=A,boom=null,b=B');
 }
 
 if (failures) { print(`${failures} failure(s)`); System.exit(1); }

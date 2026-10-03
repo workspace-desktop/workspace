@@ -47,9 +47,49 @@ export function gioStat(path, done) {
         });
 }
 
+// Wrap `run(...args, done)` so one call runs at a time: a later call waits
+// until the one before it called `done`. A `run` that throws counts as done
+// with null.
+export function oneAtATime(run) {
+    const queue = []; // [args, done] waiting to run
+    let busy = false;
+    const pump = () => {
+        if (busy || queue.length === 0) return;
+        busy = true;
+        const [args, done] = queue.shift();
+        let ended = false;
+        const end = (result) => {
+            if (ended) return;
+            ended = true;
+            busy = false;
+            try {
+                done(result);
+            } finally {
+                pump();
+            }
+        };
+        try {
+            run(...args, end);
+        } catch (e) {
+            logError(e, 'the-grid: wallpaper decode failed');
+            end(null);
+        }
+    };
+    return (...args) => {
+        const done = args.pop();
+        queue.push([args, done]);
+        pump();
+    };
+}
+
 // Decode `path` at height `targetH` off the main loop, to `done(texture|null)`:
 // read the header for the pixel cap, then stream-decode at the card height.
-export function pixbufDecode(path, targetH, done) {
+// One decode runs at a time: the loader holds the full image until it scales,
+// up to MAX_WALL_PIXELS * 4 bytes, and cards with different wallpapers would
+// otherwise each hold one at once.
+export const pixbufDecode = oneAtATime(decodeOnce);
+
+function decodeOnce(path, targetH, done) {
     GdkPixbuf.Pixbuf.get_file_info_async(path, null, (_src, infoRes) => {
         let w = 0, h = 0;
         try {
