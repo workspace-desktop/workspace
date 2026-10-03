@@ -86,6 +86,17 @@ release('org.mpris.MediaPlayer2.early');
 spin(400);
 check(!res.widget.visible, 'hidden once the player leaves');
 if (haveStats) check(stats() <= withOne - 1, `player's rule dropped ${stats()} vs ${withOne}`);
+// A player that takes its name before it exports the object: the first read
+// fails, and the retry a second later finds it.
+const conn3 = Gio.DBusConnection.new_for_address_sync(GLib.getenv('DBUS_SESSION_BUS_ADDRESS'), Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, null, null);
+conn3.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'RequestName', new GLib.Variant('(su)', ['org.mpris.MediaPlayer2.late', 4]), null, 0, -1, null);
+spin(300);
+check(res.widget.visible && label.text === 'late', `shown by name before its object answers: ${label.text}`);
+title = 'Late Song';
+conn3.register_object('/org/mpris/MediaPlayer2', iface, null, (c, s, p, i, prop) => prop === 'PlaybackStatus' ? new GLib.Variant('s', status) : meta(), null);
+spin(1500);
+check(label.text === 'Late Song', `a failed first read is retried: ${label.text}`);
+
 for (const f of cleanups) f();
 spin(200);
 if (haveStats) check(stats() <= base, `all rules dropped after cleanup ${stats()} vs ${base}`);

@@ -96,20 +96,6 @@ const here = dirname(fileURLToPath(import.meta.url));
     assert.ok(!run('\tid: 5\n\ttype: PipeWire:Interface:Node (version 3)').some(Boolean));
 }
 
-// --- pw-mon: past the node cap, unknown removals trigger --------------------------
-
-{
-    const feed = pwMonNodeEvents(2);
-    const run = (text) => text.split('\n').map((l) => feed(l)).filter(Boolean).length;
-    const add = (id) => `added:\n\tid: ${id}\n\ttype: PipeWire:Interface:Node (version 3)`;
-    assert.equal(run(add(1)) + run(add(2)), 2);
-    assert.equal(run('removed:\n\tid: 50'), 0, 'not full yet: an unknown id is ignored');
-    assert.equal(run(add(1)), 1, 'a known id again does not overflow the set');
-    assert.equal(run('removed:\n\tid: 50'), 0, 'still not overflowed');
-    assert.equal(run(add(3)), 1, 'past the cap an added node still triggers');
-    assert.equal(run('removed:\n\tid: 3'), 1, 'and its removal triggers too');
-}
-
 // --- line splitter: bounded lines from raw chunks ----------------------------------
 
 {

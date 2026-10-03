@@ -10,6 +10,7 @@ const PROPS_IFACE = 'org.freedesktop.DBus.Properties';
 const MPRIS_PATH = '/org/mpris/MediaPlayer2';
 const MAX_CHARS = 40;
 const RENDER_MS = 100;
+const FETCH_RETRY_MS = [1000, 2000, 4000, 8000];
 
 export function enable(ctx) {
     const { Gtk, GLib, Gio } = ctx;
@@ -127,7 +128,9 @@ export function enable(ctx) {
     // one already applied, or one for a player that left, is dropped. Older answers
     // are not dropped just for being older, so a player that invalidates faster
     // than it answers still gets shown.
-    const fetch = (name, p) => {
+    // A failed read (a timeout, or the object not exported yet) is tried again
+    // after 1, 2, 4 and 8 s; meanwhile the player shows as stopped.
+    const fetch = (name, p, attempt = 0) => {
         const gen = ++p.gen;
         Gio.DBus.session.call(name, MPRIS_PATH, PROPS_IFACE, 'GetAll',
             new GLib.Variant('(s)', [PLAYER_IFACE]), new GLib.VariantType('(a{sv})'),
@@ -136,13 +139,19 @@ export function enable(ctx) {
                 try {
                     props = c.call_finish(res).get_child_value(0);
                 } catch (e) {
-                    props = null; // no such object: listed by name, shown as stopped
+                    props = null;
                 }
                 if (disposed || players.get(name) !== p || gen < p.applied) return;
                 p.applied = gen;
                 if (props) {
                     p.status = props.lookup_value('PlaybackStatus', null);
                     p.meta = props.lookup_value('Metadata', null);
+                } else if (attempt < FETCH_RETRY_MS.length) {
+                    ctx.timeoutAdd(FETCH_RETRY_MS[attempt], () => {
+                        // Only if no newer read started and the player is still here.
+                        if (!disposed && players.get(name) === p && gen === p.gen) fetch(name, p, attempt + 1);
+                        return GLib.SOURCE_REMOVE;
+                    });
                 }
                 if (!p.ready) {
                     p.ready = true;

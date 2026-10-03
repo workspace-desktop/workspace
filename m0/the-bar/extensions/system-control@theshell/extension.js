@@ -303,12 +303,13 @@ export function parseDdcDisplays(out) {
 // the id. Returns a line feeder that answers true when a node was added or a known
 // node was removed. Only nodes count: every pw-cli or wpctl run adds and removes a
 // Client object, so reacting to those would make the privacy probe trigger itself.
-// Once PW_MAX_NODES ids are stored, new ones are not, and from then on a removal of
-// an id that is not stored also answers true: it may be one of the unstored nodes.
+// Past PW_MAX_NODES an added node still triggers but is not stored, so its removal
+// does not. A removal of an unknown id cannot trigger instead: a "removed:" block
+// carries no type, and every pw-cli run ends with one for its own client, so the
+// probe would trigger itself forever. Opening the panel re-reads privacy anyway.
 const PW_MAX_NODES = 8192;
-export function pwMonNodeEvents(maxNodes = PW_MAX_NODES) {
+export function pwMonNodeEvents() {
     const nodes = new Set();
-    let overflowed = false;
     let kind = null; // header of the block being read, until its id/type is seen
     let id = null;
     return (line) => {
@@ -325,7 +326,7 @@ export function pwMonNodeEvents(maxNodes = PW_MAX_NODES) {
             id = m[1];
             if (kind === 'removed') {
                 kind = null;
-                return nodes.delete(id) || overflowed;
+                return nodes.delete(id);
             }
             return false;
         }
@@ -334,8 +335,7 @@ export function pwMonNodeEvents(maxNodes = PW_MAX_NODES) {
             const added = kind === 'added';
             kind = null;
             if (!isNode || !added) return false;
-            if (nodes.size < maxNodes) nodes.add(id);
-            else if (!nodes.has(id)) overflowed = true;
+            if (nodes.size < PW_MAX_NODES) nodes.add(id);
             return true;
         }
         return false;
