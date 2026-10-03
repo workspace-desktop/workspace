@@ -233,6 +233,9 @@ pub struct SurfaceData {
     /// NEWER flip already in flight — that would `frame_submitted()` a frame
     /// early for the wrong generation.
     pub synthetic_flips: u32,
+    /// What the planes other than the cursor showed at the last non-empty frame,
+    /// see [`PlaneCommits`].
+    pub last_planes: Option<PlaneCommits>,
     global: GlobalId,
 }
 
@@ -369,18 +372,26 @@ pub fn init_udev(
     // renderer-generic offscreen path the winit backend uses, borrowing whichever GPU
     // drives the space's first output. Installed here (not in device_added) so they
     // keep working across GPU hotplug — each call re-resolves the backend.
-    data.state.capture_hook = Some(std::rc::Rc::new(|state: &mut TheCore, region, cursor| {
-        capture_with(state, region, None, |state, renderer, output, local| {
-            crate::screenshot::capture_offscreen(
-                state,
-                renderer,
-                output,
-                local,
-                crate::screenshot::CaptureScene { cursor, upright: false },
-            )
-        })
-        .flatten()
-    }));
+    data.state.capture_hook = Some(std::rc::Rc::new(
+        |state: &mut TheCore,
+         region,
+         cursor,
+         target: &mut Option<crate::screenshot::CaptureTarget>,
+         sink: &mut dyn crate::screenshot::CaptureSink| {
+            capture_with(state, region, None, |state, renderer, output, local| {
+                crate::screenshot::capture_offscreen(
+                    state,
+                    renderer,
+                    output,
+                    local,
+                    crate::screenshot::CaptureScene { cursor, upright: false },
+                    Some(target),
+                    sink,
+                )
+            })
+            .unwrap_or(false)
+        },
+    ));
     data.state.screenshot_hook = Some(std::rc::Rc::new(
         |state: &mut TheCore, region, path: &std::path::Path, want: Option<&str>| {
             capture_with(state, region, want, |state, renderer, output, local| {
@@ -1410,6 +1421,7 @@ fn create_connector_surface(
             vblank_streak: 0,
             vblankless: false,
             synthetic_flips: 0,
+            last_planes: None,
             global,
         },
     ))
@@ -1517,6 +1529,52 @@ pub(crate) fn capture_with<T>(
         backend.renderer = Some(renderer);
     }
     Some(out)
+}
+
+/// The content of each non-cursor plane in one DRM frame: the primary plane's
+/// damage commit when it was rendered into (no element id, no geometry), else the
+/// scanned-out element's id, commit and place, then each overlay plane's element.
+/// Commits only move forward, so two frames with equal lists and the same output
+/// transform show the same content outside the cursor plane. The transform is there
+/// for a scanned-out element: a 180° turn changes neither its commit nor its place.
+#[derive(Debug, PartialEq)]
+pub struct PlaneCommits {
+    transform: smithay::utils::Transform,
+    planes: Vec<(
+        Option<smithay::backend::renderer::element::Id>,
+        smithay::backend::renderer::utils::CommitCounter,
+        smithay::utils::Rectangle<i32, smithay::utils::Physical>,
+    )>,
+}
+
+fn plane_commits<B, F, E>(
+    frame: &smithay::backend::drm::compositor::RenderFrameResult<'_, B, F, E>,
+    transform: smithay::utils::Transform,
+) -> PlaneCommits
+where
+    B: smithay::backend::allocator::Buffer,
+    F: smithay::backend::drm::Framebuffer,
+    E: smithay::backend::renderer::element::Element,
+{
+    use smithay::backend::drm::compositor::PrimaryPlaneElement;
+    // A moved element keeps its commit; its geometry tells the frames apart. Scale 1
+    // is enough for that, the planes hold physical positions already.
+    let one = smithay::utils::Scale::from(1.0);
+    let element = |e: &E| (Some(e.id().clone()), e.current_commit(), e.geometry(one));
+    let primary = match &frame.primary_element {
+        PrimaryPlaneElement::Swapchain(e) => (None, e.damage.current_commit(), Default::default()),
+        PrimaryPlaneElement::Element(e) => element(e),
+    };
+    let planes = std::iter::once(primary)
+        .chain(frame.overlay_elements.iter().map(|e| element(e)))
+        .collect();
+    PlaneCommits { transform, planes }
+}
+
+/// Did a non-empty DRM frame change what an offscreen capture without the cursor
+/// shows? Not if no plane but the cursor plane changed since the last one.
+fn frame_changes_content(now: &PlaneCommits, last: Option<&PlaneCommits>) -> bool {
+    last != Some(now)
 }
 
 /// Render every surface that has pending damage and isn't mid-flip. Scheduled by
@@ -1652,6 +1710,12 @@ fn paint_surface(
     .into_iter()
     .map(Into::into)
     .collect();
+    // The system modal sits directly under the cursor, above everything else.
+    elements.extend(
+        crate::overview::modal_elements(state, renderer, view_output)
+            .into_iter()
+            .map(|e| UdevOutputElements::Scene(crate::scene::SceneElement::Surface(e))),
+    );
 
     if state.overview_render_active() || { if state.ws_slide.is_some() && !state.ws_slide_anim_active() { state.ws_slide = None; /* ws_slide settled */ } state.ws_slide_active_for(view_output) } {
         // Overview mode: the scene is recomposed (backdrop, the shrunken rounded tile,
@@ -1877,7 +1941,31 @@ fn paint_surface(
         }
     }
     let frame_is_empty = frame.is_empty;
+    let planes = (!frame_is_empty).then(|| plane_commits(&frame, output.current_transform()));
     drop(frame); // release the &compositor borrow before re-borrowing state.udev below
+    if let Some(planes) = planes {
+        let changed = match state
+            .udev
+            .as_mut()
+            .and_then(|u| u.backends.get_mut(&node))
+            .and_then(|b| b.surfaces.get_mut(&crtc))
+        {
+            Some(s) => {
+                let changed = frame_changes_content(&planes, s.last_planes.as_ref());
+                s.last_planes = Some(planes);
+                changed
+            }
+            None => true,
+        };
+        // Wakes copy_with_damage requests held for this output (a timer serves
+        // them; the renderer is checked out right now). A frame that only moved the
+        // hardware cursor wakes nothing here: captures without the cursor would
+        // rebuild the scene to find no damage, and `screencopy_cursor_moved` already
+        // wakes the ones that draw it.
+        if changed {
+            state.screencopy_output_damaged(output);
+        }
+    }
     // `throttle` is inert here (the scanout closure always matches) — just future-proofing; the
     // real anti-spin is the vblank-gated queue_frame loop below.
     let throttle = Some(Duration::from_millis(16));
@@ -2672,6 +2760,7 @@ pub(crate) fn realize_output_config(state: &mut TheCore) {
                 },
             );
             pointer.frame(state);
+            state.screencopy_cursor_moved(pos, pointer.current_location());
         }
     }
 }
@@ -3239,6 +3328,43 @@ mod tests {
     const HDMI: Interface = Interface::HDMIA;
     const NONE: (u32, u32) = (0, 0);
     const LG: (u32, u32) = (600, 340);
+
+    #[test]
+    fn a_cursor_only_frame_changes_no_capture_content() {
+        use super::{frame_changes_content, PlaneCommits};
+        use smithay::backend::renderer::{element::Id, utils::CommitCounter};
+        use smithay::utils::{Physical, Rectangle, Transform};
+        let sig = |planes| PlaneCommits { transform: Transform::Normal, planes };
+        let a = CommitCounter::default();
+        let mut b = a;
+        b.increment();
+        let (window, bar) = (Id::new(), Id::new());
+        let at = |x: i32| Rectangle::<i32, Physical>::new((x, 0).into(), (10, 10).into());
+        let whole = Rectangle::default();
+        // The primary plane skipped its render: only the cursor plane moved.
+        let rendered = sig(vec![(None, a, whole)]);
+        assert!(!frame_changes_content(&rendered, Some(&rendered)));
+        // The primary plane rendered damage, or this is the first frame.
+        assert!(frame_changes_content(&sig(vec![(None, b, whole)]), Some(&rendered)));
+        assert!(frame_changes_content(&rendered, None));
+        // Direct scan-out and an overlay plane, both unchanged, then a new buffer,
+        // then the same buffer moved.
+        let scanout = sig(vec![(Some(window.clone()), a, at(0)), (Some(bar.clone()), a, at(0))]);
+        assert!(!frame_changes_content(&scanout, Some(&scanout)));
+        let new_bar = sig(vec![(Some(window.clone()), a, at(0)), (Some(bar.clone()), b, at(0))]);
+        assert!(frame_changes_content(&new_bar, Some(&scanout)));
+        let moved_bar = sig(vec![(Some(window.clone()), a, at(0)), (Some(bar), a, at(5))]);
+        assert!(frame_changes_content(&moved_bar, Some(&scanout)));
+        // The window left direct scan-out: the primary plane is rendered again.
+        let left = sig(vec![(Some(window.clone()), a, at(0))]);
+        assert!(frame_changes_content(&sig(vec![(None, a, whole)]), Some(&left)));
+        // A scanned-out element on an output turned by 180°: same commit, same place.
+        let turned = PlaneCommits {
+            transform: Transform::_180,
+            planes: vec![(Some(window), a, at(0))],
+        };
+        assert!(frame_changes_content(&turned, Some(&left)));
+    }
 
     #[test]
     fn only_the_kernels_own_no_edid_counts_as_evidence() {

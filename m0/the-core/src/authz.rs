@@ -236,50 +236,253 @@ pub fn pid_allowed(pid: u32) -> bool {
         || extra_argv_allowed(&args, &cwd, al)
 }
 
+/// The file name every stock screencast portal runs under. The kernel's exe link names
+/// the real file, so this is what a running portal shows.
+const PORTAL_NAME: &str = "xdg-desktop-portal-wlr";
+
 /// Executables permitted to bind `zwlr_screencopy_v1`.
 ///
 /// The protocol has NO consent step of its own: any client that can bind it reads the
 /// screen silently, for as long as it likes, with no prompt and no indicator. The
 /// PORTAL is the consent step, so the global is offered to the screencast portal and to
-/// nothing else — exactly the condition `screencopy.rs` was written against ("once
+/// nothing else, exactly the condition `screencopy.rs` was written against ("once
 /// global filtering can bind it only to a portal-authorized client").
 ///
-/// `THESHELL_SCREENCAST_PORTAL` adds a path, for a portal installed somewhere else or a
-/// development build. It is read from the COMPOSITOR's environment — never the
-/// client's, which the client controls.
-fn screencast_portals() -> &'static Vec<PathBuf> {
-    static PATHS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
-    PATHS.get_or_init(|| {
-        let mut v = Vec::new();
-        // The xdg-desktop-portal convention: /usr/lib/xdg-desktop-portal-<backend>.
-        for p in [
-            "/usr/lib/xdg-desktop-portal-wlr",
-            "/usr/libexec/xdg-desktop-portal-wlr",
-        ] {
-            if let Ok(real) = std::fs::canonicalize(p) {
-                v.push(real);
+/// Only the stock install paths count, and only when the file there is owned by root,
+/// so no user process can have put it there. A portal installed anywhere else is not
+/// supported, on purpose: a configurable path is user-controlled and may sit on any
+/// filesystem, so the compositor either caches what it resolved, which goes stale
+/// when the path changes, or resolves it again for each connection, which is
+/// filesystem work a slow mount can stall. These system paths are local and owned by
+/// the package manager.
+///
+/// The list is built per check, not cached: a package update that installs the portal
+/// (or replaces its inode) after the compositor started must not lock it out. It is
+/// resolved only for a peer that already passed the namespace and name checks.
+fn screencast_portals() -> Vec<(PathBuf, (u64, u64))> {
+    let mut v = Vec::new();
+    // The xdg-desktop-portal convention: /usr/lib/xdg-desktop-portal-<backend>.
+    for p in [
+        "/usr/lib/xdg-desktop-portal-wlr",
+        "/usr/libexec/xdg-desktop-portal-wlr",
+    ] {
+        let Ok(real) = std::fs::canonicalize(p) else {
+            continue;
+        };
+        if let Ok(meta) = std::fs::metadata(&real) {
+            if meta.is_file() && meta.uid() == 0 {
+                v.push((real, (meta.dev(), meta.ino())));
             }
         }
-        if let Some(extra) = std::env::var_os("THESHELL_SCREENCAST_PORTAL") {
-            if let Ok(real) = std::fs::canonicalize(extra) {
-                v.push(real);
-            }
-        }
-        v
-    })
+    }
+    v
 }
 
-/// Is `pid` the screencast portal? Fails CLOSED — a raced exit, an unreadable /proc, or
-/// no portal installed all deny.
+/// `(st_dev, st_ino)` of `path`, read with `AT_STATX_DONT_SYNC`.
 ///
-/// Identity comes from canonicalizing the `/proc/<pid>/exe` LINK, which the kernel owns.
-/// Matching on a name or an argv element would let any client call itself
-/// `xdg-desktop-portal-wlr` and be believed.
-pub fn pid_is_screencast_portal(pid: u32) -> bool {
-    let Ok(exe) = std::fs::canonicalize(format!("/proc/{pid}/exe")) else {
+/// For `/proc/<pid>/exe` the kernel resolves the magic link straight to the file the
+/// process runs (no path walk in the process's mount namespace), so the only call
+/// into the target filesystem is `getattr`. `AT_STATX_DONT_SYNC` makes FUSE, NFS and
+/// overlayfs answer that from their cache instead of asking a server, so a client
+/// running from a FUSE mount it controls cannot stall the compositor thread here.
+/// Device and inode numbers never need a refresh, so the cached values are exact.
+fn file_ids_no_sync(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: zeroed `statx` is a valid all-integer struct the kernel overwrites.
+    let mut buf: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a NUL-terminated path that outlives the call and `buf` is a
+    // correctly sized, writable `statx`.
+    let rc = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            libc::AT_STATX_DONT_SYNC,
+            libc::STATX_INO,
+            &mut buf,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let dev = libc::makedev(buf.stx_dev_major, buf.stx_dev_minor);
+    Some((dev, buf.stx_ino))
+}
+
+/// What the compositor knows about a peer process, read from `/proc`.
+struct PeerExe {
+    /// `/proc/<pid>/ns/mnt` as a link string, e.g. `mnt:[4026531841]`.
+    mount_ns: PathBuf,
+    /// `/proc/<pid>/exe` as a link string. Only meaningful when `mount_ns` matches the
+    /// compositor's own: in another namespace this is a path in THAT namespace.
+    exe_link: PathBuf,
+}
+
+/// The decision itself, free of `/proc` so tests can drive it. `own_mount_ns` is the
+/// compositor's namespace link, `portals` lists the stock portals with their
+/// `(st_dev, st_ino)`, and `exe_ids` reads the peer's. The closures run only for a peer
+/// whose name already matched.
+fn portal_identity_matches(
+    peer: &PeerExe,
+    own_mount_ns: &Path,
+    portals: impl FnOnce() -> Vec<(PathBuf, (u64, u64))>,
+    exe_ids: impl FnOnce() -> Option<(u64, u64)>,
+) -> bool {
+    // A process in another mount namespace (Flatpak, bwrap, a container) sees its own
+    // /usr: its exe link names a path in that tree, and canonicalizing it here would
+    // resolve the string against the HOST tree. It can also never move into this
+    // namespace, so an exec after connecting cannot fix that up either.
+    if peer.mount_ns != own_mount_ns {
+        return false;
+    }
+    // A cheap name test first, a string compare only, so an ordinary client never
+    // makes the compositor stat anything.
+    if peer.exe_link.file_name() != Some(OsStr::new(PORTAL_NAME)) {
+        return false;
+    }
+    // Same path, and the inode check catches the binary having been replaced since
+    // the portal started (its link then reads "... (deleted)" and fails the path
+    // test, but a rename-over keeps the name).
+    let portals = portals();
+    let Some((_, ids)) = portals.iter().find(|(p, _)| *p == peer.exe_link) else {
         return false;
     };
-    screencast_portals().contains(&exe)
+    exe_ids().is_some_and(|exe| exe == *ids)
+}
+
+/// Is `pid` the screencast portal? Fails CLOSED: a raced exit, an unreadable /proc, a
+/// foreign mount namespace or no portal installed all deny.
+///
+/// Identity comes from the kernel-owned `/proc/<pid>` links, never from a name or an
+/// argv element a client chooses. The `readlink`s on /proc make no filesystem callouts,
+/// so a client is rejected or matched by name before anything stats a file it
+/// controls.
+fn pid_is_screencast_portal(pid: u32) -> bool {
+    let (Ok(own_ns), Ok(mount_ns), Ok(exe_link)) = (
+        std::fs::read_link("/proc/self/ns/mnt"),
+        std::fs::read_link(format!("/proc/{pid}/ns/mnt")),
+        std::fs::read_link(format!("/proc/{pid}/exe")),
+    ) else {
+        return false;
+    };
+    let peer = PeerExe { mount_ns, exe_link };
+    if peer.mount_ns != own_ns {
+        return false;
+    }
+    let exe = PathBuf::from(format!("/proc/{pid}/exe"));
+    portal_identity_matches(&peer, &own_ns, screencast_portals, || file_ids_no_sync(&exe))
+}
+
+/// The pid on the other end of a connected AF_UNIX socket, or `None`.
+///
+/// `UnixStream::peer_cred` is still nightly-only, so this is the `SO_PEERCRED`
+/// getsockopt it wraps. The kernel fills the struct at CONNECT time, so the peer
+/// cannot choose it. The NUMBER can outlive the peer, though: see
+/// [`peer_is_screencast_portal`] for how the pid is pinned.
+fn peer_pid(fd: std::os::fd::BorrowedFd<'_>) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` is a correctly sized, initialised `ucred` and `len` describes it;
+    // the fd is borrowed from a live socket for the duration of the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::addr_of_mut!(cred).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    (rc == 0 && cred.pid > 0).then_some(cred.pid as u32)
+}
+
+/// A pidfd for the socket's peer (`SO_PEERPIDFD`, Linux 6.5+).
+///
+/// `Ok(None)` means the kernel does not know the option. `Err` means it knows it but
+/// could not hand out a pidfd (some kernels refuse one for a peer that has exited),
+/// which denies. A kernel that does return a pidfd for a dead peer is caught later by
+/// [`pidfd_alive`].
+fn peer_pidfd(fd: std::os::fd::BorrowedFd<'_>) -> Result<Option<std::os::fd::OwnedFd>, ()> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let mut pidfd: libc::c_int = -1;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `pidfd` is a writable c_int and `len` describes it; the socket fd is
+    // borrowed for the duration of the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERPIDFD,
+            std::ptr::addr_of_mut!(pidfd).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ENOPROTOOPT) => Ok(None),
+            _ => Err(()),
+        };
+    }
+    if pidfd < 0 {
+        return Err(());
+    }
+    // SAFETY: the kernel just returned a fresh fd that nothing else owns.
+    Ok(Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(pidfd) }))
+}
+
+/// Is the process behind `pidfd` still alive? A zombie counts as alive: its pid
+/// number stays reserved until it is reaped, which is all the caller needs.
+fn pidfd_alive(pidfd: &std::os::fd::OwnedFd) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: signal 0 sends nothing; the kernel only checks that the target exists
+    // and that we may signal it. Null siginfo and zero flags are the documented form.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            0,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    rc == 0
+}
+
+/// May the client on this freshly accepted socket bind `zwlr_screencopy_v1`?
+///
+/// Decided once, at accept time, before the client has sent a request.
+///
+/// Two races are worth naming:
+/// - Exec after connect. A client could connect, fork a child that keeps the socket,
+///   then exec the real portal binary so the pid looks right. The mount-namespace
+///   check closes this for sandboxed clients, which can never enter the host
+///   namespace. A same-user process in the host namespace can already ptrace the
+///   real portal, so it is outside this check's threat model (as for every
+///   session-bus service, see the module comment).
+/// - Pid reuse. `SO_PEERCRED` reports the number the peer had at connect time, even
+///   if the peer has exited and the number now belongs to someone else. Where the
+///   kernel has `SO_PEERPIDFD`, getting the pidfd fails for a dead peer, and the
+///   pidfd keeps the number reserved while the peer lives, so checking that it is
+///   still alive after the `/proc` reads proves those reads were about the peer.
+///   Older kernels fall back to the bare pid, where the window is the gap between
+///   connect and accept.
+pub fn peer_is_screencast_portal(fd: std::os::fd::BorrowedFd<'_>) -> bool {
+    let Some(pid) = peer_pid(fd) else {
+        return false;
+    };
+    let pidfd = match peer_pidfd(fd) {
+        Ok(p) => p,
+        Err(()) => return false,
+    };
+    if !pid_is_screencast_portal(pid) {
+        return false;
+    }
+    pidfd.as_ref().is_none_or(pidfd_alive)
 }
 
 #[cfg(test)]
@@ -386,6 +589,75 @@ mod tests {
         ));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn peer(ns: &str, exe: &str) -> PeerExe {
+        PeerExe {
+            mount_ns: PathBuf::from(ns),
+            exe_link: PathBuf::from(exe),
+        }
+    }
+
+    #[test]
+    fn portal_identity_needs_namespace_name_path_and_inode() {
+        let ns = PathBuf::from("mnt:[4026531841]");
+        let stock = || vec![(PathBuf::from("/usr/lib/xdg-desktop-portal-wlr"), (8, 42))];
+
+        // The real portal: same namespace, same path, same inode.
+        let real = peer("mnt:[4026531841]", "/usr/lib/xdg-desktop-portal-wlr");
+        assert!(portal_identity_matches(&real, &ns, stock, || Some((8, 42))));
+
+        // SPOOF: a sandbox puts its own binary at the same path inside its own
+        // namespace. Denied before any file is examined.
+        let sandboxed = peer("mnt:[4026532900]", "/usr/lib/xdg-desktop-portal-wlr");
+        assert!(!portal_identity_matches(
+            &sandboxed,
+            &ns,
+            || panic!("a foreign namespace must not reach a stat"),
+            || panic!("a foreign namespace must not reach a stat"),
+        ));
+
+        // Any other name never reaches a stat, including a portal-like build
+        // somewhere else (no longer configurable) and other portal backends.
+        for exe in ["/home/u/evil", "/opt/dev/bin/xdg-desktop-portal-wlr-dev", "/usr/lib/xdg-desktop-portal-gtk"] {
+            assert!(!portal_identity_matches(
+                &peer("mnt:[4026531841]", exe),
+                &ns,
+                || panic!("a name mismatch must not reach a stat"),
+                || panic!("a name mismatch must not reach a stat"),
+            ));
+        }
+
+        // The stock name at a non-stock path: denied by path.
+        let elsewhere = peer("mnt:[4026531841]", "/home/u/bin/xdg-desktop-portal-wlr");
+        assert!(!portal_identity_matches(&elsewhere, &ns, stock, || Some((8, 42))));
+        // Same path, different inode (the file there was swapped): denied.
+        assert!(!portal_identity_matches(&real, &ns, stock, || Some((8, 43))));
+        // An unreadable exe denies.
+        assert!(!portal_identity_matches(&real, &ns, stock, || None));
+        // No portal installed (or not root-owned, so not listed) denies.
+        assert!(!portal_identity_matches(&real, &ns, Vec::new, || Some((8, 42))));
+    }
+
+    #[test]
+    fn exe_ids_and_peer_pin_work_on_this_process() {
+        // statx through the /proc magic link agrees with a plain stat of the binary.
+        let me = std::fs::metadata(std::env::current_exe().unwrap()).unwrap();
+        assert_eq!(
+            file_ids_no_sync(Path::new("/proc/self/exe")),
+            Some((me.dev(), me.ino()))
+        );
+
+        use std::os::fd::AsFd;
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert_eq!(peer_pid(a.as_fd()), Some(std::process::id()));
+        // Kernels without SO_PEERPIDFD answer Ok(None); a live peer never errors.
+        let pidfd = peer_pidfd(a.as_fd()).expect("a live peer has a pidfd or none");
+        if let Some(fd) = pidfd.as_ref() {
+            assert!(pidfd_alive(fd));
+        }
+        // The test binary is not the portal.
+        assert!(!peer_is_screencast_portal(a.as_fd()));
     }
 
     #[test]

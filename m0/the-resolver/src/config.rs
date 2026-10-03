@@ -139,7 +139,10 @@ impl Server {
         // keeps hickory's default instead of silently becoming ours. That's how
         // the DoH endpoint defaults to /dns-query without us restating it.
         let mut ns = match self.protocol {
-            Protocol::Udp => NameServerConfig::udp(self.address),
+            // UDP with TCP behind it: an answer too big for a datagram comes
+            // back truncated, and hickory retries it over TCP only when the
+            // server has a TCP connection configured. UDP alone fails those.
+            Protocol::Udp => NameServerConfig::udp_and_tcp(self.address),
             Protocol::Tcp => NameServerConfig::tcp(self.address),
             Protocol::Tls => NameServerConfig::tls(self.address, name()),
             Protocol::Https => NameServerConfig::https(
@@ -214,17 +217,32 @@ pub enum ConfigError {
     NoListeners,
     MissingName { index: usize, protocol: Protocol },
     ForwardsToItself(SocketAddr),
+    ForwardsToSystemStub(SocketAddr),
+    UnspecifiedUpstream(SocketAddr),
     CacheSizeOutOfRange(u64),
 }
 
-/// The most cached answers a config may ask for. hickory's cache does not
-/// preallocate, so a huge value is not an immediate cost — it is the absence of
-/// a bound: a system service whose memory grows with every distinct name looked
-/// up until TTLs expire. It caches whole responses (a few hundred bytes each,
-/// TXT and DNSSEC answers far more), so the bound has to fit under the unit's
-/// MemoryMax with room to spare: a hundred thousand is a hundred times any
-/// desktop's working set and stays in the tens of megabytes.
-pub const MAX_CACHE_SIZE: u64 = 100_000;
+/// The most cached answers a config may ask for.
+///
+/// hickory's cache counts answers, not bytes, and offers no way to weigh them.
+/// A typical answer takes well under a kilobyte, but one fetched over TCP can
+/// be up to 64 KiB on the wire and several times that once parsed. So the
+/// entry count has to stay low enough that even fat answers fit under the
+/// unit's MemoryMax. 4096 is the cap systemd-resolved uses, and several times
+/// the few hundred to two thousand names a desktop looks up within their TTLs.
+/// Typical answers keep the full cache in single-digit megabytes. A local
+/// process that fills it on purpose with huge answers can still reach
+/// MemoryMax; the unit then restarts the resolver with an empty cache.
+pub const MAX_CACHE_SIZE: u64 = 4096;
+
+/// systemd-resolved's stub listeners. Once the resolver is on, NetworkManager
+/// hands our address to resolved as the link's DNS server, so resolved
+/// forwards here. Forwarding back to resolved would bounce every query between
+/// the two until it times out.
+const SYSTEMD_RESOLVED_STUBS: [IpAddr; 2] = [
+    IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 53)),
+    IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 54)),
+];
 
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -253,17 +271,93 @@ impl std::fmt::Display for ConfigError {
                 "upstream {addr} is one of our own listen addresses — every query \
                  would loop back here forever"
             ),
+            Self::ForwardsToSystemStub(addr) => write!(
+                f,
+                "upstream {addr} is systemd-resolved's local stub, which forwards \
+                 to this resolver once it is on, so every query would loop between \
+                 the two. Use the servers resolved itself was using instead"
+            ),
+            Self::UnspecifiedUpstream(addr) => write!(
+                f,
+                "upstream {addr} is the unspecified address, not a server. The \
+                 kernel sends it to this machine, so it could loop back here"
+            ),
         }
     }
 }
 
 impl Config {
-    /// Parse and validate. Both halves matter: a config that parses but is
-    /// nonsense must not reach the listener.
+    /// Parse and validate strictly. This is the rule for writing a config
+    /// (`the-resolver-ctl set-config`): a config that parses but is nonsense
+    /// must not land on disk.
     pub fn parse(text: &str) -> Result<Self, String> {
         let cfg: Self = serde_json::from_str(text).map_err(|e| e.to_string())?;
         cfg.validate().map_err(|e| e.to_string())?;
         Ok(cfg)
+    }
+
+    /// Parse for running: what the daemon and `--check` use at start and on
+    /// reload. Rules added after configs were already in the field repair the
+    /// config instead of refusing it, so an upgrade cannot turn a working file
+    /// into a machine with no DNS. A cacheSize above the limit is lowered to
+    /// it, and an upstream that would loop (our own listener, systemd-resolved's
+    /// stub, an unspecified address) is skipped. Each repair comes back as a
+    /// message to log. If no upstream is left, or any other rule fails, the
+    /// config is refused as before.
+    pub fn parse_for_running(text: &str) -> Result<(Self, Vec<String>), String> {
+        let mut cfg: Self = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let mut repairs = Vec::new();
+
+        if cfg.cache_size > MAX_CACHE_SIZE {
+            repairs.push(format!(
+                "cacheSize {} is above the limit of {MAX_CACHE_SIZE}; using {MAX_CACHE_SIZE}",
+                cfg.cache_size
+            ));
+            cfg.cache_size = MAX_CACHE_SIZE;
+        }
+
+        let configured = cfg.servers.len();
+        let mut kept = Vec::with_capacity(configured);
+        let mut skipped = Vec::new();
+        for (index, server) in std::mem::take(&mut cfg.servers).into_iter().enumerate() {
+            match cfg.check_upstream_loop(&server) {
+                Ok(()) => kept.push(server),
+                Err(e) => skipped.push(format!("skipping upstream {index}: {e}")),
+            }
+        }
+        cfg.servers = kept;
+        if configured > 0 && cfg.servers.is_empty() {
+            return Err(format!(
+                "no usable upstream servers left: {}",
+                skipped.join("; ")
+            ));
+        }
+        repairs.extend(skipped);
+
+        cfg.validate().map_err(|e| e.to_string())?;
+        Ok((cfg, repairs))
+    }
+
+    /// The rules that catch an upstream that would send queries back to us.
+    fn check_upstream_loop(&self, server: &Server) -> Result<(), ConfigError> {
+        // Compared in canonical form, so ::ffff:127.0.0.60 cannot slip a loop
+        // past a check written for 127.0.0.60.
+        let upstream = server.socket_addr();
+        let ip = upstream.ip().to_canonical();
+        if self
+            .listen
+            .iter()
+            .any(|l| l.ip().to_canonical() == ip && l.port() == upstream.port())
+        {
+            return Err(ConfigError::ForwardsToItself(upstream));
+        }
+        if ip.is_unspecified() {
+            return Err(ConfigError::UnspecifiedUpstream(upstream));
+        }
+        if SYSTEMD_RESOLVED_STUBS.contains(&ip) && upstream.port() == 53 {
+            return Err(ConfigError::ForwardsToSystemStub(upstream));
+        }
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -291,17 +385,36 @@ impl Config {
                     protocol: server.protocol,
                 });
             }
-            let upstream = server.socket_addr();
-            if self.listen.contains(&upstream) {
-                return Err(ConfigError::ForwardsToItself(upstream));
-            }
+            self.check_upstream_loop(server)?;
         }
-        // Validated here — not clamped in resolver_opts — so `--check` and
-        // `set-config` refuse it, as they promise: the rules the daemon enforces.
+        // Refused here so `set-config` never writes it. parse_for_running
+        // lowers it before validating, for files written before the limit.
         if self.cache_size > MAX_CACHE_SIZE {
             return Err(ConfigError::CacheSizeOutOfRange(self.cache_size));
         }
         Ok(())
+    }
+
+    /// Problems that do not stop the resolver from starting but probably break
+    /// it. `--check` prints them, and the daemon logs them on start and reload.
+    ///
+    /// Other loopback upstreams only warn. A local dnscrypt-proxy or unbound
+    /// with its own upstreams is a real setup, but a local cache like dnsmasq
+    /// that forwards to the system's DNS settings loops the same way resolved
+    /// would, and only the person who set it up knows which kind it is.
+    pub fn warnings(&self) -> Vec<String> {
+        self.servers
+            .iter()
+            .map(Server::socket_addr)
+            .filter(|addr| addr.ip().to_canonical().is_loopback())
+            .map(|addr| {
+                format!(
+                    "upstream {addr} is on this machine. If that server forwards to \
+                     the system's DNS settings, which point here while the resolver \
+                     is on, every query loops between the two"
+                )
+            })
+            .collect()
     }
 
     /// The upstreams, in configured order. Order is meaningful for `failover`
@@ -409,6 +522,117 @@ mod tests {
             r#"{"listen":["127.0.0.60:53"],"servers":[{"address":"127.0.0.60","port":5353}]}"#
         )
         .is_ok());
+    }
+
+    #[test]
+    fn a_mapped_ipv6_upstream_pointing_back_at_us_is_refused() {
+        let err = cfg(
+            r#"{"listen":["127.0.0.60:53"],"servers":[{"address":"::ffff:127.0.0.60"}]}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("loop"), "{err}");
+    }
+
+    /// resolved forwards to us once the system points at us, so pointing back
+    /// at it is a loop, whichever spelling of its address is used.
+    #[test]
+    fn systemd_resolved_stub_upstreams_are_refused() {
+        for addr in ["127.0.0.53", "127.0.0.54", "::ffff:127.0.0.53"] {
+            let json = format!(r#"{{"servers":[{{"address":"{addr}"}}]}}"#);
+            let err = cfg(&json).unwrap_err();
+            assert!(err.contains("systemd-resolved"), "{addr}: {err}");
+        }
+        // TCP to the stub loops just the same.
+        assert!(cfg(r#"{"servers":[{"address":"127.0.0.53","protocol":"tcp"}]}"#).is_err());
+        // resolved only listens on 53; another port there is something else.
+        assert!(cfg(r#"{"servers":[{"address":"127.0.0.53","port":5353}]}"#).is_ok());
+    }
+
+    #[test]
+    fn an_unspecified_upstream_is_refused() {
+        for addr in ["0.0.0.0", "::"] {
+            let json = format!(r#"{{"servers":[{{"address":"{addr}"}}]}}"#);
+            let err = cfg(&json).unwrap_err();
+            assert!(err.contains("unspecified"), "{addr}: {err}");
+        }
+    }
+
+    #[test]
+    fn other_loopback_upstreams_are_allowed_with_a_warning() {
+        let c = cfg(
+            r#"{"servers":[{"address":"127.0.0.1","port":5353},{"address":"::1"},
+                           {"address":"1.1.1.1"}]}"#,
+        )
+        .unwrap();
+        let warnings = c.warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("127.0.0.1:5353"), "{warnings:?}");
+        assert!(cfg(MINIMAL).unwrap().warnings().is_empty());
+    }
+
+    #[test]
+    fn cache_size_is_capped() {
+        let at = format!(r#"{{"servers":[{{"address":"1.1.1.1"}}],"cacheSize":{MAX_CACHE_SIZE}}}"#);
+        assert_eq!(cfg(&at).unwrap().resolver_opts().cache_size, MAX_CACHE_SIZE);
+        let over = format!(
+            r#"{{"servers":[{{"address":"1.1.1.1"}}],"cacheSize":{}}}"#,
+            MAX_CACHE_SIZE + 1
+        );
+        assert!(cfg(&over).unwrap_err().contains("cacheSize"));
+        // The shipped default has to pass its own limit.
+        assert!(default_cache_size() <= MAX_CACHE_SIZE);
+    }
+
+    /// A file written before the limits existed still starts: the cache is
+    /// lowered and the looping upstreams are skipped, each with a message.
+    #[test]
+    fn running_repairs_configs_the_strict_rules_refuse() {
+        let json = r#"{"listen":["127.0.0.60:53"],"cacheSize":50000,"servers":[
+            {"address":"127.0.0.53"},{"address":"0.0.0.0"},{"address":"::ffff:127.0.0.60"},
+            {"address":"9.9.9.9"}]}"#;
+        assert!(cfg(json).is_err(), "the write path stays strict");
+        let (c, repairs) = Config::parse_for_running(json).unwrap();
+        assert_eq!(c.cache_size, MAX_CACHE_SIZE);
+        assert_eq!(c.servers.len(), 1);
+        assert_eq!(c.servers[0].address, "9.9.9.9".parse::<IpAddr>().unwrap());
+        assert_eq!(repairs.len(), 4, "{repairs:?}");
+        assert!(repairs[0].contains("cacheSize 50000"), "{repairs:?}");
+        assert!(repairs[1].contains("upstream 0") && repairs[1].contains("systemd-resolved"));
+        assert!(repairs[2].contains("unspecified"), "{repairs:?}");
+        assert!(repairs[3].contains("loop"), "{repairs:?}");
+    }
+
+    #[test]
+    fn running_refuses_when_no_upstream_is_left() {
+        let err = Config::parse_for_running(
+            r#"{"cacheSize":99999,"servers":[{"address":"127.0.0.53"}]}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("no usable upstream") && err.contains("systemd-resolved"), "{err}");
+        // The refusal names only what caused it, not the repairs on the way.
+        assert!(!err.contains("cacheSize"), "{err}");
+        // Every other rule is as strict as before.
+        assert!(Config::parse_for_running(r#"{"listen":["0.0.0.0:53"],"servers":[{"address":"1.1.1.1"}]}"#).is_err());
+        assert!(Config::parse_for_running(r#"{"servers":[]}"#).is_err());
+        // A clean config needs no repairs.
+        assert!(Config::parse_for_running(MINIMAL).unwrap().1.is_empty());
+    }
+
+    /// Plain UDP upstreams carry a TCP connection too, or a truncated answer
+    /// has nowhere to go and the lookup fails.
+    #[test]
+    fn plain_udp_upstreams_fall_back_to_tcp() {
+        let c = cfg(r#"{"servers":[{"address":"192.0.2.1","port":5300}]}"#).unwrap();
+        let ns = &c.name_servers()[0];
+        let protocols: Vec<_> = ns.connections.iter().map(|c| c.protocol.clone()).collect();
+        assert!(matches!(protocols[..], [ProtocolConfig::Udp, ProtocolConfig::Tcp]), "{protocols:?}");
+        assert!(ns.connections.iter().all(|c| c.port == 5300));
+        // An explicit TCP upstream stays TCP only.
+        let t = cfg(r#"{"servers":[{"address":"192.0.2.1","protocol":"tcp"}]}"#).unwrap();
+        assert!(matches!(
+            t.name_servers()[0].connections[..],
+            [ref only] if matches!(only.protocol, ProtocolConfig::Tcp)
+        ));
     }
 
     #[test]

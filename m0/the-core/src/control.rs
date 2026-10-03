@@ -337,10 +337,12 @@ fn handle(line: &str, cmd_tx: &Sender<DbusCmd>, channel: Channel) -> String {
 
 /// Start a portal authentication prompt without blocking the portal control reader.
 /// The reader must remain available for `CANCEL_AUTH` while the modal is visible.
+/// Returns the reply receiver and a weak handle on the reply channel, which names this
+/// request in a later [`DbusCmd::CancelPrompt`].
 fn begin_portal_auth(
     line: &str,
     cmd_tx: &Sender<DbusCmd>,
-) -> Result<async_channel::Receiver<String>, String> {
+) -> Result<(async_channel::Receiver<String>, async_channel::WeakSender<String>), String> {
     let mut it = line.split_whitespace();
     let kind = it.next().unwrap_or_default();
     let args: Vec<_> = it.collect();
@@ -356,6 +358,7 @@ fn begin_portal_auth(
         _ => PromptMode::Secret,
     };
     let (reply, rx) = async_channel::bounded(1);
+    let owner = reply.downgrade();
     cmd_tx
         .send(DbusCmd::Confirm {
             title,
@@ -364,7 +367,7 @@ fn begin_portal_auth(
             mode,
         })
         .map_err(|_| "ERR compositor gone".to_string())?;
-    Ok(rx)
+    Ok((rx, owner))
 }
 
 /// Serve the control protocol on `stream` (the core's end of the spawn-time socketpair)
@@ -399,6 +402,9 @@ pub fn serve(
             let mut reader = BufReader::new(stream);
             let mut buf = Vec::new();
             let auth_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // The reply channel of the AUTH in flight, so a cancel names that request
+            // and cannot reach a prompt some other caller opened.
+            let mut auth_owner: Option<async_channel::WeakSender<String>> = None;
             loop {
                 match read_line_capped(&mut reader, &mut buf) {
                     Ok(0) => break, // EOF
@@ -416,7 +422,9 @@ pub fn serve(
                 // the Core prompt resolves the original AUTH with `OK cancel`.
                 if channel == Channel::Portal && line == "CANCEL_AUTH" {
                     if auth_pending.load(std::sync::atomic::Ordering::SeqCst) {
-                        let _ = cmd_tx.send(DbusCmd::CancelPrompt);
+                        if let Some(owner) = auth_owner.clone() {
+                            let _ = cmd_tx.send(DbusCmd::CancelPrompt(owner));
+                        }
                     }
                     continue;
                 }
@@ -433,10 +441,11 @@ pub fn serve(
                         continue;
                     }
                     match begin_portal_auth(line, &cmd_tx) {
-                        Ok(rx) => {
+                        Ok((rx, owner)) => {
+                            auth_owner = Some(owner.clone());
                             let Ok(mut auth_writer) = writer.try_clone() else {
                                 auth_pending.store(false, std::sync::atomic::Ordering::SeqCst);
-                                let _ = cmd_tx.send(DbusCmd::CancelPrompt);
+                                let _ = cmd_tx.send(DbusCmd::CancelPrompt(owner));
                                 break;
                             };
                             let pending = auth_pending.clone();
@@ -451,7 +460,7 @@ pub fn serve(
                                 });
                             if spawned.is_err() {
                                 auth_pending.store(false, std::sync::atomic::Ordering::SeqCst);
-                                let _ = cmd_tx.send(DbusCmd::CancelPrompt);
+                                let _ = cmd_tx.send(DbusCmd::CancelPrompt(owner));
                                 if writeln!(writer, "ERR cannot wait for authentication").is_err() {
                                     break;
                                 }
@@ -474,7 +483,9 @@ pub fn serve(
             }
             if channel == Channel::Portal && auth_pending.load(std::sync::atomic::Ordering::SeqCst)
             {
-                let _ = cmd_tx.send(DbusCmd::CancelPrompt);
+                if let Some(owner) = auth_owner.take() {
+                    let _ = cmd_tx.send(DbusCmd::CancelPrompt(owner));
+                }
             }
             // Connection closed (peer exited): tell the Core, so a still-pending confirm for
             // this prompt resolves to `cancel`. Enqueued after any RESULT this thread read.
@@ -611,9 +622,12 @@ mod tests {
                             driver.pending = Some(reply);
                             driver.mode = Some(mode);
                         }
-                        DbusCmd::CancelPrompt => {
+                        DbusCmd::CancelPrompt(owner) => {
                             driver.cancelled = true;
+                            // The cancel names the AUTH's own reply channel.
+                            let owner = owner.upgrade().expect("the AUTH is still pending");
                             if let Some(reply) = driver.pending.take() {
+                                assert!(reply.same_channel(&owner));
                                 let _ = reply.try_send("cancel".into());
                             }
                         }
