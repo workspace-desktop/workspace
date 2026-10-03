@@ -663,10 +663,9 @@ export function enable(ctx) {
                                 const script = root
                                     ? GLib.build_filenamev([root, 'the-settings', 'run-settings.sh'])
                                     : null;
-                                if (script) {
-                                    const l = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE);
-                                    l.spawnv(['setsid', script, 'apps']);
-                                }
+                                // Outside the bar's cgroup, so a bar restart leaves
+                                // it open; run-settings.sh adds its own preload.
+                                if (script) ctx.spawnDetached([script, 'apps'], 'pinned-dock: App Info');
                             } catch (e) { ctx.logError(e, 'pinned-dock: app info'); }
                         },
                     });

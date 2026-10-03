@@ -267,6 +267,23 @@ WALL_PID=""
 NOTIF_PID=""
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
+# Apps the shell launches here get a session of their own (setsid, as there is no
+# app.slice), so a bar or wallpaper restart leaves them running but the group kills
+# below would miss them at shutdown. The launch helper records each one as
+# "<pid> <starttime>" in this per-supervisor file; cleanup stops the ones whose
+# start time still matches. Without the helper script the variable stays unset and
+# nothing is recorded.
+APP_PIDS_FILE=""
+if . "$HERE/session/lib/dev-app-pids.sh" 2>/dev/null \
+    && mkdir -p "$RUNTIME_DIR/theshell" 2>/dev/null \
+    && dev_app_pids_init "$RUNTIME_DIR/theshell/dev-apps.$$"; then
+    APP_PIDS_FILE="$RUNTIME_DIR/theshell/dev-apps.$$"
+    export THESHELL_APP_PIDS_FILE="$APP_PIDS_FILE"
+else
+    echo "[supervisor] WARNING: cannot track launched apps; they may outlive the session"
+fi
+APP_PIDS_PRUNE_AT=0
+
 reap() { # reap the whole process group led by PID (setsid made PID a group leader)
     local pid="${1:-}" sig="$2"
     [ -n "$pid" ] || return 0
@@ -288,12 +305,19 @@ cleanup() {
     # daemons would otherwise outlive the session (they don't die with the
     # Wayland socket).
     for ap in $AUTOSTART_PIDS; do reap "$ap" TERM; done
+    # Apps launched from the shell (recorded, see dev-app-pids.sh): SIGTERM now,
+    # SIGKILL below for any that ignored it through the grace period.
+    [ -n "$APP_PIDS_FILE" ] && dev_app_pids_term "$APP_PIDS_FILE"
     sleep 2
     reap "$CORE_PID" KILL
     reap "$BAR_PID" KILL
     reap "$WALL_PID" KILL
     reap "$NOTIF_PID" KILL
     for ap in $AUTOSTART_PIDS; do reap "$ap" KILL; done
+    if [ -n "$APP_PIDS_FILE" ]; then
+        dev_app_pids_kill
+        dev_app_pids_clear "$APP_PIDS_FILE"
+    fi
     # Hand the console back to the greeter: with the compositor gone the session VT is
     # a dead graphics-mode screen, and GDM doesn't reliably switch away from it. The
     # greeter lives on tty1; a failure here (no chvt, no greeter) is harmless.
@@ -492,6 +516,17 @@ launch_autostart
 # (backgrounding the loops would hide the PIDs from the trap in a subshell copy).
 while true; do
     sleep 0.5
+
+    # Keep the launched-app record short: once a minute, drop apps that have
+    # exited. Two steps a loop iteration apart, see dev-app-pids.sh.
+    if [ -n "$APP_PIDS_FILE" ]; then
+        dev_app_pids_prune_finish "$APP_PIDS_FILE"
+        now_s=${EPOCHSECONDS:-$(date +%s)}
+        if [ $(( now_s - APP_PIDS_PRUNE_AT )) -ge 60 ]; then
+            APP_PIDS_PRUNE_AT=$now_s
+            dev_app_pids_prune_begin "$APP_PIDS_FILE"
+        fi
+    fi
 
     # --- the-core (foreground of the session: its give-up is fatal) ---
     if ! kill -0 "$CORE_PID" 2>/dev/null; then

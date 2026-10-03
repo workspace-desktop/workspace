@@ -113,11 +113,12 @@ Handed fresh to `enable()` on every (re)load:
   `ctx.timeoutAdd(ms, cb)`, `ctx.timeoutAddSeconds(s, cb)` (clamped to 1 s–1 day),
   `ctx.connect(obj, sig, cb)`, `ctx.subscribeSignal(proxy, name, cb)`, `ctx.onCleanup(fn)`.
 - **Launching:** `ctx.launchApp(appInfo, paths?)`, `ctx.openUri(uri)`,
-  `ctx.spawnDetached(argv, label?)`. Always these, never `Gio.AppInfo.launch()` /
-  `launch_default_for_uri()`: the bar runs with the layer-shell preload (it crashes GTK2/3
-  apps that inherit it), a DBus activation can land on the host display when nested, and
-  apps belong in `app.slice` so a compositor restart cannot take them down. They throw on
-  failure.
+  `ctx.spawnDetached(argv, label?, env?)`, where `env` is a list of `NAME=value` strings
+  added to the child's environment. Always these, never `Gio.AppInfo.launch()` /
+  `launch_default_for_uri()` or a plain `Gio.Subprocess`: the bar runs with the layer-shell
+  preload (it crashes GTK2/3 apps that inherit it), a DBus activation can land on the host
+  display when nested, and apps belong in `app.slice` so a compositor or bar restart cannot
+  take them down. They throw on failure.
 - **Logging:** `ctx.log(...)`, `ctx.logError(e, msg)` (prefixed with your uuid).
 - **Bar geometry:** `ctx.barEdge`, the bar's CURRENT edge (`'top'|'bottom'|'left'|'right'`),
   and `ctx.barSize`, its configured thickness in px (0 = natural); both are live getters that

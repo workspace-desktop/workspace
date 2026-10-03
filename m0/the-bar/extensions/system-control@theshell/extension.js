@@ -638,11 +638,8 @@ function buildHeader(ctx, life) {
             const script = root
                 ? GLib.build_filenamev([root, 'the-settings', 'run-settings.sh'])
                 : GLib.build_filenamev([selfDir, '..', '..', '..', 'the-settings', 'run-settings.sh']);
-            const launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE);
-            const env = GLib.get_environ().filter((v) => !v.startsWith('CORE_WAYLAND_DISPLAY='));
-            env.push(`CORE_WAYLAND_DISPLAY=${GLib.getenv('WAYLAND_DISPLAY') || 'wayland-1'}`);
-            launcher.set_environ(env);
-            launcher.spawnv(['setsid', script]);
+            ctx.spawnDetached([script], 'settings',
+                [`CORE_WAYLAND_DISPLAY=${GLib.getenv('WAYLAND_DISPLAY') || 'wayland-1'}`]);
         } catch (err) {
             ctx.logError(err, '[system-control] could not launch Settings');
         }
@@ -1771,8 +1768,9 @@ function buildToggleGrid(ctx, life) {
 }
 
 // Open the settings app (optionally on a page) — the exact spawn the header's
-// gear button uses: Core display handed via CORE_WAYLAND_DISPLAY, detached
-// via setsid so the popover closing doesn't reap it.
+// gear button uses: Core display handed via CORE_WAYLAND_DISPLAY, started
+// through ctx.spawnDetached so it lives outside the bar's cgroup and a bar
+// restart does not take it down. run-settings.sh adds its own layer-shell preload.
 function openSettingsPage(ctx, page) {
     const { Gio, GLib } = ctx;
     try {
@@ -1781,11 +1779,8 @@ function openSettingsPage(ctx, page) {
         const script = root
             ? GLib.build_filenamev([root, 'the-settings', 'run-settings.sh'])
             : GLib.build_filenamev([selfDir, '..', '..', '..', 'the-settings', 'run-settings.sh']);
-        const launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE);
-        const env = GLib.get_environ().filter((v) => !v.startsWith('CORE_WAYLAND_DISPLAY='));
-        env.push(`CORE_WAYLAND_DISPLAY=${GLib.getenv('WAYLAND_DISPLAY') || 'wayland-1'}`);
-        launcher.set_environ(env);
-        launcher.spawnv(page ? ['setsid', script, page] : ['setsid', script]);
+        ctx.spawnDetached(page ? [script, page] : [script], 'settings',
+            [`CORE_WAYLAND_DISPLAY=${GLib.getenv('WAYLAND_DISPLAY') || 'wayland-1'}`]);
     } catch (e) {
         ctx.logError(e, 'qs: open settings page');
     }

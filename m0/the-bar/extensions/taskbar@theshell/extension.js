@@ -590,9 +590,9 @@ export function enable(ctx) {
                         activate: () => {
                             try {
                                 const argv = store === 'gnome-software'
-                                    ? ['setsid', 'gnome-software', `--details=${w.app_id}`]
-                                    : ['setsid', 'bazaar', 'window', '--auto-service', `--appstream=${w.app_id}`];
-                                Gio.Subprocess.new(argv, Gio.SubprocessFlags.NONE);
+                                    ? ['gnome-software', `--details=${w.app_id}`]
+                                    : ['bazaar', 'window', '--auto-service', `--appstream=${w.app_id}`];
+                                ctx.spawnDetached(argv, 'taskbar: App Info');
                             } catch (e) {
                                 ctx.logError(e, 'taskbar: App Info failed');
                             }

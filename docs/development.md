@@ -48,6 +48,8 @@ bash m0/the-settings/tests/extensions-install.test.sh
 bash m0/the-settings/tests/profile-apply.test.sh
 bash m0/tools/workspace-ext/tests/cli.test.sh
 bash m0/session/tests/recover-components.test.sh
+bash m0/session/tests/dev-app-pids.test.sh
+dbus-run-session -- gjs -m m0/the-launcher/tests/exec-line.test.js
 node m0/the-bar/tests/winlist.test.js
 dbus-run-session -- gjs -m m0/the-bar/tests/faults.test.gjs
 dbus-run-session -- gjs -m m0/the-bar/tests/taskbar.test.gjs
@@ -76,7 +78,10 @@ fails the step instead of passing it.
 
 The notification authorization/daemon wrappers create private buses; the daemon
 test requires a display and skips without one. Extension tests use temporary data
-directories, and profile-apply checks pure document logic. The installer test
+directories, and profile-apply checks pure document logic. The launcher's Exec test
+spawns `/bin/sh` with app.slice placement turned off, so it needs neither systemd
+nor a display. The dev-app-pids test starts and stops only its own `sleep`
+processes, by the pids it got back. The installer test
 uses temporary files and mocked commands; it needs Python 3, Git, Rust's `rustc`
 for package metadata, GNU utilities, and zstd. It does not install into the host system.
 

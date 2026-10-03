@@ -17,11 +17,10 @@ export function enable(ctx) {
     const toggleGrid = () => {
         try {
             // CORE_WAYLAND_DISPLAY: the bar already lives on the Core's socket.
-            const env = GLib.get_environ().filter((e) => !e.startsWith('CORE_WAYLAND_DISPLAY='));
-            env.push(`CORE_WAYLAND_DISPLAY=${GLib.getenv('WAYLAND_DISPLAY') || 'wayland-1'}`);
-            const launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE);
-            launcher.set_environ(env);
-            launcher.spawnv(['setsid', script]);
+            // spawnDetached starts the grid outside the bar's cgroup, so a bar
+            // restart leaves it running; run-grid.sh adds its own layer-shell preload.
+            ctx.spawnDetached([script], 'app-grid',
+                [`CORE_WAYLAND_DISPLAY=${GLib.getenv('WAYLAND_DISPLAY') || 'wayland-1'}`]);
         } catch (e) {
             ctx.logError(e, 'app-grid: could not spawn the-grid');
         }
