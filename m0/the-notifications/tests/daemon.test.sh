@@ -119,5 +119,11 @@ check "64 concurrent calls from one new sender are answered" "first_answered=64"
 check "a second new sender is answered alongside them" "second_answered=1" "$conc"
 check "no call is refused" "errors=0" "$conc"
 check "concurrent ids are unique and non-zero" "ids_unique=true" "$conc"
+# Each identity read closes the fds the bus sent with the credentials (the
+# pidfd): 40 new connections leave the daemon's fd count where it was.
+before="$(ls /proc/$DAEMON/fd | wc -l)"
+for i in $(seq 1 40); do busn fds 0 "fd check $i" >/dev/null; done
+after="$(ls /proc/$DAEMON/fd | wc -l)"
+check "identity reads do not leak fds" "fd_leak=no" "fd_leak=$([ $((after - before)) -lt 10 ] && echo no || echo "yes ($before -> $after)")"
 [ "$fail" = 0 ] && echo "daemon.test.sh: all passed"
 exit $fail

@@ -83,19 +83,22 @@ const sleep = (ms) => new Promise((r) => GLib.timeout_add(GLib.PRIORITY_DEFAULT,
 // ---- readIdentity, with a fake bus and a fake /proc
 const notFound = () => new GLib.Error(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND, 'no such file');
 const denied = () => new GLib.Error(Gio.IOErrorEnum, Gio.IOErrorEnum.PERMISSION_DENIED, 'denied');
-// `creds` is {pid, label}; `files` maps a path to its text or to an error.
+// `creds` is {pid, label, pidfd}; `files` maps a path to its text or to an
+// error. `pidfd` is -1 (the bus sent none) unless given.
 function fakeSystem({ creds, files = {}, owned = true }) {
     const calls = [];
+    let released = 0;
+    const credentials = () => {
+        calls.push('GetConnectionCredentials');
+        const dict = {};
+        if (creds.pid !== undefined) dict.ProcessID = new GLib.Variant('u', creds.pid);
+        if (creds.label !== undefined) {
+            dict.LinuxSecurityLabel = new GLib.Variant('ay', new TextEncoder().encode(`${creds.label}\0`));
+        }
+        return Promise.resolve({ creds: dict, pidfd: creds.pidfd ?? -1, release: () => { released += 1; } });
+    };
     const call = (conn, method) => {
         calls.push(method);
-        if (method === 'GetConnectionCredentials') {
-            const dict = {};
-            if (creds.pid !== undefined) dict.ProcessID = new GLib.Variant('u', creds.pid);
-            if (creds.label !== undefined) {
-                dict.LinuxSecurityLabel = new GLib.Variant('ay', new TextEncoder().encode(`${creds.label}\0`));
-            }
-            return Promise.resolve(new GLib.Variant('(a{sv})', [dict]));
-        }
         if (method === 'NameHasOwner') return Promise.resolve(new GLib.Variant('(b)', [owned]));
         return Promise.reject(new Error(`unexpected ${method}`));
     };
@@ -107,7 +110,7 @@ function fakeSystem({ creds, files = {}, owned = true }) {
         if (f instanceof Error) return Promise.reject(f);
         return Promise.resolve(f);
     };
-    return { call, readFile, calls, reads };
+    return { credentials, call, readFile, calls, reads, released: () => released };
 }
 
 async function readTests() {
@@ -144,6 +147,37 @@ async function readTests() {
     check('a name that left the bus during the read is unknown', await readIdentity(null, ':1.86', sys) === UNKNOWN);
     check('no pid and no snap label is unknown',
         await readIdentity(null, ':1.87', fakeSystem({ creds: { label: 'unconfined' } })) === UNKNOWN);
+
+    // With a pidfd from the bus, the process must still be alive after the
+    // reads. Its pid cannot have gone to another process then.
+    const fdinfo = (pid) => `pos:\t0\nflags:\t02000002\nPid:\t${pid}\nNSpid:\t${pid}\n`;
+    sys = fakeSystem({
+        creds: { pid: 4242, label: 'unconfined', pidfd: 9 },
+        files: { '/proc/4242/stat': 'x', '/proc/self/fdinfo/9': fdinfo(4242) },
+        owned: false,
+    });
+    check('a live pidfd confirms the reads', await readIdentity(null, ':1.88', sys) === HOST);
+    check('the pidfd replaces the NameHasOwner check', !sys.calls.includes('NameHasOwner'));
+    check('the credentials are released', sys.released() === 1);
+    sys = fakeSystem({
+        creds: { pid: 4242, label: 'unconfined', pidfd: 9 },
+        files: { '/proc/4242/stat': 'x', '/proc/self/fdinfo/9': fdinfo(-1) },
+    });
+    check('a pidfd whose process exited makes the reads unknown (pid reuse)',
+        await readIdentity(null, ':1.89', sys) === UNKNOWN);
+    sys = fakeSystem({
+        creds: { pid: 4242, label: 'unconfined', pidfd: 9 },
+        files: { '/proc/4242/stat': 'x', '/proc/self/fdinfo/9': fdinfo(4343) },
+    });
+    check('a pidfd for another pid is unknown', await readIdentity(null, ':1.89', sys) === UNKNOWN);
+    sys = fakeSystem({
+        creds: { pid: 4242, label: 'unconfined', pidfd: 9 },
+        files: { '/proc/4242/stat': 'x', '/proc/self/fdinfo/9': denied() },
+    });
+    check('an unreadable pidfd is unknown', await readIdentity(null, ':1.89', sys) === UNKNOWN);
+    sys = fakeSystem({ creds: { pid: 4242, label: 'snap.chat.chat (enforce)', pidfd: 9 } });
+    await readIdentity(null, ':1.89', sys);
+    check('the credentials are released on an early answer too', sys.released() === 1);
 }
 
 // ---- IdentityCache, with a fake reader and watcher

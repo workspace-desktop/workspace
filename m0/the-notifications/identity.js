@@ -85,28 +85,45 @@ export function mayClose(owner, caller) {
 
 const MAX_READ = 64 * 1024;
 
-// The first MAX_READ bytes of a file as text. Rejects with the GIO error.
+// The first MAX_READ bytes of a regular file as text. Rejects with the GIO
+// error. Anything else (a FIFO in place of .flatpak-info would block the read
+// in a GIO worker for good) is refused before it is opened.
 function readSmall(path) {
     return new Promise((resolve, reject) => {
         const file = Gio.File.new_for_path(path);
-        file.read_async(GLib.PRIORITY_DEFAULT, null, (f, res) => {
-            let stream;
+        file.query_info_async('standard::type', Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_DEFAULT, null, (qf, qres) => {
             try {
-                stream = f.read_finish(res);
+                if (qf.query_info_finish(qres).get_file_type() !== Gio.FileType.REGULAR) {
+                    reject(new GLib.Error(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_REGULAR_FILE, `${path} is not a regular file`));
+                    return;
+                }
             } catch (e) {
                 reject(e);
                 return;
             }
-            stream.read_bytes_async(MAX_READ, GLib.PRIORITY_DEFAULT, null, (s, r) => {
-                try {
-                    const bytes = s.read_bytes_finish(r);
-                    resolve(new TextDecoder().decode(bytes.toArray()));
-                } catch (e) {
-                    reject(e);
-                } finally {
-                    try { s.close(null); } catch (e) { /* closed */ }
-                }
-            });
+            readOpened(file, resolve, reject);
+        });
+    });
+}
+
+function readOpened(file, resolve, reject) {
+    file.read_async(GLib.PRIORITY_DEFAULT, null, (f, res) => {
+        let stream;
+        try {
+            stream = f.read_finish(res);
+        } catch (e) {
+            reject(e);
+            return;
+        }
+        stream.read_bytes_async(MAX_READ, GLib.PRIORITY_DEFAULT, null, (st, r) => {
+            try {
+                const bytes = st.read_bytes_finish(r);
+                resolve(new TextDecoder().decode(bytes.toArray()));
+            } catch (e) {
+                reject(e);
+            } finally {
+                try { st.close(null); } catch (e) { /* closed */ }
+            }
         });
     });
 }
@@ -116,6 +133,49 @@ function readSmall(path) {
 const isAbsent = (e) => e instanceof GLib.Error
     && (e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)
         || e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.INVALID_ARGUMENT));
+
+// GetConnectionCredentials for `sender`: {creds, pidfd, release}. `creds` is
+// the unpacked dictionary. `pidfd` is a pidfd for the connection's process
+// when the bus sends one (ProcessFD), else -1. release() closes every fd the
+// reply carried.
+function busCredentials(conn, sender) {
+    return new Promise((resolve, reject) => {
+        conn.call_with_unix_fd_list('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+            'GetConnectionCredentials', new GLib.Variant('(s)', [sender]), new GLib.VariantType('(a{sv})'),
+            Gio.DBusCallFlags.NONE, 2000, null, null, (c, res) => {
+                let fds = [];
+                try {
+                    const [reply, list] = c.call_with_unix_fd_list_finish(res);
+                    fds = list ? list.steal_fds() : [];
+                    const creds = reply.get_child_value(0).deep_unpack();
+                    const index = creds.ProcessFD?.deep_unpack?.();
+                    const pidfd = Number.isInteger(index) && index >= 0 && index < fds.length ? fds[index] : -1;
+                    resolve({ creds, pidfd, release: () => closeAll(fds) });
+                } catch (e) {
+                    closeAll(fds);
+                    reject(e);
+                }
+            });
+    });
+}
+
+function closeAll(fds) {
+    for (const fd of fds) {
+        try { GLib.close(fd); } catch (e) { /* already closed */ }
+    }
+}
+
+// True when `pidfd` still refers to a live process with id `pid`. The kernel
+// writes "Pid: -1" in the fdinfo once that process has exited, so a live pid
+// here cannot have been handed to another process.
+async function pidfdAlive(pidfd, pid, readFile) {
+    try {
+        const m = /^Pid:\s*(-?\d+)\s*$/m.exec(await readFile(`/proc/self/fdinfo/${pidfd}`));
+        return m !== null && Number(m[1]) === pid;
+    } catch (e) {
+        return false;
+    }
+}
 
 function busCall(conn, method, args, type) {
     return new Promise((resolve, reject) => {
@@ -130,28 +190,39 @@ function busCall(conn, method, args, type) {
     });
 }
 
-// Reads the identity of the process behind `sender`. `call` and `readFile`
-// are for the tests.
+// Reads the identity of the process behind `sender`. `credentials`, `call`
+// and `readFile` are for the tests.
 //
 // The bus daemon reports the connection's security label and pid
 // (GetConnectionCredentials), both recorded when the connection was made. A
 // snap label decides at once: it does not depend on the process still being
-// there. Otherwise the pid leads to /proc. One race remains there: if that
-// process has exited and its pid has been reused, the files read belong to
-// the new process. The connection would normally have closed with the
-// process, so the name is checked again after the reads and an identity read
-// for a name that has gone is UNKNOWN. A connection handed to another process
-// (by fork or fd passing) can outlive the pid; a sandboxed app cannot hand its
-// connection to a host process, so this does not let it read as host by
-// itself.
-export async function readIdentity(conn, sender, { call = busCall, readFile = readSmall } = {}) {
-    let creds;
+// there. Otherwise the pid leads to /proc, and the pid can be stale: a
+// sandboxed app can fork, keep the connection in the child, let the process
+// that opened it exit, and wait for a host process to get its pid. The files
+// read would then be the host process's. So the reads must be shown to come
+// from the process that made the connection:
+//  - With a pidfd from the bus (ProcessFD), the process must still be alive
+//    after the reads. A pid cannot be reused while its process lives.
+//  - Without one, the name must still be on the bus after the reads, which
+//    catches a connection that closed with its process but not the fork
+//    above. Current dbus-daemon and dbus-broker send the pidfd.
+export async function readIdentity(conn, sender, {
+    credentials = busCredentials, call = busCall, readFile = readSmall,
+} = {}) {
+    let got;
     try {
-        creds = (await call(conn, 'GetConnectionCredentials', new GLib.Variant('(s)', [sender]), '(a{sv})'))
-            .get_child_value(0).deep_unpack();
+        got = await credentials(conn, sender);
     } catch (e) {
         return UNKNOWN;
     }
+    try {
+        return await identityFrom(conn, sender, got.creds, got.pidfd, call, readFile);
+    } finally {
+        got.release?.();
+    }
+}
+
+async function identityFrom(conn, sender, creds, pidfd, call, readFile) {
     let label = null;
     try {
         const raw = creds.LinuxSecurityLabel?.deep_unpack?.();
@@ -193,11 +264,15 @@ export async function readIdentity(conn, sender, { call = busCall, readFile = re
             }
         }
     }
-    try {
-        const [owned] = (await call(conn, 'NameHasOwner', new GLib.Variant('(s)', [sender]), '(b)')).deep_unpack();
-        if (!owned) return UNKNOWN;
-    } catch (e) {
-        return UNKNOWN;
+    if (Number.isInteger(pidfd) && pidfd >= 0) {
+        if (!await pidfdAlive(pidfd, pid, readFile)) return UNKNOWN;
+    } else {
+        try {
+            const [owned] = (await call(conn, 'NameHasOwner', new GLib.Variant('(s)', [sender]), '(b)')).deep_unpack();
+            if (!owned) return UNKNOWN;
+        } catch (e) {
+            return UNKNOWN;
+        }
     }
     return identity ?? HOST;
 }
