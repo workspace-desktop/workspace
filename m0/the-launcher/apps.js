@@ -12,7 +12,7 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import { ExecError, parseExec } from './exec-line.js';
+import { ExecError, isScriptFlag, parseExec } from './exec-line.js';
 
 // Classify by how the .desktop's command launches it (for labels only).
 export function classify(commandline) {
@@ -55,6 +55,7 @@ export function reap(pid) {
 // non-file URIs for %u/%U, for a scheme handler (a browser for https:).
 // Returns the launched process's pid when the launch gave one (a direct spawn, or a
 // GIO launch that forked), else 0: a DBus activation hands the app to the session.
+// When the app starts once per file, that is the first one's pid.
 // `ctx`, when given, is the caller's launch context (a GdkAppLaunchContext from the
 // placeholder): the GIO paths launch through it, so a DBus activation carries the
 // token that context minted rather than none.
@@ -121,6 +122,9 @@ export function spawnOnCore(info, paths = [], uris = [], extraEnv = [], launchCt
         // An Exec with no file/URL field code still gets what it was asked to
         // open, appended. That is GIO's rule (`Exec=gedit` opens the file
         // handed to it). URIs as given when there are any, else the paths.
+        // A line that ends in `-c` (`sh -c`, `sh -c"%f"`) gets an empty script
+        // first, so a file name never becomes the shell's script.
+        if (isScriptFlag(parsed.argv.at(-1))) parsed.argv.push('');
         parsed.argv.push(...(uris.length ? [...fileUris, ...uris] : paths));
     } else if (parsed.perTarget && paths.length + uris.length > 1) {
         // %f and %u take one item, so the app starts once per item, as GIO

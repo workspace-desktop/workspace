@@ -131,6 +131,9 @@ const ALL = 2;
 // `-c`, `-lc`, `-ec`: the option that makes a shell (or python) run the next
 // argument as code.
 const SCRIPT_FLAG = /^-[A-Za-z]*c[A-Za-z]*$/;
+export function isScriptFlag(arg) {
+    return SCRIPT_FLAG.test(String(arg ?? ''));
+}
 
 function expandWord(w, v, out) {
     const urls = v.urls.length ? v.urls : v.files;
@@ -138,7 +141,7 @@ function expandWord(w, v, out) {
     // `"%f"` reads as `%f`, except right after `-c`. A backslash-escaped `%` is
     // never a code.
     if (ch.length === 2 && ch[0][0] === '%' && ch[0][1] !== ESCAPED && ch[1][1] !== ESCAPED &&
-        !SCRIPT_FLAG.test(out.at(-1) ?? ''))
+        !isScriptFlag(out.at(-1)))
         ch = [['%', PLAIN], [ch[1][0], PLAIN]];
     if (ch.length === 2 && ch[0][0] === '%' && ch[0][1] === PLAIN && ch[1][1] === PLAIN) {
         const code = ch[1][0];

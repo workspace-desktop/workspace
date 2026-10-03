@@ -303,21 +303,29 @@ check('spawnOnCore: sh -c "%f" does not run the file name', () => {
     GLib.unsetenv('THESHELL_APP_SLICE');
     const dir = GLib.dir_make_tmp('exec-line-XXXXXX');
     const pwned = GLib.build_filenamev([dir, 'pwned']);
-    const kf = new GLib.KeyFile();
-    const data = ['[Desktop Entry]', 'Type=Application', 'Name=Shell', 'Exec=/bin/sh -c "%f"', ''].join('\n');
-    kf.load_from_data(data, data.length, GLib.KeyFileFlags.NONE);
-    const pid = spawnOnCore(Gio.DesktopAppInfo.new_from_keyfile(kf), [`$(touch ${pwned})`]);
-    // The shell exits at once; give it time to run anything it would run.
-    const deadline = GLib.get_monotonic_time() + 1_000_000;
-    while (GLib.get_monotonic_time() < deadline &&
-        (pid <= 0 || GLib.file_test(`/proc/${pid}`, GLib.FileTest.EXISTS))) {
-        GLib.MainContext.default().iteration(false);
-        GLib.usleep(20_000);
+    const ran = [];
+    // `-c"%f"` is one word: the code sits inside it and expands to nothing, and
+    // a bare `-c` has no script at all. Either way the appended file must not
+    // land in the script slot.
+    for (const exec of ['/bin/sh -c "%f"', '/bin/sh -c"%f"', '/bin/sh -c']) {
+        const kf = new GLib.KeyFile();
+        const data = ['[Desktop Entry]', 'Type=Application', 'Name=Shell', `Exec=${exec}`, ''].join('\n');
+        kf.load_from_data(data, data.length, GLib.KeyFileFlags.NONE);
+        const pid = spawnOnCore(Gio.DesktopAppInfo.new_from_keyfile(kf), [`$(touch ${pwned})`]);
+        // The shell exits at once; give it time to run anything it would run.
+        const deadline = GLib.get_monotonic_time() + 1_000_000;
+        while (GLib.get_monotonic_time() < deadline &&
+            (pid <= 0 || GLib.file_test(`/proc/${pid}`, GLib.FileTest.EXISTS))) {
+            GLib.MainContext.default().iteration(false);
+            GLib.usleep(20_000);
+        }
+        if (GLib.file_test(pwned, GLib.FileTest.EXISTS)) {
+            GLib.unlink(pwned);
+            ran.push(exec);
+        }
     }
-    const ran = GLib.file_test(pwned, GLib.FileTest.EXISTS);
-    if (ran) GLib.unlink(pwned);
     GLib.rmdir(dir);
-    if (ran) throw new Error('a hostile file name ran as a shell script');
+    if (ran.length) throw new Error(`a hostile file name ran as a shell script: ${ran.join(', ')}`);
 });
 
 // %f takes one file, so two files start the app twice, one file each.
