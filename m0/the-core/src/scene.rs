@@ -85,21 +85,10 @@ pub fn parse_windows_cfg(doc: &serde_json::Value) -> WindowsCfg {
 /// reports a change (or every two seconds while it polls), like
 /// [`crate::state::layout_config`].
 pub fn windows_config() -> WindowsCfg {
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<Option<(Instant, u64, WindowsCfg)>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, gen, v)) = guard.as_ref() {
-        if crate::cfgwatch::cache_fresh(*gen, *at) {
-            return *v;
-        }
-    }
-    let gen = crate::cfgwatch::generation();
-    let cfg = crate::shellcfg::read_json()
-        .map(|v| parse_windows_cfg(&v))
-        .unwrap_or_default();
-    *guard = Some((Instant::now(), gen, cfg));
-    cfg
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<crate::cfgwatch::Cached<WindowsCfg>>> = Mutex::new(None);
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    crate::cfgwatch::cached(&mut guard, |doc| doc.map(parse_windows_cfg).unwrap_or_default())
 }
 
 // ---------------------------------------------------------------------------

@@ -20,7 +20,8 @@
 //! watch for the poll, which sets a new one up on its next tick.
 //!
 //! When no watch can be set up (no config directory yet, a config path through
-//! a symlink its owner can repoint, inotify limits reached), the Core falls back
+//! a symlink its owner can repoint, a network or FUSE filesystem where writes
+//! from elsewhere send no event, inotify limits reached), the Core falls back
 //! to a two-second poll. The poll compares the file's inode, size and times and
 //! re-reads it only when they change, and it tries to set the watch up again on
 //! each tick.
@@ -79,7 +80,58 @@ pub fn cache_fresh(read_gen: u64, read_at: Instant) -> bool {
     }
 }
 
-/// Events that put new content at the config's name.
+/// One config value and when it was read. See [`cached`].
+pub struct Cached<T> {
+    at: Instant,
+    gen: u64,
+    /// False when the last read failed and `value` is the one from before it
+    /// (or the defaults, when no read ever worked).
+    ok: bool,
+    value: T,
+}
+
+/// The value in `slot` while it is current, else `parse` of a fresh read of
+/// `config.json` (`None` when there is no file). A read that fails (an I/O
+/// error, a file caught mid-write, invalid JSON) keeps the value from before
+/// and is tried again after [`POLL`], instead of dropping every setting to
+/// its default until the file next changes.
+pub fn cached<T: Clone>(slot: &mut Option<Cached<T>>, parse: impl FnOnce(Option<&serde_json::Value>) -> T) -> T {
+    cached_with(slot, crate::shellcfg::read_doc, parse)
+}
+
+fn cached_with<T: Clone>(
+    slot: &mut Option<Cached<T>>,
+    read: impl FnOnce() -> crate::shellcfg::ConfigDoc,
+    parse: impl FnOnce(Option<&serde_json::Value>) -> T,
+) -> T {
+    use crate::shellcfg::ConfigDoc;
+    if let Some(c) = slot.as_ref() {
+        if cache_fresh(c.gen, c.at) && (c.ok || c.at.elapsed() < POLL) {
+            return c.value.clone();
+        }
+    }
+    let gen = generation();
+    let (ok, value) = match read() {
+        ConfigDoc::Missing => (true, parse(None)),
+        ConfigDoc::Parsed(doc) => (true, parse(Some(&doc))),
+        ConfigDoc::Failed => match slot.take() {
+            Some(c) => {
+                if c.ok {
+                    tracing::warn!("config.json did not read or parse; keeping the settings from before");
+                }
+                (false, c.value)
+            }
+            None => (false, parse(None)),
+        },
+    };
+    *slot = Some(Cached { at: Instant::now(), gen, ok, value: value.clone() });
+    value
+}
+
+/// Events that put new content at the config's name. `IN_CREATE` stays: a
+/// symlink or a hard link made at the name sends nothing else. A file created
+/// and then written in place may be read half-written in between, which
+/// [`cached`] treats as a failed read and keeps the old values for.
 const CONTENT_EVENTS: u32 = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE;
 
 /// Events that take the config away. They reload only after [`GRACE`]: a save
@@ -253,6 +305,46 @@ pub fn has_repointable_symlink(config: &Path) -> bool {
     false
 }
 
+/// Whether a filesystem of type `f_type` (from `statfs`) can change without
+/// inotify hearing of it: network filesystems, where another machine writes,
+/// and FUSE, where the daemon decides what to report.
+pub fn inotify_blind(f_type: u32) -> bool {
+    const NFS: u32 = 0x6969;
+    const SMB: u32 = 0x517b;
+    const CIFS: u32 = 0xff53_4d42;
+    const SMB2: u32 = 0xfe53_4d42;
+    const FUSE: u32 = 0x6573_5546;
+    const CEPH: u32 = 0x00c3_6400;
+    const AFS: u32 = 0x5346_414f;
+    const KAFS: u32 = 0x6b41_4653;
+    const V9FS: u32 = 0x0102_1997;
+    const CODA: u32 = 0x7375_7245;
+    const GFS2: u32 = 0x0116_1970;
+    const OCFS2: u32 = 0x7461_636f;
+    const LUSTRE: u32 = 0x0bd0_0bd0;
+    matches!(f_type, NFS | SMB | CIFS | SMB2 | FUSE | CEPH | AFS | KAFS | V9FS | CODA | GFS2 | OCFS2 | LUSTRE)
+}
+
+/// Whether `dir` sits on a filesystem inotify cannot see every change on
+/// (see [`inotify_blind`]). False when `statfs` fails: the watch setup then
+/// fails on its own.
+fn on_blind_fs(dir: &Path) -> bool {
+    let Ok(c) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `c` is NUL-terminated and `st` is writable for the call.
+    if unsafe { libc::statfs(c.as_ptr(), st.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // f_type is a signed word whose width depends on the target; the magic
+    // numbers are 32-bit.
+    // SAFETY: statfs returned 0, so it filled `st`.
+    #[allow(clippy::unnecessary_cast)]
+    let f_type = unsafe { st.assume_init() }.f_type as u32;
+    inotify_blind(f_type)
+}
+
 /// An inotify watch on the directory holding the config file, plus guard
 /// watches on the parents a user can change.
 pub struct Watch {
@@ -286,6 +378,10 @@ impl Watch {
             Some(d) if !d.as_os_str().is_empty() => d,
             _ => Path::new("."),
         };
+        // Writes from another machine (NFS, SMB) or behind FUSE send no event.
+        if on_blind_fs(dir) {
+            return Err(Error::new(ErrorKind::Unsupported, "config is on a network or FUSE filesystem"));
+        }
         // SAFETY: plain syscall; the fd is owned below.
         let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if raw < 0 {
@@ -464,9 +560,12 @@ fn stamp(path: Option<&Path>) -> Stamp {
 /// stat the config and reload only when the stat changed. No read, no parse
 /// while the file stays as it was.
 fn arm_poll(handle: &LoopHandle<'static, CalloopData>) {
-    TRACKING.store(true, Ordering::Release);
     let loop_handle = handle.clone();
     let mut last = stamp(crate::shellcfg::config_path().as_deref());
+    TRACKING.store(true, Ordering::Release);
+    // A value cached before the stamp may predate it: the file can have been
+    // replaced in between, and the poll compares only against the stamp.
+    bump();
     if let Err(e) = handle.insert_source(Timer::from_duration(POLL), move |_, _, data| {
         if try_watch(&loop_handle) {
             data.state.config_file_changed(true);
@@ -482,7 +581,10 @@ fn arm_poll(handle: &LoopHandle<'static, CalloopData>) {
     }) {
         // Neither watch nor poll: back to time-limited caches.
         TRACKING.store(false, Ordering::Release);
-        tracing::warn!(error = ?e, "config poll failed to arm");
+        tracing::error!(
+            error = ?e,
+            "config watch and poll both failed: a config change re-arranges windows only on the next window or screen event"
+        );
     }
 }
 
@@ -678,6 +780,45 @@ mod tests {
         std::os::unix::fs::symlink(base.join("loop"), base.join("loop")).unwrap();
         assert!(has_repointable_symlink(&base.join("loop").join("config.json")));
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_last_good_value() {
+        use crate::shellcfg::ConfigDoc;
+        let gap = |doc: Option<&serde_json::Value>| doc.and_then(|d| d.get("gap")?.as_i64()).unwrap_or(4);
+        let parsed = || ConfigDoc::Parsed(serde_json::json!({ "gap": 12 }));
+        let mut slot = None;
+        assert_eq!(cached_with(&mut slot, parsed, gap), 12);
+        // Make the entry stale so the next call reads again.
+        let past = |slot: &mut Option<Cached<i64>>| {
+            let c = slot.as_mut().unwrap();
+            c.at = Instant::now().checked_sub(POLL * 2).unwrap();
+            c.gen = c.gen.wrapping_sub(1);
+        };
+        past(&mut slot);
+        assert_eq!(cached_with(&mut slot, || ConfigDoc::Failed, gap), 12, "a failed read keeps the gap");
+        assert!(!slot.as_ref().unwrap().ok);
+        // Within POLL the failed entry holds without reading again.
+        assert_eq!(cached_with(&mut slot, || unreachable!(), gap), 12);
+        past(&mut slot);
+        assert_eq!(cached_with(&mut slot, || ConfigDoc::Failed, gap), 12, "and keeps it on the retry");
+        past(&mut slot);
+        assert_eq!(cached_with(&mut slot, || ConfigDoc::Missing, gap), 4, "a deleted file means defaults");
+        // A first read that fails gives the defaults.
+        let mut fresh = None;
+        assert_eq!(cached_with(&mut fresh, || ConfigDoc::Failed, gap), 4);
+    }
+
+    #[test]
+    fn network_and_fuse_filesystems_are_polled() {
+        assert!(inotify_blind(0x6969), "NFS");
+        assert!(inotify_blind(0xff53_4d42), "CIFS");
+        assert!(inotify_blind(0xfe53_4d42), "SMB2");
+        assert!(inotify_blind(0x6573_5546), "FUSE");
+        assert!(!inotify_blind(0xef53), "ext4");
+        assert!(!inotify_blind(0x9123_683e), "btrfs");
+        assert!(!inotify_blind(0x0102_1994), "tmpfs");
+        assert!(!on_blind_fs(Path::new("/nonexistent/theshell")), "a failed statfs leaves it to the watch setup");
     }
 
     #[test]

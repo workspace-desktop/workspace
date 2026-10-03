@@ -3649,7 +3649,7 @@ exit 0"#;
     /// cost the compositor anything.
     pub fn ring_bell(&mut self) {
         use std::sync::{mpsc, Mutex, OnceLock};
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
         let now = self.start_time.elapsed();
         if now.saturating_sub(self.last_bell.get()) < Duration::from_millis(300) {
             return;
@@ -3660,35 +3660,22 @@ exit 0"#;
         // thread per ring. THREE states matter: an
         // explicit "none" is SILENCE (not the default!), a configured file
         // plays, and unset/missing falls back to GNOME's click.
-        /// When the setting was last read, and the file it named. The inner Option is
-        /// meaningful on its own: `None` is an explicit "silence", not "unread".
-        type SoundCache = Mutex<Option<(Instant, u64, Option<String>)>>;
-        static SOUND: OnceLock<SoundCache> = OnceLock::new();
-        let cache = SOUND.get_or_init(|| Mutex::new(None));
+        /// The file the setting named. The inner Option is meaningful on its
+        /// own: `None` is an explicit "silence", not "unread".
+        static SOUND: Mutex<Option<crate::cfgwatch::Cached<Option<String>>>> = Mutex::new(None);
         let file = {
-            let mut guard = cache.lock().unwrap();
-            match guard.as_ref() {
-                Some((at, gen, v)) if crate::cfgwatch::cache_fresh(*gen, *at) => v.clone(),
-                _ => {
-                    let gen = crate::cfgwatch::generation();
-                    let resolved = (|| {
-                        let cfg = crate::shellcfg::read_json()?;
-                        match cfg.get("shell")?.get("alertSound")?.as_str()? {
-                            "none" => Some(None), // explicit silence
-                            p if std::path::Path::new(p).exists() => {
-                                Some(Some(p.to_string()))
-                            }
-                            _ => None, // configured but missing → default below
-                        }
-                    })()
-                    .unwrap_or_else(|| {
-                        let d = "/usr/share/sounds/gnome/default/alerts/click.ogg";
-                        Some(d.to_string()).filter(|p| std::path::Path::new(p).exists())
-                    });
-                    *guard = Some((Instant::now(), gen, resolved.clone()));
-                    resolved
-                }
-            }
+            let mut guard = SOUND.lock().unwrap_or_else(|e| e.into_inner());
+            crate::cfgwatch::cached(&mut guard, |doc| {
+                (|| match doc?.get("shell")?.get("alertSound")?.as_str()? {
+                    "none" => Some(None), // explicit silence
+                    p if std::path::Path::new(p).exists() => Some(Some(p.to_string())),
+                    _ => None, // configured but missing → default below
+                })()
+                .unwrap_or_else(|| {
+                    let d = "/usr/share/sounds/gnome/default/alerts/click.ogg";
+                    Some(d.to_string()).filter(|p| std::path::Path::new(p).exists())
+                })
+            })
         };
         let Some(file) = file else { return };
         // ONE long-lived reaper (not a thread per ring). The compositor thread
@@ -4300,20 +4287,16 @@ impl MaximizeMode {
 type SeenLayoutCfg = (i32, Vec<(String, crate::layout::LayoutKind)>);
 
 pub fn layout_config() -> LayoutCfg {
-    use std::sync::{Mutex, OnceLock};
-    use std::time::Instant;
-    static CACHE: OnceLock<Mutex<Option<(Instant, u64, LayoutCfg)>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, gen, v)) = guard.as_ref() {
-        if crate::cfgwatch::cache_fresh(*gen, *at) {
-            return v.clone();
-        }
-    }
-    let gen = crate::cfgwatch::generation();
-    let cfg = (|| {
-        let v = crate::shellcfg::read_json()?;
-        let l = v.get("layout")?;
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<crate::cfgwatch::Cached<LayoutCfg>>> = Mutex::new(None);
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    crate::cfgwatch::cached(&mut guard, parse_layout_cfg)
+}
+
+/// The `layout` section of a config document; defaults for anything missing.
+fn parse_layout_cfg(doc: Option<&serde_json::Value>) -> LayoutCfg {
+    (|| {
+        let l = doc?.get("layout")?;
         let gap = l.get("gap").and_then(|g| g.as_i64()).map(|g| g.clamp(0, 128) as i32);
         let mode = l
             .get("newWorkspaces")
@@ -4358,9 +4341,7 @@ pub fn layout_config() -> LayoutCfg {
         maximize: MaximizeMode::Auto,
         output_modes: std::sync::Arc::new(Vec::new()),
         workspace_strip: None,
-    });
-    *guard = Some((Instant::now(), gen, cfg.clone()));
-    cfg
+    })
 }
 
 
