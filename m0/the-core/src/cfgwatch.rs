@@ -24,7 +24,11 @@
 //! from elsewhere send no event, inotify limits reached), the Core falls back
 //! to a two-second poll. The poll compares the file's inode, size and times and
 //! re-reads it only when they change, and it tries to set the watch up again on
-//! each tick.
+//! each tick. On a network or FUSE filesystem the poll runs on its own thread,
+//! so a server that stops answering does not stall the compositor.
+//!
+//! A read that fails keeps the values from before and is tried again a few
+//! times (see [`retry_failed_read`]).
 
 use std::cell::Cell;
 use std::ffi::CString;
@@ -65,7 +69,15 @@ pub fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
 
+/// Set when a config read failed since the last [`bump`]. See [`retry_failed_read`].
+static READ_FAILED: AtomicBool = AtomicBool::new(false);
+/// True while a [`retry_failed_read`] timer is armed.
+static RETRY_ARMED: AtomicBool = AtomicBool::new(false);
+/// How many times a failed read is tried again before waiting for the next change.
+const RETRIES: u32 = 5;
+
 fn bump() {
+    READ_FAILED.store(false, Ordering::Release);
     GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
@@ -93,8 +105,8 @@ pub struct Cached<T> {
 /// The value in `slot` while it is current, else `parse` of a fresh read of
 /// `config.json` (`None` when there is no file). A read that fails (an I/O
 /// error, a file caught mid-write, invalid JSON) keeps the value from before
-/// and is tried again after [`POLL`], instead of dropping every setting to
-/// its default until the file next changes.
+/// instead of dropping every setting to its default, and
+/// [`retry_failed_read`] reads again later.
 pub fn cached<T: Clone>(slot: &mut Option<Cached<T>>, parse: impl FnOnce(Option<&serde_json::Value>) -> T) -> T {
     cached_with(slot, crate::shellcfg::read_doc, parse)
 }
@@ -106,7 +118,7 @@ fn cached_with<T: Clone>(
 ) -> T {
     use crate::shellcfg::ConfigDoc;
     if let Some(c) = slot.as_ref() {
-        if cache_fresh(c.gen, c.at) && (c.ok || c.at.elapsed() < POLL) {
+        if cache_fresh(c.gen, c.at) {
             return c.value.clone();
         }
     }
@@ -114,15 +126,18 @@ fn cached_with<T: Clone>(
     let (ok, value) = match read() {
         ConfigDoc::Missing => (true, parse(None)),
         ConfigDoc::Parsed(doc) => (true, parse(Some(&doc))),
-        ConfigDoc::Failed => match slot.take() {
-            Some(c) => {
-                if c.ok {
-                    tracing::warn!("config.json did not read or parse; keeping the settings from before");
+        ConfigDoc::Failed => {
+            READ_FAILED.store(true, Ordering::Release);
+            match slot.take() {
+                Some(c) => {
+                    if c.ok {
+                        tracing::warn!("config.json did not read or parse; keeping the settings from before");
+                    }
+                    (false, c.value)
                 }
-                (false, c.value)
+                None => (false, parse(None)),
             }
-            None => (false, parse(None)),
-        },
+        }
     };
     *slot = Some(Cached { at: Instant::now(), gen, ok, value: value.clone() });
     value
@@ -556,10 +571,96 @@ fn stamp(path: Option<&Path>) -> Stamp {
     Some((m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
 }
 
+/// After a config read failed, read again every [`POLL`], up to [`RETRIES`]
+/// times, and let the Core re-arrange if the values changed. Without it a
+/// save whose reload hit a bad moment (an I/O error, the file mid-write)
+/// would apply only on the next change. Called after each reload; does
+/// nothing while no read failed or a retry is already armed.
+pub fn retry_failed_read(handle: &LoopHandle<'static, CalloopData>) {
+    if !READ_FAILED.load(Ordering::Acquire) || RETRY_ARMED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let mut left = RETRIES;
+    let armed = handle.insert_source(Timer::from_duration(POLL), move |_, _, data| {
+        left -= 1;
+        if READ_FAILED.load(Ordering::Acquire) {
+            bump();
+            data.state.config_file_changed(true);
+        }
+        if READ_FAILED.load(Ordering::Acquire) && left > 0 {
+            TimeoutAction::ToDuration(POLL)
+        } else {
+            RETRY_ARMED.store(false, Ordering::Release);
+            TimeoutAction::Drop
+        }
+    });
+    if let Err(e) = armed {
+        RETRY_ARMED.store(false, Ordering::Release);
+        tracing::warn!(error = ?e, "config retry failed to arm");
+    }
+}
+
+/// The poll for a config on a filesystem inotify cannot see (see
+/// [`inotify_blind`]), on its own thread: a network server that stops
+/// answering blocks `stat` there, not the compositor. The thread stamps the
+/// file once, reports in so caches from before the stamp are dropped, then
+/// reports each change. True when the thread and its channel are running.
+fn arm_thread_poll(handle: &LoopHandle<'static, CalloopData>, path: PathBuf) -> bool {
+    use smithay::reexports::calloop::channel::{channel, Event};
+    let (tx, rx) = channel::<()>();
+    let token = match handle.insert_source(rx, |event, _, data| {
+        if let Event::Msg(()) = event {
+            bump();
+            data.state.config_file_changed(true);
+        }
+    }) {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(error = %e, "config poll thread: channel failed to register");
+            return false;
+        }
+    };
+    let polled = path.clone();
+    let spawned = std::thread::Builder::new().name("config-poll".into()).spawn(move || {
+        let path = polled;
+        let mut last = stamp(Some(&path));
+        if tx.send(()).is_err() {
+            return;
+        }
+        loop {
+            std::thread::sleep(POLL);
+            let now = stamp(Some(&path));
+            if now != last {
+                last = now;
+                if tx.send(()).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    match spawned {
+        Ok(_) => {
+            TRACKING.store(true, Ordering::Release);
+            tracing::info!(?path, "config is on a network or FUSE filesystem; polling it off the compositor thread");
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "config poll thread failed to start");
+            handle.remove(token);
+            false
+        }
+    }
+}
+
 /// The fallback: every [`POLL`], try to set the watch up again, and otherwise
 /// stat the config and reload only when the stat changed. No read, no parse
 /// while the file stays as it was.
 fn arm_poll(handle: &LoopHandle<'static, CalloopData>) {
+    if let Some(path) = crate::shellcfg::config_path() {
+        if path.parent().is_some_and(on_blind_fs) && arm_thread_poll(handle, path) {
+            return;
+        }
+    }
     let loop_handle = handle.clone();
     let mut last = stamp(crate::shellcfg::config_path().as_deref());
     TRACKING.store(true, Ordering::Release);
@@ -798,6 +899,7 @@ mod tests {
         past(&mut slot);
         assert_eq!(cached_with(&mut slot, || ConfigDoc::Failed, gap), 12, "a failed read keeps the gap");
         assert!(!slot.as_ref().unwrap().ok);
+        assert!(READ_FAILED.load(Ordering::Acquire), "the failure asks for a retry");
         // Within POLL the failed entry holds without reading again.
         assert_eq!(cached_with(&mut slot, || unreachable!(), gap), 12);
         past(&mut slot);

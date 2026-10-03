@@ -3932,10 +3932,13 @@ exit 0"#;
     /// `config.json` may have changed: re-arrange if the gap or the per-screen
     /// modes did. `observed` is true when a watch saw the file change (as
     /// opposed to a poll tick), and then the next frame picks up the rest of the
-    /// config too, such as the window corner radius.
+    /// config too, such as the window corner radius. A read that failed is
+    /// tried again later (see [`crate::cfgwatch::retry_failed_read`]).
     pub fn config_file_changed(&mut self, observed: bool) {
         static SEEN: std::sync::Mutex<Option<SeenLayoutCfg>> = std::sync::Mutex::new(None);
         let cfg = layout_config();
+        // Read now as well, so a failed read of either is retried below.
+        let _ = crate::scene::windows_config();
         let now = (cfg.gap, cfg.output_modes.as_ref().clone());
         let changed = {
             let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -3950,6 +3953,7 @@ exit 0"#;
         if changed || observed {
             self.queue_redraw();
         }
+        crate::cfgwatch::retry_failed_read(&self.loop_handle);
     }
 
     /// Push every mapped surface's preferred FRACTIONAL scale (windows by the
