@@ -343,8 +343,10 @@ export function pwMonNodeEvents() {
 }
 
 // What life.onAudioEvent listeners get when `pactl subscribe` starts again after
-// it exited. Anything could have changed in between, so re-read everything.
+// it exited, and every AUDIO_POLL_S when there is no pactl to subscribe to.
+// Anything could have changed in between, so re-read everything.
 const AUDIO_RESTART = '\0restart';
+const AUDIO_POLL_S = 10;
 
 // `ddcutil detect` walks every I2C bus and takes seconds. Each bar ran it at enable,
 // so three screens meant three probes of the same buses at login. Now the first bar
@@ -2365,13 +2367,21 @@ export function enable(ctx) {
     }
 
     // One `pactl subscribe` for this bar, fanned out to the indicator and the
-    // volume sliders through life.onAudioEvent.
-    lineChild(ctx, life, ['pactl', 'subscribe'], {
+    // volume sliders through life.onAudioEvent. Without pactl (wpctl alone) no
+    // event reports a volume change, so the readers poll at the old 10 s rate.
+    const audioLive = lineChild(ctx, life, ['pactl', 'subscribe'], {
         onStart: (restarted) => {
             if (restarted) fanAudio(AUDIO_RESTART);
         },
         onLine: (line) => fanAudio(line),
     });
+    if (!audioLive) {
+        ctx.timeoutAddSeconds(AUDIO_POLL_S, () => {
+            if (!life.alive()) return ctx.GLib.SOURCE_REMOVE;
+            fanAudio(AUDIO_RESTART);
+            return ctx.GLib.SOURCE_CONTINUE;
+        });
+    }
     function fanAudio(line) {
         for (const h of audioHooks) {
             try {
