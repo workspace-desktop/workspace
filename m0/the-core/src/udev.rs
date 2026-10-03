@@ -2720,6 +2720,7 @@ pub(crate) fn realize_output_config(state: &mut TheCore) {
                 },
             );
             pointer.frame(state);
+            state.screencopy_cursor_moved(pos, pointer.current_location());
         }
     }
 }
