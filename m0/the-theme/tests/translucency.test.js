@@ -84,6 +84,7 @@ import {
         assert.match(css, new RegExp(`@define-color theshell_${name}_bg alpha\\(@theshell_${name}_tint, 0\\.75\\);`));
     }
     assert.match(css, /theshell_surface_tint @theme_bg_color;/);
+    assert.match(css, /@define-color theshell_panel_fg #eceaf0;/);
     assert.match(tintCss(NaN), /, 1\);/);
     assert.match(tintCss(7), /, 1\);/);
 }

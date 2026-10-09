@@ -8,6 +8,8 @@
    compositor a blur nobody would see. */
 @define-color theshell_surface_tint #ffffea;
 @define-color theshell_panel_tint #eaffff;
+/* Dark text on the pale panels: popovers and notification toasts. */
+@define-color theshell_panel_fg #000000;
 @define-color theshell_backdrop_tint #ffffea;
 
 .bar-surface {
