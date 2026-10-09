@@ -532,7 +532,8 @@ frame-time guard below has turned blur off. While it is false, or the Core is to
 old to have the property, every surface keeps an alpha of at least 0.92, so text
 over a busy window stays readable.
 
-A bar can override `transparency` and `blur` (see the bar table above). A bar
+A bar can override `transparency` and `blur` (see the bar table above), and the
+popovers it opens follow its override. A bar
 with `"blur": false` is held at 0.92 or more, like any unblurred surface. A bar
 with `"blur": true` while `shell.blur` is false is held there too, because
 BlurActive is false then. Out-of-range numbers are clamped and wrong types fall

@@ -9,7 +9,7 @@ import GLib from 'gi://GLib';
 
 import {
     page, group, row, switchRow, comboRow, spinRow, dim,
-    readConfig, writeConfigPatch, mutateConfig, addRow, debounce, shellConfig, snapToStep,
+    activeConfig, writeConfigPatch, mutateConfig, addRow, debounce, shellConfig, snapToStep,
 } from '../lib/widgets.js';
 import { MAX_TRANSPARENCY, barTranslucency, mergeBarTranslucency, shellTranslucency } from '../../the-theme/translucency.js';
 
@@ -112,8 +112,10 @@ function build(ctx) {
     const listBox = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 10 });
     box.append(listBox);
 
+    // What the bar runs on, which is the system or in-tree default until the
+    // first write creates the user config.
     const bars = () => {
-        const c = readConfig();
+        const c = activeConfig();
         if (c === 'corrupt') return null;
         return Array.isArray(c.bars) ? c.bars : [];
     };

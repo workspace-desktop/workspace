@@ -509,9 +509,16 @@ export function debounce(fn, ms = 250) {
 
 // --- shell settings (config.json `shell`) -----------------------------------------------
 
-// The `shell` object as it stands on disk ({} when absent or corrupt).
+// The document the shell runs on: the user config, or, until one exists, the
+// same fallback mutateConfig starts a first write from (system-wide file,
+// then the in-tree default). Corrupt reads as 'corrupt', like readConfig.
+export function activeConfig() {
+    return GLib.file_test(CONFIG_TARGET, GLib.FileTest.EXISTS) ? readConfig() : defaultConfig();
+}
+
+// The `shell` object the session runs on ({} when absent or corrupt).
 export function shellConfig() {
-    const c = readConfig();
+    const c = activeConfig();
     const s = c !== 'corrupt' ? c.shell : null;
     return s && typeof s === 'object' && !Array.isArray(s) ? s : {};
 }

@@ -426,8 +426,16 @@ function applyBarAlpha(widget, cfg) {
             display._theshellBarAlphaProvider = provider;
             Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1);
         }
+        // The bar's popovers (calendar, quick settings, tray menus) are its CSS
+        // descendants and take the same alpha in the panel tint: a bar with
+        // blur off gets no blur behind its popovers either.
         provider.load_from_string([..._alphaRules]
-            .map((c) => `.bar-surface.${c} { background: alpha(@theshell_surface_tint, ${Number(c.slice(10)) / 100}); }`)
+            .map((c) => {
+                const a = Number(c.slice(10)) / 100;
+                return `.bar-surface.${c} { background: alpha(@theshell_surface_tint, ${a}); }`
+                    + ` .bar-surface.${c} popover.theshell-menu > contents,`
+                    + ` .bar-surface.${c} popover.theshell-menu > arrow { background: alpha(@theshell_panel_tint, ${a}); }`;
+            })
             .join(' '));
     }
     widget.add_css_class(want);

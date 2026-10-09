@@ -166,11 +166,16 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false,
     load();
 
     // Accent: its own provider just BELOW the user theme (a theme.css can still
-    // override), fed from config.json in the same directory, hot-reloaded with
-    // the same monitor.
+    // override), fed from config.json and hot-reloaded. `configPath` is the
+    // file Settings writes; until it exists the session runs on the
+    // system-wide file, as the-bar does, so that one is read instead.
     const configPath =
         GLib.getenv('THESHELL_CONFIG') ||
         GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
+    const SYSTEM_CONFIG = '/etc/xdg/theshell/config.json';
+    const activeConfigPath = () =>
+        (!GLib.file_test(configPath, GLib.FileTest.EXISTS) && GLib.file_test(SYSTEM_CONFIG, GLib.FileTest.EXISTS)
+            ? SYSTEM_CONFIG : configPath);
     let accentProvider = display._theshellAccentProvider;
     if (!accentProvider) {
         accentProvider = new Gtk.CssProvider();
@@ -187,7 +192,7 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false,
         let hex = DEFAULT_ACCENT;
         let shell = null;
         try {
-            const [ok, bytes] = GLib.file_get_contents(configPath);
+            const [ok, bytes] = GLib.file_get_contents(activeConfigPath());
             if (ok) {
                 const cfg = JSON.parse(new TextDecoder().decode(bytes));
                 shell = cfg && typeof cfg.shell === 'object' ? cfg.shell : null;
@@ -209,27 +214,36 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false,
     };
     loadConfigCss();
 
-    // Watch the FILE's directory (the file may not exist yet; editors replace via
-    // rename). One debounced reload per edit burst.
+    // Watch the FILES' directories (a file may not exist yet; editors replace via
+    // rename). theme.css and config.json usually share one directory; when
+    // $THESHELL_THEME or $THESHELL_CONFIG moves one elsewhere, both directories
+    // are watched. One debounced reload per edit burst.
     try {
-        // First run: ~/.config/theshell may not exist yet — monitoring a missing
-        // directory fails silently and hot-reload would never arm.
-        GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755);
-        const dir = Gio.File.new_for_path(GLib.path_get_dirname(path));
-        const monitor = dir.monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null);
+        // First run: ~/.config/theshell may not exist yet, and monitoring a missing
+        // directory fails silently, so hot-reload would never arm.
+        const dirs = [...new Set([GLib.path_get_dirname(path), GLib.path_get_dirname(configPath)])];
+        const monitors = dirs.map((d) => {
+            GLib.mkdir_with_parents(d, 0o755);
+            return Gio.File.new_for_path(d).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null);
+        });
+        const monitor = monitors[0];
+        // The caller keeps the first monitor alive; it keeps the others.
+        monitor._theshellMoreMonitors = monitors.slice(1);
         let debounce = 0;
         // Pending work accumulates across the burst: a theme save and a config
         // save inside one debounce window must both reload.
         let themePending = false;
         let configPending = false;
-        monitor.connect('changed', (_m, f, otherFile) => {
+        // Canonical forms, as the monitor reports them ("..", "//" resolved).
+        const themeFull = Gio.File.new_for_path(path).get_path();
+        const configFull = Gio.File.new_for_path(configPath).get_path();
+        const onChanged = (_m, f, otherFile) => {
             // Atomic-save editors write a temp file and RENAME it over the target: the
-            // destination arrives as `otherFile`, so match either side.
-            const base = GLib.path_get_basename(path);
-            const cfgBase = GLib.path_get_basename(configPath);
-            const match = (name) => (g) => g && g.get_basename() === name;
-            const themeHit = match(base)(f) || match(base)(otherFile);
-            const accentHit = match(cfgBase)(f) || match(cfgBase)(otherFile);
+            // destination arrives as `otherFile`, so match either side. Whole paths,
+            // since the two files may sit in different directories.
+            const match = (want) => (g) => g && g.get_path() === want;
+            const themeHit = match(themeFull)(f) || match(themeFull)(otherFile);
+            const accentHit = match(configFull)(f) || match(configFull)(otherFile);
             if (!themeHit && !accentHit) return;
             themePending ||= themeHit;
             configPending ||= accentHit;
@@ -242,7 +256,8 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false,
                 configPending = false;
                 return GLib.SOURCE_REMOVE;
             });
-        });
+        };
+        for (const m of monitors) m.connect('changed', onChanged);
         return monitor; // caller keeps it alive (GC would silently stop the reloads)
     } catch (e) {
         return null; // watch failed: the theme still applied once
