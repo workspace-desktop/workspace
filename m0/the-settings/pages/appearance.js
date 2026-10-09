@@ -330,6 +330,22 @@ function translucencyGroup(ctx) {
 
     const g = group('Transparency and blur', [blurR, strengthR, transR]);
     g.append(note);
+    // Pages stay alive in the settings stack, and a profile or a hand edit can
+    // change `shell` meanwhile: show the saved values each time the group is
+    // shown again. Pending slider writes land first; the update itself writes
+    // nothing (the handlers skip while `reverting` is set).
+    g.connect('map', () => {
+        strengthWrite.flush();
+        transWrite.flush();
+        const cur = current();
+        reverting = true;
+        blurR._switch.set_active(cur.blur);
+        strengthR._scale.set_value(cur.blurStrength);
+        transR._scale.set_value(pct(cur.transparency));
+        reverting = false;
+        strengthR.set_sensitive(cur.blur);
+        syncNote();
+    });
     return g;
 }
 
