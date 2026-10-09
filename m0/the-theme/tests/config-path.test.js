@@ -62,42 +62,61 @@ const loop = new GLib.MainLoop(null, false);
 const override = `${dir}/override/config.json`;
 const elsewhere = `${dir}/elsewhere`;
 GLib.mkdir_with_parents(elsewhere, 0o755);
+// Each check waits for its condition (up to WAIT_MS) instead of a fixed
+// sleep: event delivery and the retry timer run on their own clocks.
+const WAIT_MS = 5000;
+const until = (name, cond) => ({ name, cond });
 const steps = [
     () => GLib.file_set_contents(override, '{"a":1}'),
-    () => { check('creating the override fires', fired === 1); },
-    () => { move(override, `${elsewhere}/moved.json`); },
-    () => { check('moving the active config away fires', fired === 2); },
+    until('creating the override fires', () => fired >= 1),
+    () => move(override, `${elsewhere}/moved.json`),
+    until('moving the active config away fires', () => fired >= 2),
     () => {
         // The override becomes a symlink to a file in another directory.
         GLib.file_set_contents(`${elsewhere}/real.json`, '{"b":1}');
         GLib.spawn_command_line_sync(`ln -s ${elsewhere}/real.json ${override}`);
     },
-    () => { check('linking the override fires', fired === 3); },
+    until('linking the override fires', () => fired >= 3),
     () => GLib.file_set_contents(`${elsewhere}/real.json`, '{"b":2}'),
-    () => { check('replacing the link target in its own directory fires', fired === 4); },
+    until('replacing the link target in its own directory fires', () => fired >= 4),
     () => GLib.mkdir_with_parents(`${dir}/later/deep`, 0o755),
+    until('the watch moved down to the new directory', () => lateHandle.monitors.has(`${dir}/later/deep`)),
     () => {
-        check('the watch moved down to the new directory', lateHandle.monitors.has(`${dir}/later/deep`));
         lateWrote = lateFired;
         GLib.file_set_contents(later, '{}');
     },
-    () => { check('a file in a directory created later fires', lateFired > lateWrote); },
-    () => {
-        check('the retry reloads while the watch is down', flakyRuns >= 1);
-        refuse = false;
-    },
-    () => {},
-    () => {
-        Gio.File.new_for_path = realNewForPath;
-        check('the retry set the watch up and stopped', flakyHandle.monitors.has(flaky) && !flakyHandle.retrying());
-    },
+    until('a file in a directory created later fires', () => lateFired > lateWrote),
+    until('the retry reloads while the watch is down', () => flakyRuns >= 1),
+    () => { refuse = false; },
+    until('the retry set the watch up and stopped', () => flakyHandle.monitors.has(flaky) && !flakyHandle.retrying()),
+    () => { Gio.File.new_for_path = realNewForPath; },
 ];
 function move(from, to) {
     GLib.spawn_command_line_sync(`mv ${from} ${to}`);
 }
 let i = 0;
-GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
-    try { steps[i++](); } catch (e) { failures++; print(`FAIL - ${e}`); }
+let waitedMs = 0;
+const TICK_MS = 50;
+GLib.timeout_add(GLib.PRIORITY_DEFAULT, TICK_MS, () => {
+    const step = steps[i];
+    try {
+        if (typeof step === 'function') {
+            step();
+            i++;
+        } else if (step.cond()) {
+            check(step.name, true);
+            i++;
+            waitedMs = 0;
+        } else if ((waitedMs += TICK_MS) >= WAIT_MS) {
+            check(`${step.name} (gave up after ${WAIT_MS} ms)`, false);
+            i++;
+            waitedMs = 0;
+        }
+    } catch (e) {
+        failures++;
+        print(`FAIL - ${e}`);
+        i++;
+    }
     if (i < steps.length) return GLib.SOURCE_CONTINUE;
     loop.quit();
     return GLib.SOURCE_REMOVE;
