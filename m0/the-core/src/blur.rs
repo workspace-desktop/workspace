@@ -400,24 +400,32 @@ impl Default for Guard {
     }
 }
 
-/// Whether `samples` (oldest first) are slow and sustained at `at`: at least a
-/// few frames spread over half the window, or frames that together took half
-/// of it (each counted up to [`HEAVY_CAP`]), with a median above budget. Half,
-/// not most: frames that each take 400 ms or more come too far apart to span
-/// more than that with three, and two frames of a second each are slow enough.
-fn slow_and_sustained(samples: &[(Instant, Duration)], at: Instant) -> bool {
-    let Some((first, _)) = samples.first() else { return false };
-    let span = at.saturating_duration_since(*first);
-    let busy: Duration = samples.iter().map(|(_, d)| (*d).min(HEAVY_CAP)).sum();
-    let spread = samples.len() >= GUARD_MIN_SAMPLES && span >= GUARD_WINDOW / 2;
-    let heavy = samples.len() >= 2 && busy >= GUARD_WINDOW / 2;
-    if !(spread || heavy) {
-        return false;
-    }
+/// Whether `samples` (oldest first) are slow and sustained: their median is
+/// above budget, and the frames over budget themselves are at least a few
+/// spread over half the window, or together took half of it (each counted up
+/// to [`HEAVY_CAP`]). Their own spread, so a burst of slow frames does not
+/// borrow the span of a later cheap one. Half, not most: frames that each take
+/// 400 ms or more come too far apart to span more than that with three.
+fn slow_and_sustained(samples: &[(Instant, Duration)]) -> bool {
     let mut times: Vec<Duration> = samples.iter().map(|(_, d)| *d).collect();
     times.sort_unstable();
-    times[times.len() / 2] > GUARD_BUDGET
+    if times.get(times.len() / 2).is_none_or(|m| *m <= GUARD_BUDGET) {
+        return false;
+    }
+    let slow: Vec<(Instant, Duration)> = samples.iter().copied().filter(|(_, d)| *d > GUARD_BUDGET).collect();
+    let (Some((first, _)), Some((last, _))) = (slow.first(), slow.last()) else { return false };
+    let span = last.saturating_duration_since(*first);
+    let busy: Duration = slow.iter().map(|(_, d)| (*d).min(HEAVY_CAP)).sum();
+    let spread = slow.len() >= GUARD_MIN_SAMPLES && span >= GUARD_WINDOW / 2;
+    let heavy = slow.len() >= 2 && busy >= GUARD_WINDOW / 2;
+    spread || heavy
 }
+
+/// A single frame whose blur work took this long steps the guard down at
+/// once. Only composing can take this long: [`flip_cost`] counts a flip's
+/// latency for less. Frames this slow would also come too far apart to share
+/// the guard's window.
+const LONE_FRAME_MAX: Duration = Duration::from_secs(1);
 
 impl Guard {
     pub fn level(&self) -> GuardLevel {
@@ -430,6 +438,9 @@ impl Guard {
         if self.level == GuardLevel::Off {
             return None;
         }
+        if took >= LONE_FRAME_MAX {
+            return Some(self.step_down());
+        }
         let window = self.samples.entry(output.to_string()).or_default();
         window.push_back((at, took, work));
         while window.front().is_some_and(|(t, _, _)| at.saturating_duration_since(*t) > GUARD_WINDOW) {
@@ -441,15 +452,20 @@ impl Guard {
         let span = all.first().map_or(Duration::ZERO, |(t, _)| at.saturating_duration_since(*t));
         let share: Duration = all.iter().map(|(_, d)| (*d).min(SHARE_CAP)).sum();
         let hogging = all.len() >= GUARD_MIN_SAMPLES && span >= GUARD_WINDOW / 2 && share > GUARD_WINDOW.mul_f32(SHARE);
-        if !(slow_and_sustained(&all, at) || slow_and_sustained(&redraws, at) || hogging) {
+        if !(slow_and_sustained(&all) || slow_and_sustained(&redraws) || hogging) {
             return None;
         }
+        Some(self.step_down())
+    }
+
+    /// One level down, with a fresh window.
+    fn step_down(&mut self) -> GuardLevel {
         self.level = match self.level {
             GuardLevel::Full => GuardLevel::Reduced,
             _ => GuardLevel::Off,
         };
         self.samples.clear();
-        Some(self.level)
+        self.level
     }
 
     /// Back to full blur, with no history.
@@ -2558,6 +2574,18 @@ mod tests {
     }
 
     #[test]
+    fn clustered_redraws_do_not_borrow_a_later_frames_span() {
+        // Three 40 ms redraws in 50 ms, then a cheap composite a second later:
+        // the redraws span 32 ms, not a second, so that is no sustained slowness.
+        let mut g = Guard::default();
+        let t = Instant::now();
+        for i in 0..3 {
+            assert_eq!(g.record("DP-1", t + Duration::from_millis(16 * i), Duration::from_millis(40), Work::Redraw), None);
+        }
+        assert_eq!(g.record("DP-1", t + Duration::from_millis(1100), Duration::from_millis(1), Work::Composite), None);
+    }
+
+    #[test]
     fn frames_that_hog_the_time_trip_the_guard() {
         // 13 ms frames back to back: each under budget, together over 80% of
         // the window.
@@ -2572,11 +2600,27 @@ mod tests {
     }
 
     #[test]
-    fn two_frames_of_a_second_and_a_half_trip_the_guard() {
+    fn two_frames_of_most_of_a_second_trip_the_guard() {
         let mut g = Guard::default();
         let t = Instant::now();
-        assert_eq!(g.record("DP-1", t, Duration::from_millis(1500), Work::Redraw), None, "one frame alone does not");
-        assert_eq!(g.record("DP-1", t + Duration::from_millis(1500), Duration::from_millis(1500), Work::Redraw), Some(GuardLevel::Reduced));
+        assert_eq!(g.record("DP-1", t, Duration::from_millis(900), Work::Redraw), None, "one frame under a second alone does not");
+        assert_eq!(g.record("DP-1", t + Duration::from_millis(900), Duration::from_millis(900), Work::Redraw), Some(GuardLevel::Reduced));
+        // A frame of 1.5 s steps down at once.
+        let mut g = Guard::default();
+        assert_eq!(g.record("DP-1", t, Duration::from_millis(1500), Work::Redraw), Some(GuardLevel::Reduced));
+    }
+
+    #[test]
+    fn frames_longer_than_the_window_trip_the_guard() {
+        // 2.5 s blur frames: no two share a window, and still each counts.
+        let mut g = Guard::default();
+        let mut t = Instant::now();
+        let mut steps = Vec::new();
+        for _ in 0..3 {
+            t += Duration::from_millis(2500);
+            steps.extend(g.record("DP-1", t, Duration::from_millis(2500), Work::Redraw));
+        }
+        assert_eq!(steps, vec![GuardLevel::Reduced, GuardLevel::Off]);
     }
 
     #[test]
