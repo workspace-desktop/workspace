@@ -609,7 +609,7 @@ impl Core1 {
 
     /// `BlurActive` is true while the compositor blurs behind shell surfaces.
     /// That takes `shell.blur` on, a frame-time guard that has not turned blur
-    /// off, and at least one screen whose GPU can draw it (see `crate::blur`). Shell surfaces keep their
+    /// off, and every screen able to draw it (see `crate::blur`). Shell surfaces keep their
     /// backgrounds close to opaque while it is false, so text stays readable
     /// over windows.
     #[zbus(property)]
