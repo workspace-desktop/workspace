@@ -571,8 +571,9 @@ overview's backdrop.
 The overview's backdrop is the wallpaper blurred at the same strength and dimmed
 (to 55% brightness with a dark theme, 72% with a light one). Each screen blurs it
 once and keeps it, about 1 MB for a 2560x1440 screen, and blurs again only when the
-wallpaper changes, the screen's mode or scale changes, or `blurStrength` changes;
-opening the overview costs no blur work. The workspace cards keep the sharp
+wallpaper changes (at most once a second, for an animated wallpaper), the screen's
+mode or scale changes, or `blurStrength` changes; opening the overview costs no
+blur work. The workspace cards keep the sharp
 wallpaper. While BlurActive is false the backdrop is a flat grey that follows the
 theme, and the cards get no shadow. The blur shows only where a surface draws its body:
 it fades in between about 0.6 and 0.5 of the body's alpha (`1 - transparency`),

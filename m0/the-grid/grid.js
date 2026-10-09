@@ -361,6 +361,10 @@ app.connect('activate', () => {
         if (state === 2 && !visible) {
             show(false);
             weSetOverview = true; // OUR Esc/hide must still return the stage to HIDDEN
+        } else if (state === 2) {
+            // Our own SetState landed. The Core maps the overview dash with the stage
+            // change, which can move the row, so ask again now.
+            fetchLayout();
         } else if (state !== 2 && visible) {
             hide(false);
         }

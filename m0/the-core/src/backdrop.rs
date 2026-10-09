@@ -8,7 +8,9 @@
 //! opening the overview does not. While the overview sits still the backdrop
 //! costs one texture read per repainted pixel and no blur passes. An output
 //! keeps one texture at a quarter of its size (under 1 MB for 2560x1440) until
-//! the output goes or blur turns off.
+//! the output goes or blur turns off. A wallpaper that keeps committing (an
+//! animated one, a desktop icon's hover) is blurred again at most once a second;
+//! a timer brings the last change in when no other frame does.
 //!
 //! The same texture rounds the workspace cards. A corner patch draws the
 //! backdrop in the square at a card corner, outside the corner's quarter disc,
@@ -23,6 +25,7 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::time::{Duration, Instant};
 
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement};
@@ -36,6 +39,10 @@ use smithay::output::Output;
 use smithay::utils::{Buffer as BufferCoords, Logical, Physical, Rectangle, Scale, Size, Transform};
 
 use crate::state::TheCore;
+
+/// The least time between two blurs of a screen's backdrop for new wallpaper
+/// content. A new size, scale or strength blurs at once.
+const REBLUR_EVERY: Duration = Duration::from_secs(1);
 
 /// How far a card's shadow reaches, in logical pixels.
 pub const SHADOW_REACH: i32 = 16;
@@ -196,6 +203,8 @@ struct Cached {
     /// `None` when blurring failed for this key: no retry until the key changes.
     tex: Option<Blurred>,
     generation: u64,
+    /// When this was blurred.
+    at: Instant,
 }
 
 #[derive(Clone)]
@@ -221,6 +230,8 @@ pub struct BackdropState {
     /// Element identities per output, by slot number (see [`Prepared`]).
     slots: HashMap<String, Vec<Slot>>,
     generation: u64,
+    /// A redraw timer is armed for a wallpaper change held back by [`REBLUR_EVERY`].
+    timer_armed: bool,
 }
 
 impl BackdropState {
@@ -281,9 +292,10 @@ pub struct Prepared {
 /// is not mapped, or when the GPU cannot run the shaders: the caller then draws
 /// the flat backdrop.
 pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output) -> Option<Prepared> {
-    let alive: Vec<String> = state.space.outputs().map(|o| o.name()).collect();
-    state.backdrop.outputs.retain(|name, _| alive.contains(name));
-    state.backdrop.slots.retain(|name, _| alive.contains(name));
+    let space = &state.space;
+    let alive = |name: &String| space.outputs().any(|o| o.name() == *name);
+    state.backdrop.outputs.retain(|name, _| alive(name));
+    state.backdrop.slots.retain(|name, _| alive(name));
     let Some(strength) = crate::blur::static_strength(state, renderer) else {
         // Blur went off: free the textures, a later switch-on blurs again.
         state.backdrop.outputs.clear();
@@ -299,13 +311,41 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
     }
     let name = output.name();
     let context = renderer.context_id();
-    let fresh = state.backdrop.outputs.get(&name).is_some_and(|c| {
-        c.context == context
-            && c.full == full
-            && c.scale == scale.to_bits()
-            && c.strength == strength
-            && same_wallpaper(&c.wallpaper, &wallpaper)
-    });
+    let now = Instant::now();
+    // (same frame: size, scale, strength and context; same wallpaper content)
+    let (same_frame, same_content, held_back) = match state.backdrop.outputs.get(&name) {
+        Some(c) => (
+            c.context == context && c.full == full && c.scale == scale.to_bits() && c.strength == strength,
+            same_wallpaper(&c.wallpaper, &wallpaper),
+            now.saturating_duration_since(c.at) < REBLUR_EVERY,
+        ),
+        None => (false, false, false),
+    };
+    let mut fresh = same_frame && same_content;
+    if same_frame && !same_content && held_back {
+        // New wallpaper content too soon after the last blur: keep the old picture
+        // for now and make sure a frame comes when the wait is over.
+        fresh = true;
+        let wait = state
+            .backdrop
+            .outputs
+            .get(&name)
+            .map(|c| REBLUR_EVERY.saturating_sub(now.saturating_duration_since(c.at)))
+            .unwrap_or(REBLUR_EVERY);
+        if !state.backdrop.timer_armed {
+            let armed = state.loop_handle.insert_source(
+                smithay::reexports::calloop::timer::Timer::from_duration(wait),
+                |_, _, data| {
+                    data.state.backdrop.timer_armed = false;
+                    if data.state.overview_render_active() {
+                        data.state.queue_redraw();
+                    }
+                    smithay::reexports::calloop::timer::TimeoutAction::Drop
+                },
+            );
+            state.backdrop.timer_armed = armed.is_ok();
+        }
+    }
     if !fresh {
         let tex = match crate::blur::blur_once(renderer, &wallpaper, scale, full, strength) {
             Ok((tex, tex_full, _, offset)) => {
@@ -326,6 +366,7 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
             wallpaper: wallpaper.iter().map(|e| (e.id().clone(), e.current_commit())).collect(),
             tex,
             generation: state.backdrop.generation,
+            at: now,
         };
         state.backdrop.outputs.insert(name.clone(), cached);
     }
@@ -397,9 +438,9 @@ impl Prepared {
             }
             None => [0.0, 0.0, 0.0],
         };
-        let mut parts = vec![self.generation, dim.to_bits() as u64, alpha.to_bits() as u64];
-        parts.extend(rect_bits(geo));
-        parts.extend(corner_uniform.iter().map(|v| v.to_bits() as u64));
+        let [gx, gy, gw, gh] = rect_bits(geo);
+        let [c0, c1, c2] = corner_uniform.map(|v| v.to_bits() as u64);
+        let parts = [self.generation, dim.to_bits() as u64, alpha.to_bits() as u64, gx, gy, gw, gh, c0, c1, c2];
         let (id, commit) = state.slot(&self.output, slot, sig(&parts));
         Some(BackdropElement {
             id,
@@ -483,9 +524,9 @@ impl Prepared {
                 c.size.w as f32,
                 c.size.h as f32,
             ];
-            let mut parts = vec![alpha.to_bits() as u64, r as u64, b as u64];
-            parts.extend(rect_bits(band));
-            parts.extend(rect_bits(c));
+            let [bx, by, bw, bh] = rect_bits(band);
+            let [cx, cy, cw, ch] = rect_bits(c);
+            let parts = [alpha.to_bits() as u64, r as u64, b as u64, bx, by, bw, bh, cx, cy, cw, ch];
             let (id, commit) = state.slot(&self.output, 1 + index * 8 + 4 + k, sig(&parts));
             out.push(ShadowElement {
                 id,

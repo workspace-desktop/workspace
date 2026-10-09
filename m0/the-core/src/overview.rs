@@ -2193,9 +2193,11 @@ fn wrap_into_reid(
 }
 
 /// Copy keys for [`ThumbIds`]: a thumbnail uses its workspace index, a card the
-/// index with this bit, the app grid's moving half [`KEY_GRID`].
+/// index with this bit, the app grid's moving half [`KEY_GRID`], the dragged
+/// window's ghost [`KEY_GHOST`].
 const KEY_CARD: usize = 1 << 20;
 const KEY_GRID: usize = 1 << 21;
+const KEY_GHOST: usize = 1 << 22;
 
 /// Tile rectangles for the app-results row under the search pill (pure —
 /// shared by the renderer and the click hit-test, so what you see is exactly
@@ -2505,6 +2507,17 @@ pub fn overview_elements(
 
     let mut out: Vec<OverviewElement> = Vec::new();
 
+    // This output's copy ids, out of the state for the frame and back in after it.
+    // Tables of screens that are gone are dropped here as well.
+    {
+        let space = &state.space;
+        state
+            .overview
+            .thumb_ids
+            .retain(|name, _| space.outputs().any(|o| o.name() == *name));
+    }
+    let mut ids = state.overview.thumb_ids.remove(&own_name).unwrap_or_default();
+
     // 0. The drag ghost, above everything: the dragged window's miniature following
     //    the cursor at thumbnail scale (translucent — it's a proposal, not a window).
     if let Some(drag) = state.overview.drag.clone() {
@@ -2532,8 +2545,9 @@ pub fn overview_elements(
             let mut elems = Vec::new();
             window_elements(renderer, &drag.window, (0, 0).into(), 0.85, oscale, &mut elems);
             // The window tree renders at its own origin; wrap_into maps a FULL-scene
-            // rect, so hand it a pseudo-full of the window's size.
-            wrap_into(elems, gsize, dest, None, oscale, &mut out);
+            // rect, so hand it a pseudo-full of the window's size. A copy: the same
+            // window is also drawn in its card this frame.
+            wrap_into_reid(elems, gsize, dest, None, oscale, KEY_GHOST, &mut ids, &mut out);
         }
     }
     // The workspace a started drag currently hovers (its ring lights up as the drop target).
@@ -2546,17 +2560,6 @@ pub fn overview_elements(
             OverviewHit::Thumb(i) => Some(i),
             _ => None,
         });
-
-    // This output's copy ids, out of the state for the frame and back in after it.
-    // Tables of screens that are gone are dropped here as well.
-    {
-        let space = &state.space;
-        state
-            .overview
-            .thumb_ids
-            .retain(|name, _| space.outputs().any(|o| o.name() == *name));
-    }
-    let mut ids = state.overview.thumb_ids.remove(&own_name).unwrap_or_default();
 
     // 1. The bar (Top/Overlay layer chrome), unscaled above everything — INCLUDING
     //    its open popovers, which stay hit-testable in the overview and so must stay
