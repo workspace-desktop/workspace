@@ -86,9 +86,14 @@ translucent:
 
 Redefine a `_bg` color to pin your own alpha (`@define-color theshell_panel_bg #1c1c22;`
 makes popovers opaque). A theme that sets `background` on a surface to a plain
-color replaces the tint for that surface and with it the transparency. Nord,
-Sunset and Mono set tints, so they stay translucent. Plan 9 pins opaque `_bg`
-colors, as rio draws.
+color replaces the tint for that surface and with it the transparency. The
+shipped themes set tints, so they stay translucent. The Plan 9 look offered
+with Rio mode and the Plan 9 preset also set `shell.transparency` to 0, since
+rio draws opaque surfaces.
+
+A theme that pins a `_bg` to an opaque color hides the blur but does not stop
+it: the compositor decides from `shell.transparency`. Set the transparency to 0
+when surfaces should be opaque.
 
 Keep shadows on shell surfaces below 0.15 alpha. The compositor blurs behind
 every part of a shell surface more opaque than that, a shadow included.

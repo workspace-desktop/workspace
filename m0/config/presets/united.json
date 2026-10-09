@@ -90,5 +90,5 @@
       "theme": "auto"
     }
   },
-  "theme_css": ".bar-surface { background: rgba(44, 0, 30, 0.94); color: #f2ecf1; }\n.taskbar-active, .taskbar-active-v { border-color: #e95420; }\n"
+  "theme_css": "@define-color theshell_surface_tint #2c001e;\n.bar-surface { color: #f2ecf1; }\n.taskbar-active, .taskbar-active-v { border-color: #e95420; }\n"
 }
