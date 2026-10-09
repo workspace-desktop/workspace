@@ -244,7 +244,7 @@ pub fn read_from(path: &str) -> Option<InputCfg> {
 
 /// Parses a config document's `input` section; `path` only labels the logs.
 fn parse(path: &str, text: &str) -> Option<InputCfg> {
-    let v: serde_json::Value = match serde_json::from_str(text) {
+    let v: serde_json::Value = match serde_json::from_str::<serde_json::Value>(text) {
         Ok(v) if v.is_object() => v,
         Ok(_) => {
             tracing::warn!(path, "input: config is not a JSON object; leaving input untouched");
