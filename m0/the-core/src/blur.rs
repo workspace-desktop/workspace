@@ -1396,13 +1396,15 @@ struct Target {
 }
 
 /// The surfaces that want blur on `view`, at most [`MAX_TARGETS`]: the layer
-/// surfaces first, so a client's popups cannot crowd out a bar, then their
-/// popups. Both walks stop one past the cap; the flag says whether anything
+/// surfaces first, front-most first, so a client's popups or rear surfaces
+/// cannot crowd out what is on top, then their popups. Both walks stop one past the cap; the flag says whether anything
 /// was left out.
 fn targets(state: &TheCore, view: &Output, cfg: &BlurCfg) -> (Vec<Target>, bool) {
     let mut layers: Vec<(WlSurface, (f32, f32))> = {
         let map = layer_map_for_output(view);
+        // `layers()` runs back to front: reversed, the cap keeps the front-most.
         map.layers()
+            .rev()
             .filter(|l| !crate::overview::is_live_modal(state, l.wl_surface()))
             .filter_map(|l| Some((l.wl_surface().clone(), surface_mask(cfg, l.namespace(), l.layer())?)))
             .filter(|(s, _)| s.is_alive())
