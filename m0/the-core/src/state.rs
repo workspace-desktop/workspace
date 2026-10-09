@@ -242,6 +242,8 @@ pub struct TheCore {
     pub polish: crate::scene::Polish,
     /// Blur behind shell surfaces (see `blur`).
     pub blur: crate::blur::BlurState,
+    /// The overview's blurred wallpaper per output (see `crate::backdrop`).
+    pub backdrop: crate::backdrop::BackdropState,
     /// True when the primary GPU is a virtual one (vmwgfx & friends). Beyond
     /// reduced animations, this disables DRM plane offloads: virtual cursor/
     /// overlay planes are notoriously broken (the classic "black squares
@@ -859,6 +861,7 @@ impl TheCore {
             },
             polish: crate::scene::Polish::default(),
             blur: crate::blur::BlurState::default(),
+            backdrop: crate::backdrop::BackdropState::default(),
             virtual_gpu: virtual_gpu_detected,
             vmwgfx: vmwgfx_detected,
             hot_corner_inside: false,
@@ -1009,6 +1012,13 @@ impl TheCore {
                         DbusCmd::PromptGone(token) => data.state.prompt_gone(token),
                         DbusCmd::OverviewSet { state, animate } => {
                             data.state.set_overview_stage(state, animate)
+                        }
+                        DbusCmd::GridLayout { reply } => {
+                            // Bounded(1) with the caller parked on recv(): cannot block.
+                            let _ = reply.send_blocking(data.state.grid_layout_info());
+                        }
+                        DbusCmd::WorkspaceAt { x, y, reply } => {
+                            let _ = reply.send_blocking(data.state.grid_workspace_at(x, y));
                         }
                         DbusCmd::ThemeDetected(dark) => {
                             data.state.overview.dark = dark;
@@ -1445,9 +1455,24 @@ impl TheCore {
                 )
                 .map(|(s, p)| (s, (p + layer_loc + output_geo.loc).to_f64()))
         };
-        layers
-            .layer_under(WlrLayer::Overlay, pos - output_geo.loc.to_f64())
-            .or_else(|| layers.layer_under(WlrLayer::Top, pos - output_geo.loc.to_f64()))
+        // The app grid client stays mapped for its fade-out after a hide; until the
+        // overview heads for the app grid again it is a picture, not a target, so a
+        // click meant for the desktop is not swallowed by it.
+        let skip_grid = !self.overview.app_grid;
+        let local = pos - output_geo.loc.to_f64();
+        let under = |kind: WlrLayer| {
+            layers.layers_on(kind).rev().find(|l| {
+                if skip_grid && l.namespace() == crate::overview::GRID_NAMESPACE {
+                    return false;
+                }
+                let Some(geo) = layers.layer_geometry(l) else { return false };
+                let mut bbox = l.bbox_with_popups();
+                bbox.loc += geo.loc;
+                bbox.to_f64().contains(local)
+            })
+        };
+        under(WlrLayer::Overlay)
+            .or_else(|| under(WlrLayer::Top))
             .and_then(&layer_surface_under)
     }
 

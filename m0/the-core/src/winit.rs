@@ -27,7 +27,7 @@ smithay::backend::renderer::element::render_elements! {
     Chrome=crate::overlay::OverlayElement<GlesRenderer>,
     Scene=crate::scene::SceneElement,
     /// The overview or the workspace slide, which replace the 1:1 scene.
-    Overview=crate::overview::OverviewElement<GlesRenderer>,
+    Overview=crate::overview::OverviewElement,
 }
 
 pub fn init_winit(
@@ -301,14 +301,11 @@ pub fn init_winit(
                                 ));
                             }
                             let scene = if state.overview_render_active() {
-                                let t = state.overview_t();
-                                crate::overview::overview_elements::<GlesRenderer>(
-                                    state, renderer, &output, t, false,
-                                )
+                                crate::overview::overview_elements(state, renderer, &output, false)
                             } else {
                                 // Workspace-switch slide: the workspaces on screen glide
                                 // over a static wallpaper.
-                                crate::overview::slide_elements::<GlesRenderer>(
+                                crate::overview::slide_elements(
                                     state, renderer, &output,
                                 )
                             };

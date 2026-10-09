@@ -912,6 +912,11 @@ impl TheCore {
                                         .find(|o| o.name() == drag.output)
                                         .map(|o| self.workspaces_for_output(o))
                                         .unwrap_or_else(|| self.workspaces.len());
+                                    let drag_output = self
+                                        .space
+                                        .outputs()
+                                        .find(|o| o.name() == drag.output)
+                                        .cloned();
                                     if let crate::overview::OverviewHit::Thumb(i) =
                                         crate::overview::hit(
                                             size,
@@ -919,7 +924,7 @@ impl TheCore {
                                             drop_ws_count,
                                             self.active_workspace,
                                             self.overview_chrome(),
-                                            !self.overview.app_grid && !self.overview.exit_from_grid,
+                                            self.picker_target_on(drag_output.as_ref()),
                                         )
                                     {
                                         self.move_window_to_workspace(&drag.window, i);
@@ -1029,7 +1034,7 @@ impl TheCore {
                                 ws_count,
                                 self.active_workspace,
                                 self.overview_chrome(),
-                                !self.overview.app_grid && !self.overview.exit_from_grid,
+                                self.picker_target_on(hit_output.as_ref()),
                             );
                             // A press ON a window miniature arms a potential drag; the
                             // action (click-to-activate vs drop-to-move) resolves at
@@ -1043,7 +1048,6 @@ impl TheCore {
                                     size,
                                     btn_origin,
                                     loc,
-                                    self.overview_t(),
                                     hit_output.as_ref(),
                                 )
                             {
@@ -1063,7 +1067,8 @@ impl TheCore {
                                     crate::appsearch::launch(&app, self.socket_name.as_os_str());
                                 }
                                 self.set_overview(false, true);
-                            } else if let Some((window, _ws)) = (!self.overview.app_grid)
+                            } else if let Some((window, _ws)) = self
+                                .picker_target_on(hit_output.as_ref())
                                 .then(|| {
                                     let origin = out_geo.map(|g| g.loc).unwrap_or_default();
                                     crate::overview::window_at(self, size, origin, loc, hit_output.as_ref())

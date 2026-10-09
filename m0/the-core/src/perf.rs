@@ -37,8 +37,11 @@ pub struct PerfStats {
     pub hud_timer_armed: bool,
     /// Times the blur chain ran, on any screen (see `crate::blur`).
     pub blur_redraws: u64,
-    /// GPU memory the blur textures hold, in KiB.
+    /// GPU memory the blur textures and the overview backdrop hold, in KiB.
     pub blur_kib: u64,
+    /// Times the overview backdrop was blurred (see `crate::backdrop`): once per
+    /// screen, then only after the wallpaper, the mode or the strength changed.
+    pub backdrop_blurs: u64,
 }
 
 impl Default for PerfStats {
@@ -61,6 +64,7 @@ impl PerfStats {
             hud_timer_armed: false,
             blur_redraws: 0,
             blur_kib: 0,
+            backdrop_blurs: 0,
         }
     }
 
@@ -126,7 +130,7 @@ impl PerfStats {
             concat!(
                 "{{\"backend\":\"{}\",\"fps\":{:.1},\"frame_ms_avg\":{:.2},",
                 "\"frame_ms_max\":{:.2},\"frames_total\":{},\"damage_skips\":{},",
-                "\"window_frames\":{},\"blur_redraws\":{},\"blur_kib\":{}}}"
+                "\"window_frames\":{},\"blur_redraws\":{},\"blur_kib\":{},\"backdrop_blurs\":{}}}"
             ),
             self.backend,
             self.fps(),
@@ -137,6 +141,7 @@ impl PerfStats {
             self.frames.len(),
             self.blur_redraws,
             self.blur_kib,
+            self.backdrop_blurs,
         )
     }
 

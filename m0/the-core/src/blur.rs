@@ -560,7 +560,7 @@ struct GlInfo {
     software: bool,
 }
 
-fn renderer_is_software(renderer: &mut GlesRenderer) -> bool {
+pub(crate) fn renderer_is_software(renderer: &mut GlesRenderer) -> bool {
     if let Some(info) = renderer.egl_context().user_data().get::<GlInfo>() {
         return info.software;
     }
@@ -711,6 +711,39 @@ fn draw_blur<E: RenderElement<GlesRenderer>>(
         pass(renderer, &src, &mut levels[k - 1], &programs.up, offset)?;
     }
     Ok(BlurTextures { scene: Some(scene), levels, full: (hw * 2, hh * 2).into() })
+}
+
+/// The blur strength the static backdrop gets right now, or `None` while blur
+/// is off: `shell.blur` is false, the renderer is software GL, or the frame-time
+/// guard turned blur off. The same rule as `Core1.BlurActive`, so the overview
+/// backdrop and the shell surfaces agree on whether there is blur.
+pub fn static_strength(state: &TheCore, renderer: &mut GlesRenderer) -> Option<u8> {
+    let cfg = blur_config();
+    let level = state.blur.guard.level();
+    if !cfg.enabled || level == GuardLevel::Off || renderer_is_software(renderer) {
+        return None;
+    }
+    Some(guarded_strength(cfg.strength, level))
+}
+
+/// One blur of `below` (front to back, physical coordinates at `scale`) for a
+/// picture that does not move, like the overview backdrop. Runs the same chain as
+/// the live blur, then keeps only the blurred level 1 and drops the half-size copy
+/// and the deeper levels. Returns that texture, the full physical size it stands
+/// for, and the `(iterations, offset)` the composite step needs.
+pub fn blur_once<E: RenderElement<GlesRenderer>>(
+    renderer: &mut GlesRenderer,
+    below: &[E],
+    scale: f64,
+    full: (i32, i32),
+    strength: u8,
+) -> Result<(GlesTexture, Size<i32, Physical>, u32, f32), GlesError> {
+    let programs = programs(renderer).ok_or(GlesError::ShaderCompileError)?;
+    let (iterations, offset) = strength_params(strength);
+    let key = TexKey { full, scale: scale.to_bits(), iterations, offset: offset.to_bits() };
+    let tex = draw_blur(renderer, &programs, below, scale, key, offset, None)?;
+    let level1 = tex.levels.first().cloned().ok_or(GlesError::FramebufferBindingError)?;
+    Ok((level1, tex.full, iterations, offset))
 }
 
 /// An element drawn at half size around the origin, by reference: how the
@@ -1018,10 +1051,17 @@ struct Target {
 }
 
 fn targets(state: &TheCore, view: &Output, cfg: &BlurCfg) -> Vec<Target> {
+    // In the overview the app grid sits over the blurred backdrop the overview
+    // draws itself (crate::backdrop), and is see-through over the workspace row
+    // the compositor draws there. Blurring behind it again would only redo the
+    // backdrop, and the live windows in the row would rerun the chain on every
+    // frame they change.
+    let overview = state.overview_render_active();
     let layers: Vec<(WlSurface, (f32, f32))> = {
         let map = layer_map_for_output(view);
         map.layers()
             .filter(|l| !crate::overview::is_live_modal(state, l.wl_surface()))
+            .filter(|l| !(overview && l.namespace() == crate::overview::GRID_NAMESPACE))
             .filter_map(|l| Some((l.wl_surface().clone(), surface_mask(cfg, l.namespace(), l.layer())?)))
             .collect()
     };
@@ -1306,7 +1346,8 @@ where
     if live {
         state.blur.slots.retain(|(o, s), _| o != &name || seen.contains(s));
         state.perf.blur_redraws += u64::from(redrew);
-        state.perf.blur_kib = (state.blur.texture_bytes() / 1024) as u64;
+        // The overview's cached backdrop counts too (crate::backdrop).
+        state.perf.blur_kib = ((state.blur.texture_bytes() + state.backdrop.texture_bytes()) / 1024) as u64;
     }
     redrew
 }

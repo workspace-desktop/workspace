@@ -95,7 +95,7 @@ render_elements! {
     Scene=crate::scene::SceneElement,
     Cursor=crate::cursor::CursorElements<GlesRenderer>,
     Chrome=smithay::backend::renderer::element::utils::RelocateRenderElement<crate::overlay::OverlayElement<GlesRenderer>>,
-    Overview=crate::overview::OverviewElement<GlesRenderer>,
+    Overview=crate::overview::OverviewElement,
 }
 
 render_elements! {
@@ -1728,7 +1728,6 @@ fn paint_surface(
         // the workspace strip, the bar on top) — same builder as the winit path. The
         // 1:1 overlays (drop pill, tab chrome) belong to the normal scene and are
         // skipped with it.
-        let t = state.overview_t();
         let view_output = mirror_src.as_ref().unwrap_or(output);
         // Exit fade over the overview (chrome_elements — which carries it on the
         // normal path — is skipped in this branch).
@@ -1754,16 +1753,15 @@ fn paint_surface(
         }
         if state.overview_render_active() {
             elements.extend(
-                crate::overview::overview_elements::<GlesRenderer>(state, renderer, view_output, t, false)
+                crate::overview::overview_elements(state, renderer, view_output, false)
                     .into_iter()
                     .map(Into::into),
             );
         } else {
             // Workspace-switch slide: the workspaces on screen glide over a
             // static wallpaper.
-            let _ = t;
             elements.extend(
-                crate::overview::slide_elements::<GlesRenderer>(state, renderer, view_output)
+                crate::overview::slide_elements(state, renderer, view_output)
                     .into_iter()
                     .map(Into::into),
             );

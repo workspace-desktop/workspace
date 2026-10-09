@@ -242,7 +242,7 @@ render_elements! {
     Scene=crate::scene::SceneElement,
     Cursor=crate::cursor::CursorElements<GlesRenderer>,
     Chrome=RelocateRenderElement<crate::overlay::OverlayElement<GlesRenderer>>,
-    Overview=crate::overview::OverviewElement<GlesRenderer>,
+    Overview=crate::overview::OverviewElement,
 }
 
 /// Render the scene offscreen and hand the result to `sink` (one extra render of the
@@ -395,15 +395,14 @@ pub fn capture_offscreen(
         }
     }
     if state.overview_render_active() {
-        let t = state.overview_t();
         elements.extend(
-            crate::overview::overview_elements::<GlesRenderer>(state, renderer, output, t, true)
+            crate::overview::overview_elements(state, renderer, output, true)
                 .into_iter()
                 .map(Into::into),
         );
     } else if state.ws_slide_active_for(output) {
         elements.extend(
-            crate::overview::slide_elements::<GlesRenderer>(state, renderer, output)
+            crate::overview::slide_elements(state, renderer, output)
                 .into_iter()
                 .map(Into::into),
         );

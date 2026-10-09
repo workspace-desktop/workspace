@@ -672,6 +672,7 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
         .layers()
         .rev()
         .filter(|s| !crate::overview::is_live_modal(state, s.wl_surface()))
+        .filter(|s| !crate::overview::grid_put_away(state, s.namespace()))
         .partition(|s| matches!(s.layer(), Layer::Background | Layer::Bottom));
     layer_elements(renderer, &map, &upper, scale, &mut out);
 

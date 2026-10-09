@@ -1,25 +1,42 @@
-//! The overview (M3, stage 1: WINDOW_PICKER) — the signature GNOME-style workflow.
+//! The overview, GNOME's way: the window picker (stage 1) and the app grid
+//! (stage 2) over a backdrop, with one continuous motion between them and the
+//! desktop (stage 0).
 //!
-//! GNOME-faithful EXPOSÉ: when active, the compositor stops compositing the scene 1:1
-//! and instead draws:
-//!  - a full-output GREY BACKDROP (dark or light, following the desktop color-scheme),
-//!  - the active workspace's WINDOWS spread out in a justified grid — windows only,
-//!    no wallpaper: the wallpaper fades away with the entry zoom (each window morphs
-//!    from its real scene position into its spread cell),
-//!  - a strip of RUDIMENTARY workspace thumbnails along the top (framed panels showing
-//!    each workspace's windows only — the wallpaper-rich treatment belongs to the app
-//!    grid, not here; the active one ringed in accent),
-//!  - the Top/Overlay layer chrome (the bar) unscaled above it all.
+//! The compositor stops compositing the scene 1:1 while the overview shows and
+//! draws, per output:
+//!  - the backdrop: the wallpaper blurred once and dimmed by theme
+//!    ([`crate::backdrop`]), or a flat grey while blur is off;
+//!  - one CARD per workspace: the sharp wallpaper with that workspace's windows,
+//!    rounded (GNOME's 30 px at full size, scaled with the card) with a soft
+//!    shadow. In the window picker the current workspace is the big card under
+//!    the strip with its windows spread out (the exposé), and its neighbours
+//!    hang beside it at GNOME's spacing, scaled to 0.94. In the app grid all
+//!    cards shrink into a row under the search field, 15% of the work area
+//!    tall (GNOME's SMALL_WORKSPACE_RATIO), windows back where they are;
+//!  - the strip of workspace thumbnails under the search field, which in the
+//!    app grid fades out, shrinks to half and moves up by half its height;
+//!  - the search field (type-to-search) in the picker; in the app grid the grid
+//!    client's own field sits in the same place;
+//!  - the Top/Overlay layers (bars, the app grid client) unscaled on top. The
+//!    app grid client fades in and slides up from the bottom of the screen with
+//!    the stage motion, drawn here so it never drifts from the cards.
 //!
-//! Clicking a spread window focuses it and leaves; a thumbnail switches workspaces
-//! (staying in the overview); the backdrop — or Esc, or a Super tap — leaves. Entry/
-//! exit is animated under the existing on-demand redraw scheme (the drop-pill
-//! pattern: eased progress + `queue_redraw` while in flight, self-terminating).
+//! Every stage has a pose (where each card and thumbnail is, how far windows are
+//! spread, what fades in). What is on screen is a blend of the three poses with
+//! weights that sum to one; a stage change eases the weights from wherever they
+//! are to the new stage in 250 ms with ease-out-quad (GNOME's
+//! SIDE_CONTROLS_ANIMATION_TIME), so a change mid-way reverses from the current
+//! picture and the desktop goes to the app grid directly, as in GNOME. Reduced
+//! animations jump. Only the output the app grid client is on shows stage 2;
+//! the others stay in the picker.
 //!
-//! Driven via `org.theshell.Overview1` (Toggle / SetState / StateChanged — see
-//! shell-bus-api.md; APP_GRID is reserved for the app grid milestone) and a bare
-//! Super tap. Renders on the winit backend today (the only nested path); the TTY
-//! backend grows it when its render loop is unified with winit's.
+//! Clicking a spread window focuses it and leaves; a thumbnail or a neighbour
+//! switches workspaces; the backdrop, Esc or a Super tap leaves. In the app grid
+//! the grid client owns the pointer and asks [`TheCore::grid_workspace_at`]
+//! which card is under a click or a dropped app.
+//!
+//! Driven via `org.theshell.Overview1` (Toggle / SetState / StateChanged /
+//! GridLayout / WorkspaceAt, see shell-bus-api.md) and a bare Super tap.
 
 use std::time::Duration;
 
@@ -33,7 +50,8 @@ use smithay::backend::renderer::element::{
     Element, Id, Kind, RenderElement,
 };
 use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions};
-use smithay::backend::renderer::{ImportAll, ImportMem, Renderer};
+use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::{ImportAll, Renderer};
 use smithay::desktop::{layer_map_for_output, Window};
 use smithay::output::Output;
 use smithay::utils::{
@@ -41,13 +59,15 @@ use smithay::utils::{
 };
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 
-use crate::overlay::ease_out_cubic;
 use crate::state::TheCore;
 use crate::workspace::WORKSPACE_COUNT;
 
-/// Entry/exit zoom duration (the drop pill uses 120ms; the whole scene moving reads
-/// better slightly slower).
-pub const ANIM: Duration = Duration::from_millis(220);
+/// How long a stage change takes: GNOME's SIDE_CONTROLS_ANIMATION_TIME, used for
+/// the desktop to picker zoom as well (overview.js ANIMATION_TIME is the same).
+pub const ANIM: Duration = Duration::from_millis(250);
+
+/// The app grid client's layer-surface namespace (the-grid sets it).
+pub const GRID_NAMESPACE: &str = "theshell-grid";
 
 /// Outer margin around everything, and the gap between workspace thumbnails.
 const MARGIN: i32 = 24;
@@ -163,10 +183,15 @@ const CLOSE_BTN: i32 = 26;
 /// Ring width around a workspace thumbnail.
 const RING_W: i32 = 2;
 
-/// Backdrop greys per theme (deliberately close to the wallpaper's fallback fills —
-/// dark `#1b1d22` / light `#d7dade` — but separated a step so the tile edge reads).
+/// The flat backdrop per theme, used while blur is off (software GL, `shell.blur`
+/// false, or the frame-time guard): close to the wallpaper's fallback fills, dark
+/// `#1b1d22` / light `#d7dade`, a step apart so the card edge reads.
 const BACKDROP_DARK: [f32; 3] = [0.13, 0.14, 0.16];
 const BACKDROP_LIGHT: [f32; 3] = [0.78, 0.80, 0.83];
+/// How much the blurred backdrop keeps of the wallpaper's brightness per theme.
+/// The dark theme dims it more, like GNOME's dark overview; the light one less.
+const BACKDROP_DIM_DARK: f32 = 0.55;
+const BACKDROP_DIM_LIGHT: f32 = 0.72;
 /// Base fill under the tile and each thumbnail's content, a step off the backdrop:
 /// an EMPTY workspace (no wallpaper client yet, nothing mapped) still reads as a
 /// framed panel instead of a bare ring-coloured slab / an invisible tile.
@@ -180,11 +205,34 @@ const RING_DROP: [f32; 4] = [0.25, 0.85, 0.45, 1.0];
 const RING_IDLE_DARK: [f32; 4] = [0.32, 0.34, 0.38, 1.0];
 const RING_IDLE_LIGHT: [f32; 4] = [0.58, 0.60, 0.64, 1.0];
 
+// --- GNOME proportions ----------------------------------------------------------------
+// From gnome-shell js/ui/overviewControls.js, workspacesView.js and workspace.js.
+
+/// The app grid's row of workspaces: this share of the work area's height.
+const SMALL_WORKSPACE_RATIO: f32 = 0.15;
+/// The vertical spacing between the overview's parts: this share of the work area's height.
+const VERTICAL_SPACING_RATIO: f32 = 0.02;
+/// Room kept free under the picker's card when no dash is there. GNOME's dash
+/// takes up to 16% of the screen (DASH_MAX_HEIGHT_RATIO) and about half that with
+/// its default icons; the user's own bars stay where they are, so the card keeps
+/// that half clear with or without a dash.
+const DASH_STANDIN_RATIO: f32 = 0.08;
+/// The gap between neighbouring workspaces, smallest and largest.
+const WORKSPACE_MIN_SPACING: f32 = 24.0;
+const WORKSPACE_MAX_SPACING: f32 = 80.0;
+/// Workspaces other than the current one are drawn this much smaller.
+const WORKSPACE_INACTIVE_SCALE: f32 = 0.94;
+/// A card's corner radius at full size (BACKGROUND_CORNER_RADIUS_PIXELS); a card
+/// shrinks it with itself.
+const CARD_RADIUS: f32 = 30.0;
+/// The smallest radius a card gets, so the app grid's small cards stay rounded.
+const CARD_RADIUS_MIN: f32 = 8.0;
+/// The thumbnail strip in the app grid shrinks to this (and fades out).
+const GRID_STRIP_SCALE: f32 = 0.5;
+
 // --- type-to-search ------------------------------------------------------------------
 /// Accent ring width around the keyboard-selected search match.
 const SEARCH_RING_W: i32 = 3;
-/// Corner radius of the zoomed-out workspace tile (GNOME rounds its miniature).
-const TILE_RADIUS: i32 = 24;
 /// Scrim drawn OVER a window the query doesn't match (dims it out of the way).
 const SEARCH_SCRIM_DARK: [f32; 4] = [0.10, 0.11, 0.13, 0.62];
 const SEARCH_SCRIM_LIGHT: [f32; 4] = [0.82, 0.84, 0.87, 0.62];
@@ -211,21 +259,26 @@ const APP_TILE_PAD: i32 = 8;
 
 render_elements! {
     /// Everything an overview frame is made of. Ordered front-to-back by the builder.
-    pub OverviewElement<R> where R: ImportAll + ImportMem;
+    pub OverviewElement<=GlesRenderer>;
     /// A piece of the workspace scene (a window or wallpaper surface), scaled and
-    /// cropped into the tile or a thumbnail.
-    Scene = CropRenderElement<RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>>,
+    /// cropped into a card or a thumbnail.
+    Scene = CropRenderElement<RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>>,
     /// Backdrop + thumbnail rings.
     Chrome = SolidColorRenderElement,
-    /// An unscaled 1:1 surface: Top/Overlay layer chrome (the bar), and the fading
-    /// wallpaper during the entry/exit zoom.
-    Layer = WaylandSurfaceRenderElement<R>,
-    /// Rasterized text (the type-to-search query pill).
-    Text = MemoryRenderBufferRenderElement<R>,
-    /// A thumbnail COPY of a surface that also renders elsewhere this frame (the
-    /// tile or an edge peek): re-identified so the damage tracker sees two
-    /// distinct elements instead of one element flip-flopping between rects.
-    Thumb = ReId<CropRenderElement<RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>>>,
+    /// An unscaled 1:1 surface: Top/Overlay layer chrome (the bar).
+    Layer = WaylandSurfaceRenderElement<GlesRenderer>,
+    /// Rasterized text and small rasters (the search pill, icons, buttons).
+    Text = MemoryRenderBufferRenderElement<GlesRenderer>,
+    /// A COPY of a surface that also renders elsewhere this frame (a card or a
+    /// thumbnail): re-identified so the damage tracker sees two distinct elements
+    /// instead of one element flip-flopping between rects.
+    Thumb = ReId<CropRenderElement<RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>>>,
+    /// A flat corner patch of a card, one raster shared by every card.
+    Patch = ReId<MemoryRenderBufferRenderElement<GlesRenderer>>,
+    /// The blurred backdrop, or one of its corner patches.
+    Backdrop = crate::backdrop::BackdropElement,
+    /// One band of a card's shadow.
+    Shadow = crate::backdrop::ShadowElement,
 }
 
 /// Wraps a render element under a DIFFERENT stable [`Id`]. The whole point of the
@@ -309,6 +362,9 @@ where
 
 // --- state ---------------------------------------------------------------------------
 
+/// What a set of flat corner patches was drawn for: radius, colour bits, buffer scale.
+type PatchKey = (i32, [u32; 3], i32);
+
 /// Persistent buffers so every chrome render element keeps a STABLE id across frames
 /// (correct damage tracking).
 pub struct OverviewChrome {
@@ -331,11 +387,15 @@ pub struct OverviewChrome {
     icon_placeholder: Vec<((bool, i32), MemoryRenderBuffer)>,
     /// Full-screen dim while a query is live (GNOME darkens behind results).
     search_dim: SolidColorBuffer,
-    /// Inverse-rounded corner patches (TL, TR, BL, BR) in the backdrop color,
-    /// overlaid on the tile's corners to round the zoomed-out scene.
-    tile_corners: Option<((u32, u32, u32), [MemoryRenderBuffer; 4])>,
-    /// Base fills behind the two neighbor peeks (left/right).
-    peek_fills: Vec<SolidColorBuffer>,
+    /// Flat inverse-rounded corner patches (TL, TR, BL, BR) in the backdrop
+    /// colour, for the flat backdrop. Keyed by (radius, colour, buffer scale);
+    /// a card's radius changes with its size, so a few are kept.
+    corner_rasters: Vec<(PatchKey, [MemoryRenderBuffer; 4])>,
+    /// Stable ids for the flat patches, four per card (one raster serves every
+    /// card, so each drawn copy needs its own id).
+    patch_ids: Vec<Id>,
+    /// Base fills behind each card's wallpaper.
+    card_fills: Vec<SolidColorBuffer>,
     /// Close-button raster (circle + glyph), keyed by theme. One buffer per
     /// on-screen button so each render element keeps a stable id.
     close_btns: Vec<(bool, MemoryRenderBuffer)>,
@@ -358,8 +418,9 @@ impl Default for OverviewChrome {
             sel_round: None,
             icon_placeholder: Vec::new(),
             search_dim: SolidColorBuffer::new((0, 0), [0.0; 4]),
-            tile_corners: None,
-            peek_fills: Vec::new(),
+            corner_rasters: Vec::new(),
+            patch_ids: Vec::new(),
+            card_fills: Vec::new(),
             close_btns: Vec::new(),
         }
     }
@@ -435,14 +496,107 @@ impl ThumbIds {
     }
 }
 
-/// The overview state machine (HIDDEN <-> WINDOW_PICKER; APP_GRID reserved).
+// --- stages --------------------------------------------------------------------------
+
+/// GNOME's overview stages (overviewControls.js ControlsState), as indices into
+/// [`Weights`].
+pub const HIDDEN: usize = 0;
+pub const WINDOW_PICKER: usize = 1;
+pub const APP_GRID: usize = 2;
+
+/// How much of each stage's pose is in the picture, indexed by stage. They sum
+/// to one; a settled overview has a single 1.
+pub type Weights = [f32; 3];
+
+/// The weights of a settled `stage`.
+pub fn settled(stage: usize) -> Weights {
+    let mut w = [0.0; 3];
+    w[stage.min(APP_GRID)] = 1.0;
+    w
+}
+
+/// `w` on a screen without the app grid client: the app grid's share goes to
+/// the window picker, which the other screens keep showing.
+pub fn without_grid(w: Weights) -> Weights {
+    [w[HIDDEN], w[WINDOW_PICKER] + w[APP_GRID], 0.0]
+}
+
+/// Clutter's EASE_OUT_QUAD on `t` in `[0, 1]`.
+pub fn ease_out_quad(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u
+}
+
+/// The stage motion: the weights ease from `from` to the target stage's.
+/// Starting from the weights on screen keeps every change continuous: a stage
+/// change mid-way turns around from the current picture, and the desktop goes
+/// to the app grid directly (GNOME animates HIDDEN to APP_GRID in one step).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StageAnim {
+    from: Weights,
+    to: usize,
+    /// `start_time`-relative start; `None` when settled.
+    start: Option<Duration>,
+    dur: Duration,
+}
+
+impl Default for StageAnim {
+    fn default() -> Self {
+        Self::settled(HIDDEN)
+    }
+}
+
+impl StageAnim {
+    pub fn settled(stage: usize) -> Self {
+        let to = stage.min(APP_GRID);
+        Self { from: settled(to), to, start: None, dur: Duration::ZERO }
+    }
+
+    /// The stage this motion ends in.
+    pub fn target(&self) -> usize {
+        self.to
+    }
+
+    fn progress(&self, now: Duration) -> f32 {
+        match self.start {
+            Some(s) if !self.dur.is_zero() => (now.saturating_sub(s).as_secs_f32() / self.dur.as_secs_f32()).min(1.0),
+            _ => 1.0,
+        }
+    }
+
+    /// The weights at `now`.
+    pub fn weights(&self, now: Duration) -> Weights {
+        let e = ease_out_quad(self.progress(now));
+        let goal = settled(self.to);
+        [0, 1, 2].map(|i| self.from[i] + (goal[i] - self.from[i]) * e)
+    }
+
+    /// True while frames are still needed.
+    pub fn running(&self, now: Duration) -> bool {
+        self.start.is_some() && self.progress(now) < 1.0
+    }
+
+    /// Head for `to` from the picture at `now`. A full change takes `time`; a
+    /// change that turns around part way takes the share of `time` it has left
+    /// to cover. Without `animate` it jumps.
+    pub fn retarget(&mut self, to: usize, now: Duration, animate: bool, time: Duration) {
+        let to = to.min(APP_GRID);
+        let w = self.weights(now);
+        let distance = (1.0 - w[to]).clamp(0.0, 1.0);
+        if !animate || time.is_zero() || distance < 1e-3 {
+            *self = Self::settled(to);
+            return;
+        }
+        *self = Self { from: w, to, start: Some(now), dur: time.mul_f32(distance) };
+    }
+}
+
+/// The overview state machine (HIDDEN, WINDOW_PICKER, APP_GRID).
 pub struct OverviewMode {
-    /// Target stage: `true` = WINDOW_PICKER, `false` = HIDDEN. The eased progress
-    /// toward it comes from [`TheCore::overview_t`].
+    /// Target stage is not HIDDEN. What is on screen comes from [`Self::anim`].
     pub showing: bool,
-    /// `start_time`-relative instant of the last transition (drives the zoom
-    /// animation); `None` = settled (no animation in flight).
-    pub since: Option<Duration>,
+    /// The stage motion (see [`StageAnim`]).
+    pub anim: StageAnim,
     /// Stable re-identification ids for thumbnail COPIES, one table per output
     /// (keyed by connector name). Each output's pass prunes only its own table:
     /// a shared table let one screen's pass delete the ids another screen had
@@ -454,14 +608,9 @@ pub struct OverviewMode {
     pub chrome: OverviewChrome,
     /// In-flight window drag (input.rs drives it; the renderer draws its ghost).
     pub drag: Option<OverviewDrag>,
-    /// True while the overview shows the APP_GRID stage (2): the grid CLIENT draws
-    /// the workspace strip + grid as an overlay layer surface, so the Core renders
-    /// only the backdrop and keeps its pointer gate out of the way.
+    /// Target stage is APP_GRID (2): the grid CLIENT draws the app grid as an
+    /// overlay layer surface over the row of cards and owns pointer and keyboard.
     pub app_grid: bool,
-    /// True during an exit that STARTED in APP_GRID: the strip was ceded to the grid
-    /// client the whole time, so it must not pop in and play its slide-out during the
-    /// exit fade (the "blue squares scrolling up"). Cleared on the next entry.
-    pub exit_from_grid: bool,
     /// Type-to-search query (empty = not searching). While the WINDOW_PICKER owns the
     /// keyboard, typed characters build this; the exposé filters to windows whose
     /// title or app_id contains it (case-insensitive). Cleared on leave.
@@ -494,13 +643,12 @@ impl Default for OverviewMode {
     fn default() -> Self {
         Self {
             showing: false,
-            since: None,
+            anim: StageAnim::default(),
             dark: true,
             chrome: OverviewChrome::default(),
             thumb_ids: std::collections::HashMap::new(),
             drag: None,
             app_grid: false,
-            exit_from_grid: false,
             search: String::new(),
             search_sel: 0,
             search_pill: None,
@@ -558,6 +706,13 @@ impl TheCore {
         if !self.overview.showing {
             return self.overview.scene_chrome.get();
         }
+        let chrome = self.compute_chrome();
+        self.overview.scene_chrome.set(chrome);
+        chrome
+    }
+
+    /// [`Self::overview_chrome`] computed now, without the cache.
+    pub fn compute_chrome(&self) -> Chrome {
         // The geometry and the work area MUST come from the SAME output. Both used to
         // be "the first output"; once the layout moved to the configured PRIMARY,
         // reading `geo` from the first output while `work` came from the primary made
@@ -570,7 +725,8 @@ impl TheCore {
         let geo = self.space.output_geometry(&output).unwrap_or_default();
         let work = self.work_area_of(&output).unwrap_or(geo);
         let mut top = (work.loc.y - geo.loc.y).max(0);
-        let mut bottom = 0;
+        // A bottom bar that reserves space keeps the cards clear of itself too.
+        let mut bottom = ((geo.loc.y + geo.size.h) - (work.loc.y + work.size.h)).max(0);
         let mut left = (work.loc.x - geo.loc.x).max(0);
         let mut right = ((geo.loc.x + geo.size.w) - (work.loc.x + work.size.w)).max(0);
         // Resolved BEFORE the layer map is locked below: `layer_map_for_output` is
@@ -612,37 +768,60 @@ impl TheCore {
             }
         }
         drop(map);
-        let chrome = Chrome { top, bottom, left, right, strip };
-        self.overview.scene_chrome.set(chrome);
-        chrome
+        Chrome { top, bottom, left, right, strip }
     }
 
-    /// Raw transition progress in `[0, 1]`; `1.0` = settled.
-    fn overview_raw_progress(&self) -> f32 {
-        self.overview
-            .since
-            .map(|s| {
-                let elapsed = self.start_time.elapsed().saturating_sub(s);
-                (elapsed.as_secs_f32() / ANIM.as_secs_f32()).min(1.0)
-            })
-            .unwrap_or(1.0)
+    /// The stage weights on screen now (see [`StageAnim`]).
+    pub fn overview_weights(&self) -> Weights {
+        self.overview.anim.weights(self.start_time.elapsed())
     }
 
-    /// Eased VISUAL progress toward the overview: 0 = plain scene, 1 = fully in the
-    /// overview. Runs 0→1 on entry and 1→0 on exit (the same clock, mirrored).
-    pub fn overview_t(&self) -> f32 {
-        let e = ease_out_cubic(self.overview_raw_progress());
-        if self.overview.showing {
-            e
+    /// The weights `output` shows: only the screen with the app grid client
+    /// shows stage 2, the others stay in the picker.
+    pub fn overview_weights_for(&self, output: &Output) -> Weights {
+        let w = self.overview_weights();
+        if w[APP_GRID] > 0.0 && self.grid_output().is_some_and(|g| g == *output) {
+            w
         } else {
-            1.0 - e
+            without_grid(w)
         }
     }
 
-    /// True while an entry/exit zoom still needs frames (drives the bounded
+    /// The output the app grid client lives on: where its layer surface is
+    /// mapped, else the layout output, where an unplaced layer surface goes. The
+    /// fallback covers the first frames of a show, before the client mapped.
+    /// Takes each output's layer map in turn; never call it with one held.
+    pub fn grid_output(&self) -> Option<Output> {
+        for o in self.space.outputs() {
+            let has_grid = layer_map_for_output(o).layers().any(|l| l.namespace() == GRID_NAMESPACE);
+            if has_grid {
+                return Some(o.clone());
+            }
+        }
+        self.layout_output()
+    }
+
+    /// True when the target stage on `output` is the window picker: stage 1
+    /// everywhere, and stage 2 on the screens without the app grid client. Hit
+    /// testing asks this before it treats the neighbour cards as targets.
+    pub fn picker_target_on(&self, output: Option<&Output>) -> bool {
+        match self.overview_stage() {
+            1 => true,
+            2 => output.is_some_and(|o| self.grid_output().is_none_or(|g| g != *o)),
+            _ => false,
+        }
+    }
+
+    /// Visual progress toward the overview: 0 = plain scene, 1 = fully in it
+    /// (window picker or app grid).
+    pub fn overview_t(&self) -> f32 {
+        (1.0 - self.overview_weights()[HIDDEN]).clamp(0.0, 1.0)
+    }
+
+    /// True while a stage change still needs frames (drives the bounded
     /// keep-painting burst in the render loop, like the drop pill).
     pub fn overview_anim_active(&self) -> bool {
-        self.overview.since.is_some() && self.overview_raw_progress() < 1.0
+        self.overview.anim.running(self.start_time.elapsed())
     }
 
     /// True whenever the overview (or its exit animation) should be composited
@@ -667,32 +846,138 @@ impl TheCore {
         }
     }
 
-    /// Jump to an Overview1 stage. 2 (APP_GRID) is WINDOW_PICKER's scene with the
-    /// Core's thumbnail strip ceded to the grid client's overlay.
+    /// Go to an Overview1 stage (0 HIDDEN / 1 WINDOW_PICKER / 2 APP_GRID), animated
+    /// from the picture on screen unless `animate` is false or animations are
+    /// reduced. Any stage reaches any other directly.
     pub fn set_overview_stage(&mut self, stage: u32, animate: bool) {
-        let want_grid = stage == 2;
-        let want_show = stage != 0;
-        if want_show == self.overview.showing && want_grid == self.overview.app_grid {
+        let stage = stage.min(2);
+        if stage == self.overview_stage() {
             return;
         }
-        // Flip the sub-stage first: set_overview no-ops on an unchanged `showing`,
-        // and a 1 -> 2 transition must still re-render + emit.
-        let grid_changed = self.overview.app_grid != want_grid;
-        self.overview.app_grid = want_grid;
-        if want_show != self.overview.showing {
-            self.set_overview(want_show, animate); // emits StateChanged via stage()
-        } else if grid_changed {
-            self.overview.drag = None; // the strip just changed owners mid-gesture
-            self.clear_overview_search(); // the grid client owns the keyboard now
-            self.queue_redraw();
-            self.shared.set_overview(self.overview_stage());
-            if let Some(tx) = &self.bus_signal_tx {
-                let _ = tx.send(crate::bus::BusSignal::OverviewChanged {
+        let show = stage != 0;
+        let show_changed = show != self.overview.showing;
+        // A context flip ends any accumulate-toward-a-switch wheel session:
+        // sub-threshold residue from the overview must not combine with a later
+        // desktop Super+scroll into a surprise switch (Kimi review).
+        self.overview_scroll_accum = 0.0;
+        // Reduced animations (virtual/software GPU): every zoom frame is a
+        // full software composite, so jump between stages instead.
+        let animate = animate && !self.reduced_animations;
+        if show_changed {
+            // A live move/resize drag cannot meaningfully continue into (or out of)
+            // the shrunken scene; end it cleanly first, as a workspace switch does.
+            self.cancel_pointer_grab();
+        }
+        self.overview.drag = None; // a stage change abandons any in-flight drag
+        self.clear_overview_search(); // a fresh stage starts with no query
+        let grid_changed = self.overview.app_grid != (stage == 2);
+        self.overview.showing = show;
+        self.overview.app_grid = stage == 2;
+        if grid_changed {
+            // The app grid client owns the keyboard and the pointer only in stage 2
+            // (see refresh_layer_keyboard_focus, chrome_surface_under); hand them
+            // over or back now rather than on the next key or motion.
+            self.refresh_layer_keyboard_focus();
+            if !show_changed {
+                self.refresh_pointer_focus();
+            }
+        }
+        let now = self.start_time.elapsed();
+        let time = ANIM.mul_f64(crate::scene::animation_scale());
+        self.overview.anim.retarget(stage as usize, now, animate, time);
+        // A state change from ANY source (bus, click, Esc) retires a half-done Super
+        // tap: its release must not immediately re-toggle what just happened.
+        self.pending_super_overview = false;
+        self.shared.set_overview(self.overview_stage());
+        if show_changed {
+            // Map/unmap the GNOME-dash layers to match: shown only while the overview is.
+            self.reconcile_dash_layers();
+            // Leaving: a window that mapped BEHIND the overview (app-grid launch)
+            // now takes the focus it was owed, unless the leave came from an
+            // explicit window pick, which already cleared this.
+            if !show {
+                if let Some(win) = self.pending_map_focus.take() {
+                    self.focus_new_window(&win);
+                }
+            }
+            // Window hover focus is suppressed while the overview owns the scene
+            // (pointer_surface_under); re-evaluate the pointer either way so a
+            // stationary cursor's focus matches the new mode.
+            self.refresh_pointer_focus();
+        }
+        self.queue_redraw();
+        // One end-state emission per change (progress 1.0). The grid client does
+        // not need streamed progress: the compositor draws its fade and slide.
+        if let Some(tx) = &self.bus_signal_tx {
+            if tx
+                .send(crate::bus::BusSignal::OverviewChanged {
                     state: self.overview_stage(),
                     progress: 1.0,
-                });
+                })
+                .is_err()
+            {
+                tracing::warn!("bus-emit thread gone; dropped Overview1.StateChanged");
             }
-            tracing::info!(stage, "overview stage");
+        }
+        tracing::info!(stage, "overview stage");
+    }
+
+    /// The app grid client's layout for `Overview1.GridLayout`, from the settled
+    /// app grid on its screen (see bus.rs for the keys).
+    pub fn grid_layout_info(&self) -> std::collections::HashMap<String, i32> {
+        let mut m = std::collections::HashMap::new();
+        let Some(output) = self.grid_output() else {
+            return m;
+        };
+        let Some(geo) = self.space.output_geometry(&output) else {
+            return m;
+        };
+        let chrome = self.overview_chrome_for_grid();
+        let n = self.workspaces_for_output(&output);
+        let lay = layout(geo.size, chrome, n, self.active_workspace, settled(APP_GRID));
+        for (k, v) in [
+            ("searchX", lay.search.loc.x),
+            ("searchY", lay.search.loc.y),
+            ("searchW", lay.search.size.w),
+            ("searchH", lay.search.size.h),
+            ("rowY", lay.row.loc.y),
+            ("rowH", lay.row.size.h),
+            ("bodyY", lay.body_top),
+            ("left", chrome.left),
+            ("right", chrome.right),
+            ("bottom", chrome.bottom),
+            ("width", geo.size.w),
+            ("height", geo.size.h),
+        ] {
+            m.insert(k.to_string(), v);
+        }
+        m
+    }
+
+    /// `Overview1.WorkspaceAt`: the workspace under (`x`, `y`) in the app grid
+    /// client's surface coordinates (its screen's, since it covers the screen),
+    /// in the settled app grid row; -1 for none. Any `i32` is safe here.
+    pub fn grid_workspace_at(&self, x: i32, y: i32) -> i32 {
+        let Some(output) = self.grid_output() else {
+            return -1;
+        };
+        let Some(geo) = self.space.output_geometry(&output) else {
+            return -1;
+        };
+        let n = self.workspaces_for_output(&output);
+        match grid_card_at(geo.size, (x, y).into(), n, self.active_workspace, self.overview_chrome_for_grid()) {
+            Some(i) => i32::try_from(i).unwrap_or(-1),
+            None => -1,
+        }
+    }
+
+    /// The chrome the app grid row is laid out with: the cached one while the
+    /// overview shows (what is on screen), else computed now.
+    fn overview_chrome_for_grid(&self) -> Chrome {
+        if self.overview.showing {
+            self.overview_chrome()
+        } else {
+            self.compute_chrome()
         }
     }
 
@@ -745,7 +1030,6 @@ impl TheCore {
         }
     }
 
-    /// Enter (`true`) or leave (`false`) the WINDOW_PICKER stage.
     /// Keep an in-flight overview drag in the OUTPUT-LOCAL frame of whichever
     /// output the cursor is on: convert the global position, re-base when the
     /// cursor crosses outputs (slop re-arms in the new frame — it is a small
@@ -796,85 +1080,13 @@ impl TheCore {
         }
     }
 
+    /// Enter the WINDOW_PICKER (`true`) or leave to HIDDEN (`false`). Entering
+    /// while the app grid shows, or leaving while hidden, changes nothing.
     pub fn set_overview(&mut self, show: bool, animate: bool) {
-        // A context flip ends any accumulate-toward-a-switch wheel session:
-        // sub-threshold residue from the overview must not combine with a later
-        // desktop Super+scroll into a surprise switch (Kimi review).
-        self.overview_scroll_accum = 0.0;
-        // Reduced animations (virtual/software GPU): every zoom frame is a
-        // full software composite — jump between stages instead.
-        let animate = animate && !self.reduced_animations;
         if show == self.overview.showing {
             return;
         }
-        // A live move/resize drag cannot meaningfully continue into (or out of) the
-        // shrunken scene — end it cleanly first, same as a workspace switch does.
-        self.cancel_pointer_grab();
-        // Residual wheel travel from the last visit must not fire an instant
-        // switch on the next one.
-        self.overview_scroll_accum = 0.0;
-        // Mirror an in-flight animation instead of restarting its clock: reversing
-        // mid-zoom must continue from the CURRENT frame, not snap to the far end and
-        // animate back. (Mirrored in raw-progress space; the easing asymmetry across
-        // a 220ms zoom is imperceptible.)
-        let raw = self.overview_raw_progress();
-        self.overview.drag = None; // a stage change abandons any in-flight drag
-        self.clear_overview_search(); // a fresh entry/leave starts with no query
-        self.overview.showing = show;
-        // Map/unmap the GNOME-dash layers to match: shown only while the overview is.
-        self.reconcile_dash_layers();
-        if show {
-            self.overview.exit_from_grid = false;
-        } else {
-            // The strip stays ceded through an exit that started in APP_GRID — it was
-            // never on screen, so it must not flash its slide-out mid-fade.
-            self.overview.exit_from_grid = self.overview.app_grid;
-            self.overview.app_grid = false; // leaving always lands on HIDDEN
-        }
-        // A state change from ANY source (bus, click, Esc) retires a half-done Super
-        // tap: its release must not immediately re-toggle what just happened.
-        self.pending_super_overview = false;
-        self.overview.since = if !animate {
-            None
-        } else if raw < 1.0 {
-            Some(
-                self.start_time
-                    .elapsed()
-                    .checked_sub(ANIM.mul_f32(1.0 - raw))
-                    .unwrap_or_default(),
-            )
-        } else {
-            Some(self.start_time.elapsed())
-        };
-        self.shared.set_overview(self.overview_stage());
-        // Leaving: a window that mapped BEHIND the overview (app-grid launch)
-        // now takes the focus it was owed — unless the leave came from an
-        // explicit window pick, which already cleared this.
-        if !show {
-            if let Some(win) = self.pending_map_focus.take() {
-                self.focus_new_window(&win);
-            }
-        }
-        // Window hover focus is suppressed while the overview owns the scene
-        // (pointer_surface_under); re-evaluate the pointer either way so a stationary
-        // cursor's focus matches the new mode.
-        self.refresh_pointer_focus();
-        self.queue_redraw();
-        // Single end-state emission (progress 1.0). Streaming animation progress to
-        // the bar (for reveal:overview easing) is a follow-up; the state machine is
-        // what clients key on today.
-        if let Some(tx) = &self.bus_signal_tx {
-            if tx
-                .send(crate::bus::BusSignal::OverviewChanged {
-                    state: self.overview_stage(),
-                    progress: 1.0,
-                })
-                .is_err()
-            {
-                tracing::warn!("bus-emit thread gone; dropped Overview1.StateChanged");
-            }
-        }
-        tracing::info!(stage = self.overview_stage(), "overview");
+        self.set_overview_stage(u32::from(show), animate);
     }
 
     /// Reset type-to-search to idle (no query, no selection, drop the cached pill).
@@ -979,163 +1191,348 @@ impl TheCore {
 
 // --- geometry ------------------------------------------------------------------------
 
-/// The overview's screen geometry at visual progress `t` (0 = plain scene, 1 = fully
-/// in the overview). Pure — shared by the renderer and the click hit-test, so what
-/// you see is exactly what you hit.
-pub struct OverviewLayout {
-    /// The shrunken workspace scene (morphs from the full output at t=0).
-    pub tile: Rectangle<i32, Logical>,
-    /// One thumbnail per workspace, in index order along the strip (they slide in
-    /// from beyond the strip's edge).
-    pub thumbs: Vec<Rectangle<i32, Logical>>,
+/// A rectangle in float logical pixels, for blending poses without rounding
+/// every step.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct RectF {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
 }
 
-fn lerp_i(a: i32, b: i32, t: f32) -> i32 {
-    a + ((b - a) as f32 * t).round() as i32
+impl RectF {
+    fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    fn offset(self, dx: f32, dy: f32) -> Self {
+        Self { x: self.x + dx, y: self.y + dy, ..self }
+    }
+
+    /// Scaled by `s` about its own centre.
+    fn scaled(self, s: f32) -> Self {
+        let (w, h) = (self.w * s, self.h * s);
+        Self { x: self.x + (self.w - w) / 2.0, y: self.y + (self.h - h) / 2.0, w, h }
+    }
+
+    /// Scaled by `s` about the point (`cx`, `cy`).
+    fn scaled_about(self, s: f32, cx: f32, cy: f32) -> Self {
+        Self { x: cx + (self.x - cx) * s, y: cy + (self.y - cy) * s, w: self.w * s, h: self.h * s }
+    }
+
+    fn round(self) -> Rectangle<i32, Logical> {
+        let x0 = self.x.round() as i32;
+        let y0 = self.y.round() as i32;
+        let x1 = (self.x + self.w).round() as i32;
+        let y1 = (self.y + self.h).round() as i32;
+        Rectangle::new((x0, y0).into(), ((x1 - x0).max(1), (y1 - y0).max(1)).into())
+    }
 }
 
-fn lerp_rect(a: Rectangle<i32, Logical>, b: Rectangle<i32, Logical>, t: f32) -> Rectangle<i32, Logical> {
-    Rectangle::new(
-        (lerp_i(a.loc.x, b.loc.x, t), lerp_i(a.loc.y, b.loc.y, t)).into(),
-        (
-            lerp_i(a.size.w, b.size.w, t).max(1),
-            lerp_i(a.size.h, b.size.h, t).max(1),
-        )
-            .into(),
+/// The blend of one value per stage.
+fn blend(w: Weights, v: [f32; 3]) -> f32 {
+    w[0] * v[0] + w[1] * v[1] + w[2] * v[2]
+}
+
+fn blend_rect(w: Weights, r: [RectF; 3]) -> RectF {
+    RectF::new(
+        blend(w, [r[0].x, r[1].x, r[2].x]),
+        blend(w, [r[0].y, r[1].y, r[2].y]),
+        blend(w, [r[0].w, r[1].w, r[2].w]),
+        blend(w, [r[0].h, r[1].h, r[2].h]),
     )
 }
 
-pub fn layout(
-    full: Size<i32, Logical>,
-    t: f32,
-    workspaces: usize,
-    chrome: Chrome,
-) -> OverviewLayout {
-    // `workspaces == 0` means THIS SCREEN has no workspace strip: under
-    // `layout.workspacesOnlyOnPrimary` a switch never changes the side monitors, so
-    // offering them a switcher (and thumbnails of workspaces they do not follow) shows
-    // a control that does nothing. The scene then gets the whole area the strip would
-    // have taken.
-    let no_strip = workspaces == 0;
-    let workspaces = workspaces.max(1);
-    // Chrome insets: the top bar overlays the strip band and the GNOME dash
-    // overlays the bottom, so the scene must fit BETWEEN them, like GNOME. Side bars
-    // that reserve space inset the scene's width the same way.
-    let (top_inset, bottom_inset) = (chrome.top.max(0), chrome.bottom.max(0));
-    let (left_inset, right_inset) = (chrome.left.max(0), chrome.right.max(0));
-    // A degenerate output (mid-resize, tests) collapses everything to the full rect —
-    // guards every division below.
-    if full.w <= 0 || full.h <= 0 {
-        return OverviewLayout {
-            tile: Rectangle::new((0, 0).into(), full),
-            thumbs: vec![Rectangle::default(); workspaces],
-        };
+/// The overview's screen geometry for one output at stage weights `w`. Pure,
+/// shared by the renderer and every hit test, so what you see is what you hit.
+#[derive(Clone, Debug)]
+pub struct OverviewLayout {
+    /// One card per workspace on this screen (one, for the current workspace,
+    /// on a screen without a strip), in workspace order.
+    pub cards: Vec<Rectangle<i32, Logical>>,
+    /// Which card is the current workspace.
+    pub active: usize,
+    /// One thumbnail per workspace, in workspace order (empty without a strip).
+    pub thumbs: Vec<Rectangle<i32, Logical>>,
+    /// The thumbnail strip's opacity.
+    pub strip_alpha: f32,
+    /// How far the current workspace's windows are spread out: 0 where they
+    /// are on the desktop (scaled into the card), 1 the exposé.
+    pub spread: f32,
+    /// The compositor's search field and its results.
+    pub pill_alpha: f32,
+    /// The app grid client's opacity, and how far below its place its body is drawn.
+    pub grid_alpha: f32,
+    pub grid_shift: i32,
+    /// 0 = square cards (the desktop), 1 = rounded cards with a shadow.
+    pub rounding: f32,
+    /// 0 = the plain desktop, 1 = the overview is fully in (backdrop opacity and dim).
+    pub visible: f32,
+    /// The search field. The app grid client puts its own field here.
+    pub search: Rectangle<i32, Logical>,
+    /// The app grid's row of cards, and where the grid's icons start below it.
+    pub row: Rectangle<i32, Logical>,
+    pub body_top: i32,
+    /// The current workspace's card in the settled window picker: the area the
+    /// exposé spreads windows in.
+    pub picker_card: Rectangle<i32, Logical>,
+}
+
+impl OverviewLayout {
+    /// The current workspace's card.
+    pub fn tile(&self) -> Rectangle<i32, Logical> {
+        self.cards[self.active]
     }
-    let full_rect = Rectangle::new((0, 0).into(), full);
-    let n = workspaces as i32;
-    // GNOME order top-down: search field band, workspace strip, the scene.
-    // The search field is still drawn on a strip-less screen, so its band stays
-    // reserved. Only the STRIP goes away; zeroing this put the scene tile under the
-    // search pill.
-    let search_band = SEARCH_PILL_H + MARGIN;
-    // GNOME's workspace minimap is small, about 6% of the screen, so the scene
-    // tile stays the visual protagonist (live finding: 13% read as a
-    // top-heavy, unbalanced overview). A vertical strip takes the same share
-    // of the width.
-    let band = |extent: i32| {
-        if no_strip {
-            0
-        } else {
-            ((extent as f32) * 0.06).clamp(40.0, 88.0) as i32
+
+    /// A card's corner radius: GNOME's 30 px scaled with the card, at least 8 px,
+    /// none on the desktop.
+    pub fn radius(&self, card: Rectangle<i32, Logical>, full: Size<i32, Logical>) -> i32 {
+        if full.w <= 0 {
+            return 0;
         }
-    };
-    // The largest miniature of the screen that fits `avail`, KEEPING THE OUTPUT'S
-    // ASPECT (one uniform scale on both axes), centred in it.
-    let fit_tile = |avail: Rectangle<i32, Logical>| {
-        let s = (avail.size.w as f32 / full.w as f32).min(avail.size.h as f32 / full.h as f32);
-        let tw = ((full.w as f32 * s).round() as i32).max(1);
-        let th = ((full.h as f32 * s).round() as i32).max(1);
-        Rectangle::new(
-            (avail.loc.x + (avail.size.w - tw) / 2, avail.loc.y + (avail.size.h - th) / 2).into(),
-            (tw, th).into(),
-        )
-    };
+        let r = (CARD_RADIUS * card.size.w as f32 / full.w as f32).max(CARD_RADIUS_MIN) * self.rounding;
+        (r.round() as i32).min(card.size.w / 2).min(card.size.h / 2).max(0)
+    }
+}
 
-    if !chrome.strip.vertical() {
-        // Final (t = 1) geometry first. The strip claims the top band; the tile
-        // scales to the largest size that fits below it.
-        let strip_h = band(full.h);
-        let top = top_inset + MARGIN + search_band + strip_h + MARGIN;
-        let avail_x = left_inset + MARGIN;
-        let avail_w = (full.w - left_inset - right_inset - 2 * MARGIN).max(1);
-        let avail_h = (full.h - top - MARGIN - bottom_inset).max(1);
-        let tile_end = fit_tile(Rectangle::new((avail_x, top).into(), (avail_w, avail_h).into()));
+/// The per-stage geometry of one output, before blending.
+struct Geo {
+    w: f32,
+    h: f32,
+    m: usize,
+    active: usize,
+    vertical: bool,
+    on_left: bool,
+    search: RectF,
+    row: RectF,
+    body_top: f32,
+    /// The current workspace's card in the picker, and the step to a neighbour.
+    picker: RectF,
+    picker_step: f32,
+    /// The app grid's first card and the step to the next.
+    grid_first: RectF,
+    grid_step: f32,
+    /// The first thumbnail, the step to the next, the strip's centre and its depth.
+    thumb_first: RectF,
+    thumb_step: f32,
+    strip_centre: (f32, f32),
+    strip_depth: f32,
+}
 
-        // Thumbnails: the output's aspect at strip height, shrunk if they don't fit.
-        let mut thh = strip_h;
-        let mut thw = ((thh as f32 * full.w as f32 / full.h as f32).round() as i32).max(1);
-        let fit_w = ((avail_w - (n - 1) * THUMB_GAP) / n).max(1);
-        if thw > fit_w {
-            thw = fit_w;
-            thh = ((thw as f32 * full.h as f32 / full.w as f32).round() as i32).max(1);
-        }
-        let total = n * thw + (n - 1) * THUMB_GAP;
-        let x0 = avail_x + (avail_w - total) / 2;
-        // The strip slides down from just above the screen edge as t goes 0 → 1.
-        let ty = lerp_i(
-            -(thh + RING_W),
-            top_inset + MARGIN + search_band + (strip_h - thh) / 2,
-            t,
-        );
-        let thumbs: Vec<Rectangle<i32, Logical>> = if no_strip {
-            Vec::new()
+/// The largest `w`x`h` shape that fits `max_w`x`max_h`, as (w, h).
+fn fit(w: f32, h: f32, max_w: f32, max_h: f32) -> (f32, f32) {
+    let s = (max_w.max(1.0) / w).min(max_h.max(1.0) / h);
+    ((w * s).max(1.0), (h * s).max(1.0))
+}
+
+impl Geo {
+    fn new(full: Size<i32, Logical>, chrome: Chrome, n: usize, active: usize) -> Self {
+        let (w, h) = (full.w.max(1) as f32, full.h.max(1) as f32);
+        let m = n.max(1);
+        let active = if n == 0 { 0 } else { active.min(n - 1) };
+        let top = chrome.top.max(0) as f32;
+        let left = chrome.left.max(0) as f32;
+        let right = chrome.right.max(0) as f32;
+        let work_h = (h - top).max(1.0);
+        let sp = (work_h * VERTICAL_SPACING_RATIO).round().max(8.0);
+        let min_sp = WORKSPACE_MIN_SPACING;
+        // Search field, centred on the screen like GNOME's.
+        let pill_w = (SEARCH_PILL_W.min(full.w - 2 * MARGIN).max(1)) as f32;
+        let search = RectF::new(((w - pill_w) / 2.0).floor(), top + sp, pill_w, SEARCH_PILL_H as f32);
+        let search_bottom = search.y + search.h;
+        // The bottom the picker's card keeps clear: a dash or bottom bar, or the
+        // room GNOME's dash would take.
+        let reserve = (chrome.bottom.max(0) as f32).max((h * DASH_STANDIN_RATIO).round());
+        let box_bottom = (h - reserve - sp).max(search_bottom + sp + 1.0);
+        let band = |extent: f32| if n == 0 { 0.0 } else { (extent * 0.06).clamp(40.0, 88.0).floor() };
+        let inner_w = (w - left - right).max(1.0);
+        let vertical = chrome.strip.vertical();
+        let on_left = chrome.strip == StripEdge::Left;
+
+        let (picker, picker_step, thumb_first, thumb_step, strip_centre, strip_depth);
+        if !vertical {
+            let strip_h = band(h);
+            let strip_top = search_bottom + sp;
+            let box_top = if n > 0 { strip_top + strip_h + sp } else { search_bottom + sp };
+            let box_h = (box_bottom - box_top).max(1.0);
+            let (cw, ch) = fit(w, h, inner_w - 2.0 * min_sp, box_h);
+            picker = RectF::new(left + (inner_w - cw) / 2.0, box_top + (box_h - ch) / 2.0, cw, ch);
+            let spacing = ((inner_w - cw) / 2.0 - cw * 0.4).clamp(min_sp, WORKSPACE_MAX_SPACING);
+            picker_step = cw + spacing;
+            // Thumbnails: the screen's aspect at strip height, shrunk to fit.
+            let avail_x = left + MARGIN as f32;
+            let avail_w = (inner_w - 2.0 * MARGIN as f32).max(1.0);
+            let nf = m as f32;
+            let gap = THUMB_GAP as f32;
+            let mut thh = strip_h.max(1.0);
+            let mut thw = thh * w / h;
+            let fit_w = ((avail_w - (nf - 1.0) * gap) / nf).max(1.0);
+            if thw > fit_w {
+                thw = fit_w;
+                thh = thw * h / w;
+            }
+            let total = nf * thw + (nf - 1.0) * gap;
+            thumb_first = RectF::new(avail_x + (avail_w - total) / 2.0, strip_top + (strip_h - thh) / 2.0, thw, thh);
+            thumb_step = thw + gap;
+            strip_centre = (avail_x + avail_w / 2.0, strip_top + strip_h / 2.0);
+            strip_depth = strip_h;
         } else {
-            (0..n)
-                .map(|i| Rectangle::new((x0 + i * (thw + THUMB_GAP), ty).into(), (thw, thh).into()))
-                .collect()
+            let col_w = band(w);
+            let col_x = if on_left { left + sp } else { w - right - sp - col_w };
+            let box_top = search_bottom + sp;
+            let box_h = (box_bottom - box_top).max(1.0);
+            let share = if n > 0 { sp + col_w } else { 0.0 };
+            let box_x = left + if on_left { share } else { 0.0 };
+            let box_w = (inner_w - share).max(1.0);
+            let (cw, ch) = fit(w, h, box_w - 2.0 * sp, box_h - 2.0 * min_sp);
+            picker = RectF::new(box_x + (box_w - cw) / 2.0, box_top + (box_h - ch) / 2.0, cw, ch);
+            let spacing = ((box_h - ch) / 2.0 - ch * 0.4).clamp(min_sp, WORKSPACE_MAX_SPACING);
+            picker_step = ch + spacing;
+            let nf = m as f32;
+            let gap = THUMB_GAP as f32;
+            let mut thw = col_w.max(1.0);
+            let mut thh = thw * h / w;
+            let fit_h = ((box_h - (nf - 1.0) * gap) / nf).max(1.0);
+            if thh > fit_h {
+                thh = fit_h;
+                thw = thh * w / h;
+            }
+            let total = nf * thh + (nf - 1.0) * gap;
+            thumb_first = RectF::new(col_x + (col_w - thw) / 2.0, box_top + (box_h - total) / 2.0, thw, thh);
+            thumb_step = thh + gap;
+            strip_centre = (col_x + col_w / 2.0, box_top + box_h / 2.0);
+            strip_depth = col_w;
+        }
+
+        // The app grid's row: every card fits (GNOME's FitMode.ALL), as a group
+        // centred under the search field.
+        let row = RectF::new(left, search_bottom + sp, inner_w, (work_h * SMALL_WORKSPACE_RATIO).round().max(1.0));
+        let body_top = row.y + row.h + sp;
+        let nf = m as f32;
+        let avail = (row.w - min_sp * (nf + 1.0)).max(1.0);
+        let mut cw = avail / nf;
+        let mut ch = cw * h / w;
+        if ch > row.h {
+            ch = row.h;
+            cw = ch * w / h;
+        }
+        let x1 = row.x + min_sp + ((avail - cw * nf) / 2.0).max(0.0);
+        let grid_first = RectF::new(x1, row.y + (row.h - ch) / 2.0, cw, ch);
+        let grid_step = cw + min_sp;
+
+        Self {
+            w,
+            h,
+            m,
+            active,
+            vertical,
+            on_left,
+            search,
+            row,
+            body_top,
+            picker,
+            picker_step,
+            grid_first,
+            grid_step,
+            thumb_first,
+            thumb_step,
+            strip_centre,
+            strip_depth,
+        }
+    }
+
+    /// `r` moved `d` along the axis workspaces line up on in the picker.
+    fn along(&self, r: RectF, d: f32) -> RectF {
+        if self.vertical {
+            r.offset(0.0, d)
+        } else {
+            r.offset(d, 0.0)
+        }
+    }
+
+    /// Card `i` in `stage`.
+    fn card(&self, stage: usize, i: usize) -> RectF {
+        let d = i as f32 - self.active as f32;
+        let base = match stage {
+            HIDDEN => {
+                let step = if self.vertical { self.h } else { self.w } + WORKSPACE_MIN_SPACING;
+                self.along(RectF::new(0.0, 0.0, self.w, self.h), d * step)
+            }
+            WINDOW_PICKER => self.along(self.picker, d * self.picker_step),
+            _ => self.grid_first.offset(i as f32 * self.grid_step, 0.0),
         };
-        return OverviewLayout { tile: lerp_rect(full_rect, tile_end, t), thumbs };
+        if i == self.active {
+            base
+        } else {
+            base.scaled(WORKSPACE_INACTIVE_SCALE)
+        }
     }
 
-    // A vertical strip: a column of thumbnails beside the side bar, the scene in
-    // the rest of the width. The search field keeps its band at the top.
-    let strip_w = band(full.w);
-    let top = top_inset + MARGIN + search_band;
-    let avail_h = (full.h - top - MARGIN - bottom_inset).max(1);
-    let strip_share = if no_strip { 0 } else { strip_w + MARGIN };
-    let on_left = chrome.strip == StripEdge::Left;
-    let strip_x = if on_left {
-        left_inset + MARGIN
-    } else {
-        full.w - right_inset - MARGIN - strip_w
-    };
-    let avail_x = left_inset + MARGIN + if on_left { strip_share } else { 0 };
-    let avail_w = (full.w - left_inset - right_inset - 2 * MARGIN - strip_share).max(1);
-    let tile_end = fit_tile(Rectangle::new((avail_x, top).into(), (avail_w, avail_h).into()));
-
-    // Thumbnails: the output's aspect at strip width, shrunk if they don't fit
-    // the column.
-    let mut thw = strip_w;
-    let mut thh = ((thw as f32 * full.h as f32 / full.w as f32).round() as i32).max(1);
-    let fit_h = ((avail_h - (n - 1) * THUMB_GAP) / n).max(1);
-    if thh > fit_h {
-        thh = fit_h;
-        thw = ((thh as f32 * full.w as f32 / full.h as f32).round() as i32).max(1);
+    /// Thumbnail `i` in `stage`: off beyond its edge on the desktop, in the strip
+    /// in the picker, at half size and moved toward its edge in the app grid.
+    fn thumb(&self, stage: usize, i: usize) -> RectF {
+        let base = if self.vertical {
+            self.thumb_first.offset(0.0, i as f32 * self.thumb_step)
+        } else {
+            self.thumb_first.offset(i as f32 * self.thumb_step, 0.0)
+        };
+        match stage {
+            HIDDEN => {
+                let ring = RING_W as f32;
+                if !self.vertical {
+                    RectF { y: -(base.h + ring), ..base }
+                } else if self.on_left {
+                    RectF { x: -(base.w + ring), ..base }
+                } else {
+                    RectF { x: self.w + ring, ..base }
+                }
+            }
+            WINDOW_PICKER => base,
+            _ => {
+                let (cx, cy) = self.strip_centre;
+                let r = base.scaled_about(GRID_STRIP_SCALE, cx, cy);
+                let d = self.strip_depth / 2.0;
+                if !self.vertical {
+                    r.offset(0.0, -d)
+                } else if self.on_left {
+                    r.offset(-d, 0.0)
+                } else {
+                    r.offset(d, 0.0)
+                }
+            }
+        }
     }
-    let total = n * thh + (n - 1) * THUMB_GAP;
-    let y0 = top + (avail_h - total) / 2;
-    // The column slides in from just beyond its screen edge as t goes 0 → 1.
-    let x_end = strip_x + (strip_w - thw) / 2;
-    let x_start = if on_left { -(thw + RING_W) } else { full.w + RING_W };
-    let tx = lerp_i(x_start, x_end, t);
-    let thumbs: Vec<Rectangle<i32, Logical>> = if no_strip {
-        Vec::new()
-    } else {
-        (0..n)
-            .map(|i| Rectangle::new((tx, y0 + i * (thh + THUMB_GAP)).into(), (thw, thh).into()))
-            .collect()
-    };
-    OverviewLayout { tile: lerp_rect(full_rect, tile_end, t), thumbs }
+}
+
+/// The overview at stage weights `w` on an output of size `full`: `workspaces`
+/// is how many workspaces THIS screen shows (0 = no strip, under
+/// `layout.workspacesOnlyOnPrimary`), `active` the current one.
+pub fn layout(full: Size<i32, Logical>, chrome: Chrome, workspaces: usize, active: usize, w: Weights) -> OverviewLayout {
+    let g = Geo::new(full, chrome, workspaces, active);
+    let cards = (0..g.m)
+        .map(|i| blend_rect(w, [g.card(HIDDEN, i), g.card(WINDOW_PICKER, i), g.card(APP_GRID, i)]).round())
+        .collect();
+    let thumbs = (0..workspaces)
+        .map(|i| blend_rect(w, [g.thumb(HIDDEN, i), g.thumb(WINDOW_PICKER, i), g.thumb(APP_GRID, i)]).round())
+        .collect();
+    let shift_away = (g.h - g.body_top).max(0.0);
+    OverviewLayout {
+        cards,
+        active: g.active,
+        thumbs,
+        strip_alpha: blend(w, [0.0, 1.0, 0.0]),
+        spread: blend(w, [0.0, 1.0, 0.0]),
+        pill_alpha: blend(w, [0.0, 1.0, 0.0]),
+        grid_alpha: blend(w, [0.0, 0.0, 1.0]),
+        grid_shift: blend(w, [shift_away, shift_away, 0.0]).round() as i32,
+        rounding: blend(w, [0.0, 1.0, 1.0]),
+        visible: blend(w, [0.0, 1.0, 1.0]),
+        search: g.search.round(),
+        row: g.row.round(),
+        body_top: g.body_top.round() as i32,
+        picker_card: g.picker.round(),
+    }
 }
 
 /// Justified exposé cells: place `sizes` windows inside `avail` in a near-square
@@ -1232,24 +1629,40 @@ pub fn spread_rects(
         .collect()
 }
 
-/// The active workspace's windows with their exposé rects at visual progress `t`:
-/// each window morphs from its REAL scene rect (t = 0) to its spread cell (t = 1).
-/// Back-to-front (Space order) — iterate reversed for front-to-back element order.
-/// Spread cells are computed against the SETTLED layout so targets don't drift
-/// mid-zoom.
+/// `r` (in the frame of `from`) at the same place in `to`.
+fn map_rect(r: Rectangle<i32, Logical>, from: Rectangle<i32, Logical>, to: Rectangle<i32, Logical>) -> RectF {
+    let sx = to.size.w as f32 / from.size.w.max(1) as f32;
+    let sy = to.size.h as f32 / from.size.h.max(1) as f32;
+    RectF::new(
+        to.loc.x as f32 + (r.loc.x - from.loc.x) as f32 * sx,
+        to.loc.y as f32 + (r.loc.y - from.loc.y) as f32 * sy,
+        r.size.w as f32 * sx,
+        r.size.h as f32 * sy,
+    )
+}
+
+/// The current workspace's windows on `output` with the rects they are drawn at
+/// for stage weights `w`: each is a blend of where it sits on the desktop, scaled
+/// into the current card, and its exposé cell, moved with the card. Back-to-front
+/// (Space order); iterate reversed for front-to-back element order. Exposé cells
+/// are laid out in the settled picker card and carried along, so they never drift
+/// while the card moves.
 pub fn spread_windows(
     state: &TheCore,
     full: Size<i32, Logical>,
     origin: Point<i32, Logical>,
-    t: f32,
+    w: Weights,
     output: Option<&Output>,
 ) -> Vec<(Window, Rectangle<i32, Logical>)> {
     // Per-output workspace count, so this agrees with what the renderer drew on THIS
-    // screen. A strip-less screen reclaims the strip band, which moves the tile.
+    // screen. A strip-less screen reclaims the strip band, which moves the card.
     let ws_count = output
         .map(|o| state.workspaces_for_output(o))
         .unwrap_or_else(|| state.workspaces.len());
-    let avail = layout(full, 1.0, ws_count, state.overview_chrome()).tile;
+    let lay = layout(full, state.overview_chrome(), ws_count, state.active_workspace, w);
+    let card = lay.tile();
+    let picker = lay.picker_card;
+    let screen = Rectangle::<i32, Logical>::from_size(full);
     // ONLY this output's windows. The overview is drawn once per output, so
     // spreading the whole space here put a miniature of every window on every
     // screen — one terminal became three, one per monitor (triple-head report).
@@ -1297,11 +1710,22 @@ pub fn spread_windows(
         (cy.div_euclid(band), cx)
     });
     let sizes: Vec<Size<i32, Logical>> = windows.iter().map(|(_, r)| r.size).collect();
-    let cells = spread_rects(avail, &sizes);
+    let cells = spread_rects(picker, &sizes);
+    let s = lay.spread;
     windows
         .into_iter()
         .zip(cells)
-        .map(|((w, scene), cell)| (w, lerp_rect(scene, cell, t)))
+        .map(|((win, scene), cell)| {
+            let at_home = map_rect(scene, screen, card);
+            let in_cell = map_rect(cell, picker, card);
+            let r = RectF::new(
+                at_home.x + (in_cell.x - at_home.x) * s,
+                at_home.y + (in_cell.y - at_home.y) * s,
+                at_home.w + (in_cell.w - at_home.w) * s,
+                at_home.h + (in_cell.h - at_home.h) * s,
+            );
+            (win, r.round())
+        })
         .collect()
 }
 
@@ -1369,34 +1793,38 @@ pub fn close_button_rect(dest: Rectangle<i32, Logical>) -> Option<Rectangle<i32,
 /// The window whose overview close button sits under `pos`, if any. Checked BEFORE
 /// [`window_at`] so the button wins over the miniature.
 ///
-/// `t` is the transition the renderer is CURRENTLY drawing at, not the settled 1.0 the
-/// rest of the hit testing uses. A miniature is large and moves a little, so aiming at
-/// where it will settle is fine; a close button is small and moves the whole way, so
-/// during the 220ms entry the settled button sat under the pointer while nothing was
-/// drawn there — a click closed a window with no button visible — and the button that
-/// WAS on screen could not be hit at all.
+/// Tested against the picture on screen, not the settled one the rest of the hit
+/// testing uses. A miniature is large and moves a little, so aiming at where it
+/// will settle is fine; a close button is small and moves the whole way, so during
+/// the entry the settled button sat under the pointer while nothing was drawn
+/// there: a click closed a window with no button visible.
 pub fn close_button_at(
     state: &TheCore,
     full: Size<i32, Logical>,
     origin: Point<i32, Logical>,
     pos: Point<f64, Logical>,
-    t: f32,
     output: Option<&Output>,
 ) -> Option<Window> {
-    if full.w <= 0 || full.h <= 0 || state.overview.app_grid {
+    if full.w <= 0 || full.h <= 0 {
+        return None;
+    }
+    let w = match output {
+        Some(o) => state.overview_weights_for(o),
+        None => without_grid(state.overview_weights()),
+    };
+    // The buttons are drawn only while the picker is most of the picture.
+    if w[WINDOW_PICKER] < 0.5 {
         return None;
     }
     let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
-    // `t` from the caller, not 1.0: the button you can SEE is the button you hit.
-    // `output` so the spread is this screen's, not the whole session's.
-    spread_windows(state, full, origin, t, output)
+    spread_windows(state, full, origin, w, output)
         .into_iter()
         .find(|(_, dest)| close_button_rect(*dest).is_some_and(|r| r.contains(p)))
         .map(|(w, _)| w)
 }
 
-/// What a click at `pos` lands on, tested against the SETTLED (t = 1) layout — the
-/// zoom is 220ms, so clicks meaningfully target the final geometry.
+/// What a click at `pos` lands on, tested against the SETTLED window picker:
+/// the motion is 250 ms, so clicks meaningfully target the final geometry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverviewHit {
     Thumb(usize),
@@ -1404,48 +1832,9 @@ pub enum OverviewHit {
     Backdrop,
 }
 
-/// Gap between the main tile and its edge PEEKS.
-const PEEK_GAP: i32 = 14;
-
-/// The neighbor-workspace PEEK rects (GNOME's carousel edges): full-size
-/// workspace rects hanging mostly off-screen beside the tile, so only a sliver
-/// shows. Left/right of it for a horizontal strip, above/below for a vertical one
-/// (`vertical`), so the peeks sit on the axis workspaces move along. Pure, shared
-/// by the renderer and the hit-test; clicking a sliver switches, dropping a window
-/// on one moves it there.
-pub fn peek_rects(
-    tile: Rectangle<i32, Logical>,
-    active: usize,
-    count: usize,
-    vertical: bool,
-) -> Vec<(usize, Rectangle<i32, Logical>)> {
-    let before: Point<i32, Logical> = if vertical {
-        (tile.loc.x, tile.loc.y - PEEK_GAP - tile.size.h).into()
-    } else {
-        (tile.loc.x - PEEK_GAP - tile.size.w, tile.loc.y).into()
-    };
-    let after: Point<i32, Logical> = if vertical {
-        (tile.loc.x, tile.loc.y + tile.size.h + PEEK_GAP).into()
-    } else {
-        (tile.loc.x + tile.size.w + PEEK_GAP, tile.loc.y).into()
-    };
-    let mut out = Vec::new();
-    // A screen that follows no workspaces has no neighbours to peek at. Without this
-    // the LEFT peek still appeared for any active > 0 (only the right one is bounded by
-    // `count`), giving a strip-less screen an invisible click target that switched the
-    // primary's workspace. Guarded here because render and hit-testing share it.
-    if count == 0 {
-        return out;
-    }
-    if active > 0 {
-        out.push((active - 1, Rectangle::new(before, tile.size)));
-    }
-    if active + 1 < count {
-        out.push((active + 1, Rectangle::new(after, tile.size)));
-    }
-    out
-}
-
+/// `include_peeks`: the neighbour cards beside the current one count as targets
+/// (they switch to their workspace, and take dropped windows). Only while the
+/// picker is the stage on this screen, or a hit maps to a card not drawn there.
 pub fn hit(
     full: Size<i32, Logical>,
     pos: Point<f64, Logical>,
@@ -1454,27 +1843,47 @@ pub fn hit(
     chrome: Chrome,
     include_peeks: bool,
 ) -> OverviewHit {
-    let lay = layout(full, 1.0, workspaces, chrome);
+    let lay = layout(full, chrome, workspaces, active, settled(WINDOW_PICKER));
     let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
     for (i, r) in lay.thumbs.iter().enumerate() {
         if r.contains(p) {
             return OverviewHit::Thumb(i);
         }
     }
-    // Side peeks are click/drop targets ONLY while they are actually rendered
-    // (settled picker stage); otherwise a hit maps to an invisible workspace.
-    if include_peeks {
-        for (i, r) in peek_rects(lay.tile, active, workspaces, chrome.strip.vertical()) {
-            if r.contains(p) {
+    let screen = Rectangle::<i32, Logical>::from_size(full);
+    if include_peeks && workspaces > 0 {
+        for (i, r) in lay.cards.iter().enumerate() {
+            // A neighbour counts only where it is on screen.
+            if i != lay.active && r.contains(p) && screen.contains(p) {
                 return OverviewHit::Thumb(i);
             }
         }
     }
-    if lay.tile.contains(p) {
+    if lay.tile().contains(p) {
         OverviewHit::Tile
     } else {
         OverviewHit::Backdrop
     }
+}
+
+/// The workspace whose card in the SETTLED app grid row sits under `pos`, if
+/// any: where a click on the row switches to and where a dropped app launches.
+pub fn grid_card_at(
+    full: Size<i32, Logical>,
+    pos: Point<i32, Logical>,
+    workspaces: usize,
+    active: usize,
+    chrome: Chrome,
+) -> Option<usize> {
+    if workspaces == 0 || full.w <= 0 || full.h <= 0 {
+        return None;
+    }
+    let screen = Rectangle::<i32, Logical>::from_size(full);
+    if !screen.contains(pos) {
+        return None;
+    }
+    let lay = layout(full, chrome, workspaces, active, settled(APP_GRID));
+    lay.cards.iter().position(|r| r.contains(pos))
 }
 
 /// Inverse of the tile/thumbnail mapping: a screen point inside `dest` (a miniature
@@ -1521,7 +1930,7 @@ pub fn window_at(
     let ws_count = output
         .map(|o| state.workspaces_for_output(o))
         .unwrap_or_else(|| state.workspaces.len());
-    let lay = layout(full, 1.0, ws_count, state.overview_chrome());
+    let lay = layout(full, state.overview_chrome(), ws_count, state.active_workspace, settled(WINDOW_PICKER));
 
     // Thumbnails first (they sit above the spread in z, though they never overlap).
     for (i, th) in lay.thumbs.iter().enumerate() {
@@ -1556,7 +1965,7 @@ pub fn window_at(
 
     // Spread cells never overlap; scan front-to-back anyway for determinism.
     let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
-    spread_windows(state, full, origin, 1.0, output)
+    spread_windows(state, full, origin, settled(WINDOW_PICKER), output)
         .into_iter()
         .rev()
         .find(|(_, r)| r.contains(p))
@@ -1569,6 +1978,13 @@ pub fn window_at(
 /// their own layer passes because [`modal_elements`] draws it on top of everything.
 pub(crate) fn is_live_modal(state: &TheCore, surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface) -> bool {
     state.modal.as_ref().is_some_and(|m| m.alive() && m == surface)
+}
+
+/// Is a layer with `namespace` the app grid client while the overview is not
+/// showing the app grid? It stays mapped for a moment after a hide while the
+/// overview fades it out, and no other scene may draw it then.
+pub(crate) fn grid_put_away(state: &TheCore, namespace: &str) -> bool {
+    namespace == GRID_NAMESPACE && !state.overview.app_grid
 }
 
 /// The live system modal's surface tree and popups, if it is mapped on `output`.
@@ -1691,7 +2107,7 @@ where
 }
 
 /// The wallpaper: this output's Bottom + Background layer surfaces (front-to-back).
-fn wallpaper_elements<R>(
+pub(crate) fn wallpaper_elements<R>(
     renderer: &mut R,
     output: &Output,
     alpha: f32,
@@ -1713,71 +2129,73 @@ fn wallpaper_elements<R>(
 }
 
 /// Wrap a full-output scene into `dest`: uniform-scale about the origin, translate to
-/// the destination, crop to it. The destination keeps the output aspect by
-/// construction ([`layout`]), so x/y scales are equal up to rounding.
-fn wrap_into<R>(
-    elems: Vec<WaylandSurfaceRenderElement<R>>,
+/// the destination, crop to `dest` within `clip`. The destination keeps the output
+/// aspect by construction ([`layout`]), so x/y scales are equal up to rounding.
+fn wrap_into(
+    elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>>,
     full: Size<i32, Logical>,
     dest: Rectangle<i32, Logical>,
+    clip: Option<Rectangle<i32, Logical>>,
     oscale: f64,
-    out: &mut Vec<OverviewElement<R>>,
-) where
-    R: Renderer + ImportAll + ImportMem,
-    R::TextureId: Clone + 'static,
-{
-    if full.w <= 0 || full.h <= 0 {
-        return;
-    }
-    let scale = smithay::utils::Scale {
-        x: dest.size.w as f64 / full.w as f64,
-        y: dest.size.h as f64 / full.h as f64,
-    };
-    let dest_phys = dest.to_physical_precise_round(oscale);
-    for e in elems {
-        let scaled = RescaleRenderElement::from_element(e, (0, 0).into(), scale);
-        let moved = RelocateRenderElement::from_element(scaled, dest_phys.loc, Relocate::Relative);
-        if let Some(cropped) = CropRenderElement::from_element(moved, oscale, dest_phys) {
-            out.push(OverviewElement::Scene(cropped));
-        }
+    out: &mut Vec<OverviewElement>,
+) {
+    for e in wrapped(elems, full, dest, clip, oscale) {
+        out.push(OverviewElement::Scene(e));
     }
 }
 
-/// [`wrap_into`], but the result renders as a re-identified THUMB copy (see
-/// [`ReId`]): the same surface may legally render in the tile / an edge peek and
-/// in its workspace thumbnail within one frame.
-// Eight arguments, and grouping them would only move the same values behind a struct
-// that exists for one call site. The renderer's frame (size, dest, scale) and the
-// re-identification key are genuinely independent inputs.
-#[allow(clippy::too_many_arguments)]
-fn wrap_into_reid<R>(
-    elems: Vec<WaylandSurfaceRenderElement<R>>,
+type Wrapped = CropRenderElement<RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>>;
+
+fn wrapped(
+    elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>>,
     full: Size<i32, Logical>,
     dest: Rectangle<i32, Logical>,
+    clip: Option<Rectangle<i32, Logical>>,
     oscale: f64,
-    ws: usize,
-    ids: &mut ThumbIds,
-    out: &mut Vec<OverviewElement<R>>,
-) where
-    R: Renderer + ImportAll + ImportMem,
-    R::TextureId: Clone + 'static,
-{
-    if full.w <= 0 || full.h <= 0 {
-        return;
-    }
+) -> impl Iterator<Item = Wrapped> {
+    let ok = full.w > 0 && full.h > 0;
     let scale = smithay::utils::Scale {
-        x: dest.size.w as f64 / full.w as f64,
-        y: dest.size.h as f64 / full.h as f64,
+        x: dest.size.w as f64 / full.w.max(1) as f64,
+        y: dest.size.h as f64 / full.h.max(1) as f64,
     };
     let dest_phys = dest.to_physical_precise_round(oscale);
-    for e in elems {
-        let id = ids.id_for(ws, e.id());
+    let crop = match clip {
+        Some(c) => c.to_physical_precise_round(oscale).intersection(dest_phys),
+        None => Some(dest_phys),
+    };
+    elems.into_iter().filter(move |_| ok).filter_map(move |e| {
+        let crop = crop?;
         let scaled = RescaleRenderElement::from_element(e, (0, 0).into(), scale);
         let moved = RelocateRenderElement::from_element(scaled, dest_phys.loc, Relocate::Relative);
-        if let Some(cropped) = CropRenderElement::from_element(moved, oscale, dest_phys) {
-            out.push(OverviewElement::Thumb(ReId::new(id, cropped)));
-        }
+        CropRenderElement::from_element(moved, oscale, crop)
+    })
+}
+
+/// [`wrap_into`], but the result renders as a re-identified COPY (see [`ReId`]):
+/// the same surface may legally render in a card and in a thumbnail within one
+/// frame. `key` picks the copy's identity (a workspace index, with a tag for
+/// cards and the app grid's moving half).
+#[allow(clippy::too_many_arguments)]
+fn wrap_into_reid(
+    elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>>,
+    full: Size<i32, Logical>,
+    dest: Rectangle<i32, Logical>,
+    clip: Option<Rectangle<i32, Logical>>,
+    oscale: f64,
+    key: usize,
+    ids: &mut ThumbIds,
+    out: &mut Vec<OverviewElement>,
+) {
+    for e in wrapped(elems, full, dest, clip, oscale) {
+        let id = ids.id_for(key, e.id());
+        out.push(OverviewElement::Thumb(ReId::new(id, e)));
     }
 }
+
+/// Copy keys for [`ThumbIds`]: a thumbnail uses its workspace index, a card the
+/// index with this bit, the app grid's moving half [`KEY_GRID`].
+const KEY_CARD: usize = 1 << 20;
+const KEY_GRID: usize = 1 << 21;
 
 /// Tile rectangles for the app-results row under the search pill (pure —
 /// shared by the renderer and the click hit-test, so what you see is exactly
@@ -1824,8 +2242,8 @@ impl TheCore {
         let ws_count = output
             .map(|o| self.workspaces_for_output(o))
             .unwrap_or_else(|| self.workspaces.len());
-        let lay = layout(full, 1.0, ws_count, chrome);
-        let rects = app_row_rects(full, lay.tile.loc.y + 12, self.overview.search_apps.len());
+        let lay = layout(full, chrome, ws_count, self.active_workspace, settled(WINDOW_PICKER));
+        let rects = app_row_rects(full, lay.picker_card.loc.y + 12, self.overview.search_apps.len());
         let p: Point<i32, Logical> = (pos.x as i32, pos.y as i32).into();
         rects.iter().position(|r| r.contains(p))
     }
@@ -1929,10 +2347,6 @@ fn inflate(r: Rectangle<i32, Logical>, d: i32) -> Rectangle<i32, Logical> {
     )
 }
 
-/// Build the full overview frame at visual progress `t`, front-to-back:
-/// bar chrome → thumbnails (content, then ring) → the window spread → the fading
-/// 1:1 wallpaper → the backdrop. Handed straight to the damage tracker (bypasses
-/// `space::render_output`, which composites 1:1).
 /// The workspace-switch SLIDE scene: the workspaces on screen glide along the strip
 /// axis over a static wallpaper, under static bars, GNOME's switch feel. Reuses the
 /// overview's composition toolkit (surface trees, stashed scenes, wrap_into's
@@ -1945,15 +2359,11 @@ fn inflate(r: Rectangle<i32, Logical>, d: i32) -> Rectangle<i32, Logical> {
 /// than the one being left and needs no snapshot. A workspace that collapsed during
 /// the slide draws nothing (it was empty). The backends clear the settled slide
 /// ([`TheCore::ws_slide_tick`]) before choosing the scene, so this never has to.
-pub fn slide_elements<R>(
+pub fn slide_elements(
     state: &mut TheCore,
-    renderer: &mut R,
+    renderer: &mut GlesRenderer,
     output: &Output,
-) -> Vec<OverviewElement<R>>
-where
-    R: Renderer + ImportAll + ImportMem,
-    R::TextureId: Clone + Send + 'static,
-{
+) -> Vec<OverviewElement> {
     let Some(out_geo) = state.space.output_geometry(output) else {
         return Vec::new();
     };
@@ -1979,14 +2389,18 @@ where
     let active_id = state.workspaces.get(state.active_workspace).map(|w| w.stable_id);
     let own_name = output.name();
 
-    let mut out: Vec<OverviewElement<R>> = Vec::new();
+    let mut out: Vec<OverviewElement> = Vec::new();
 
     // 1. Bars/notifications (Top + Overlay layers) — static, above the glide.
     {
         let map = layer_map_for_output(output);
         for kind in [WlrLayer::Overlay, WlrLayer::Top] {
             // The modal is drawn on top by the frame builder (`modal_elements`).
-            for l in map.layers().rev().filter(|l| l.layer() == kind && !is_live_modal(state, l.wl_surface())) {
+            for l in map
+                .layers()
+                .rev()
+                .filter(|l| l.layer() == kind && !is_live_modal(state, l.wl_surface()) && !grid_put_away(state, l.namespace()))
+            {
                 let Some(g) = map.layer_geometry(l) else {
                     continue;
                 };
@@ -2034,7 +2448,7 @@ where
         } else {
             continue;
         };
-        wrap_into(elems, full, dest, oscale, &mut out);
+        wrap_into(elems, full, dest, None, oscale, &mut out);
     }
 
     // 3. The wallpaper (Bottom + Background layers), static under everything.
@@ -2047,40 +2461,49 @@ where
     out
 }
 
+/// Build one output's overview frame, front-to-back: the bars and the app grid
+/// client, the search field, the thumbnail strip, the workspace cards (shadow,
+/// corner patches, windows, wallpaper, base fill), and the backdrop. Handed straight
+/// to the damage tracker (bypasses `space::render_output`, which composites 1:1).
+///
 /// `for_capture` excludes the screenshot tool's own layer surface. It is a PARAMETER
 /// rather than a blanket filter because this same function renders the LIVE screen: a
 /// filter applied unconditionally would make the screenshot tool invisible to the user
 /// while the overview is up.
-pub fn overview_elements<R>(
+pub fn overview_elements(
     state: &mut TheCore,
-    renderer: &mut R,
+    renderer: &mut GlesRenderer,
     output: &Output,
-    t: f32,
     for_capture: bool,
-) -> Vec<OverviewElement<R>>
-where
-    R: Renderer + ImportAll + ImportMem,
-    R::TextureId: Clone + Send + 'static,
-{
+) -> Vec<OverviewElement> {
     let Some(out_geo) = state.space.output_geometry(output) else {
         return Vec::new();
     };
     let oscale = output.current_scale().fractional_scale();
     let own_name = output.name();
     let full = out_geo.size;
+    let screen = Rectangle::<i32, Logical>::from_size(full);
     // How many workspaces THIS screen follows. Bound once so every consumer below
-    // (strip, peeks, drop hit-test) agrees; a strip drawn from one number and
+    // (strip, cards, drop hit-test) agrees; a strip drawn from one number and
     // hit-tested with another leaves invisible click targets behind.
     let ws_count = state.workspaces_for_output(output);
     let chrome = state.overview_chrome();
-    let lay = layout(full, t, ws_count, chrome);
-    let alpha = t; // overview chrome fades in with the zoom
+    // Resolved before any layer map is locked below (grid_output takes them).
+    let weights = state.overview_weights_for(output);
+    let lay = layout(full, chrome, ws_count, state.active_workspace, weights);
+    let picker_here = state.picker_target_on(Some(output));
+    let pill_alpha = lay.pill_alpha;
     let dark = state.overview.dark;
     let bg = if dark { BACKDROP_DARK } else { BACKDROP_LIGHT };
     let ring_idle = if dark { RING_IDLE_DARK } else { RING_IDLE_LIGHT };
     let fill = if dark { FILL_DARK } else { FILL_LIGHT };
+    // The blurred backdrop, blurred again only when the wallpaper, the mode or the
+    // strength changed; `None` draws the flat one.
+    let backdrop = crate::backdrop::prepare(state, renderer, output);
+    let target_dim = if dark { BACKDROP_DIM_DARK } else { BACKDROP_DIM_LIGHT };
+    let dim = 1.0 + (target_dim - 1.0) * lay.visible;
 
-    let mut out: Vec<OverviewElement<R>> = Vec::new();
+    let mut out: Vec<OverviewElement> = Vec::new();
 
     // 0. The drag ghost, above everything: the dragged window's miniature following
     //    the cursor at thumbnail scale (translucent — it's a proposal, not a window).
@@ -2110,7 +2533,7 @@ where
             window_elements(renderer, &drag.window, (0, 0).into(), 0.85, oscale, &mut elems);
             // The window tree renders at its own origin; wrap_into maps a FULL-scene
             // rect, so hand it a pseudo-full of the window's size.
-            wrap_into(elems, gsize, dest, oscale, &mut out);
+            wrap_into(elems, gsize, dest, None, oscale, &mut out);
         }
     }
     // The workspace a started drag currently hovers (its ring lights up as the drop target).
@@ -2119,14 +2542,28 @@ where
         .drag
         .as_ref()
         .filter(|d| d.started && d.output == own_name)
-        .and_then(|d| match hit(full, d.pos, ws_count, state.active_workspace, chrome, !state.overview.app_grid && !state.overview.exit_from_grid) {
+        .and_then(|d| match hit(full, d.pos, ws_count, state.active_workspace, chrome, picker_here) {
             OverviewHit::Thumb(i) => Some(i),
             _ => None,
         });
 
+    // This output's copy ids, out of the state for the frame and back in after it.
+    // Tables of screens that are gone are dropped here as well.
+    {
+        let space = &state.space;
+        state
+            .overview
+            .thumb_ids
+            .retain(|name, _| space.outputs().any(|o| o.name() == *name));
+    }
+    let mut ids = state.overview.thumb_ids.remove(&own_name).unwrap_or_default();
+
     // 1. The bar (Top/Overlay layer chrome), unscaled above everything — INCLUDING
     //    its open popovers, which stay hit-testable in the overview and so must stay
-    //    visible too.
+    //    visible too. The app grid client fades in and its body slides up from the
+    //    bottom of the screen with the stage motion (GNOME moves the app display
+    //    from below with its opacity); its top part, with the search field over
+    //    the compositor's, only fades.
     {
         let map = layer_map_for_output(output);
         for kind in [WlrLayer::Overlay, WlrLayer::Top] {
@@ -2143,9 +2580,29 @@ where
                 let Some(g) = map.layer_geometry(l) else {
                     continue;
                 };
+                let is_grid = l.namespace() == GRID_NAMESPACE;
+                if is_grid && lay.grid_alpha <= 0.002 {
+                    // Fading out after a hide, or not in this stage at all.
+                    continue;
+                }
+                let moving = is_grid && (lay.grid_alpha < 0.998 || lay.grid_shift != 0);
+                let alpha = if is_grid { lay.grid_alpha } else { 1.0 };
                 let mut elems = Vec::new();
-                surface_tree_with_popups(renderer, l.wl_surface(), g.loc, 1.0, oscale, &mut elems);
-                out.extend(elems.into_iter().map(OverviewElement::Layer));
+                surface_tree_with_popups(renderer, l.wl_surface(), g.loc, alpha, oscale, &mut elems);
+                if !moving {
+                    out.extend(elems.into_iter().map(OverviewElement::Layer));
+                    continue;
+                }
+                // Mid-motion: the part above the body stays put, the body moves.
+                let split = lay.body_top.clamp(0, full.h);
+                let top_part = Rectangle::<i32, Logical>::new((0, 0).into(), (full.w, split).into());
+                wrap_into(elems, full, screen, Some(top_part), oscale, &mut out);
+                let mut body = Vec::new();
+                surface_tree_with_popups(renderer, l.wl_surface(), g.loc, alpha, oscale, &mut body);
+                let shifted = Rectangle::<i32, Logical>::new((0, lay.grid_shift).into(), full);
+                let body_part =
+                    Rectangle::<i32, Logical>::new((0, split + lay.grid_shift).into(), (full.w, full.h - split).into());
+                wrap_into_reid(body, full, shifted, Some(body_part), oscale, KEY_GRID, &mut ids, &mut out);
             }
         }
     }
@@ -2156,12 +2613,12 @@ where
     //     placeholder when empty. Fades with the overview so it never lingers
     //     through the exit zoom.
     // In the APP_GRID stage the grid CLIENT owns a REAL search field in the
-    // same spot — the Core's pill would be a non-functional double under it.
-    if t > 0.35 && !state.overview.app_grid && !state.overview.exit_from_grid {
-        let pill_w = SEARCH_PILL_W.min((full.w - 2 * MARGIN).max(1));
-        let px = (full.w - pill_w) / 2;
+    // same spot, so this one fades out as the grid's fades in.
+    if pill_alpha > 0.01 {
+        let pill_w = lay.search.size.w;
+        let px = lay.search.loc.x;
         // The field owns the TOP band (GNOME order): above the workspace strip.
-        let py = chrome.top + MARGIN;
+        let py = lay.search.loc.y;
         let text_w = (pill_w - 2 * SEARCH_PILL_PAD).max(1);
         // (Re)rasterize the query only when it (or the pill width) actually changed.
         let placeholder = state.overview.search.is_empty();
@@ -2203,7 +2660,7 @@ where
                 Point::<i32, Logical>::from((px + SEARCH_PILL_PAD, py))
                     .to_physical_precise_round(oscale),
                 buf,
-                Some(alpha),
+                Some(pill_alpha),
                 None,
                 None,
                 Kind::Unspecified,
@@ -2233,7 +2690,7 @@ where
                 renderer,
                 Point::<i32, Logical>::from((px, py)).to_physical_precise_round(oscale),
                 buf,
-                Some(alpha),
+                Some(pill_alpha),
                 None,
                 None,
                 Kind::Unspecified,
@@ -2247,7 +2704,7 @@ where
         //     owns Enter (i.e. no open window matched the query).
         let apps: Vec<crate::appsearch::AppEntry> = state.overview.search_apps.clone();
         if !apps.is_empty() {
-            let rects = app_row_rects(full, lay.tile.loc.y + 12, apps.len());
+            let rects = app_row_rects(full, lay.picker_card.loc.y + 12, apps.len());
             let apps_own_sel = state.overview_match_windows().is_empty();
             let sel = state.overview.search_sel.min(apps.len() - 1);
             let text_rgb = if dark { SEARCH_TEXT_DARK } else { SEARCH_TEXT_LIGHT };
@@ -2273,7 +2730,7 @@ where
                             renderer,
                             icon_loc,
                             buf,
-                            Some(alpha),
+                            Some(pill_alpha),
                             None,
                             None,
                             Kind::Unspecified,
@@ -2322,7 +2779,7 @@ where
                             renderer,
                             icon_loc,
                             buf,
-                            Some(alpha),
+                            Some(pill_alpha),
                             None,
                             None,
                             Kind::Unspecified,
@@ -2363,7 +2820,7 @@ where
                     ))
                     .to_physical_precise_round(oscale),
                     &label,
-                    Some(alpha),
+                    Some(pill_alpha),
                     None,
                     None,
                     Kind::Unspecified,
@@ -2399,7 +2856,7 @@ where
                             renderer,
                             rect.loc.to_physical_precise_round(oscale),
                             buf,
-                            Some(alpha),
+                            Some(pill_alpha),
                             None,
                             None,
                             Kind::Unspecified,
@@ -2413,22 +2870,21 @@ where
         // GNOME darkens the shell behind live search results. Pushed LAST in
         // this block: the pill and result tiles (pushed above) stay in front,
         // the strip/tile/windows (pushed below) fall behind the dim.
-        if !placeholder && !state.overview.app_grid && !state.overview.exit_from_grid {
+        if !placeholder {
             let dim = &mut state.overview.chrome.search_dim;
             dim.update((full.w, full.h), [0.0, 0.0, 0.0, 0.35]);
             out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
                 dim,
                 Point::<i32, Logical>::from((0, 0)).to_physical_precise_round(oscale),
                 oscale,
-                alpha,
+                pill_alpha,
                 Kind::Unspecified,
             )));
         }
     }
 
     // 2. Workspace thumbnails: live content, ringed (ring sits BEHIND the content).
-    //    In the APP_GRID stage the grid CLIENT draws the workspace strip (as drop
-    //    targets it owns), so the Core cedes it entirely.
+    //    They fade out, shrink and move up into the app grid.
     // Grow the per-workspace chrome buffer pools to the LIVE count (dynamic
     // workspaces append; stale extras are harmless — ids stay stable).
     {
@@ -2441,65 +2897,50 @@ where
             chrome.fills.push(SolidColorBuffer::new((0, 0), [0.0; 4]));
         }
     }
-    // This output's thumb ids, out of the state for the loop (it borrows the
-    // state immutably) and back in after it. Tables of screens that are gone
-    // are dropped here as well.
-    {
-        let space = &state.space;
-        state
-            .overview
-            .thumb_ids
-            .retain(|name, _| space.outputs().any(|o| o.name() == *name));
-    }
-    let mut ids = state.overview.thumb_ids.remove(&own_name).unwrap_or_default();
-    for i in 0..ws_count {
-        if state.overview.app_grid || state.overview.exit_from_grid {
+    let strip_alpha = lay.strip_alpha;
+    for i in 0..lay.thumbs.len() {
+        if strip_alpha <= 0.01 {
             break;
         }
         let dest = lay.thumbs[i];
         if dest.size.w <= 1 || dest.size.h <= 1 {
             continue;
         }
-        // EVERY workspace thumb shows its content — including the active one and
-        // the neighbor peeks. Their surfaces also render in the tile / at the
-        // screen edges this frame, so the thumb copies go through wrap_into_reid:
-        // re-identified elements keep the damage tracker unambiguous (the old
-        // skip-the-duplicates rule left neighbor thumbs as EMPTY panels — user
-        // report: "should always render a preview").
-        {
-            if i == state.active_workspace {
-                // This output's windows only — see spread_windows for why this is
-                // ownership by centre rather than `elements_for_output`'s overlap.
-                let owned: Vec<&Window> = state
-                    .space
-                    .elements()
-                    .filter(|w| state.output_name_for_window(w) == output.name())
-                    .collect();
-                let windows: Vec<(Window, Point<i32, Logical>)> = owned
-                    .into_iter()
-                    .rev()
-                    .map(|w| {
-                        let loc =
-                            state.space.element_location(w).unwrap_or_default() - out_geo.loc;
-                        (w.clone(), loc)
-                    })
-                    .collect();
-                let mut elems = Vec::new();
-                for (w, loc) in windows {
-                    window_elements(renderer, &w, loc, alpha, oscale, &mut elems);
-                }
-                wrap_into_reid(elems, full, dest, oscale, i, &mut ids, &mut out);
-            } else {
-                let scene = stashed_scene(
-                    renderer,
-                    &state.workspaces[i].stashed,
-                    out_geo.loc,
-                    alpha,
-                    oscale,
-                    &|w, loc| state.stash_belongs_to(w, loc, &own_name),
-                );
-                wrap_into_reid(scene, full, dest, oscale, i, &mut ids, &mut out);
+        // EVERY workspace thumb shows its content, including the current one and
+        // the neighbours. Their surfaces also render in the cards this frame, so the
+        // thumb copies are re-identified (wrap_into_reid): the damage tracker stays
+        // unambiguous, and no thumb is left an empty panel.
+        if i == state.active_workspace {
+            // This output's windows only. See spread_windows for why this is
+            // ownership by centre rather than `elements_for_output`'s overlap.
+            let owned: Vec<&Window> = state
+                .space
+                .elements()
+                .filter(|w| state.output_name_for_window(w) == output.name())
+                .collect();
+            let windows: Vec<(Window, Point<i32, Logical>)> = owned
+                .into_iter()
+                .rev()
+                .map(|w| {
+                    let loc = state.space.element_location(w).unwrap_or_default() - out_geo.loc;
+                    (w.clone(), loc)
+                })
+                .collect();
+            let mut elems = Vec::new();
+            for (w, loc) in windows {
+                window_elements(renderer, &w, loc, strip_alpha, oscale, &mut elems);
             }
+            wrap_into_reid(elems, full, dest, None, oscale, i, &mut ids, &mut out);
+        } else {
+            let scene = stashed_scene(
+                renderer,
+                &state.workspaces[i].stashed,
+                out_geo.loc,
+                strip_alpha,
+                oscale,
+                &|w, loc| state.stash_belongs_to(w, loc, &own_name),
+            );
+            wrap_into_reid(scene, full, dest, None, oscale, i, &mut ids, &mut out);
         }
 
         // Base fill between the content and the ring: an empty workspace reads as a
@@ -2510,7 +2951,7 @@ where
             fbuf,
             dest.loc.to_physical_precise_round(oscale),
             oscale,
-            alpha,
+            strip_alpha,
             Kind::Unspecified,
         )));
 
@@ -2528,86 +2969,178 @@ where
             buf,
             ring_rect.loc.to_physical_precise_round(oscale),
             oscale,
-            alpha,
+            strip_alpha,
             Kind::Unspecified,
         )));
     }
-    // Prune only after a pass that drew the strip: while the app grid owns it
-    // the loop draws nothing, and pruning then would re-id every thumb (one
-    // full-strip damage frame) when the strip comes back.
-    if !state.overview.app_grid && !state.overview.exit_from_grid {
-        ids.end_frame();
-    }
-    state.overview.thumb_ids.insert(own_name.clone(), ids);
 
-    // 2b. NEIGHBOR PEEKS (GNOME's carousel edges): the previous/next workspace
-    //     as full-size scenes hanging mostly off-screen beside the tile — only
-    //     a sliver shows, enough to say "there's more over here". Clickable
-    //     (hit() maps them to Thumb) and valid drop targets. Slightly dimmed so
-    //     the active tile stays the protagonist; skipped while the app grid
-    //     owns the scene and until the zoom has mostly settled.
-    if !state.overview.app_grid && !state.overview.exit_from_grid && t > 0.6 {
-        let peeks = peek_rects(lay.tile, state.active_workspace, ws_count, chrome.strip.vertical());
-        for (idx, (i, dest)) in peeks.iter().enumerate() {
+    // 3. The workspace cards. Each one, front to back: its shadow, its corner
+    //    patches (in front of whatever reaches the corner, a maximized window
+    //    included), its windows, its wallpaper, a base fill for a screen without
+    //    a wallpaper client. Cards off the screen cost nothing.
+    let query = state.overview.search.to_lowercase();
+    let searching = !query.is_empty();
+    let mut shadows = Vec::new();
+    let mut patches = Vec::new();
+    for ci in 0..lay.cards.len() {
+        let card = lay.cards[ci];
+        if card.intersection(screen).is_none() {
+            continue;
+        }
+        let ws = if ws_count == 0 { state.active_workspace } else { ci };
+        let is_active = ci == lay.active;
+        let radius = lay.radius(card, full);
+
+        // Shadow and corner patches. With the blurred backdrop both come from its
+        // texture and shader; the flat backdrop gets flat patches and no shadow.
+        if let Some(bd) = backdrop.as_ref() {
+            shadows.clear();
+            bd.shadow(&mut state.backdrop, ci, card, radius, oscale, lay.rounding, &mut shadows);
+            out.extend(shadows.drain(..).map(OverviewElement::Shadow));
+            patches.clear();
+            bd.corners(&mut state.backdrop, ci, card, radius, oscale, dim, &mut patches);
+            out.extend(patches.drain(..).map(OverviewElement::Backdrop));
+        } else if radius > 0 {
+            flat_corners(state, renderer, ci, card, radius, bg, lay.visible, oscale, &mut out);
+        }
+
+        if is_active {
+            card_windows(state, renderer, output, &lay, weights, card, searching, &query, dark, oscale, &mut out);
+        } else if let Some(stash) = state.workspaces.get(ws).map(|w| &w.stashed) {
             let scene = stashed_scene(
                 renderer,
-                &state.workspaces[*i].stashed,
+                stash,
                 out_geo.loc,
-                alpha * 0.75,
+                1.0,
                 oscale,
                 &|w, loc| state.stash_belongs_to(w, loc, &own_name),
             );
-            wrap_into(scene, full, *dest, oscale, &mut out);
-            let fbuf = ensure_scrim(&mut state.overview.chrome.peek_fills, idx);
-            fbuf.update(dest.size, if dark { FILL_DARK } else { FILL_LIGHT });
-            out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
-                fbuf,
-                dest.loc.to_physical_precise_round(oscale),
-                oscale,
-                alpha * 0.75,
-                Kind::Unspecified,
-            )));
+            wrap_into_reid(scene, full, card, Some(card), oscale, KEY_CARD | ws, &mut ids, &mut out);
         }
+
+        // The sharp wallpaper, scaled with the card. The current card uses the
+        // wallpaper's own element ids; every other card a re-identified copy.
+        let mut wp = Vec::new();
+        wallpaper_elements(renderer, output, 1.0, oscale, &mut wp);
+        if is_active {
+            wrap_into(wp, full, card, Some(card), oscale, &mut out);
+        } else {
+            wrap_into_reid(wp, full, card, Some(card), oscale, KEY_CARD | ws, &mut ids, &mut out);
+        }
+
+        let fills = &mut state.overview.chrome.card_fills;
+        let fbuf = ensure_scrim(fills, ci);
+        fbuf.update(card.size, fill);
+        out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
+            fbuf,
+            card.loc.to_physical_precise_round(oscale),
+            oscale,
+            1.0,
+            Kind::Unspecified,
+        )));
+    }
+    ids.end_frame();
+    state.overview.thumb_ids.insert(own_name.clone(), ids);
+
+    // 4. The backdrop, bottom-most: the blurred wallpaper dimmed by theme, or the
+    //    flat grey fading in with the overview.
+    let blurred = backdrop
+        .as_ref()
+        .and_then(|bd| bd.full(&mut state.backdrop, full, oscale, dim, 1.0));
+    if let Some(e) = blurred {
+        out.push(OverviewElement::Backdrop(e));
+    } else {
+        let bd = &mut state.overview.chrome.backdrop;
+        bd.update(full, [bg[0], bg[1], bg[2], 1.0]);
+        out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
+            bd,
+            Point::<i32, Logical>::from((0, 0)).to_physical_precise_round(oscale),
+            oscale,
+            lay.visible,
+            Kind::Unspecified,
+        )));
     }
 
-    // 2b. The tile's rounded-corner masks, pushed BEFORE the spread windows and
-    //     wallpaper so they render IN FRONT of both (front-to-back order): a
-    //     maximized miniature reaching the tile edge gets rounded like the
-    //     wallpaper does. Backdrop-colored inverse corners on a solid backdrop.
-    if !state.overview.app_grid && t > 0.05 {
-        let key = (bg[0].to_bits(), bg[1].to_bits(), bg[2].to_bits());
-        let stale =
-            !matches!(&state.overview.chrome.tile_corners, Some((k, _)) if *k == key);
-        if stale {
-            let col = [bg[0], bg[1], bg[2]];
-            let mk = |fx: bool, fy: bool| {
-                MemoryRenderBuffer::from_slice(
-                    &corner_patch_rgba(TILE_RADIUS, col, fx, fy),
-                    Fourcc::Abgr8888,
-                    (TILE_RADIUS, TILE_RADIUS),
-                    1,
-                    Transform::Normal,
-                    None,
-                )
-            };
-            state.overview.chrome.tile_corners =
-                Some((key, [mk(false, false), mk(true, false), mk(false, true), mk(true, true)]));
+    // The perf HUD stays visible through the overview (that's when you're
+    // usually measuring), front-most, same builder as the chrome path.
+    if let Some(e) = crate::overlay::hud_render_element(state, renderer, oscale) {
+        out.insert(0, OverviewElement::Text(e));
+    }
+    out
+}
+
+/// The current workspace's windows in its card, front to back: the exposé when
+/// the picker shows (with close buttons, and the search scrims and ring while a
+/// query is live), the desktop arrangement scaled into the card otherwise.
+#[allow(clippy::too_many_arguments)]
+fn card_windows(
+    state: &mut TheCore,
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    lay: &OverviewLayout,
+    weights: Weights,
+    card: Rectangle<i32, Logical>,
+    searching: bool,
+    query: &str,
+    dark: bool,
+    oscale: f64,
+    out: &mut Vec<OverviewElement>,
+) {
+    let Some(out_geo) = state.space.output_geometry(output) else {
+        return;
+    };
+    let spread = spread_windows(state, out_geo.size, out_geo.loc, weights, Some(output));
+    // Matches in reading order (spread == row-major window order). The selected
+    // one is ringed in accent; the rest are dimmed by a scrim.
+    let matches: Vec<usize> = spread
+        .iter()
+        .enumerate()
+        .filter(|(_, (w, _))| window_matches(w, query))
+        .map(|(i, _)| i)
+        .collect();
+    let sel_spread = searching
+        .then(|| matches.get(state.overview.search_sel.min(matches.len().saturating_sub(1))))
+        .flatten()
+        .copied();
+    let scrim = if dark { SEARCH_SCRIM_DARK } else { SEARCH_SCRIM_LIGHT };
+    let buttons = lay.pill_alpha;
+    let mut scrim_slot = 0usize;
+    // While the windows are not spread out they sit where they are on the
+    // desktop, and a window hanging off the screen must not hang off the card.
+    let clip = (lay.spread < 0.999).then_some(card);
+    // Front-to-back element order, so iterate the back-to-front spread reversed.
+    for (i, (w, dest)) in spread.iter().enumerate().rev() {
+        // A non-matching window is dimmed by a scrim drawn IN FRONT of it (pushed
+        // before its surface elements, which are further back).
+        if searching && matches.binary_search(&i).is_err() {
+            let buf = ensure_scrim(&mut state.overview.chrome.search_scrims, scrim_slot);
+            buf.update(dest.size, scrim);
+            out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
+                buf,
+                dest.loc.to_physical_precise_round(oscale),
+                oscale,
+                lay.pill_alpha,
+                Kind::Unspecified,
+            )));
+            scrim_slot += 1;
         }
-        if let Some((_, bufs)) = &state.overview.chrome.tile_corners {
-            let tl = lay.tile.loc;
-            let (tw, th) = (lay.tile.size.w, lay.tile.size.h);
-            let spots = [
-                (tl.x, tl.y),
-                (tl.x + tw - TILE_RADIUS, tl.y),
-                (tl.x, tl.y + th - TILE_RADIUS),
-                (tl.x + tw - TILE_RADIUS, tl.y + th - TILE_RADIUS),
-            ];
-            for (buf, (x, y)) in bufs.iter().zip(spots) {
+        // Close button, IN FRONT of the miniature (pushed first): one per
+        // window, hanging on its top-right corner (user request). Only while
+        // the picker is most of the picture, as close_button_at tests.
+        if !searching && weights[WINDOW_PICKER] >= 0.5 {
+            if let Some(btn) = close_button_rect(*dest) {
+                let btns = &mut state.overview.chrome.close_btns;
+                while btns.len() <= i {
+                    btns.push((dark, close_button_buffer(dark)));
+                }
+                if btns[i].0 != dark {
+                    btns[i] = (dark, close_button_buffer(dark));
+                }
                 if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
-                    Point::<i32, Logical>::from((x, y)).to_physical_precise_round(oscale),
-                    buf,
-                    Some(alpha),
+                    btn.loc.to_physical_precise_round(oscale),
+                    &btns[i].1,
+                    Some(buttons),
                     None,
                     None,
                     Kind::Unspecified,
@@ -2616,147 +3149,96 @@ where
                 }
             }
         }
-    }
-
-    // 3. The exposé: each active-workspace window morphing from its real scene rect
-    //    into its spread cell (full opacity — they are the interface). Front-to-back
-    //    element order, so iterate the back-to-front spread reversed. In APP_GRID the
-    //    grid client owns the whole scene; the Core keeps just the backdrop.
-    if !state.overview.app_grid {
-        let query = state.overview.search.to_lowercase();
-        let searching = !query.is_empty();
-        let spread = spread_windows(state, full, out_geo.loc, t, Some(output));
-        // Matches in reading order (spread == row-major window order). The selected
-        // one is ringed in accent; the rest are dimmed by a scrim.
-        let matches: Vec<usize> = spread
-            .iter()
-            .enumerate()
-            .filter(|(_, (w, _))| window_matches(w, &query))
-            .map(|(i, _)| i)
-            .collect();
-        let sel_spread = searching
-            .then(|| matches.get(state.overview.search_sel.min(matches.len().saturating_sub(1))))
-            .flatten()
-            .copied();
-        let scrim = if dark { SEARCH_SCRIM_DARK } else { SEARCH_SCRIM_LIGHT };
-        let mut scrim_slot = 0usize;
-        // Front-to-back element order, so iterate the back-to-front spread reversed.
-        for (i, (w, dest)) in spread.iter().enumerate().rev() {
-            // A non-matching window is dimmed by a scrim drawn IN FRONT of it (pushed
-            // before its surface elements, which are further back).
-            if searching && matches.binary_search(&i).is_err() {
-                let buf = ensure_scrim(&mut state.overview.chrome.search_scrims, scrim_slot);
-                buf.update(dest.size, scrim);
-                out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
-                    buf,
-                    dest.loc.to_physical_precise_round(oscale),
-                    oscale,
-                    alpha,
-                    Kind::Unspecified,
-                )));
-                scrim_slot += 1;
-            }
-            // Close button, IN FRONT of the miniature (pushed first): one per
-            // window, hanging on its top-right corner (user request).
-            if !searching {
-                if let Some(btn) = close_button_rect(*dest) {
-                    while state.overview.chrome.close_btns.len() <= i {
-                        let idx = state.overview.chrome.close_btns.len();
-                        let _ = idx;
-                        let rgba = close_button_rgba(CLOSE_BTN, dark);
-                        state.overview.chrome.close_btns.push((
-                            dark,
-                            MemoryRenderBuffer::from_slice(
-                                &rgba,
-                                Fourcc::Abgr8888,
-                                (CLOSE_BTN, CLOSE_BTN),
-                                1,
-                                Transform::Normal,
-                                None,
-                            ),
-                        ));
-                    }
-                    if state.overview.chrome.close_btns[i].0 != dark {
-                        let rgba = close_button_rgba(CLOSE_BTN, dark);
-                        state.overview.chrome.close_btns[i] = (
-                            dark,
-                            MemoryRenderBuffer::from_slice(
-                                &rgba,
-                                Fourcc::Abgr8888,
-                                (CLOSE_BTN, CLOSE_BTN),
-                                1,
-                                Transform::Normal,
-                                None,
-                            ),
-                        );
-                    }
-                    if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
-                        renderer,
-                        btn.loc.to_physical_precise_round(oscale),
-                        &state.overview.chrome.close_btns[i].1,
-                        Some(alpha),
-                        None,
-                        None,
-                        Kind::Unspecified,
-                    ) {
-                        out.push(OverviewElement::Text(e));
-                    }
-                }
-            }
-            let mut elems = Vec::new();
-            window_elements(renderer, w, (0, 0).into(), 1.0, oscale, &mut elems);
-            // The window tree renders at its own origin; wrap_into maps a FULL-scene
-            // rect, so hand it a pseudo-full of the window's geometry size.
-            wrap_into(elems, w.geometry().size, *dest, oscale, &mut out);
-            // The selected match's accent ring sits BEHIND its surface (pushed after),
-            // so only the inflated border peeks out around the miniature.
-            if Some(i) == sel_spread {
-                let ring = inflate(*dest, SEARCH_RING_W);
-                let buf = &mut state.overview.chrome.search_ring;
-                buf.update(ring.size, RING_ACTIVE);
-                out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
-                    buf,
-                    ring.loc.to_physical_precise_round(oscale),
-                    oscale,
-                    alpha,
-                    Kind::Unspecified,
-                )));
-            }
+        let mut elems = Vec::new();
+        window_elements(renderer, w, (0, 0).into(), 1.0, oscale, &mut elems);
+        // The window tree renders at its own origin; wrap_into maps a FULL-scene
+        // rect, so hand it a pseudo-full of the window's geometry size.
+        wrap_into(elems, w.geometry().size, *dest, clip, oscale, out);
+        // The selected match's accent ring sits BEHIND its surface (pushed after),
+        // so only the inflated border peeks out around the miniature.
+        if Some(i) == sel_spread {
+            let ring = inflate(*dest, SEARCH_RING_W);
+            let buf = &mut state.overview.chrome.search_ring;
+            buf.update(ring.size, RING_ACTIVE);
+            out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
+                buf,
+                ring.loc.to_physical_precise_round(oscale),
+                oscale,
+                lay.pill_alpha,
+                Kind::Unspecified,
+            )));
         }
     }
+}
 
-    // 4. The wallpaper ZOOMS OUT WITH THE SCENE (GNOME): wrapped into the tile
-    //    rect, which is the full output at t = 0 and the miniature when settled —
-    //    the zoom falls out of the shared layout (corners rounded by 2b above).
-    //    The APP_GRID stage cedes the whole scene to the grid client and keeps
-    //    only the backdrop.
-    if !state.overview.app_grid {
-        // Exiting FROM the grid the wallpaper was not on screen at all (the grid
-        // client owned the scene), so it fades in from zero with the exit.
-        let wp_alpha = if state.overview.exit_from_grid { 1.0 - t } else { 1.0 };
-        let mut wp = Vec::new();
-        wallpaper_elements(renderer, output, wp_alpha, oscale, &mut wp);
-        wrap_into(wp, full, lay.tile, oscale, &mut out);
+fn close_button_buffer(dark: bool) -> MemoryRenderBuffer {
+    let rgba = close_button_rgba(CLOSE_BTN, dark);
+    MemoryRenderBuffer::from_slice(&rgba, Fourcc::Abgr8888, (CLOSE_BTN, CLOSE_BTN), 1, Transform::Normal, None)
+}
+
+/// The four flat corner patches of card `index` for the flat backdrop: rasters
+/// in the backdrop colour outside each corner's quarter disc, kept per (radius,
+/// colour, scale) and shared by every card, each drawn copy under its own id.
+#[allow(clippy::too_many_arguments)]
+fn flat_corners(
+    state: &mut TheCore,
+    renderer: &mut GlesRenderer,
+    index: usize,
+    card: Rectangle<i32, Logical>,
+    radius: i32,
+    bg: [f32; 3],
+    alpha: f32,
+    oscale: f64,
+    out: &mut Vec<OverviewElement>,
+) {
+    if card.size.w < 2 * radius || card.size.h < 2 * radius {
+        return;
     }
-
-    // 5. The backdrop, bottom-most.
-    let bd = &mut state.overview.chrome.backdrop;
-    bd.update(full, [bg[0], bg[1], bg[2], 1.0]);
-    out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
-        bd,
-        Point::<i32, Logical>::from((0, 0)).to_physical_precise_round(oscale),
-        oscale,
-        alpha,
-        Kind::Unspecified,
-    )));
-
-
-    // The perf HUD stays visible through the overview (that's when you're
-    // usually measuring) — front-most, same builder as the chrome path.
-    if let Some(e) = crate::overlay::hud_render_element(state, renderer, oscale) {
-        out.insert(0, OverviewElement::Text(e));
+    let bscale = oscale.ceil().clamp(1.0, 4.0) as i32;
+    let key = (radius, bg.map(f32::to_bits), bscale);
+    let chrome = &mut state.overview.chrome;
+    if !chrome.corner_rasters.iter().any(|(k, _)| *k == key) {
+        // A card's radius follows its size, so a stage change passes through a
+        // few; keep a bounded set.
+        if chrome.corner_rasters.len() >= 48 {
+            chrome.corner_rasters.remove(0);
+        }
+        let px = radius * bscale;
+        let mk = |fx: bool, fy: bool| {
+            MemoryRenderBuffer::from_slice(
+                &corner_patch_rgba(px, bg, fx, fy),
+                Fourcc::Abgr8888,
+                (px, px),
+                bscale,
+                Transform::Normal,
+                None,
+            )
+        };
+        chrome
+            .corner_rasters
+            .push((key, [mk(false, false), mk(true, false), mk(false, true), mk(true, true)]));
     }
-    out
+    while chrome.patch_ids.len() < (index + 1) * 4 {
+        chrome.patch_ids.push(Id::new());
+    }
+    let Some((_, bufs)) = chrome.corner_rasters.iter().find(|(k, _)| *k == key) else {
+        return;
+    };
+    let (x0, y0) = (card.loc.x, card.loc.y);
+    let (x1, y1) = (card.loc.x + card.size.w - radius, card.loc.y + card.size.h - radius);
+    for (k, (buf, (x, y))) in bufs.iter().zip([(x0, y0), (x1, y0), (x0, y1), (x1, y1)]).enumerate() {
+        if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            Point::<i32, Logical>::from((x, y)).to_physical_precise_round(oscale),
+            buf,
+            Some(alpha),
+            None,
+            None,
+            Kind::Unspecified,
+        ) {
+            out.push(OverviewElement::Patch(ReId::new(chrome.patch_ids[index * 4 + k].clone(), e)));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2799,31 +3281,40 @@ mod tests {
         assert_ne!(a3[0], a1[0], "a window back in the strip is a new element");
     }
 
-    /// A screen that follows no workspaces gets no strip, and the scene claims the
+    fn picker(full: Size<i32, Logical>, chrome: Chrome, n: usize, active: usize) -> OverviewLayout {
+        layout(full, chrome, n, active, settled(WINDOW_PICKER))
+    }
+
+    fn grid(full: Size<i32, Logical>, chrome: Chrome, n: usize, active: usize) -> OverviewLayout {
+        layout(full, chrome, n, active, settled(APP_GRID))
+    }
+
+    fn inside(r: Rectangle<i32, Logical>, outer: Rectangle<i32, Logical>) -> bool {
+        r.loc.x >= outer.loc.x
+            && r.loc.y >= outer.loc.y
+            && r.loc.x + r.size.w <= outer.loc.x + outer.size.w
+            && r.loc.y + r.size.h <= outer.loc.y + outer.size.h
+    }
+
+    fn aspect(r: Rectangle<i32, Logical>) -> f32 {
+        r.size.w as f32 / r.size.h as f32
+    }
+
+    /// A screen that follows no workspaces gets no strip, and the card claims the
     /// space the strip would have taken. Both halves matter: `workspacesOnlyOnPrimary`
     /// used to draw a switcher on the side monitors that could not switch anything.
     #[test]
     fn a_screen_without_workspaces_has_no_strip() {
-        let full = Size::<i32, Logical>::from((2560, 1440));
-        let with_strip = layout(full, 1.0, WORKSPACE_COUNT, Chrome::default());
-        let none = layout(full, 1.0, 0, Chrome::default());
-
+        let full = size(2560, 1440);
+        let with_strip = picker(full, Chrome::default(), WORKSPACE_COUNT, 0);
+        let none = picker(full, Chrome::default(), 0, 0);
         assert!(!with_strip.thumbs.is_empty(), "control: a normal screen has thumbs");
         assert!(none.thumbs.is_empty(), "no workspaces on this screen means no thumbnails");
-        // The reclaimed band makes the scene tile strictly bigger and higher up.
-        assert!(
-            none.tile.size.h > with_strip.tile.size.h,
-            "the scene should reclaim the strip band: {} vs {}",
-            none.tile.size.h,
-            with_strip.tile.size.h
-        );
-        assert!(none.tile.loc.y < with_strip.tile.loc.y);
-        // Still a true miniature of the screen, and still on-screen.
-        let ar = |r: Rectangle<i32, Logical>| r.size.w as f32 / r.size.h as f32;
-        assert!((ar(none.tile) - (full.w as f32 / full.h as f32)).abs() < 0.01);
-        assert!(none.tile.loc.x >= 0 && none.tile.loc.y >= 0);
-        assert!(none.tile.loc.x + none.tile.size.w <= full.w);
-        assert!(none.tile.loc.y + none.tile.size.h <= full.h);
+        assert_eq!(none.cards.len(), 1, "one card, for the current workspace");
+        assert!(none.tile().size.h > with_strip.tile().size.h, "the card reclaims the strip band");
+        assert!(none.tile().loc.y < with_strip.tile().loc.y);
+        assert!((aspect(none.tile()) - 2560.0 / 1440.0).abs() < 0.01);
+        assert!(inside(none.tile(), Rectangle::from_size(full)));
     }
 
     #[test]
@@ -2891,37 +3382,69 @@ mod tests {
         assert!(close_button_rect(tiny).is_none());
     }
 
+    /// GNOME's window picker: the current workspace is a card under the strip with
+    /// a clear gap, clear of the bottom, keeping the screen's shape, centred, with
+    /// room on both sides for the neighbours to peek in.
     #[test]
-    fn settled_tile_keeps_aspect_and_fits() {
-        for (w, h) in [(1920, 1080), (1072, 800), (2560, 1440), (800, 1280)] {
+    fn the_picker_card_has_gnome_margins() {
+        for (w, h) in [(1920, 1080), (2560, 1440), (1366, 768), (3440, 1440)] {
             let full = size(w, h);
-            let lay = layout(full, 1.0, WORKSPACE_COUNT, Chrome::default());
-            // aspect held (uniform scale, ±1px rounding)
-            let sx = lay.tile.size.w as f64 / w as f64;
-            let sy = lay.tile.size.h as f64 / h as f64;
-            assert!((sx - sy).abs() < 0.01, "{w}x{h}: non-uniform {sx} vs {sy}");
-            // fully on-screen with the margin honored
-            assert!(lay.tile.loc.x >= MARGIN - 1 && lay.tile.loc.y >= MARGIN);
-            assert!(lay.tile.loc.x + lay.tile.size.w <= w - MARGIN + 1);
-            assert!(lay.tile.loc.y + lay.tile.size.h <= h - MARGIN + 1);
-            // horizontally centred
-            let lm = lay.tile.loc.x;
-            let rm = w - (lay.tile.loc.x + lay.tile.size.w);
+            let lay = picker(full, Chrome { top: 32, ..Chrome::default() }, 3, 1);
+            let card = lay.tile();
+            let strip_bottom = lay.thumbs.iter().map(|t| t.loc.y + t.size.h).max().unwrap();
+            let sp = ((h - 32) as f32 * VERTICAL_SPACING_RATIO).round() as i32;
+            assert!(card.loc.y >= strip_bottom + sp - 1, "{w}x{h}: card hugs the strip");
+            assert!(strip_bottom > lay.search.loc.y + lay.search.size.h, "{w}x{h}: strip under the search field");
+            let bottom_gap = h - (card.loc.y + card.size.h);
+            assert!(bottom_gap as f32 >= h as f32 * DASH_STANDIN_RATIO, "{w}x{h}: no room left under the card");
+            assert!((aspect(card) - w as f32 / h as f32).abs() < 0.01, "{w}x{h}: card aspect");
+            let lm = card.loc.x;
+            let rm = w - (card.loc.x + card.size.w);
             assert!((lm - rm).abs() <= 1, "{w}x{h}: off-centre {lm} vs {rm}");
+            assert!(lm as f32 >= WORKSPACE_MIN_SPACING, "{w}x{h}: no room for the peeks");
+            assert!(card.size.w < w * 9 / 10, "{w}x{h}: the card fills the screen");
         }
     }
 
+    /// The neighbours sit beside the current card at GNOME's spacing, at 0.94 of
+    /// its size, partly on screen; workspaces further out are off it.
     #[test]
-    fn thumbs_hold_aspect_fit_and_dont_overlap_tile() {
+    fn neighbours_peek_beside_the_card() {
+        let full = size(2560, 1440);
+        let lay = picker(full, Chrome::default(), 4, 1);
+        let card = lay.tile();
+        let (left, right, far) = (lay.cards[0], lay.cards[2], lay.cards[3]);
+        let ratio = right.size.w as f32 / card.size.w as f32;
+        assert!((ratio - WORKSPACE_INACTIVE_SCALE).abs() < 0.01, "inactive scale {ratio}");
+        assert_eq!(right.loc.y + right.size.h / 2, card.loc.y + card.size.h / 2, "same row");
+        let gap = right.loc.x - (card.loc.x + card.size.w);
+        assert!(gap as f32 >= WORKSPACE_MIN_SPACING, "gap {gap}");
+        assert!(left.loc.x + left.size.w < card.loc.x);
+        assert!(right.loc.x < 2560 && left.loc.x + left.size.w > 0, "both peek in");
+        assert!(far.loc.x >= 2560, "the next one out is off screen");
+    }
+
+    /// A vertical strip: the neighbours hang above and below, along the axis the
+    /// switch slides on.
+    #[test]
+    fn vertical_neighbours_hang_above_and_below() {
         let full = size(1920, 1080);
-        let lay = layout(full, 1.0, WORKSPACE_COUNT, Chrome::default());
+        let lay = picker(full, Chrome::on(StripEdge::Left), 3, 1);
+        let card = lay.tile();
+        assert!(lay.cards[0].loc.y + lay.cards[0].size.h < card.loc.y);
+        assert!(lay.cards[2].loc.y > card.loc.y + card.size.h);
+        assert_eq!(lay.cards[2].loc.x + lay.cards[2].size.w / 2, card.loc.x + card.size.w / 2);
+    }
+
+    #[test]
+    fn thumbs_hold_aspect_fit_and_dont_overlap_the_card() {
+        let full = size(1920, 1080);
+        let lay = picker(full, Chrome::default(), WORKSPACE_COUNT, 0);
         assert_eq!(lay.thumbs.len(), WORKSPACE_COUNT);
         for (i, th) in lay.thumbs.iter().enumerate() {
-            let sx = th.size.w as f64 / 1920.0;
-            let sy = th.size.h as f64 / 1080.0;
-            assert!((sx - sy).abs() < 0.01, "thumb {i} aspect broken");
+            assert!((aspect(*th) - 1920.0 / 1080.0).abs() < 0.03, "thumb {i} aspect broken");
             assert!(th.loc.x >= 0 && th.loc.x + th.size.w <= 1920);
-            assert!(th.loc.y + th.size.h <= lay.tile.loc.y, "thumb {i} overlaps tile");
+            assert!(th.loc.y + th.size.h <= lay.tile().loc.y, "thumb {i} overlaps the card");
             if i > 0 {
                 let prev = lay.thumbs[i - 1];
                 assert!(prev.loc.x + prev.size.w < th.loc.x, "thumbs {i} overlap");
@@ -2929,39 +3452,121 @@ mod tests {
         }
     }
 
+    /// The desktop is the current card at full size, the strip waits off screen,
+    /// and the picker's card shrinks from there.
     #[test]
-    fn zoom_interpolates_from_full_output() {
+    fn the_zoom_starts_from_the_full_screen() {
         let full = size(1920, 1080);
-        let start = layout(full, 0.0, WORKSPACE_COUNT, Chrome::default());
-        assert_eq!(start.tile, Rectangle::new((0, 0).into(), full));
-        // thumbs start fully above the screen edge
+        let start = layout(full, Chrome::default(), WORKSPACE_COUNT, 0, settled(HIDDEN));
+        assert_eq!(start.tile(), Rectangle::from_size(full));
+        assert_eq!(start.visible, 0.0);
         for th in &start.thumbs {
-            assert!(th.loc.y + th.size.h <= 0);
+            assert!(th.loc.y + th.size.h <= 0, "the strip waits above the screen");
         }
-        // monotonic-ish shrink
-        let a = layout(full, 0.5, WORKSPACE_COUNT, Chrome::default()).tile;
-        let b = layout(full, 1.0, WORKSPACE_COUNT, Chrome::default()).tile;
-        assert!(a.size.w > b.size.w && a.size.w < full.w);
+        let half = layout(full, Chrome::default(), WORKSPACE_COUNT, 0, [0.5, 0.5, 0.0]).tile();
+        let end = picker(full, Chrome::default(), WORKSPACE_COUNT, 0).tile();
+        assert!(half.size.w < full.w && half.size.w > end.size.w);
     }
 
-    /// A side-bar layout: the strip becomes a column beside the bar, thumbnails keep
-    /// the screen's aspect, never overlap each other or the scene, and slide in from
-    /// beyond their own edge rather than from above.
+    /// The app grid's row: under the search field, 15% of the work area tall, every
+    /// card in it, none overlapping, the group centred; the grid's icons start
+    /// below it.
     #[test]
-    fn vertical_strip_is_a_column_beside_the_scene() {
+    fn the_app_grid_row_sits_under_the_search() {
+        for (w, h, n) in [(1920, 1080, 2), (2560, 1440, 4), (1366, 768, 9), (3440, 1440, 3)] {
+            let full = size(w, h);
+            let chrome = Chrome { top: 32, left: 64, ..Chrome::default() };
+            let lay = grid(full, chrome, n, 0);
+            assert_eq!(lay.cards.len(), n);
+            let row_h = ((h - 32) as f32 * SMALL_WORKSPACE_RATIO).round() as i32;
+            assert!((lay.row.size.h - row_h).abs() <= 1);
+            assert!(lay.row.loc.y > lay.search.loc.y + lay.search.size.h, "{w}x{h}: row over the search");
+            assert!(lay.body_top > lay.row.loc.y + lay.row.size.h, "{w}x{h}: icons over the row");
+            for (i, c) in lay.cards.iter().enumerate() {
+                assert!(inside(*c, lay.row), "{w}x{h} n={n}: card {i} {c:?} outside the row {:?}", lay.row);
+                assert!(c.loc.x >= 64, "{w}x{h}: card {i} under the side bar");
+                if i > 0 {
+                    assert!(lay.cards[i - 1].loc.x + lay.cards[i - 1].size.w < c.loc.x, "cards {i} overlap");
+                }
+            }
+            let first = lay.cards[0];
+            let last = lay.cards[n - 1];
+            // Centred as a group: the middle between the outer cards' centres is
+            // the row's (the inactive ones shrink about their own centres).
+            let mid = (first.loc.x + first.size.w / 2 + last.loc.x + last.size.w / 2) / 2;
+            let row_mid = lay.row.loc.x + lay.row.size.w / 2;
+            assert!((mid - row_mid).abs() <= 2, "{w}x{h} n={n}: row off-centre {mid} vs {row_mid}");
+            assert_eq!(lay.spread, 0.0, "windows sit where they are in the row");
+            assert_eq!(lay.grid_alpha, 1.0);
+            assert_eq!(lay.grid_shift, 0);
+        }
+    }
+
+    /// GNOME's thumbnails in the app grid: invisible, half size, moved up by half
+    /// the strip's height.
+    #[test]
+    fn the_strip_fades_shrinks_and_rises_into_the_grid() {
+        let full = size(1920, 1080);
+        let p = picker(full, Chrome::default(), 3, 0);
+        let g = grid(full, Chrome::default(), 3, 0);
+        assert_eq!(g.strip_alpha, 0.0);
+        assert_eq!(p.strip_alpha, 1.0);
+        for (a, b) in p.thumbs.iter().zip(&g.thumbs) {
+            assert!((b.size.w * 2 - a.size.w).abs() <= 2, "half width");
+            assert!(b.loc.y + b.size.h / 2 < a.loc.y + a.size.h / 2, "moved up");
+        }
+        // Halfway, the strip is half faded and the grid half in, sliding up.
+        let mid = layout(full, Chrome::default(), 3, 0, [0.0, 0.5, 0.5]);
+        assert!((mid.strip_alpha - 0.5).abs() < 1e-6 && (mid.grid_alpha - 0.5).abs() < 1e-6);
+        assert!(mid.grid_shift > 0 && mid.grid_shift < 1080);
+        let away = picker(full, Chrome::default(), 3, 0);
+        assert_eq!(away.grid_shift, 1080 - away.body_top, "the grid waits below the screen");
+    }
+
+    /// Poses blend linearly: halfway between two stages every card is halfway.
+    #[test]
+    fn the_blend_is_halfway_at_half() {
+        let full = size(2560, 1440);
+        let p = picker(full, Chrome::default(), 3, 1);
+        let g = grid(full, Chrome::default(), 3, 1);
+        let mid = layout(full, Chrome::default(), 3, 1, [0.0, 0.5, 0.5]);
+        for i in 0..3 {
+            let (a, b, m) = (p.cards[i], g.cards[i], mid.cards[i]);
+            assert!(((a.loc.x + b.loc.x) / 2 - m.loc.x).abs() <= 1, "card {i} x");
+            assert!(((a.size.w + b.size.w) / 2 - m.size.w).abs() <= 1, "card {i} w");
+        }
+    }
+
+    /// Side insets (an exclusive left bar) move the cards and the strip over
+    /// instead of letting them sit under the bar, on every strip orientation.
+    #[test]
+    fn side_insets_keep_the_scene_clear_of_side_bars() {
+        let full = size(1920, 1080);
+        for edge in [StripEdge::Top, StripEdge::Left, StripEdge::Right] {
+            let chrome = Chrome { left: 64, right: 0, top: 0, bottom: 0, strip: edge };
+            let lay = picker(full, chrome, WORKSPACE_COUNT, 0);
+            assert!(lay.tile().loc.x >= 64, "{edge:?}: card under the left bar");
+            for th in &lay.thumbs {
+                assert!(th.loc.x >= 64, "{edge:?}: thumb under the left bar");
+            }
+        }
+    }
+
+    /// A vertical strip: a column of thumbnails beside the card, keeping the
+    /// screen's aspect, never overlapping, sliding in from its own edge.
+    #[test]
+    fn vertical_strip_is_a_column_beside_the_card() {
         let full = size(1920, 1080);
         for edge in [StripEdge::Left, StripEdge::Right] {
-            let lay = layout(full, 1.0, WORKSPACE_COUNT, Chrome::on(edge));
+            let lay = picker(full, Chrome::on(edge), WORKSPACE_COUNT, 0);
             assert_eq!(lay.thumbs.len(), WORKSPACE_COUNT);
+            let card = lay.tile();
             for (i, th) in lay.thumbs.iter().enumerate() {
-                let sx = th.size.w as f64 / 1920.0;
-                let sy = th.size.h as f64 / 1080.0;
-                assert!((sx - sy).abs() < 0.02, "{edge:?} thumb {i} aspect broken");
-                assert!(th.loc.y >= 0 && th.loc.y + th.size.h <= 1080);
-                assert!(th.loc.x >= 0 && th.loc.x + th.size.w <= 1920);
+                assert!((aspect(*th) - 1920.0 / 1080.0).abs() < 0.05, "{edge:?} thumb {i} aspect broken");
+                assert!(inside(*th, Rectangle::from_size(full)));
                 match edge {
-                    StripEdge::Left => assert!(th.loc.x + th.size.w <= lay.tile.loc.x, "{edge:?} thumb {i} overlaps tile"),
-                    _ => assert!(th.loc.x >= lay.tile.loc.x + lay.tile.size.w, "{edge:?} thumb {i} overlaps tile"),
+                    StripEdge::Left => assert!(th.loc.x + th.size.w <= card.loc.x, "{edge:?} thumb {i} overlaps"),
+                    _ => assert!(th.loc.x >= card.loc.x + card.size.w, "{edge:?} thumb {i} overlaps"),
                 }
                 if i > 0 {
                     let prev = lay.thumbs[i - 1];
@@ -2969,12 +3574,8 @@ mod tests {
                     assert!(prev.loc.y + prev.size.h < th.loc.y, "{edge:?} thumbs {i} overlap");
                 }
             }
-            // The scene is still a true miniature, inside the screen.
-            let ar = lay.tile.size.w as f32 / lay.tile.size.h as f32;
-            assert!((ar - 1920.0 / 1080.0).abs() < 0.01);
-            assert!(lay.tile.loc.x >= 0 && lay.tile.loc.x + lay.tile.size.w <= 1920);
-            // At t = 0 the column waits fully beyond its own edge.
-            let start = layout(full, 0.0, WORKSPACE_COUNT, Chrome::on(edge));
+            assert!((aspect(card) - 1920.0 / 1080.0).abs() < 0.01);
+            let start = layout(full, Chrome::on(edge), WORKSPACE_COUNT, 0, settled(HIDDEN));
             for th in &start.thumbs {
                 match edge {
                     StripEdge::Left => assert!(th.loc.x + th.size.w <= 0),
@@ -2984,34 +3585,103 @@ mod tests {
         }
     }
 
-    /// Side insets (an exclusive left bar) move the scene over instead of letting
-    /// it sit under the bar, on both strip orientations.
+    /// The motion eases from the picture on screen: reversing half way turns
+    /// around from where it is (no jump), and finishes faster than a full change.
     #[test]
-    fn side_insets_keep_the_scene_clear_of_side_bars() {
-        let full = size(1920, 1080);
-        for edge in [StripEdge::Top, StripEdge::Left, StripEdge::Right] {
-            let chrome = Chrome { left: 64, right: 0, top: 0, bottom: 0, strip: edge };
-            let lay = layout(full, 1.0, WORKSPACE_COUNT, chrome);
-            assert!(lay.tile.loc.x >= 64, "{edge:?}: tile under the left bar");
-            for th in &lay.thumbs {
-                assert!(th.loc.x >= 64, "{edge:?}: thumb under the left bar");
-            }
+    fn a_stage_change_reverses_from_the_current_picture() {
+        let ms = Duration::from_millis;
+        let mut a = StageAnim::settled(WINDOW_PICKER);
+        a.retarget(APP_GRID, ms(1000), true, ANIM);
+        assert!(a.running(ms(1100)));
+        let mid = a.weights(ms(1100));
+        assert!(mid[APP_GRID] > 0.0 && mid[APP_GRID] < 1.0);
+        a.retarget(WINDOW_PICKER, ms(1100), true, ANIM);
+        let after = a.weights(ms(1100));
+        for i in 0..3 {
+            assert!((after[i] - mid[i]).abs() < 1e-6, "reversal jumped: {mid:?} -> {after:?}");
         }
+        assert!(a.running(ms(1101)));
+        assert!(!a.running(ms(1100) + ANIM), "the way back is shorter than a full change");
+        assert_eq!(a.weights(ms(1100) + ANIM), settled(WINDOW_PICKER));
+        // Weights always sum to one.
+        let w = a.weights(ms(1150));
+        assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-5);
     }
 
-    /// Vertical peeks hang above/below the tile; horizontal ones beside it.
+    /// The desktop goes to the app grid directly: half way, the picker has no
+    /// share of the picture, so the card moves on the straight line between the
+    /// full screen and its place in the row.
     #[test]
-    fn peeks_follow_the_strip_axis() {
-        let tile = Rectangle::<i32, Logical>::new((300, 200).into(), (1200, 675).into());
-        let h = peek_rects(tile, 1, 3, false);
-        assert_eq!(h.len(), 2);
-        assert!(h[0].1.loc.x + h[0].1.size.w < tile.loc.x && h[0].1.loc.y == tile.loc.y);
-        assert!(h[1].1.loc.x > tile.loc.x + tile.size.w && h[1].1.loc.y == tile.loc.y);
-        let v = peek_rects(tile, 1, 3, true);
-        assert_eq!(v.len(), 2);
-        assert!(v[0].1.loc.y + v[0].1.size.h < tile.loc.y && v[0].1.loc.x == tile.loc.x);
-        assert!(v[1].1.loc.y > tile.loc.y + tile.size.h && v[1].1.loc.x == tile.loc.x);
-        assert!(peek_rects(tile, 0, 0, true).is_empty());
+    fn the_desktop_goes_to_the_app_grid_directly() {
+        let ms = Duration::from_millis;
+        let mut a = StageAnim::settled(HIDDEN);
+        a.retarget(APP_GRID, ms(0), true, ANIM);
+        let w = a.weights(ms(100));
+        assert_eq!(w[WINDOW_PICKER], 0.0);
+        assert!(w[HIDDEN] > 0.0 && w[APP_GRID] > 0.0);
+        assert!(w[APP_GRID] > 100.0 / 250.0, "ease-out runs ahead early");
+        assert_eq!(a.weights(ANIM), settled(APP_GRID));
+    }
+
+    /// Reduced animations (and `animate: false`) jump, and need no frames.
+    #[test]
+    fn reduced_animations_jump() {
+        let mut a = StageAnim::settled(HIDDEN);
+        a.retarget(APP_GRID, Duration::from_millis(5), false, ANIM);
+        assert_eq!(a.weights(Duration::from_millis(5)), settled(APP_GRID));
+        assert!(!a.running(Duration::from_millis(5)));
+        assert_eq!(a.target(), APP_GRID);
+        let mut b = StageAnim::settled(WINDOW_PICKER);
+        b.retarget(HIDDEN, Duration::from_millis(5), true, Duration::ZERO);
+        assert_eq!(b.weights(Duration::from_millis(5)), settled(HIDDEN));
+    }
+
+    #[test]
+    fn ease_out_quad_matches_clutter() {
+        assert_eq!(ease_out_quad(0.0), 0.0);
+        assert_eq!(ease_out_quad(1.0), 1.0);
+        assert!((ease_out_quad(0.5) - 0.75).abs() < 1e-6);
+        assert_eq!(ease_out_quad(2.0), 1.0);
+    }
+
+    /// Screens without the app grid client keep the picker in stage 2.
+    #[test]
+    fn other_screens_stay_in_the_picker() {
+        assert_eq!(without_grid([0.2, 0.3, 0.5]), [0.2, 0.8, 0.0]);
+        assert_eq!(without_grid(settled(HIDDEN)), settled(HIDDEN));
+    }
+
+    /// A click or a dropped app on the app grid row finds the card under it, and
+    /// nothing between cards, beside the row or off the screen.
+    #[test]
+    fn the_grid_row_hit_test_finds_the_card() {
+        let full = size(1920, 1080);
+        let chrome = Chrome { top: 32, ..Chrome::default() };
+        let lay = grid(full, chrome, 3, 1);
+        for (i, c) in lay.cards.iter().enumerate() {
+            let centre = Point::from((c.loc.x + c.size.w / 2, c.loc.y + c.size.h / 2));
+            assert_eq!(grid_card_at(full, centre, 3, 1, chrome), Some(i));
+        }
+        let between = Point::from((lay.cards[0].loc.x + lay.cards[0].size.w + 5, lay.cards[0].loc.y + 5));
+        assert_eq!(grid_card_at(full, between, 3, 1, chrome), None);
+        assert_eq!(grid_card_at(full, Point::from((5, 1000)), 3, 1, chrome), None);
+        assert_eq!(grid_card_at(full, Point::from((-5, lay.row.loc.y + 5)), 3, 1, chrome), None);
+        assert_eq!(grid_card_at(full, Point::from((i32::MAX, i32::MIN)), 3, 1, chrome), None);
+        assert_eq!(grid_card_at(full, Point::from((960, 300)), 0, 0, chrome), None, "no strip, no row");
+        assert_eq!(grid_card_at(size(0, 0), Point::from((0, 0)), 3, 1, chrome), None);
+    }
+
+    /// Corner radius: GNOME's 30 px scaled with the card, at least 8 px, none on the desktop.
+    #[test]
+    fn card_radius_scales_with_the_card() {
+        let full = size(2560, 1440);
+        let p = picker(full, Chrome::default(), 3, 1);
+        let r = p.radius(p.tile(), full);
+        assert!(r > 8 && r < 30, "picker radius {r}");
+        let g = grid(full, Chrome::default(), 3, 1);
+        assert_eq!(g.radius(g.tile(), full), 8, "small cards keep 8 px");
+        let h = layout(full, Chrome::default(), 3, 1, settled(HIDDEN));
+        assert_eq!(h.radius(h.tile(), full), 0, "square on the desktop");
     }
 
     /// A side bar spans the height or floats free of top and bottom; a bar in a
@@ -3092,22 +3762,21 @@ mod tests {
     }
 
     #[test]
-    fn hit_maps_thumbs_tile_backdrop() {
+    fn hit_maps_thumbs_peeks_tile_backdrop() {
         let full = size(1920, 1080);
-        let lay = layout(full, 1.0, WORKSPACE_COUNT, Chrome::default());
+        let lay = picker(full, Chrome::default(), WORKSPACE_COUNT, 0);
         for (i, th) in lay.thumbs.iter().enumerate() {
-            let c = (
-                (th.loc.x + th.size.w / 2) as f64,
-                (th.loc.y + th.size.h / 2) as f64,
-            );
+            let c = ((th.loc.x + th.size.w / 2) as f64, (th.loc.y + th.size.h / 2) as f64);
             assert_eq!(hit(full, c.into(), WORKSPACE_COUNT, 0, Chrome::default(), true), OverviewHit::Thumb(i));
         }
-        let tc = (
-            (lay.tile.loc.x + lay.tile.size.w / 2) as f64,
-            (lay.tile.loc.y + lay.tile.size.h / 2) as f64,
-        );
+        let t = lay.tile();
+        let tc = ((t.loc.x + t.size.w / 2) as f64, (t.loc.y + t.size.h / 2) as f64);
         assert_eq!(hit(full, tc.into(), WORKSPACE_COUNT, 0, Chrome::default(), true), OverviewHit::Tile);
-        assert_eq!(hit(full, (1.0, (1080 - 2) as f64).into(), WORKSPACE_COUNT, 0, Chrome::default(), true), OverviewHit::Backdrop);
+        assert_eq!(hit(full, (1.0, 1078.0).into(), WORKSPACE_COUNT, 0, Chrome::default(), true), OverviewHit::Backdrop);
+        // The right neighbour's visible sliver switches to it, but only while peeks count.
+        let peek = (1915.0, (t.loc.y + t.size.h / 2) as f64);
+        assert_eq!(hit(full, peek.into(), WORKSPACE_COUNT, 0, Chrome::default(), true), OverviewHit::Thumb(1));
+        assert_eq!(hit(full, peek.into(), WORKSPACE_COUNT, 0, Chrome::default(), false), OverviewHit::Backdrop);
     }
 
     #[test]
@@ -3115,10 +3784,18 @@ mod tests {
         // (Smithay's Size asserts non-negative at construction, so negative axes can't
         // reach layout(); zero-size is the real mid-resize hazard.)
         for full in [size(0, 0), size(100, 0), size(0, 100), size(1, 1), size(30, 30)] {
-            let lay = layout(full, 1.0, WORKSPACE_COUNT, Chrome::default());
-            let _ = layout(full, 0.5, WORKSPACE_COUNT, Chrome::default());
-            assert_eq!(lay.thumbs.len(), WORKSPACE_COUNT);
+            for w in [settled(HIDDEN), settled(WINDOW_PICKER), settled(APP_GRID), [0.3, 0.3, 0.4]] {
+                let lay = layout(full, Chrome::default(), WORKSPACE_COUNT, 2, w);
+                assert_eq!(lay.thumbs.len(), WORKSPACE_COUNT);
+                assert_eq!(lay.cards.len(), WORKSPACE_COUNT);
+                for c in &lay.cards {
+                    assert!(c.size.w >= 1 && c.size.h >= 1);
+                }
+                let _ = lay.radius(lay.tile(), full);
+            }
             let _ = hit(full, (0.0, 0.0).into(), WORKSPACE_COUNT, 0, Chrome::default(), true);
+            // An active index past the end (a workspace just collapsed) is clamped.
+            let _ = layout(full, Chrome::default(), 2, 9, settled(WINDOW_PICKER));
         }
     }
 
@@ -3139,13 +3816,11 @@ mod tests {
     #[test]
     fn unmap_point_inverts_the_miniature_mapping() {
         let full = size(1920, 1080);
-        let lay = layout(full, 1.0, WORKSPACE_COUNT, Chrome::default());
-        // The centre of the tile unmaps to the centre of the scene.
-        let c = (
-            lay.tile.loc.x as f64 + lay.tile.size.w as f64 / 2.0,
-            lay.tile.loc.y as f64 + lay.tile.size.h as f64 / 2.0,
-        );
-        let sp = unmap_point(lay.tile, full, c.into()).unwrap();
+        let lay = picker(full, Chrome::default(), WORKSPACE_COUNT, 0);
+        let t = lay.tile();
+        // The centre of the card unmaps to the centre of the scene.
+        let c = (t.loc.x as f64 + t.size.w as f64 / 2.0, t.loc.y as f64 + t.size.h as f64 / 2.0);
+        let sp = unmap_point(t, full, c.into()).unwrap();
         assert!((sp.x - 960.0).abs() < 4.0, "x {}", sp.x);
         assert!((sp.y - 540.0).abs() < 4.0, "y {}", sp.y);
         // A thumbnail corner unmaps near the scene origin.
@@ -3153,7 +3828,7 @@ mod tests {
         let sp0 = unmap_point(th, full, ((th.loc.x + 1) as f64, (th.loc.y + 1) as f64).into()).unwrap();
         assert!(sp0.x >= 0.0 && sp0.x < 40.0 && sp0.y >= 0.0 && sp0.y < 40.0);
         // Outside → None; degenerate → None.
-        assert!(unmap_point(lay.tile, full, (1.0, 1.0).into()).is_none());
+        assert!(unmap_point(t, full, (1.0, 1.0).into()).is_none());
         assert!(unmap_point(Rectangle::default(), full, (0.0, 0.0).into()).is_none());
     }
 
@@ -3219,8 +3894,8 @@ mod raster_tests {
             (false, true, (0, 23), (23, 0)),  // BL
             (true, true, (23, 23), (0, 0)),   // BR
         ] {
-            let buf = corner_patch_rgba(TILE_RADIUS, [0.5, 0.5, 0.5], fx, fy);
-            let a = |x: i32, y: i32| buf[((y * TILE_RADIUS + x) * 4 + 3) as usize];
+            let buf = corner_patch_rgba(24, [0.5, 0.5, 0.5], fx, fy);
+            let a = |x: i32, y: i32| buf[((y * 24 + x) * 4 + 3) as usize];
             assert_eq!(a(outer.0, outer.1), 255, "outer corner opaque (fx={fx} fy={fy})");
             assert_eq!(a(inner.0, inner.1), 0, "inner corner clear (fx={fx} fy={fy})");
         }

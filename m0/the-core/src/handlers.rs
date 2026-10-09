@@ -1773,7 +1773,11 @@ impl TheCore {
                 if !has_buffer {
                     continue;
                 }
+                // The app grid client keeps the keyboard only while the overview
+                // shows the app grid: it stays mapped through its fade-out.
+                let grid_away = !self.overview.app_grid && l.namespace() == crate::overview::GRID_NAMESPACE;
                 match layer_keyboard_interactivity(l) {
+                    KeyboardInteractivity::Exclusive if grid_away => {}
                     KeyboardInteractivity::Exclusive => {
                         target.get_or_insert_with(|| l.wl_surface().clone());
                     }
