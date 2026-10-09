@@ -491,6 +491,41 @@ pub fn start(handle: &LoopHandle<'static, CalloopData>) {
     if !try_watch(handle) {
         arm_poll(handle);
     }
+    watch_system(handle);
+}
+
+/// Watch the system-wide config too ([`crate::shellcfg::SYSTEM_CONFIG`]), which
+/// the Core reads while the user has no config of their own. It is watched all
+/// the time: a change there while the user file is the one in use reloads the
+/// same values, which costs one read. Only inotify: no poll fallback, and a
+/// directory that does not exist yet is not waited for. The bar watches the
+/// same file, so the two stay in step.
+fn watch_system(handle: &LoopHandle<'static, CalloopData>) {
+    let path = Path::new(crate::shellcfg::SYSTEM_CONFIG);
+    let watch = match Watch::open(path) {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::debug!(?path, error = %e, "system config not watched");
+            return;
+        }
+    };
+    let debounce = Rc::new(Cell::new(Debounce::default()));
+    let loop_handle = handle.clone();
+    let source = Generic::new(watch, Interest::READ, Mode::Level);
+    let inserted = handle.insert_source(source, move |_, watch, data| {
+        let o = watch.drain();
+        if o.changed || o.removed || o.lost {
+            schedule(&loop_handle, &debounce, DEBOUNCE, data);
+        }
+        if o.lost {
+            tracing::info!("system config watch lost; its changes apply at the next reload");
+            return Ok(PostAction::Remove);
+        }
+        Ok(PostAction::Continue)
+    });
+    if let Err(e) = inserted {
+        tracing::debug!(error = %e, "system config watch failed to register");
+    }
 }
 
 /// Set up the inotify watch and its event source. True on success.

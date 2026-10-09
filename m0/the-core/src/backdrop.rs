@@ -309,7 +309,7 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
     let alive = |name: &String| space.outputs().any(|o| o.name() == *name);
     state.backdrop.outputs.retain(|name, _| alive(name));
     state.backdrop.slots.retain(|name, _| alive(name));
-    let Some(strength) = crate::blur::static_strength(state, renderer) else {
+    let Some(strength) = crate::blur::static_strength(state, renderer, output) else {
         // Blur went off: free the textures, a later switch-on blurs again.
         state.backdrop.outputs.clear();
         return None;

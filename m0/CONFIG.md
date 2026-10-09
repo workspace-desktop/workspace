@@ -571,20 +571,23 @@ gets blur: not app windows, the screenshot tool, the system prompt, the
 wallpaper's edit HUD, or the display identify badges. The compositor goes by the
 namespace a layer surface names itself with, so another program can claim one of
 these names and get blur too. It still gets no more than the shell does: one blur
-per screen per frame, and the frame-time guard below turns blur down if that costs
-too much. In the overview the app grid gets no blur of its own: it sits over the
-overview's backdrop.
+per screen per frame, blurred surfaces covering at most twice the screen's area
+(the front-most ones first), and the frame-time guard below turns blur down if
+that costs too much. A surface whose transparency is 0 is opaque and gets no blur.
+In the overview the app grid gets no blur of its own: it sits over the overview's
+backdrop.
 
 The overview's backdrop is the wallpaper blurred at the same strength and dimmed
 (to 55% brightness with a dark theme, 72% with a light one). Each screen blurs it
 once and keeps it, about 1 MB for a 2560x1440 screen, and blurs again only when the
 wallpaper changes (at most once a second, for an animated wallpaper), the screen's
 mode or scale changes, or `blurStrength` changes; opening the overview costs no
-blur work. The workspace cards keep the sharp wallpaper. While BlurActive is false
-the backdrop is a flat grey that follows the theme, and the cards get no shadow.
+blur work. It does not count against the area limit above. The workspace cards
+keep the sharp wallpaper. While BlurActive is false the backdrop is a flat grey
+that follows the theme, and the cards get no shadow.
 
 The blur shows only where a surface draws its body:
-it fades in between about 0.6 and 0.5 of the body's alpha (`1 - transparency`),
+it fades in between about 0.3 and 0.5 of the body's alpha (`1 - transparency`),
 never starting below 0.15 alpha, so rounded corners, the gaps between
 notifications and popover shadows stay sharp. `transparency` is also what the
 shell's GTK surfaces use for their own backgrounds, and a bar's `transparency`
@@ -594,12 +597,13 @@ overrides it for that bar.
 pixels, so screens of different scales get the same blur per pixel. Each screen
 redraws its blur only when something behind a blurred surface changes close
 enough to show in it; a still desktop costs no blur work. Blur stays off on
-software rendering (llvmpipe, softpipe, swrast). When frames that redraw the
-blur take longer than 14 ms for two seconds, the compositor halves the strength,
+software rendering (llvmpipe, softpipe, swrast, SwiftShader). When frames with
+blur work take longer than 14 ms for two seconds, the compositor halves the strength,
 and turns blur off if that is still too slow. It tries full blur again after
 the next save of `config.json`, whatever it changes, or a change of screens. `org.theshell.Core1.BlurActive`
-says whether blur is on; the shell keeps its surfaces close to opaque while it
-is not. `THESHELL_BLUR_SOFTWARE=1` in the compositor's environment allows blur
+says whether blur is on: it turns on once a blurred backdrop is drawn, and one
+screen that cannot blur (software rendering, for one) keeps it off; the shell keeps its surfaces close
+to opaque while it is not. `THESHELL_BLUR_SOFTWARE=1` in the compositor's environment allows blur
 on software rendering, for testing in a virtual machine. Wrong types fall back to
 the defaults above, and all of it applies as soon as the file is saved.
 

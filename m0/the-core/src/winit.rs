@@ -312,9 +312,9 @@ pub fn init_winit(
                             };
                             elements.extend(scene.into_iter().map(WinitSceneElements::Overview));
                         } else {
-                            // The 1:1 scene + the shell chrome on top (shared with the
-                            // udev render path — see crate::overlay::chrome_elements and
-                            // crate::scene::scene_elements).
+                            // The 1:1 scene with the shell chrome on top, shared with the
+                            // udev render path. See crate::overlay::chrome_elements and
+                            // crate::scene::scene_elements.
                             let oscale = output.current_scale().fractional_scale();
                             elements.extend(
                                 crate::overlay::chrome_elements(state, renderer, oscale)
@@ -360,9 +360,10 @@ pub fn init_winit(
                     // `render_result == None` means bind/render failed: skip the swap,
                     // but STILL run the cleanup below.
                     let rendered = render_result.is_some();
-                    // The blur's frame-time guard goes by compose time: a swap
-                    // with vsync blocks until the host takes the buffer, which
-                    // would read as a slow frame on every animation.
+                    // For the blur's frame-time guard: compose time here, and
+                    // after the swap the whole time less one refresh interval,
+                    // since a swap with vsync blocks until the host takes the
+                    // buffer (see crate::blur::flip_cost).
                     let composed = frame_started.elapsed();
                     let had_damage = render_result.as_ref().is_some_and(|r| r.damage.is_some());
                     let mut submit_failed = false;
@@ -395,7 +396,10 @@ pub fn init_winit(
                             // Never inline: the capture borrows this backend.
                             state.screencopy_output_damaged(&output);
                             state.perf.record_frame(frame_started.elapsed());
-                            crate::blur::note_frame(state, &output, composed, blur_redrew);
+                            let refresh = output.current_mode().map_or(60_000, |m| m.refresh);
+                            if let Some(cost) = crate::blur::flip_cost(frame_started.elapsed(), composed, refresh) {
+                                crate::blur::note_frame(state, &output, cost, blur_redrew);
+                            }
                         } else {
                             state.perf.record_skip();
                         }
