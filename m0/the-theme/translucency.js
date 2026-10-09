@@ -78,15 +78,24 @@ export function sharedAlpha(shell, blurActive) {
 export function barAlpha(shell, bar, blurActive) {
     const s = shellTranslucency(shell);
     const o = barTranslucency(bar);
-    const blur = o.blur ?? s.blur;
+    const blur = (o.blur ?? s.blur) && !onUnblurredLayer(bar);
     const t = o.transparency ?? s.transparency;
     return surfaceAlpha(t, blur && blurActive === true);
 }
 
-/** True when a bar overrides anything, so it needs its own CSS class. */
+/**
+ * The compositor blurs bars on the top and overlay layers only. A bar on the
+ * bottom or background layer, and its popovers, get nothing blurred behind
+ * them, so they are capped like a bar with blur off.
+ */
+export function onUnblurredLayer(bar) {
+    return isObject(bar) && (bar.layer === 'bottom' || bar.layer === 'background');
+}
+
+/** True when a bar needs its own CSS class: an override, or a layer without blur. */
 export function barHasOverride(bar) {
     const o = barTranslucency(bar);
-    return o.transparency !== null || o.blur !== null;
+    return o.transparency !== null || o.blur !== null || onUnblurredLayer(bar);
 }
 
 /**

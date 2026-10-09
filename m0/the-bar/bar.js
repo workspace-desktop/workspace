@@ -398,7 +398,8 @@ function applyBarRadius(widget, radius) {
 }
 
 // Per-bar translucency (`bars[].transparency`, `bars[].blur`). A bar with an
-// override wears `.bar-alpha-<percent>`: one provider carries a rule per
+// override, or on the bottom or background layer where the compositor does
+// not blur, wears `.bar-alpha-<percent>`: one provider carries a rule per
 // percent in use, tinted from the same @theshell_surface_tint as the shared
 // rule. A bar without an override keeps the shared @theshell_surface_bg that
 // the-theme generates, so both follow a theme that redefines the tint. The

@@ -62,6 +62,12 @@ import {
     assert.equal(barAlpha({ blur: false }, { blur: true, transparency: 0.5 }, false), 0.92,
         'blur on for one bar while the global switch is off stays capped');
     assert.equal(barAlpha(shell, { transparency: 0 }, true), 1);
+    assert.equal(barAlpha(shell, { layer: 'bottom' }, true), 0.92, 'bottom layer is never blurred');
+    assert.equal(barAlpha(shell, { layer: 'background', blur: true, transparency: 0.5 }, true), 0.92,
+        'background layer is capped even with blur on');
+    assert.equal(barAlpha(shell, { layer: 'overlay' }, true), 0.75, 'overlay layer is blurred');
+    assert.equal(barHasOverride({ layer: 'bottom' }), true, 'a bottom bar needs its own class');
+    assert.equal(barHasOverride({ layer: 'top' }), false);
     assert.equal(barHasOverride({}), false);
     assert.equal(barHasOverride({ transparency: null }), false);
     assert.equal(barHasOverride({ blur: false }), true);
