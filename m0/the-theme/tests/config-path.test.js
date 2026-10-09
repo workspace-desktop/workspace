@@ -16,7 +16,7 @@ const dir = GLib.dir_make_tmp('theshell-config-path-XXXXXX');
 // Set before anything asks GLib for the user config dir (it caches it).
 GLib.setenv('XDG_CONFIG_HOME', `${dir}/xdg`, true);
 GLib.setenv('THESHELL_CONFIG', `${dir}/override/config.json`, true);
-const { configCandidates, resolveConfigPath, userConfigPath, watchConfig } = await import('../config-path.js');
+const { configCandidates, resolveConfigPath, userConfigPath, watchConfig, watchPaths } = await import('../config-path.js');
 
 const userXdg = `${dir}/xdg/theshell/config.json`;
 const inTree = `${dir}/tree/config.default.json`;
@@ -35,6 +35,14 @@ check('a missing override falls through to the XDG user config', resolveConfigPa
 // The watch.
 let fired = 0;
 const handle = watchConfig(() => fired++, { inTree, delayMs: 50 });
+// A file whose directory does not exist yet, two levels down: the watch sits
+// on the nearest existing ancestor and moves down as the directories appear.
+const later = `${dir}/later/deep/late.json`;
+let lateFired = 0;
+let lateWrote = -1;
+const lateHandle = watchPaths(() => [later], () => lateFired++, { delayMs: 50 });
+check('a missing directory is watched from its nearest existing ancestor',
+    lateHandle.monitors.has(dir) && lateHandle.awaited.has(`${dir}/later`));
 const loop = new GLib.MainLoop(null, false);
 const override = `${dir}/override/config.json`;
 const elsewhere = `${dir}/elsewhere`;
@@ -52,6 +60,13 @@ const steps = [
     () => { check('linking the override fires', fired === 3); },
     () => GLib.file_set_contents(`${elsewhere}/real.json`, '{"b":2}'),
     () => { check('replacing the link target in its own directory fires', fired === 4); },
+    () => GLib.mkdir_with_parents(`${dir}/later/deep`, 0o755),
+    () => {
+        check('the watch moved down to the new directory', lateHandle.monitors.has(`${dir}/later/deep`));
+        lateWrote = lateFired;
+        GLib.file_set_contents(later, '{}');
+    },
+    () => { check('a file in a directory created later fires', lateFired > lateWrote); },
 ];
 function move(from, to) {
     GLib.spawn_command_line_sync(`mv ${from} ${to}`);
@@ -64,7 +79,7 @@ GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
     return GLib.SOURCE_REMOVE;
 });
 loop.run();
-for (const m of handle.monitors.values()) m.cancel();
+for (const m of [...handle.monitors.values(), ...lateHandle.monitors.values()]) m.cancel();
 GLib.spawn_command_line_sync(`rm -rf ${dir}`);
 
 if (failures) {

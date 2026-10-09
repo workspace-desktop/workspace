@@ -71,9 +71,12 @@ const WATCHED_EVENTS = () => {
  * again after every change, so a link pointed elsewhere or a newly created
  * file is followed. Only inotify watches: no polling.
  *
- * Directories in `ensureDirs` are created first. Other missing directories
- * are skipped until a later change finds them. Returns an object holding the
- * monitors; the caller must keep it (GC would stop the watch).
+ * Directories in `ensureDirs` are created first. For a directory that does
+ * not exist (/etc/xdg/theshell on most systems) the nearest existing ancestor
+ * is watched instead, for the one missing child on the way down; when that
+ * child appears the watches move down, until the file's own directory is
+ * watched. Returns an object holding the monitors; the caller must keep it
+ * (GC would stop the watch).
  */
 export function watchPaths(getPaths, onChange, { delayMs = 200, ensureDirs = [] } = {}) {
     for (const d of ensureDirs) {
@@ -81,10 +84,13 @@ export function watchPaths(getPaths, onChange, { delayMs = 200, ensureDirs = [] 
             GLib.mkdir_with_parents(d, 0o755);
         } catch (e) { /* the watch below skips it */ }
     }
-    const handle = { monitors: new Map(), wanted: new Set() };
+    // `wanted`: files whose events matter. `awaited`: missing directories
+    // whose creation (seen from their nearest existing ancestor) matters.
+    const handle = { monitors: new Map(), wanted: new Set(), awaited: new Set() };
     let debounce = 0;
     const onEvent = (_m, f, other, event) => {
-        if (![f, other].some((g) => g && handle.wanted.has(g.get_path()))) return;
+        const hit = (g) => g && (handle.wanted.has(g.get_path()) || handle.awaited.has(g.get_path()));
+        if (![f, other].some(hit)) return;
         if (!WATCHED_EVENTS().includes(event)) return;
         if (debounce) GLib.source_remove(debounce);
         debounce = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delayMs, () => {
@@ -105,14 +111,28 @@ export function watchPaths(getPaths, onChange, { delayMs = 200, ensureDirs = [] 
             wanted.add(linkTarget(p));
         }
         handle.wanted = wanted;
-        const dirs = new Set([...wanted].map((p) => GLib.path_get_dirname(p)));
+        const awaited = new Set();
+        const dirs = new Set();
+        for (const p of wanted) {
+            let d = GLib.path_get_dirname(p);
+            // Climb to the nearest directory that exists. Bounded by the
+            // path's depth: dirname of "/" is "/".
+            while (!GLib.file_test(d, GLib.FileTest.IS_DIR)) {
+                const up = GLib.path_get_dirname(d);
+                if (up === d) break;
+                awaited.add(d);
+                d = up;
+            }
+            dirs.add(d);
+        }
+        handle.awaited = awaited;
         for (const [d, m] of handle.monitors) {
             if (dirs.has(d)) continue;
             m.cancel();
             handle.monitors.delete(d);
         }
         for (const d of dirs) {
-            if (handle.monitors.has(d) || !GLib.file_test(d, GLib.FileTest.IS_DIR)) continue;
+            if (handle.monitors.has(d)) continue;
             try {
                 const m = Gio.File.new_for_path(d).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null);
                 m.connect('changed', onEvent);
