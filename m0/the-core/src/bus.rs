@@ -206,6 +206,8 @@ pub enum BusSignal {
     OutputsChanged,
     /// `Workspaces1.LayoutsChanged(json)` — per-workspace mode list changed.
     LayoutsChanged(String),
+    /// `PropertiesChanged` for `Core1.BlurActive`.
+    BlurActiveChanged,
 }
 
 /// The compositor's end of the queue to the bus-emit thread.
@@ -354,6 +356,9 @@ pub struct SharedState {
     /// (the bar's slide-in, the wallpaper's zoom-settle) read it via the
     /// `Core1.ReducedAnimations` property and skip their entry animations.
     reduced_animations: std::sync::atomic::AtomicBool,
+    /// Whether the compositor blurs behind shell surfaces right now, for the
+    /// `Core1.BlurActive` property (see [`crate::blur`]).
+    blur_active: std::sync::atomic::AtomicBool,
     /// Number of workspaces (ids are positional: 0..count). Dynamic policy
     /// grows/shrinks it; the single writer is the compositor thread.
     workspace_count: AtomicU32,
@@ -386,6 +391,7 @@ impl SharedState {
             windows: std::sync::Mutex::new(Vec::new()),
             outputs_json: std::sync::Mutex::new(r#"{"backend":"none","outputs":[]}"#.to_string()),
             reduced_animations: std::sync::atomic::AtomicBool::new(false),
+            blur_active: std::sync::atomic::AtomicBool::new(false),
             workspace_count: AtomicU32::new(workspace_count),
             workspace_policy_json: std::sync::Mutex::new(r#"{"policy":"dynamic"}"#.into()),
             layouts: std::sync::Mutex::new(Vec::new()),
@@ -504,6 +510,15 @@ impl SharedState {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Compositor (single writer): store whether blur is on.
+    pub fn set_blur_active(&self, on: bool) {
+        self.blur_active.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn blur_active(&self) -> bool {
+        self.blur_active.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn update_outputs(&self, next: String) -> bool {
         match self.outputs_json.lock() {
             Ok(mut cur) => {
@@ -590,6 +605,16 @@ impl Core1 {
     #[zbus(property(emits_changed_signal = "false"))]
     fn reduced_animations(&self) -> bool {
         self.shared.reduced_animations()
+    }
+
+    /// `BlurActive` is true while the compositor blurs behind shell surfaces.
+    /// That takes `shell.blur` on, a GPU that is not software GL, and a
+    /// frame-time guard that has not turned blur off. Shell surfaces keep their
+    /// backgrounds close to opaque while it is false, so text stays readable
+    /// over windows.
+    #[zbus(property)]
+    fn blur_active(&self) -> bool {
+        self.shared.blur_active()
     }
 
     async fn get_snapshot(&self) -> zbus::fdo::Result<HashMap<String, OwnedValue>> {
@@ -1509,6 +1534,16 @@ pub fn emit_ready(conn: &Connection) -> zbus::Result<()> {
     let object_server = conn.object_server();
     let iface = object_server.interface::<_, Core1>(CORE_PATH)?;
     zbus::block_on(Core1::ready(iface.signal_emitter()))
+}
+
+/// Emit `PropertiesChanged` for `org.theshell.Core1.BlurActive` (bus-emit thread only).
+pub fn emit_blur_active_changed(conn: &Connection) -> zbus::Result<()> {
+    let object_server = conn.object_server();
+    let iface = object_server.interface::<_, Core1>(CORE_PATH)?;
+    zbus::block_on(async {
+        let core = iface.get();
+        core.blur_active_changed(iface.signal_emitter()).await
+    })
 }
 
 /// Emit `org.theshell.Workspaces1.ActiveChanged(id)` from outside a handler.

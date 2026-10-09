@@ -1132,6 +1132,7 @@ impl TheCore {
                         BusSignal::LayoutsChanged(json) => {
                             bus::emit_layouts_changed(&conn, json)
                         }
+                        BusSignal::BlurActiveChanged => bus::emit_blur_active_changed(&conn),
                     };
                     if let Err(e) = res {
                         tracing::warn!(error = %e, ?sig, "failed to emit a bus signal");

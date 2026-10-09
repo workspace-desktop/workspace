@@ -45,6 +45,7 @@ identified below. Do not assume every interface uses the same record format.
 | Member | Signature | Behavior |
 | --- | --- | --- |
 | property `ReducedAnimations` | `b` | Whether components should reduce animation |
+| property `BlurActive` | `b` | Whether the compositor blurs behind shell surfaces (`shell.blur` on, hardware GL, frame-time guard not tripped); emits `PropertiesChanged`. Clients that cannot read it treat it as false |
 | `GetSnapshot` | `() → a{sv}` | `active_workspace: u`, `workspaces: au` (current workspace indices) |
 | `GetInputState` | `() → s` | JSON input state; see `src/inputcfg.rs` and the settings consumers |
 | `ReloadInput` | `() → ()` | Authorized; reload configured input preferences |
@@ -143,7 +144,8 @@ See [display configuration](m0/CONFIG.md) for persistence and validation details
 | `SetHud` | `(b enabled) → ()` | Authorized; toggle the compositor's performance HUD |
 
 Stats include `backend`, `fps`, `frame_ms_avg`, `frame_ms_max`, `frames_total`,
-`damage_skips`, and `window_frames`. The render paths refresh the snapshot at
+`damage_skips`, `window_frames`, `blur_redraws` (times the blur chain ran), and
+`blur_kib` (GPU memory the blur textures hold). The render paths refresh the snapshot at
 most every 250 ms while painting. It can remain unchanged while the screen is idle;
 an unchanged snapshot alone does not prove the compositor has stalled.
 
