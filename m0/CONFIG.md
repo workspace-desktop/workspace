@@ -563,7 +563,8 @@ redraws its blur only when something behind a blurred surface changes close
 enough to show in it; a still desktop costs no blur work. Blur stays off on
 software rendering (llvmpipe, softpipe, swrast, SwiftShader). When frames with
 blur work take longer than 14 ms for two seconds (or the frames that redraw the
-blur do, or together they take more than 80% of the time), the compositor halves the strength,
+blur do, or together they take more than 80% of the time, or one takes over a
+second), the compositor halves the strength,
 and turns blur off if that is still too slow. It tries full blur again after
 the next save of `config.json`, whatever it changes, or a change of screens. `org.theshell.Core1.BlurActive`
 says whether blur is on: it turns on once a blurred backdrop is drawn, and one
