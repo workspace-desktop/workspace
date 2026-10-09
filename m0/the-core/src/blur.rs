@@ -1132,7 +1132,8 @@ fn overlaps64(a: Rectangle<i32, Physical>, b: Rectangle<i32, Physical>) -> bool 
 }
 
 /// A fingerprint of what is drawn behind the blurred surfaces within the blur's
-/// reach: every element's id, commit and place there. Equal fingerprints mean
+/// reach: every element's id, commit and place there. Linear in the elements:
+/// each one is checked against at most [`MAX_TARGETS`] reach rectangles. Equal fingerprints mean
 /// the cached blur still shows this scene.
 fn behind_sig<E: Element>(below: &[E], reach: &[Rectangle<i32, Physical>], scale: f64) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -1308,23 +1309,32 @@ struct Target {
     mask: (f32, f32),
 }
 
+/// The surfaces that want blur on `view`, at most [`MAX_TARGETS`]: the layer
+/// surfaces first, so a client's popups cannot crowd out a bar, then their
+/// popups. Both walks stop at the cap.
 fn targets(state: &TheCore, view: &Output, cfg: &BlurCfg) -> Vec<Target> {
     let layers: Vec<(WlSurface, (f32, f32))> = {
         let map = layer_map_for_output(view);
         map.layers()
             .filter(|l| !crate::overview::is_live_modal(state, l.wl_surface()))
             .filter_map(|l| Some((l.wl_surface().clone(), surface_mask(cfg, l.namespace(), l.layer())?)))
+            .filter(|(s, _)| s.is_alive())
+            .take(MAX_TARGETS)
             .collect()
     };
-    let mut out = Vec::new();
-    for (surface, mask) in layers {
-        if !surface.is_alive() {
-            continue;
+    let mut out: Vec<Target> =
+        layers.iter().map(|(surface, mask)| Target { surface: surface.clone(), clip: None, mask: *mask }).collect();
+    for (surface, mask) in &layers {
+        let room = MAX_TARGETS.saturating_sub(out.len());
+        if room == 0 {
+            log_skip_once("more blurred surfaces than one screen takes");
+            break;
         }
-        for (popup, _) in PopupManager::popups_for_surface(&surface) {
-            out.push(Target { surface: popup.wl_surface().clone(), clip: Some(popup.geometry()), mask });
-        }
-        out.push(Target { surface, clip: None, mask });
+        out.extend(
+            PopupManager::popups_for_surface(surface)
+                .take(room)
+                .map(|(popup, _)| Target { surface: popup.wl_surface().clone(), clip: Some(popup.geometry()), mask: *mask }),
+        );
     }
     out
 }
@@ -1562,6 +1572,12 @@ where
         if (cfg_changed || outputs_changed) && state.blur.guard.level() != GuardLevel::Full {
             tracing::info!("blur: config or screens changed; trying full blur again");
             state.blur.guard.reset();
+        }
+        // The same change gives a screen whose blur draw failed another try.
+        if cfg_changed || outputs_changed {
+            for o in state.blur.outputs.values_mut() {
+                o.failed = None;
+            }
         }
         state.blur.cfg_seen = Some(Arc::clone(cfg));
         state.blur.outputs_seen = outputs_now;
@@ -1865,6 +1881,10 @@ fn arm_expiry(state: &mut TheCore) {
         state.blur.expiry_armed = None;
         if state.blur.expire(Instant::now()) {
             state.perf.blur_kib = (state.blur.texture_bytes() / 1024) as u64;
+            // GetStats serves a published snapshot, refreshed by frames; an idle
+            // desktop paints none, so publish the new figure here.
+            let json = state.perf.stats_json();
+            state.shared.set_stats_json(json);
             // Smithay deletes a dropped texture at its renderer's next cleanup.
             if let Some(backend) = state.winit_backend.as_ref() {
                 let _ = backend.borrow_mut().renderer().cleanup_texture_cache();
