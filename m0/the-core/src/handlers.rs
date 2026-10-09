@@ -740,18 +740,22 @@ impl XdgShellHandler for TheCore {
         if prev.is_none() && !maximized {
             return;
         }
-        surface.with_pending_state(|st| {
+        let still_fullscreen = surface.with_pending_state(|st| {
             st.states.unset(XdgState::Maximized);
             // The remembered size — or, with none recorded, 0×0: "choose your own
             // size", the xdg meaning, right for a float; a tile is re-laid by the
             // arrange that follows (review).
             st.size = prev.map(|r| r.size);
+            st.states.contains(XdgState::Fullscreen)
         });
         surface.send_configure();
         if let Some(window) = window {
             crate::layout::set_premaximize_geometry(&window, None);
-            // No-op unless maximising actually moved it.
-            self.return_from_fullscreen_workspace(&window);
+            // No-op unless maximising actually moved it. A window that is still
+            // fullscreen keeps the workspace both states share.
+            if crate::workspace::leaves_home(still_fullscreen, false) {
+                self.return_from_fullscreen_workspace(&window);
+            }
             if let Some(prev) = prev {
                 if self.space.elements().any(|w| w == &window) {
                     self.space.map_element(window.clone(), prev.loc, true);
@@ -794,15 +798,19 @@ impl XdgShellHandler for TheCore {
         if prev.is_none() && !fullscreen {
             return;
         }
-        surface.with_pending_state(|st| {
+        let still_maximized = surface.with_pending_state(|st| {
             st.states.unset(XdgState::Fullscreen);
             st.size = prev.map(|r| r.size); // none recorded: the client chooses
+            st.states.contains(XdgState::Maximized)
         });
         surface.send_configure();
         if let Some(window) = window {
             crate::layout::set_prefullscreen_geometry(&window, None);
-            // Return leg (no-op if it never moved).
-            self.return_from_fullscreen_workspace(&window);
+            // Return leg (no-op if it never moved). A window that is still
+            // maximised keeps the workspace both states share.
+            if crate::workspace::leaves_home(false, still_maximized) {
+                self.return_from_fullscreen_workspace(&window);
+            }
             if let Some(prev) = prev {
                 if self.space.elements().any(|w| w == &window) {
                     self.space.map_element(window.clone(), prev.loc, true);

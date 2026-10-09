@@ -258,6 +258,13 @@ impl WsSlide {
         self.spring.settled(now)
     }
 
+    /// Whether output `name` paints the slide at `now`: the slide is still moving
+    /// and covers that output. A settled slide that no render has cleared yet is
+    /// not painted, so an off-screen capture taken in between gets the normal scene.
+    pub fn shows_on(&self, name: &str, now: Instant) -> bool {
+        !self.settled(now) && self.only_output.as_deref().is_none_or(|o| o == name)
+    }
+
     /// Whether the compositor should drop the slide before painting at `now`: it
     /// has come to rest, or the overview is up. The overview never draws the
     /// slide, so keeping it would only keep frames coming at full rate (for
@@ -702,6 +709,17 @@ mod tests {
         // Still a working slide: it ends on the last workspace asked for.
         let end = t0 + ms(5_000);
         assert_eq!(slide.as_ref().unwrap().visible(end), vec![(prev, 0.0)]);
+    }
+
+    #[test]
+    fn settled_slide_is_not_painted() {
+        let t0 = Instant::now();
+        let s = WsSlide::start(&[1, 2], 1, 2, t0, W, Some("DP-1".into())).unwrap();
+        assert!(s.shows_on("DP-1", t0 + ms(50)));
+        assert!(!s.shows_on("HDMI-A-1", t0 + ms(50)));
+        assert!(!s.shows_on("DP-1", t0 + ms(2000)));
+        let all = WsSlide::start(&[1, 2], 1, 2, t0, W, None).unwrap();
+        assert!(all.shows_on("HDMI-A-1", t0 + ms(50)));
     }
 
     #[test]
