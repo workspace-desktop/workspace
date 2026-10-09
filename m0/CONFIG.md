@@ -521,15 +521,17 @@ under "Windows".
 "bars": [ { "id": "top", "blur": false } ]   // per bar; absent or null follows shell.blur
 ```
 
-The compositor blurs what is behind the shell's own layer surfaces on the top and
-overlay layers: bars, the overview dash, the app grid, notifications, the launcher,
-and the popovers they open. It never blurs behind app windows, the wallpaper, the
-screenshot tool, or another program's layer surfaces. The blur shows only where a
-surface draws its body: pixels with less alpha than about half the body's
-(`1 - transparency`) get none, so rounded corners, the gaps between notifications
-and popover shadows stay sharp. `transparency` is also what the shell's GTK
-surfaces use for their own backgrounds, and a bar's `transparency` overrides it
-for that bar.
+The compositor blurs what is behind these layer surfaces on the top and overlay
+layers, and the popovers they open: bars and the overview dash (`theshell-bar:<id>`,
+`theshell-dash:<id>`), the app grid, the launcher and notifications. Nothing else
+gets blur: not app windows, the wallpaper, the screenshot tool, the system
+prompt, the wallpaper's edit HUD, the display identify badges, or another
+program's layer surfaces. The blur shows only where a surface draws its body:
+it fades in between about 0.6 and 0.5 of the body's alpha (`1 - transparency`),
+never starting below 0.15 alpha, so rounded corners, the gaps between
+notifications and popover shadows stay sharp. `transparency` is also what the
+shell's GTK surfaces use for their own backgrounds, and a bar's `transparency`
+overrides it for that bar.
 
 `blurStrength` is clamped to 1..10 and sets how far the blur reaches, in physical
 pixels, so screens of different scales get the same blur per pixel. Each screen

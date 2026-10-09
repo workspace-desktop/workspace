@@ -80,7 +80,7 @@ pub struct BlurCfg {
     /// `shell.blurStrength`, 1..=10.
     pub strength: u8,
     /// `shell.transparency`, 0..=0.8: how see-through shell surfaces are. The
-    /// blur mask threshold follows it (see [`mask_threshold`]).
+    /// blur mask follows it (see [`mask_ramp`]).
     pub transparency: f32,
     /// `bars[]` overrides by bar id.
     pub bars: HashMap<String, BarBlur>,
@@ -195,8 +195,11 @@ fn guarded_strength(strength: u8, level: GuardLevel) -> u8 {
 // ---------------------------------------------------------------------------
 // Which surfaces
 
-/// A shell layer surface by namespace: a bar (or overview dash) with its id, or
-/// another shell surface. `None` for a namespace that never gets blur.
+/// A shell layer surface that gets blur, by namespace: a bar (or overview dash,
+/// see `namespaceFor` in the-bar's surface.js) with its id, or one of the other
+/// surfaces on the list. `None` for everything else. An allowlist, because the
+/// shell has layers that must stay sharp behind: the screenshot and prompt
+/// scrims, the wallpaper's edit HUD, the display identify badges.
 #[derive(Debug, PartialEq)]
 enum ShellSurface<'a> {
     Bar(&'a str),
@@ -204,34 +207,32 @@ enum ShellSurface<'a> {
 }
 
 fn shell_surface(namespace: &str) -> Option<ShellSurface<'_>> {
-    if !namespace.starts_with("theshell-") {
-        return None;
+    // As the-grid, the-launcher and the-notifications set them.
+    const OTHERS: [&str; 3] = ["theshell-grid", "theshell-launcher", "theshell-notifications"];
+    if let Some(id) = namespace.strip_prefix("theshell-bar:").or_else(|| namespace.strip_prefix("theshell-dash:")) {
+        return Some(ShellSurface::Bar(id));
     }
-    // The screenshot tool dims the whole screen and its captures must not change;
-    // the system modal is drawn by its own path; wallpapers live on Background.
-    const NEVER: [&str; 3] = ["theshell-shot", "theshell-prompt", "theshell-wallpaper"];
-    if NEVER.iter().any(|p| namespace.starts_with(p)) {
-        return None;
-    }
-    namespace
-        .strip_prefix("theshell-bar:")
-        .or_else(|| namespace.strip_prefix("theshell-dash:"))
-        .map_or(Some(ShellSurface::Other), |id| Some(ShellSurface::Bar(id)))
+    OTHERS.contains(&namespace).then_some(ShellSurface::Other)
 }
 
-/// The alpha a surface's pixel needs before blur shows under it, from how
-/// see-through the shell draws its bodies. Half the body's alpha puts the blur
-/// edge on the middle of a rounded corner's anti-aliased ramp. Blur fades in
-/// from 0.6 of this value, which leaves out shadows: the popup clip already cuts
-/// a popover's shadow down to its rounded corners, where it stays under 0.2.
-/// Clamped so a body at 0.2 alpha (the most see-through setting) still gets blur.
-pub fn mask_threshold(transparency: f32) -> f32 {
-    (0.5 * (1.0 - transparency.clamp(0.0, 0.8))).clamp(0.1, 0.5)
+/// The most alpha a shell shadow has: the popover shadow peaks at 0.14.
+const SHADOW_MAX: f32 = 0.14;
+
+/// The alpha ramp `(from, to)` over which blur fades in under a surface, from
+/// how see-through the shell draws its bodies (alpha `1 - transparency`). The
+/// top of the ramp is half the body's alpha, which puts the blur edge on the
+/// middle of a rounded corner's anti-aliased edge. It never goes below 0.19,
+/// so a body at 0.2 alpha (the most see-through setting) still gets blur, and
+/// the ramp never starts below 0.15, so shadows at up to [`SHADOW_MAX`] get none.
+pub fn mask_ramp(transparency: f32) -> (f32, f32) {
+    let to = (0.5 * (1.0 - transparency.clamp(0.0, 0.8))).clamp(0.19, 0.5);
+    let from = (0.6 * to).max(SHADOW_MAX + 0.01);
+    (from, to)
 }
 
-/// The mask threshold for a layer surface, or `None` when it gets no blur: not
-/// on Top or Overlay, not a shell namespace, or a bar with `"blur": false`.
-pub fn surface_threshold(cfg: &BlurCfg, namespace: &str, layer: Layer) -> Option<f32> {
+/// The mask ramp for a layer surface, or `None` when it gets no blur: not on
+/// Top or Overlay, not on the list, or a bar with `"blur": false`.
+pub fn surface_mask(cfg: &BlurCfg, namespace: &str, layer: Layer) -> Option<(f32, f32)> {
     if !matches!(layer, Layer::Top | Layer::Overlay) {
         return None;
     }
@@ -245,7 +246,7 @@ pub fn surface_threshold(cfg: &BlurCfg, namespace: &str, layer: Layer) -> Option
         }
         ShellSurface::Other => cfg.transparency,
     };
-    Some(mask_threshold(transparency))
+    Some(mask_ramp(transparency))
 }
 
 /// Whether a `GL_RENDERER` string names a software rasteriser.
@@ -884,8 +885,8 @@ struct Slot {
 }
 
 /// Everything a backdrop's pixels depend on: the surface buffer's commit, the
-/// blur generation, where it is drawn, its clip, its mask threshold and alpha.
-type Sig = (CommitCounter, u64, [i32; 4], [u32; 4], u32, u32);
+/// blur generation, where it is drawn, its clip, its mask ramp and alpha.
+type Sig = (CommitCounter, u64, [i32; 4], [u32; 4], [u32; 2], u32);
 
 /// One output's blur.
 struct OutputBlur {
@@ -1013,26 +1014,26 @@ struct Target {
     /// A popup's window geometry, relative to its surface: GTK draws its shadow
     /// outside of it.
     clip: Option<Rectangle<i32, Logical>>,
-    threshold: f32,
+    mask: (f32, f32),
 }
 
 fn targets(state: &TheCore, view: &Output, cfg: &BlurCfg) -> Vec<Target> {
-    let layers: Vec<(WlSurface, f32)> = {
+    let layers: Vec<(WlSurface, (f32, f32))> = {
         let map = layer_map_for_output(view);
         map.layers()
             .filter(|l| !crate::overview::is_live_modal(state, l.wl_surface()))
-            .filter_map(|l| Some((l.wl_surface().clone(), surface_threshold(cfg, l.namespace(), l.layer())?)))
+            .filter_map(|l| Some((l.wl_surface().clone(), surface_mask(cfg, l.namespace(), l.layer())?)))
             .collect()
     };
     let mut out = Vec::new();
-    for (surface, threshold) in layers {
+    for (surface, mask) in layers {
         if !surface.is_alive() {
             continue;
         }
         for (popup, _) in PopupManager::popups_for_surface(&surface) {
-            out.push(Target { surface: popup.wl_surface().clone(), clip: Some(popup.geometry()), threshold });
+            out.push(Target { surface: popup.wl_surface().clone(), clip: Some(popup.geometry()), mask });
         }
-        out.push(Target { surface, clip: None, threshold });
+        out.push(Target { surface, clip: None, mask });
     }
     out
 }
@@ -1265,13 +1266,13 @@ where
         };
         let (x, y, w, h) = (geo.loc.x as f32 / fw, geo.loc.y as f32 / fh, geo.size.w as f32 / fw, geo.size.h as f32 / fh);
         let blur_rect = [x, y, w, h];
-        let mask_range = [t.threshold * 0.6, t.threshold];
+        let mask_range = [t.mask.0, t.mask.1];
         let sig: Sig = (
             inner.current_commit(),
             generation,
             [geo.loc.x, geo.loc.y, geo.size.w, geo.size.h],
             clip.map(f32::to_bits),
-            t.threshold.to_bits(),
+            [t.mask.0.to_bits(), t.mask.1.to_bits()],
             alpha.to_bits(),
         );
         let oid = t.surface.id();
@@ -1387,20 +1388,24 @@ mod tests {
     #[test]
     fn namespaces() {
         let cfg = BlurCfg::default();
-        let thr = mask_threshold(cfg.transparency);
-        assert_eq!(surface_threshold(&cfg, "theshell-bar:top", Layer::Top), Some(thr));
-        assert_eq!(surface_threshold(&cfg, "theshell-dash:dock", Layer::Overlay), Some(thr));
-        assert_eq!(surface_threshold(&cfg, "theshell-grid", Layer::Overlay), Some(thr));
-        assert_eq!(surface_threshold(&cfg, "theshell-notifications", Layer::Top), Some(thr));
-        assert_eq!(surface_threshold(&cfg, "theshell-launcher", Layer::Overlay), Some(thr));
+        let thr = mask_ramp(cfg.transparency);
+        assert_eq!(surface_mask(&cfg, "theshell-bar:top", Layer::Top), Some(thr));
+        assert_eq!(surface_mask(&cfg, "theshell-dash:dock", Layer::Overlay), Some(thr));
+        assert_eq!(surface_mask(&cfg, "theshell-grid", Layer::Overlay), Some(thr));
+        assert_eq!(surface_mask(&cfg, "theshell-notifications", Layer::Top), Some(thr));
+        assert_eq!(surface_mask(&cfg, "theshell-launcher", Layer::Overlay), Some(thr));
         // Never the lower layers, other clients, or the excluded shell surfaces.
-        assert_eq!(surface_threshold(&cfg, "theshell-bar:top", Layer::Bottom), None);
-        assert_eq!(surface_threshold(&cfg, "theshell-bar:top", Layer::Background), None);
-        assert_eq!(surface_threshold(&cfg, "waybar", Layer::Top), None);
-        assert_eq!(surface_threshold(&cfg, "xtheshell-bar:top", Layer::Top), None);
-        assert_eq!(surface_threshold(&cfg, "theshell-shot", Layer::Overlay), None);
-        assert_eq!(surface_threshold(&cfg, "theshell-prompt-abc", Layer::Overlay), None);
-        assert_eq!(surface_threshold(&cfg, "theshell-wallpaper:DP-1", Layer::Top), None);
+        assert_eq!(surface_mask(&cfg, "theshell-bar:top", Layer::Bottom), None);
+        assert_eq!(surface_mask(&cfg, "theshell-bar:top", Layer::Background), None);
+        assert_eq!(surface_mask(&cfg, "waybar", Layer::Top), None);
+        assert_eq!(surface_mask(&cfg, "xtheshell-bar:top", Layer::Top), None);
+        assert_eq!(surface_mask(&cfg, "theshell-shot", Layer::Overlay), None);
+        assert_eq!(surface_mask(&cfg, "theshell-prompt-abc", Layer::Overlay), None);
+        assert_eq!(surface_mask(&cfg, "theshell-wallpaper:DP-1", Layer::Top), None);
+        assert_eq!(surface_mask(&cfg, "theshell-edit-hud", Layer::Overlay), None);
+        assert_eq!(surface_mask(&cfg, "theshell-identify", Layer::Overlay), None);
+        assert_eq!(surface_mask(&cfg, "theshell-grid-x", Layer::Overlay), None);
+        assert_eq!(surface_mask(&cfg, "theshell-", Layer::Top), None);
     }
 
     #[test]
@@ -1409,24 +1414,26 @@ mod tests {
             "shell": { "transparency": 0.0 },
             "bars": [ { "id": "top", "blur": false }, { "id": "dock", "transparency": 0.8 } ]
         }));
-        assert_eq!(surface_threshold(&cfg, "theshell-bar:top", Layer::Top), None);
-        assert_eq!(surface_threshold(&cfg, "theshell-dash:top", Layer::Top), None, "the dash form of the same bar");
-        assert_eq!(surface_threshold(&cfg, "theshell-bar:dock", Layer::Top), Some(mask_threshold(0.8)));
-        assert_eq!(surface_threshold(&cfg, "theshell-bar:other", Layer::Top), Some(mask_threshold(0.0)));
+        assert_eq!(surface_mask(&cfg, "theshell-bar:top", Layer::Top), None);
+        assert_eq!(surface_mask(&cfg, "theshell-dash:top", Layer::Top), None, "the dash form of the same bar");
+        assert_eq!(surface_mask(&cfg, "theshell-bar:dock", Layer::Top), Some(mask_ramp(0.8)));
+        assert_eq!(surface_mask(&cfg, "theshell-bar:other", Layer::Top), Some(mask_ramp(0.0)));
     }
 
     #[test]
     fn the_mask_takes_bodies_and_leaves_shadows() {
-        // The default body (alpha 0.75) and an opaque one leave the popover shadow
-        // (up to about 0.3 next to the body) out; the most see-through body (0.2)
-        // still gets blur.
-        for t in [0.0, 0.25] {
-            let thr = mask_threshold(t);
-            assert!(thr * 0.6 > 0.2, "shadows stay under the ramp at transparency {t}");
-            assert!(thr <= 1.0 - t, "the body is over the threshold at transparency {t}");
+        // Bodies are drawn at 1 - transparency (0.92 or more while blur is off);
+        // the popover shadow peaks at 0.14. Every setting keeps the shadow under
+        // the ramp and the body over it.
+        for i in 0..=80 {
+            let t = i as f32 / 100.0;
+            let (from, to) = mask_ramp(t);
+            assert!(from > SHADOW_MAX, "the shadow gets no blur at transparency {t}");
+            assert!(from < to, "a ramp, not a step, at transparency {t}");
+            assert!(to <= 1.0 - t, "the body gets full blur at transparency {t}");
         }
-        assert!(mask_threshold(0.8) <= 0.2);
-        assert!(mask_threshold(5.0) >= 0.1);
+        assert_eq!(mask_ramp(5.0), mask_ramp(0.8));
+        assert_eq!(mask_ramp(-1.0), mask_ramp(0.0));
     }
 
     #[test]
@@ -1622,7 +1629,7 @@ mod tests {
             }
         }
         let mask = renderer.import_memory(&mask, Fourcc::Abgr8888, (64, 64).into(), false).unwrap();
-        let thr = mask_threshold(0.25);
+        let (from, to) = mask_ramp(0.25);
         let backdrop = BlurElement {
             id: Id::new(),
             commit: CommitCounter::default(),
@@ -1636,7 +1643,7 @@ mod tests {
             clip: [0.0, 0.0, 1.0, 1.0],
             halfpixel: [0.5 / 16.0, 0.5 / 16.0],
             offset,
-            mask_range: [thr * 0.6, thr],
+            mask_range: [from, to],
         };
         let mut out = texture(&mut renderer, 64, 64).unwrap();
         {
