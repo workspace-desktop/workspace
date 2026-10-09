@@ -392,12 +392,25 @@ const SHARE: f32 = 0.8;
 pub struct Guard {
     level: GuardLevel,
     samples: HashMap<String, VecDeque<(Instant, Duration, Work)>>,
+    /// Every output's samples together: blur frames spread over several
+    /// screens still share one compositor thread.
+    global: VecDeque<(Instant, Duration)>,
 }
 
 impl Default for Guard {
     fn default() -> Self {
-        Self { level: GuardLevel::Full, samples: HashMap::new() }
+        Self { level: GuardLevel::Full, samples: HashMap::new(), global: VecDeque::new() }
     }
+}
+
+/// Whether `samples` (oldest first, all within the window) took more than
+/// [`SHARE`] of the window together, each counted up to `cap`, spread over at
+/// least half of it.
+fn hogs_the_time(samples: impl Iterator<Item = (Instant, Duration)> + Clone, at: Instant, cap: Duration) -> bool {
+    let count = samples.clone().count();
+    let span = samples.clone().next().map_or(Duration::ZERO, |(t, _)| at.saturating_duration_since(t));
+    let share: Duration = samples.map(|(_, d)| d.min(cap)).sum();
+    count >= GUARD_MIN_SAMPLES && span >= GUARD_WINDOW / 2 && share > GUARD_WINDOW.mul_f32(SHARE)
 }
 
 /// Whether `samples` (oldest first) are slow and sustained: their median is
@@ -449,10 +462,15 @@ impl Guard {
         let all: Vec<(Instant, Duration)> = window.iter().map(|(t, d, _)| (*t, *d)).collect();
         let redraws: Vec<(Instant, Duration)> =
             window.iter().filter(|(_, _, w)| *w == Work::Redraw).map(|(t, d, _)| (*t, *d)).collect();
-        let span = all.first().map_or(Duration::ZERO, |(t, _)| at.saturating_duration_since(*t));
-        let share: Duration = all.iter().map(|(_, d)| (*d).min(SHARE_CAP)).sum();
-        let hogging = all.len() >= GUARD_MIN_SAMPLES && span >= GUARD_WINDOW / 2 && share > GUARD_WINDOW.mul_f32(SHARE);
-        if !(slow_and_sustained(&all) || slow_and_sustained(&redraws) || hogging) {
+        let hogging = hogs_the_time(all.iter().copied(), at, SHARE_CAP);
+        self.global.push_back((at, took));
+        while self.global.front().is_some_and(|(t, _)| at.saturating_duration_since(*t) > GUARD_WINDOW) {
+            self.global.pop_front();
+        }
+        // Across outputs each sample counts up to HEAVY_CAP: frames that rotate
+        // over the screens can each be long without any one screen seeing many.
+        let hogging_all = hogs_the_time(self.global.iter().copied(), at, HEAVY_CAP);
+        if !(slow_and_sustained(&all) || slow_and_sustained(&redraws) || hogging || hogging_all) {
             return None;
         }
         Some(self.step_down())
@@ -470,6 +488,7 @@ impl Guard {
             _ => GuardLevel::Off,
         };
         self.samples.clear();
+        self.global.clear();
         self.level
     }
 
@@ -477,6 +496,7 @@ impl Guard {
     pub fn reset(&mut self) {
         self.level = GuardLevel::Full;
         self.samples.clear();
+        self.global.clear();
     }
 }
 
@@ -2815,6 +2835,29 @@ mod tests {
             assert_eq!(g.record("DP-1", t + Duration::from_millis(16 * i), Duration::from_millis(40), Work::Redraw), None);
         }
         assert_eq!(g.record("DP-1", t + Duration::from_millis(1100), Duration::from_millis(1), Work::Composite), None);
+    }
+
+    #[test]
+    fn blur_frames_rotating_over_screens_trip_the_guard() {
+        // 450 ms blur redraws every 500 ms, taking turns on three screens: no
+        // screen alone sees enough, together they take 90% of the time.
+        let mut g = Guard::default();
+        let mut t = Instant::now();
+        let mut stepped = None;
+        for i in 0..12 {
+            t += Duration::from_millis(500);
+            let out = ["DP-1", "DP-2", "HDMI-1"][i % 3];
+            stepped = stepped.or(g.record(out, t, Duration::from_millis(450), Work::Redraw));
+        }
+        assert_eq!(stepped, Some(GuardLevel::Reduced));
+        // Three healthy screens at 60 fps each do not.
+        let mut g = Guard::default();
+        let mut t = Instant::now();
+        for i in 0..600 {
+            t += Duration::from_millis(5);
+            let out = ["DP-1", "DP-2", "HDMI-1"][i % 3];
+            assert_eq!(g.record(out, t, Duration::from_millis(3), Work::Composite), None);
+        }
     }
 
     #[test]
