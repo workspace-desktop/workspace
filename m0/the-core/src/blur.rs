@@ -328,7 +328,8 @@ const SANE: i32 = 1 << 24;
 
 /// Whether `r` is inside [`SANE`] bounds.
 fn sane<K>(r: Rectangle<i32, K>) -> bool {
-    [r.loc.x, r.loc.y].iter().all(|v| v.abs() <= SANE) && [r.size.w, r.size.h].iter().all(|v| (0..=SANE).contains(v))
+    [r.loc.x, r.loc.y].iter().all(|v| (-SANE..=SANE).contains(v))
+        && [r.size.w, r.size.h].iter().all(|v| (0..=SANE).contains(v))
 }
 
 // ---------------------------------------------------------------------------
@@ -1948,6 +1949,7 @@ mod tests {
         assert_eq!(e.size.w, i32::MAX);
         assert!(!sane(huge));
         assert!(!sane(Rectangle::<i32, Logical>::new((1_500_000_000, 0).into(), (1_500_000_000, 1).into())));
+        assert!(!sane(r(i32::MIN, 0, 10, 10)));
         assert!(sane(r(-100, 0, 2560, 1440)));
     }
 
