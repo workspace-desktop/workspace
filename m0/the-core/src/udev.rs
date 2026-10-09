@@ -237,7 +237,7 @@ pub struct SurfaceData {
     /// see [`PlaneCommits`].
     pub last_planes: Option<PlaneCommits>,
     /// For the queued flip, when its frame started and how long composing took,
-    /// if that frame redrew the blur. Its flip completion tells the blur's
+    /// if that frame did blur work. Its flip completion tells the blur's
     /// frame-time guard whether the GPU kept up (see `crate::blur::flip_cost`).
     pub blur_flip: Option<(std::time::Instant, Duration)>,
     global: GlobalId,

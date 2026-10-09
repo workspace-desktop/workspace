@@ -528,8 +528,10 @@ gets blur: not app windows, the wallpaper, the screenshot tool, the system
 prompt, the wallpaper's edit HUD, or the display identify badges. The compositor
 goes by the namespace a layer surface names itself with, so another program can
 claim one of these names and get blur too. It still gets no more than the
-shell does: one blur per screen per frame, and the frame-time guard below turns
-blur down if that costs too much. The blur shows only where a surface draws its body:
+shell does: one blur per screen per frame, blurred surfaces covering at most
+twice the screen's area (the front-most ones first), and the frame-time guard
+below turns blur down if that costs too much. A surface whose transparency is 0
+is opaque and gets no blur. The blur shows only where a surface draws its body:
 it fades in between about 0.3 and 0.5 of the body's alpha (`1 - transparency`),
 never starting below 0.15 alpha, so rounded corners, the gaps between
 notifications and popover shadows stay sharp. `transparency` is also what the
@@ -540,8 +542,8 @@ overrides it for that bar.
 pixels, so screens of different scales get the same blur per pixel. Each screen
 redraws its blur only when something behind a blurred surface changes close
 enough to show in it; a still desktop costs no blur work. Blur stays off on
-software rendering (llvmpipe, softpipe, swrast). When frames that redraw the
-blur take longer than 14 ms for two seconds, the compositor halves the strength,
+software rendering (llvmpipe, softpipe, swrast, SwiftShader). When frames with
+blur work take longer than 14 ms for two seconds, the compositor halves the strength,
 and turns blur off if that is still too slow. It tries full blur again after
 the next save of `config.json`, whatever it changes, or a change of screens. `org.theshell.Core1.BlurActive`
 says whether blur is on: it turns on once a blurred backdrop is drawn, and one
