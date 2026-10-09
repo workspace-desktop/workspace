@@ -66,29 +66,6 @@ impl WorkspacePolicy {
     }
 }
 
-/// An in-flight workspace-switch slide: the OLD workspace's (stashed) windows
-/// glide out while the new ones glide in, GNOME-style. Purely visual — input,
-/// focus and the bus all see the switch instantly; this only affects how the
-/// next ~quarter second is painted.
-pub struct WsSlide {
-    /// The workspace we switched away from (its `stashed` windows are drawn).
-    pub from: usize,
-    /// +1 = moved to a higher index (new content enters from the right, or from
-    /// below on a screen whose strip is vertical; the renderer asks per output).
-    pub dir: i32,
-    pub since: std::time::Instant,
-    /// When set, only this output slides. Under `layout.workspacesOnlyOnPrimary` a
-    /// switch changes the primary's window set and nothing else, so animating the
-    /// other screens shows motion that corresponds to no change: their own windows
-    /// were yanked off-screen and glided back over a still wallpaper. `None` means
-    /// every output slides, which is right when every output changed.
-    pub only_output: Option<String>,
-}
-
-/// Slide duration. Matches the overview zoom's feel; long enough to read the
-/// motion, short enough to never gate input (which is not blocked anyway).
-pub const WS_SLIDE_MS: u64 = 220;
-
 impl TheCore {
     /// How many workspaces THIS output participates in, for the overview's strip.
     ///
@@ -109,30 +86,34 @@ impl TheCore {
     ///
     /// The slide is one piece of global state consumed by a per-output render loop, so
     /// without asking per output every screen animates a change that happened on one.
+    /// Workspaces are global, so every output that follows them reads the same
+    /// position; each converts it with its own axis and size.
     pub fn ws_slide_active_for(&self, output: &smithay::output::Output) -> bool {
-        if !self.ws_slide_anim_active() {
-            return false;
-        }
-        match self.ws_slide.as_ref().and_then(|s| s.only_output.as_deref()) {
-            Some(name) => output.name() == name,
-            None => true,
+        match self.ws_slide.as_ref() {
+            None => false,
+            Some(s) => s.only_output.as_deref().is_none_or(|name| output.name() == name),
         }
     }
 
-    /// Raw slide progress in `[0, 1]`; 1.0 = settled (or no slide at all).
-    pub fn ws_slide_progress(&self) -> f32 {
-        self.ws_slide
-            .as_ref()
-            .map(|s| {
-                (s.since.elapsed().as_millis() as f32 / WS_SLIDE_MS as f32).clamp(0.0, 1.0)
-            })
-            .unwrap_or(1.0)
-    }
-
-    /// True while slide frames still need painting (drives the bounded
-    /// keep-painting burst in both backends, like the overview zoom).
+    /// True while a slide exists. Both backends keep requesting frames while it
+    /// does; the frame that finds it settled clears it ([`Self::ws_slide_tick`]) and
+    /// paints the normal scene, after which the redraws stop.
     pub fn ws_slide_anim_active(&self) -> bool {
-        self.ws_slide.is_some() && self.ws_slide_progress() < 1.0
+        self.ws_slide.is_some()
+    }
+
+    /// Drop a slide that has come to rest or sits under the overview. Called at the
+    /// top of each output render, before the scene is chosen, so the settled frame
+    /// is the normal 1:1 one.
+    pub fn ws_slide_tick(&mut self) {
+        let showing = self.overview.showing;
+        if self
+            .ws_slide
+            .as_ref()
+            .is_some_and(|s| s.should_clear(std::time::Instant::now(), showing))
+        {
+            self.ws_slide = None;
+        }
     }
 
     /// Switch to workspace `requested` (wrapped into `0..WORKSPACE_COUNT`).
@@ -163,15 +144,25 @@ impl TheCore {
         let only_primary = crate::state::layout_config().workspaces_only_on_primary;
         let primary = self.layout_output_name();
 
-        // Arm the visual slide (desktop only: the overview recomposition has its
-        // own presentation, and mixing the two scenes would double-animate).
-        if !self.overview.showing && !self.shared.reduced_animations() {
-            self.ws_slide = Some(WsSlide {
-                from: self.active_workspace,
-                dir: if target > self.active_workspace { 1 } else { -1 },
-                since: std::time::Instant::now(),
-                only_output: only_primary.then(|| primary.clone()),
-            });
+        // Arm or retarget the visual slide (desktop only: the overview recomposition
+        // has its own presentation, and mixing the two scenes would double-animate).
+        // A switch during a running slide carries on from its position and speed.
+        // The row is captured before the dynamic-workspace cleanup below can drop
+        // the workspace being left; the slide keeps that one as an empty gap.
+        if let (Some(from), Some(to)) = (
+            self.workspaces.get(self.active_workspace).map(|w| w.stable_id),
+            self.workspaces.get(target).map(|w| w.stable_id),
+        ) {
+            crate::ws_slide::arm(
+                &mut self.ws_slide,
+                !self.overview.showing && !self.shared.reduced_animations(),
+                self.workspaces.iter().map(|w| w.stable_id).collect(),
+                from,
+                to,
+                std::time::Instant::now(),
+                crate::ws_slide::slide_omega(),
+                only_primary.then(|| primary.clone()),
+            );
         } else {
             self.ws_slide = None;
         }

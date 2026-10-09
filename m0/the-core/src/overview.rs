@@ -821,6 +821,12 @@ impl TheCore {
         self.overview.drag = None; // a stage change abandons any in-flight drag
         self.clear_overview_search(); // a fresh entry/leave starts with no query
         self.overview.showing = show;
+        if show {
+            // The overview never paints the workspace-switch slide: end it here so
+            // it neither keeps the frames coming underneath nor reappears mid-flight
+            // when the overview closes.
+            self.ws_slide = None;
+        }
         // Map/unmap the GNOME-dash layers to match: shown only while the overview is.
         self.reconcile_dash_layers();
         if show {
@@ -1933,13 +1939,18 @@ fn inflate(r: Rectangle<i32, Logical>, d: i32) -> Rectangle<i32, Logical> {
 /// bar chrome → thumbnails (content, then ring) → the window spread → the fading
 /// 1:1 wallpaper → the backdrop. Handed straight to the damage tracker (bypasses
 /// `space::render_output`, which composites 1:1).
-/// The workspace-switch SLIDE scene: both workspaces' windows glide horizontally
-/// over a static wallpaper, under static bars — GNOME's switch feel. Reuses the
+/// The workspace-switch SLIDE scene: the workspaces on screen glide along the strip
+/// axis over a static wallpaper, under static bars, GNOME's switch feel. Reuses the
 /// overview's composition toolkit (surface trees, stashed scenes, wrap_into's
 /// scale-1 relocation) and renders through the same damage-tracked path.
 ///
-/// Clears `state.ws_slide` itself once settled, so the backends' render branch
-/// condition (`ws_slide_anim_active`) goes false and the normal 1:1 path resumes.
+/// The slide is a position along the workspace row ([`crate::ws_slide`]); usually
+/// two workspaces are partly on screen. The active one draws from the live Space,
+/// any other from its `stashed` list: those are the same live surfaces with their
+/// last committed buffers, so a workspace passed through mid-burst costs no more
+/// than the one being left and needs no snapshot. A workspace that collapsed during
+/// the slide draws nothing (it was empty). The backends clear the settled slide
+/// ([`TheCore::ws_slide_tick`]) before choosing the scene, so this never has to.
 pub fn slide_elements<R>(
     state: &mut TheCore,
     renderer: &mut R,
@@ -1952,22 +1963,15 @@ where
     let Some(out_geo) = state.space.output_geometry(output) else {
         return Vec::new();
     };
-    let oscale = output.current_scale().fractional_scale();
-    let full = out_geo.size;
-    let p = state.ws_slide_progress();
     let Some(slide) = state.ws_slide.as_ref() else {
         return Vec::new();
     };
-    // p can cross 1.0 between the caller's branch check and here: render the
-    // SETTLED scene (offsets zero, old workspace fully out) rather than an empty
-    // frame, and clear the slide so the next frame takes the normal 1:1 path.
-    let e = crate::overlay::ease_out_cubic(p);
-    let dir = slide.dir as f64;
-    let from = slide.from;
+    let visible = slide.visible(std::time::Instant::now());
+    let oscale = output.current_scale().fractional_scale();
+    let full = out_geo.size;
     // Each screen slides along ITS OWN strip's axis: with per-output bars a side
     // screen may have a top strip while the primary has a column.
     let vertical = state.strip_edge_for(output).vertical();
-    // New content: enters from dir side, settles at 0. Old: leaves opposite.
     // Window/stash locations are GLOBAL Space coordinates; the overview's
     // composition frame is OUTPUT-LOCAL — subtract the output origin at the
     // SOURCE (each element's location), never by shifting the dest rect: dest
@@ -1976,18 +1980,10 @@ where
     let origin = out_geo.loc;
     // Along the strip's axis: sideways under a top strip, up/down under a side
     // strip, so the desktop moves the way the overview's thumbnails are laid out.
+    // A higher workspace sits to the right (or below).
     let extent = if vertical { full.h } else { full.w } as f64;
-    let new_off = (dir * extent * (1.0 - e as f64)) as i32;
-    let old_off = (-dir * extent * e as f64) as i32;
-    let (dx_new, dy_new, dx_old, dy_old) = if vertical {
-        (0, new_off, 0, old_off)
-    } else {
-        (new_off, 0, old_off, 0)
-    };
-    let from_valid = from < state.workspaces.len();
-    if p >= 1.0 {
-        state.ws_slide = None;
-    }
+    let active_id = state.workspaces.get(state.active_workspace).map(|w| w.stable_id);
+    let own_name = output.name();
 
     let mut out: Vec<OverviewElement<R>> = Vec::new();
 
@@ -2007,54 +2003,47 @@ where
         }
     }
 
-    // 2. The NEW (live) workspace's windows, offset by dx_new. Space order is
-    //    back-to-front; the element list wants front-to-back.
-    {
-        let mut elems = Vec::new();
-        let windows: Vec<(Window, Point<i32, Logical>)> = state
-            .space
-            .elements()
-            .rev()
-            .map(|w| {
-                let loc = state.space.element_location(w).unwrap_or_default() - origin;
-                (w.clone(), loc)
-            })
-            .collect();
-        for (w, loc) in windows {
-            window_elements(renderer, &w, loc, 1.0, oscale, &mut elems);
-        }
-        wrap_into(
-            elems,
-            full,
-            Rectangle::new((dx_new, dy_new).into(), full),
-            oscale,
-            &mut out,
-        );
+    // 2. Each workspace on screen, shifted by its offset and cropped to its own
+    //    screen-sized tile, so neighbours never overlap.
+    for (id, off) in visible {
+        let shift = (off * extent).round() as i32;
+        let dest = if vertical {
+            Rectangle::new((0, shift).into(), full)
+        } else {
+            Rectangle::new((shift, 0).into(), full)
+        };
+        let elems = if Some(id) == active_id {
+            // The live Space: back-to-front, the element list wants front-to-back.
+            let mut elems = Vec::new();
+            let windows: Vec<(Window, Point<i32, Logical>)> = state
+                .space
+                .elements()
+                .rev()
+                .map(|w| {
+                    let loc = state.space.element_location(w).unwrap_or_default() - origin;
+                    (w.clone(), loc)
+                })
+                .collect();
+            for (w, loc) in windows {
+                window_elements(renderer, &w, loc, 1.0, oscale, &mut elems);
+            }
+            elems
+        } else if let Some(ws) = state.workspaces.iter().find(|w| w.stable_id == id) {
+            stashed_scene(
+                renderer,
+                &ws.stashed,
+                origin,
+                1.0,
+                oscale,
+                &|w, loc| state.stash_belongs_to(w, loc, &own_name),
+            )
+        } else {
+            continue;
+        };
+        wrap_into(elems, full, dest, oscale, &mut out);
     }
 
-    // 3. The OLD workspace's stashed windows, gliding out by dx_old. The
-    //    workspace list can SHRINK mid-slide (dynamic workspaces) — skip rather
-    //    than index out of bounds.
-    if from_valid {
-        let own_name = output.name();
-        let elems = stashed_scene(
-            renderer,
-            &state.workspaces[from].stashed,
-            origin,
-            1.0,
-            oscale,
-            &|w, loc| state.stash_belongs_to(w, loc, &own_name),
-        );
-        wrap_into(
-            elems,
-            full,
-            Rectangle::new((dx_old, dy_old).into(), full),
-            oscale,
-            &mut out,
-        );
-    }
-
-    // 4. The wallpaper (Bottom + Background layers) — static under everything.
+    // 3. The wallpaper (Bottom + Background layers), static under everything.
     {
         let mut elems = Vec::new();
         wallpaper_elements(renderer, output, 1.0, oscale, &mut elems);

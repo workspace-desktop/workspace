@@ -268,7 +268,7 @@ pub struct TheCore {
     pub pending_vt_release: std::collections::HashMap<(String, u32), std::time::Instant>,
     /// In-flight workspace-switch slide (purely visual; the logical switch is
     /// instant). `None` when settled. See workspace.rs / overview.rs.
-    pub ws_slide: Option<crate::workspace::WsSlide>,
+    pub ws_slide: Option<crate::ws_slide::WsSlide>,
     /// wl_surfaces whose zwlr_layer_surface role object the client has destroyed.
     /// smithay 0.7.0 resets their cached layer state to size 0×0 / no anchors but
     /// leaves its validating pre-commit hook installed, so the client's perfectly

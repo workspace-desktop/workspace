@@ -48,6 +48,7 @@ pub mod udev;
 pub mod windows;
 pub mod winit;
 pub mod workspace;
+pub mod ws_slide;
 
 use smithay::reexports::{
     calloop::EventLoop,
