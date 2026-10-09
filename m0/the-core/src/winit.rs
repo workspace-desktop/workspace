@@ -255,7 +255,7 @@ pub fn init_winit(
                     // FRAME — None — never unwind the calloop thread and kill the session.
                     // We still fall through to the cleanup below (refresh / popups /
                     // flush_clients) so a dropped frame doesn't stall clients.
-                    let mut blur_redrew = false;
+                    let mut blur_work = None;
                     let render_result = match backend.bind() {
                         Err(e) => {
                             tracing::error!(?e, "winit: bind failed; skipping frame");
@@ -328,7 +328,7 @@ pub fn init_winit(
                                     .map(WinitSceneElements::Scene),
                             );
                         }
-                        blur_redrew = crate::blur::apply(
+                        blur_work = crate::blur::apply(
                             state,
                             renderer,
                             &output,
@@ -399,7 +399,7 @@ pub fn init_winit(
                             state.perf.record_frame(frame_started.elapsed());
                             let refresh = output.current_mode().map_or(60_000, |m| m.refresh);
                             let cost = crate::blur::flip_cost(frame_started.elapsed(), composed, refresh);
-                            crate::blur::note_frame(state, &output, cost, blur_redrew);
+                            crate::blur::note_frame(state, &output, cost, blur_work);
                         } else {
                             state.perf.record_skip();
                         }
