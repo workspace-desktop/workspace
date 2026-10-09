@@ -421,6 +421,9 @@ app.connect('activate', () => {
         .grid-cell { border-radius: 16px; padding: 12px; }
         .row-drop { border: 3px solid rgba(64, 217, 115, 0.95); border-radius: 10px;
                     background: rgba(64, 217, 115, 0.12); }
+        /* The row outlines only the card under a dragged app (.row-drop), not
+           itself: no stock drop-target highlight around the whole band. */
+        .row-zone:drop(active) { box-shadow: none; outline: none; border: none; background: none; }
         .grid-cell:hover { background: rgba(255, 255, 255, 0.08); }
         .grid-cell.drop-hover { background: rgba(80, 110, 255, 0.25); }
         .page-dot { min-width: 10px; min-height: 10px; border-radius: 6px; padding: 0;
@@ -481,6 +484,7 @@ app.connect('activate', () => {
     // another workspace switches to it and stays, a click on the current one (or
     // between them) leaves; an app dropped on one launches there.
     const rowZone = new Gtk.Fixed({ hexpand: true });
+    rowZone.add_css_class('row-zone');
     root.append(rowZone);
     // The card a dragged app would land on, outlined.
     const dropRing = new Gtk.Box({ visible: false, can_target: false });
@@ -513,11 +517,14 @@ app.connect('activate', () => {
         const [wx, wy] = toWindow(0, 0);
         return [wx, wy];
     };
-    let ringOn = -2;
+    // What the outline shows now, so pointer motion over one card changes nothing
+    // until the card or its place (a fresh GridLayout) changes.
+    let ringOn = '';
     const showRing = (i) => {
-        if (i === ringOn) return;
-        ringOn = i;
-        const c = i !== null && i >= 0 ? grid.cards[i] : null;
+        const c = i !== null && i >= 0 && grid.cards ? grid.cards[i] : null;
+        const key = c ? `${c.x},${c.y},${c.w},${c.h}` : '';
+        if (key === ringOn) return;
+        ringOn = key;
         if (!c) {
             dropRing.set_visible(false);
             return;
@@ -533,6 +540,14 @@ app.connect('activate', () => {
         return i === -1 ? 0 : Gdk.DragAction.MOVE;
     });
     rowDrop.connect('leave', () => showRing(null));
+    // Ask for the cards' places again as a drag comes in: the Core answers with
+    // the row exactly as it is drawn now.
+    rowDrop.connect('enter', (_t, x, y) => {
+        fetchLayout();
+        const i = cardAt(...toWindow(x, y));
+        showRing(i);
+        return i === -1 ? 0 : Gdk.DragAction.MOVE;
+    });
     rowDrop.connect('drop', (_t, value, x, y) => {
         showRing(null);
         const a = byId.get(`${value}`);

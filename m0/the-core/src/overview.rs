@@ -601,6 +601,10 @@ impl StageAnim {
     }
 }
 
+/// The app grid row as drawn: output name, workspace count, current workspace,
+/// and the cards.
+pub type DrawnRow = (String, usize, usize, Vec<Rectangle<i32, Logical>>);
+
 /// The overview state machine (HIDDEN, WINDOW_PICKER, APP_GRID).
 pub struct OverviewMode {
     /// Target stage is not HIDDEN. What is on screen comes from [`Self::anim`].
@@ -647,6 +651,11 @@ pub struct OverviewMode {
     /// exit frames read this cache instead (interior mutability: the render path
     /// computes insets through `&TheCore`).
     pub scene_chrome: std::cell::Cell<Chrome>,
+    /// The app grid row's cards as last drawn settled, with the output, the
+    /// workspace count and the current workspace they were drawn for:
+    /// `GridLayout` serves these, so the grid's hit tests and drop outline match
+    /// the picture exactly.
+    pub grid_cards_drawn: Option<DrawnRow>,
 }
 
 impl Default for OverviewMode {
@@ -667,6 +676,7 @@ impl Default for OverviewMode {
             icon_worker: crate::iconload::IconWorker::default(),
             app_label_cache: std::collections::HashMap::new(),
             scene_chrome: std::cell::Cell::new(Chrome::default()),
+            grid_cards_drawn: None,
         }
     }
 }
@@ -983,8 +993,17 @@ impl TheCore {
         ] {
             m.insert(k.to_string(), v);
         }
+        // The cards as drawn, when the last settled app grid frame on this screen
+        // was for the same workspaces; else as laid out now.
+        let drawn = self
+            .overview
+            .grid_cards_drawn
+            .as_ref()
+            .filter(|(o, count, active, _)| *o == output.name() && *count == n && *active == self.active_workspace)
+            .map(|(_, _, _, cards)| cards);
+        let cards = drawn.unwrap_or(&lay.cards);
         if n > 0 {
-            for (i, c) in lay.cards.iter().enumerate() {
+            for (i, c) in cards.iter().enumerate() {
                 m.insert(format!("cardX{i}"), c.loc.x);
                 m.insert(format!("cardY{i}"), c.loc.y);
                 m.insert(format!("cardW{i}"), c.size.w);
@@ -1422,11 +1441,15 @@ impl Geo {
             let col_x = if on_left { left + sp } else { w - right - sp - col_w };
             let box_top = search_bottom + sp;
             let box_h = (box_bottom - box_top).max(1.0);
-            picker_clip = RectF::new(0.0, box_top, w, (h - box_top).max(1.0));
+            // The neighbours show inside the box only (GNOME clips its workspaces
+            // to their box): above, not under the search field, and below, not
+            // under a dash. The card leaves room for an equal sliver of each.
+            picker_clip = RectF::new(0.0, box_top, w, box_h);
+            let peek = (box_h * 0.08).max(24.0);
             let share = if n > 0 { sp + col_w } else { 0.0 };
             let box_x = left + if on_left { share } else { 0.0 };
             let box_w = (inner_w - share).max(1.0);
-            let (cw, ch) = fit(w, h, box_w - 2.0 * sp, box_h - 2.0 * min_sp);
+            let (cw, ch) = fit(w, h, box_w - 2.0 * sp, box_h - 2.0 * (min_sp + peek));
             picker = RectF::new(box_x + (box_w - cw) / 2.0, box_top + (box_h - ch) / 2.0, cw, ch);
             let spacing = ((box_h - ch) / 2.0 - ch * 0.4).clamp(min_sp, WORKSPACE_MAX_SPACING);
             picker_step = ch + spacing;
@@ -2516,6 +2539,14 @@ pub fn overview_elements(
     // Resolved before any layer map is locked below (grid_output takes them).
     let weights = state.overview_weights_for(output);
     let lay = layout(full, chrome, ws_count, state.active_workspace, weights);
+    if weights == settled(APP_GRID) && ws_count > 0 {
+        let fresh = state.overview.grid_cards_drawn.as_ref().is_some_and(|(o, n, a, c)| {
+            *o == own_name && *n == ws_count && *a == state.active_workspace && *c == lay.cards
+        });
+        if !fresh {
+            state.overview.grid_cards_drawn = Some((own_name.clone(), ws_count, state.active_workspace, lay.cards.clone()));
+        }
+    }
     let picker_here = state.picker_target_on(Some(output));
     let pill_alpha = lay.pill_alpha;
     let dark = state.overview.dark;
@@ -2684,8 +2715,12 @@ pub fn overview_elements(
             );
             state.overview.search_pill = Some((cache_key.clone(), text_w, buf));
         }
-        // Text first (front), then its background (behind).
-        if let Some((_, _, buf)) = &state.overview.search_pill {
+        // Text first (front), then its background (behind). While the app grid
+        // client's own field is part of the picture its text is the one shown:
+        // the two fields lay their text out differently (the client's has a
+        // search icon), and two cross-fading placeholders read as double text.
+        let grid_field_in = lay.grid_alpha > 0.002;
+        if let Some((_, _, buf)) = state.overview.search_pill.as_ref().filter(|_| !grid_field_in) {
             if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 Point::<i32, Logical>::from((px + SEARCH_PILL_PAD, py))
@@ -3492,15 +3527,21 @@ mod tests {
     }
 
     /// With the strip on a side, the neighbour above is cut off under the search
-    /// field; with the strip on top nothing is cut, and neither on the desktop.
+    /// field, and an equal sliver of each neighbour shows above and below; with
+    /// the strip on top nothing is cut, and neither on the desktop.
     #[test]
     fn the_upper_neighbour_stays_below_the_search() {
+        for full in [size(1024, 768), size(1920, 1080), size(2560, 1440)] {
+            let lay = picker(full, Chrome { top: 32, strip: StripEdge::Left, ..Chrome::default() }, 3, 1);
+            let search_bottom = lay.search.loc.y + lay.search.size.h;
+            assert!(lay.scene_clip.loc.y > search_bottom, "clip {:?} under the search", lay.scene_clip);
+            let upper = lay.cards[0].intersection(lay.scene_clip).expect("a sliver of the upper neighbour shows");
+            let lower = lay.cards[2].intersection(lay.scene_clip).expect("a sliver of the lower neighbour shows");
+            assert!(upper.loc.y > search_bottom);
+            assert!(upper.size.h >= 20, "{full:?}: upper sliver {}", upper.size.h);
+            assert!((upper.size.h - lower.size.h).abs() <= 2, "{full:?}: {} vs {}", upper.size.h, lower.size.h);
+        }
         let full = size(1024, 768);
-        let lay = picker(full, Chrome { top: 32, strip: StripEdge::Left, ..Chrome::default() }, 3, 1);
-        let search_bottom = lay.search.loc.y + lay.search.size.h;
-        assert!(lay.scene_clip.loc.y > search_bottom, "clip {:?} under the search", lay.scene_clip);
-        let upper = lay.cards[0].intersection(lay.scene_clip);
-        assert!(upper.is_none_or(|u| u.loc.y > search_bottom));
         let top = picker(full, Chrome { top: 32, ..Chrome::default() }, 3, 1);
         assert_eq!(top.scene_clip, Rectangle::from_size(full));
         let desk = layout(full, Chrome::on(StripEdge::Left), 3, 1, settled(HIDDEN));
