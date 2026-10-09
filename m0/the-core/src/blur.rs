@@ -1210,11 +1210,13 @@ fn behind_sig<E: Element>(below: &[E], reach: &[Rectangle<i32, Physical>], scale
 }
 
 /// The screen setup, to notice a change of it: each output's name, size, scale
-/// and rotation, and which outputs mirror which.
+/// and rotation, which outputs mirror which, and which one is primary (bars
+/// placed on the primary screen move with it).
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Screens {
     outputs: Vec<(String, (i32, i32), u64, Transform)>,
     mirrors: Vec<(String, String)>,
+    primary: Option<String>,
 }
 
 /// Whether the screens changed since `seen`. Nothing seen yet is no change.
@@ -1656,6 +1658,7 @@ where
                 })
                 .collect(),
             mirrors,
+            primary: state.primary_output().map(|o| o.name()),
         };
         // Any save of config.json counts, not only one that changed a blur key.
         let generation = crate::cfgwatch::generation();
@@ -2260,12 +2263,14 @@ mod tests {
     #[test]
     fn mirroring_counts_as_a_screen_change() {
         let one = |name: &str| (name.to_string(), (2560, 1440), 1.0f64.to_bits(), Transform::Normal);
-        let extended = Screens { outputs: vec![one("DP-1"), one("DP-2")], mirrors: vec![] };
+        let extended = Screens { outputs: vec![one("DP-1"), one("DP-2")], mirrors: vec![], primary: Some("DP-1".into()) };
         let mirrored = Screens { mirrors: vec![("DP-2".into(), "DP-1".into())], ..extended.clone() };
         assert!(!screens_changed(&Screens::default(), &extended), "the first look is no change");
         assert!(!screens_changed(&extended, &extended.clone()));
         assert!(screens_changed(&extended, &mirrored), "same modes, now mirrored");
         assert!(screens_changed(&mirrored, &extended));
+        let other_primary = Screens { primary: Some("DP-2".into()), ..extended.clone() };
+        assert!(screens_changed(&extended, &other_primary), "same screens, another primary");
     }
 
     #[test]
