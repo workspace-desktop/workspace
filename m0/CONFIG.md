@@ -45,13 +45,13 @@ There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **mode
 | `output` | `primary` / `all` / connector | `primary` | which screen: the main screen (follows it when it changes), every screen (one bar each), or a port such as `DP-3`. A pinned bar whose port is unplugged moves to the biggest screen left, outermost, and after a 20 s grace the bar asks which set to keep until the port returns |
 | `mode` | `bar` / `dock` / `floating` / `free` | `bar` | preset (see below) |
 | `edge` | `top` / `bottom` / `left` / `right` | `top` | edge + orientation |
-| `layer` | `background` / `bottom` / `top` / `overlay` | `top` | z-band (need `top`/`overlay` to click above windows) |
+| `layer` | `background` / `bottom` / `top` / `overlay` | `top` | z-band (need `top`/`overlay` to click above windows; only `top`/`overlay` bars get blur, the others keep a near-opaque background) |
 | `length` | `fill` / `fit` / `"<n>%"` / `"<n>px"` | by mode | span the edge, hug content, or fixed |
 | `align` | `start` / `center` / `end` | `center` | position along the edge when `length ≠ fill` |
 | `size` | int px (`0` = auto) | by mode | thickness across the bar |
 | `radius` | int px | `0` | corner radius of the bar surface (also settable in the right-click editor and on the Bars & Docks settings page) |
 | `transparency` | number `0`..`0.8` or `null` | `null` | how see-through this bar's background is; `null` or absent uses `shell.transparency` (below) |
-| `blur` | bool or `null` | `null` | blur behind this bar; `null` or absent uses `shell.blur` |
+| `blur` | bool or `null` | `null` | `false` turns blur off behind this bar; `null` or absent follows `shell.blur`, and `true` cannot turn it on while `shell.blur` is false (see [Shell surfaces](#shell-surfaces-shell-accent-transparency-and-blur)) |
 | `margin` | int or `{top,right,bottom,left}` | `0` | gap from the edge (floating) |
 | `x` / `y` | int px (`≥ 0`) | `0` | **`free` only**; offset from the top-left corner (drag the bar to set) |
 | `width` / `height` | int px (`0` = natural) | `0` | **`free` only**; fixed size |
@@ -59,7 +59,6 @@ There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **mode
 | `reveal` | `always` / `autohide` / `dodge` / `overview` | `always` | visibility behaviour (below) |
 | `stack` | int (`0` = outermost) | `0` | row order among bars sharing an edge |
 | `keyboard` | `none` / `on-demand` / `exclusive` | `none` | keyboard-interactivity |
-| `blur` | bool / `null` | `null` | `false` turns blur off behind this bar; `null` follows `shell.blur`, and `true` cannot turn it on while `shell.blur` is false (see [Shell](#shell-shell-blur)) |
 | `items` | array | (all extensions at default slots) | placed widgets |
 
 ### `mode` presets
@@ -551,11 +550,12 @@ toasts, the launcher and the app grid. Their backgrounds take an alpha of
 `1 - transparency`; text and icons stay opaque. The compositor reports on
 `org.theshell.Core1.BlurActive` whether it blurs right now: it is false when
 `blur` is off, on software rendering (llvmpipe, softpipe, swrast) and when the
-GPU cannot keep frame time under 16 ms. While it is false, or the Core is too
+frame-time guard below has turned blur off. While it is false, or the Core is too
 old to have the property, every surface keeps an alpha of at least 0.92, so text
 over a busy window stays readable.
 
-A bar can override `transparency` and `blur` (see the bar table above). A bar
+A bar can override `transparency` and `blur` (see the bar table above), and the
+popovers it opens follow its override. A bar
 with `"blur": false` is held at 0.92 or more, like any unblurred surface. A bar
 with `"blur": true` while `shell.blur` is false is held there too, because
 BlurActive is false then. Out-of-range numbers are clamped and wrong types fall
@@ -589,9 +589,7 @@ that follows the theme, and the cards get no shadow.
 The blur shows only where a surface draws its body:
 it fades in between about 0.3 and 0.5 of the body's alpha (`1 - transparency`),
 never starting below 0.15 alpha, so rounded corners, the gaps between
-notifications and popover shadows stay sharp. `transparency` is also what the
-shell's GTK surfaces use for their own backgrounds, and a bar's `transparency`
-overrides it for that bar.
+notifications and popover shadows stay sharp.
 
 `blurStrength` is clamped to 1..10 and sets how far the blur reaches, in physical
 pixels, so screens of different scales get the same blur per pixel. Each screen

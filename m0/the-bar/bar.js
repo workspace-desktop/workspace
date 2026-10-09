@@ -398,7 +398,8 @@ function applyBarRadius(widget, radius) {
 }
 
 // Per-bar translucency (`bars[].transparency`, `bars[].blur`). A bar with an
-// override wears `.bar-alpha-<percent>`: one provider carries a rule per
+// override, or on the bottom or background layer where the compositor does
+// not blur, wears `.bar-alpha-<percent>`: one provider carries a rule per
 // percent in use, tinted from the same @theshell_surface_tint as the shared
 // rule. A bar without an override keeps the shared @theshell_surface_bg that
 // the-theme generates, so both follow a theme that redefines the tint. The
@@ -426,8 +427,16 @@ function applyBarAlpha(widget, cfg) {
             display._theshellBarAlphaProvider = provider;
             Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1);
         }
+        // The bar's popovers (calendar, quick settings, tray menus) are its CSS
+        // descendants and take the same alpha in the panel tint: a bar with
+        // blur off gets no blur behind its popovers either.
         provider.load_from_string([..._alphaRules]
-            .map((c) => `.bar-surface.${c} { background: alpha(@theshell_surface_tint, ${Number(c.slice(10)) / 100}); }`)
+            .map((c) => {
+                const a = Number(c.slice(10)) / 100;
+                return `.bar-surface.${c} { background: alpha(@theshell_surface_tint, ${a}); }`
+                    + ` .bar-surface.${c} popover.theshell-menu > contents,`
+                    + ` .bar-surface.${c} popover.theshell-menu > arrow { background: alpha(@theshell_panel_tint, ${a}); }`;
+            })
             .join(' '));
     }
     widget.add_css_class(want);
