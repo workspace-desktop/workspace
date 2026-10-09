@@ -593,6 +593,8 @@ smithay::backend::renderer::element::render_elements! {
     Clipped = Clipped,
     /// A window surface in flight: scaled and moved to where the animation has it.
     Moved = RelocateRenderElement<RescaleRenderElement<Clipped>>,
+    /// The blurred backdrop of a shell surface (see `crate::blur`).
+    Blur = crate::blur::BlurElement,
 }
 
 // ---------------------------------------------------------------------------

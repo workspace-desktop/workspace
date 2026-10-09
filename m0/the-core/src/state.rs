@@ -240,6 +240,8 @@ pub struct TheCore {
     pub reduced_animations: bool,
     /// Rounded corners and the open, close and move animations (see `scene`).
     pub polish: crate::scene::Polish,
+    /// Blur behind shell surfaces (see `blur`).
+    pub blur: crate::blur::BlurState,
     /// True when the primary GPU is a virtual one (vmwgfx & friends). Beyond
     /// reduced animations, this disables DRM plane offloads: virtual cursor/
     /// overlay planes are notoriously broken (the classic "black squares
@@ -856,6 +858,7 @@ impl TheCore {
                 Err(_) => virtual_gpu_detected,
             },
             polish: crate::scene::Polish::default(),
+            blur: crate::blur::BlurState::default(),
             virtual_gpu: virtual_gpu_detected,
             vmwgfx: vmwgfx_detected,
             hot_corner_inside: false,
@@ -1132,6 +1135,7 @@ impl TheCore {
                         BusSignal::LayoutsChanged(json) => {
                             bus::emit_layouts_changed(&conn, json)
                         }
+                        BusSignal::BlurActiveChanged => bus::emit_blur_active_changed(&conn),
                     };
                     if let Err(e) = res {
                         tracing::warn!(error = %e, ?sig, "failed to emit a bus signal");
@@ -3990,8 +3994,9 @@ exit 0"#;
     pub fn config_file_changed(&mut self, observed: bool) {
         static SEEN: std::sync::Mutex<Option<SeenLayoutCfg>> = std::sync::Mutex::new(None);
         let cfg = layout_config();
-        // Read now as well, so a failed read of either is retried below.
+        // Read now as well, so a failed read of any is retried below.
         let _ = crate::scene::windows_config();
+        let _ = crate::blur::blur_config();
         let now = (cfg.gap, cfg.output_modes.as_ref().clone());
         let changed = {
             let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());

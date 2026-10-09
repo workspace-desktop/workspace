@@ -236,6 +236,10 @@ pub struct SurfaceData {
     /// What the planes other than the cursor showed at the last non-empty frame,
     /// see [`PlaneCommits`].
     pub last_planes: Option<PlaneCommits>,
+    /// For the queued flip, when its frame started and how long composing took,
+    /// if that frame redrew the blur. Its flip completion tells the blur's
+    /// frame-time guard whether the GPU kept up (see `crate::blur::flip_cost`).
+    pub blur_flip: Option<(std::time::Instant, Duration)>,
     global: GlobalId,
 }
 
@@ -1422,6 +1426,7 @@ fn create_connector_surface(
             vblankless: false,
             synthetic_flips: 0,
             last_planes: None,
+            blur_flip: None,
             global,
         },
     ))
@@ -1794,6 +1799,18 @@ fn paint_surface(
         );
     }
 
+    // Blur behind the shell's surfaces, before anything that is not part of the
+    // picture (the vmwgfx damage filler below) joins the list.
+    let blur_redrew = crate::blur::apply(
+        state,
+        renderer,
+        output,
+        mirror_src.as_ref().unwrap_or(output),
+        &mut elements,
+        crate::blur::Pass::Live,
+        |b| UdevOutputElements::Scene(crate::scene::SceneElement::Blur(b)),
+    );
+
     // vmwgfx ONLY: force FULL-FRAME damage. VirtualBox's emulated VMSVGA
     // wedges the whole display engine on partial-damage uploads (kernel spams
     // `vmwgfx ... Failed to open channel`, the screen dies with black squares
@@ -1971,6 +1988,7 @@ fn paint_surface(
     let throttle = Some(Duration::from_millis(16));
     let space = &state.space;
 
+    let mut guard_stepped = false;
     if frame_is_empty {
         state.perf.record_skip();
         // A skip changes the published stats too (winit publishes after either
@@ -2001,6 +2019,7 @@ fn paint_surface(
             );
         }
     } else {
+        // Some(self-paced) once the flip is queued.
         let queued = {
             let Some(udev) = state.udev.as_mut() else {
                 return;
@@ -2015,18 +2034,26 @@ fn paint_surface(
                 Ok(()) => {
                     surface.pending = true;
                     surface.frame_gen += 1;
-                    true
+                    surface.blur_flip =
+                        (blur_redrew && !surface.vblankless).then_some((frame_started, frame_started.elapsed()));
+                    Some(surface.vblankless)
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "udev: queue_frame failed");
-                    false
+                    None
                 }
             }
         };
-        if !queued {
+        let Some(self_paced) = queued else {
             return;
-        }
+        };
         state.perf.record_frame(frame_started.elapsed());
+        // A self-paced surface gets no real flip events to time; its compose time
+        // is all the blur's frame-time guard can go by. The others are timed at
+        // their flip (see `on_vblank`).
+        if self_paced {
+            guard_stepped = state.blur.note_frame(&output.name(), frame_started.elapsed(), blur_redrew);
+        }
         if let Some(json) = state.perf.stats_json_if_stale() {
             state.shared.set_stats_json(json);
         }
@@ -2103,6 +2130,7 @@ fn paint_surface(
                                 }
                             }
                             surface.pending = false;
+                            surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                             surface.vblank_streak = 0; // the real event didn't come
                         } else {
                             surface.watchdog_streak += 1;
@@ -2124,6 +2152,7 @@ fn paint_surface(
                             // VT-resume path).
                             let _ = surface.compositor.frame_submitted();
                             surface.pending = false;
+                            surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                             surface.synthetic_flips = 0; // reset flips never get real events
                         }
                         true
@@ -2176,6 +2205,9 @@ fn paint_surface(
             );
         }
     }
+    if guard_stepped {
+        state.queue_redraw();
+    }
 
     // Animations keep painting until they settle (bounded bursts, not a busy loop):
     // the overview's entry/exit zoom and the drop pill's 120ms appear. Mirrors the
@@ -2200,6 +2232,7 @@ fn paint_surface(
 /// A page-flip completed: account for it, clear the in-flight flag, and re-render the
 /// surface to pick up any damage that arrived while the flip was outstanding.
 fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
+    let mut blur_sample: Option<(String, Duration)> = None;
     {
         let Some(udev) = state.udev.as_mut() else {
             return;
@@ -2224,6 +2257,11 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
                 tracing::warn!(error = %e, "udev: frame_submitted failed");
             }
             surface.pending = false;
+            if let Some((started, composed)) = surface.blur_flip.take() {
+                let refresh = surface.output.current_mode().map_or(60_000, |m| m.refresh);
+                blur_sample = crate::blur::flip_cost(started.elapsed(), composed, refresh)
+                    .map(|cost| (surface.output.name(), cost));
+            }
         }
         surface.watchdog_streak = 0;
         // Leaving vblank-less pacing mirrors the ENTRY threshold: several
@@ -2243,6 +2281,11 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
         // stale timer fire (and be slab-checked) once per healthy frame.
         if let Some(token) = surface.watchdog.take() {
             state.loop_handle.remove(token);
+        }
+    }
+    if let Some((name, cost)) = blur_sample {
+        if state.blur.note_frame(&name, cost, true) {
+            state.queue_redraw();
         }
     }
     // Per-frame Space housekeeping before the continuation render (see `render`).
@@ -2267,6 +2310,7 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
                 // An in-flight flip won't complete while paused; clear so resume renders.
                 for surface in backend.surfaces.values_mut() {
                     surface.pending = false;
+                    surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                     surface.synthetic_flips = 0; // cancelled flips get no real events
                 }
             }
@@ -2304,6 +2348,7 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
                         // this, but the drain is needed regardless.)
                         let _ = surface.compositor.frame_submitted();
                         surface.pending = false;
+                        surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                         surface.synthetic_flips = 0; // cancelled flips get no real events
                     }
                 }

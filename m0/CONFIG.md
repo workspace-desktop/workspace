@@ -59,6 +59,7 @@ There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **mode
 | `reveal` | `always` / `autohide` / `dodge` / `overview` | `always` | visibility behaviour (below) |
 | `stack` | int (`0` = outermost) | `0` | row order among bars sharing an edge |
 | `keyboard` | `none` / `on-demand` / `exclusive` | `none` | keyboard-interactivity |
+| `blur` | bool / `null` | `null` | `false` turns blur off behind this bar; `null` follows `shell.blur`, and `true` cannot turn it on while `shell.blur` is false (see [Shell](#shell-shell-blur)) |
 | `items` | array | (all extensions at default slots) | placed widgets |
 
 ### `mode` presets
@@ -520,6 +521,7 @@ under "Windows".
   "blurStrength": 5,     // 1..10, how strongly the compositor blurs
   "transparency": 0.25   // 0..0.8, how see-through shell surface backgrounds are
 }
+"bars": [ { "id": "top", "blur": false } ]   // per bar; absent or null follows shell.blur
 ```
 
 Shell surfaces are the bars, their popovers and quick settings, notification
@@ -527,7 +529,7 @@ toasts, the launcher and the app grid. Their backgrounds take an alpha of
 `1 - transparency`; text and icons stay opaque. The compositor reports on
 `org.theshell.Core1.BlurActive` whether it blurs right now: it is false when
 `blur` is off, on software rendering (llvmpipe, softpipe, swrast) and when the
-GPU cannot keep frame time under 16 ms. While it is false, or the Core is too
+frame-time guard below has turned blur off. While it is false, or the Core is too
 old to have the property, every surface keeps an alpha of at least 0.92, so text
 over a busy window stays readable.
 
@@ -539,6 +541,30 @@ back to the default. The Appearance page sets the global keys under
 "Transparency and blur"; the Bars & Docks page sets the per-bar ones. Every
 shell process watches `config.json`, so a change applies when the file is
 saved. THEMING.md explains how a theme picks the tint behind the transparency.
+
+The compositor blurs what is behind these layer surfaces on the top and overlay
+layers, and the popovers they open: bars and the overview dash (`theshell-bar:<id>`,
+`theshell-dash:<id>`), the app grid, the launcher and notifications. Nothing else
+gets blur: not app windows, the wallpaper, the screenshot tool, the system
+prompt, the wallpaper's edit HUD, or the display identify badges. The compositor
+goes by the namespace a layer surface names itself with, so another program can
+claim one of these names and get blur too. It still gets no more than the
+shell does: one blur per screen per frame, and the frame-time guard below turns
+blur down if that costs too much. The blur shows only where a surface draws its body:
+it fades in between about 0.6 and 0.5 of the body's alpha (`1 - transparency`),
+never starting below 0.15 alpha, so rounded corners, the gaps between
+notifications and popover shadows stay sharp.
+
+`blurStrength` is clamped to 1..10 and sets how far the blur reaches, in physical
+pixels, so screens of different scales get the same blur per pixel. Each screen
+redraws its blur only when something behind a blurred surface changes close
+enough to show in it; a still desktop costs no blur work. Blur stays off on
+software rendering (llvmpipe, softpipe, swrast). When frames that redraw the
+blur take longer than 14 ms for two seconds, the compositor halves the strength,
+and turns blur off if that is still too slow. It tries full blur again after
+the next save of `config.json`, whatever it changes, or a change of screens. `THESHELL_BLUR_SOFTWARE=1` in the compositor's environment allows blur
+on software rendering, for testing in a virtual machine. Wrong types fall back to
+the defaults above, and all of it applies as soon as the file is saved.
 
 ## Layout (`layout`) — maximise
 

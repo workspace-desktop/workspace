@@ -426,6 +426,16 @@ pub fn capture_offscreen(
                 .map(Into::into),
         );
     }
+    // The blur behind shell surfaces, as on screen.
+    crate::blur::apply(
+        state,
+        renderer,
+        output,
+        output,
+        &mut elements,
+        crate::blur::Pass::Capture,
+        |b| CaptureElements::Scene(crate::scene::SceneElement::Blur(b)),
+    );
     // Owned right away: the tracker lends its damage list only until its next use.
     let rendered = tracker
         .render_output(renderer, &mut fb, age, &elements, [0.1, 0.1, 0.1, 1.0])
