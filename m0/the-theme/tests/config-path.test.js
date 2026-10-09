@@ -1,0 +1,132 @@
+// Checks for the shared config resolver and watcher (config-path.js): the
+// candidate order, and the watch following a created file, a file moved
+// away, and a symlinked config whose target is replaced in its own directory.
+//
+//   dbus-run-session -- gjs -m m0/the-theme/tests/config-path.test.js
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+import System from 'system';
+
+let failures = 0;
+function check(name, cond) {
+    if (cond) print(`ok - ${name}`);
+    else { failures++; print(`FAIL - ${name}`); }
+}
+
+const dir = GLib.dir_make_tmp('theshell-config-path-XXXXXX');
+// Set before anything asks GLib for the user config dir (it caches it).
+GLib.setenv('XDG_CONFIG_HOME', `${dir}/xdg`, true);
+GLib.setenv('THESHELL_CONFIG', `${dir}/override/config.json`, true);
+const { configCandidates, resolveConfigPath, userConfigPath, watchConfig, watchPaths } = await import('../config-path.js');
+
+const userXdg = `${dir}/xdg/theshell/config.json`;
+const inTree = `${dir}/tree/config.default.json`;
+GLib.mkdir_with_parents(`${dir}/tree`, 0o755);
+GLib.file_set_contents(inTree, '{}');
+
+check('candidates in order', JSON.stringify(configCandidates(inTree)) === JSON.stringify(
+    [`${dir}/override/config.json`, userXdg, '/etc/xdg/theshell/config.json', inTree]));
+check('writes go to the override', userConfigPath() === `${dir}/override/config.json`);
+const systemExists = GLib.file_test('/etc/xdg/theshell/config.json', GLib.FileTest.EXISTS);
+if (!systemExists) check('only the in-tree default exists: it is in use', resolveConfigPath(inTree) === inTree);
+GLib.mkdir_with_parents(`${dir}/xdg/theshell`, 0o755);
+GLib.file_set_contents(userXdg, '{}');
+check('a missing override falls through to the XDG user config', resolveConfigPath(inTree) === userXdg);
+
+// The watch.
+let fired = 0;
+const handle = watchConfig(() => fired++, { inTree, delayMs: 50 });
+// A file whose directory does not exist yet, two levels down: the watch sits
+// on the nearest existing ancestor and moves down as the directories appear.
+const later = `${dir}/later/deep/late.json`;
+let lateFired = 0;
+let lateWrote = -1;
+const lateHandle = watchPaths(() => [later], () => lateFired++, { delayMs: 50 });
+check('a missing directory is watched from its nearest existing ancestor',
+    lateHandle.monitors.has(dir) && lateHandle.awaited.has(`${dir}/later`));
+// A watch that cannot be set up (the inotify limit) is retried, and each
+// retry reloads; the timer stops once the watch is up.
+const flaky = `${dir}/flaky`;
+GLib.mkdir_with_parents(flaky, 0o755);
+const realNewForPath = Gio.File.new_for_path;
+let refuse = true;
+Gio.File.new_for_path = (p) => {
+    const f = realNewForPath(p);
+    if (refuse && p === flaky) f.monitor_directory = () => { throw new Error('no inotify watches left'); };
+    return f;
+};
+let flakyRuns = 0;
+const flakyHandle = watchPaths(() => [`${flaky}/c.json`], () => flakyRuns++, { delayMs: 50, retrySeconds: 1 });
+check('a failed watch arms the retry', flakyHandle.retrying() && !flakyHandle.monitors.has(flaky));
+const loop = new GLib.MainLoop(null, false);
+const override = `${dir}/override/config.json`;
+const elsewhere = `${dir}/elsewhere`;
+GLib.mkdir_with_parents(elsewhere, 0o755);
+// Each check waits for its condition (up to WAIT_MS) instead of a fixed
+// sleep: event delivery and the retry timer run on their own clocks.
+const WAIT_MS = 5000;
+const until = (name, cond) => ({ name, cond });
+const steps = [
+    () => GLib.file_set_contents(override, '{"a":1}'),
+    until('creating the override fires', () => fired >= 1),
+    () => move(override, `${elsewhere}/moved.json`),
+    until('moving the active config away fires', () => fired >= 2),
+    () => {
+        // The override becomes a symlink to a file in another directory.
+        GLib.file_set_contents(`${elsewhere}/real.json`, '{"b":1}');
+        GLib.spawn_command_line_sync(`ln -s ${elsewhere}/real.json ${override}`);
+    },
+    until('linking the override fires', () => fired >= 3),
+    () => GLib.file_set_contents(`${elsewhere}/real.json`, '{"b":2}'),
+    until('replacing the link target in its own directory fires', () => fired >= 4),
+    () => GLib.mkdir_with_parents(`${dir}/later/deep`, 0o755),
+    until('the watch moved down to the new directory', () => lateHandle.monitors.has(`${dir}/later/deep`)),
+    () => {
+        lateWrote = lateFired;
+        GLib.file_set_contents(later, '{}');
+    },
+    until('a file in a directory created later fires', () => lateFired > lateWrote),
+    until('the retry reloads while the watch is down', () => flakyRuns >= 1),
+    () => { refuse = false; },
+    until('the retry set the watch up and stopped', () => flakyHandle.monitors.has(flaky) && !flakyHandle.retrying()),
+    () => { Gio.File.new_for_path = realNewForPath; },
+];
+function move(from, to) {
+    GLib.spawn_command_line_sync(`mv ${from} ${to}`);
+}
+let i = 0;
+let waitedMs = 0;
+const TICK_MS = 50;
+GLib.timeout_add(GLib.PRIORITY_DEFAULT, TICK_MS, () => {
+    const step = steps[i];
+    try {
+        if (typeof step === 'function') {
+            step();
+            i++;
+        } else if (step.cond()) {
+            check(step.name, true);
+            i++;
+            waitedMs = 0;
+        } else if ((waitedMs += TICK_MS) >= WAIT_MS) {
+            check(`${step.name} (gave up after ${WAIT_MS} ms)`, false);
+            i++;
+            waitedMs = 0;
+        }
+    } catch (e) {
+        failures++;
+        print(`FAIL - ${e}`);
+        i++;
+    }
+    if (i < steps.length) return GLib.SOURCE_CONTINUE;
+    loop.quit();
+    return GLib.SOURCE_REMOVE;
+});
+loop.run();
+for (const m of [...handle.monitors.values(), ...lateHandle.monitors.values(), ...flakyHandle.monitors.values()]) m.cancel();
+GLib.spawn_command_line_sync(`rm -rf ${dir}`);
+
+if (failures) {
+    print(`${failures} failure(s)`);
+    System.exit(1);
+}
+print('config-path: all checks passed');

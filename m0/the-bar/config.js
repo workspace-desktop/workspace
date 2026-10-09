@@ -12,6 +12,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import { barTranslucency } from '../the-theme/translucency.js';
+import { resolveConfigPath as resolveShared, userConfigPath } from '../the-theme/config-path.js';
 
 export const CONFIG_VERSION = 1;
 
@@ -84,19 +85,11 @@ export function builtinFallback() {
     };
 }
 
-// First existing of: $THESHELL_CONFIG, XDG user config, system config, in-tree default.
-// `selfDir` is the-bar's own dir (so the in-tree default resolves regardless of CWD).
+// First existing of: $THESHELL_CONFIG, XDG user config, system config, in-tree default
+// (the-theme/config-path.js, shared by every GJS process). `selfDir` is the-bar's own
+// dir (so the in-tree default resolves regardless of CWD); null leaves it out.
 export function resolveConfigPath(selfDir) {
-    const candidates = [
-        GLib.getenv('THESHELL_CONFIG'),
-        GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']),
-        '/etc/xdg/theshell/config.json',
-        selfDir ? GLib.build_filenamev([selfDir, '..', 'config', 'config.default.json']) : null,
-    ];
-    for (const path of candidates) {
-        if (path && GLib.file_test(path, GLib.FileTest.EXISTS)) return path;
-    }
-    return null;
+    return resolveShared(selfDir ? GLib.build_filenamev([selfDir, '..', 'config', 'config.default.json']) : null);
 }
 
 // Load + resolve the config. Returns { version, bars: [resolvedBar...] }, NEVER throws.
@@ -232,9 +225,7 @@ export function resolveBar(rb) {
 // writes to the read-only in-tree default or a system config. Returns null if it can't be
 // created (editor edits then no-op + log). `selfDir` is the-bar's dir (for the default).
 export function ensureUserConfig(selfDir) {
-    const target =
-        GLib.getenv('THESHELL_CONFIG') ||
-        GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
+    const target = userConfigPath();
     if (GLib.file_test(target, GLib.FileTest.EXISTS)) return target;
     try {
         GLib.mkdir_with_parents(GLib.path_get_dirname(target), 0o755);

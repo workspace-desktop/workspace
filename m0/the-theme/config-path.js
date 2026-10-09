@@ -1,0 +1,173 @@
+// Where config.json lives, and a watch that follows it. Shared source for
+// every GJS process that reads the config (the-theme, the-bar, the-wallpaper,
+// the-settings), so they agree on which file is in use. CONFIG.md "Where it
+// lives" describes the order.
+
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+
+export const SYSTEM_CONFIG = '/etc/xdg/theshell/config.json';
+
+const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
+const IN_TREE_DEFAULT = GLib.build_filenamev([SELF_DIR, '..', 'config', 'config.default.json']);
+
+/** The file Settings and the bar's editor write: $THESHELL_CONFIG, else the XDG user config. */
+export function userConfigPath() {
+    return GLib.getenv('THESHELL_CONFIG') ||
+        GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
+}
+
+/**
+ * Every place the config may be, in order: $THESHELL_CONFIG, the XDG user
+ * config, the system config, the in-tree default. `inTree` overrides the
+ * last one (the-settings honours $THESHELL_ROOT); null leaves it out.
+ */
+export function configCandidates(inTree = IN_TREE_DEFAULT) {
+    return [
+        GLib.getenv('THESHELL_CONFIG'),
+        GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']),
+        SYSTEM_CONFIG,
+        inTree,
+    ].filter((p, i, all) => p && all.indexOf(p) === i);
+}
+
+/** The config in use: the first candidate that exists, or null. */
+export function resolveConfigPath(inTree = IN_TREE_DEFAULT) {
+    for (const p of configCandidates(inTree)) {
+        if (GLib.file_test(p, GLib.FileTest.EXISTS)) return p;
+    }
+    return null;
+}
+
+const canonical = (p) => Gio.File.new_for_path(p).get_path();
+
+// The file a symlink chain ends at (stow and chezmoi link config files into
+// place), or the path itself. Bounded, so a link loop cannot hang a process.
+function linkTarget(path) {
+    let p = path;
+    for (let hops = 0; hops < 16 && GLib.file_test(p, GLib.FileTest.IS_SYMLINK); hops++) {
+        let t;
+        try {
+            t = GLib.file_read_link(p);
+        } catch (e) {
+            break;
+        }
+        p = GLib.path_is_absolute(t) ? t : GLib.build_filenamev([GLib.path_get_dirname(p), t]);
+    }
+    return canonical(p);
+}
+
+const WATCHED_EVENTS = () => {
+    const E = Gio.FileMonitorEvent;
+    return [E.CHANGES_DONE_HINT, E.CREATED, E.DELETED, E.RENAMED, E.MOVED_IN, E.MOVED_OUT];
+};
+
+/**
+ * Call `onChange` (debounced by `delayMs`) whenever one of the files
+ * `getPaths()` names, or the file a symlink among them points at, is
+ * written, created, deleted, renamed or moved in or out. Each named file's
+ * directory is watched (a file may not exist yet, and editors replace by
+ * rename), and so is each symlink target's directory. The set is worked out
+ * again after every change, so a link pointed elsewhere or a newly created
+ * file is followed. Only inotify watches: no polling.
+ *
+ * Directories in `ensureDirs` are created first. For a directory that does
+ * not exist (/etc/xdg/theshell on most systems) the nearest existing ancestor
+ * is watched instead, for the one missing child on the way down; when that
+ * child appears the watches move down, until the file's own directory is
+ * watched. When a watch cannot be set up (the inotify watch limit, for one),
+ * a single 30 s timer retries it and reloads, and stops once every watch is
+ * up. Returns an object holding the monitors; the caller must keep it (GC
+ * would stop the watch).
+ */
+export function watchPaths(getPaths, onChange, { delayMs = 200, ensureDirs = [], retrySeconds = 30 } = {}) {
+    for (const d of ensureDirs) {
+        try {
+            GLib.mkdir_with_parents(d, 0o755);
+        } catch (e) { /* the watch below skips it */ }
+    }
+    // `wanted`: files whose events matter. `awaited`: missing directories
+    // whose creation (seen from their nearest existing ancestor) matters.
+    const handle = { monitors: new Map(), wanted: new Set(), awaited: new Set(), retrying: () => retry !== 0 };
+    let debounce = 0;
+    let retry = 0;
+    const run = () => {
+        try {
+            onChange();
+        } catch (e) {
+            logError(e, '[config-path] change handler failed');
+        }
+    };
+    const onEvent = (_m, f, other, event) => {
+        const hit = (g) => g && (handle.wanted.has(g.get_path()) || handle.awaited.has(g.get_path()));
+        if (![f, other].some(hit)) return;
+        if (!WATCHED_EVENTS().includes(event)) return;
+        if (debounce) GLib.source_remove(debounce);
+        debounce = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delayMs, () => {
+            debounce = 0;
+            refresh();
+            run();
+            return GLib.SOURCE_REMOVE;
+        });
+    };
+    const refresh = () => {
+        const wanted = new Set();
+        for (const p of getPaths().filter(Boolean)) {
+            wanted.add(canonical(p));
+            wanted.add(linkTarget(p));
+        }
+        handle.wanted = wanted;
+        const awaited = new Set();
+        const dirs = new Set();
+        for (const p of wanted) {
+            let d = GLib.path_get_dirname(p);
+            // Climb to the nearest directory that exists. Bounded by the
+            // path's depth: dirname of "/" is "/".
+            while (!GLib.file_test(d, GLib.FileTest.IS_DIR)) {
+                const up = GLib.path_get_dirname(d);
+                if (up === d) break;
+                awaited.add(d);
+                d = up;
+            }
+            dirs.add(d);
+        }
+        handle.awaited = awaited;
+        for (const [d, m] of handle.monitors) {
+            if (dirs.has(d)) continue;
+            m.cancel();
+            handle.monitors.delete(d);
+        }
+        let failed = false;
+        for (const d of dirs) {
+            if (handle.monitors.has(d)) continue;
+            try {
+                const m = Gio.File.new_for_path(d).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null);
+                m.connect('changed', onEvent);
+                handle.monitors.set(d, m);
+            } catch (e) {
+                failed = true;
+                log(`[config-path] cannot watch ${d}: ${e.message}; retrying every ${retrySeconds} s`);
+            }
+        }
+        // A missed change cannot be seen without the watch, so each retry
+        // also reloads.
+        if (failed && !retry) {
+            retry = GLib.timeout_add_seconds(GLib.PRIORITY_LOW, retrySeconds, () => {
+                if (!refresh()) retry = 0;
+                run();
+                return retry ? GLib.SOURCE_CONTINUE : GLib.SOURCE_REMOVE;
+            });
+        }
+        return failed;
+    };
+    refresh();
+    return handle;
+}
+
+/** watchPaths over every config candidate, creating the user config's directory. */
+export function watchConfig(onChange, { inTree = IN_TREE_DEFAULT, delayMs = 200 } = {}) {
+    return watchPaths(() => configCandidates(inTree), onChange, {
+        delayMs,
+        ensureDirs: [GLib.path_get_dirname(userConfigPath())],
+    });
+}

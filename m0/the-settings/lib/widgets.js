@@ -8,6 +8,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 import { mergeShell } from '../../the-theme/translucency.js';
+import { configCandidates, userConfigPath } from '../../the-theme/config-path.js';
 export { watchBlurActive } from '../../the-theme/theme.js';
 
 export const readFile = (path) => {
@@ -358,9 +359,7 @@ export function plannedRow(title, subtitle, control) {
 
 // --- shared config plumbing (config.json, same contract as the-bar) ---------------------
 
-const CONFIG_TARGET =
-    GLib.getenv('THESHELL_CONFIG') ||
-    GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
+const CONFIG_TARGET = userConfigPath();
 
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
 export const ROOT = GLib.getenv('THESHELL_ROOT') || GLib.build_filenamev([SELF_DIR, '..', '..']);
@@ -368,18 +367,17 @@ export const configTarget = () => CONFIG_TARGET;
 
 // Parsed config, or the string 'corrupt' (callers must refuse to patch over it).
 export function readConfig() {
-    const raw = readFile(CONFIG_TARGET);
-    if (raw === null) return {};
-    try {
-        const parsed = JSON.parse(raw);
-        return parsed && typeof parsed === 'object' ? parsed : 'corrupt';
-    } catch (e) {
-        return 'corrupt';
-    }
+    // Missing is an empty document. Present but unreadable, unparsable, or a
+    // root that is not a plain object (an array, null, a number) is corrupt:
+    // a property patched onto an array would be dropped by JSON.stringify
+    // while the write reported success.
+    if (!GLib.file_test(CONFIG_TARGET, GLib.FileTest.EXISTS)) return {};
+    return parseConfigFile(CONFIG_TARGET);
 }
 
 // The document the bar would load when the user has no config.json yet: the
-// system-wide file, else the in-tree default. Exported because a settings page
+// next candidate that exists (the XDG user config when $THESHELL_CONFIG names
+// a missing file, the system-wide file, the in-tree default). Exported because a settings page
 // that asks "what is on the bar right now" and only reads the (absent) user
 // config gets a WRONG answer — the bar is running the defaults, which do place
 // a clock.
@@ -390,21 +388,24 @@ export function readConfig() {
 // state from that file, so showing the in-tree defaults would be wrong, and
 // mutateConfig must refuse to seed a user config over it.
 export function defaultConfig() {
-    for (const p of [
-        '/etc/xdg/theshell/config.json',
-        GLib.build_filenamev([ROOT, 'config', 'config.default.json']),
-    ]) {
-        if (!GLib.file_test(p, GLib.FileTest.EXISTS)) continue;
-        const raw = readFile(p);
-        if (raw === null) return 'corrupt';
-        try {
-            const parsed = JSON.parse(raw);
-            return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : 'corrupt';
-        } catch (e) {
-            return 'corrupt';
-        }
+    const p = configChain().find((c) => c !== CONFIG_TARGET && GLib.file_test(c, GLib.FileTest.EXISTS));
+    return p ? parseConfigFile(p) : {};
+}
+
+// The candidates in order (the-theme/config-path.js), with this tree's
+// in-tree default ($THESHELL_ROOT aware).
+const configChain = () => configCandidates(GLib.build_filenamev([ROOT, 'config', 'config.default.json']));
+
+// A config file parsed, or 'corrupt' when it does not read or is not an object.
+function parseConfigFile(p) {
+    const raw = readFile(p);
+    if (raw === null) return 'corrupt';
+    try {
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : 'corrupt';
+    } catch (e) {
+        return 'corrupt';
     }
-    return {};
 }
 
 const configMtime = () => {
@@ -517,11 +518,14 @@ export function debounce(fn, ms = 250) {
 
 // --- shell settings (config.json `shell`) -----------------------------------------------
 
-// The document the shell runs on: the user config, or, until one exists, the
-// same fallback mutateConfig starts a first write from (system-wide file,
-// then the in-tree default). Corrupt reads as 'corrupt', like readConfig.
+// The document the shell runs on: the first config candidate that exists,
+// the same file the bar and the theme read. Until the user config exists that
+// is the fallback mutateConfig starts a first write from. Corrupt reads as
+// 'corrupt', like readConfig.
 export function activeConfig() {
-    return GLib.file_test(CONFIG_TARGET, GLib.FileTest.EXISTS) ? readConfig() : defaultConfig();
+    const p = configChain().find((c) => GLib.file_test(c, GLib.FileTest.EXISTS));
+    if (!p) return {};
+    return p === CONFIG_TARGET ? readConfig() : parseConfigFile(p);
 }
 
 // The `shell` object the session runs on ({} when absent or corrupt).
