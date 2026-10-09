@@ -562,7 +562,9 @@ enough to show in it; a still desktop costs no blur work. Blur stays off on
 software rendering (llvmpipe, softpipe, swrast). When frames that redraw the
 blur take longer than 14 ms for two seconds, the compositor halves the strength,
 and turns blur off if that is still too slow. It tries full blur again after
-the next save of `config.json`, whatever it changes, or a change of screens. `THESHELL_BLUR_SOFTWARE=1` in the compositor's environment allows blur
+the next save of `config.json`, whatever it changes, or a change of screens.
+`BlurActive` is only true when every screen can blur, so one screen on software
+rendering keeps every shell surface close to opaque. `THESHELL_BLUR_SOFTWARE=1` in the compositor's environment allows blur
 on software rendering, for testing in a virtual machine. Wrong types fall back to
 the defaults above, and all of it applies as soon as the file is saved.
 

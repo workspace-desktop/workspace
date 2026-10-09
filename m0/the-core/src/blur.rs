@@ -112,8 +112,13 @@ pub fn parse_blur_cfg(doc: &serde_json::Value) -> BlurCfg {
     let transparency = transparency_of(shell.and_then(|s| s.get("transparency"))).unwrap_or(d.transparency);
     let mut bars = HashMap::new();
     if let Some(list) = doc.get("bars").and_then(|b| b.as_array()) {
+        // The bar loader keeps the first of two bars with one id; so does this.
+        let mut seen = std::collections::HashSet::new();
         for bar in list {
             let Some(id) = bar.get("id").and_then(|i| i.as_str()) else { continue };
+            if !seen.insert(id) {
+                continue;
+            }
             let blur = bar.get("blur").and_then(|b| b.as_bool());
             let transparency = transparency_of(bar.get("transparency"));
             if blur.is_some() || transparency.is_some() {
@@ -1068,10 +1073,17 @@ struct OutputBlur {
     tex: Option<BlurTextures>,
     stale: Stale,
     generation: u64,
+    /// When the screen last showed a blurred surface.
     last_used: Instant,
+    /// Whether its last live frame showed one. A screen that still does keeps
+    /// its blur however long the desktop sits still.
+    in_use: bool,
     last_redraw: Instant,
     /// Set when drawing the blur failed: no more tries until the textures' key changes.
     failed: Option<TexKey>,
+    /// [`behind_sig`] of the scene the textures stand for, as of the last live
+    /// frame. A capture whose scene differs draws its own blur.
+    behind: u64,
 }
 
 impl OutputBlur {
@@ -1085,10 +1097,48 @@ impl OutputBlur {
             stale: Stale::default(),
             generation: 0,
             last_used: now,
+            in_use: true,
             last_redraw: now,
             failed: None,
+            behind: 0,
         }
     }
+}
+
+impl OutputBlur {
+    /// Whether the textures stay at `now`: the screen shows a blurred surface,
+    /// or did so less than [`IDLE_FREE`] ago.
+    fn kept(&self, now: Instant) -> bool {
+        self.in_use || now.saturating_duration_since(self.last_used) < IDLE_FREE
+    }
+}
+
+/// Whether two rectangles overlap, in i64 so client geometry cannot overflow.
+fn overlaps64(a: Rectangle<i32, Physical>, b: Rectangle<i32, Physical>) -> bool {
+    let span = |loc: i32, len: i32| (i64::from(loc), i64::from(loc) + i64::from(len));
+    let (ax0, ax1) = span(a.loc.x, a.size.w);
+    let (ay0, ay1) = span(a.loc.y, a.size.h);
+    let (bx0, bx1) = span(b.loc.x, b.size.w);
+    let (by0, by1) = span(b.loc.y, b.size.h);
+    ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1
+}
+
+/// A fingerprint of what is drawn behind the blurred surfaces within the blur's
+/// reach: every element's id, commit and place there. Equal fingerprints mean
+/// the cached blur still shows this scene.
+fn behind_sig<E: Element>(below: &[E], reach: &[Rectangle<i32, Physical>], scale: f64) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for e in below {
+        let g = e.geometry(Scale::from(scale));
+        if !reach.iter().any(|r| overlaps64(*r, g)) {
+            continue;
+        }
+        e.id().hash(&mut h);
+        e.current_commit().distance(Some(CommitCounter::default())).hash(&mut h);
+        [g.loc.x, g.loc.y, g.size.w, g.size.h].hash(&mut h);
+    }
+    h.finish()
 }
 
 /// Everything the blur keeps between frames.
@@ -1107,6 +1157,8 @@ pub struct BlurState {
     cfg_seen: Option<Arc<BlurCfg>>,
     /// The [`crate::cfgwatch::generation`] at the last live frame.
     cfg_gen_seen: Option<u64>,
+    /// The deadline of the armed expiry timer (see [`arm_expiry`]).
+    expiry_armed: Option<Instant>,
     outputs_seen: Vec<(String, (i32, i32), u64, Transform)>,
     generation: u64,
 }
@@ -1143,10 +1195,40 @@ impl BlurState {
         }
     }
 
+    /// The next moment a held texture expires: a scene copy [`SCENE_FREE`]
+    /// after its last redraw, a screen's textures [`IDLE_FREE`] after it last
+    /// showed a blurred surface.
+    fn next_expiry(&self) -> Option<Instant> {
+        self.outputs
+            .values()
+            .flat_map(|o| {
+                let scene = o.tex.as_ref().and_then(|t| t.scene.as_ref()).map(|_| o.last_redraw + SCENE_FREE);
+                [scene, (!o.in_use).then_some(o.last_used + IDLE_FREE)]
+            })
+            .flatten()
+            .min()
+    }
+
+    /// Drop what expired by `now`. True when anything went.
+    fn expire(&mut self, now: Instant) -> bool {
+        let before = self.texture_bytes();
+        self.outputs.retain(|_, o| o.kept(now));
+        for o in self.outputs.values_mut() {
+            if now.saturating_duration_since(o.last_redraw) >= SCENE_FREE {
+                if let Some(t) = o.tex.as_mut() {
+                    t.scene = None;
+                }
+            }
+        }
+        let outputs = &self.outputs;
+        self.slots.retain(|(name, _), _| outputs.contains_key(name));
+        self.texture_bytes() != before
+    }
+
     /// Drop what outputs that are gone, or idle, hold.
     fn sweep(&mut self, now: Instant, alive: &[String]) {
         self.outputs
-            .retain(|name, o| alive.contains(name) && now.saturating_duration_since(o.last_used) < IDLE_FREE);
+            .retain(|name, o| alive.contains(name) && o.kept(now));
         let outputs = &self.outputs;
         self.slots.retain(|(name, _), _| outputs.contains_key(name));
         self.capable.retain(|name, _| alive.contains(name));
@@ -1154,11 +1236,14 @@ impl BlurState {
 }
 
 /// What `BlurActive` says: blur is on in the config, the guard has not turned
-/// it off, and at least one screen can draw it. One rule for every screen, so
-/// a machine with a hardware and a software GPU does not flip the property
-/// with every frame; the software screen just shows no blur.
+/// it off, and every screen that drew a live frame can draw blur. Any screen
+/// can show a shell surface, and a translucent one on a screen without blur
+/// would be hard to read, so one screen that cannot blur (software GL, failed
+/// shaders, a failed blur draw) keeps it false. Each screen's entry only
+/// changes when its GPU or its blur fails or recovers, so the property does
+/// not flip from frame to frame.
 fn blur_active(enabled: bool, level: GuardLevel, capable: &HashMap<String, bool>) -> bool {
-    enabled && level != GuardLevel::Off && capable.values().any(|c| *c)
+    enabled && level != GuardLevel::Off && !capable.is_empty() && capable.values().all(|c| *c)
 }
 
 /// Log a reason a surface got no blur, once per reason for the session.
@@ -1414,6 +1499,12 @@ where
     let mut found: Vec<Found> =
         targets(state, view, cfg).into_iter().filter_map(|t| find(renderer, elements, t, scale)).collect();
     let Some(back) = found.iter().map(|f| f.index).max() else {
+        if live {
+            if let Some(o) = state.blur.outputs.get_mut(&name) {
+                o.in_use = false;
+            }
+            arm_expiry(state);
+        }
         return false;
     };
     let split = back + 1;
@@ -1436,6 +1527,7 @@ where
             *entry = OutputBlur::new(context.clone(), full, scale, now);
         }
         entry.last_used = now;
+        entry.in_use = true;
         if entry.tracker_for != (full, scale.to_bits()) {
             entry.tracker = OutputDamageTracker::new(full, scale, Transform::Normal);
             entry.tracker_for = (full, scale.to_bits());
@@ -1478,20 +1570,31 @@ where
             }
         }
         state.blur.capable.insert(name.clone(), true);
+        entry.behind = behind_sig(&elements[split..], &reach_area, scale);
         let Some(tex) = entry.tex.as_ref() else { return false };
         let Some(level1) = tex.levels.first() else { return false };
         (level1.clone(), tex.full, entry.generation)
     } else {
         // A capture reads the live cache and changes nothing in it. A screen
-        // whose blur failed shows none, so its capture shows none either.
+        // whose blur failed shows none, so its capture shows none either. The
+        // cache only serves when it shows this scene: nothing behind changed
+        // within reach since the last live frame, and no damage it held back
+        // is in reach now.
+        let current = |o: &OutputBlur| {
+            o.key == Some(key)
+                && o.tex.as_ref().is_some_and(|t| !t.levels.is_empty())
+                && !o.stale.hits(&reach_area)
+                && o.behind == behind_sig(&elements[split..], &reach_area, scale)
+        };
         match state.blur.outputs.get(&name).filter(|o| o.context == context) {
             Some(o) if o.failed.is_some() => return false,
-            Some(o) if o.key == Some(key) && o.tex.as_ref().is_some_and(|t| !t.levels.is_empty()) => {
+            Some(o) if current(o) => {
                 let Some(tex) = o.tex.as_ref() else { return false };
                 (tex.levels[0].clone(), tex.full, o.generation)
             }
             // Not drawn on this GPU yet (another GPU, or before the first live
-            // blur frame): a throwaway blur, with a generation no live frame uses.
+            // blur frame), or the screen changed since: a throwaway blur, with a
+            // generation no live frame uses.
             _ => match draw_blur(renderer, &programs, &elements[split..], scale, key, offset, None) {
                 Ok(tex) => {
                     let Some(level1) = tex.levels.first() else { return false };
@@ -1581,8 +1684,46 @@ where
         state.blur.slots.retain(|(o, s), _| o != &name || seen.contains(s));
         state.perf.blur_redraws += u64::from(redrew);
         state.perf.blur_kib = (state.blur.texture_bytes() / 1024) as u64;
+        arm_expiry(state);
     }
     redrew
+}
+
+/// Make sure a timer frees the blur textures when they expire, also on a
+/// desktop that paints no more frames. One timer at a time, for the earliest
+/// deadline; when it fires it drops what expired, has the renderers delete
+/// the textures, and arms itself for the next deadline if there is one. A
+/// deadline is always in the future once the textures before it are gone, so
+/// the timer never spins.
+fn arm_expiry(state: &mut TheCore) {
+    use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+    let Some(due) = state.blur.next_expiry() else { return };
+    if state.blur.expiry_armed.is_some_and(|armed| armed <= due) {
+        return;
+    }
+    let armed = state.loop_handle.insert_source(Timer::from_deadline(due), |_, _, data| {
+        let state = &mut data.state;
+        state.blur.expiry_armed = None;
+        if state.blur.expire(Instant::now()) {
+            state.perf.blur_kib = (state.blur.texture_bytes() / 1024) as u64;
+            // Smithay deletes a dropped texture at its renderer's next cleanup.
+            if let Some(backend) = state.winit_backend.as_ref() {
+                let _ = backend.borrow_mut().renderer().cleanup_texture_cache();
+            }
+            if let Some(udev) = state.udev.as_mut() {
+                for backend in udev.backends.values_mut() {
+                    if let Some(renderer) = backend.renderer.as_mut() {
+                        let _ = renderer.cleanup_texture_cache();
+                    }
+                }
+            }
+        }
+        arm_expiry(state);
+        TimeoutAction::Drop
+    });
+    if armed.is_ok() {
+        state.blur.expiry_armed = Some(due);
+    }
 }
 
 #[cfg(test)]
@@ -1629,6 +1770,11 @@ mod tests {
             ]
         }));
         assert_eq!(c.bars.len(), 2);
+        let dup = parse_blur_cfg(&serde_json::json!({
+            "bars": [ { "id": "top", "blur": false }, { "id": "top", "blur": true }, { "id": "dock" }, { "id": "dock", "blur": false } ]
+        }));
+        assert_eq!(dup.bars["top"].blur, Some(false), "the first bar with an id wins");
+        assert!(!dup.bars.contains_key("dock"), "a later duplicate does not add an override");
         assert_eq!(c.bars["top"], BarBlur { blur: Some(false), transparency: None });
         assert_eq!(c.bars["dock"], BarBlur { blur: None, transparency: Some(0.5) });
     }
@@ -1954,17 +2100,41 @@ mod tests {
     }
 
     #[test]
-    fn blur_active_takes_any_screen_that_can_blur() {
+    fn blur_active_needs_every_screen_to_blur() {
         let mut capable = HashMap::new();
         assert!(!blur_active(true, GuardLevel::Full, &capable), "nothing drawn yet");
-        capable.insert("HDMI-1".to_string(), false);
-        assert!(!blur_active(true, GuardLevel::Full, &capable), "only a screen that cannot blur");
         capable.insert("DP-1".to_string(), true);
-        // One software and one hardware screen: a steady true, whichever drew last.
         assert!(blur_active(true, GuardLevel::Full, &capable));
         assert!(blur_active(true, GuardLevel::Reduced, &capable));
         assert!(!blur_active(true, GuardLevel::Off, &capable));
         assert!(!blur_active(false, GuardLevel::Full, &capable));
+        // One software and one hardware screen: a steady false, whichever drew last.
+        capable.insert("HDMI-1".to_string(), false);
+        assert!(!blur_active(true, GuardLevel::Full, &capable));
+        // The software screen unplugged: true again.
+        capable.remove("HDMI-1");
+        assert!(blur_active(true, GuardLevel::Full, &capable));
+    }
+
+    #[test]
+    fn textures_expire_only_when_unused() {
+        let t0 = Instant::now();
+        let mut st = BlurState::default();
+        let mut o = OutputBlur::new(ContextId::new(), (64, 64), 1.0, t0);
+        o.last_redraw = t0;
+        st.outputs.insert("DP-1".into(), o);
+        // Still showing a blurred surface, no scene copy: nothing to time.
+        assert_eq!(st.next_expiry(), None);
+        assert!(!st.expire(t0 + IDLE_FREE * 10));
+        assert!(st.outputs.contains_key("DP-1"), "a still desktop keeps its blur");
+        // The blurred surface went: the textures go IDLE_FREE later, not before.
+        st.outputs.get_mut("DP-1").unwrap().in_use = false;
+        assert_eq!(st.next_expiry(), Some(t0 + IDLE_FREE));
+        st.expire(t0 + IDLE_FREE / 2);
+        assert!(st.outputs.contains_key("DP-1"));
+        st.expire(t0 + IDLE_FREE);
+        assert!(!st.outputs.contains_key("DP-1"));
+        assert_eq!(st.next_expiry(), None, "nothing left, no timer");
     }
 
     #[test]

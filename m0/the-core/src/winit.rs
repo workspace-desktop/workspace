@@ -313,9 +313,9 @@ pub fn init_winit(
                             };
                             elements.extend(scene.into_iter().map(WinitSceneElements::Overview));
                         } else {
-                            // The 1:1 scene + the shell chrome on top (shared with the
-                            // udev render path — see crate::overlay::chrome_elements and
-                            // crate::scene::scene_elements).
+                            // The 1:1 scene with the shell chrome on top, shared with the
+                            // udev render path. See crate::overlay::chrome_elements and
+                            // crate::scene::scene_elements.
                             let oscale = output.current_scale().fractional_scale();
                             elements.extend(
                                 crate::overlay::chrome_elements(state, renderer, oscale)
