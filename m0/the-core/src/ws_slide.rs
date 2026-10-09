@@ -28,6 +28,16 @@ pub const POS_EPS: f64 = 5e-4;
 /// Speed, in workspace widths per second, below which the slide may snap.
 pub const VEL_EPS: f64 = 0.02;
 
+/// Most tiles a retarget keeps on the side the slide heads for, the target
+/// included. A burst of steps faster than the picture keeps its nearest steps and
+/// skips the rest, like a jump. With [`MAX_BEHIND`] and the two tiles on screen this
+/// bounds the row, so a client flooding fullscreen requests (each one a new
+/// workspace and a retarget) costs a constant amount per request.
+pub const MAX_AHEAD: usize = 6;
+
+/// Most tiles a retarget keeps on the side away from the target.
+pub const MAX_BEHIND: usize = 2;
+
 /// The production stiffness: [`WS_SLIDE_OMEGA`] slowed by `THESHELL_ANIMATION_SCALE`
 /// like every other animation (scale 10 makes the slide ten times slower).
 pub fn slide_omega() -> f64 {
@@ -187,11 +197,14 @@ impl WsSlide {
             self.only_output = only_output;
             return true;
         }
+        // Off-screen tiles stay only while their workspace exists: a collapsed one
+        // matters only on screen. Both checks keep the row small (see MAX_AHEAD).
+        let live = |id: &u64| current.contains(id);
         // The tiles past the screen up to `from`, nearest first, and their side.
         let (path_side, path): (i32, Vec<u64>) =
             match self.row.iter().position(|&id| id == from) {
-                Some(f) if f > hi => (1, self.row[hi + 1..=f].to_vec()),
-                Some(f) if f < lo => (-1, self.row[f..lo].iter().rev().copied().collect()),
+                Some(f) if f > hi => (1, self.row[hi + 1..=f].iter().copied().filter(live).collect()),
+                Some(f) if f < lo => (-1, self.row[f..lo].iter().rev().copied().filter(live).collect()),
                 _ => (0, Vec::new()),
             };
         let (side, mut ahead) = match path.iter().position(|&id| id == to) {
@@ -204,12 +217,19 @@ impl WsSlide {
         if ahead.last() != Some(&to) {
             ahead.push(to);
         }
+        // Steps queued faster than the picture moves: keep the nearest ones and the
+        // target, so a flood of switches cannot grow the row without bound.
+        if ahead.len() > MAX_AHEAD {
+            ahead.drain(MAX_AHEAD - 1..ahead.len() - 1);
+        }
         // The other side, nearest first, without `to` (an old tile of it may still
-        // sit there from an earlier order of the row).
+        // sit there from an earlier order of the row). Only what a coast before
+        // turning can reach, which is less than one screen.
+        let others = |id: &u64| *id != to && live(id);
         let behind: Vec<u64> = if side > 0 {
-            self.row[..lo].iter().rev().copied().filter(|&id| id != to).collect()
+            self.row[..lo].iter().rev().copied().filter(others).take(MAX_BEHIND).collect()
         } else {
-            self.row[hi + 1..].iter().copied().filter(|&id| id != to).collect()
+            self.row[hi + 1..].iter().copied().filter(others).take(MAX_BEHIND).collect()
         };
         let (left, right) = if side > 0 { (behind, ahead) } else { (ahead, behind) };
         let mut row: Vec<u64> = left.iter().rev().copied().collect();
@@ -658,6 +678,30 @@ mod tests {
         let mid = s.visible(later + ms(40));
         assert_eq!(mid.iter().map(|e| e.0).collect::<Vec<_>>(), vec![9, 3]);
         assert_eq!(s.visible(later + ms(600)), vec![(3, 0.0)]);
+    }
+
+    #[test]
+    fn retarget_flood_stays_small_and_fast() {
+        // A client asking for fullscreen over and over: each request makes a new
+        // workspace next to the active one and switches to it, all within a frame
+        // or two, while the previous one collapses.
+        let t0 = Instant::now();
+        let started = Instant::now();
+        let mut slide = None;
+        let mut prev = 2u64;
+        arm(&mut slide, true, vec![1, 2, 3], 1, 2, t0, W, None);
+        for k in 0..30_000u64 {
+            let next = 100 + k;
+            let at = t0 + Duration::from_micros(k / 10);
+            arm(&mut slide, true, vec![1, prev, next, 3], prev, next, at, W, None);
+            let s = slide.as_ref().unwrap();
+            assert!(s.row.len() <= MAX_AHEAD + MAX_BEHIND + 2, "row grew to {}", s.row.len());
+            prev = next;
+        }
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        // Still a working slide: it ends on the last workspace asked for.
+        let end = t0 + ms(5_000);
+        assert_eq!(slide.as_ref().unwrap().visible(end), vec![(prev, 0.0)]);
     }
 
     #[test]

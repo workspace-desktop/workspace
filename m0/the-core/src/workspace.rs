@@ -1250,6 +1250,15 @@ impl TheCore {
         let Some(st) = layout::window_state(window) else {
             return false;
         };
+        // Already on a home of its own (a repeated set_fullscreen, or fullscreen
+        // after a maximise that moved it): keep that home. Building another each
+        // time let a client mint a workspace per request, and it overwrote the
+        // recorded origin with the old home, so the return leg lost its way.
+        if self.workspaces[self.active_workspace].fullscreen_home
+            && self.fullscreen_origins.contains_key(&st.id)
+        {
+            return false;
+        }
         // `home_output`: the screen the home fills — the CALLER resolves it from the
         // window's centre (`TheCore::home_output_for`) BEFORE this move, since the
         // remap below leaves the window at the home's origin with its old size and
