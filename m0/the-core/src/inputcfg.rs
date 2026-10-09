@@ -209,10 +209,20 @@ pub fn read() -> Option<InputCfg> {
     // The same chain as every other Core setting (`shellcfg::read_doc`): the
     // user's config, else the system-wide one. Neither there (or no HOME) is
     // the same as no config: nothing is customized, not an "I don't know".
-    match crate::shellcfg::config_path() {
-        Some(path) if !matches!(path.try_exists(), Ok(false)) => read_from(&path.to_string_lossy()),
-        _ => read_from(crate::shellcfg::SYSTEM_CONFIG),
+    // The fallback follows the read itself, so a user file removed between a
+    // check and the read still falls back to the system file.
+    if let Some(path) = crate::shellcfg::config_path() {
+        let shown = path.to_string_lossy();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => return parse(&shown, &text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(path = %shown, error = %e, "input: config unreadable; leaving input untouched");
+                return None;
+            }
+        }
     }
+    read_from(crate::shellcfg::SYSTEM_CONFIG)
 }
 
 /// [`read`] against an explicit file (the seam the tests use).
@@ -229,7 +239,12 @@ pub fn read_from(path: &str) -> Option<InputCfg> {
             return None;
         }
     };
-    let v: serde_json::Value = match serde_json::from_str(&text) {
+    parse(path, &text)
+}
+
+/// Parses a config document's `input` section; `path` only labels the logs.
+fn parse(path: &str, text: &str) -> Option<InputCfg> {
+    let v: serde_json::Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(path, error = %e, "input: config is not valid JSON; leaving input untouched");
