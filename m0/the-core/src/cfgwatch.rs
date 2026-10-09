@@ -494,38 +494,61 @@ pub fn start(handle: &LoopHandle<'static, CalloopData>) {
     watch_system(handle);
 }
 
-/// Watch the system-wide config too ([`crate::shellcfg::SYSTEM_CONFIG`]), which
-/// the Core reads while the user has no config of their own. It is watched all
-/// the time: a change there while the user file is the one in use reloads the
-/// same values, which costs one read. Only inotify: no poll fallback, and a
-/// directory that does not exist yet is not waited for. The bar watches the
-/// same file, so the two stay in step.
+/// Follow the system-wide config too ([`crate::shellcfg::SYSTEM_CONFIG`]),
+/// which the Core reads while the user has no config of their own. A thread
+/// checks it every [`POLL`], and only while it is the one in use: no stat of it
+/// ever runs on the compositor thread, where a hung network or FUSE mount
+/// would stall input and rendering. A file that went away counts as gone only
+/// if it is still gone [`GRACE`] later, like the user config, so an editor's
+/// move-then-write does not apply the defaults in between.
 fn watch_system(handle: &LoopHandle<'static, CalloopData>) {
-    let path = Path::new(crate::shellcfg::SYSTEM_CONFIG);
-    let watch = match Watch::open(path) {
-        Ok(w) => w,
+    use smithay::reexports::calloop::channel::{channel, Event};
+    let (tx, rx) = channel::<()>();
+    let token = match handle.insert_source(rx, |event, _, data| {
+        if let Event::Msg(()) = event {
+            bump();
+            data.state.config_file_changed(true);
+        }
+    }) {
+        Ok(t) => t,
         Err(e) => {
-            tracing::debug!(?path, error = %e, "system config not watched");
+            tracing::warn!(error = %e, "system config poll: channel failed to register");
             return;
         }
     };
-    let debounce = Rc::new(Cell::new(Debounce::default()));
-    let loop_handle = handle.clone();
-    let source = Generic::new(watch, Interest::READ, Mode::Level);
-    let inserted = handle.insert_source(source, move |_, watch, data| {
-        let o = watch.drain();
-        if o.changed || o.removed || o.lost {
-            schedule(&loop_handle, &debounce, DEBOUNCE, data);
+    let spawned = std::thread::Builder::new().name("system-config-poll".into()).spawn(move || {
+        let path = Path::new(crate::shellcfg::SYSTEM_CONFIG);
+        // The stamp at the last tick while the system file was in use; `None`
+        // until the first such tick, which only takes the stamp.
+        let mut last: Option<Stamp> = None;
+        loop {
+            std::thread::sleep(POLL);
+            if !system_config_active() {
+                // The user's file is in use; the system one is read again
+                // when the user's goes, through the user config's own watch.
+                last = None;
+                continue;
+            }
+            let mut now = stamp(Some(path));
+            if now.is_none() && last.is_some_and(|l| l.is_some()) {
+                std::thread::sleep(GRACE);
+                now = stamp(Some(path));
+            }
+            if last.is_some_and(|l| l != now) && tx.send(()).is_err() {
+                return;
+            }
+            last = Some(now);
         }
-        if o.lost {
-            tracing::info!("system config watch lost; its changes apply at the next reload");
-            return Ok(PostAction::Remove);
-        }
-        Ok(PostAction::Continue)
     });
-    if let Err(e) = inserted {
-        tracing::debug!(error = %e, "system config watch failed to register");
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "system config poll thread failed to start");
+        handle.remove(token);
     }
+}
+
+/// Whether the system config is the one in use: the user has none.
+fn system_config_active() -> bool {
+    crate::shellcfg::config_path().is_none_or(|p| matches!(p.try_exists(), Ok(false)))
 }
 
 /// Set up the inotify watch and its event source. True on success.

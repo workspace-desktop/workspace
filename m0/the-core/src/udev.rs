@@ -239,7 +239,7 @@ pub struct SurfaceData {
     /// For the queued flip, when its frame started and how long composing took,
     /// if that frame did blur work. Its flip completion tells the blur's
     /// frame-time guard whether the GPU kept up (see `crate::blur::flip_cost`).
-    pub blur_flip: Option<(std::time::Instant, Duration)>,
+    pub blur_flip: Option<(std::time::Instant, Duration, crate::blur::Work)>,
     global: GlobalId,
 }
 
@@ -1801,7 +1801,7 @@ fn paint_surface(
 
     // Blur behind the shell's surfaces, before anything that is not part of the
     // picture (the vmwgfx damage filler below) joins the list.
-    let blur_redrew = crate::blur::apply(
+    let blur_work = crate::blur::apply(
         state,
         renderer,
         output,
@@ -2034,8 +2034,9 @@ fn paint_surface(
                 Ok(()) => {
                     surface.pending = true;
                     surface.frame_gen += 1;
-                    surface.blur_flip =
-                        (blur_redrew && !surface.vblankless).then_some((frame_started, frame_started.elapsed()));
+                    surface.blur_flip = blur_work
+                        .filter(|_| !surface.vblankless)
+                        .map(|work| (frame_started, frame_started.elapsed(), work));
                     Some(surface.vblankless)
                 }
                 Err(e) => {
@@ -2052,7 +2053,7 @@ fn paint_surface(
         // is all the blur's frame-time guard can go by. The others are timed at
         // their flip (see `on_vblank`).
         if self_paced {
-            guard_stepped = state.blur.note_frame(&output.name(), frame_started.elapsed(), blur_redrew);
+            guard_stepped = state.blur.note_frame(&output.name(), frame_started.elapsed(), blur_work);
         }
         if let Some(json) = state.perf.stats_json_if_stale() {
             state.shared.set_stats_json(json);
@@ -2089,6 +2090,9 @@ fn paint_surface(
                 Duration::from_millis(if vblankless { 16 } else { 170 }),
             );
             let registered = state.loop_handle.insert_source(timer, move |_, _, data| {
+                // A blur frame whose flip the watchdog gives up on still counts
+                // for the blur's frame-time guard, with the time so far.
+                let mut blur_sample: Option<(String, Duration, crate::blur::Work)> = None;
                 let force = {
                     let Some(udev) = data.state.udev.as_mut() else {
                         return smithay::reexports::calloop::timer::TimeoutAction::Drop;
@@ -2152,7 +2156,10 @@ fn paint_surface(
                             // VT-resume path).
                             let _ = surface.compositor.frame_submitted();
                             surface.pending = false;
-                            surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
+                            let refresh = surface.output.current_mode().map_or(60_000, |m| m.refresh);
+                            blur_sample =
+                                crate::blur::flip_sample(surface.blur_flip.take(), std::time::Instant::now(), refresh)
+                                    .map(|(cost, work)| (surface.output.name(), cost, work));
                             surface.synthetic_flips = 0; // reset flips never get real events
                         }
                         true
@@ -2160,6 +2167,9 @@ fn paint_surface(
                         false
                     }
                 };
+                if let Some((name, cost, work)) = blur_sample {
+                    data.state.blur.note_frame(&name, cost, Some(work));
+                }
                 if force {
                     crate::udev::render(&mut data.state);
                 }
@@ -2232,7 +2242,7 @@ fn paint_surface(
 /// A page-flip completed: account for it, clear the in-flight flag, and re-render the
 /// surface to pick up any damage that arrived while the flip was outstanding.
 fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
-    let mut blur_sample: Option<(String, Duration)> = None;
+    let mut blur_sample: Option<(String, Duration, crate::blur::Work)> = None;
     {
         let Some(udev) = state.udev.as_mut() else {
             return;
@@ -2257,10 +2267,9 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
                 tracing::warn!(error = %e, "udev: frame_submitted failed");
             }
             surface.pending = false;
-            if let Some((started, composed)) = surface.blur_flip.take() {
-                let refresh = surface.output.current_mode().map_or(60_000, |m| m.refresh);
-                blur_sample = Some((surface.output.name(), crate::blur::flip_cost(started.elapsed(), composed, refresh)));
-            }
+            let refresh = surface.output.current_mode().map_or(60_000, |m| m.refresh);
+            blur_sample = crate::blur::flip_sample(surface.blur_flip.take(), std::time::Instant::now(), refresh)
+                .map(|(cost, work)| (surface.output.name(), cost, work));
         }
         surface.watchdog_streak = 0;
         // Leaving vblank-less pacing mirrors the ENTRY threshold: several
@@ -2282,8 +2291,8 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
             state.loop_handle.remove(token);
         }
     }
-    if let Some((name, cost)) = blur_sample {
-        if state.blur.note_frame(&name, cost, true) {
+    if let Some((name, cost, work)) = blur_sample {
+        if state.blur.note_frame(&name, cost, Some(work)) {
             state.queue_redraw();
         }
     }

@@ -360,16 +360,38 @@ const GUARD_BUDGET: Duration = Duration::from_millis(14);
 /// most of the window.
 const GUARD_MIN_SAMPLES: usize = 3;
 
-/// Watches how long frames with blur work take (a redraw of the chain or a
-/// composited backdrop). When their median over
-/// [`GUARD_WINDOW`] stays above [`GUARD_BUDGET`] on any output, blur steps down
-/// one level everywhere, so every screen looks the same. Each step starts a new
-/// window. It never steps back up by itself: [`Guard::reset`] runs on a config or
-/// output change.
+/// What blur work a frame did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Work {
+    /// It composited backdrops from the cached blur.
+    Composite,
+    /// It ran the blur chain.
+    Redraw,
+}
+
+/// One sample's most weight in the "heavy" sustain rule, so a single stall
+/// cannot make a window heavy by itself.
+const HEAVY_CAP: Duration = Duration::from_millis(500);
+/// One sample's most weight in the time-share rule.
+const SHARE_CAP: Duration = Duration::from_millis(200);
+/// The share of the window frames with blur work may take, all together,
+/// before the guard steps down even when each frame alone is under budget.
+const SHARE: f32 = 0.8;
+
+/// Watches how long frames with blur work take. It steps blur down one level
+/// everywhere, so every screen looks the same, when on any output over
+/// [`GUARD_WINDOW`] either
+/// - the median of all frames with blur work stays above [`GUARD_BUDGET`],
+/// - the median of the frames that ran the chain does (cheap composite-only
+///   frames in between cannot hide slow redraws), or
+/// - frames with blur work take more than [`SHARE`] of the window together.
+///
+/// Each step starts a new window. It never steps back up by itself:
+/// [`Guard::reset`] runs on a config or output change.
 #[derive(Debug)]
 pub struct Guard {
     level: GuardLevel,
-    samples: HashMap<String, VecDeque<(Instant, Duration)>>,
+    samples: HashMap<String, VecDeque<(Instant, Duration, Work)>>,
 }
 
 impl Default for Guard {
@@ -378,45 +400,72 @@ impl Default for Guard {
     }
 }
 
+/// Whether `samples` (oldest first) are slow and sustained: their median is
+/// above budget, and the frames over budget themselves are at least a few
+/// spread over half the window, or together took half of it (each counted up
+/// to [`HEAVY_CAP`]). Their own spread, so a burst of slow frames does not
+/// borrow the span of a later cheap one. Half, not most: frames that each take
+/// 400 ms or more come too far apart to span more than that with three.
+fn slow_and_sustained(samples: &[(Instant, Duration)]) -> bool {
+    let mut times: Vec<Duration> = samples.iter().map(|(_, d)| *d).collect();
+    times.sort_unstable();
+    if times.get(times.len() / 2).is_none_or(|m| *m <= GUARD_BUDGET) {
+        return false;
+    }
+    let slow: Vec<(Instant, Duration)> = samples.iter().copied().filter(|(_, d)| *d > GUARD_BUDGET).collect();
+    let (Some((first, _)), Some((last, _))) = (slow.first(), slow.last()) else { return false };
+    let span = last.saturating_duration_since(*first);
+    let busy: Duration = slow.iter().map(|(_, d)| (*d).min(HEAVY_CAP)).sum();
+    let spread = slow.len() >= GUARD_MIN_SAMPLES && span >= GUARD_WINDOW / 2;
+    let heavy = slow.len() >= 2 && busy >= GUARD_WINDOW / 2;
+    spread || heavy
+}
+
+/// A single frame whose blur work took this long steps the guard down at
+/// once. Only composing can take this long: [`flip_cost`] counts a flip's
+/// latency for less. Frames this slow would also come too far apart to share
+/// the guard's window.
+const LONE_FRAME_MAX: Duration = Duration::from_secs(1);
+
 impl Guard {
     pub fn level(&self) -> GuardLevel {
         self.level
     }
 
-    /// A frame on `output` with blur work took `took`. Returns the new
-    /// level when this frame made the guard step down.
-    pub fn record(&mut self, output: &str, at: Instant, took: Duration) -> Option<GuardLevel> {
+    /// A frame on `output` that did `work` took `took`. Returns the new level
+    /// when this frame made the guard step down.
+    pub fn record(&mut self, output: &str, at: Instant, took: Duration, work: Work) -> Option<GuardLevel> {
         if self.level == GuardLevel::Off {
             return None;
         }
+        if took >= LONE_FRAME_MAX {
+            return Some(self.step_down());
+        }
         let window = self.samples.entry(output.to_string()).or_default();
-        window.push_back((at, took));
-        while window.front().is_some_and(|(t, _)| at.saturating_duration_since(*t) > GUARD_WINDOW) {
+        window.push_back((at, took, work));
+        while window.front().is_some_and(|(t, _, _)| at.saturating_duration_since(*t) > GUARD_WINDOW) {
             window.pop_front();
         }
-        // Long enough to call sustained: the window holds at least a few frames
-        // spread over at least half of it, or frames that together took half of
-        // it. Half, not most: frames that each take 400 ms or more come too far
-        // apart to span more than that with three, and two frames of a second
-        // each are slow enough on their own.
-        let span = window.front().map_or(Duration::ZERO, |(t, _)| at.saturating_duration_since(*t));
-        let busy: Duration = window.iter().map(|(_, d)| *d).sum();
-        let spread = window.len() >= GUARD_MIN_SAMPLES && span >= GUARD_WINDOW / 2;
-        let heavy = window.len() >= 2 && busy >= GUARD_WINDOW / 2;
-        if !(spread || heavy) {
+        let all: Vec<(Instant, Duration)> = window.iter().map(|(t, d, _)| (*t, *d)).collect();
+        let redraws: Vec<(Instant, Duration)> =
+            window.iter().filter(|(_, _, w)| *w == Work::Redraw).map(|(t, d, _)| (*t, *d)).collect();
+        let span = all.first().map_or(Duration::ZERO, |(t, _)| at.saturating_duration_since(*t));
+        let share: Duration = all.iter().map(|(_, d)| (*d).min(SHARE_CAP)).sum();
+        let hogging = all.len() >= GUARD_MIN_SAMPLES && span >= GUARD_WINDOW / 2 && share > GUARD_WINDOW.mul_f32(SHARE);
+        if !(slow_and_sustained(&all) || slow_and_sustained(&redraws) || hogging) {
             return None;
         }
-        let mut times: Vec<Duration> = window.iter().map(|(_, d)| *d).collect();
-        times.sort_unstable();
-        if times[times.len() / 2] <= GUARD_BUDGET {
-            return None;
-        }
+        Some(self.step_down())
+    }
+
+    /// One level down, with a fresh window.
+    fn step_down(&mut self) -> GuardLevel {
         self.level = match self.level {
             GuardLevel::Full => GuardLevel::Reduced,
             _ => GuardLevel::Off,
         };
         self.samples.clear();
-        Some(self.level)
+        self.level
     }
 
     /// Back to full blur, with no history.
@@ -1196,6 +1245,21 @@ fn behind_sig<E: Element>(below: &[E], reach: &[Rectangle<i32, Physical>], scale
     h.finish()
 }
 
+/// The screen setup, to notice a change of it: each output's name, size, scale
+/// and rotation, which outputs mirror which, and which one is primary (bars
+/// placed on the primary screen move with it).
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Screens {
+    outputs: Vec<(String, (i32, i32), u64, Transform)>,
+    mirrors: Vec<(String, String)>,
+    primary: Option<String>,
+}
+
+/// Whether the screens changed since `seen`. Nothing seen yet is no change.
+fn screens_changed(seen: &Screens, now: &Screens) -> bool {
+    !seen.outputs.is_empty() && seen != now
+}
+
 /// Everything the blur keeps between frames.
 #[derive(Default)]
 pub struct BlurState {
@@ -1215,7 +1279,7 @@ pub struct BlurState {
     /// The armed expiry timer: its deadline and its event-loop source (see
     /// [`arm_expiry`]).
     expiry_armed: Option<(Instant, smithay::reexports::calloop::RegistrationToken)>,
-    outputs_seen: Vec<(String, (i32, i32), u64, Transform)>,
+    outputs_seen: Screens,
     generation: u64,
 }
 
@@ -1227,11 +1291,9 @@ impl BlurState {
 
     /// See [`note_frame`]. Returns true when the guard stepped down, so the
     /// caller paints again at the new level.
-    pub fn note_frame(&mut self, output: &str, took: Duration, redrew: bool) -> bool {
-        if !redrew {
-            return false;
-        }
-        match self.guard.record(output, Instant::now(), took) {
+    pub fn note_frame(&mut self, output: &str, took: Duration, work: Option<Work>) -> bool {
+        let Some(work) = work else { return false };
+        match self.guard.record(output, Instant::now(), took, work) {
             None => false,
             Some(level) => {
                 if level == GuardLevel::Reduced {
@@ -1415,16 +1477,26 @@ pub fn flip_cost(latency: Duration, composed: Duration, refresh_mhz: i32) -> Dur
     latency.min(FLIP_SAMPLE_MAX).saturating_sub(interval).max(composed)
 }
 
+/// The guard sample for a flip that completed at `now`, from what the frame
+/// stored when it was queued (when it started, how long composing took, and
+/// its blur work). Used for real flip events and for flips the lost-vblank
+/// watchdog gives up on: a GPU-bound blur frame that takes longer than the
+/// watchdog still counts, with the time so far (capped by [`flip_cost`]).
+pub fn flip_sample(flip: Option<(Instant, Duration, Work)>, now: Instant, refresh_mhz: i32) -> Option<(Duration, Work)> {
+    let (started, composed, work) = flip?;
+    Some((flip_cost(now.saturating_duration_since(started), composed, refresh_mhz), work))
+}
+
 /// The most one flip's latency counts for.
 const FLIP_SAMPLE_MAX: Duration = Duration::from_secs(1);
 
 /// Called by the winit backend after a live frame on `output` was presented:
-/// `took` is its cost as [`flip_cost`] gives it, `redrew` whether it did blur
-/// work (see [`apply`]).
+/// `took` is its cost as [`flip_cost`] gives it, `work` the blur work it did
+/// (see [`apply`]).
 /// Only those frames count for the guard. The DRM backend times frames at
 /// their flip instead ([`flip_cost`]).
-pub fn note_frame(state: &mut TheCore, output: &Output, took: Duration, redrew: bool) {
-    if state.blur.note_frame(&output.name(), took, redrew) {
+pub fn note_frame(state: &mut TheCore, output: &Output, took: Duration, work: Option<Work>) {
+    if state.blur.note_frame(&output.name(), took, work) {
         state.queue_redraw();
     }
 }
@@ -1432,9 +1504,8 @@ pub fn note_frame(state: &mut TheCore, output: &Output, took: Duration, redrew: 
 /// Add blurred backdrops to a finished frame. `elements` is front to back, in
 /// `view`'s coordinates at its scale (for a mirror, the source's), and `output`
 /// names the screen the frame is for. Each blurred surface gets a [`BlurElement`]
-/// right behind it, made into an `E` by `wrap`. Returns whether the frame does
-/// blur work (the chain ran, or a backdrop is composited), which is what the
-/// frame-time guard samples.
+/// right behind it, made into an `E` by `wrap`. Returns the blur work the frame
+/// does, which is what the frame-time guard samples.
 pub fn apply<E>(
     state: &mut TheCore,
     renderer: &mut GlesRenderer,
@@ -1443,7 +1514,7 @@ pub fn apply<E>(
     elements: &mut Vec<E>,
     pass: Pass,
     wrap: impl Fn(BlurElement) -> E,
-) -> bool
+) -> Option<Work>
 where
     E: RenderElement<GlesRenderer>,
 {
@@ -1610,7 +1681,7 @@ fn apply_inner<E>(
     pass: Pass,
     wrap: &impl Fn(BlurElement) -> E,
     cfg: &Arc<BlurCfg>,
-) -> bool
+) -> Option<Work>
 where
     E: RenderElement<GlesRenderer>,
 {
@@ -1619,19 +1690,26 @@ where
     let name = output.name();
     if live {
         // A config or screen change gives a stepped-down guard another chance.
-        let outputs_now: Vec<(String, (i32, i32), u64, Transform)> = state
-            .space
-            .outputs()
-            .map(|o| {
-                (o.name(), output_full(o).unwrap_or_default(), o.current_scale().fractional_scale().to_bits(), o.current_transform())
-            })
-            .collect();
+        let mut mirrors: Vec<(String, String)> =
+            state.displays.mirrors.iter().map(|(m, src)| (m.clone(), src.clone())).collect();
+        mirrors.sort();
+        let outputs_now = Screens {
+            outputs: state
+                .space
+                .outputs()
+                .map(|o| {
+                    (o.name(), output_full(o).unwrap_or_default(), o.current_scale().fractional_scale().to_bits(), o.current_transform())
+                })
+                .collect(),
+            mirrors,
+            primary: state.primary_output().map(|o| o.name()),
+        };
         // Any save of config.json counts, not only one that changed a blur key.
         let generation = crate::cfgwatch::generation();
         let cfg_changed = state.blur.cfg_gen_seen.is_some_and(|g| g != generation)
             || state.blur.cfg_seen.as_ref().is_some_and(|c| **c != **cfg);
         state.blur.cfg_gen_seen = Some(generation);
-        let outputs_changed = !state.blur.outputs_seen.is_empty() && state.blur.outputs_seen != outputs_now;
+        let outputs_changed = screens_changed(&state.blur.outputs_seen, &outputs_now);
         if (cfg_changed || outputs_changed) && state.blur.guard.level() != GuardLevel::Full {
             tracing::info!("blur: config or screens changed; trying full blur again");
             state.blur.guard.reset();
@@ -1655,7 +1733,7 @@ where
             state.blur.slots.clear();
             state.perf.blur_kib = 0;
         }
-        return false;
+        return None;
     }
     // Only surfaces that can get a backdrop decide what is blurred and when.
     // Surfaces left out (over the cap or the pixel budget) get no backdrop, so
@@ -1670,7 +1748,7 @@ where
             }
             arm_expiry(state);
         }
-        return false;
+        return None;
     }
     // Whether this screen's GPU can blur at all. Only blur that is on and
     // wanted asks, so the shaders compile on first use.
@@ -1680,9 +1758,9 @@ where
             state.blur.capable.insert(name.clone(), Some(false));
             state.blur.outputs.remove(&name);
         }
-        return false;
+        return None;
     };
-    let Some(full) = output_full(view) else { return false };
+    let full = output_full(view)?;
     let scale = view.current_scale().fractional_scale();
     let mut found: Vec<Found> = Vec::new();
     let mut refused = capped;
@@ -1719,7 +1797,7 @@ where
             }
             arm_expiry(state);
         }
-        return false;
+        return None;
     };
     // The scene behind: everything behind the front-most blurred surface but
     // the blurred surfaces themselves, so a surface drawn between two of them
@@ -1768,7 +1846,7 @@ where
         }
         if entry.failed.is_some() {
             state.blur.capable.insert(name.clone(), Some(false));
-            return false;
+            return None;
         }
         if entry.tex.is_none() || must_redraw(entry.key, key, &entry.stale, &reach_area) {
             let partial = entry.tex.is_some() && entry.key == Some(key);
@@ -1790,7 +1868,7 @@ where
                     entry.failed = Some(key);
                     entry.key = None;
                     state.blur.capable.insert(name.clone(), Some(false));
-                    return false;
+                    return None;
                 }
             }
         } else if now.saturating_duration_since(entry.last_redraw) > SCENE_FREE {
@@ -1799,8 +1877,8 @@ where
             }
         }
         entry.behind = behind_sig(&below, &reach_area, scale);
-        let Some(tex) = entry.tex.as_ref() else { return false };
-        let Some(level1) = tex.levels.first() else { return false };
+        let tex = entry.tex.as_ref()?;
+        let level1 = tex.levels.first()?;
         // A surface that cannot be masked counts against BlurActive even when
         // others on this screen get blur.
         state.blur.capable.insert(name.clone(), Some(!refused));
@@ -1818,9 +1896,9 @@ where
                 && o.behind == behind_sig(&below, &reach_area, scale)
         };
         match state.blur.outputs.get(&name).filter(|o| o.context == context) {
-            Some(o) if o.failed.is_some() => return false,
+            Some(o) if o.failed.is_some() => return None,
             Some(o) if current(o) => {
-                let Some(tex) = o.tex.as_ref() else { return false };
+                let tex = o.tex.as_ref()?;
                 (tex.levels[0].clone(), tex.full, o.generation)
             }
             // Not drawn on this GPU yet (another GPU, or before the first live
@@ -1828,12 +1906,12 @@ where
             // generation no live frame uses.
             _ => match draw_blur(renderer, &programs, &below, scale, key, offset, None) {
                 Ok(tex) => {
-                    let Some(level1) = tex.levels.first() else { return false };
+                    let level1 = tex.levels.first()?;
                     (level1.clone(), tex.full, u64::MAX)
                 }
                 Err(e) => {
                     tracing::warn!(output = %name, error = ?e, "blur: drawing the blur for a capture failed");
-                    return false;
+                    return None;
                 }
             },
         }
@@ -1942,7 +2020,11 @@ where
         state.perf.blur_redraws += u64::from(redrew);
         arm_expiry(state);
     }
-    redrew || drew_backdrop
+    if redrew {
+        Some(Work::Redraw)
+    } else {
+        drew_backdrop.then_some(Work::Composite)
+    }
 }
 
 /// How much of a screen's area, in multiples, the blurred surfaces on it may
@@ -2223,6 +2305,19 @@ mod tests {
     }
 
     #[test]
+    fn mirroring_counts_as_a_screen_change() {
+        let one = |name: &str| (name.to_string(), (2560, 1440), 1.0f64.to_bits(), Transform::Normal);
+        let extended = Screens { outputs: vec![one("DP-1"), one("DP-2")], mirrors: vec![], primary: Some("DP-1".into()) };
+        let mirrored = Screens { mirrors: vec![("DP-2".into(), "DP-1".into())], ..extended.clone() };
+        assert!(!screens_changed(&Screens::default(), &extended), "the first look is no change");
+        assert!(!screens_changed(&extended, &extended.clone()));
+        assert!(screens_changed(&extended, &mirrored), "same modes, now mirrored");
+        assert!(screens_changed(&mirrored, &extended));
+        let other_primary = Screens { primary: Some("DP-2".into()), ..extended.clone() };
+        assert!(screens_changed(&extended, &other_primary), "same screens, another primary");
+    }
+
+    #[test]
     fn halving_leaves_no_gaps() {
         let a = r(101, 0, 51, 10);
         let b = r(152, 0, 51, 10);
@@ -2239,7 +2334,7 @@ mod tests {
         let mut t = start;
         for _ in 0..frames {
             t += Duration::from_millis(16);
-            if let Some(l) = g.record(out, t, Duration::from_millis(ms)) {
+            if let Some(l) = g.record(out, t, Duration::from_millis(ms), Work::Redraw) {
                 stepped = Some(l);
                 break;
             }
@@ -2461,7 +2556,7 @@ mod tests {
         let mut stepped = None;
         for _ in 0..20 {
             t += Duration::from_millis(200);
-            stepped = stepped.or(g.record("DP-1", t, Duration::from_millis(200)));
+            stepped = stepped.or(g.record("DP-1", t, Duration::from_millis(200), Work::Redraw));
         }
         assert_eq!(stepped, Some(GuardLevel::Reduced));
     }
@@ -2474,7 +2569,7 @@ mod tests {
         for _ in 0..6 {
             t += Duration::from_millis(420);
             let cost = flip_cost(Duration::from_millis(420), Duration::from_millis(400), 60_000);
-            stepped = stepped.or(g.record("DP-1", t, cost));
+            stepped = stepped.or(g.record("DP-1", t, cost, Work::Redraw));
         }
         assert_eq!(stepped, Some(GuardLevel::Reduced));
     }
@@ -2488,7 +2583,7 @@ mod tests {
         for _ in 0..8 {
             t += Duration::from_millis(300);
             let cost = flip_cost(Duration::from_millis(300), Duration::from_millis(2), 60_000);
-            stepped = stepped.or(g.record("DP-1", t, cost));
+            stepped = stepped.or(g.record("DP-1", t, cost, Work::Redraw));
         }
         assert_eq!(stepped, Some(GuardLevel::Reduced));
         // A healthy screen with one 2 s stall among its frames does not.
@@ -2497,19 +2592,114 @@ mod tests {
         for i in 0..240 {
             t += Duration::from_millis(16);
             let latency = if i == 100 { Duration::from_secs(2) } else { Duration::from_millis(16) };
-            assert_eq!(g.record("DP-1", t, flip_cost(latency, Duration::from_millis(2), 60_000)), None);
+            assert_eq!(g.record("DP-1", t, flip_cost(latency, Duration::from_millis(2), 60_000), Work::Redraw), None);
         }
         // Nor does a stall alone.
         let mut g = Guard::default();
-        assert_eq!(g.record("DP-1", Instant::now(), flip_cost(Duration::from_secs(2), Duration::from_millis(2), 60_000)), None);
+        assert_eq!(g.record("DP-1", Instant::now(), flip_cost(Duration::from_secs(2), Duration::from_millis(2), 60_000), Work::Redraw), None);
     }
 
     #[test]
-    fn two_frames_of_a_second_and_a_half_trip_the_guard() {
+    fn a_flip_the_watchdog_gives_up_on_still_counts() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(flip_sample(None, t0, 60_000), None);
+        // A 300 ms GPU-bound blur flip, timed when the 170 ms watchdog fires
+        // late or when the real event comes: over budget either way.
+        let (cost, work) = flip_sample(Some((t0, ms(2), Work::Redraw)), t0 + ms(300), 60_000).unwrap();
+        assert!(cost > GUARD_BUDGET);
+        assert_eq!(work, Work::Redraw);
+        let (cost, _) = flip_sample(Some((t0, ms(2), Work::Composite)), t0 + ms(170), 60_000).unwrap();
+        assert!(cost > GUARD_BUDGET);
+        // Repeated, they trip the guard.
+        let mut g = Guard::default();
+        let mut stepped = None;
+        for i in 1..=8u32 {
+            let start = t0 + ms(300) * (i - 1);
+            let (cost, work) = flip_sample(Some((start, ms(2), Work::Redraw)), start + ms(300), 60_000).unwrap();
+            stepped = stepped.or(g.record("DP-1", start + ms(300), cost, work));
+        }
+        assert_eq!(stepped, Some(GuardLevel::Reduced));
+        // A flip stuck for seconds counts for at most a second.
+        let (cost, _) = flip_sample(Some((t0, ms(2), Work::Redraw)), t0 + Duration::from_secs(5), 60_000).unwrap();
+        assert!(cost < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_composite_only_flood_cannot_hide_slow_redraws() {
+        // One 40 ms redraw, then two 1 ms composites, over and over at 60 fps:
+        // the all-frames median stays under budget, the redraw one does not.
+        let mut g = Guard::default();
+        let mut t = Instant::now();
+        let mut stepped = None;
+        for i in 0..180 {
+            t += Duration::from_millis(16);
+            let (took, work) = if i % 3 == 0 {
+                (Duration::from_millis(40), Work::Redraw)
+            } else {
+                (Duration::from_millis(1), Work::Composite)
+            };
+            stepped = stepped.or(g.record("DP-1", t, took, work));
+        }
+        assert_eq!(stepped, Some(GuardLevel::Reduced));
+        // Cheap steady frames of both kinds do not.
+        let mut g = Guard::default();
+        let mut t = Instant::now();
+        for i in 0..300 {
+            t += Duration::from_millis(16);
+            let work = if i % 3 == 0 { Work::Redraw } else { Work::Composite };
+            assert_eq!(g.record("DP-1", t, Duration::from_millis(3), work), None);
+        }
+    }
+
+    #[test]
+    fn clustered_redraws_do_not_borrow_a_later_frames_span() {
+        // Three 40 ms redraws in 50 ms, then a cheap composite a second later:
+        // the redraws span 32 ms, not a second, so that is no sustained slowness.
         let mut g = Guard::default();
         let t = Instant::now();
-        assert_eq!(g.record("DP-1", t, Duration::from_millis(1500)), None, "one frame alone does not");
-        assert_eq!(g.record("DP-1", t + Duration::from_millis(1500), Duration::from_millis(1500)), Some(GuardLevel::Reduced));
+        for i in 0..3 {
+            assert_eq!(g.record("DP-1", t + Duration::from_millis(16 * i), Duration::from_millis(40), Work::Redraw), None);
+        }
+        assert_eq!(g.record("DP-1", t + Duration::from_millis(1100), Duration::from_millis(1), Work::Composite), None);
+    }
+
+    #[test]
+    fn frames_that_hog_the_time_trip_the_guard() {
+        // 13 ms frames back to back: each under budget, together over 80% of
+        // the window.
+        let mut g = Guard::default();
+        let mut t = Instant::now();
+        let mut stepped = None;
+        for _ in 0..200 {
+            t += Duration::from_millis(13);
+            stepped = stepped.or(g.record("DP-1", t, Duration::from_millis(13), Work::Composite));
+        }
+        assert_eq!(stepped, Some(GuardLevel::Reduced));
+    }
+
+    #[test]
+    fn two_frames_of_most_of_a_second_trip_the_guard() {
+        let mut g = Guard::default();
+        let t = Instant::now();
+        assert_eq!(g.record("DP-1", t, Duration::from_millis(900), Work::Redraw), None, "one frame under a second alone does not");
+        assert_eq!(g.record("DP-1", t + Duration::from_millis(900), Duration::from_millis(900), Work::Redraw), Some(GuardLevel::Reduced));
+        // A frame of 1.5 s steps down at once.
+        let mut g = Guard::default();
+        assert_eq!(g.record("DP-1", t, Duration::from_millis(1500), Work::Redraw), Some(GuardLevel::Reduced));
+    }
+
+    #[test]
+    fn frames_longer_than_the_window_trip_the_guard() {
+        // 2.5 s blur frames: no two share a window, and still each counts.
+        let mut g = Guard::default();
+        let mut t = Instant::now();
+        let mut steps = Vec::new();
+        for _ in 0..3 {
+            t += Duration::from_millis(2500);
+            steps.extend(g.record("DP-1", t, Duration::from_millis(2500), Work::Redraw));
+        }
+        assert_eq!(steps, vec![GuardLevel::Reduced, GuardLevel::Off]);
     }
 
     #[test]
@@ -2517,12 +2707,12 @@ mod tests {
         let mut g = Guard::default();
         let t = Instant::now();
         // Two slow frames, two seconds apart, and nothing else.
-        assert_eq!(g.record("DP-1", t, Duration::from_millis(40)), None);
-        assert_eq!(g.record("DP-1", t + Duration::from_millis(1900), Duration::from_millis(40)), None);
+        assert_eq!(g.record("DP-1", t, Duration::from_millis(40), Work::Redraw), None);
+        assert_eq!(g.record("DP-1", t + Duration::from_millis(1900), Duration::from_millis(40), Work::Redraw), None);
         // A burst of slow frames in a short stretch is not sustained either.
         let mut g = Guard::default();
         for i in 0..10 {
-            assert_eq!(g.record("DP-1", t + Duration::from_millis(16 * i), Duration::from_millis(40)), None);
+            assert_eq!(g.record("DP-1", t + Duration::from_millis(16 * i), Duration::from_millis(40), Work::Redraw), None);
         }
     }
 }
