@@ -473,7 +473,8 @@ app.connect('activate', () => {
 
     const css = new Gtk.CssProvider();
     css.load_from_string(`
-        window.theshell-grid { background: rgba(16, 18, 22, 0.86); }
+        /* The shared backdrop color at the configured transparency (the-theme). */
+        window.theshell-grid { background: @theshell_backdrop_bg; }
         .grid-cell { border-radius: 16px; padding: 12px; }
         .grid-cell:hover { background: rgba(255, 255, 255, 0.08); }
         .grid-cell.drop-hover { background: rgba(80, 110, 255, 0.25); }
@@ -507,7 +508,7 @@ app.connect('activate', () => {
     const display = Gdk.Display.get_default();
     if (display) {
         Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
-        _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib });
+        _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent: true });
     }
     win.add_css_class('theshell-grid');
 

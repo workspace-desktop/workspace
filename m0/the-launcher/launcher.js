@@ -83,7 +83,17 @@ app.connect('activate', () => {
     const buildWindow = () => {
         win = new Gtk.ApplicationWindow({ application: app, title: 'Applications' });
         win.add_css_class('theshell-launcher');
-        if (!_themeMonitor) _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib });
+        if (!_themeMonitor) {
+            // The body takes the theme background at the configured transparency
+            // (the-theme); the list sits on it instead of painting an opaque view.
+            const css = new Gtk.CssProvider();
+            css.load_from_string(
+                'window.theshell-launcher { background-color: @theshell_surface_bg; }' +
+                'window.theshell-launcher scrolledwindow, window.theshell-launcher list { background: transparent; }');
+            const display = Gdk.Display.get_default();
+            if (display) Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+            _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent: true });
+        }
 
         // Layer-shell: an overlay surface, centred, that takes keyboard focus so
         // Up/Down/Enter/typing work. If the compositor has no wlr-layer-shell (e.g.

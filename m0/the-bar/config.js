@@ -11,6 +11,7 @@
 
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import { barTranslucency } from '../the-theme/translucency.js';
 
 export const CONFIG_VERSION = 1;
 
@@ -210,6 +211,11 @@ export function resolveBar(rb) {
     bar.width = geom(bar.width);
     bar.height = geom(bar.height);
     bar.reveal = REVEALS.includes(bar.reveal) ? bar.reveal : 'always';
+    // Translucency overrides: a number 0..0.8 and a boolean, or null to follow
+    // `shell.transparency` / `shell.blur`.
+    const tl = barTranslucency(rb);
+    bar.transparency = tl.transparency;
+    bar.blur = tl.blur;
     bar.length = resolveLength(bar.length);
     bar.margin = resolveMargin(bar.margin);
     bar.exclusive = resolveExclusive(bar, mode);

@@ -1,0 +1,112 @@
+// Headless checks for the translucency rules (translucency.js, no gi imports).
+// Run: node m0/the-theme/tests/translucency.test.js
+import assert from 'node:assert/strict';
+
+import {
+    DEFAULTS, UNBLURRED_MIN_ALPHA, barAlpha, barAlphaClass, barHasOverride, barTranslucency,
+    clampTransparency, mergeBarTranslucency, mergeShell, sharedAlpha, shellTranslucency,
+    surfaceAlpha, tintCss,
+} from '../translucency.js';
+
+{
+    // defaults for a missing, empty or broken `shell`
+    for (const shell of [undefined, null, {}, [], 'x', 7]) {
+        assert.deepEqual(shellTranslucency(shell), { blur: true, blurStrength: 5, transparency: 0.25 });
+    }
+    assert.deepEqual(DEFAULTS, { blur: true, blurStrength: 5, transparency: 0.25 });
+}
+{
+    // clamping and type checks
+    assert.equal(shellTranslucency({ transparency: 2 }).transparency, 0.8);
+    assert.equal(shellTranslucency({ transparency: -1 }).transparency, 0);
+    assert.equal(shellTranslucency({ transparency: '0.5' }).transparency, 0.25);
+    assert.equal(shellTranslucency({ transparency: NaN }).transparency, 0.25);
+    assert.equal(shellTranslucency({ transparency: Infinity }).transparency, 0.25);
+    assert.equal(shellTranslucency({ blurStrength: 0 }).blurStrength, 1);
+    assert.equal(shellTranslucency({ blurStrength: 99 }).blurStrength, 10);
+    assert.equal(shellTranslucency({ blurStrength: 6.6 }).blurStrength, 7);
+    assert.equal(shellTranslucency({ blurStrength: '3' }).blurStrength, 5);
+    assert.equal(shellTranslucency({ blur: 'false' }).blur, true);
+    assert.equal(shellTranslucency({ blur: false }).blur, false);
+    assert.equal(clampTransparency(null), null);
+    assert.equal(clampTransparency(0.3), 0.3);
+}
+{
+    // alpha: 1 - transparency with blur, never below the cap without it
+    assert.equal(surfaceAlpha(0.25, true), 0.75);
+    assert.equal(surfaceAlpha(0.8, true), 0.2);
+    assert.equal(surfaceAlpha(0.25, false), UNBLURRED_MIN_ALPHA);
+    assert.equal(surfaceAlpha(0, false), 1);
+    assert.equal(surfaceAlpha(0.05, false), 0.95);
+    assert.equal(surfaceAlpha('junk', true), 0.75);
+    // whole percent, so equal settings give equal CSS
+    assert.equal(surfaceAlpha(0.333, true), 0.67);
+}
+{
+    // shared alpha follows BlurActive (which already includes shell.blur)
+    assert.equal(sharedAlpha({ transparency: 0.4 }, true), 0.6);
+    assert.equal(sharedAlpha({ transparency: 0.4 }, false), 0.92);
+    assert.equal(sharedAlpha({ transparency: 0.4 }, undefined), 0.92);
+    assert.equal(sharedAlpha(null, true), 0.75);
+}
+{
+    // per-bar inherit rules
+    const shell = { blur: true, transparency: 0.25 };
+    assert.deepEqual(barTranslucency({}), { transparency: null, blur: null });
+    assert.deepEqual(barTranslucency({ transparency: null, blur: null }), { transparency: null, blur: null });
+    assert.deepEqual(barTranslucency({ transparency: 1, blur: 'yes' }), { transparency: 0.8, blur: null });
+    assert.equal(barAlpha(shell, {}, true), 0.75, 'no override inherits');
+    assert.equal(barAlpha(shell, { transparency: 0.5 }, true), 0.5, 'own transparency');
+    assert.equal(barAlpha(shell, { transparency: 0.5, blur: false }, true), 0.92, 'own blur off caps');
+    assert.equal(barAlpha(shell, { transparency: 0.5 }, false), 0.92, 'BlurActive false caps');
+    assert.equal(barAlpha({ blur: false }, { blur: true, transparency: 0.5 }, false), 0.92,
+        'blur on for one bar while the global switch is off stays capped');
+    assert.equal(barAlpha(shell, { transparency: 0 }, true), 1);
+    assert.equal(barHasOverride({}), false);
+    assert.equal(barHasOverride({ transparency: null }), false);
+    assert.equal(barHasOverride({ blur: false }), true);
+    assert.equal(barHasOverride({ transparency: 0.1 }), true);
+    assert.equal(barAlphaClass(0.75), 'bar-alpha-75');
+    assert.equal(barAlphaClass(0.92), 'bar-alpha-92');
+    assert.equal(barAlphaClass(5), 'bar-alpha-100');
+}
+{
+    // generated CSS: three tints, each with an alpha-carrying _bg
+    const css = tintCss(0.75);
+    for (const name of ['surface', 'panel', 'backdrop']) {
+        assert.match(css, new RegExp(`@define-color theshell_${name}_tint `));
+        assert.match(css, new RegExp(`@define-color theshell_${name}_bg alpha\\(@theshell_${name}_tint, 0\\.75\\);`));
+    }
+    assert.match(css, /theshell_surface_tint @theme_bg_color;/);
+    assert.match(tintCss(NaN), /, 1\);/);
+    assert.match(tintCss(7), /, 1\);/);
+}
+{
+    // `shell` merge keeps the other keys (accent) and clamps
+    const cur = { accent: '#3584e4', blur: true, other: { x: 1 } };
+    const next = mergeShell(cur, { transparency: 0.333 });
+    assert.deepEqual(next, { accent: '#3584e4', blur: true, other: { x: 1 }, transparency: 0.33 });
+    assert.deepEqual(cur, { accent: '#3584e4', blur: true, other: { x: 1 } }, 'input not mutated');
+    assert.equal(mergeShell(cur, { transparency: 5 }).transparency, 0.8);
+    assert.equal('transparency' in mergeShell(cur, { transparency: 'x' }), false);
+    assert.equal(mergeShell({}, { blurStrength: 42 }).blurStrength, 10);
+    assert.equal('blur' in mergeShell({}, { blur: 1 }), false);
+    assert.deepEqual(mergeShell('corrupt', { blur: false }), { blur: false });
+    assert.deepEqual(mergeShell(['a'], { blur: false }), { blur: false });
+    assert.deepEqual(mergeShell({ transparency: 'hand-written' }, { accent: '#000000' }),
+        { transparency: 'hand-written', accent: '#000000' }, 'keys outside the patch are left alone');
+}
+{
+    // per-bar merge: null removes the key (inherit), other fields survive
+    const bar = { id: 'dock', mode: 'dock', items: [1], transparency: 0.4, blur: false };
+    assert.deepEqual(mergeBarTranslucency(bar, { transparency: null }),
+        { id: 'dock', mode: 'dock', items: [1], blur: false });
+    assert.deepEqual(mergeBarTranslucency(bar, { blur: null }),
+        { id: 'dock', mode: 'dock', items: [1], transparency: 0.4 });
+    assert.equal(mergeBarTranslucency(bar, { transparency: 0.9 }).transparency, 0.8);
+    assert.equal(mergeBarTranslucency(bar, { blur: true }).blur, true);
+    assert.equal(mergeBarTranslucency(bar, {}).transparency, 0.4, 'untouched keys stay');
+    assert.equal(bar.transparency, 0.4, 'input not mutated');
+}
+
+console.log('translucency: all checks passed');
