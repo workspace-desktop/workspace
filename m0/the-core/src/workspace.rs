@@ -66,6 +66,14 @@ impl WorkspacePolicy {
     }
 }
 
+/// Whether clearing fullscreen or maximised sends a window back from the workspace
+/// of its own. Fullscreen and maximise share one home (a repeated request keeps the
+/// home it has), so the window keeps it while either state still holds and goes
+/// back when the last one is cleared, in either order.
+pub fn leaves_home(still_fullscreen: bool, still_maximized: bool) -> bool {
+    !(still_fullscreen || still_maximized)
+}
+
 impl TheCore {
     /// How many workspaces THIS output participates in, for the overview's strip.
     ///
@@ -89,10 +97,9 @@ impl TheCore {
     /// Workspaces are global, so every output that follows them reads the same
     /// position; each converts it with its own axis and size.
     pub fn ws_slide_active_for(&self, output: &smithay::output::Output) -> bool {
-        match self.ws_slide.as_ref() {
-            None => false,
-            Some(s) => s.only_output.as_deref().is_none_or(|name| output.name() == name),
-        }
+        self.ws_slide
+            .as_ref()
+            .is_some_and(|s| s.shows_on(&output.name(), std::time::Instant::now()))
     }
 
     /// True while a slide exists. Both backends keep requesting frames while it
@@ -1250,6 +1257,15 @@ impl TheCore {
         let Some(st) = layout::window_state(window) else {
             return false;
         };
+        // Already on a home of its own (a repeated set_fullscreen, or fullscreen
+        // after a maximise that moved it): keep that home. Building another each
+        // time let a client mint a workspace per request, and it overwrote the
+        // recorded origin with the old home, so the return leg lost its way.
+        if self.workspaces[self.active_workspace].fullscreen_home
+            && self.fullscreen_origins.contains_key(&st.id)
+        {
+            return false;
+        }
         // `home_output`: the screen the home fills — the CALLER resolves it from the
         // window's centre (`TheCore::home_output_for`) BEFORE this move, since the
         // remap below leaves the window at the home's origin with its old size and
@@ -1312,5 +1328,20 @@ impl TheCore {
         self.move_window_to_workspace(window, target);
         self.activate_workspace(target as u32);
         self.ensure_workspace_invariant();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::leaves_home;
+
+    #[test]
+    fn shared_home_stays_until_both_states_clear() {
+        // Maximise then fullscreen, cleared as unfullscreen then unmaximise.
+        assert!(!leaves_home(false, true));
+        assert!(leaves_home(false, false));
+        // The other order: unmaximise first while still fullscreen.
+        assert!(!leaves_home(true, false));
+        assert!(leaves_home(false, false));
     }
 }

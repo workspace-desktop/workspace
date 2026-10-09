@@ -1,12 +1,13 @@
 //! The workspace-switch slide: a critically damped spring that moves a continuous
 //! position along the row of workspaces.
 //!
-//! The position is measured in workspace widths. Slot 2.0 means workspace 2 fills
-//! the screen; 1.4 means workspace 1 sits 0.4 screens to the left and workspace 2
-//! fills the remaining 0.6 on the right. A switch only moves the spring's target, so
-//! a second press while the first is still in flight carries on from the current
-//! position and velocity, and a burst of presses glides across every workspace in
-//! between instead of restarting from the last one.
+//! The position is measured in workspace widths along a row of tiles. Slot 2.0 means
+//! the third tile fills the screen; 1.4 means the second tile sits 0.4 screens to
+//! the left and the third fills the remaining 0.6 on the right. A switch only moves
+//! the spring's target, so a second press while the first is still in flight
+//! carries on from the current position and velocity, and a burst of presses
+//! glides across every workspace it stepped through instead of restarting from the
+//! last one. A single jump (workspace 1 to 5) shows only the two ends.
 //!
 //! Everything here is pure (no compositor state) so the tests can drive it with
 //! synthetic clocks. [`crate::workspace`] arms it and [`crate::overview::slide_elements`]
@@ -26,6 +27,16 @@ pub const POS_EPS: f64 = 5e-4;
 
 /// Speed, in workspace widths per second, below which the slide may snap.
 pub const VEL_EPS: f64 = 0.02;
+
+/// Most tiles a retarget keeps on the side the slide heads for, the target
+/// included. A burst of steps faster than the picture keeps its nearest steps and
+/// skips the rest, like a jump. With [`MAX_BEHIND`] and the two tiles on screen this
+/// bounds the row, so a client flooding fullscreen requests (each one a new
+/// workspace and a retarget) costs a constant amount per request.
+pub const MAX_AHEAD: usize = 6;
+
+/// Most tiles a retarget keeps on the side away from the target.
+pub const MAX_BEHIND: usize = 2;
 
 /// The production stiffness: [`WS_SLIDE_OMEGA`] slowed by `THESHELL_ANIMATION_SCALE`
 /// like every other animation (scale 10 makes the slide ten times slower).
@@ -98,10 +109,11 @@ impl Spring {
 /// An in-flight workspace switch. Purely visual: input, focus and the bus see the
 /// switch at once, this only decides how the next quarter second is painted.
 pub struct WsSlide {
-    /// Stable ids of the workspaces along the row the position is measured on.
-    /// Workspaces that collapsed while the slide was running stay in the row as
-    /// gaps (their id no longer resolves, so nothing is drawn there), so the
-    /// neighbours keep their screen positions instead of jumping one slot.
+    /// The tiles the position is measured along, as stable workspace ids. This is
+    /// the picture's row, not the real one: it holds the workspaces the slide has
+    /// shown or is heading through, side by side, so a jump from workspace 1 to 5
+    /// is the two tiles [1, 5] and never shows 2 to 4. A workspace that collapsed
+    /// mid-slide keeps its tile (its id no longer resolves, so nothing is drawn).
     row: Vec<u64>,
     spring: Spring,
     /// When set, only this output slides. Under `layout.workspacesOnlyOnPrimary` a
@@ -111,41 +123,62 @@ pub struct WsSlide {
     pub only_output: Option<String>,
 }
 
+/// Which way `to` lies from `from` in the real workspace row: +1 toward higher
+/// indexes, -1 toward lower. An id missing from `current` counts as +1.
+fn real_side(current: &[u64], from: u64, to: u64) -> i32 {
+    match (
+        current.iter().position(|&id| id == from),
+        current.iter().position(|&id| id == to),
+    ) {
+        (Some(f), Some(t)) if t < f => -1,
+        _ => 1,
+    }
+}
+
 impl WsSlide {
-    /// A slide from rest on workspace `from` toward `to`, both stable ids in `row`.
-    /// `None` when either id is missing or they are the same workspace.
+    /// A slide from rest on workspace `from` toward `to`, both stable ids in
+    /// `current` (the real row). The picture is only the two of them side by side,
+    /// in real-row order, however far apart they are. `None` when either id is
+    /// missing or they are the same workspace.
     pub fn start(
-        row: Vec<u64>,
+        current: &[u64],
         from: u64,
         to: u64,
         now: Instant,
         omega: f64,
         only_output: Option<String>,
     ) -> Option<Self> {
-        let a = row.iter().position(|&id| id == from)?;
-        let b = row.iter().position(|&id| id == to)?;
-        if a == b {
+        if from == to || !current.contains(&from) || !current.contains(&to) {
             return None;
         }
-        Some(Self {
-            spring: Spring::new(a as f64, 0.0, b as f64, now, omega),
-            row,
-            only_output,
-        })
+        let (row, a, b) = if real_side(current, from, to) > 0 {
+            (vec![from, to], 0.0, 1.0)
+        } else {
+            (vec![to, from], 1.0, 0.0)
+        };
+        Some(Self { spring: Spring::new(a, 0.0, b, now, omega), row, only_output })
     }
 
-    /// Head for `to` from wherever the slide is at `now`, keeping its position and
-    /// velocity. `current` is the workspace row as it is now.
+    /// Head for `to` (the switch was from `from`, the previously active workspace)
+    /// from wherever the slide is at `now`, keeping its position and velocity.
+    /// `current` is the real workspace row as it is now.
     ///
-    /// The row may have changed since the slide last looked: a workspace collapsed,
-    /// or one was inserted (a fullscreened window gets its own next to the active
-    /// one). The position is remapped through the tile on the low side of the
-    /// screen, and [`merge_row`] keeps that tile's on-screen neighbour next to it,
-    /// so the picture is the same before and after the retarget. Returns false
-    /// only when `to` is not in `current`; the caller then starts a fresh slide.
+    /// The picture's row is rebuilt around the one or two tiles on screen, which
+    /// keep their places, so nothing on screen changes in the retarget frame:
+    /// - `to` on screen: the row stays and the slide heads for that tile.
+    /// - `to` on the stretch the slide was crossing toward `from`: the row is cut
+    ///   just past `to`, so turning back retraces the same tiles.
+    /// - otherwise `to` goes on the side the real row puts it relative to `from`,
+    ///   right after the stretch toward `from` when that is the same side (a burst
+    ///   of steps keeps every workspace it stepped through) and right next to the
+    ///   screen when not. The other side keeps the tiles already there, which is
+    ///   what the spring shows if it coasts on before turning.
+    ///
+    /// Returns false when the slide has no tiles; the caller then starts afresh.
     pub fn retarget(
         &mut self,
         current: &[u64],
+        from: u64,
         to: u64,
         now: Instant,
         omega: f64,
@@ -155,19 +188,58 @@ impl WsSlide {
             return false;
         }
         let (x, v) = self.sample(now);
-        let lo = x.floor().clamp(0.0, (self.row.len() - 1) as f64);
-        let low_id = self.row[lo as usize];
-        // The next tile is on screen too unless the slide sits exactly on `low_id`.
-        let pair_visible = x - lo > 1e-9 && (lo as usize + 1) < self.row.len();
-        let row = merge_row(&self.row, current, pair_visible.then_some(low_id));
-        let (Some(new_lo), Some(to_slot)) = (
-            row.iter().position(|&id| id == low_id),
-            row.iter().position(|&id| id == to),
-        ) else {
+        let last = self.row.len() - 1;
+        let lo = (x.floor().max(0.0) as usize).min(last);
+        // The next tile is on screen too unless the slide sits exactly on `lo`.
+        let hi = if x - lo as f64 > 1e-9 && lo < last { lo + 1 } else { lo };
+        if let Some(slot) = self.row[lo..=hi].iter().position(|&id| id == to) {
+            self.spring = Spring::new(x, v, (lo + slot) as f64, now, omega);
+            self.only_output = only_output;
+            return true;
+        }
+        // Off-screen tiles stay only while their workspace exists: a collapsed one
+        // matters only on screen. Both checks keep the row small (see MAX_AHEAD).
+        let live = |id: &u64| current.contains(id);
+        // The tiles past the screen up to `from`, nearest first, and their side.
+        let (path_side, path): (i32, Vec<u64>) =
+            match self.row.iter().position(|&id| id == from) {
+                Some(f) if f > hi => (1, self.row[hi + 1..=f].iter().copied().filter(live).collect()),
+                Some(f) if f < lo => (-1, self.row[f..lo].iter().rev().copied().filter(live).collect()),
+                _ => (0, Vec::new()),
+            };
+        let (side, mut ahead) = match path.iter().position(|&id| id == to) {
+            Some(i) => (path_side, path[..=i].to_vec()),
+            None => {
+                let side = real_side(current, from, to);
+                (side, if side == path_side { path } else { Vec::new() })
+            }
+        };
+        if ahead.last() != Some(&to) {
+            ahead.push(to);
+        }
+        // Steps queued faster than the picture moves: keep the nearest ones and the
+        // target, so a flood of switches cannot grow the row without bound.
+        if ahead.len() > MAX_AHEAD {
+            ahead.drain(MAX_AHEAD - 1..ahead.len() - 1);
+        }
+        // The other side, nearest first, without `to` (an old tile of it may still
+        // sit there from an earlier order of the row). Only what a coast before
+        // turning can reach, which is less than one screen.
+        let others = |id: &u64| *id != to && live(id);
+        let behind: Vec<u64> = if side > 0 {
+            self.row[..lo].iter().rev().copied().filter(others).take(MAX_BEHIND).collect()
+        } else {
+            self.row[hi + 1..].iter().copied().filter(others).take(MAX_BEHIND).collect()
+        };
+        let (left, right) = if side > 0 { (behind, ahead) } else { (ahead, behind) };
+        let mut row: Vec<u64> = left.iter().rev().copied().collect();
+        let shift = row.len() as f64 - lo as f64;
+        row.extend_from_slice(&self.row[lo..=hi]);
+        row.extend(right);
+        let Some(to_slot) = row.iter().position(|&id| id == to) else {
             return false;
         };
-        let x = x + new_lo as f64 - lo;
-        self.spring = Spring::new(x, v, to_slot as f64, now, omega);
+        self.spring = Spring::new(x + shift, v, to_slot as f64, now, omega);
         self.row = row;
         self.only_output = only_output;
         true
@@ -184,6 +256,13 @@ impl WsSlide {
 
     pub fn settled(&self, now: Instant) -> bool {
         self.spring.settled(now)
+    }
+
+    /// Whether output `name` paints the slide at `now`: the slide is still moving
+    /// and covers that output. A settled slide that no render has cleared yet is
+    /// not painted, so an off-screen capture taken in between gets the normal scene.
+    pub fn shows_on(&self, name: &str, now: Instant) -> bool {
+        !self.settled(now) && self.only_output.as_deref().is_none_or(|o| o == name)
     }
 
     /// Whether the compositor should drop the slide before painting at `now`: it
@@ -216,7 +295,8 @@ impl WsSlide {
     }
 }
 
-/// Arm or retarget the slide for a switch from workspace `from` to `to`.
+/// Arm or retarget the slide for a switch from workspace `from` to `to`, with
+/// `current` the real workspace row.
 ///
 /// `animate` false (reduced animations, or the overview is up) clears any slide,
 /// so the switch shows at once. Otherwise an existing slide retargets, and a fresh
@@ -225,7 +305,7 @@ impl WsSlide {
 pub fn arm(
     slide: &mut Option<WsSlide>,
     animate: bool,
-    row: Vec<u64>,
+    current: Vec<u64>,
     from: u64,
     to: u64,
     now: Instant,
@@ -237,37 +317,11 @@ pub fn arm(
         return;
     }
     if let Some(s) = slide.as_mut() {
-        if s.retarget(&row, to, now, omega, only_output.clone()) {
+        if s.retarget(&current, from, to, now, omega, only_output.clone()) {
             return;
         }
     }
-    *slide = WsSlide::start(row, from, to, now, omega, only_output);
-}
-
-/// The slide's row brought up to date with `current`, the workspace ids as they are now.
-///
-/// Every id already in the slide's row keeps its slot order, including workspaces
-/// that have collapsed since (they stay as empty gaps until the slide ends). An id
-/// new to the slide goes in right after the id before it in `current`. The one
-/// exception is `keep_pair`: when the slide shows that workspace and the one after
-/// it side by side, a new id is never put between them, but after the second, so
-/// half of the screen cannot swap to a different workspace in one frame.
-fn merge_row(old: &[u64], current: &[u64], keep_pair: Option<u64>) -> Vec<u64> {
-    let mut out = old.to_vec();
-    let mut prev: Option<u64> = None;
-    for &id in current {
-        if !out.contains(&id) {
-            let mut at = prev
-                .and_then(|p| out.iter().position(|&x| x == p))
-                .map_or(0, |i| i + 1);
-            if at > 0 && Some(out[at - 1]) == keep_pair && at < out.len() {
-                at += 1;
-            }
-            out.insert(at, id);
-        }
-        prev = Some(id);
-    }
-    out
+    *slide = WsSlide::start(&current, from, to, now, omega, only_output);
 }
 
 #[cfg(test)]
@@ -429,7 +483,7 @@ mod tests {
     #[test]
     fn visible_shows_both_neighbours_mid_flight() {
         let t0 = Instant::now();
-        let s = WsSlide::start(vec![5, 6, 7], 5, 6, t0, W, None).unwrap();
+        let s = WsSlide::start(&[5, 6, 7], 5, 6, t0, W, None).unwrap();
         assert_eq!(s.visible(t0), vec![(5, 0.0)]);
         let v = s.visible(t0 + ms(40));
         assert_eq!(v.len(), 2);
@@ -456,7 +510,6 @@ mod tests {
             assert_eq!(b.0, a.0);
             assert!((b.1 - a.1).abs() < 1e-9);
         }
-        assert_eq!(merge_row(&[1, 2, 3], &[1, 3, 4], None), vec![1, 2, 3, 4]);
     }
 
     #[test]
@@ -497,11 +550,6 @@ mod tests {
             last = x;
         }
         assert_eq!(s.visible(at + ms(600)), vec![(9, 0.0)]);
-        // With only B on screen, X goes where the row says: right after B.
-        assert_eq!(merge_row(&[1, 2, 3], &[1, 2, 9, 3], None), vec![1, 2, 9, 3]);
-        assert_eq!(merge_row(&[1, 2, 3], &[1, 2, 9, 3], Some(2)), vec![1, 2, 3, 9]);
-        // A new id in front shifts the slots, the picture stays.
-        assert_eq!(merge_row(&[1, 2], &[9, 1, 2], Some(1)), vec![9, 1, 2]);
     }
 
     #[test]
@@ -520,15 +568,165 @@ mod tests {
             assert!((b.1 - a.1).abs() < 1e-9);
         }
         assert_eq!(s.only_output.as_deref(), Some("DP-1"));
-        assert!(WsSlide::start(vec![1, 2], 1, 1, t0, W, None).is_none());
-        assert!(WsSlide::start(vec![1, 2], 1, 3, t0, W, None).is_none());
+        assert!(WsSlide::start(&[1, 2], 1, 1, t0, W, None).is_none());
+        assert!(WsSlide::start(&[1, 2], 1, 3, t0, W, None).is_none());
+    }
+
+    fn same_picture(a: &[(u64, f64)], b: &[(u64, f64)]) {
+        assert_eq!(a.len(), b.len(), "{a:?} vs {b:?}");
+        for (x, y) in a.iter().zip(b) {
+            assert_eq!(x.0, y.0, "{a:?} vs {b:?}");
+            assert!((x.1 - y.1).abs() < 1e-9, "{a:?} vs {b:?}");
+        }
+    }
+
+    /// Steps `slide` in 1 ms frames from `from` for `n` ms: every visible id must be
+    /// in `allowed`, and the position must never jump. Returns the positions.
+    fn walk(s: &WsSlide, from: Instant, n: u64, allowed: &[u64]) -> Vec<f64> {
+        let mut xs: Vec<f64> = Vec::new();
+        for i in 0..n {
+            let at = from + ms(i);
+            let (x, _) = s.sample(at);
+            if let Some(&last) = xs.last() {
+                assert!((x - last).abs() < 0.1, "jumped at {i}: {last} -> {x}");
+            }
+            xs.push(x);
+            for (id, _) in s.visible(at) {
+                assert!(allowed.contains(&id), "workspace {id} showed at {i}");
+            }
+        }
+        xs
+    }
+
+    #[test]
+    fn jump_from_rest_shows_only_both_ends() {
+        let t0 = Instant::now();
+        let real = vec![1, 2, 3, 4, 5, 6];
+        let mut slide = None;
+        arm(&mut slide, true, real.clone(), 1, 5, t0, W, None);
+        walk(slide.as_ref().unwrap(), t0, 40, &[1, 5]);
+        // Next from 5 mid-flight: 6 joins past 5, still nothing from 2 to 4.
+        let at = t0 + ms(40);
+        let before = slide.as_ref().unwrap().visible(at);
+        arm(&mut slide, true, real.clone(), 5, 6, at, W, None);
+        same_picture(&slide.as_ref().unwrap().visible(at), &before);
+        walk(slide.as_ref().unwrap(), at, 600, &[1, 5, 6]);
+        assert_eq!(slide.as_ref().unwrap().visible(at + ms(600)), vec![(6, 0.0)]);
+
+        // Backwards from 5 mid-flight: 4 goes past the 1 already on screen, never
+        // between the two tiles on screen.
+        let mut slide = None;
+        arm(&mut slide, true, real.clone(), 1, 5, t0, W, None);
+        let before = slide.as_ref().unwrap().visible(at);
+        arm(&mut slide, true, real.clone(), 5, 4, at, W, None);
+        let s = slide.as_ref().unwrap();
+        same_picture(&s.visible(at), &before);
+        walk(s, at, 600, &[1, 4, 5]);
+        assert_eq!(s.visible(at + ms(600)), vec![(4, 0.0)]);
+
+        // Backwards and the target is already on screen: head for that tile.
+        let mut slide = None;
+        arm(&mut slide, true, real.clone(), 1, 5, t0, W, None);
+        arm(&mut slide, true, real, 5, 1, at, W, None);
+        walk(slide.as_ref().unwrap(), at, 600, &[1, 5]);
+        assert_eq!(slide.as_ref().unwrap().visible(at + ms(600)), vec![(1, 0.0)]);
+    }
+
+    #[test]
+    fn burst_keeps_every_step_even_when_presses_outrun_the_picture() {
+        // Presses come faster than the picture moves: when 3 to 4 arrives, the
+        // screen still shows 1 and 2. Workspace 3 was stepped through, so it stays.
+        let t0 = Instant::now();
+        let real = vec![1, 2, 3, 4];
+        let mut slide = None;
+        arm(&mut slide, true, real.clone(), 1, 2, t0, W, None);
+        arm(&mut slide, true, real.clone(), 2, 3, t0 + ms(5), W, None);
+        arm(&mut slide, true, real.clone(), 3, 4, t0 + ms(10), W, None);
+        let s = slide.as_ref().unwrap();
+        let ids: Vec<u64> = s.visible(t0 + ms(10)).iter().map(|e| e.0).collect();
+        assert_eq!(ids, vec![1, 2]);
+        let mut seen = std::collections::BTreeSet::new();
+        for i in 10..700 {
+            for (id, off) in s.visible(t0 + ms(i)) {
+                if off.abs() < 0.5 {
+                    seen.insert(id);
+                }
+            }
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+        // Turning back onto a workspace on that stretch retraces it.
+        let at = t0 + ms(30);
+        let mut slide2 = None;
+        arm(&mut slide2, true, real.clone(), 1, 2, t0, W, None);
+        arm(&mut slide2, true, real.clone(), 2, 3, t0 + ms(5), W, None);
+        arm(&mut slide2, true, real.clone(), 3, 4, t0 + ms(10), W, None);
+        arm(&mut slide2, true, real, 4, 3, at, W, None);
+        let xs = walk(slide2.as_ref().unwrap(), at, 700, &[1, 2, 3, 4]);
+        assert!(xs.iter().all(|&x| x <= 2.0 + 1e-9));
+        assert_eq!(slide2.as_ref().unwrap().visible(at + ms(700)), vec![(3, 0.0)]);
+    }
+
+    #[test]
+    fn next_switch_follows_the_real_row_after_an_insert() {
+        // After the mid-row insert the picture holds B C X while the real row is
+        // B X C. Once only X is on screen, a switch to C (the real next one) must
+        // move toward higher indexes, not back across the stale C tile.
+        let t0 = Instant::now();
+        let mut slide = None;
+        arm(&mut slide, true, vec![1, 2, 3], 3, 2, t0, W, None);
+        let at = t0 + ms(40);
+        arm(&mut slide, true, vec![1, 2, 9, 3], 2, 9, at, W, None);
+        let later = at + ms(600);
+        assert_eq!(slide.as_ref().unwrap().visible(later), vec![(9, 0.0)]);
+        arm(&mut slide, true, vec![1, 2, 9, 3], 9, 3, later, W, None);
+        let s = slide.as_ref().unwrap();
+        let xs = walk(s, later, 600, &[2, 3, 9]);
+        assert!(xs.windows(2).all(|w| w[1] >= w[0] - 1e-12), "moved backwards");
+        let mid = s.visible(later + ms(40));
+        assert_eq!(mid.iter().map(|e| e.0).collect::<Vec<_>>(), vec![9, 3]);
+        assert_eq!(s.visible(later + ms(600)), vec![(3, 0.0)]);
+    }
+
+    #[test]
+    fn retarget_flood_stays_small_and_fast() {
+        // A client asking for fullscreen over and over: each request makes a new
+        // workspace next to the active one and switches to it, all within a frame
+        // or two, while the previous one collapses.
+        let t0 = Instant::now();
+        let started = Instant::now();
+        let mut slide = None;
+        let mut prev = 2u64;
+        arm(&mut slide, true, vec![1, 2, 3], 1, 2, t0, W, None);
+        for k in 0..30_000u64 {
+            let next = 100 + k;
+            let at = t0 + Duration::from_micros(k / 10);
+            arm(&mut slide, true, vec![1, prev, next, 3], prev, next, at, W, None);
+            let s = slide.as_ref().unwrap();
+            assert!(s.row.len() <= MAX_AHEAD + MAX_BEHIND + 2, "row grew to {}", s.row.len());
+            prev = next;
+        }
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        // Still a working slide: it ends on the last workspace asked for.
+        let end = t0 + ms(5_000);
+        assert_eq!(slide.as_ref().unwrap().visible(end), vec![(prev, 0.0)]);
+    }
+
+    #[test]
+    fn settled_slide_is_not_painted() {
+        let t0 = Instant::now();
+        let s = WsSlide::start(&[1, 2], 1, 2, t0, W, Some("DP-1".into())).unwrap();
+        assert!(s.shows_on("DP-1", t0 + ms(50)));
+        assert!(!s.shows_on("HDMI-A-1", t0 + ms(50)));
+        assert!(!s.shows_on("DP-1", t0 + ms(2000)));
+        let all = WsSlide::start(&[1, 2], 1, 2, t0, W, None).unwrap();
+        assert!(all.shows_on("HDMI-A-1", t0 + ms(50)));
     }
 
     #[test]
     fn overview_clears_a_moving_slide() {
         let t0 = Instant::now();
         // Slowed ten times, as THESHELL_ANIMATION_SCALE=10 does: seconds of motion.
-        let s = WsSlide::start(vec![1, 2], 1, 2, t0, W / 10.0, None).unwrap();
+        let s = WsSlide::start(&[1, 2], 1, 2, t0, W / 10.0, None).unwrap();
         assert!(!s.should_clear(t0 + ms(500), false));
         assert!(s.should_clear(t0 + ms(500), true));
         assert!(s.should_clear(t0 + ms(5000), false));
@@ -537,7 +735,7 @@ mod tests {
     #[test]
     fn settles_and_reports_exact_target() {
         let t0 = Instant::now();
-        let s = WsSlide::start(vec![1, 2, 3], 3, 1, t0, W, None).unwrap();
+        let s = WsSlide::start(&[1, 2, 3], 3, 1, t0, W, None).unwrap();
         assert!(!s.settled(t0 + ms(100)));
         assert!(s.settled(t0 + ms(2000)));
         assert_eq!(s.sample(t0 + ms(2000)), (0.0, 0.0));

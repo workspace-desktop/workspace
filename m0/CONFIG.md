@@ -439,7 +439,8 @@ grey while blur is off.
 The switch moves on a critically damped spring: one step settles in about 250 ms and
 never overshoots. A switch while one is still moving carries on from the current
 position and speed, so a fast run of Super + wheel steps glides past the workspaces in
-between. The wallpaper and bars stay still. Reduced animations switch at once, and
+between. A direct jump, such as a click from workspace 1 to 5, shows only those two.
+The wallpaper and bars stay still. Reduced animations switch at once, and
 `THESHELL_ANIMATION_SCALE` slows the spring like the window animations below.
 
 ## Layout (`layout`): Smeary
