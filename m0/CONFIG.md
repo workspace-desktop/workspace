@@ -530,7 +530,7 @@ goes by the namespace a layer surface names itself with, so another program can
 claim one of these names and get blur too. It still gets no more than the
 shell does: one blur per screen per frame, and the frame-time guard below turns
 blur down if that costs too much. The blur shows only where a surface draws its body:
-it fades in between about 0.6 and 0.5 of the body's alpha (`1 - transparency`),
+it fades in between about 0.3 and 0.5 of the body's alpha (`1 - transparency`),
 never starting below 0.15 alpha, so rounded corners, the gaps between
 notifications and popover shadows stay sharp. `transparency` is also what the
 shell's GTK surfaces use for their own backgrounds, and a bar's `transparency`
