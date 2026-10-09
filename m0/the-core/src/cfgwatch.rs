@@ -518,26 +518,36 @@ fn watch_system(handle: &LoopHandle<'static, CalloopData>) {
     };
     let spawned = std::thread::Builder::new().name("system-config-poll".into()).spawn(move || {
         let path = Path::new(crate::shellcfg::SYSTEM_CONFIG);
-        // The stamp at the last tick while the system file was in use; `None`
-        // until the first such tick, which only takes the stamp.
+        // The stamp at the last check while the system file was in use; `None`
+        // while it is not.
         let mut last: Option<Stamp> = None;
         loop {
-            std::thread::sleep(POLL);
             if !system_config_active() {
                 // The user's file is in use; the system one is read again
                 // when the user's goes, through the user config's own watch.
                 last = None;
+                std::thread::sleep(POLL);
                 continue;
             }
             let mut now = stamp(Some(path));
-            if now.is_none() && last.is_some_and(|l| l.is_some()) {
-                std::thread::sleep(GRACE);
-                now = stamp(Some(path));
-            }
-            if last.is_some_and(|l| l != now) && tx.send(()).is_err() {
+            let changed = match last {
+                // Just became the one in use (or the Core just started): take
+                // the baseline now and reload once, so a change between the
+                // Core's last read and this baseline is not missed.
+                None => true,
+                Some(l) => {
+                    if now.is_none() && l.is_some() {
+                        std::thread::sleep(GRACE);
+                        now = stamp(Some(path));
+                    }
+                    l != now
+                }
+            };
+            if changed && tx.send(()).is_err() {
                 return;
             }
             last = Some(now);
+            std::thread::sleep(POLL);
         }
     });
     if let Err(e) = spawned {
