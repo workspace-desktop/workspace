@@ -1301,6 +1301,9 @@ pub struct BlurState {
     cfg_seen: Option<Arc<BlurCfg>>,
     /// The [`crate::cfgwatch::generation`] at the last live frame.
     cfg_gen_seen: Option<u64>,
+    /// Screens that went to self-paced frames while drawing blur, with when
+    /// (see [`BlurState::flips_lost`]).
+    degraded: HashMap<String, Instant>,
     /// The armed expiry timer: its deadline and its event-loop source (see
     /// [`arm_expiry`]).
     expiry_armed: Option<(Instant, smithay::reexports::calloop::RegistrationToken)>,
@@ -1318,6 +1321,11 @@ impl BlurState {
     /// caller paints again at the new level.
     pub fn note_frame(&mut self, output: &str, took: Duration, work: Option<Work>) -> bool {
         let Some(work) = work else { return false };
+        let before = self.guard.level();
+        self.still_degraded(output, Instant::now());
+        if self.guard.level() != before {
+            return true;
+        }
         match self.guard.record(output, Instant::now(), took, work) {
             None => false,
             Some(level) => {
@@ -1341,8 +1349,41 @@ impl BlurState {
     /// `output`'s flips stopped arriving while it drew blur (see
     /// [`lost_flips_mean_slow_blur`]): step the guard down.
     pub fn flips_lost(&mut self, output: &str) {
+        self.flips_lost_at(output, Instant::now());
+    }
+
+    fn flips_lost_at(&mut self, output: &str, now: Instant) {
+        self.degraded.insert(output.to_string(), now);
         if let Some(level) = self.guard.force_step() {
             tracing::warn!(output, ?level, "blur: flips stopped arriving while drawing blur; turning blur down");
+        }
+    }
+
+    /// `output`'s flip events came back: a config or screen change may give
+    /// blur another try again.
+    pub fn flips_resumed(&mut self, output: &str) {
+        self.degraded.remove(output);
+    }
+
+    /// Whether a config or screen change may reset a stepped-down guard: not
+    /// while a screen that lost its flips to blur still self-paces, since its
+    /// frames time only the CPU and would not show the overload again.
+    fn may_retry(&self) -> bool {
+        self.degraded.is_empty()
+    }
+
+    /// Blur work on a screen that lost its flips to blur, a whole guard window
+    /// after that: the GPU is still overloaded as far as anyone can tell, so
+    /// blur goes off.
+    fn still_degraded(&mut self, output: &str, now: Instant) {
+        if self.degraded.get(output).is_some_and(|since| now.saturating_duration_since(*since) >= GUARD_WINDOW)
+            && self.guard.level() != GuardLevel::Off
+        {
+            self.guard.force_step();
+            if self.guard.level() != GuardLevel::Off {
+                self.guard.force_step();
+            }
+            tracing::warn!(output, "blur: still self-paced while drawing blur; blur is off until flips return");
         }
     }
 
@@ -1383,6 +1424,7 @@ impl BlurState {
         let outputs = &self.outputs;
         self.slots.retain(|(name, _), _| outputs.contains_key(name));
         self.capable.retain(|name, _| alive.contains(name));
+        self.degraded.retain(|name, _| alive.contains(name));
     }
 }
 
@@ -1607,11 +1649,13 @@ fn find<E: Element>(
     index: &HashMap<&Id, usize>,
     t: Target,
     scale: f64,
+    full: (i32, i32),
 ) -> Lookup {
     let id = Id::from_wayland_resource(&t.surface);
     let Some(&at) = index.get(&id) else { return Lookup::Absent };
     let geo = elements[at].geometry(Scale::from(scale));
-    if geo.is_empty() || !t.surface.is_alive() {
+    // Nothing of it on this screen: no backdrop to draw, so no blur work.
+    if geo.is_empty() || !t.surface.is_alive() || !overlaps64(geo, Rectangle::from_size(full.into())) {
         return Lookup::Absent;
     }
     if !sane(geo) || t.clip.is_some_and(|c| !sane(c)) {
@@ -1755,7 +1799,7 @@ where
             || state.blur.cfg_seen.as_ref().is_some_and(|c| **c != **cfg);
         state.blur.cfg_gen_seen = Some(generation);
         let outputs_changed = screens_changed(&state.blur.outputs_seen, &outputs_now);
-        if (cfg_changed || outputs_changed) && state.blur.guard.level() != GuardLevel::Full {
+        if (cfg_changed || outputs_changed) && state.blur.guard.level() != GuardLevel::Full && state.blur.may_retry() {
             tracing::info!("blur: config or screens changed; trying full blur again");
             state.blur.guard.reset();
         }
@@ -1784,12 +1828,15 @@ where
     // Surfaces left out (over the cap or the pixel budget) get no backdrop, so
     // they count like refused ones: BlurActive must not promise them blur.
     let (wanted, capped) = targets(state, view, cfg);
+    let back_key = format!("{name}{BACK_GROUP}");
     if wanted.is_empty() {
         // No shell surface here wants blur: this screen has no say in BlurActive.
         if live {
             state.blur.capable.insert(name.clone(), None);
-            if let Some(o) = state.blur.outputs.get_mut(&name) {
-                o.in_use = false;
+            for key in [&name, &back_key] {
+                if let Some(o) = state.blur.outputs.get_mut(key) {
+                    o.in_use = false;
+                }
             }
             arm_expiry(state);
         }
@@ -1802,6 +1849,7 @@ where
         if live {
             state.blur.capable.insert(name.clone(), Some(false));
             state.blur.outputs.remove(&name);
+            state.blur.outputs.remove(&back_key);
         }
         return None;
     };
@@ -1817,7 +1865,7 @@ where
         let index = index;
         let mut picked: Vec<Found> = Vec::new();
         for t in wanted {
-            match find(renderer, elements, &index, t, scale) {
+            match find(renderer, elements, &index, t, scale, full) {
                 Lookup::Found(f) => picked.push(*f),
                 Lookup::Refused => refused = true,
                 Lookup::Absent => {}
@@ -1834,7 +1882,6 @@ where
         found.truncate(keep);
         refused = true;
     }
-    let back_key = format!("{name}{BACK_GROUP}");
     if found.is_empty() {
         if live {
             state.blur.capable.insert(name.clone(), refused.then_some(false));
@@ -1858,14 +1905,24 @@ where
     // front-most of them. A translucent surface drawn between two blurred ones
     // would show in the back one's blur and again in front of it, so when one
     // lies within the blur's reach of a surface behind it, the surfaces behind
-    // the back-most such one get a blur of their own. Two at most per screen.
-    let skip: std::collections::HashSet<usize> = found.iter().map(|f| f.index).collect();
+    // the back-most such one get a blur of their own. Two at most per screen:
+    // surfaces that would need a third get none, and count as refused.
     let targets_reach: Vec<(usize, Rectangle<i32, Physical>)> = found.iter().map(|f| (f.index, expand(f.geo, reach))).collect();
+    let target_set: std::collections::HashSet<usize> = found.iter().map(|f| f.index).collect();
     let (first, last) = (found[0].index, found[found.len() - 1].index);
-    let between = (first + 1..last)
-        .filter(|i| !skip.contains(i))
-        .map(|i| (i, elements[i].geometry(Scale::from(scale))));
-    let split = split_at(&targets_reach, between);
+    let between: Vec<(usize, Rectangle<i32, Physical>)> = (first + 1..last)
+        .filter(|i| !target_set.contains(i))
+        .map(|i| (i, elements[i].geometry(Scale::from(scale))))
+        .collect();
+    let (split, dropped) = plan_groups(&targets_reach, &between);
+    if !dropped.is_empty() {
+        log_skip_once("blurred surfaces that would need a third blur");
+        found.retain(|f| !dropped.contains(&f.index));
+        refused = true;
+    }
+    // Surfaces that keep their backdrop are left out of the scenes; a dropped
+    // one is drawn like any other surface, and shows in the blur behind it.
+    let skip: std::collections::HashSet<usize> = found.iter().map(|f| f.index).collect();
     let groups: Vec<(String, Vec<Found>)> = match split {
         None => vec![(name.clone(), std::mem::take(&mut found))],
         Some(at) => {
@@ -1883,6 +1940,7 @@ where
     // blurred surfaces themselves.
     let mut chains: Vec<(Chain, Vec<Found>)> = Vec::with_capacity(groups.len());
     let mut redrew = false;
+    let mut chain_runs = 0u64;
     let mut chain_failed = false;
     for (cache, group) in groups {
         let front = group[0].index;
@@ -1897,6 +1955,7 @@ where
         match chain(state, renderer, &programs, &job, &below, &reach_area) {
             Some(c) => {
                 redrew |= c.redrew;
+                chain_runs += u64::from(c.redrew);
                 chains.push((c, group));
             }
             None => chain_failed = true,
@@ -2017,7 +2076,7 @@ where
     }
     if live {
         state.blur.slots.retain(|(o, s), _| o != &name || seen.contains(s));
-        state.perf.blur_redraws += u64::from(redrew);
+        state.perf.blur_redraws += chain_runs;
         arm_expiry(state);
     }
     if redrew {
@@ -2053,6 +2112,30 @@ fn split_at(targets: &[(usize, Rectangle<i32, Physical>)], between: impl Iterato
         }
     }
     split
+}
+
+/// How to split the blurred surfaces (`targets`, index and reach, front-most
+/// first) into at most two groups, given the other elements `between` them:
+/// the split of [`split_at`], and the surfaces that would need a third group.
+/// Those are the front group's surfaces behind an element that still sits
+/// between two front surfaces within the reach of the one behind it; they get
+/// no backdrop. Applied until the front group needs no further split.
+fn plan_groups(
+    targets: &[(usize, Rectangle<i32, Physical>)],
+    between: &[(usize, Rectangle<i32, Physical>)],
+) -> (Option<usize>, Vec<usize>) {
+    let Some(split) = split_at(targets, between.iter().copied()) else {
+        return (None, Vec::new());
+    };
+    let mut front: Vec<(usize, Rectangle<i32, Physical>)> = targets.iter().copied().filter(|(i, _)| *i < split).collect();
+    let mut dropped = Vec::new();
+    while let Some(&(end, _)) = front.last() {
+        let inner = between.iter().copied().filter(|(i, _)| *i < end);
+        let Some(again) = split_at(&front, inner) else { break };
+        dropped.extend(front.iter().filter(|(i, _)| *i > again).map(|(i, _)| *i));
+        front.retain(|(i, _)| *i < again);
+    }
+    (Some(split), dropped)
 }
 
 /// What [`chain`] needs to know about the blur it is to get.
@@ -2513,6 +2596,39 @@ mod tests {
     }
 
     #[test]
+    fn a_third_group_is_not_made() {
+        let reach = 80;
+        let near = |i: usize, x: i32| (i, expand(r(x, 0, 100, 40), reach));
+        // Three blurred surfaces (2, 5, 8), each behind a translucent element
+        // within its reach (4 and 7): the back one gets its own blur, the
+        // middle one would need a third and gets none, the front one keeps its.
+        let targets = [near(2, 0), near(5, 0), near(8, 0)];
+        let between = [(4, r(10, 10, 20, 20)), (7, r(10, 10, 20, 20))];
+        assert_eq!(plan_groups(&targets, &between), (Some(7), vec![5]));
+        // Only the back-most separation: two groups, nothing dropped.
+        assert_eq!(plan_groups(&targets, &between[1..]), (Some(7), vec![]));
+        // Nothing between: one group.
+        assert_eq!(plan_groups(&targets, &[]), (None, vec![]));
+        // Four surfaces, three separations: only the front one keeps a
+        // backdrop in the front group.
+        let four = [near(1, 0), near(3, 0), near(5, 0), near(7, 0)];
+        let seps = [(2, r(10, 10, 20, 20)), (4, r(10, 10, 20, 20)), (6, r(10, 10, 20, 20))];
+        let (split, mut dropped) = plan_groups(&four, &seps);
+        dropped.sort();
+        assert_eq!((split, dropped), (Some(6), vec![3, 5]));
+    }
+
+    #[test]
+    fn a_surface_off_the_screen_does_not_overlap_it() {
+        let screen = Rectangle::<i32, Physical>::from_size((2560, 1440).into());
+        assert!(overlaps64(r(0, 0, 2560, 32), screen));
+        assert!(!overlaps64(r(2560, 0, 300, 400), screen), "just past the right edge");
+        assert!(!overlaps64(r(0, -40, 2560, 40), screen), "just above the top");
+        assert!(overlaps64(r(-10, -10, 20, 20), screen), "a corner on it counts");
+        assert!(!overlaps64(r(i32::MAX - 5, 0, 5, 5), screen));
+    }
+
+    #[test]
     fn a_second_blur_belongs_to_its_screen() {
         assert_eq!(screen_of("DP-1"), "DP-1");
         assert_eq!(screen_of(&format!("DP-1{BACK_GROUP}")), "DP-1");
@@ -2532,6 +2648,24 @@ mod tests {
         st.flips_lost("DP-1");
         assert_eq!(st.guard.level(), GuardLevel::Off);
         assert_eq!(st.guard.force_step(), None, "nothing below off");
+    }
+
+    #[test]
+    fn a_self_paced_screen_keeps_blur_down() {
+        let t0 = Instant::now();
+        let mut st = BlurState::default();
+        st.flips_lost_at("DP-1", t0);
+        assert_eq!(st.guard.level(), GuardLevel::Reduced);
+        assert!(!st.may_retry(), "no retry while the screen self-paces");
+        // Blur work on it within the window: no further step yet.
+        st.still_degraded("DP-1", t0 + Duration::from_millis(500));
+        assert_eq!(st.guard.level(), GuardLevel::Reduced);
+        // Still blurring a window later: off.
+        st.still_degraded("DP-1", t0 + GUARD_WINDOW);
+        assert_eq!(st.guard.level(), GuardLevel::Off);
+        // Other screens are not affected by it, and flips coming back allow a retry.
+        st.flips_resumed("DP-1");
+        assert!(st.may_retry());
     }
 
     #[test]
