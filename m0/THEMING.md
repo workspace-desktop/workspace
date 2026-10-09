@@ -43,7 +43,7 @@ Widgets:
 | `.bar-insert-point` | edit-mode "+" markers |
 | `.bar-resize-handle` | edit-mode thickness handle |
 | `.grid-cell` / `.grid-label` | app grid cells and their labels |
-| `.row-drop` | the outline on the workspace a dragged app would launch on, in the app grid |
+| `.row-zone` | the band over the app grid's workspace row; its `color` is the outline drawn around the workspace a dragged app would launch on |
 | `.page-dot` | app grid page dots |
 | `.sort-bar` | the app grid sort row |
 | `.theshell-menu` | every shell popover: bar editor, item/quick-add menus, tiling menu, quick settings (style its `> contents` node) |

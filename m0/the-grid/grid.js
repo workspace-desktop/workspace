@@ -40,6 +40,9 @@ import GObject from 'gi://GObject';
 import system from 'system';
 
 import Graphene from 'gi://Graphene';
+// Loaded for its side effect: GJS hands a draw func a cairo context only once
+// the cairo module is in.
+import 'cairo';
 
 import { discoverApps } from '../the-launcher/apps.js';
 import { cellSize, gridShape, SPACING } from './shape.js';
@@ -424,10 +427,9 @@ app.connect('activate', () => {
            below the row through .theshell-grid. */
         window.theshell-grid-window { background: transparent; }
         .grid-cell { border-radius: 16px; padding: 12px; }
-        .row-drop { border: 3px solid rgba(64, 217, 115, 0.95); border-radius: 10px;
-                    background: rgba(64, 217, 115, 0.12); }
-        /* The row outlines only the card under a dragged app (.row-drop), not
-           itself: no stock drop-target highlight around the whole band. */
+        /* The row outlines only the card under a dragged app, in its CSS color,
+           not itself: no stock drop-target highlight around the whole band. */
+        .row-zone { color: rgba(64, 217, 115, 0.95); }
         .row-zone:drop(active) { box-shadow: none; outline: none; border: none; background: none; }
         .grid-cell:hover { background: rgba(255, 255, 255, 0.08); }
         .grid-cell.drop-hover { background: rgba(80, 110, 255, 0.25); }
@@ -488,13 +490,36 @@ app.connect('activate', () => {
     // See-through: the Core draws the live workspaces here. As in GNOME, a click on
     // another workspace switches to it and stays, a click on the current one (or
     // between them) leaves; an app dropped on one launches there.
-    const rowZone = new Gtk.Fixed({ hexpand: true });
+    // A drawing area: the outline around the card a dragged app would land on is
+    // painted in it, so no widget is moved or resized for it (a resized child
+    // kept an earlier, larger size request now and then).
+    const rowZone = new Gtk.DrawingArea({ hexpand: true });
     rowZone.add_css_class('row-zone');
     root.append(rowZone);
-    // The card a dragged app would land on, outlined.
-    const dropRing = new Gtk.Box({ visible: false, can_target: false });
-    dropRing.add_css_class('row-drop');
-    rowZone.put(dropRing, 0, 0);
+    let ring = null; // { x, y, w, h } in the row's coordinates, or null
+    rowZone.set_draw_func((area, cr) => {
+        if (!ring) return;
+        const rgba = typeof area.get_color === 'function' ? area.get_color() : null;
+        const [r, g, b, a] = rgba ? [rgba.red, rgba.green, rgba.blue, rgba.alpha] : [0.25, 0.85, 0.45, 0.95];
+        const line = 3;
+        const rad = 10;
+        const x = ring.x + line / 2;
+        const y = ring.y + line / 2;
+        const w = Math.max(0, ring.w - line);
+        const h = Math.max(0, ring.h - line);
+        cr.newSubPath();
+        cr.arc(x + w - rad, y + rad, rad, -Math.PI / 2, 0);
+        cr.arc(x + w - rad, y + h - rad, rad, 0, Math.PI / 2);
+        cr.arc(x + rad, y + h - rad, rad, Math.PI / 2, Math.PI);
+        cr.arc(x + rad, y + rad, rad, Math.PI, 1.5 * Math.PI);
+        cr.closePath();
+        cr.setSourceRGBA(r, g, b, a * 0.13);
+        cr.fillPreserve();
+        cr.setSourceRGBA(r, g, b, a);
+        cr.setLineWidth(line);
+        cr.stroke();
+        cr.$dispose();
+    });
     // Row coordinates to window (= surface) coordinates. compute_point is GTK 4.10+;
     // older GTK has translate_coordinates.
     const toWindow = (x, y) => {
@@ -530,14 +555,13 @@ app.connect('activate', () => {
         const key = c ? `${c.x},${c.y},${c.w},${c.h}` : '';
         if (key === ringOn) return;
         ringOn = key;
-        if (!c) {
-            dropRing.set_visible(false);
-            return;
+        if (c) {
+            const [ox, oy] = rowOrigin();
+            ring = { x: c.x - ox, y: c.y - oy, w: c.w, h: c.h };
+        } else {
+            ring = null;
         }
-        const [ox, oy] = rowOrigin();
-        dropRing.set_size_request(c.w, c.h);
-        rowZone.move(dropRing, c.x - ox, c.y - oy);
-        dropRing.set_visible(true);
+        rowZone.queue_draw();
     };
     rowDrop.connect('motion', (_t, x, y) => {
         const i = cardAt(...toWindow(x, y));
