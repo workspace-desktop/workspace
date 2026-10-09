@@ -66,12 +66,19 @@ impl WorkspacePolicy {
     }
 }
 
-/// Whether clearing fullscreen or maximised sends a window back from the workspace
-/// of its own. Fullscreen and maximise share one home (a repeated request keeps the
-/// home it has), so the window keeps it while either state still holds and goes
-/// back when the last one is cleared, in either order.
-pub fn leaves_home(still_fullscreen: bool, still_maximized: bool) -> bool {
-    !(still_fullscreen || still_maximized)
+/// Whether an unfullscreen sends a window back from the workspace of its own.
+/// Fullscreen and maximise share one home (a repeated request keeps the home it
+/// has). It stays only when the window is still maximised and that maximise is
+/// what made the home; a home fullscreen made goes away with fullscreen, even
+/// for a window maximised in place before.
+pub fn unfullscreen_leaves_home(still_maximized: bool, maximize_owns_home: bool) -> bool {
+    !(still_maximized && maximize_owns_home)
+}
+
+/// Whether an unmaximise sends a window back from the workspace of its own: not
+/// while it is still fullscreen, which then holds the home.
+pub fn unmaximize_leaves_home(still_fullscreen: bool) -> bool {
+    !still_fullscreen
 }
 
 impl TheCore {
@@ -1313,6 +1320,7 @@ impl TheCore {
         let Some(st) = layout::window_state(window) else {
             return;
         };
+        self.maximize_homes.remove(&st.id);
         let Some(origin_id) = self.fullscreen_origins.remove(&st.id) else {
             return;
         };
@@ -1333,15 +1341,27 @@ impl TheCore {
 
 #[cfg(test)]
 mod tests {
-    use super::leaves_home;
+    use super::{unfullscreen_leaves_home, unmaximize_leaves_home};
 
     #[test]
-    fn shared_home_stays_until_both_states_clear() {
-        // Maximise then fullscreen, cleared as unfullscreen then unmaximise.
-        assert!(!leaves_home(false, true));
-        assert!(leaves_home(false, false));
-        // The other order: unmaximise first while still fullscreen.
-        assert!(!leaves_home(true, false));
-        assert!(leaves_home(false, false));
+    fn maximised_in_place_then_fullscreen() {
+        // No home from the maximise; fullscreen made one. Unfullscreen returns
+        // even though the window is still maximised.
+        assert!(unfullscreen_leaves_home(true, false));
+        // Other order: unmaximise while fullscreen keeps the home, the later
+        // unfullscreen returns.
+        assert!(!unmaximize_leaves_home(true));
+        assert!(unfullscreen_leaves_home(false, false));
+    }
+
+    #[test]
+    fn maximised_to_own_home_then_fullscreen() {
+        // Unfullscreen first: the maximise's home stays; unmaximise returns.
+        assert!(!unfullscreen_leaves_home(true, true));
+        assert!(unmaximize_leaves_home(false));
+        // Unmaximise first: fullscreen holds the home (and the handler drops the
+        // maximise's claim), then unfullscreen returns.
+        assert!(!unmaximize_leaves_home(true));
+        assert!(unfullscreen_leaves_home(false, false));
     }
 }
