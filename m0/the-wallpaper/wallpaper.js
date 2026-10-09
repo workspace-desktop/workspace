@@ -1038,18 +1038,23 @@ function appendBar(edge) {
 // Watch the config file (debounced; handles atomic temp+rename saves). Module-level ref so
 // the monitor isn't GC'd.
 function watchConfig(onChange) {
-    const path = resolveConfigPath();
-    if (!path) return;
+    // The file in use (resolveConfigPath) AND the writable user file: a session
+    // that starts on the system-wide or in-tree file must still see the user
+    // config the moment Settings or the bar's editor creates it. Whole paths
+    // are matched, since the two may sit in different directories.
+    const writable = GLib.getenv('THESHELL_CONFIG') ||
+        GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
+    const active = resolveConfigPath();
+    const wanted = [...new Set([writable, active].filter(Boolean)
+        .map((p) => Gio.File.new_for_path(p).get_path()))];
     try {
-        const file = Gio.File.new_for_path(path);
-        const dir = file.get_parent();
-        const base = file.get_basename();
-        if (!dir) return;
-        _configMonitor = dir.monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null);
+        GLib.mkdir_with_parents(GLib.path_get_dirname(writable), 0o755);
+        const dirs = [...new Set(wanted.map((p) => GLib.path_get_dirname(p)))];
+        _configMonitor = dirs.map((d) =>
+            Gio.File.new_for_path(d).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null));
         let debounce = 0;
-        _configMonitor.connect('changed', (_m, f, other, event) => {
-            const names = [f && f.get_basename(), other && other.get_basename()];
-            if (!names.includes(base)) return;
+        const onEvent = (_m, f, other, event) => {
+            if (![f, other].some((g) => g && wanted.includes(g.get_path()))) return;
             const E = Gio.FileMonitorEvent;
             if (![E.CHANGES_DONE_HINT, E.CREATED, E.RENAMED, E.MOVED_IN, E.DELETED].includes(event)) {
                 return;
@@ -1060,7 +1065,8 @@ function watchConfig(onChange) {
                 onChange();
                 return GLib.SOURCE_REMOVE;
             });
-        });
+        };
+        for (const m of _configMonitor) m.connect('changed', onEvent);
     } catch (e) {
         logError(e, 'the-wallpaper: could not watch the config file');
     }

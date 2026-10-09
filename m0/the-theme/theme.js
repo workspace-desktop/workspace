@@ -217,15 +217,20 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false,
     // Watch the FILES' directories (a file may not exist yet; editors replace via
     // rename). theme.css and config.json usually share one directory; when
     // $THESHELL_THEME or $THESHELL_CONFIG moves one elsewhere, both directories
-    // are watched. One debounced reload per edit burst.
+    // are watched, and so is the system-wide config's while it exists. A config
+    // event in either place reloads, and the reload reads whichever file is
+    // active then. One debounced reload per edit burst.
     try {
         // First run: ~/.config/theshell may not exist yet, and monitoring a missing
         // directory fails silently, so hot-reload would never arm.
-        const dirs = [...new Set([GLib.path_get_dirname(path), GLib.path_get_dirname(configPath)])];
-        const monitors = dirs.map((d) => {
-            GLib.mkdir_with_parents(d, 0o755);
-            return Gio.File.new_for_path(d).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null);
-        });
+        const ownDirs = [GLib.path_get_dirname(path), GLib.path_get_dirname(configPath)];
+        for (const d of ownDirs) GLib.mkdir_with_parents(d, 0o755);
+        // The system directory is not ours to create: watched only when it exists.
+        const systemDir = GLib.path_get_dirname(SYSTEM_CONFIG);
+        const dirs = [...new Set([...ownDirs,
+            ...(GLib.file_test(systemDir, GLib.FileTest.IS_DIR) ? [systemDir] : [])])];
+        const monitors = dirs.map((d) =>
+            Gio.File.new_for_path(d).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null));
         const monitor = monitors[0];
         // The caller keeps the first monitor alive; it keeps the others.
         monitor._theshellMoreMonitors = monitors.slice(1);
@@ -236,14 +241,14 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false,
         let configPending = false;
         // Canonical forms, as the monitor reports them ("..", "//" resolved).
         const themeFull = Gio.File.new_for_path(path).get_path();
-        const configFull = Gio.File.new_for_path(configPath).get_path();
+        const configFulls = [configPath, SYSTEM_CONFIG].map((p) => Gio.File.new_for_path(p).get_path());
         const onChanged = (_m, f, otherFile) => {
             // Atomic-save editors write a temp file and RENAME it over the target: the
             // destination arrives as `otherFile`, so match either side. Whole paths,
             // since the two files may sit in different directories.
             const match = (want) => (g) => g && g.get_path() === want;
             const themeHit = match(themeFull)(f) || match(themeFull)(otherFile);
-            const accentHit = match(configFull)(f) || match(configFull)(otherFile);
+            const accentHit = configFulls.some((c) => match(c)(f) || match(c)(otherFile));
             if (!themeHit && !accentHit) return;
             themePending ||= themeHit;
             configPending ||= accentHit;
