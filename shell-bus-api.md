@@ -90,8 +90,7 @@ and `rio`.
 | `Toggle` | `() → ()` | Authorized; toggle overview |
 | `SetState` | `(u state, b animate) → ()` | Authorized; state must be 0–2 |
 | `ShowAppGrid` | `() → ()` | Authorized; request state 2 with animation |
-| `GridLayout` | `() → a{si}` | Authorized; where the app grid client places its parts on its screen, in its surface coordinates: `searchX`, `searchY`, `searchW`, `searchH`, `rowY`, `rowH`, `bodyY`, `left`, `right`, `bottom`, `width`, `height` |
-| `WorkspaceAt` | `(i x, i y) → i` | Authorized; the workspace whose card in the settled app grid row is under the point, in the app grid client's surface coordinates, or -1 |
+| `GridLayout` | `() → a{si}` | Authorized; where the app grid client places its parts on its screen, in its surface coordinates: `searchX`, `searchY`, `searchW`, `searchH`, `rowY`, `rowH`, `bodyY`, `left`, `right`, `bottom`, `width`, `height`; `cards` and `cardX<i>`, `cardY<i>`, `cardW<i>`, `cardH<i>` for each workspace card in the row; `animMs`, the length of a stage change |
 | signal `StateChanged` | `(u state, d progress)` | Stage update, one per change; progress is always 1.0 |
 
 The compositor owns this state. `the-grid` is a separate UI client coordinated

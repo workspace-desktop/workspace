@@ -129,13 +129,6 @@ pub enum DbusCmd {
     GridLayout {
         reply: async_channel::Sender<HashMap<String, i32>>,
     },
-    /// `Overview1.WorkspaceAt(x, y)`: the workspace whose card in the app grid
-    /// row is under (`x`, `y`) on the grid client's screen, or -1.
-    WorkspaceAt {
-        x: i32,
-        y: i32,
-        reply: async_channel::Sender<i32>,
-    },
     /// The desktop color-scheme read on the bus thread (portal Settings): `true` =
     /// prefer-dark. Seeds the overview backdrop theme.
     ThemeDetected(bool),
@@ -1073,7 +1066,10 @@ impl Overview1 {
     /// draws its own), `rowY`, `rowH` (the band the compositor draws the
     /// workspace row in; the client keeps it see-through), `bodyY` (where the
     /// icons start), `left`, `right`, `bottom` (bars to keep clear of), `width`,
-    /// `height`. PRIVILEGED: shell components only.
+    /// `height`, `cards` (how many workspace cards the row has) with `cardX<i>`,
+    /// `cardY<i>`, `cardW<i>`, `cardH<i>` for each (what a click or a dropped app
+    /// lands on), and `animMs` (how long a stage change takes, so the client
+    /// stays mapped through its fade-out). PRIVILEGED: shell components only.
     async fn grid_layout(
         &self,
         #[zbus(header)] header: zbus::message::Header<'_>,
@@ -1082,26 +1078,6 @@ impl Overview1 {
         authorize_component(&header, conn).await?;
         let (reply, rx) = async_channel::bounded(1);
         self.cmd_tx.send(DbusCmd::GridLayout { reply }).map_err(to_fdo)?;
-        rx.recv()
-            .await
-            .map_err(|_| zbus::fdo::Error::Failed("compositor unavailable".into()))
-    }
-
-    /// `WorkspaceAt(i x, i y) → i`: the workspace whose card in the settled app
-    /// grid row is under (`x`, `y`) in the grid client's surface coordinates, or
-    /// -1 for none. The grid asks on a click on the row and when an app is
-    /// dropped there, then switches with `Workspaces1.Activate`. Read only, but
-    /// it runs on the compositor thread, so PRIVILEGED like the rest.
-    async fn workspace_at(
-        &self,
-        x: i32,
-        y: i32,
-        #[zbus(header)] header: zbus::message::Header<'_>,
-        #[zbus(connection)] conn: &zbus::Connection,
-    ) -> zbus::fdo::Result<i32> {
-        authorize_component(&header, conn).await?;
-        let (reply, rx) = async_channel::bounded(1);
-        self.cmd_tx.send(DbusCmd::WorkspaceAt { x, y, reply }).map_err(to_fdo)?;
         rx.recv()
             .await
             .map_err(|_| zbus::fdo::Error::Failed("compositor unavailable".into()))

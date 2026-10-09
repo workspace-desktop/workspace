@@ -195,7 +195,11 @@ and swaps the image live.
 - A per-workspace entry is always a **single image** (it overrides even folder/slideshow
   mode); workspaces with no override keep the global source (folder slideshow or image).
 - Omit `workspaces` entirely for the classic one-wallpaper-everywhere behavior, fully
-  back-compatible. The app-grid workspace thumbnails preview each workspace's resolved image.
+  back-compatible. In the overview, the card of a workspace that is not current (a
+  neighbour in the window picker, the app grid's row) shows that workspace's own image
+  once it has been the current workspace this session; until then the card shows a
+  plain fill. The compositor keeps a copy at most 800 pixels wide per image and screen
+  (about 1.4 MB), only while some workspace has an override.
 
 ### Folder source (slideshow / random)
 

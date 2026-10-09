@@ -18,6 +18,14 @@
 //! The cards also get a soft shadow, drawn by a small shader in four bands
 //! around each card, so the inside of a card costs nothing.
 //!
+//! Workspaces with their own wallpaper (`wallpaper.workspaces` in config.json)
+//! need their own picture in their card, but the wallpaper surface only ever
+//! shows the current workspace's. So while a workspace is current, a small copy
+//! of its wallpaper (at most 800 pixels wide, about 1.4 MB) is kept per screen
+//! and per distinct override, and the card of a workspace that is not current
+//! shows that copy ([`card_picture`]). Workspaces that share a picture use the
+//! live wallpaper, and without any override nothing is kept at all.
+//!
 //! [`prepare`] returns `None` while blur is off (`Core1.BlurActive` false:
 //! `shell.blur` off, software GL, or the frame-time guard tripped) and while no
 //! wallpaper is mapped. The overview then draws its flat grey backdrop with
@@ -25,6 +33,7 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
@@ -232,19 +241,23 @@ pub struct BackdropState {
     generation: u64,
     /// A redraw timer is armed for a wallpaper change held back by [`REBLUR_EVERY`].
     timer_armed: bool,
+    /// Per-workspace wallpaper copies by (output, override text, dark theme).
+    snaps: HashMap<(String, String, bool), Snap>,
+    /// What each output's wallpaper showed last, for the copies.
+    watch: HashMap<String, SnapWatch>,
+    /// A redraw timer is armed for a copy that is due.
+    snap_timer_armed: bool,
 }
 
 impl BackdropState {
     /// GPU memory the cached backdrops hold, in bytes.
     pub fn texture_bytes(&self) -> usize {
-        self.outputs
-            .values()
-            .filter_map(|c| c.tex.as_ref())
-            .map(|b| {
-                let s = b.tex.size();
-                s.w.max(0) as usize * s.h.max(0) as usize * 4
-            })
-            .sum()
+        let bytes = |t: &GlesTexture| {
+            let s = t.size();
+            s.w.max(0) as usize * s.h.max(0) as usize * 4
+        };
+        self.outputs.values().filter_map(|c| c.tex.as_ref()).map(|b| bytes(&b.tex)).sum::<usize>()
+            + self.snaps.values().map(|s| bytes(&s.tex)).sum::<usize>()
     }
 
     fn slot(&mut self, output: &str, index: usize, sig: u64) -> (Id, CommitCounter) {
@@ -559,7 +572,339 @@ pub fn shadow_bands(card: Rectangle<i32, Physical>, reach: i32, radius: i32) -> 
 }
 
 // ---------------------------------------------------------------------------
+// Per-workspace wallpaper copies
+
+/// The widest a workspace's wallpaper copy gets, in physical pixels.
+const SNAPSHOT_MAX_W: f64 = 800.0;
+/// A new wallpaper picture must stand this long before it is copied: the-wallpaper
+/// crossfades between pictures.
+const SNAPSHOT_SETTLE: Duration = Duration::from_millis(400);
+/// After a workspace switch that brought no new picture, how long until the one
+/// showing counts as the new workspace's.
+const SNAPSHOT_SWITCH_WAIT: Duration = Duration::from_millis(1500);
+/// Element slots for the copies, after the backdrop's own.
+const SNAPSHOT_SLOT_BASE: usize = 1 << 20;
+
+/// Which workspaces have their own wallpaper: `wallpaper.workspaces` in
+/// config.json by workspace index, as the text of each override. Workspaces with
+/// the same text (or none) show the same picture on a screen.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WsWallpapers {
+    overrides: HashMap<usize, String>,
+}
+
+impl WsWallpapers {
+    /// The override text of workspace `ws`, "" without one.
+    pub fn key(&self, ws: usize) -> &str {
+        self.overrides.get(&ws).map(String::as_str).unwrap_or("")
+    }
+
+    pub fn any(&self) -> bool {
+        !self.overrides.is_empty()
+    }
+}
+
+/// Read `wallpaper.workspaces` from a config document. Keys that are not
+/// workspace indices and null values are skipped; at most 64 overrides count.
+pub fn parse_ws_wallpapers(doc: &serde_json::Value) -> WsWallpapers {
+    let mut overrides = HashMap::new();
+    let map = doc.get("wallpaper").and_then(|w| w.get("workspaces")).and_then(|w| w.as_object());
+    for (k, v) in map.into_iter().flatten().take(64) {
+        let Ok(ws) = k.parse::<usize>() else { continue };
+        if !v.is_null() {
+            overrides.insert(ws, v.to_string());
+        }
+    }
+    WsWallpapers { overrides }
+}
+
+/// The per-workspace wallpaper overrides, re-read after a config change.
+pub fn ws_wallpapers() -> Arc<WsWallpapers> {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<crate::cfgwatch::Cached<Arc<WsWallpapers>>>> = Mutex::new(None);
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    crate::cfgwatch::cached(&mut guard, |doc| Arc::new(doc.map(parse_ws_wallpapers).unwrap_or_default()))
+}
+
+/// A workspace's wallpaper, copied while it was current.
+struct Snap {
+    tex: GlesTexture,
+    context: ContextId<GlesTexture>,
+    generation: u64,
+}
+
+/// What an output's wallpaper surface showed at the last frame.
+struct SnapWatch {
+    seen: Vec<(Id, CommitCounter)>,
+    changed_at: Instant,
+    active: usize,
+    switched_at: Instant,
+    /// A switch happened and no new picture came yet.
+    waiting: bool,
+    /// The picture showing now is copied.
+    kept: bool,
+}
+
+/// An element drawn at `k` times its size around the origin, by reference: how
+/// the wallpaper goes into its small copy.
+struct Scaled<'a, E>(&'a E, f64);
+
+impl<E: Element> Element for Scaled<'_, E> {
+    fn id(&self) -> &Id {
+        self.0.id()
+    }
+
+    fn current_commit(&self) -> CommitCounter {
+        self.0.current_commit()
+    }
+
+    fn src(&self) -> Rectangle<f64, BufferCoords> {
+        self.0.src()
+    }
+
+    fn transform(&self) -> Transform {
+        self.0.transform()
+    }
+
+    fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        let r = self.0.geometry(scale);
+        let f = |v: i32| (v as f64 * self.1).round() as i32;
+        let (x0, y0) = (f(r.loc.x), f(r.loc.y));
+        let (x1, y1) = (f(r.loc.x.saturating_add(r.size.w)), f(r.loc.y.saturating_add(r.size.h)));
+        Rectangle::new((x0, y0).into(), ((x1 - x0).max(0), (y1 - y0).max(0)).into())
+    }
+
+    fn alpha(&self) -> f32 {
+        self.0.alpha()
+    }
+
+    fn kind(&self) -> Kind {
+        self.0.kind()
+    }
+}
+
+impl<R: Renderer, E: RenderElement<R>> RenderElement<R> for Scaled<'_, E> {
+    fn draw(
+        &self,
+        frame: &mut R::Frame<'_, '_>,
+        src: Rectangle<f64, BufferCoords>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        _opaque_regions: &[Rectangle<i32, Physical>],
+    ) -> Result<(), R::Error> {
+        self.0.draw(frame, src, dst, damage, &[])
+    }
+}
+
+/// The size of a copy of a `full`-sized wallpaper, at most [`SNAPSHOT_MAX_W`] wide.
+pub fn snapshot_size(full: (i32, i32)) -> (i32, i32, f64) {
+    let k = (SNAPSHOT_MAX_W / full.0.max(1) as f64).min(1.0);
+    let w = ((full.0 as f64 * k).round() as i32).max(1);
+    let h = ((full.1 as f64 * k).round() as i32).max(1);
+    (w, h, k)
+}
+
+fn render_snapshot<E: RenderElement<GlesRenderer>>(
+    renderer: &mut GlesRenderer,
+    wallpaper: &[E],
+    full: (i32, i32),
+    scale: f64,
+) -> Result<GlesTexture, GlesError> {
+    use smithay::backend::allocator::Fourcc;
+    use smithay::backend::renderer::damage::OutputDamageTracker;
+    use smithay::backend::renderer::{Bind, Offscreen};
+    let (w, h, k) = snapshot_size(full);
+    let mut tex: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, (w, h).into())?;
+    let scaled: Vec<Scaled<'_, E>> = wallpaper.iter().map(|e| Scaled(e, k)).collect();
+    let mut target = renderer.bind(&mut tex)?;
+    let mut tracker = OutputDamageTracker::new((w, h), scale, Transform::Normal);
+    tracker
+        .render_output(renderer, &mut target, 0, &scaled, [0.0, 0.0, 0.0, 1.0])
+        .map_err(|e| match e {
+            smithay::backend::renderer::damage::Error::Rendering(e) => e,
+            smithay::backend::renderer::damage::Error::OutputNoMode(_) => GlesError::FramebufferBindingError,
+        })?;
+    drop(target);
+    Ok(tex)
+}
+
+/// Keep the current workspace's wallpaper copy on `output` up to date. Called by
+/// both backends on every frame they build; with no per-workspace overrides it
+/// returns at once and keeps nothing. A copy is taken once a new picture stood
+/// for [`SNAPSHOT_SETTLE`], or [`SNAPSHOT_SWITCH_WAIT`] after a switch that
+/// brought none; a timer brings that frame on an idle desktop.
+pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output) {
+    let cfg = ws_wallpapers();
+    if !cfg.any() {
+        if !state.backdrop.snaps.is_empty() || !state.backdrop.watch.is_empty() {
+            state.backdrop.snaps.clear();
+            state.backdrop.watch.clear();
+        }
+        return;
+    }
+    let Some(full) = output_full(output) else { return };
+    let scale = output.current_scale().fractional_scale();
+    let mut wallpaper = Vec::new();
+    crate::overview::wallpaper_elements(renderer, output, 1.0, scale, &mut wallpaper);
+    if wallpaper.is_empty() {
+        return;
+    }
+    // Copies of screens that are gone, or of pictures no workspace uses any more, go.
+    {
+        let space = &state.space;
+        let n = state.workspaces.len();
+        state.backdrop.snaps.retain(|(o, key, _), _| {
+            space.outputs().any(|out| out.name() == *o) && (0..n).any(|i| cfg.key(i) == key)
+        });
+        state.backdrop.watch.retain(|o, _| space.outputs().any(|out| out.name() == *o));
+    }
+    let name = output.name();
+    let now = Instant::now();
+    let active = state.active_workspace;
+    let watch = state.backdrop.watch.entry(name.clone()).or_insert_with(|| SnapWatch {
+        seen: Vec::new(),
+        changed_at: now,
+        active,
+        switched_at: now,
+        waiting: false,
+        kept: false,
+    });
+    if watch.active != active {
+        watch.active = active;
+        watch.switched_at = now;
+        watch.waiting = true;
+        watch.kept = false;
+    }
+    if !same_wallpaper(&watch.seen, &wallpaper) {
+        watch.seen = wallpaper.iter().map(|e| (e.id().clone(), e.current_commit())).collect();
+        watch.changed_at = now;
+        watch.waiting = false;
+        watch.kept = false;
+    }
+    if watch.kept {
+        return;
+    }
+    let due = if watch.waiting { watch.switched_at + SNAPSHOT_SWITCH_WAIT } else { watch.changed_at + SNAPSHOT_SETTLE };
+    if now < due {
+        if !state.backdrop.snap_timer_armed {
+            let armed = state.loop_handle.insert_source(
+                smithay::reexports::calloop::timer::Timer::from_duration(due - now),
+                |_, _, data| {
+                    data.state.backdrop.snap_timer_armed = false;
+                    data.state.queue_redraw();
+                    smithay::reexports::calloop::timer::TimeoutAction::Drop
+                },
+            );
+            state.backdrop.snap_timer_armed = armed.is_ok();
+        }
+        return;
+    }
+    watch.kept = true;
+    let key = (name, cfg.key(active).to_string(), state.overview.dark);
+    match render_snapshot(renderer, &wallpaper, full, scale) {
+        Ok(tex) => {
+            state.backdrop.generation += 1;
+            let snap = Snap { tex, context: renderer.context_id(), generation: state.backdrop.generation };
+            state.backdrop.snaps.insert(key, snap);
+        }
+        Err(e) => tracing::warn!(output = %key.0, error = ?e, "backdrop: copying a workspace wallpaper failed"),
+    }
+}
+
+/// What a workspace card that is not the current one shows as its wallpaper.
+pub enum CardPicture {
+    /// The live wallpaper: the workspace has the same picture as the current one.
+    Live,
+    /// Its own picture, from the copy taken while it was current.
+    Copy(SnapshotElement),
+    /// Its own picture, never seen this session: the card's plain fill.
+    Unknown,
+}
+
+/// The wallpaper of workspace `ws`'s card at `card` (logical, output-local).
+pub fn card_picture(
+    state: &mut TheCore,
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    ws: usize,
+    card: Rectangle<i32, Logical>,
+    oscale: f64,
+) -> CardPicture {
+    let cfg = ws_wallpapers();
+    if cfg.key(ws) == cfg.key(state.active_workspace) {
+        return CardPicture::Live;
+    }
+    let name = output.name();
+    let key = (name.clone(), cfg.key(ws).to_string(), state.overview.dark);
+    let context = renderer.context_id();
+    let Some(snap) = state.backdrop.snaps.get(&key).filter(|s| s.context == context) else {
+        return CardPicture::Unknown;
+    };
+    let geo = card.to_physical_precise_round(oscale);
+    let (tex, generation) = (snap.tex.clone(), snap.generation);
+    let [gx, gy, gw, gh] = rect_bits(geo);
+    let (id, commit) = state.backdrop.slot(&name, SNAPSHOT_SLOT_BASE + ws, sig(&[generation, gx, gy, gw, gh]));
+    CardPicture::Copy(SnapshotElement { id, commit, geo, tex })
+}
+
+// ---------------------------------------------------------------------------
 // Elements
+
+/// A workspace's wallpaper copy, scaled into its card.
+pub struct SnapshotElement {
+    id: Id,
+    commit: CommitCounter,
+    geo: Rectangle<i32, Physical>,
+    tex: GlesTexture,
+}
+
+impl Element for SnapshotElement {
+    fn id(&self) -> &Id {
+        &self.id
+    }
+
+    fn current_commit(&self) -> CommitCounter {
+        self.commit
+    }
+
+    fn src(&self) -> Rectangle<f64, BufferCoords> {
+        let s = self.tex.size();
+        Rectangle::from_size((s.w as f64, s.h as f64).into())
+    }
+
+    fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.geo
+    }
+
+    fn damage_since(&self, _scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
+        if commit == Some(self.commit) {
+            DamageSet::default()
+        } else {
+            DamageSet::from_slice(&[Rectangle::from_size(self.geo.size)])
+        }
+    }
+
+    fn opaque_regions(&self, _scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        OpaqueRegions::from_slice(&[Rectangle::from_size(self.geo.size)])
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::Unspecified
+    }
+}
+
+impl RenderElement<GlesRenderer> for SnapshotElement {
+    fn draw(
+        &self,
+        frame: &mut GlesFrame<'_, '_>,
+        src: Rectangle<f64, BufferCoords>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+    ) -> Result<(), GlesError> {
+        frame.render_texture_from_to(&self.tex, src, dst, damage, opaque_regions, Transform::Normal, 1.0, None, &[])
+    }
+}
 
 /// The blurred, dimmed backdrop, or one corner patch of it.
 pub struct BackdropElement {
@@ -839,6 +1184,54 @@ mod tests {
         assert!(near > far && near > 20, "the shadow fades out: {near} then {far}");
         assert_eq!(at(32, 32)[3], 0, "no shadow on the card");
         assert_eq!(at(20, 32)[3], 0, "nor just inside its edge");
+    }
+
+    /// A workspace wallpaper copy keeps the picture the right way up, at its
+    /// capped size, and draws into a card.
+    #[test]
+    fn the_gl_wallpaper_copy_keeps_the_picture() {
+        use smithay::backend::renderer::element::solid::SolidColorRenderElement;
+        let Some(mut renderer) = headless_renderer() else {
+            eprintln!("no GPU render node; skipping the GL copy test");
+            return;
+        };
+        let red = SolidColorRenderElement::new(Id::new(), r(0, 0, 64, 32), CommitCounter::default(), [1.0, 0.0, 0.0, 1.0], Kind::Unspecified);
+        let blue = SolidColorRenderElement::new(Id::new(), r(0, 32, 64, 32), CommitCounter::default(), [0.0, 0.0, 1.0, 1.0], Kind::Unspecified);
+        let tex = render_snapshot(&mut renderer, &[red, blue], (64, 64), 1.0).expect("the copy renders");
+        assert_eq!(tex.size(), (64, 64).into(), "under the cap, full size");
+        let el = SnapshotElement { id: Id::new(), commit: CommitCounter::default(), geo: r(0, 0, 64, 64), tex };
+        let px = draw(&mut renderer, &[el]);
+        let top = px[4 * 64 + 32];
+        let bottom = px[60 * 64 + 32];
+        assert!(top[0] > 200 && top[2] < 50, "top stays red: {top:?}");
+        assert!(bottom[2] > 200 && bottom[0] < 50, "bottom stays blue: {bottom:?}");
+    }
+
+    #[test]
+    fn copies_are_capped_in_width() {
+        assert_eq!(snapshot_size((2560, 1440)).0, 800);
+        assert_eq!(snapshot_size((2560, 1440)).1, 450);
+        assert_eq!(snapshot_size((640, 480)), (640, 480, 1.0));
+        let (w, h, _) = snapshot_size((0, 0));
+        assert!(w >= 1 && h >= 1);
+    }
+
+    #[test]
+    fn workspace_overrides_from_config() {
+        let doc = serde_json::json!({ "wallpaper": { "workspaces": {
+            "1": { "default": "/a.png" },
+            "2": { "default": "/a.png" },
+            "x": { "default": "/b.png" },
+            "3": null
+        } } });
+        let w = parse_ws_wallpapers(&doc);
+        assert!(w.any());
+        assert_eq!(w.key(0), "", "no override");
+        assert_ne!(w.key(1), "");
+        assert_eq!(w.key(1), w.key(2), "the same override is the same picture");
+        assert_eq!(w.key(3), "", "null is no override");
+        assert!(!parse_ws_wallpapers(&serde_json::json!({})).any());
+        assert!(!parse_ws_wallpapers(&serde_json::json!({ "wallpaper": { "workspaces": [1, 2] } })).any());
     }
 
     #[test]

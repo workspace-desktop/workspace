@@ -17,9 +17,9 @@
 //!    app grid fades out, shrinks to half and moves up by half its height;
 //!  - the search field (type-to-search) in the picker; in the app grid the grid
 //!    client's own field sits in the same place;
-//!  - the Top/Overlay layers (bars, the app grid client) unscaled on top. The
-//!    app grid client fades in and slides up from the bottom of the screen with
-//!    the stage motion, drawn here so it never drifts from the cards.
+//!  - the Top/Overlay layers unscaled on top, the bars over the app grid client.
+//!    The app grid client fades in and slides up from the bottom of the screen
+//!    with the stage motion, drawn here so it never drifts from the cards.
 //!
 //! Every stage has a pose (where each card and thumbnail is, how far windows are
 //! spread, what fades in). What is on screen is a blend of the three poses with
@@ -32,11 +32,12 @@
 //!
 //! Clicking a spread window focuses it and leaves; a thumbnail or a neighbour
 //! switches workspaces; the backdrop, Esc or a Super tap leaves. In the app grid
-//! the grid client owns the pointer and asks [`TheCore::grid_workspace_at`]
-//! which card is under a click or a dropped app.
+//! the grid client owns the pointer below the bars; [`TheCore::grid_layout_info`]
+//! tells it where the row's cards are, so it knows what a click or a dropped app
+//! lands on.
 //!
 //! Driven via `org.theshell.Overview1` (Toggle / SetState / StateChanged /
-//! GridLayout / WorkspaceAt, see shell-bus-api.md) and a bare Super tap.
+//! GridLayout, see shell-bus-api.md) and a bare Super tap.
 
 use std::time::Duration;
 
@@ -279,6 +280,8 @@ render_elements! {
     Backdrop = crate::backdrop::BackdropElement,
     /// One band of a card's shadow.
     Shadow = crate::backdrop::ShadowElement,
+    /// A per-workspace wallpaper's copy in its card.
+    Snapshot = crate::backdrop::SnapshotElement,
 }
 
 /// Wraps a render element under a DIFFERENT stable [`Id`]. The whole point of the
@@ -482,8 +485,15 @@ impl ThumbIds {
     /// Retains the live ones; clearing everything once a cap is hit would re-id
     /// every thumb each frame, which is permanent full-strip damage.
     pub fn end_frame(&mut self) {
+        self.end_frame_keeping(false);
+    }
+
+    /// [`Self::end_frame`], but with `keep_thumbs` the thumbnail strip's ids
+    /// (keys below [`KEY_CARD`]) survive a pass that did not draw the strip, so
+    /// the strip coming back is not a full repaint of every thumbnail.
+    pub fn end_frame_keeping(&mut self, keep_thumbs: bool) {
         let used = &self.used;
-        self.ids.retain(|k, _| used.contains(k));
+        self.ids.retain(|k, _| used.contains(k) || (keep_thumbs && k.0 < KEY_CARD));
         self.used.clear();
     }
 
@@ -889,7 +899,7 @@ impl TheCore {
             }
         }
         let now = self.start_time.elapsed();
-        let time = ANIM.mul_f64(crate::scene::animation_scale());
+        let time = Duration::from_millis(self.stage_motion_ms().max(0) as u64);
         self.overview.anim.retarget(stage as usize, now, animate, time);
         // A state change from ANY source (bus, click, Esc) retires a half-done Super
         // tap: its release must not immediately re-toggle what just happened.
@@ -954,27 +964,29 @@ impl TheCore {
             ("bottom", chrome.bottom),
             ("width", geo.size.w),
             ("height", geo.size.h),
+            ("cards", if n == 0 { 0 } else { lay.cards.len() as i32 }),
+            ("animMs", self.stage_motion_ms()),
         ] {
             m.insert(k.to_string(), v);
+        }
+        if n > 0 {
+            for (i, c) in lay.cards.iter().enumerate() {
+                m.insert(format!("cardX{i}"), c.loc.x);
+                m.insert(format!("cardY{i}"), c.loc.y);
+                m.insert(format!("cardW{i}"), c.size.w);
+                m.insert(format!("cardH{i}"), c.size.h);
+            }
         }
         m
     }
 
-    /// `Overview1.WorkspaceAt`: the workspace under (`x`, `y`) in the app grid
-    /// client's surface coordinates (its screen's, since it covers the screen),
-    /// in the settled app grid row; -1 for none. Any `i32` is safe here.
-    pub fn grid_workspace_at(&self, x: i32, y: i32) -> i32 {
-        let Some(output) = self.grid_output() else {
-            return -1;
-        };
-        let Some(geo) = self.space.output_geometry(&output) else {
-            return -1;
-        };
-        let n = self.workspaces_for_output(&output);
-        match grid_card_at(geo.size, (x, y).into(), n, self.active_workspace, self.overview_chrome_for_grid()) {
-            Some(i) => i32::try_from(i).unwrap_or(-1),
-            None => -1,
+    /// How long a full stage change takes right now, in ms: 0 with reduced
+    /// animations.
+    pub fn stage_motion_ms(&self) -> i32 {
+        if self.reduced_animations {
+            return 0;
         }
+        i32::try_from(ANIM.mul_f64(crate::scene::animation_scale()).as_millis()).unwrap_or(i32::MAX)
     }
 
     /// The chrome the app grid row is laid out with: the cached one while the
@@ -1872,26 +1884,6 @@ pub fn hit(
     }
 }
 
-/// The workspace whose card in the SETTLED app grid row sits under `pos`, if
-/// any: where a click on the row switches to and where a dropped app launches.
-pub fn grid_card_at(
-    full: Size<i32, Logical>,
-    pos: Point<i32, Logical>,
-    workspaces: usize,
-    active: usize,
-    chrome: Chrome,
-) -> Option<usize> {
-    if workspaces == 0 || full.w <= 0 || full.h <= 0 {
-        return None;
-    }
-    let screen = Rectangle::<i32, Logical>::from_size(full);
-    if !screen.contains(pos) {
-        return None;
-    }
-    let lay = layout(full, chrome, workspaces, active, settled(APP_GRID));
-    lay.cards.iter().position(|r| r.contains(pos))
-}
-
 /// Inverse of the tile/thumbnail mapping: a screen point inside `dest` (a miniature
 /// of the `full` scene) back to SCENE coordinates; `None` outside `dest` or for
 /// degenerate rects. Pure — unit-tested against the forward layout().
@@ -2575,7 +2567,11 @@ pub fn overview_elements(
     //    the compositor's, only fades.
     {
         let map = layer_map_for_output(output);
-        for kind in [WlrLayer::Overlay, WlrLayer::Top] {
+        // Front to back: the Overlay layers, the Top layers (the bars), then the
+        // app grid client. The grid is an Overlay layer but goes under the bars,
+        // as it does for input (chrome_surface_under), so the bars stay usable in
+        // the app grid as in the window picker.
+        for (kind, grid_pass) in [(WlrLayer::Overlay, false), (WlrLayer::Top, false), (WlrLayer::Overlay, true)] {
             // The screenshot tool is never part of the picture it is taking. It maps as
             // an Overlay layer and its freeze is captured a few frames later, so now that
             // mapping no longer closes the overview (handlers::layer_mapped) it would
@@ -2583,13 +2579,14 @@ pub fn overview_elements(
             // The modal is drawn on top by the frame builder (`modal_elements`).
             for l in map.layers().rev().filter(|l| {
                 l.layer() == kind
+                    && (l.namespace() == GRID_NAMESPACE) == grid_pass
                     && !(for_capture && l.namespace() == "theshell-shot")
                     && !is_live_modal(state, l.wl_surface())
             }) {
                 let Some(g) = map.layer_geometry(l) else {
                     continue;
                 };
-                let is_grid = l.namespace() == GRID_NAMESPACE;
+                let is_grid = grid_pass;
                 if is_grid && lay.grid_alpha <= 0.002 {
                     // Fading out after a hide, or not in this stage at all.
                     continue;
@@ -3028,13 +3025,26 @@ pub fn overview_elements(
         }
 
         // The sharp wallpaper, scaled with the card. The current card uses the
-        // wallpaper's own element ids; every other card a re-identified copy.
-        let mut wp = Vec::new();
-        wallpaper_elements(renderer, output, 1.0, oscale, &mut wp);
-        if is_active {
-            wrap_into(wp, full, card, Some(card), oscale, &mut out);
+        // wallpaper's own element ids; every other card with the same picture a
+        // re-identified copy, and one with a picture of its own (a per-workspace
+        // wallpaper) the copy kept from when it was current.
+        let picture = if is_active {
+            crate::backdrop::CardPicture::Live
         } else {
-            wrap_into_reid(wp, full, card, Some(card), oscale, KEY_CARD | ws, &mut ids, &mut out);
+            crate::backdrop::card_picture(state, renderer, output, ws, card, oscale)
+        };
+        match picture {
+            crate::backdrop::CardPicture::Live => {
+                let mut wp = Vec::new();
+                wallpaper_elements(renderer, output, 1.0, oscale, &mut wp);
+                if is_active {
+                    wrap_into(wp, full, card, Some(card), oscale, &mut out);
+                } else {
+                    wrap_into_reid(wp, full, card, Some(card), oscale, KEY_CARD | ws, &mut ids, &mut out);
+                }
+            }
+            crate::backdrop::CardPicture::Copy(e) => out.push(OverviewElement::Snapshot(e)),
+            crate::backdrop::CardPicture::Unknown => {}
         }
 
         let fills = &mut state.overview.chrome.card_fills;
@@ -3048,7 +3058,8 @@ pub fn overview_elements(
             Kind::Unspecified,
         )));
     }
-    ids.end_frame();
+    // The strip's ids survive the passes that did not draw it (the app grid).
+    ids.end_frame_keeping(strip_alpha <= 0.01);
     state.overview.thumb_ids.insert(own_name.clone(), ids);
 
     // 4. The backdrop, bottom-most: the blurred wallpaper dimmed by theme, or the
@@ -3307,6 +3318,21 @@ mod tests {
 
     fn aspect(r: Rectangle<i32, Logical>) -> f32 {
         r.size.w as f32 / r.size.h as f32
+    }
+
+    /// A pass that hides the strip keeps the thumbnails' ids, so the strip coming
+    /// back is not a new element for every thumbnail; other copies still go.
+    #[test]
+    fn hidden_strip_keeps_its_ids() {
+        let mut ids = ThumbIds::default();
+        let win = Id::new();
+        let thumb = ids.id_for(1, &win);
+        let card = ids.id_for(KEY_CARD | 1, &win);
+        ids.end_frame();
+        // A pass without the strip and without the card.
+        ids.end_frame_keeping(true);
+        assert_eq!(ids.id_for(1, &win), thumb, "the thumb keeps its id");
+        assert_ne!(ids.id_for(KEY_CARD | 1, &win), card, "the card copy was pruned");
     }
 
     /// A screen that follows no workspaces gets no strip, and the card claims the
@@ -3658,26 +3684,6 @@ mod tests {
     fn other_screens_stay_in_the_picker() {
         assert_eq!(without_grid([0.2, 0.3, 0.5]), [0.2, 0.8, 0.0]);
         assert_eq!(without_grid(settled(HIDDEN)), settled(HIDDEN));
-    }
-
-    /// A click or a dropped app on the app grid row finds the card under it, and
-    /// nothing between cards, beside the row or off the screen.
-    #[test]
-    fn the_grid_row_hit_test_finds_the_card() {
-        let full = size(1920, 1080);
-        let chrome = Chrome { top: 32, ..Chrome::default() };
-        let lay = grid(full, chrome, 3, 1);
-        for (i, c) in lay.cards.iter().enumerate() {
-            let centre = Point::from((c.loc.x + c.size.w / 2, c.loc.y + c.size.h / 2));
-            assert_eq!(grid_card_at(full, centre, 3, 1, chrome), Some(i));
-        }
-        let between = Point::from((lay.cards[0].loc.x + lay.cards[0].size.w + 5, lay.cards[0].loc.y + 5));
-        assert_eq!(grid_card_at(full, between, 3, 1, chrome), None);
-        assert_eq!(grid_card_at(full, Point::from((5, 1000)), 3, 1, chrome), None);
-        assert_eq!(grid_card_at(full, Point::from((-5, lay.row.loc.y + 5)), 3, 1, chrome), None);
-        assert_eq!(grid_card_at(full, Point::from((i32::MAX, i32::MIN)), 3, 1, chrome), None);
-        assert_eq!(grid_card_at(full, Point::from((960, 300)), 0, 0, chrome), None, "no strip, no row");
-        assert_eq!(grid_card_at(size(0, 0), Point::from((0, 0)), 3, 1, chrome), None);
     }
 
     /// Corner radius: GNOME's 30 px scaled with the card, at least 8 px, none on the desktop.

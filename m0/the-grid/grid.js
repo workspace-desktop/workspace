@@ -8,8 +8,8 @@
 //     field (the live workspaces, shrunk, GNOME's app grid): drag an app onto a
 //     workspace to launch it THERE (the drop activates that workspace first, so the
 //     new window maps onto it, GNOME's drag-to-workspace), or click one to switch to
-//     it and leave. The Core answers which workspace is under the pointer
-//     (Overview1.WorkspaceAt) and where the band is (Overview1.GridLayout);
+//     it and leave. Overview1.GridLayout says where the band and each workspace
+//     card are;
 //   - a PAGINATED grid of every app the shell knows (native / Flatpak / Snap via
 //     .desktop, AppImages from ~/Applications — the launcher's shared discovery),
 //     sortable A→Z / newest / oldest / CUSTOM. Custom mode is drag-to-arrange:
@@ -101,6 +101,7 @@ const WorkspacesProxy = Gio.DBusProxy.makeProxyWrapper(`
   <method name="Activate"><arg type="u" direction="in"/></method>
   <property name="ActiveWorkspace" type="u" access="read"/>
   <signal name="ActiveChanged"><arg type="u"/></signal>
+  <signal name="WorkspacesChanged"><arg type="u"/></signal>
 </interface></node>`);
 const OverviewProxy = Gio.DBusProxy.makeProxyWrapper(`
 <node><interface name="org.theshell.Overview1">
@@ -116,11 +117,19 @@ const FOLDER_MINI = Math.round(ICON * 0.41); // 2x2 folder preview icons, in pro
 
 // ---- Layout from the Core ------------------------------------------------------------
 //
-// Overview1.GridLayout says where the search field, the workspace row and the icons
-// go on our screen, so they line up with what the Core draws. Fetched on every open;
-// until the first answer (or with an older Core) these defaults stand in.
-let grid = { searchY: 56, searchH: 36, searchW: 360, rowY: 110, rowH: 160, bodyY: 300, left: 0, right: 0, bottom: 0 };
+// Overview1.GridLayout says where the search field, the workspace row, each workspace
+// card in it and the icons go on our screen, so they line up with what the Core
+// draws, and how long a stage change takes. Fetched on every open and when the
+// workspaces change; until the first answer (or with an older Core) these defaults
+// stand in, with no cards known.
+const SCALARS = ['searchY', 'searchH', 'searchW', 'rowY', 'rowH', 'bodyY', 'left', 'right', 'bottom', 'animMs'];
+let grid = {
+    searchY: 56, searchH: 36, searchW: 360, rowY: 110, rowH: 160, bodyY: 300,
+    left: 0, right: 0, bottom: 0, animMs: 250, cards: null,
+};
 let applyLayout = () => {}; // set once the widgets exist
+
+const okInt = (v) => Number.isInteger(v) && v >= 0 && v < 100000;
 
 function fetchLayout() {
     Gio.DBus.session.call(
@@ -137,8 +146,19 @@ function fetchLayout() {
             try {
                 const [m] = conn.call_finish(res).deepUnpack();
                 const next = { ...grid };
-                for (const k of Object.keys(grid)) {
-                    if (Number.isInteger(m[k]) && m[k] >= 0 && m[k] < 100000) next[k] = m[k];
+                for (const k of SCALARS) {
+                    if (okInt(m[k])) next[k] = m[k];
+                }
+                // The row's cards. An answer without them (an older Core) keeps
+                // `null`: drops then launch as they would anywhere else.
+                if (okInt(m.cards) && m.cards <= 64) {
+                    const cards = [];
+                    for (let i = 0; i < m.cards; i++) {
+                        const c = { x: m[`cardX${i}`], y: m[`cardY${i}`], w: m[`cardW${i}`], h: m[`cardH${i}`] };
+                        if (![c.x, c.y, c.w, c.h].every(Number.isInteger)) break;
+                        cards.push(c);
+                    }
+                    next.cards = cards;
                 }
                 grid = next;
                 applyLayout();
@@ -149,28 +169,11 @@ function fetchLayout() {
     );
 }
 
-// The workspace whose card in the Core's row is under (x, y) in our window, or -1.
-function workspaceAt(x, y, done) {
-    Gio.DBus.session.call(
-        'org.theshell.Core',
-        '/org/theshell/Overview',
-        'org.theshell.Overview1',
-        'WorkspaceAt',
-        new GLib.Variant('(ii)', [Math.round(x), Math.round(y)]),
-        new GLib.VariantType('(i)'),
-        Gio.DBusCallFlags.NONE,
-        2000,
-        null,
-        (conn, res) => {
-            let ws = -1;
-            try {
-                [ws] = conn.call_finish(res).deepUnpack();
-            } catch (e) {
-                ws = -1;
-            }
-            done(ws);
-        }
-    );
+// The workspace whose card in the Core's row is under (x, y) in our window: its
+// index, -1 for none, or null while the Core has not said where the cards are.
+function cardAt(x, y) {
+    if (!grid.cards) return null;
+    return grid.cards.findIndex((c) => x >= c.x && x < c.x + c.w && y >= c.y && y < c.y + c.h);
 }
 
 const app = new Gtk.Application({ application_id: 'org.theshell.Grid' });
@@ -200,10 +203,10 @@ function refreshApps() {
     appsFresh = GLib.get_monotonic_time();
 }
 
-// After a hide the window stays mapped while the Core fades it out (the stage
-// motion is 250 ms; this leaves room for THESHELL_ANIMATION_SCALE up to 2 and a
-// late frame). A show in the meantime cancels the unmap.
-const UNMAP_DELAY_MS = 600;
+// After a hide the window stays mapped while the Core fades it out: the stage
+// motion's length (GridLayout's animMs, which follows THESHELL_ANIMATION_SCALE)
+// plus room for a late frame. A show in the meantime cancels the unmap.
+const UNMAP_SLACK_MS = 350;
 let unmapTimer = 0;
 function cancelUnmap() {
     if (unmapTimer) {
@@ -259,7 +262,7 @@ function hide(echo = true) {
     visible = false;
     // The Core fades us out; unmap once that is over, unless a show() came first.
     cancelUnmap();
-    unmapTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, UNMAP_DELAY_MS, () => {
+    unmapTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, grid.animMs + UNMAP_SLACK_MS, () => {
         unmapTimer = 0;
         if (!visible) win.set_visible(false);
         return GLib.SOURCE_REMOVE;
@@ -351,8 +354,14 @@ app.connect('activate', () => {
     ws = WorkspacesProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Workspaces');
     overview = OverviewProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Overview');
     activeWs = ws.ActiveWorkspace ?? 0;
+    // The cards are drawn smaller for the workspaces that are not current, and
+    // the row changes with the count: ask for the layout again.
     ws.connectSignal('ActiveChanged', (_p, _s, [id]) => {
         activeWs = id;
+        if (visible) fetchLayout();
+    });
+    ws.connectSignal('WorkspacesChanged', () => {
+        if (visible) fetchLayout();
     });
     // Double-Super (TTY sessions) / other clients drive the stage remotely: FOLLOW
     // every transition without echoing it back (the stage is already where it
@@ -425,8 +434,8 @@ app.connect('activate', () => {
     }
     win.add_css_class('theshell-grid-window');
 
-    // The grid surface fills the whole output (exclusive_zone -1); bars draw over
-    // it. Everything is placed from Overview1.GridLayout (applyLayout below) so the
+    // The grid surface fills the whole output (exclusive_zone -1); the Core draws
+    // the bars over it and gives them their clicks. Everything is placed from Overview1.GridLayout (applyLayout below) so the
     // search field sits where the window picker draws its own and the band over
     // the Core's workspace row lines up with the row.
     const root = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 0 });
@@ -467,32 +476,33 @@ app.connect('activate', () => {
     const rowClick = new Gtk.GestureClick();
     rowClick.connect('released', (_g, nPress, x, y) => {
         if (nPress !== 1 || !visible) return;
-        const [wx, wy] = toWindow(x, y);
-        workspaceAt(wx, wy, (i) => {
-            if (!visible) return;
-            if (i >= 0 && i !== activeWs) ws.ActivateRemote(i, () => {});
-            else hide();
-        });
+        const i = cardAt(...toWindow(x, y));
+        if (i !== null && i >= 0 && i !== activeWs) ws.ActivateRemote(i, () => {});
+        else hide();
     });
     rowZone.add_controller(rowClick);
+    // Only a card takes a drop: the pointer shows no drop over the gaps, and a
+    // drop there is refused. Without the cards' places (an older Core) the row
+    // takes the drop and launches the app where it would launch anyway.
     const rowDrop = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE);
+    rowDrop.connect('motion', (_t, x, y) => (cardAt(...toWindow(x, y)) === -1 ? 0 : Gdk.DragAction.MOVE));
     rowDrop.connect('drop', (_t, value, x, y) => {
         const a = byId.get(`${value}`);
         if (!a || !visible) return false; // folders don't launch onto workspaces
-        const [wx, wy] = toWindow(x, y);
-        workspaceAt(wx, wy, (i) => {
-            if (i < 0 || !visible) return; // dropped between the workspaces
-            // GNOME semantics: switch there, then launch: the window maps on the
-            // (now active) target workspace, and the user follows their app.
-            ws.ActivateRemote(i, () => {
-                try {
-                    a.launch();
-                } catch (e) {
-                    logError(e, `the-grid: failed to launch ${a.name} on ws ${i}`);
-                }
-            });
-            hide();
-        });
+        const i = cardAt(...toWindow(x, y));
+        if (i === -1) return false;
+        const launch = () => {
+            try {
+                a.launch();
+            } catch (e) {
+                logError(e, `the-grid: failed to launch ${a.name}`);
+            }
+        };
+        // GNOME semantics: switch there, then launch: the window maps on the
+        // (now active) target workspace, and the user follows their app.
+        if (i === null) launch();
+        else ws.ActivateRemote(i, launch);
+        hide();
         return true;
     });
     rowZone.add_controller(rowDrop);

@@ -1017,9 +1017,6 @@ impl TheCore {
                             // Bounded(1) with the caller parked on recv(): cannot block.
                             let _ = reply.send_blocking(data.state.grid_layout_info());
                         }
-                        DbusCmd::WorkspaceAt { x, y, reply } => {
-                            let _ = reply.send_blocking(data.state.grid_workspace_at(x, y));
-                        }
                         DbusCmd::ThemeDetected(dark) => {
                             data.state.overview.dark = dark;
                             if data.state.overview_render_active() {
@@ -1458,11 +1455,13 @@ impl TheCore {
         // The app grid client stays mapped for its fade-out after a hide; until the
         // overview heads for the app grid again it is a picture, not a target, so a
         // click meant for the desktop is not swallowed by it.
+        // In the app grid the grid client sits under the bars (Top), like the
+        // overview draws it, so the bars keep their clicks.
         let skip_grid = !self.overview.app_grid;
         let local = pos - output_geo.loc.to_f64();
-        let under = |kind: WlrLayer| {
+        let under = |kind: WlrLayer, grid: bool| {
             layers.layers_on(kind).rev().find(|l| {
-                if skip_grid && l.namespace() == crate::overview::GRID_NAMESPACE {
+                if (l.namespace() == crate::overview::GRID_NAMESPACE) != grid {
                     return false;
                 }
                 let Some(geo) = layers.layer_geometry(l) else { return false };
@@ -1471,8 +1470,9 @@ impl TheCore {
                 bbox.to_f64().contains(local)
             })
         };
-        under(WlrLayer::Overlay)
-            .or_else(|| under(WlrLayer::Top))
+        under(WlrLayer::Overlay, false)
+            .or_else(|| under(WlrLayer::Top, false))
+            .or_else(|| if skip_grid { None } else { under(WlrLayer::Overlay, true) })
             .and_then(&layer_surface_under)
     }
 
