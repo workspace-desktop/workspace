@@ -218,6 +218,10 @@ pub struct SurfaceData {
     /// Consecutive watchdog recoveries with no real flip event in between. At
     /// [`VBLANKLESS_AFTER`] the surface flips to vblank-less pacing.
     pub watchdog_streak: u32,
+    /// How many of the flips in the current watchdog streak carried blur work.
+    /// A real GPU whose flips stop arriving while it draws blur is overloaded:
+    /// see `crate::blur::lost_flips_mean_slow_blur`.
+    pub blur_lost_flips: u32,
     /// Consecutive REAL vblank events while in vblank-less mode — the exit
     /// threshold mirrors the entry one, so intermittent event delivery can't
     /// flap the surface between pacing modes every frame.
@@ -1422,6 +1426,7 @@ fn create_connector_surface(
             frame_gen: 0,
             watchdog: None,
             watchdog_streak: 0,
+            blur_lost_flips: 0,
             vblank_streak: 0,
             vblankless: false,
             synthetic_flips: 0,
@@ -2093,6 +2098,8 @@ fn paint_surface(
                 // A blur frame whose flip the watchdog gives up on still counts
                 // for the blur's frame-time guard, with the time so far.
                 let mut blur_sample: Option<(String, Duration, crate::blur::Work)> = None;
+                let virtual_gpu = data.state.virtual_gpu;
+                let mut blur_overloaded: Option<String> = None;
                 let force = {
                     let Some(udev) = data.state.udev.as_mut() else {
                         return smithay::reexports::calloop::timer::TimeoutAction::Drop;
@@ -2138,8 +2145,17 @@ fn paint_surface(
                             surface.vblank_streak = 0; // the real event didn't come
                         } else {
                             surface.watchdog_streak += 1;
+                            if surface.blur_flip.is_some() {
+                                surface.blur_lost_flips += 1;
+                            }
                             if surface.watchdog_streak >= VBLANKLESS_AFTER {
                                 surface.vblankless = true;
+                                // Self-paced frames time only the CPU from here
+                                // on; flips lost while drawing blur on a real GPU
+                                // are the last sign of an overloaded one.
+                                if crate::blur::lost_flips_mean_slow_blur(surface.blur_lost_flips, VBLANKLESS_AFTER, virtual_gpu) {
+                                    blur_overloaded = Some(surface.output.name());
+                                }
                                 tracing::info!(
                                     ?node, ?crtc,
                                     "udev: flip events never arrive (VM?) — switching to vblank-less pacing (~60 fps timer)"
@@ -2169,6 +2185,9 @@ fn paint_surface(
                 };
                 if let Some((name, cost, work)) = blur_sample {
                     data.state.blur.note_frame(&name, cost, Some(work));
+                }
+                if let Some(name) = blur_overloaded {
+                    data.state.blur.flips_lost(&name);
                 }
                 if force {
                     crate::udev::render(&mut data.state);
@@ -2272,6 +2291,7 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
                 .map(|(cost, work)| (surface.output.name(), cost, work));
         }
         surface.watchdog_streak = 0;
+        surface.blur_lost_flips = 0;
         // Leaving vblank-less pacing mirrors the ENTRY threshold: several
         // consecutive real events, not one — intermittent delivery must not
         // flap the surface between pacing modes every frame.

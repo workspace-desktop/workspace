@@ -458,6 +458,11 @@ impl Guard {
         Some(self.step_down())
     }
 
+    /// Step down now, whatever the window holds. `None` when blur is off already.
+    pub fn force_step(&mut self) -> Option<GuardLevel> {
+        (self.level != GuardLevel::Off).then(|| self.step_down())
+    }
+
     /// One level down, with a fresh window.
     fn step_down(&mut self) -> GuardLevel {
         self.level = match self.level {
@@ -1277,6 +1282,14 @@ impl BlurState {
         }
     }
 
+    /// `output`'s flips stopped arriving while it drew blur (see
+    /// [`lost_flips_mean_slow_blur`]): step the guard down.
+    pub fn flips_lost(&mut self, output: &str) {
+        if let Some(level) = self.guard.force_step() {
+            tracing::warn!(output, ?level, "blur: flips stopped arriving while drawing blur; turning blur down");
+        }
+    }
+
     /// The next moment a held texture expires: a scene copy [`SCENE_FREE`]
     /// after its last redraw, a screen's textures [`IDLE_FREE`] after it last
     /// showed a blurred surface.
@@ -1442,6 +1455,16 @@ pub fn flip_cost(latency: Duration, composed: Duration, refresh_mhz: i32) -> Dur
 pub fn flip_sample(flip: Option<(Instant, Duration, Work)>, now: Instant, refresh_mhz: i32) -> Option<(Duration, Work)> {
     let (started, composed, work) = flip?;
     Some((flip_cost(now.saturating_duration_since(started), composed, refresh_mhz), work))
+}
+
+/// Whether a screen that just went to self-paced frames (its flip events stopped
+/// arriving) did so because of blur: on a real GPU, every one of the `streak`
+/// lost flips carried blur work. After that the DRM backend can only time the
+/// CPU side of a frame, so this is the guard's last chance to see a GPU that
+/// blur overloads. A virtual GPU loses its flip events by design and says
+/// nothing about blur.
+pub fn lost_flips_mean_slow_blur(blur_lost: u32, streak: u32, virtual_gpu: bool) -> bool {
+    !virtual_gpu && streak > 0 && blur_lost >= streak
 }
 
 /// The most one flip's latency counts for.
@@ -2427,6 +2450,22 @@ mod tests {
     fn a_second_blur_belongs_to_its_screen() {
         assert_eq!(screen_of("DP-1"), "DP-1");
         assert_eq!(screen_of(&format!("DP-1{BACK_GROUP}")), "DP-1");
+    }
+
+    #[test]
+    fn lost_flips_while_blurring_step_the_guard_down() {
+        // Three lost flips, all with blur, on a real GPU: overloaded.
+        assert!(lost_flips_mean_slow_blur(3, 3, false));
+        // One of them without blur: something else lost them.
+        assert!(!lost_flips_mean_slow_blur(2, 3, false));
+        // A virtual GPU never delivers flip events, blur or not.
+        assert!(!lost_flips_mean_slow_blur(3, 3, true));
+        let mut st = BlurState::default();
+        st.flips_lost("DP-1");
+        assert_eq!(st.guard.level(), GuardLevel::Reduced);
+        st.flips_lost("DP-1");
+        assert_eq!(st.guard.level(), GuardLevel::Off);
+        assert_eq!(st.guard.force_step(), None, "nothing below off");
     }
 
     #[test]
