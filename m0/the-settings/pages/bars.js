@@ -5,11 +5,13 @@
 
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
+import GLib from 'gi://GLib';
 
 import {
     page, group, row, switchRow, comboRow, spinRow, dim,
-    readConfig, writeConfigPatch, addRow,
+    readConfig, writeConfigPatch, mutateConfig, addRow, debounce, shellConfig, snapToStep,
 } from '../lib/widgets.js';
+import { MAX_TRANSPARENCY, barTranslucency, mergeBarTranslucency, shellTranslucency } from '../../the-theme/translucency.js';
 
 // The `output` values a bar can take, with labels: 'primary', 'all', then every
 // connector Gdk knows, plus `current` if it names a port that is not plugged in.
@@ -41,6 +43,57 @@ const MODES = ['bar', 'dock', 'floating', 'free'];
 const MODE_LABELS = ['Bar (full edge)', 'Dock (content-sized)', 'Floating bar', 'Free (place anywhere)'];
 const REVEALS = ['always', 'autohide', 'dodge', 'overview'];
 const REVEAL_LABELS = ['Always visible', 'Autohide (planned)', 'Dodge windows (planned)', 'Only in overview'];
+const BLURS = [null, true, false];
+const BLUR_LABELS = ['Use global', 'On', 'Off'];
+// The radius a bar gets from its mode when it sets none (the-bar/config.js MODES).
+const modeRadius = (bar) => (bar.mode === 'dock' || bar.mode === 'floating' ? 12 : 0);
+
+/**
+ * The "Transparency" row: Use global, or Custom with a 0..80% slider. The
+ * slider writes through a debounce, handed to `track` so the page can flush
+ * it before a rebuild; picking Use global writes at once. Custom starts from
+ * the bar's own value, or from the global value as it is at that moment.
+ */
+function transparencyRow(bar, globalValue, write, track) {
+    const STEP = 5;
+    const own = barTranslucency(bar).transparency;
+    const dd = Gtk.DropDown.new_from_strings(['Use global', 'Custom']);
+    dd.set_selected(own === null ? 0 : 1);
+    const scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, Math.round(MAX_TRANSPARENCY * 100), STEP);
+    scale.set_size_request(140, -1);
+    scale.set_draw_value(true);
+    scale.set_value_pos(Gtk.PositionType.LEFT);
+    scale.set_format_value_func((_s, v) => `${Math.round(v)}%`);
+    scale.set_value(Math.round((own ?? globalValue()) * 100));
+    scale.set_sensitive(own !== null);
+    const slide = track(debounce((v) => write({ transparency: v })));
+    let quiet = true; // no writes while the row sets its own values
+    dd.connect('notify::selected', () => {
+        if (quiet) return;
+        const custom = dd.get_selected() === 1;
+        slide.flush();
+        if (custom) {
+            quiet = true;
+            scale.set_value(Math.round(globalValue() * 100));
+            quiet = false;
+        }
+        scale.set_sensitive(custom);
+        write({ transparency: custom ? Math.round(scale.get_value()) / 100 : null });
+    });
+    scale.connect('value-changed', () => {
+        if (quiet || dd.get_selected() !== 1) return;
+        const v = scale.get_value();
+        const snapped = snapToStep(v, 0, STEP);
+        // Setting the snapped value emits value-changed again, which writes it.
+        if (Math.abs(snapped - v) > 1e-9) scale.set_value(snapped);
+        else slide.call(Math.round(v) / 100);
+    });
+    quiet = false;
+    const box = new Gtk.Box({ spacing: 8 });
+    box.append(scale);
+    box.append(dd);
+    return row('Transparency', 'How much shows through this bar', box);
+}
 
 // The entry "Add Bar" appends. autoMount:false makes it an opt-in bar, as every
 // preset's bars are. Without it the new bar mounted every installed extension, so
@@ -65,23 +118,63 @@ function build(ctx) {
         return Array.isArray(c.bars) ? c.bars : [];
     };
 
-    // Patch ONE bar by index, preserving every unknown field on it and every
-    // sibling bar untouched.
-    const patchBar = (idx, patch) => {
-        const all = bars();
-        if (!all || !all[idx]) {
-            ctx.oops('config.json is missing or corrupt. Fix it first; nothing was overwritten.');
-            return false;
-        }
-        const next = all.map((b, i) => (i === idx ? { ...b, ...patch } : b));
-        if (!writeConfigPatch({ bars: next })) {
-            ctx.oops('Saving failed. Either the file changed under you (reopen this page and retry) or the write itself failed; check permissions and disk space.');
-            return false;
-        }
-        return true;
+    // Patch ONE bar by id, preserving every unknown field on it and every
+    // sibling bar untouched. The read happens inside the write's race guard,
+    // and the bar is looked up by id at write time, so a debounced write that
+    // fires after a bar was removed or reordered still lands on its own bar.
+    // `patch` is an object to merge or a function from the old entry to the new one.
+    const patchBar = (id, patch) => {
+        let missing = false;
+        const ok = mutateConfig((cfg) => {
+            const all = Array.isArray(cfg.bars) ? cfg.bars : null;
+            const idx = all && typeof id === 'string'
+                ? all.findIndex((b) => b && typeof b === 'object' && b.id === id) : -1;
+            if (idx < 0) {
+                missing = true;
+                return false;
+            }
+            const cur = all[idx];
+            all[idx] = typeof patch === 'function' ? patch(cur) : { ...cur, ...patch };
+            return true;
+        });
+        if (ok) return true;
+        ctx.oops(missing
+            ? 'This bar changed or is gone in config.json. Reopen this page and retry; nothing was overwritten.'
+            : 'Saving failed. Either the file changed under you (reopen this page and retry) or the write itself failed; check permissions and disk space.');
+        return false;
     };
 
+    // Debounced slider writes of the rows on screen. Flushed before every
+    // rebuild and on window close, so a pending value is never dropped.
+    const pending = new Set();
+    const track = (d) => {
+        pending.add(d);
+        return d;
+    };
+    const flushPending = () => {
+        for (const d of pending) d.flush();
+        pending.clear();
+    };
+    ctx.onTeardown(flushPending);
+    // Rebuilt after an edit that changes what other rows show (a new mode
+    // changes the default corner radius), deferred so the control that
+    // fired is not torn down inside its own signal.
+    let rebuildQueued = 0;
+    const rebuildSoon = () => {
+        if (rebuildQueued) return;
+        rebuildQueued = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            rebuildQueued = 0;
+            rebuild();
+            return GLib.SOURCE_REMOVE;
+        });
+    };
+    ctx.onTeardown(() => {
+        if (rebuildQueued) GLib.source_remove(rebuildQueued);
+        rebuildQueued = 0;
+    });
+
     const rebuild = () => {
+        flushPending();
         let child = listBox.get_first_child();
         while (child) {
             const next = child.get_next_sibling();
@@ -94,24 +187,34 @@ function build(ctx) {
             return;
         }
         if (!all.length) listBox.append(dim('No bars configured.'));
+        const globalTransparency = () => shellTranslucency(shellConfig()).transparency;
         all.forEach((bar, idx) => {
+            if (!bar || typeof bar !== 'object') return;
+            const id = bar.id;
             const title = bar.name || bar.id || `bar ${idx + 1}`;
             const itemCount = Array.isArray(bar.items) ? bar.items.filter((i) => i.enabled !== false).length : 0;
             const g = group(title, [
                 switchRow('Enabled', null, bar.enabled !== false, (on) => {
-                    patchBar(idx, { enabled: on });
+                    patchBar(id, { enabled: on });
                 }),
                 comboRow('Edge', 'Which screen edge the bar lives on', EDGES.map((e) => e[0].toUpperCase() + e.slice(1)),
                     Math.max(0, EDGES.indexOf(bar.edge || 'top')),
-                    (i) => patchBar(idx, { edge: EDGES[i] })),
+                    (i) => patchBar(id, { edge: EDGES[i] })),
                 comboRow('Mode', 'Preset: how it sizes and reserves space', MODE_LABELS,
                     Math.max(0, MODES.indexOf(bar.mode || 'bar')),
-                    (i) => patchBar(idx, { mode: MODES[i] })),
+                    (i) => { if (patchBar(id, { mode: MODES[i] })) rebuildSoon(); }),
                 spinRow('Thickness', 'Pixels across the bar (0 = automatic)', bar.size ?? 32,
-                    (v) => patchBar(idx, { size: v }), { min: 0, max: 256, step: 2 }),
+                    (v) => patchBar(id, { size: v }), { min: 0, max: 256, step: 2 }),
+                spinRow('Rounded corners', 'Corner radius in pixels; 0 keeps the corners square',
+                    Number.isFinite(bar.radius) ? Math.max(0, Math.min(64, Math.round(bar.radius))) : modeRadius(bar),
+                    (v) => patchBar(id, { radius: v }), { min: 0, max: 64, step: 1 }),
+                transparencyRow(bar, globalTransparency, (p) => patchBar(id, (cur) => mergeBarTranslucency(cur, p)), track),
+                comboRow('Blur', 'Blur what is behind this bar', BLUR_LABELS,
+                    Math.max(0, BLURS.indexOf(barTranslucency(bar).blur)),
+                    (i) => patchBar(id, (cur) => mergeBarTranslucency(cur, { blur: BLURS[i] }))),
                 comboRow('Visibility', 'When the bar shows', REVEAL_LABELS,
                     Math.max(0, REVEALS.indexOf(bar.reveal || 'always')),
-                    (i) => patchBar(idx, { reveal: REVEALS[i] })),
+                    (i) => patchBar(id, { reveal: REVEALS[i] })),
                 (() => {
                     // Which screen: the main screen, every screen, or a specific port.
                     // A port the bar names that is not plugged in right now is still
@@ -120,7 +223,7 @@ function build(ctx) {
                     return comboRow('Screen', 'The main screen follows the primary; every screen gets its own copy',
                         screens.map((c) => c.label),
                         Math.max(0, screens.findIndex((c) => c.value === (bar.output || 'primary'))),
-                        (i) => patchBar(idx, { output: screens[i].value }));
+                        (i) => patchBar(id, { output: screens[i].value }));
                 })(),
                 row('Widgets', `${itemCount} placed. Right-click the bar itself to arrange them`, (() => {
                     const l = new Gtk.Label({ label: '' });
@@ -144,9 +247,18 @@ function build(ctx) {
                 dialog.choose(ctx.getWindow(), null, (d, res) => {
                     try {
                         if (d.choose_finish(res) !== 1) return;
-                        const all2 = bars();
-                        if (!all2) return;
-                        if (writeConfigPatch({ bars: all2.filter((_, i) => i !== idx) })) rebuild();
+                        flushPending();
+                        // By id inside the race guard, like every other bar write.
+                        const removed = mutateConfig((cfg) => {
+                            const all2 = Array.isArray(cfg.bars) ? cfg.bars : null;
+                            const at = all2 && typeof id === 'string'
+                                ? all2.findIndex((b) => b && typeof b === 'object' && b.id === id) : -1;
+                            if (at < 0) return false;
+                            all2.splice(at, 1);
+                            return true;
+                        });
+                        if (removed) rebuild();
+                        else ctx.oops('Removing failed. The bar may already be gone, or the file changed under you; reopen this page and retry.');
                     } catch (e) { /* dismissed */ }
                 });
             });
@@ -155,6 +267,14 @@ function build(ctx) {
         });
     };
     rebuild();
+    // The page stays alive in the settings stack: show the config as it is
+    // now each time it comes back (the global transparency set on
+    // Appearance, a bar edited in its right-click editor).
+    let mappedOnce = false;
+    widget.connect('map', () => {
+        if (mappedOnce) rebuild();
+        mappedOnce = true;
+    });
 
     const add = new Gtk.Button({ label: 'Add Bar' });
     add.add_css_class('suggested-action');
@@ -179,12 +299,15 @@ export default {
     title: 'Bars & Docks',
     icon: 'view-grid-symbolic',
     group: 'Display & Shell',
-    keywords: ['bar', 'panel', 'dock', 'taskbar', 'tray', 'widgets', 'edge'],
+    keywords: ['bar', 'panel', 'dock', 'taskbar', 'tray', 'widgets', 'edge', 'transparency', 'blur', 'radius'],
     sections: [
         { title: "Bar edge", keywords: ["top", "bottom", "position"] },
         { title: "Bar mode", keywords: ["dock", "floating", "panel"] },
         { title: "Bar thickness", keywords: ["size", "height"] },
         { title: "Bar visibility", keywords: ["autohide", "reveal", "overview"] },
+        { title: "Bar transparency", keywords: ["transparent", "translucent", "opacity", "glass"] },
+        { title: "Bar blur", keywords: ["blur", "frosted", "glass"] },
+        { title: "Bar corners", keywords: ["radius", "rounded", "round"] },
         { title: "Add a bar", keywords: ["new panel", "new dock"] },
         { title: "Remove a bar", keywords: ["delete panel"] },
     ],

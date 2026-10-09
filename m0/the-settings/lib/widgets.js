@@ -7,6 +7,9 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
+import { mergeShell } from '../../the-theme/translucency.js';
+export { watchBlurActive } from '../../the-theme/theme.js';
+
 export const readFile = (path) => {
     try {
         const [ok, bytes] = GLib.file_get_contents(path);
@@ -253,13 +256,30 @@ export function comboRow(title, subtitle, options, selectedIdx, onPick) {
     return r;
 }
 
-export function sliderRow(title, subtitle, value, onChange, { min = 0, max = 100, step = 5 } = {}) {
+// The nearest multiple of `step` above `min`. A click on a GtkScale trough
+// lands wherever the pointer is, step or not.
+export const snapToStep = (v, min, step) => min + Math.round((v - min) / step) * step;
+
+// `snap` moves every value to the nearest step before onChange sees it.
+export function sliderRow(title, subtitle, value, onChange, { min = 0, max = 100, step = 5, snap = false } = {}) {
     const scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, min, max, step);
     scale.set_value(value);
     scale.set_size_request(200, -1);
     scale.set_draw_value(false);
     let ready = false;
-    scale.connect('value-changed', () => { if (ready) onChange(scale.get_value(), scale); });
+    scale.connect('value-changed', () => {
+        if (!ready) return;
+        const v = scale.get_value();
+        if (snap) {
+            const s = snapToStep(v, min, step);
+            // Setting the snapped value emits value-changed again, which reports it.
+            if (Math.abs(s - v) > 1e-9) {
+                scale.set_value(s);
+                return;
+            }
+        }
+        onChange(v, scale);
+    });
     ready = true;
     const r = row(title, subtitle, scale);
     r._scale = scale;
@@ -450,6 +470,58 @@ export function mutateConfig(mutate, { replaceWith = null } = {}) {
 export function writeConfigPatch(patch) {
     return mutateConfig((existing) => {
         Object.assign(existing, patch);
+    });
+}
+
+// A slider fires value-changed for every step of a drag. Writing config.json
+// on each one makes every shell process reload dozens of times a second, so
+// slider rows hand their value to this and it calls `fn` once the value has
+// rested for `ms`. flush() runs a pending call at once (window close).
+export function debounce(fn, ms = 250) {
+    let timer = 0;
+    let pending = null;
+    let has = false;
+    const run = () => {
+        if (!has) return;
+        has = false;
+        const v = pending;
+        pending = null;
+        fn(v);
+    };
+    return {
+        call(v) {
+            pending = v;
+            has = true;
+            if (timer) GLib.source_remove(timer);
+            timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+                timer = 0;
+                run();
+                return GLib.SOURCE_REMOVE;
+            });
+        },
+        flush() {
+            if (timer) GLib.source_remove(timer);
+            timer = 0;
+            run();
+        },
+    };
+}
+
+// --- shell settings (config.json `shell`) -----------------------------------------------
+
+// The `shell` object as it stands on disk ({} when absent or corrupt).
+export function shellConfig() {
+    const c = readConfig();
+    const s = c !== 'corrupt' ? c.shell : null;
+    return s && typeof s === 'object' && !Array.isArray(s) ? s : {};
+}
+
+// Merge keys into `shell` inside the race guard. `shell` also holds the accent
+// and other pages' keys, so a write must never replace the whole object from
+// an earlier read.
+export function patchShell(patch) {
+    return mutateConfig((cfg) => {
+        cfg.shell = mergeShell(cfg.shell, patch);
     });
 }
 

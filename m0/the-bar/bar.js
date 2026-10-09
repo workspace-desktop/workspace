@@ -18,11 +18,14 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
-import { installUserTheme } from '../the-theme/theme.js';
+import { installUserTheme, translucencyState } from '../the-theme/theme.js';
+import { barAlpha, barAlphaClass, barHasOverride } from '../the-theme/translucency.js';
 import { instanceKey, orphanedScreens, resolveHomes } from './homes.js';
 import { closeNotification, sendNotification } from './notify.js';
 
 let _themeMonitor = null; // keeps the theme file watch alive
+// Called when Core1.BlurActive flips or `shell` changes; set once the bars exist.
+let _onTranslucency = null;
 import LayerShell from 'gi://Gtk4LayerShell';
 import system from 'system';
 
@@ -146,6 +149,7 @@ app.connect('activate', () => {
     function syncBars() {
         const config = loadConfig(SELF_DIR);
         applyAccent(config);
+        _shellCfg = config.shell ?? null;
         const want = config.bars.filter((b) => b.enabled);
         log(`the-bar: config has ${config.bars.length} bar(s), ${want.length} enabled`);
 
@@ -393,6 +397,42 @@ function applyBarRadius(widget, radius) {
     widget.add_css_class(`bar-radius-${r}`);
 }
 
+// Per-bar translucency (`bars[].transparency`, `bars[].blur`). A bar with an
+// override wears `.bar-alpha-<percent>`: one provider carries a rule per
+// percent in use, tinted from the same @theshell_surface_tint as the shared
+// rule. A bar without an override keeps the shared @theshell_surface_bg that
+// the-theme generates, so both follow a theme that redefines the tint. The
+// provider sits above the user theme: the user set this bar's value on
+// purpose, and every shipped theme sets `background` on `.bar-surface`. The
+// rule sets the whole `background`, so a theme gradient gives way to the
+// flat tint on that one bar.
+let _shellCfg = null; // `shell` from the last syncBars
+const _alphaRules = new Set();
+function applyBarAlpha(widget, cfg) {
+    const state = translucencyState(Gdk);
+    const want = state && barHasOverride(cfg)
+        ? barAlphaClass(barAlpha(_shellCfg, cfg, state.blurActive))
+        : null;
+    for (const cls of widget.get_css_classes()) {
+        if (cls.startsWith('bar-alpha-') && cls !== want) widget.remove_css_class(cls);
+    }
+    if (!want) return;
+    const display = Gdk.Display.get_default();
+    if (display && !_alphaRules.has(want)) {
+        _alphaRules.add(want);
+        let provider = display._theshellBarAlphaProvider;
+        if (!provider) {
+            provider = new Gtk.CssProvider();
+            display._theshellBarAlphaProvider = provider;
+            Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1);
+        }
+        provider.load_from_string([..._alphaRules]
+            .map((c) => `.bar-surface.${c} { background: alpha(@theshell_surface_tint, ${Number(c.slice(10)) / 100}); }`)
+            .join(' '));
+    }
+    widget.add_css_class(want);
+}
+
 // GNOME-style reduced animations (Core1.ReducedAnimations — true on virtual/
 // software GPUs where every animation frame is a full software composite).
 // One synchronous read at startup: the supervisor starts us after the Core's
@@ -493,6 +533,7 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
         bar.add_css_class('bar-surface');
         bar.set_overflow(Gtk.Overflow.HIDDEN); // clip children to the rounded outline
         applyBarRadius(bar, barCfg.radius || 0);
+        applyBarAlpha(bar, barCfg);
         // A little inset along the bar so the first/last widgets aren't flush to the
         // corners — as PADDING (inside the painted surface), never margins: the window
         // behind is transparent, and margins would leave see-through end slivers.
@@ -906,8 +947,13 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             reconcile(cfg) {
                 rawBarCache = null; // the on-disk raw may have changed
                 barCfg = cfg;
+                applyBarAlpha(bar, cfg);
                 reconcileSurface(cfg);
                 editorRefresh(cfg); // an OPEN editor re-baselines to the new reality
+            },
+            /// Re-derive the bar's alpha after Core1.BlurActive or `shell` changed.
+            applyTranslucency() {
+                applyBarAlpha(bar, barCfg);
             },
             /// Tear the bar down: the host frees every extension/watcher/timer, then
             /// the window (and its popovers/gestures) goes with the widget tree.
@@ -944,6 +990,9 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
 
     syncBars();
     watchConfig(() => syncBars());
+    _onTranslucency = () => {
+        for (const inst of bars.values()) inst.applyTranslucency();
+    };
     // Bars follow the output topology LIVE: setting a new main screen or
     // plugging/unplugging a monitor re-homes them (a mapped layer surface never
     // moves on its own, so rebuild). Debounced — one Apply fires several
@@ -1016,7 +1065,10 @@ function installHandleCss() {
         // The window is transparent; the surface (CenterBox) paints the classic
         // theme background and owns the corner radius (see applyBarRadius).
         '.theshell-bar-window { background-color: transparent; }' +
-            '.bar-surface { background-color: @theme_bg_color; }' +
+            // @theshell_surface_bg is the theme background at the configured
+            // transparency (the-theme/translucency.js); per-bar overrides add a
+            // .bar-alpha-<n> class on top (applyBarAlpha).
+            '.bar-surface { background-color: @theshell_surface_bg; }' +
             '.bar-surface-h { padding: 0 8px; }' +
             '.bar-surface-v { padding: 8px 0; }' +
             '.bar-resize-handle { background-color: rgba(120,140,255,0.35); }' +
@@ -1044,7 +1096,11 @@ function installHandleCss() {
             // settings) — without this they fall back to the GTK default light
             // theme, which jars on dark bars. User themes override at USER
             // priority as usual.
-            '.theshell-menu > contents { background: rgba(28,28,34,0.98); color: #eceaf0; border-radius: 14px; padding: 12px; border: 1px solid rgba(255,255,255,0.09); box-shadow: 0 8px 28px rgba(0,0,0,0.45); }' +
+            // The shadow stays under 0.15 alpha: the compositor blurs behind any
+            // part of a shell surface more opaque than that, and a dark halo
+            // would get blurred along with the body.
+            '.theshell-menu > contents { background: @theshell_panel_bg; color: #eceaf0; border-radius: 14px; padding: 12px; border: 1px solid rgba(255,255,255,0.09); box-shadow: 0 6px 20px rgba(0,0,0,0.14); }' +
+            '.theshell-menu > arrow { background: @theshell_panel_bg; border-color: rgba(255,255,255,0.09); }' +
             '.theshell-menu label { color: inherit; }' +
             // ListBox rows re-assert the GTK theme's foreground (dark text on
             // our forced-dark popover — the unreadable asthma app-menu
@@ -1132,7 +1188,10 @@ function installHandleCss() {
     if (display) {
         Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
         // User theme (USER priority beats the built-ins above) — hot-reloaded.
-        _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib });
+        _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib }, {
+            translucent: true,
+            onTranslucency: () => _onTranslucency?.(),
+        });
     }
 }
 
