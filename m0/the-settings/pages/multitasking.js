@@ -7,7 +7,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import { page, group, comboRow, row, dim, plannedRow, spinRow, switchRow, readConfig, mutateConfig } from '../lib/widgets.js';
+import { page, group, comboRow, row, dim, plannedRow, spinRow, switchRow, readConfig, mutateConfig, patchShell, shellConfig } from '../lib/widgets.js';
 import { trialApply } from '../lib/trial.js';
 import { THEMES, applyTheme, currentThemeId } from './appearance.js';
 
@@ -44,10 +44,21 @@ function offerPlan9Look(ctx) {
                 plan9Declined = true;
                 return;
             }
+            // rio draws opaque surfaces, so the look sets the transparency to 0,
+            // which also tells the compositor to skip the blur. Revert puts the
+            // user's own value back (or removes the key) rather than rolling
+            // back all of config.json.
+            const before = shellConfig().transparency;
             const err = trialApply(ctx, {
                 reason: 'pre-plan9',
                 what: 'The Plan 9 look',
-                apply: () => (applyTheme(plan9) ? null : 'Writing the theme failed. Check permissions and disk space.'),
+                apply: () => {
+                    if (!patchShell({ transparency: 0 })) return 'Writing config.json failed. Check permissions and disk space.';
+                    if (applyTheme(plan9)) return null;
+                    patchShell({ transparency: before ?? null }); // nothing half-applied
+                    return 'Writing the theme failed. Check permissions and disk space.';
+                },
+                onRevert: () => patchShell({ transparency: before ?? null }),
                 files: ['theme.css'],
             });
             if (err) ctx.oops(err);

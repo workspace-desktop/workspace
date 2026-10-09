@@ -59,6 +59,13 @@ check('carried layout wins whole, no deep merge',
     out2.layout.maximize === 'plain' && out2.layout.workspacesOnlyOnPrimary === undefined);
 check('input is never taken from a profile', out2.input.mouse.speed === 0.4);
 
+// A preset that sets one `shell` key (Plan 9: transparency 0) keeps the accent.
+const opaque = { ...clone(preset), shell: { transparency: 0 } };
+const out2b = arrangementToApply(current, opaque, 'Plan 9');
+check('a preset shell key applies', out2b.shell.transparency === 0);
+check('the accent survives a preset shell key', out2b.shell.accent === '#ed5b00');
+check('the preset shell object is not mutated', JSON.stringify(opaque.shell) === '{"transparency":0}');
+
 // A profile with no `wallpaper` at all: a user-owned picture survives, with how it
 // was shown and the icon settings.
 const noWp = { version: 1, bars: [] };

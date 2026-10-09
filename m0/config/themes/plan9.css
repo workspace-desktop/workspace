@@ -2,16 +2,13 @@
    rio's current window, grey ground. Copy to ~/.config/theshell/theme.css (or
    merge), or accept it when Rio mode offers it. */
 
-/* rio draws flat, opaque surfaces, so this theme pins the surface colors
-   instead of tinting them: the global transparency setting does not apply.
-   A bar given its own transparency in Settings still gets it, in the pale
-   yellow tint (see THEMING.md). */
+/* Tints keep the transparency from Settings (see THEMING.md). rio draws flat,
+   opaque surfaces: the Plan 9 look offered with Rio mode and the Plan 9
+   preset set the transparency to 0 for that, which also spares the
+   compositor a blur nobody would see. */
 @define-color theshell_surface_tint #ffffea;
-@define-color theshell_surface_bg #ffffea;
 @define-color theshell_panel_tint #eaffff;
-@define-color theshell_panel_bg #eaffff;
 @define-color theshell_backdrop_tint #ffffea;
-@define-color theshell_backdrop_bg #ffffea;
 
 .bar-surface {
   background: @theshell_surface_bg;
