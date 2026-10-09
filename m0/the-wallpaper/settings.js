@@ -14,6 +14,7 @@ import Gio from 'gi://Gio';
 import system from 'system';
 
 import { fileMtime } from './mtime.js';
+import { resolveConfigPath as resolveSharedConfigPath } from '../the-theme/config-path.js';
 
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
 // [display label, config value] pairs.
@@ -27,16 +28,7 @@ const MODE_ALIAS = { zoom: 'cover', fit: 'contain', stretch: 'fill', centered: '
 // ---- Config read/write (the writable user config, seeded if absent; never throws) -------
 
 function resolveConfigPath() {
-    const candidates = [
-        GLib.getenv('THESHELL_CONFIG'),
-        GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']),
-        '/etc/xdg/theshell/config.json',
-        GLib.build_filenamev([SELF_DIR, '..', 'config', 'config.default.json']),
-    ];
-    for (const p of candidates) {
-        if (p && GLib.file_test(p, GLib.FileTest.EXISTS)) return p;
-    }
-    return null;
+    return resolveSharedConfigPath(GLib.build_filenamev([SELF_DIR, '..', 'config', 'config.default.json']));
 }
 
 // The writable user config (THESHELL_CONFIG or XDG), seeded from the resolved config the

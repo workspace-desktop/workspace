@@ -12,6 +12,7 @@
 // apps.js), NOT a separate process.
 
 import { sharedAlpha, shellTranslucency, tintCss } from './translucency.js';
+import { resolveConfigPath, watchConfig, watchPaths } from './config-path.js';
 
 // The accent color every shell surface shares (`shell.accent` in config.json,
 // set from Settings → Appearance). GNOME's blue when unset — the accent should
@@ -166,16 +167,8 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false,
     load();
 
     // Accent: its own provider just BELOW the user theme (a theme.css can still
-    // override), fed from config.json and hot-reloaded. `configPath` is the
-    // file Settings writes; until it exists the session runs on the
-    // system-wide file, as the-bar does, so that one is read instead.
-    const configPath =
-        GLib.getenv('THESHELL_CONFIG') ||
-        GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
-    const SYSTEM_CONFIG = '/etc/xdg/theshell/config.json';
-    const activeConfigPath = () =>
-        (!GLib.file_test(configPath, GLib.FileTest.EXISTS) && GLib.file_test(SYSTEM_CONFIG, GLib.FileTest.EXISTS)
-            ? SYSTEM_CONFIG : configPath);
+    // override), fed from config.json and hot-reloaded. The file read is the
+    // one in use, resolved like every other process does (config-path.js).
     let accentProvider = display._theshellAccentProvider;
     if (!accentProvider) {
         accentProvider = new Gtk.CssProvider();
@@ -195,8 +188,8 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false,
     const loadConfigCss = () => {
         let hex = DEFAULT_ACCENT;
         let shell = null;
-        const active = activeConfigPath();
-        if (GLib.file_test(active, GLib.FileTest.EXISTS)) {
+        const active = resolveConfigPath();
+        if (active) {
             let cfg;
             try {
                 const [ok, bytes] = GLib.file_get_contents(active);
@@ -228,57 +221,18 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false,
     };
     loadConfigCss();
 
-    // Watch the FILES' directories (a file may not exist yet; editors replace via
-    // rename). theme.css and config.json usually share one directory; when
-    // $THESHELL_THEME or $THESHELL_CONFIG moves one elsewhere, both directories
-    // are watched, and so is the system-wide config's while it exists. A config
-    // event in either place reloads, and the reload reads whichever file is
-    // active then. One debounced reload per edit burst.
-    try {
-        // First run: ~/.config/theshell may not exist yet, and monitoring a missing
-        // directory fails silently, so hot-reload would never arm.
-        const ownDirs = [GLib.path_get_dirname(path), GLib.path_get_dirname(configPath)];
-        for (const d of ownDirs) GLib.mkdir_with_parents(d, 0o755);
-        // The system directory is not ours to create: watched only when it exists.
-        const systemDir = GLib.path_get_dirname(SYSTEM_CONFIG);
-        const dirs = [...new Set([...ownDirs,
-            ...(GLib.file_test(systemDir, GLib.FileTest.IS_DIR) ? [systemDir] : [])])];
-        const monitors = dirs.map((d) =>
-            Gio.File.new_for_path(d).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null));
-        const monitor = monitors[0];
-        // The caller keeps the first monitor alive; it keeps the others.
-        monitor._theshellMoreMonitors = monitors.slice(1);
-        let debounce = 0;
-        // Pending work accumulates across the burst: a theme save and a config
-        // save inside one debounce window must both reload.
-        let themePending = false;
-        let configPending = false;
-        // Canonical forms, as the monitor reports them ("..", "//" resolved).
-        const themeFull = Gio.File.new_for_path(path).get_path();
-        const configFulls = [configPath, SYSTEM_CONFIG].map((p) => Gio.File.new_for_path(p).get_path());
-        const onChanged = (_m, f, otherFile) => {
-            // Atomic-save editors write a temp file and RENAME it over the target: the
-            // destination arrives as `otherFile`, so match either side. Whole paths,
-            // since the two files may sit in different directories.
-            const match = (want) => (g) => g && g.get_path() === want;
-            const themeHit = match(themeFull)(f) || match(themeFull)(otherFile);
-            const accentHit = configFulls.some((c) => match(c)(f) || match(c)(otherFile));
-            if (!themeHit && !accentHit) return;
-            themePending ||= themeHit;
-            configPending ||= accentHit;
-            if (debounce) GLib.source_remove(debounce);
-            debounce = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
-                debounce = 0;
-                if (themePending) load();
-                if (configPending) loadConfigCss();
-                themePending = false;
-                configPending = false;
-                return GLib.SOURCE_REMOVE;
-            });
-        };
-        for (const m of monitors) m.connect('changed', onChanged);
-        return monitor; // caller keeps it alive (GC would silently stop the reloads)
-    } catch (e) {
-        return null; // watch failed: the theme still applied once
-    }
+    // Hot reload: theme.css and the config each through config-path.js, which
+    // watches the files' directories (editors replace by rename), every config
+    // candidate, and the target of a symlinked file. Each has its own
+    // debounce, so a theme save and a config save in one burst both reload.
+    const watches = [
+        watchPaths(() => [path], load, {
+            delayMs: 150,
+            // First run: ~/.config/theshell may not exist yet, and a watch on a
+            // missing directory would never arm.
+            ensureDirs: [GLib.path_get_dirname(path)],
+        }),
+        watchConfig(loadConfigCss, { delayMs: 150 }),
+    ];
+    return watches; // caller keeps it alive (GC would silently stop the reloads)
 }

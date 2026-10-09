@@ -19,6 +19,7 @@ import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import { installUserTheme, translucencyState } from '../the-theme/theme.js';
+import { watchConfig as watchSharedConfig } from '../the-theme/config-path.js';
 import { barAlpha, barAlphaClass, barHasOverride } from '../the-theme/translucency.js';
 import { instanceKey, orphanedScreens, resolveHomes } from './homes.js';
 import { closeNotification, sendNotification } from './notify.js';
@@ -1209,42 +1210,14 @@ function installHandleCss() {
 // module-level reference so the monitor isn't garbage-collected.
 let _configMonitor = null;
 function watchConfig(onChange) {
-    // The file in use (resolveConfigPath), the writable user file AND the
-    // system-wide file (while its directory exists): a session that starts on
-    // the system-wide or in-tree file must still see the user config the
-    // moment Settings or the bar's editor creates it, and one whose user
-    // config is deleted falls back to the system file and must see its edits.
-    // Whole paths are matched, since the files sit in different directories.
-    const writable = GLib.getenv('THESHELL_CONFIG') ||
-        GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
-    const active = resolveConfigPath(SELF_DIR);
-    const system = '/etc/xdg/theshell/config.json';
-    const systemDir = GLib.file_test(GLib.path_get_dirname(system), GLib.FileTest.IS_DIR) ? system : null;
-    const wanted = [...new Set([writable, active, systemDir].filter(Boolean)
-        .map((p) => Gio.File.new_for_path(p).get_path()))];
-    try {
-        GLib.mkdir_with_parents(GLib.path_get_dirname(writable), 0o755);
-        const dirs = [...new Set(wanted.map((p) => GLib.path_get_dirname(p)))];
-        _configMonitor = dirs.map((d) =>
-            Gio.File.new_for_path(d).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null));
-        let debounce = 0;
-        const onEvent = (_m, f, other, event) => {
-            if (![f, other].some((g) => g && wanted.includes(g.get_path()))) return;
-            const E = Gio.FileMonitorEvent;
-            if (![E.CHANGES_DONE_HINT, E.CREATED, E.RENAMED, E.MOVED_IN, E.DELETED].includes(event)) {
-                return;
-            }
-            if (debounce) GLib.Source.remove(debounce);
-            debounce = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
-                debounce = 0;
-                onChange();
-                return GLib.SOURCE_REMOVE;
-            });
-        };
-        for (const m of _configMonitor) m.connect('changed', onEvent);
-    } catch (e) {
-        logError(e, 'the-bar: could not watch the config file');
-    }
+    // Every config candidate, the target of a symlinked config, and the
+    // writable user file, through the shared watcher (the-theme/config-path.js):
+    // a session that starts on the system or in-tree file sees the user config
+    // the moment it is created, and one whose user config is deleted or moved
+    // away sees the fallback's edits.
+    _configMonitor = watchSharedConfig(onChange, {
+        inTree: GLib.build_filenamev([SELF_DIR, '..', 'config', 'config.default.json']),
+    });
 }
 
 app.run([system.programInvocationName, ...system.programArgs]);

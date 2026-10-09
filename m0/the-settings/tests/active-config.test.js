@@ -18,6 +18,9 @@ const userPath = `${dir}/user/config.json`;
 const fallback = `${dir}/root/config/config.default.json`;
 GLib.mkdir_with_parents(`${dir}/root/config`, 0o755);
 GLib.setenv('THESHELL_CONFIG', userPath, true);
+// A missing $THESHELL_CONFIG falls through to the XDG user config, so point
+// that at an empty place too (before anything asks GLib, which caches it).
+GLib.setenv('XDG_CONFIG_HOME', `${dir}/xdg`, true);
 GLib.setenv('THESHELL_ROOT', `${dir}/root`, true);
 // The module reads both variables once, at import.
 const { activeConfig, defaultConfig, mutateConfig, shellConfig } = await import('../lib/widgets.js');
