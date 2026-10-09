@@ -276,8 +276,10 @@ function translucencyGroup(ctx) {
 
     const strengthR = sliderRow('Blur strength', 'How strongly the background behind shell surfaces is blurred',
         current().blurStrength, (v) => { if (!reverting) strengthWrite.call(Math.round(v)); },
-        { min: MIN_STRENGTH, max: MAX_STRENGTH, step: 1 });
-    strengthR._scale.set_round_digits(0);
+        { min: MIN_STRENGTH, max: MAX_STRENGTH, step: 1, snap: true });
+    strengthR._scale.set_draw_value(true);
+    strengthR._scale.set_value_pos(Gtk.PositionType.LEFT);
+    strengthR._scale.set_format_value_func((_s, v) => `${Math.round(v)}`);
     const strengthWrite = debounce((v) => {
         if (patchShell({ blurStrength: v })) return;
         reverting = true;
@@ -303,8 +305,7 @@ function translucencyGroup(ctx) {
     const pct = (v) => Math.round(v * 100);
     const transR = sliderRow('Transparency', 'How much of what is behind shows through shell surfaces',
         pct(current().transparency), (v) => { if (!reverting) transWrite.call(Math.round(v) / 100); },
-        { min: 0, max: pct(MAX_TRANSPARENCY), step: 5 });
-    transR._scale.set_round_digits(0);
+        { min: 0, max: pct(MAX_TRANSPARENCY), step: 5, snap: true });
     transR._scale.set_draw_value(true);
     transR._scale.set_value_pos(Gtk.PositionType.LEFT);
     transR._scale.set_format_value_func((_s, v) => `${Math.round(v)}%`);

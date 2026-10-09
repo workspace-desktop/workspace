@@ -873,6 +873,12 @@ impl TheCore {
         let grid_changed = self.overview.app_grid != (stage == 2);
         self.overview.showing = show;
         self.overview.app_grid = stage == 2;
+        if show {
+            // The overview never paints the workspace-switch slide: end it here so
+            // it neither keeps the frames coming underneath nor reappears mid-flight
+            // when the overview closes.
+            self.ws_slide = None;
+        }
         if grid_changed {
             // The app grid client owns the keyboard and the pointer only in stage 2
             // (see refresh_layer_keyboard_focus, chrome_surface_under); hand them

@@ -3,8 +3,9 @@
    merge), or accept it when Rio mode offers it. */
 
 /* rio draws flat, opaque surfaces, so this theme pins the surface colors
-   instead of tinting them: the transparency setting does not apply, and a
-   bar's own transparency still does (see THEMING.md). */
+   instead of tinting them: the global transparency setting does not apply.
+   A bar given its own transparency in Settings still gets it, in the pale
+   yellow tint (see THEMING.md). */
 @define-color theshell_surface_tint #ffffea;
 @define-color theshell_surface_bg #ffffea;
 @define-color theshell_panel_tint #eaffff;

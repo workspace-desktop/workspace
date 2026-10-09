@@ -135,31 +135,38 @@ impl WsSlide {
     }
 
     /// Head for `to` from wherever the slide is at `now`, keeping its position and
-    /// velocity. `current` is the workspace row as it is now; `anchor` is a
-    /// workspace present both in it and in the slide's row (the active one) that
-    /// maps the old position onto the new row. Returns false when the anchor is
-    /// unknown to the slide, and the caller starts a fresh slide instead.
+    /// velocity. `current` is the workspace row as it is now.
+    ///
+    /// The row may have changed since the slide last looked: a workspace collapsed,
+    /// or one was inserted (a fullscreened window gets its own next to the active
+    /// one). The position is remapped through the tile on the low side of the
+    /// screen, and [`merge_row`] keeps that tile's on-screen neighbour next to it,
+    /// so the picture is the same before and after the retarget. Returns false
+    /// only when `to` is not in `current`; the caller then starts a fresh slide.
     pub fn retarget(
         &mut self,
         current: &[u64],
-        anchor: u64,
         to: u64,
         now: Instant,
         omega: f64,
         only_output: Option<String>,
     ) -> bool {
-        let Some(old_slot) = self.row.iter().position(|&id| id == anchor) else {
+        if self.row.is_empty() {
             return false;
-        };
-        let row = merge_row(&self.row, current);
-        let (Some(new_slot), Some(to_slot)) = (
-            row.iter().position(|&id| id == anchor),
+        }
+        let (x, v) = self.sample(now);
+        let lo = x.floor().clamp(0.0, (self.row.len() - 1) as f64);
+        let low_id = self.row[lo as usize];
+        // The next tile is on screen too unless the slide sits exactly on `low_id`.
+        let pair_visible = x - lo > 1e-9 && (lo as usize + 1) < self.row.len();
+        let row = merge_row(&self.row, current, pair_visible.then_some(low_id));
+        let (Some(new_lo), Some(to_slot)) = (
+            row.iter().position(|&id| id == low_id),
             row.iter().position(|&id| id == to),
         ) else {
             return false;
         };
-        let (x, v) = self.sample(now);
-        let x = x + new_slot as f64 - old_slot as f64;
+        let x = x + new_lo as f64 - lo;
         self.spring = Spring::new(x, v, to_slot as f64, now, omega);
         self.row = row;
         self.only_output = only_output;
@@ -177,6 +184,15 @@ impl WsSlide {
 
     pub fn settled(&self, now: Instant) -> bool {
         self.spring.settled(now)
+    }
+
+    /// Whether the compositor should drop the slide before painting at `now`: it
+    /// has come to rest, or the overview is up. The overview never draws the
+    /// slide, so keeping it would only keep frames coming at full rate (for
+    /// seconds under `THESHELL_ANIMATION_SCALE`) and uncover a stale slide when
+    /// the overview closes.
+    pub fn should_clear(&self, now: Instant, overview_showing: bool) -> bool {
+        overview_showing || self.settled(now)
     }
 
     /// The workspaces on screen at `now`: (stable id, offset in screen widths along
@@ -204,7 +220,7 @@ impl WsSlide {
 ///
 /// `animate` false (reduced animations, or the overview is up) clears any slide,
 /// so the switch shows at once. Otherwise an existing slide retargets, and a fresh
-/// one starts when there is none or it cannot place the anchor.
+/// one starts from rest on `from` when there is none.
 #[allow(clippy::too_many_arguments)]
 pub fn arm(
     slide: &mut Option<WsSlide>,
@@ -221,28 +237,35 @@ pub fn arm(
         return;
     }
     if let Some(s) = slide.as_mut() {
-        if s.retarget(&row, from, to, now, omega, only_output.clone()) {
+        if s.retarget(&row, to, now, omega, only_output.clone()) {
             return;
         }
     }
     *slide = WsSlide::start(row, from, to, now, omega, only_output);
 }
 
-/// The current workspace ids with the slide's collapsed ones kept as gaps.
+/// The slide's row brought up to date with `current`, the workspace ids as they are now.
 ///
-/// Every id in `old` keeps its order. An id missing from `current` goes back in
-/// right after the nearest surviving id before it, so a workspace that collapsed
-/// between two others still holds its slot until the slide ends.
-fn merge_row(old: &[u64], current: &[u64]) -> Vec<u64> {
-    let mut out = current.to_vec();
-    let mut at = 0usize;
-    for &id in old {
-        if let Some(j) = out.iter().position(|&x| x == id) {
-            at = j + 1;
-        } else {
+/// Every id already in the slide's row keeps its slot order, including workspaces
+/// that have collapsed since (they stay as empty gaps until the slide ends). An id
+/// new to the slide goes in right after the id before it in `current`. The one
+/// exception is `keep_pair`: when the slide shows that workspace and the one after
+/// it side by side, a new id is never put between them, but after the second, so
+/// half of the screen cannot swap to a different workspace in one frame.
+fn merge_row(old: &[u64], current: &[u64], keep_pair: Option<u64>) -> Vec<u64> {
+    let mut out = old.to_vec();
+    let mut prev: Option<u64> = None;
+    for &id in current {
+        if !out.contains(&id) {
+            let mut at = prev
+                .and_then(|p| out.iter().position(|&x| x == p))
+                .map_or(0, |i| i + 1);
+            if at > 0 && Some(out[at - 1]) == keep_pair && at < out.len() {
+                at += 1;
+            }
             out.insert(at, id);
-            at += 1;
         }
+        prev = Some(id);
     }
     out
 }
@@ -433,7 +456,7 @@ mod tests {
             assert_eq!(b.0, a.0);
             assert!((b.1 - a.1).abs() < 1e-9);
         }
-        assert_eq!(merge_row(&[1, 2, 3], &[1, 3, 4]), vec![1, 2, 3, 4]);
+        assert_eq!(merge_row(&[1, 2, 3], &[1, 3, 4], None), vec![1, 2, 3, 4]);
     }
 
     #[test]
@@ -447,18 +470,68 @@ mod tests {
     }
 
     #[test]
-    fn unknown_anchor_starts_fresh() {
+    fn insert_mid_row_keeps_the_picture() {
+        // A B C, switching C to B: about 40 ms in, B and C share the screen. A
+        // fullscreened window then gets workspace X right after B and is switched
+        // to. The screen must show the same B and C split right after the retarget.
+        let t0 = Instant::now();
+        let mut slide = None;
+        arm(&mut slide, true, vec![1, 2, 3], 3, 2, t0, W, None);
+        let at = t0 + ms(40);
+        let before = slide.as_ref().unwrap().visible(at);
+        assert_eq!(before.iter().map(|e| e.0).collect::<Vec<_>>(), vec![2, 3]);
+        arm(&mut slide, true, vec![1, 2, 9, 3], 2, 9, at, W, None);
+        let s = slide.as_ref().unwrap();
+        let after = s.visible(at);
+        assert_eq!(after.len(), 2);
+        for (b, a) in before.iter().zip(&after) {
+            assert_eq!(b.0, a.0);
+            assert!((b.1 - a.1).abs() < 1e-9, "{before:?} vs {after:?}");
+        }
+        // X goes in past C, so the slide turns around, runs on through C and
+        // lands on X, without a jump on the way.
+        let mut last = s.sample(at).0;
+        for i in 1..600 {
+            let (x, _) = s.sample(at + ms(i));
+            assert!((x - last).abs() < 0.1, "jumped at {i}");
+            last = x;
+        }
+        assert_eq!(s.visible(at + ms(600)), vec![(9, 0.0)]);
+        // With only B on screen, X goes where the row says: right after B.
+        assert_eq!(merge_row(&[1, 2, 3], &[1, 2, 9, 3], None), vec![1, 2, 9, 3]);
+        assert_eq!(merge_row(&[1, 2, 3], &[1, 2, 9, 3], Some(2)), vec![1, 2, 3, 9]);
+        // A new id in front shifts the slots, the picture stays.
+        assert_eq!(merge_row(&[1, 2], &[9, 1, 2], Some(1)), vec![9, 1, 2]);
+    }
+
+    #[test]
+    fn insert_in_front_keeps_the_picture() {
         let t0 = Instant::now();
         let mut slide = None;
         arm(&mut slide, true, vec![1, 2], 1, 2, t0, W, None);
-        // A switch that starts from a workspace the slide never saw (inserted
-        // since) cannot be mapped, so the slide restarts from rest there.
-        arm(&mut slide, true, vec![9, 1, 2], 9, 1, t0 + ms(30), W, Some("DP-1".into()));
+        let at = t0 + ms(30);
+        let before = slide.as_ref().unwrap().visible(at);
+        arm(&mut slide, true, vec![9, 1, 2], 9, 1, at, W, Some("DP-1".into()));
         let s = slide.as_ref().unwrap();
-        assert_eq!(s.visible(t0 + ms(30)), vec![(9, 0.0)]);
+        let after = s.visible(at);
+        assert_eq!(after.len(), before.len());
+        for (b, a) in before.iter().zip(&after) {
+            assert_eq!(b.0, a.0);
+            assert!((b.1 - a.1).abs() < 1e-9);
+        }
         assert_eq!(s.only_output.as_deref(), Some("DP-1"));
         assert!(WsSlide::start(vec![1, 2], 1, 1, t0, W, None).is_none());
         assert!(WsSlide::start(vec![1, 2], 1, 3, t0, W, None).is_none());
+    }
+
+    #[test]
+    fn overview_clears_a_moving_slide() {
+        let t0 = Instant::now();
+        // Slowed ten times, as THESHELL_ANIMATION_SCALE=10 does: seconds of motion.
+        let s = WsSlide::start(vec![1, 2], 1, 2, t0, W / 10.0, None).unwrap();
+        assert!(!s.should_clear(t0 + ms(500), false));
+        assert!(s.should_clear(t0 + ms(500), true));
+        assert!(s.should_clear(t0 + ms(5000), false));
     }
 
     #[test]

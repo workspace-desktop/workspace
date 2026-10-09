@@ -564,8 +564,11 @@ The compositor blurs what is behind these layer surfaces on the top and overlay
 layers, and the popovers they open: bars and the overview dash (`theshell-bar:<id>`,
 `theshell-dash:<id>`), the app grid, the launcher and notifications. Nothing else
 gets blur: not app windows, the screenshot tool, the system prompt, the
-wallpaper's edit HUD, the display identify badges, or another program's layer
-surfaces. In the overview the app grid gets no blur of its own: it sits over the
+wallpaper's edit HUD, or the display identify badges. The compositor goes by the
+namespace a layer surface names itself with, so another program can claim one of
+these names and get blur too. It still gets no more than the shell does: one blur
+per screen per frame, and the frame-time guard below turns blur down if that costs
+too much. In the overview the app grid gets no blur of its own: it sits over the
 overview's backdrop.
 
 The overview's backdrop is the wallpaper blurred at the same strength and dimmed
@@ -573,9 +576,10 @@ The overview's backdrop is the wallpaper blurred at the same strength and dimmed
 once and keeps it, about 1 MB for a 2560x1440 screen, and blurs again only when the
 wallpaper changes (at most once a second, for an animated wallpaper), the screen's
 mode or scale changes, or `blurStrength` changes; opening the overview costs no
-blur work. The workspace cards keep the sharp
-wallpaper. While BlurActive is false the backdrop is a flat grey that follows the
-theme, and the cards get no shadow. The blur shows only where a surface draws its body:
+blur work. The workspace cards keep the sharp wallpaper. While BlurActive is false
+the backdrop is a flat grey that follows the theme, and the cards get no shadow.
+
+The blur shows only where a surface draws its body:
 it fades in between about 0.6 and 0.5 of the body's alpha (`1 - transparency`),
 never starting below 0.15 alpha, so rounded corners, the gaps between
 notifications and popover shadows stay sharp. `transparency` is also what the
@@ -589,7 +593,7 @@ enough to show in it; a still desktop costs no blur work. Blur stays off on
 software rendering (llvmpipe, softpipe, swrast). When frames that redraw the
 blur take longer than 14 ms for two seconds, the compositor halves the strength,
 and turns blur off if that is still too slow. It tries full blur again after
-the next change to `config.json` or to the screens. `org.theshell.Core1.BlurActive`
+the next save of `config.json`, whatever it changes, or a change of screens. `org.theshell.Core1.BlurActive`
 says whether blur is on; the shell keeps its surfaces close to opaque while it
 is not. `THESHELL_BLUR_SOFTWARE=1` in the compositor's environment allows blur
 on software rendering, for testing in a virtual machine. Wrong types fall back to

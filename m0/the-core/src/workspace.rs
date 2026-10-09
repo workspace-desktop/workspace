@@ -102,13 +102,15 @@ impl TheCore {
         self.ws_slide.is_some()
     }
 
-    /// Drop a slide that has come to rest. Called at the top of each output render,
-    /// before the scene is chosen, so the settled frame is the normal 1:1 one.
+    /// Drop a slide that has come to rest or sits under the overview. Called at the
+    /// top of each output render, before the scene is chosen, so the settled frame
+    /// is the normal 1:1 one.
     pub fn ws_slide_tick(&mut self) {
+        let showing = self.overview.showing;
         if self
             .ws_slide
             .as_ref()
-            .is_some_and(|s| s.settled(std::time::Instant::now()))
+            .is_some_and(|s| s.should_clear(std::time::Instant::now(), showing))
         {
             self.ws_slide = None;
         }

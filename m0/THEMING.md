@@ -29,7 +29,7 @@ Root surfaces (target a whole component):
 | class | surface |
 |---|---|
 | `.theshell-bar-window` | each bar's window (transparent by default; the surface below paints) |
-| `.bar-surface` | a bar's visible body: background, radius (`radius` config adds `.bar-radius-<n>`; a bar with its own `transparency` or `blur` adds `.bar-alpha-<percent>`) |
+| `.bar-surface` | a bar's visible body: background, radius (`radius` config adds `.bar-radius-<n>`; a bar with its own `transparency` or `blur` adds `.bar-alpha-<percent>`, which sits above your theme and paints the flat `theshell_surface_tint`) |
 | `.theshell-grid` | the app grid's icon area below the workspace row (the window itself stays see-through over the overview's backdrop and row) |
 | `.theshell-launcher` | the launcher window (background: `@theshell_surface_bg`) |
 | `.theshell-shot` | the screenshot overlay window |
