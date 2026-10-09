@@ -1722,7 +1722,8 @@ fn paint_surface(
             .map(|e| UdevOutputElements::Scene(crate::scene::SceneElement::Surface(e))),
     );
 
-    if state.overview_render_active() || { if state.ws_slide.is_some() && !state.ws_slide_anim_active() { state.ws_slide = None; /* ws_slide settled */ } state.ws_slide_active_for(view_output) } {
+    state.ws_slide_tick();
+    if state.overview_render_active() || state.ws_slide_active_for(view_output) {
         // Overview mode: the scene is recomposed (backdrop, the shrunken rounded tile,
         // the workspace strip, the bar on top) — same builder as the winit path. The
         // 1:1 overlays (drop pill, tab chrome) belong to the normal scene and are
@@ -1758,8 +1759,8 @@ fn paint_surface(
                     .map(Into::into),
             );
         } else {
-            // Workspace-switch slide: both workspaces glide over a static
-            // wallpaper (clears state.ws_slide once settled).
+            // Workspace-switch slide: the workspaces on screen glide over a
+            // static wallpaper.
             let _ = t;
             elements.extend(
                 crate::overview::slide_elements::<GlesRenderer>(state, renderer, view_output)
