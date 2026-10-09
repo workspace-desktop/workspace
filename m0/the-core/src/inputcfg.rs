@@ -206,12 +206,13 @@ pub struct InputCfg {
 /// answer: "no customizations" — reset every device to its own default and put
 /// key repeat back to the Core's 200/25.
 pub fn read() -> Option<InputCfg> {
-    // No resolvable config path (no HOME) is the same as no config: nothing is
-    // customized. It is not an "I don't know".
-    let Some(path) = crate::shellcfg::config_path() else {
-        return Some(InputCfg::default());
-    };
-    read_from(&path.to_string_lossy())
+    // The same chain as every other Core setting (`shellcfg::read_doc`): the
+    // user's config, else the system-wide one. Neither there (or no HOME) is
+    // the same as no config: nothing is customized, not an "I don't know".
+    match crate::shellcfg::config_path() {
+        Some(path) if !matches!(path.try_exists(), Ok(false)) => read_from(&path.to_string_lossy()),
+        _ => read_from(crate::shellcfg::SYSTEM_CONFIG),
+    }
 }
 
 /// [`read`] against an explicit file (the seam the tests use).

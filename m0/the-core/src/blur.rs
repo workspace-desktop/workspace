@@ -1168,8 +1168,9 @@ pub struct BlurState {
     cfg_seen: Option<Arc<BlurCfg>>,
     /// The [`crate::cfgwatch::generation`] at the last live frame.
     cfg_gen_seen: Option<u64>,
-    /// The deadline of the armed expiry timer (see [`arm_expiry`]).
-    expiry_armed: Option<Instant>,
+    /// The armed expiry timer: its deadline and its event-loop source (see
+    /// [`arm_expiry`]).
+    expiry_armed: Option<(Instant, smithay::reexports::calloop::RegistrationToken)>,
     outputs_seen: Vec<(String, (i32, i32), u64, Transform)>,
     generation: u64,
 }
@@ -1313,32 +1314,38 @@ struct Target {
 
 /// The surfaces that want blur on `view`, at most [`MAX_TARGETS`]: the layer
 /// surfaces first, so a client's popups cannot crowd out a bar, then their
-/// popups. Both walks stop at the cap.
-fn targets(state: &TheCore, view: &Output, cfg: &BlurCfg) -> Vec<Target> {
-    let layers: Vec<(WlSurface, (f32, f32))> = {
+/// popups. Both walks stop one past the cap; the flag says whether anything
+/// was left out.
+fn targets(state: &TheCore, view: &Output, cfg: &BlurCfg) -> (Vec<Target>, bool) {
+    let mut layers: Vec<(WlSurface, (f32, f32))> = {
         let map = layer_map_for_output(view);
         map.layers()
             .filter(|l| !crate::overview::is_live_modal(state, l.wl_surface()))
             .filter_map(|l| Some((l.wl_surface().clone(), surface_mask(cfg, l.namespace(), l.layer())?)))
             .filter(|(s, _)| s.is_alive())
-            .take(MAX_TARGETS)
+            .take(MAX_TARGETS + 1)
             .collect()
     };
+    let mut capped = layers.len() > MAX_TARGETS;
+    layers.truncate(MAX_TARGETS);
     let mut out: Vec<Target> =
         layers.iter().map(|(surface, mask)| Target { surface: surface.clone(), clip: None, mask: *mask }).collect();
     for (surface, mask) in &layers {
         let room = MAX_TARGETS.saturating_sub(out.len());
-        if room == 0 {
-            log_skip_once("more blurred surfaces than one screen takes");
-            break;
+        let mut popups: Vec<Target> = PopupManager::popups_for_surface(surface)
+            .take(room + 1)
+            .map(|(popup, _)| Target { surface: popup.wl_surface().clone(), clip: Some(popup.geometry()), mask: *mask })
+            .collect();
+        if popups.len() > room {
+            capped = true;
+            popups.truncate(room);
         }
-        out.extend(
-            PopupManager::popups_for_surface(surface)
-                .take(room)
-                .map(|(popup, _)| Target { surface: popup.wl_surface().clone(), clip: Some(popup.geometry()), mask: *mask }),
-        );
+        out.extend(popups);
     }
-    out
+    if capped {
+        log_skip_once("more blurred surfaces than one screen takes");
+    }
+    (out, capped)
 }
 
 /// What a frame with blur work cost, for the guard, from its flip: the
@@ -1361,9 +1368,9 @@ pub fn flip_cost(latency: Duration, composed: Duration, refresh_mhz: i32) -> Opt
 /// A flip slower than this says nothing about the blur's cost.
 const FLIP_SAMPLE_MAX: Duration = Duration::from_millis(250);
 
-/// Called by the winit backend after a live frame on `output` was composed:
-/// `took` is the frame's compose time, `redrew` whether it did blur work (see
-/// [`apply`]).
+/// Called by the winit backend after a live frame on `output` was presented:
+/// `took` is its cost as [`flip_cost`] gives it, `redrew` whether it did blur
+/// work (see [`apply`]).
 /// Only those frames count for the guard. The DRM backend times frames at
 /// their flip instead ([`flip_cost`]).
 pub fn note_frame(state: &mut TheCore, output: &Output, took: Duration, redrew: bool) {
@@ -1613,13 +1620,11 @@ where
     let scale = view.current_scale().fractional_scale();
 
     // Only surfaces that can get a backdrop decide what is blurred and when.
-    let mut wanted = targets(state, view, cfg);
-    if wanted.len() > MAX_TARGETS {
-        log_skip_once("more blurred surfaces than one screen takes");
-        wanted.truncate(MAX_TARGETS);
-    }
+    // Surfaces left out (over the cap or the pixel budget) get no backdrop, so
+    // they count like refused ones: BlurActive must not promise them blur.
+    let (wanted, capped) = targets(state, view, cfg);
     let mut found: Vec<Found> = Vec::new();
-    let mut refused = false;
+    let mut refused = capped;
     if !wanted.is_empty() {
         let mut index: HashMap<&Id, usize> = HashMap::with_capacity(elements.len());
         for (i, e) in elements.iter().enumerate() {
@@ -1643,6 +1648,7 @@ where
     if keep < found.len() {
         log_skip_once("more blurred area than one screen takes");
         found.truncate(keep);
+        refused = true;
     }
     let Some(front) = found.iter().map(|f| f.index).min() else {
         if live {
@@ -1911,8 +1917,12 @@ fn within_budget(geos: impl Iterator<Item = Rectangle<i32, Physical>>, full: (i3
 fn arm_expiry(state: &mut TheCore) {
     use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
     let Some(due) = state.blur.next_expiry() else { return };
-    if state.blur.expiry_armed.is_some_and(|armed| armed <= due) {
+    if state.blur.expiry_armed.is_some_and(|(armed, _)| armed <= due) {
         return;
+    }
+    // An earlier deadline replaces the armed timer: only one is ever live.
+    if let Some((_, token)) = state.blur.expiry_armed.take() {
+        state.loop_handle.remove(token);
     }
     let armed = state.loop_handle.insert_source(Timer::from_deadline(due), |_, _, data| {
         let state = &mut data.state;
@@ -1938,8 +1948,8 @@ fn arm_expiry(state: &mut TheCore) {
         arm_expiry(state);
         TimeoutAction::Drop
     });
-    if armed.is_ok() {
-        state.blur.expiry_armed = Some(due);
+    if let Ok(token) = armed {
+        state.blur.expiry_armed = Some((due, token));
     }
 }
 
