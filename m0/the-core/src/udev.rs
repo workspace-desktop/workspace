@@ -1996,6 +1996,9 @@ fn paint_surface(
     let mut guard_stepped = false;
     if frame_is_empty {
         state.perf.record_skip();
+        // Nothing to flip, but blur work may still have run: it counts, by its
+        // compose time.
+        guard_stepped = state.blur.note_frame(&output.name(), frame_started.elapsed(), blur_work);
         // A skip changes the published stats too (winit publishes after either
         // outcome); a screen that stays damage-free would otherwise never report its skips.
         if let Some(json) = state.perf.stats_json_if_stale() {

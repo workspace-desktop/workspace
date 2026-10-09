@@ -1563,11 +1563,13 @@ fn find<E: Element>(
     index: &HashMap<&Id, usize>,
     t: Target,
     scale: f64,
+    full: (i32, i32),
 ) -> Lookup {
     let id = Id::from_wayland_resource(&t.surface);
     let Some(&at) = index.get(&id) else { return Lookup::Absent };
     let geo = elements[at].geometry(Scale::from(scale));
-    if geo.is_empty() || !t.surface.is_alive() {
+    // Nothing of it on this screen: no backdrop to draw, so no blur work.
+    if geo.is_empty() || !t.surface.is_alive() || !overlaps64(geo, Rectangle::from_size(full.into())) {
         return Lookup::Absent;
     }
     if !sane(geo) || t.clip.is_some_and(|c| !sane(c)) {
@@ -1777,7 +1779,7 @@ where
         let index = index;
         let mut picked: Vec<Found> = Vec::new();
         for t in wanted {
-            match find(renderer, elements, &index, t, scale) {
+            match find(renderer, elements, &index, t, scale, full) {
                 Lookup::Found(f) => picked.push(*f),
                 Lookup::Refused => refused = true,
                 Lookup::Absent => {}
@@ -1852,6 +1854,7 @@ where
     // blurred surfaces themselves.
     let mut chains: Vec<(Chain, Vec<Found>)> = Vec::with_capacity(groups.len());
     let mut redrew = false;
+    let mut chain_runs = 0u64;
     let mut chain_failed = false;
     for (cache, group) in groups {
         let front = group[0].index;
@@ -1866,6 +1869,7 @@ where
         match chain(state, renderer, &programs, &job, &below, &reach_area) {
             Some(c) => {
                 redrew |= c.redrew;
+                chain_runs += u64::from(c.redrew);
                 chains.push((c, group));
             }
             None => chain_failed = true,
@@ -1986,7 +1990,7 @@ where
     }
     if live {
         state.blur.slots.retain(|(o, s), _| o != &name || seen.contains(s));
-        state.perf.blur_redraws += u64::from(redrew);
+        state.perf.blur_redraws += chain_runs;
         arm_expiry(state);
     }
     if redrew {
@@ -2526,6 +2530,16 @@ mod tests {
         let (split, mut dropped) = plan_groups(&four, &seps);
         dropped.sort();
         assert_eq!((split, dropped), (Some(6), vec![3, 5]));
+    }
+
+    #[test]
+    fn a_surface_off_the_screen_does_not_overlap_it() {
+        let screen = Rectangle::<i32, Physical>::from_size((2560, 1440).into());
+        assert!(overlaps64(r(0, 0, 2560, 32), screen));
+        assert!(!overlaps64(r(2560, 0, 300, 400), screen), "just past the right edge");
+        assert!(!overlaps64(r(0, -40, 2560, 40), screen), "just above the top");
+        assert!(overlaps64(r(-10, -10, 20, 20), screen), "a corner on it counts");
+        assert!(!overlaps64(r(i32::MAX - 5, 0, 5, 5), screen));
     }
 
     #[test]
