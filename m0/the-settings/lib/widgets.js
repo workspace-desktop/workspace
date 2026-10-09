@@ -383,17 +383,25 @@ export function readConfig() {
 // that asks "what is on the bar right now" and only reads the (absent) user
 // config gets a WRONG answer — the bar is running the defaults, which do place
 // a clock.
+//
+// The first file that EXISTS is the one in use, as in the bar's
+// resolveConfigPath. When it does not read or parse, the answer is 'corrupt'
+// (like readConfig), not the next file down: the shell keeps its last good
+// state from that file, so showing the in-tree defaults would be wrong, and
+// mutateConfig must refuse to seed a user config over it.
 export function defaultConfig() {
     for (const p of [
         '/etc/xdg/theshell/config.json',
         GLib.build_filenamev([ROOT, 'config', 'config.default.json']),
     ]) {
+        if (!GLib.file_test(p, GLib.FileTest.EXISTS)) continue;
         const raw = readFile(p);
-        if (raw) {
-            try {
-                const parsed = JSON.parse(raw);
-                if (parsed && typeof parsed === 'object') return parsed;
-            } catch (e) { /* next candidate */ }
+        if (raw === null) return 'corrupt';
+        try {
+            const parsed = JSON.parse(raw);
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : 'corrupt';
+        } catch (e) {
+            return 'corrupt';
         }
     }
     return {};
