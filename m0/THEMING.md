@@ -29,9 +29,9 @@ Root surfaces (target a whole component):
 | class | surface |
 |---|---|
 | `.theshell-bar-window` | each bar's window (transparent by default; the surface below paints) |
-| `.bar-surface` | a bar's visible body: background, radius (`radius` config adds `.bar-radius-<n>`) |
+| `.bar-surface` | a bar's visible body: background, radius (`radius` config adds `.bar-radius-<n>`; a bar with its own `transparency` or `blur` adds `.bar-alpha-<percent>`) |
 | `.theshell-grid` | the app grid window |
-| `.theshell-launcher` | the launcher window |
+| `.theshell-launcher` | the launcher window (background: `@theshell_surface_bg`) |
 | `.theshell-shot` | the screenshot overlay window |
 
 Widgets:
@@ -54,6 +54,44 @@ Widgets:
 
 The built-in styles load at APPLICATION priority; your theme loads at USER
 priority, so plain rules win without `!important` fights.
+
+## Transparency and the shared tints
+
+Shell surface backgrounds are named colors that the shell generates from
+`shell.transparency` and `shell.blur` in config.json (see CONFIG.md). Each tint
+has a matching `_bg` color that carries the alpha:
+
+| tint | default | `_bg` used by |
+|---|---|---|
+| `theshell_surface_tint` | `@theme_bg_color` (follows the GTK theme, light or dark) | `.bar-surface`, `.theshell-launcher` |
+| `theshell_panel_tint` | `#1c1c22` | `.theshell-menu > contents` (popovers, quick settings), notification toasts (`.toast`) |
+| `theshell_backdrop_tint` | `#101216` | `.theshell-grid` |
+
+The generated colors load just below your theme, so a theme can redefine them.
+Redefine a tint to recolor a surface and keep the user's transparency:
+
+```css
+@define-color theshell_surface_tint #2e3440;
+@define-color theshell_panel_tint #3b4252;
+```
+
+`shade()` keeps the alpha, so a gradient built from the `_bg` color stays
+translucent:
+
+```css
+.bar-surface {
+  background: linear-gradient(to bottom, @theshell_surface_bg, shade(@theshell_surface_bg, 0.85));
+}
+```
+
+Redefine a `_bg` color to pin your own alpha (`@define-color theshell_panel_bg #1c1c22;`
+makes popovers opaque). A theme that sets `background` on a surface to a plain
+color replaces the tint for that surface and with it the transparency. Nord,
+Sunset and Mono set tints, so they stay translucent. Plan 9 pins opaque `_bg`
+colors, as rio draws.
+
+Keep shadows on shell surfaces below 0.15 alpha. The compositor blurs behind
+every part of a shell surface more opaque than that, a shadow included.
 
 ## Sharing a theme
 
