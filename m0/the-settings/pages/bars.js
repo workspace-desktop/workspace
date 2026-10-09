@@ -8,8 +8,9 @@ import Gdk from 'gi://Gdk?version=4.0';
 
 import {
     page, group, row, switchRow, comboRow, spinRow, dim,
-    readConfig, writeConfigPatch, addRow,
+    readConfig, writeConfigPatch, mutateConfig, addRow, debounce, shellConfig,
 } from '../lib/widgets.js';
+import { MAX_TRANSPARENCY, barTranslucency, mergeBarTranslucency, shellTranslucency } from '../../the-theme/translucency.js';
 
 // The `output` values a bar can take, with labels: 'primary', 'all', then every
 // connector Gdk knows, plus `current` if it names a port that is not plugged in.
@@ -41,6 +42,47 @@ const MODES = ['bar', 'dock', 'floating', 'free'];
 const MODE_LABELS = ['Bar (full edge)', 'Dock (content-sized)', 'Floating bar', 'Free (place anywhere)'];
 const REVEALS = ['always', 'autohide', 'dodge', 'overview'];
 const REVEAL_LABELS = ['Always visible', 'Autohide (planned)', 'Dodge windows (planned)', 'Only in overview'];
+const BLURS = [null, true, false];
+const BLUR_LABELS = ['Use global', 'On', 'Off'];
+// The radius a bar gets from its mode when it sets none (the-bar/config.js MODES).
+const modeRadius = (bar) => (bar.mode === 'dock' || bar.mode === 'floating' ? 12 : 0);
+
+/**
+ * The "Transparency" row: Use global, or Custom with a 0..80% slider. The
+ * slider writes through a debounce; picking Use global writes at once.
+ * Custom starts from the global value.
+ */
+function transparencyRow(bar, globalValue, write, onTeardown) {
+    const own = barTranslucency(bar).transparency;
+    const dd = Gtk.DropDown.new_from_strings(['Use global', 'Custom']);
+    dd.set_selected(own === null ? 0 : 1);
+    const scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, Math.round(MAX_TRANSPARENCY * 100), 5);
+    scale.set_size_request(140, -1);
+    scale.set_round_digits(0);
+    scale.set_draw_value(true);
+    scale.set_value_pos(Gtk.PositionType.LEFT);
+    scale.set_format_value_func((_s, v) => `${Math.round(v)}%`);
+    scale.set_value(Math.round((own ?? globalValue) * 100));
+    scale.set_sensitive(own !== null);
+    const slide = debounce((v) => write({ transparency: v }));
+    onTeardown(() => slide.flush());
+    let ready = false;
+    dd.connect('notify::selected', () => {
+        if (!ready) return;
+        const custom = dd.get_selected() === 1;
+        scale.set_sensitive(custom);
+        slide.flush();
+        write({ transparency: custom ? Math.round(scale.get_value()) / 100 : null });
+    });
+    scale.connect('value-changed', () => {
+        if (ready && dd.get_selected() === 1) slide.call(Math.round(scale.get_value()) / 100);
+    });
+    ready = true;
+    const box = new Gtk.Box({ spacing: 8 });
+    box.append(scale);
+    box.append(dd);
+    return row('Transparency', 'How much shows through this bar', box);
+}
 
 // The entry "Add Bar" appends. autoMount:false makes it an opt-in bar, as every
 // preset's bars are. Without it the new bar mounted every installed extension, so
@@ -66,19 +108,28 @@ function build(ctx) {
     };
 
     // Patch ONE bar by index, preserving every unknown field on it and every
-    // sibling bar untouched.
+    // sibling bar untouched. The read happens inside the write's race guard,
+    // and the bar at `idx` must still carry the id this page showed, so an edit
+    // made elsewhere meanwhile is never overwritten or misapplied. `patch` is
+    // an object to merge or a function from the old entry to the new one.
+    let shownIds = [];
     const patchBar = (idx, patch) => {
-        const all = bars();
-        if (!all || !all[idx]) {
-            ctx.oops('config.json is missing or corrupt. Fix it first; nothing was overwritten.');
-            return false;
-        }
-        const next = all.map((b, i) => (i === idx ? { ...b, ...patch } : b));
-        if (!writeConfigPatch({ bars: next })) {
-            ctx.oops('Saving failed. Either the file changed under you (reopen this page and retry) or the write itself failed; check permissions and disk space.');
-            return false;
-        }
-        return true;
+        let missing = false;
+        const ok = mutateConfig((cfg) => {
+            const all = Array.isArray(cfg.bars) ? cfg.bars : null;
+            const cur = all ? all[idx] : null;
+            if (!cur || typeof cur !== 'object' || cur.id !== shownIds[idx]) {
+                missing = true;
+                return false;
+            }
+            all[idx] = typeof patch === 'function' ? patch(cur) : { ...cur, ...patch };
+            return true;
+        });
+        if (ok) return true;
+        ctx.oops(missing
+            ? 'This bar changed or is gone in config.json. Reopen this page and retry; nothing was overwritten.'
+            : 'Saving failed. Either the file changed under you (reopen this page and retry) or the write itself failed; check permissions and disk space.');
+        return false;
     };
 
     const rebuild = () => {
@@ -94,6 +145,8 @@ function build(ctx) {
             return;
         }
         if (!all.length) listBox.append(dim('No bars configured.'));
+        const globalTransparency = shellTranslucency(shellConfig()).transparency;
+        shownIds = all.map((b) => (b && typeof b === 'object' ? b.id : undefined));
         all.forEach((bar, idx) => {
             const title = bar.name || bar.id || `bar ${idx + 1}`;
             const itemCount = Array.isArray(bar.items) ? bar.items.filter((i) => i.enabled !== false).length : 0;
@@ -109,6 +162,13 @@ function build(ctx) {
                     (i) => patchBar(idx, { mode: MODES[i] })),
                 spinRow('Thickness', 'Pixels across the bar (0 = automatic)', bar.size ?? 32,
                     (v) => patchBar(idx, { size: v }), { min: 0, max: 256, step: 2 }),
+                spinRow('Rounded corners', 'Corner radius in pixels; 0 keeps the corners square',
+                    Number.isFinite(bar.radius) ? Math.max(0, Math.min(64, Math.round(bar.radius))) : modeRadius(bar),
+                    (v) => patchBar(idx, { radius: v }), { min: 0, max: 64, step: 1 }),
+                transparencyRow(bar, globalTransparency, (p) => patchBar(idx, (cur) => mergeBarTranslucency(cur, p)), ctx.onTeardown),
+                comboRow('Blur', 'Blur what is behind this bar', BLUR_LABELS,
+                    Math.max(0, BLURS.indexOf(barTranslucency(bar).blur)),
+                    (i) => patchBar(idx, (cur) => mergeBarTranslucency(cur, { blur: BLURS[i] }))),
                 comboRow('Visibility', 'When the bar shows', REVEAL_LABELS,
                     Math.max(0, REVEALS.indexOf(bar.reveal || 'always')),
                     (i) => patchBar(idx, { reveal: REVEALS[i] })),
@@ -179,12 +239,15 @@ export default {
     title: 'Bars & Docks',
     icon: 'view-grid-symbolic',
     group: 'Display & Shell',
-    keywords: ['bar', 'panel', 'dock', 'taskbar', 'tray', 'widgets', 'edge'],
+    keywords: ['bar', 'panel', 'dock', 'taskbar', 'tray', 'widgets', 'edge', 'transparency', 'blur', 'radius'],
     sections: [
         { title: "Bar edge", keywords: ["top", "bottom", "position"] },
         { title: "Bar mode", keywords: ["dock", "floating", "panel"] },
         { title: "Bar thickness", keywords: ["size", "height"] },
         { title: "Bar visibility", keywords: ["autohide", "reveal", "overview"] },
+        { title: "Bar transparency", keywords: ["transparent", "translucent", "opacity", "glass"] },
+        { title: "Bar blur", keywords: ["blur", "frosted", "glass"] },
+        { title: "Bar corners", keywords: ["radius", "rounded", "round"] },
         { title: "Add a bar", keywords: ["new panel", "new dock"] },
         { title: "Remove a bar", keywords: ["delete panel"] },
     ],
