@@ -30,7 +30,7 @@ Root surfaces (target a whole component):
 |---|---|
 | `.theshell-bar-window` | each bar's window (transparent by default; the surface below paints) |
 | `.bar-surface` | a bar's visible body: background, radius (`radius` config adds `.bar-radius-<n>`; a bar with its own `transparency` or `blur` adds `.bar-alpha-<percent>`) |
-| `.theshell-grid` | the app grid window |
+| `.theshell-grid` | the app grid's icon area below the workspace row (the window itself stays see-through over the overview's backdrop and row) |
 | `.theshell-launcher` | the launcher window (background: `@theshell_surface_bg`) |
 | `.theshell-shot` | the screenshot overlay window |
 
@@ -42,8 +42,6 @@ Widgets:
 | `.taskbar-active` / `.taskbar-active-v` | focused-window accent (horizontal / vertical bars) |
 | `.bar-insert-point` | edit-mode "+" markers |
 | `.bar-resize-handle` | edit-mode thickness handle |
-| `.ws-card` | workspace cards in the app grid strip (`.active`, `.drop-hover` states) |
-| `.ws-mini` | window miniatures on those cards |
 | `.grid-cell` / `.grid-label` | app grid cells and their labels |
 | `.page-dot` | app grid page dots |
 | `.sort-bar` | the app grid sort row |
@@ -65,7 +63,7 @@ has a matching `_bg` color that carries the alpha:
 |---|---|---|
 | `theshell_surface_tint` | `@theme_bg_color` (follows the GTK theme, light or dark) | `.bar-surface`, `.theshell-launcher` |
 | `theshell_panel_tint` | `#1c1c22` | `.theshell-menu > contents` (popovers, quick settings), notification toasts (`.toast`) |
-| `theshell_backdrop_tint` | `#101216` | `.theshell-grid` |
+| `theshell_backdrop_tint` | `#101216` | not by default: the app grid sits over the overview's own dimmed backdrop; a theme can still use it on `.theshell-grid` |
 
 The generated colors load just below your theme, so a theme can redefine them.
 Redefine a tint to recolor a surface and keep the user's transparency:

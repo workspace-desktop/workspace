@@ -413,13 +413,25 @@ config writer), and a hand-edited file is picked up at the next boot/hotplug.
 ```
 
 Where the overview's workspace strip sits, and so which way workspaces move. `top` is
-the GNOME row of thumbnails; a workspace switch slides sideways. `left` and `right`
-stack the thumbnails into a column on that side, the neighbour peeks hang above and
-below the scene, and a switch slides up and down. `auto` (the default) follows the bar:
+the GNOME row of thumbnails; the neighbouring workspaces peek in beside the current
+one and a workspace switch slides sideways. `left` and `right` stack the thumbnails
+into a column on that side, the neighbours hang above and below the current
+workspace, and a switch slides up and down. `auto` (the default) follows the bar:
 a bar on a side edge, reserving space or not, puts the strip beside it, left winning
 over right; any other arrangement keeps the strip on top. The bar's own workspace
 switcher extension follows the same rule on its own: a row on a top or bottom bar, a
 column on a side bar. Super + wheel walks workspaces either way.
+
+The overview follows GNOME's proportions. In the window picker the current workspace
+is a rounded card under the thumbnail strip, with the room GNOME's dash would take
+kept free below it (8% of the screen, or the dash or bottom bar if that is taller),
+and its neighbours peek in at 94% size. In the app grid all workspaces shrink into a
+row under the search field, 15% of the work area tall, and the strip fades out. The
+picker, the app grid and the desktop move into each other in 250 ms with ease-out,
+and a change half way turns around from where it is. Only the screen the app grid
+is on shows the app grid; the others stay in the picker. Behind the cards the
+overview shows the wallpaper blurred and dimmed (see `shell.blur` below), or a flat
+grey while blur is off.
 
 The switch moves on a critically damped spring: one step settles in about 250 ms and
 never overshoots. A switch while one is still moving carries on from the current
@@ -551,9 +563,18 @@ saved. THEMING.md explains how a theme picks the tint behind the transparency.
 The compositor blurs what is behind these layer surfaces on the top and overlay
 layers, and the popovers they open: bars and the overview dash (`theshell-bar:<id>`,
 `theshell-dash:<id>`), the app grid, the launcher and notifications. Nothing else
-gets blur: not app windows, the wallpaper, the screenshot tool, the system
-prompt, the wallpaper's edit HUD, the display identify badges, or another
-program's layer surfaces. The blur shows only where a surface draws its body:
+gets blur: not app windows, the screenshot tool, the system prompt, the
+wallpaper's edit HUD, the display identify badges, or another program's layer
+surfaces. In the overview the app grid gets no blur of its own: it sits over the
+overview's backdrop.
+
+The overview's backdrop is the wallpaper blurred at the same strength and dimmed
+(to 55% brightness with a dark theme, 72% with a light one). Each screen blurs it
+once and keeps it, about 1 MB for a 2560x1440 screen, and blurs again only when the
+wallpaper changes, the screen's mode or scale changes, or `blurStrength` changes;
+opening the overview costs no blur work. The workspace cards keep the sharp
+wallpaper. While BlurActive is false the backdrop is a flat grey that follows the
+theme, and the cards get no shadow. The blur shows only where a surface draws its body:
 it fades in between about 0.6 and 0.5 of the body's alpha (`1 - transparency`),
 never starting below 0.15 alpha, so rounded corners, the gaps between
 notifications and popover shadows stay sharp. `transparency` is also what the

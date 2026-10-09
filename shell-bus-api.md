@@ -90,10 +90,15 @@ and `rio`.
 | `Toggle` | `() → ()` | Authorized; toggle overview |
 | `SetState` | `(u state, b animate) → ()` | Authorized; state must be 0–2 |
 | `ShowAppGrid` | `() → ()` | Authorized; request state 2 with animation |
-| signal `StateChanged` | `(u state, d progress)` | Stage update; progress is currently 1.0 |
+| `GridLayout` | `() → a{si}` | Authorized; where the app grid client places its parts on its screen, in its surface coordinates: `searchX`, `searchY`, `searchW`, `searchH`, `rowY`, `rowH`, `bodyY`, `left`, `right`, `bottom`, `width`, `height` |
+| `WorkspaceAt` | `(i x, i y) → i` | Authorized; the workspace whose card in the settled app grid row is under the point, in the app grid client's surface coordinates, or -1 |
+| signal `StateChanged` | `(u state, d progress)` | Stage update, one per change; progress is always 1.0 |
 
 The compositor owns this state. `the-grid` is a separate UI client coordinated
-through this interface, not a second owner of the service name.
+through this interface, not a second owner of the service name. In the app grid
+the compositor draws the workspace row and the backdrop behind the grid's
+see-through window, and draws the grid's fade and slide itself in step with the
+stage motion, so the client needs no animation progress.
 
 ## Windows1
 
