@@ -1310,7 +1310,7 @@ impl BlurState {
     /// Drop what outputs that are gone, or idle, hold.
     fn sweep(&mut self, now: Instant, alive: &[String]) {
         self.outputs
-            .retain(|name, o| alive.contains(name) && o.kept(now));
+            .retain(|name, o| alive.iter().any(|a| a == screen_of(name)) && o.kept(now));
         let outputs = &self.outputs;
         self.slots.retain(|(name, _), _| outputs.contains_key(name));
         self.capable.retain(|name, _| alive.contains(name));
@@ -1745,231 +1745,186 @@ where
         found.truncate(keep);
         refused = true;
     }
-    let Some(front) = found.iter().map(|f| f.index).min() else {
+    let back_key = format!("{name}{BACK_GROUP}");
+    if found.is_empty() {
         if live {
             state.blur.capable.insert(name.clone(), refused.then_some(false));
-            if let Some(o) = state.blur.outputs.get_mut(&name) {
-                o.in_use = false;
+            for key in [&name, &back_key] {
+                if let Some(o) = state.blur.outputs.get_mut(key) {
+                    o.in_use = false;
+                }
             }
             arm_expiry(state);
         }
         return None;
-    };
-    // The scene behind: everything behind the front-most blurred surface but
-    // the blurred surfaces themselves, so a surface drawn between two of them
-    // shows in the front one's blur.
-    let skip: std::collections::HashSet<usize> = found.iter().map(|f| f.index).collect();
-    let below: Vec<Ref<'_, E>> =
-        elements[front + 1..].iter().enumerate().filter(|(i, _)| !skip.contains(&(front + 1 + i))).map(|(_, e)| Ref(e)).collect();
+    }
 
     let strength = guarded_strength(cfg.strength, level);
     let (iterations, offset) = strength_params(strength);
     let key = TexKey { full, scale: scale.to_bits(), iterations, offset: offset.to_bits() };
     let reach = reach_px(iterations, offset);
-    let reach_area: Vec<Rectangle<i32, Physical>> = found.iter().map(|f| expand(f.geo, reach)).collect();
     let context = renderer.context_id();
 
-    let mut redrew = false;
-    // What a redraw changed, output-local, when that is known: the damage that
-    // caused it, grown by the blur's reach. `None` when all of it changed.
-    let mut redraw_damage: Option<Vec<Rectangle<i32, Physical>>> = None;
-    // The generation the backdrops showed before this frame.
-    let mut generation_before = 0;
-    let (blur_tex, full_size, generation) = if live {
-        let entry = state
-            .blur
-            .outputs
-            .entry(name.clone())
-            .or_insert_with(|| OutputBlur::new(context.clone(), full, scale, now));
-        if entry.context != context {
-            *entry = OutputBlur::new(context.clone(), full, scale, now);
-        }
-        entry.last_used = now;
-        entry.in_use = true;
-        generation_before = entry.generation;
-        if entry.tracker_for != (full, scale.to_bits()) {
-            entry.tracker = OutputDamageTracker::new(full, scale, Transform::Normal);
-            entry.tracker_for = (full, scale.to_bits());
-            entry.key = None;
-        }
-        match entry.tracker.damage_output(1, &below) {
-            Ok((Some(damage), _)) => entry.stale.add(damage),
-            Ok((None, _)) => {}
-            Err(_) => entry.key = None,
-        }
-        if entry.failed.is_some_and(|k| k != key) {
-            entry.failed = None;
-        }
-        if entry.failed.is_some() {
-            state.blur.capable.insert(name.clone(), Some(false));
-            return None;
-        }
-        if entry.tex.is_none() || must_redraw(entry.key, key, &entry.stale, &reach_area) {
-            let partial = entry.tex.is_some() && entry.key == Some(key);
-            match draw_blur(renderer, &programs, &below, scale, key, offset, entry.tex.take()) {
-                Ok(tex) => {
-                    if partial {
-                        redraw_damage = Some(entry.stale.rects.iter().map(|r| expand(*r, reach)).collect());
-                    }
-                    state.blur.generation += 1;
-                    entry.tex = Some(tex);
-                    entry.key = Some(key);
-                    entry.stale.clear();
-                    entry.generation = state.blur.generation;
-                    entry.last_redraw = now;
-                    redrew = true;
-                }
-                Err(e) => {
-                    tracing::warn!(output = %name, error = ?e, "blur: drawing the blur failed; no blur on this screen until it changes");
-                    entry.failed = Some(key);
-                    entry.key = None;
-                    state.blur.capable.insert(name.clone(), Some(false));
-                    return None;
-                }
-            }
-        } else if now.saturating_duration_since(entry.last_redraw) > SCENE_FREE {
-            if let Some(tex) = entry.tex.as_mut() {
-                tex.scene = None;
-            }
-        }
-        entry.behind = behind_sig(&below, &reach_area, scale);
-        let tex = entry.tex.as_ref()?;
-        let level1 = tex.levels.first()?;
-        // A surface that cannot be masked counts against BlurActive even when
-        // others on this screen get blur.
-        state.blur.capable.insert(name.clone(), Some(!refused));
-        (level1.clone(), tex.full, entry.generation)
-    } else {
-        // A capture reads the live cache and changes nothing in it. A screen
-        // whose blur failed shows none, so its capture shows none either. The
-        // cache only serves when it shows this scene: nothing behind changed
-        // within reach since the last live frame, and no damage it held back
-        // is in reach now.
-        let current = |o: &OutputBlur| {
-            o.key == Some(key)
-                && o.tex.as_ref().is_some_and(|t| !t.levels.is_empty())
-                && !o.stale.hits(&reach_area)
-                && o.behind == behind_sig(&below, &reach_area, scale)
-        };
-        match state.blur.outputs.get(&name).filter(|o| o.context == context) {
-            Some(o) if o.failed.is_some() => return None,
-            Some(o) if current(o) => {
-                let tex = o.tex.as_ref()?;
-                (tex.levels[0].clone(), tex.full, o.generation)
-            }
-            // Not drawn on this GPU yet (another GPU, or before the first live
-            // blur frame), or the screen changed since: a throwaway blur, with a
-            // generation no live frame uses.
-            _ => match draw_blur(renderer, &programs, &below, scale, key, offset, None) {
-                Ok(tex) => {
-                    let level1 = tex.levels.first()?;
-                    (level1.clone(), tex.full, u64::MAX)
-                }
-                Err(e) => {
-                    tracing::warn!(output = %name, error = ?e, "blur: drawing the blur for a capture failed");
-                    return None;
-                }
-            },
+    // One blur for all the blurred surfaces, made from what is behind the
+    // front-most of them. A translucent surface drawn between two blurred ones
+    // would show in the back one's blur and again in front of it, so when one
+    // lies within the blur's reach of a surface behind it, the surfaces behind
+    // the back-most such one get a blur of their own. Two at most per screen.
+    let skip: std::collections::HashSet<usize> = found.iter().map(|f| f.index).collect();
+    let targets_reach: Vec<(usize, Rectangle<i32, Physical>)> = found.iter().map(|f| (f.index, expand(f.geo, reach))).collect();
+    let (first, last) = (found[0].index, found[found.len() - 1].index);
+    let between = (first + 1..last)
+        .filter(|i| !skip.contains(i))
+        .map(|i| (i, elements[i].geometry(Scale::from(scale))));
+    let split = split_at(&targets_reach, between);
+    let groups: Vec<(String, Vec<Found>)> = match split {
+        None => vec![(name.clone(), std::mem::take(&mut found))],
+        Some(at) => {
+            let (front, back): (Vec<Found>, Vec<Found>) = std::mem::take(&mut found).into_iter().partition(|f| f.index < at);
+            vec![(name.clone(), front), (back_key.clone(), back)]
         }
     };
-    drop(below);
+    if live && split.is_none() {
+        if let Some(o) = state.blur.outputs.get_mut(&back_key) {
+            o.in_use = false;
+        }
+    }
 
-    let l1 = blur_tex.size();
-    let halfpixel = [0.5 / l1.w.max(1) as f32, 0.5 / l1.h.max(1) as f32];
-    let (fw, fh) = (full_size.w.max(1) as f32, full_size.h.max(1) as f32);
-    let mut seen: std::collections::HashSet<ObjectId> = std::collections::HashSet::with_capacity(found.len());
-    let drew_backdrop = !found.is_empty();
-    // From the back, so the indices of the ones still to come stay put.
-    found.sort_by_key(|f| std::cmp::Reverse(f.index));
-    for f in found {
-        let geo = f.geo;
-        let clip = match f.target.clip {
+    // Each group's blur, from the scene behind its front-most surface less the
+    // blurred surfaces themselves.
+    let mut chains: Vec<(Chain, Vec<Found>)> = Vec::with_capacity(groups.len());
+    let mut redrew = false;
+    let mut chain_failed = false;
+    for (cache, group) in groups {
+        let front = group[0].index;
+        let below: Vec<Ref<'_, E>> = elements[front + 1..]
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !skip.contains(&(front + 1 + i)))
+            .map(|(_, e)| Ref(e))
+            .collect();
+        let reach_area: Vec<Rectangle<i32, Physical>> = group.iter().map(|f| expand(f.geo, reach)).collect();
+        let job = ChainJob { cache: &cache, name: &name, key, offset, reach, scale, full, context: &context, now, live };
+        match chain(state, renderer, &programs, &job, &below, &reach_area) {
             Some(c) => {
-                // f64 sums: the window geometry is the client's to set.
-                let (w, h) = (f64::from(f.logical.w.max(1)), f64::from(f.logical.h.max(1)));
-                let (x, y) = (f64::from(c.loc.x), f64::from(c.loc.y));
-                [
-                    (x / w).clamp(0.0, 1.0) as f32,
-                    (y / h).clamp(0.0, 1.0) as f32,
-                    ((x + f64::from(c.size.w)) / w).clamp(0.0, 1.0) as f32,
-                    ((y + f64::from(c.size.h)) / h).clamp(0.0, 1.0) as f32,
-                ]
+                redrew |= c.redrew;
+                chains.push((c, group));
             }
-            None => [0.0, 0.0, 1.0, 1.0],
-        };
-        let (x, y, w, h) = (geo.loc.x as f32 / fw, geo.loc.y as f32 / fh, geo.size.w as f32 / fw, geo.size.h as f32 / fh);
-        let blur_rect = [x, y, w, h];
-        let mask_range = [f.target.mask.0, f.target.mask.1];
-        let sig: Sig = (
-            f.commit,
-            generation,
-            [geo.loc.x, geo.loc.y, geo.size.w, geo.size.h],
-            clip.map(f32::to_bits),
-            [f.target.mask.0.to_bits(), f.target.mask.1.to_bits()],
-            f.alpha.to_bits(),
-        );
-        let oid = f.target.surface.id();
-        let (id, commit, partial) = if live {
-            let slot = state.blur.slots.entry((name.clone(), oid.clone())).or_insert_with(|| Slot {
-                id: Id::new(),
-                commit: CommitCounter::default(),
-                sig,
-                partial: None,
-            });
-            if slot.sig != sig {
-                // Only the client's pixels or the blur changed: repaint only
-                // what changed, as far as it is known.
-                let same_place = (slot.sig.2, slot.sig.3, slot.sig.4, slot.sig.5) == (sig.2, sig.3, sig.4, sig.5);
-                let mut damage: Option<Vec<Rectangle<i32, Physical>>> = same_place.then(Vec::new);
-                if let Some(d) = damage.as_mut() {
-                    if slot.sig.0 != sig.0 {
-                        let size = Rectangle::from_size(geo.size);
-                        d.extend(
-                            f.inner
-                                .damage_since(Scale::from(scale), Some(slot.sig.0))
-                                .iter()
-                                .filter_map(|r| r.intersection(size)),
-                        );
-                    }
+            None => chain_failed = true,
+        }
+    }
+    if live {
+        // A failed blur, or a surface that cannot be masked, counts against
+        // BlurActive even when others on this screen get blur.
+        let capable = if chain_failed { Some(false) } else { Some(!refused) };
+        state.blur.capable.insert(name.clone(), capable);
+    }
+
+    let mut seen: std::collections::HashSet<ObjectId> = std::collections::HashSet::new();
+    let mut drew_backdrop = false;
+    let mut backdrops: Vec<(usize, BlurElement)> = Vec::new();
+    for (c, group) in chains {
+        let l1 = c.tex.size();
+        let halfpixel = [0.5 / l1.w.max(1) as f32, 0.5 / l1.h.max(1) as f32];
+        let (fw, fh) = (c.full.w.max(1) as f32, c.full.h.max(1) as f32);
+        for f in group {
+            drew_backdrop = true;
+            let geo = f.geo;
+            let clip = match f.target.clip {
+                Some(cl) => {
+                    // f64 sums: the window geometry is the client's to set.
+                    let (w, h) = (f64::from(f.logical.w.max(1)), f64::from(f.logical.h.max(1)));
+                    let (x, y) = (f64::from(cl.loc.x), f64::from(cl.loc.y));
+                    [
+                        (x / w).clamp(0.0, 1.0) as f32,
+                        (y / h).clamp(0.0, 1.0) as f32,
+                        ((x + f64::from(cl.size.w)) / w).clamp(0.0, 1.0) as f32,
+                        ((y + f64::from(cl.size.h)) / h).clamp(0.0, 1.0) as f32,
+                    ]
                 }
-                if slot.sig.1 != sig.1 {
-                    match (&redraw_damage, damage.as_mut()) {
-                        (Some(r), Some(d)) if slot.sig.1 == generation_before => d.extend(local_damage(r, geo)),
-                        _ => damage = None,
+                None => [0.0, 0.0, 1.0, 1.0],
+            };
+            let (x, y, w, h) = (geo.loc.x as f32 / fw, geo.loc.y as f32 / fh, geo.size.w as f32 / fw, geo.size.h as f32 / fh);
+            let blur_rect = [x, y, w, h];
+            let mask_range = [f.target.mask.0, f.target.mask.1];
+            let sig: Sig = (
+                f.commit,
+                c.generation,
+                [geo.loc.x, geo.loc.y, geo.size.w, geo.size.h],
+                clip.map(f32::to_bits),
+                [f.target.mask.0.to_bits(), f.target.mask.1.to_bits()],
+                f.alpha.to_bits(),
+            );
+            let oid = f.target.surface.id();
+            let (id, commit, partial) = if live {
+                let slot = state.blur.slots.entry((name.clone(), oid.clone())).or_insert_with(|| Slot {
+                    id: Id::new(),
+                    commit: CommitCounter::default(),
+                    sig,
+                    partial: None,
+                });
+                if slot.sig != sig {
+                    // Only the client's pixels or the blur changed: repaint only
+                    // what changed, as far as it is known.
+                    let same_place = (slot.sig.2, slot.sig.3, slot.sig.4, slot.sig.5) == (sig.2, sig.3, sig.4, sig.5);
+                    let mut damage: Option<Vec<Rectangle<i32, Physical>>> = same_place.then(Vec::new);
+                    if let Some(d) = damage.as_mut() {
+                        if slot.sig.0 != sig.0 {
+                            let size = Rectangle::from_size(geo.size);
+                            d.extend(
+                                f.inner
+                                    .damage_since(Scale::from(scale), Some(slot.sig.0))
+                                    .iter()
+                                    .filter_map(|r| r.intersection(size)),
+                            );
+                        }
                     }
+                    if slot.sig.1 != sig.1 {
+                        match (&c.redraw_damage, damage.as_mut()) {
+                            (Some(r), Some(d)) if slot.sig.1 == c.generation_before => d.extend(local_damage(r, geo)),
+                            _ => damage = None,
+                        }
+                    }
+                    slot.partial = damage.map(|d| (slot.commit, d));
+                    slot.sig = sig;
+                    slot.commit.increment();
                 }
-                slot.partial = damage.map(|d| (slot.commit, d));
-                slot.sig = sig;
-                slot.commit.increment();
-            }
-            seen.insert(oid);
-            (slot.id.clone(), slot.commit, slot.partial.clone())
-        } else {
-            // The live identity when the picture is the live one; else an
-            // element of its own, which the capture's tracker draws in full.
-            match state.blur.slots.get(&(name.clone(), oid)) {
-                Some(slot) if slot.sig == sig => (slot.id.clone(), slot.commit, slot.partial.clone()),
-                _ => (Id::new(), CommitCounter::default(), None),
-            }
-        };
-        let element = BlurElement {
-            id,
-            commit,
-            geo,
-            mask: f.mask,
-            src: f.src,
-            alpha: f.alpha,
-            blur: blur_tex.clone(),
-            program: programs.composite.clone(),
-            blur_rect,
-            clip,
-            halfpixel,
-            offset,
-            mask_range,
-            y_inverted: f.y_inverted,
-            partial,
-        };
-        elements.insert(f.index + 1, wrap(element));
+                seen.insert(oid);
+                (slot.id.clone(), slot.commit, slot.partial.clone())
+            } else {
+                // The live identity when the picture is the live one; else an
+                // element of its own, which the capture's tracker draws in full.
+                match state.blur.slots.get(&(name.clone(), oid)) {
+                    Some(slot) if slot.sig == sig => (slot.id.clone(), slot.commit, slot.partial.clone()),
+                    _ => (Id::new(), CommitCounter::default(), None),
+                }
+            };
+            backdrops.push((
+                f.index,
+                BlurElement {
+                    id,
+                    commit,
+                    geo,
+                    mask: f.mask,
+                    src: f.src,
+                    alpha: f.alpha,
+                    blur: c.tex.clone(),
+                    program: programs.composite.clone(),
+                    blur_rect,
+                    clip,
+                    halfpixel,
+                    offset,
+                    mask_range,
+                    y_inverted: f.y_inverted,
+                    partial,
+                },
+            ));
+        }
+    }
+    // From the back, so the indices of the ones still to come stay put.
+    backdrops.sort_by_key(|(i, _)| std::cmp::Reverse(*i));
+    for (i, element) in backdrops {
+        elements.insert(i + 1, wrap(element));
     }
     if live {
         state.blur.slots.retain(|(o, s), _| o != &name || seen.contains(s));
@@ -1980,6 +1935,180 @@ where
         Some(Work::Redraw)
     } else {
         drew_backdrop.then_some(Work::Composite)
+    }
+}
+
+/// The suffix of the cache key for a screen's second blur (see [`split_at`]).
+/// Connector names have no `#`.
+const BACK_GROUP: &str = "#back";
+
+/// The screen a cache key belongs to.
+fn screen_of(cache: &str) -> &str {
+    cache.strip_suffix(BACK_GROUP).unwrap_or(cache)
+}
+
+/// Where to split the blurred surfaces into a front and a back group, if at all:
+/// the index of the back-most element `between` them (index, geometry) that
+/// lies within the blur's reach of a blurred surface behind it. `targets` are
+/// the blurred surfaces' indices with their reach, front-most first. Surfaces
+/// behind the split get a blur of their own, which leaves the elements in front
+/// of them out. `None` (the common case) means one blur serves them all.
+fn split_at(targets: &[(usize, Rectangle<i32, Physical>)], between: impl Iterator<Item = (usize, Rectangle<i32, Physical>)>) -> Option<usize> {
+    let mut split = None;
+    for (i, geo) in between {
+        if geo.is_empty() {
+            continue;
+        }
+        if targets.iter().any(|(t, reach)| *t > i && overlaps64(*reach, geo)) {
+            split = Some(i);
+        }
+    }
+    split
+}
+
+/// What [`chain`] needs to know about the blur it is to get.
+struct ChainJob<'a> {
+    /// The cache key: the screen's name, or with [`BACK_GROUP`] for its second blur.
+    cache: &'a str,
+    name: &'a str,
+    key: TexKey,
+    offset: f32,
+    reach: i32,
+    scale: f64,
+    full: (i32, i32),
+    context: &'a ContextId<GlesTexture>,
+    now: Instant,
+    live: bool,
+}
+
+/// A blur ready for the composite.
+struct Chain {
+    tex: GlesTexture,
+    full: Size<i32, Physical>,
+    generation: u64,
+    /// The generation the backdrops showed before this frame.
+    generation_before: u64,
+    /// What a redraw changed, output-local, when that is known: the damage that
+    /// caused it, grown by the blur's reach. `None` when all of it changed.
+    redraw_damage: Option<Vec<Rectangle<i32, Physical>>>,
+    redrew: bool,
+}
+
+/// Get the blur of `below` for `job`: from the cache when it still shows this
+/// scene, else drawn now. A live frame keeps the cache; a capture reads it and
+/// changes nothing (see [`Pass::Capture`]). `None` when there is no blur to
+/// draw with (a failed draw).
+fn chain<E: RenderElement<GlesRenderer>>(
+    state: &mut TheCore,
+    renderer: &mut GlesRenderer,
+    programs: &Programs,
+    job: &ChainJob<'_>,
+    below: &[Ref<'_, E>],
+    reach_area: &[Rectangle<i32, Physical>],
+) -> Option<Chain> {
+    let (key, scale, full, now) = (job.key, job.scale, job.full, job.now);
+    if job.live {
+        let entry = state
+            .blur
+            .outputs
+            .entry(job.cache.to_string())
+            .or_insert_with(|| OutputBlur::new(job.context.clone(), full, scale, now));
+        if entry.context != *job.context {
+            *entry = OutputBlur::new(job.context.clone(), full, scale, now);
+        }
+        entry.last_used = now;
+        entry.in_use = true;
+        let generation_before = entry.generation;
+        if entry.tracker_for != (full, scale.to_bits()) {
+            entry.tracker = OutputDamageTracker::new(full, scale, Transform::Normal);
+            entry.tracker_for = (full, scale.to_bits());
+            entry.key = None;
+        }
+        match entry.tracker.damage_output(1, below) {
+            Ok((Some(damage), _)) => entry.stale.add(damage),
+            Ok((None, _)) => {}
+            Err(_) => entry.key = None,
+        }
+        if entry.failed.is_some_and(|k| k != key) {
+            entry.failed = None;
+        }
+        if entry.failed.is_some() {
+            return None;
+        }
+        let mut redrew = false;
+        let mut redraw_damage = None;
+        if entry.tex.is_none() || must_redraw(entry.key, key, &entry.stale, reach_area) {
+            let partial = entry.tex.is_some() && entry.key == Some(key);
+            match draw_blur(renderer, programs, below, scale, key, job.offset, entry.tex.take()) {
+                Ok(tex) => {
+                    if partial {
+                        redraw_damage = Some(entry.stale.rects.iter().map(|r| expand(*r, job.reach)).collect());
+                    }
+                    state.blur.generation += 1;
+                    entry.tex = Some(tex);
+                    entry.key = Some(key);
+                    entry.stale.clear();
+                    entry.generation = state.blur.generation;
+                    entry.last_redraw = now;
+                    redrew = true;
+                }
+                Err(e) => {
+                    tracing::warn!(output = %job.name, error = ?e, "blur: drawing the blur failed; no blur on this screen until it changes");
+                    entry.failed = Some(key);
+                    entry.key = None;
+                    return None;
+                }
+            }
+        } else if now.saturating_duration_since(entry.last_redraw) > SCENE_FREE {
+            if let Some(tex) = entry.tex.as_mut() {
+                tex.scene = None;
+            }
+        }
+        entry.behind = behind_sig(below, reach_area, scale);
+        let tex = entry.tex.as_ref()?;
+        let level1 = tex.levels.first()?;
+        Some(Chain {
+            tex: level1.clone(),
+            full: tex.full,
+            generation: entry.generation,
+            generation_before,
+            redraw_damage,
+            redrew,
+        })
+    } else {
+        // A screen whose blur failed shows none, so its capture shows none
+        // either. The cache only serves when it shows this scene: nothing
+        // behind changed within reach since the last live frame, and no damage
+        // it held back is in reach now.
+        let current = |o: &OutputBlur| {
+            o.key == Some(key)
+                && o.tex.as_ref().is_some_and(|t| !t.levels.is_empty())
+                && !o.stale.hits(reach_area)
+                && o.behind == behind_sig(below, reach_area, scale)
+        };
+        let cached = |tex: &BlurTextures, generation: u64| Chain {
+            tex: tex.levels[0].clone(),
+            full: tex.full,
+            generation,
+            generation_before: generation,
+            redraw_damage: None,
+            redrew: false,
+        };
+        match state.blur.outputs.get(job.cache).filter(|o| o.context == *job.context) {
+            Some(o) if o.failed.is_some() => None,
+            Some(o) if current(o) => Some(cached(o.tex.as_ref()?, o.generation)),
+            // Not drawn on this GPU yet (another GPU, or before the first live
+            // blur frame), or the screen changed since: a throwaway blur, with a
+            // generation no live frame uses.
+            _ => match draw_blur(renderer, programs, below, scale, key, job.offset, None) {
+                Ok(tex) if !tex.levels.is_empty() => Some(cached(&tex, u64::MAX)),
+                Ok(_) => None,
+                Err(e) => {
+                    tracing::warn!(output = %job.name, error = ?e, "blur: drawing the blur for a capture failed");
+                    None
+                }
+            },
+        }
     }
 }
 
@@ -2271,6 +2400,33 @@ mod tests {
         assert!(screens_changed(&mirrored, &extended));
         let other_primary = Screens { primary: Some("DP-2".into()), ..extended.clone() };
         assert!(screens_changed(&extended, &other_primary), "same screens, another primary");
+    }
+
+    #[test]
+    fn one_blur_unless_something_sits_between() {
+        let reach = 80;
+        // A popover (index 2) in front of its bar (index 6).
+        let popover = (2, expand(r(100, 40, 300, 400), reach));
+        let bar = (6, expand(r(0, 0, 2560, 32), reach));
+        // The common case: nothing but the two of them, or something between
+        // them far from the bar: one blur.
+        assert_eq!(split_at(&[popover, bar], std::iter::empty()), None);
+        assert_eq!(split_at(&[popover, bar], [(4, r(1000, 1000, 50, 50))].into_iter()), None);
+        // Something between them only near the popover, which is in front of
+        // it, does not count either.
+        let far_bar = (6, expand(r(0, 1400, 2560, 40), reach));
+        assert_eq!(split_at(&[popover, far_bar], [(4, r(120, 60, 50, 50))].into_iter()), None);
+        // A translucent surface between them, within the bar's reach: the bar
+        // gets a blur of its own, split at the back-most such surface.
+        assert_eq!(split_at(&[popover, bar], [(3, r(10, 10, 50, 50)), (5, r(500, 20, 50, 50))].into_iter()), Some(5));
+        // Empty elements never split.
+        assert_eq!(split_at(&[popover, bar], [(4, r(10, 10, 0, 0))].into_iter()), None);
+    }
+
+    #[test]
+    fn a_second_blur_belongs_to_its_screen() {
+        assert_eq!(screen_of("DP-1"), "DP-1");
+        assert_eq!(screen_of(&format!("DP-1{BACK_GROUP}")), "DP-1");
     }
 
     #[test]
