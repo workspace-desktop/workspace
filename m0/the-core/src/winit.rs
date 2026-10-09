@@ -261,7 +261,8 @@ pub fn init_winit(
                         }
                         Ok((renderer, mut framebuffer)) => {
                         bound_once = true;
-                        let res = if state.overview_render_active() || { if state.ws_slide.is_some() && !state.ws_slide_anim_active() { state.ws_slide = None; /* ws_slide settled */ } state.ws_slide_active_for(&output) } {
+                        state.ws_slide_tick();
+                        let res = if state.overview_render_active() || state.ws_slide_active_for(&output) {
                             // Overview mode: the scene is recomposed (backdrop, the
                             // shrunken rounded tile, the workspace strip, the bar on
                             // top) — hand the damage tracker the overview's element
@@ -274,8 +275,8 @@ pub fn init_winit(
                                     state, renderer, &output, t, false,
                                 )
                             } else {
-                                // Workspace-switch slide: both workspaces glide over
-                                // a static wallpaper (clears state.ws_slide when done).
+                                // Workspace-switch slide: the workspaces on screen glide
+                                // over a static wallpaper.
                                 crate::overview::slide_elements::<GlesRenderer>(
                                     state, renderer, &output,
                                 )

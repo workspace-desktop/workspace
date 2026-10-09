@@ -103,7 +103,7 @@ pub fn ease_out(t: f64) -> f64 {
 /// `THESHELL_ANIMATION_SCALE`: every duration here is multiplied by it. A
 /// debugging and accessibility aid (10 slows the animations ten times so a
 /// screenshot can catch them); read once, 1 when unset or not a number.
-fn animation_scale() -> f64 {
+pub(crate) fn animation_scale() -> f64 {
     use std::sync::OnceLock;
     static SCALE: OnceLock<f64> = OnceLock::new();
     *SCALE.get_or_init(|| {
