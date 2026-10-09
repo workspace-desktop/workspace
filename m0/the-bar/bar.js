@@ -149,7 +149,7 @@ app.connect('activate', () => {
     function syncBars() {
         const config = loadConfig(SELF_DIR);
         applyAccent(config);
-        _shellCfg = config.shell ?? null;
+        if (!config.unreadable) _shellCfg = config.shell ?? null;
         const want = config.bars.filter((b) => b.enabled);
         log(`the-bar: config has ${config.bars.length} bar(s), ${want.length} enabled`);
 

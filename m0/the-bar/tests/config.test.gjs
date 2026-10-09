@@ -66,6 +66,14 @@ try {
     assert(d.transparency === null && d.blur === null, 'null inherits');
     assert(tl.shell && tl.shell.transparency === 0.4, 'shell is passed through');
 
+    // A half-written file is flagged so the translucency keeps its last state;
+    // a parsed file whose bars fall back still carries its `shell`.
+    GLib.file_set_contents(path, '{ "shell": { "transparency": 0.4 }, "bars": [');
+    assert(loadConfig(null).unreadable === true, 'a file that does not parse is flagged unreadable');
+    GLib.file_set_contents(path, '{"version":1,"shell":{"transparency":0.4},"bars":"oops"}');
+    const fb = loadConfig(null);
+    assert(!fb.unreadable && fb.shell && fb.shell.transparency === 0.4, 'a bars fallback keeps shell');
+
     // The write guards compare this before and after; a helper that always
     // answers null (it did once, for want of an import) makes them blind.
     const stamp = fileMtime(path);

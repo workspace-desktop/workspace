@@ -11,7 +11,7 @@ import Gio from 'gi://Gio';
 
 import {
     page, group, row, comboRow, switchRow, spinRow, sliderRow, dim, readFile, readConfig, writeConfigPatch, mutateConfig, ROOT,
-    debounce, shellConfig, patchShell, watchBlurActive,
+    debounce, shellConfig, patchShell, watchBlurActive, activeConfig,
 } from '../lib/widgets.js';
 import { MAX_TRANSPARENCY, MIN_STRENGTH, MAX_STRENGTH, shellTranslucency } from '../../the-theme/translucency.js';
 import { trialApply } from '../lib/trial.js';
@@ -337,6 +337,8 @@ function translucencyGroup(ctx) {
     g.connect('map', () => {
         strengthWrite.flush();
         transWrite.flush();
+        // A corrupt or half-written file keeps what the controls show.
+        if (activeConfig() === 'corrupt') return;
         const cur = current();
         reverting = true;
         blurR._switch.set_active(cur.blur);

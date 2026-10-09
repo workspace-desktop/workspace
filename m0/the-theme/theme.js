@@ -188,18 +188,32 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false,
     // Each provider reloads only when its CSS text changed, so the bar's
     // frequent config writes do not restyle every surface.
     let accentLoaded = null;
+    // Defaults only when no config exists. An unreadable or half-written file
+    // (an editor mid-save) keeps the last state that parsed, as the Core does
+    // with its blur settings, so the surfaces do not flash to the defaults.
+    let parsedOnce = false;
     const loadConfigCss = () => {
         let hex = DEFAULT_ACCENT;
         let shell = null;
-        try {
-            const [ok, bytes] = GLib.file_get_contents(activeConfigPath());
-            if (ok) {
-                const cfg = JSON.parse(new TextDecoder().decode(bytes));
-                shell = cfg && typeof cfg.shell === 'object' ? cfg.shell : null;
-                const a = shell?.accent;
-                if (typeof a === 'string' && /^#[0-9a-fA-F]{6}$/.test(a.trim())) hex = a.trim();
+        const active = activeConfigPath();
+        if (GLib.file_test(active, GLib.FileTest.EXISTS)) {
+            let cfg;
+            try {
+                const [ok, bytes] = GLib.file_get_contents(active);
+                cfg = ok ? JSON.parse(new TextDecoder().decode(bytes)) : undefined;
+            } catch (e) {
+                cfg = undefined;
             }
-        } catch (e) { /* unreadable/invalid config -> default accent and translucency */ }
+            if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+                if (parsedOnce) return;
+                cfg = {}; // nothing good seen yet: the defaults
+            } else {
+                parsedOnce = true;
+            }
+            shell = cfg.shell && typeof cfg.shell === 'object' ? cfg.shell : null;
+            const a = shell?.accent;
+            if (typeof a === 'string' && /^#[0-9a-fA-F]{6}$/.test(a.trim())) hex = a.trim();
+        }
         if (hex !== accentLoaded) {
             accentLoaded = hex;
             try {
