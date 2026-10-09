@@ -1140,7 +1140,7 @@ fn overlaps64(a: Rectangle<i32, Physical>, b: Rectangle<i32, Physical>) -> bool 
 }
 
 /// A fingerprint of what is drawn behind the blurred surfaces within the blur's
-/// reach: every element's id, commit and place there. Linear in the elements:
+/// reach: every element's id, commit, place and alpha there. Linear in the elements:
 /// each one is checked against at most [`MAX_TARGETS`] reach rectangles. Equal fingerprints mean
 /// the cached blur still shows this scene.
 fn behind_sig<E: Element>(below: &[E], reach: &[Rectangle<i32, Physical>], scale: f64) -> u64 {
@@ -1154,6 +1154,8 @@ fn behind_sig<E: Element>(below: &[E], reach: &[Rectangle<i32, Physical>], scale
         e.id().hash(&mut h);
         e.current_commit().distance(Some(CommitCounter::default())).hash(&mut h);
         [g.loc.x, g.loc.y, g.size.w, g.size.h].hash(&mut h);
+        // The alpha it is drawn with (the overview fades things), to 1/1024.
+        ((e.alpha().clamp(0.0, 1.0) * 1024.0).round() as u16).hash(&mut h);
     }
     h.finish()
 }
@@ -1361,20 +1363,17 @@ fn targets(state: &TheCore, view: &Output, cfg: &BlurCfg) -> (Vec<Target>, bool)
 /// interval later and costs about nothing here; one that misses the vblank costs
 /// a whole interval more. So with fenced page flips this sees GPU time that the
 /// CPU never waits for. `refresh_mhz` as in `wl_output` (60000 for 60 Hz).
-/// A flip that took longer than [`FLIP_SAMPLE_MAX`] was a stall (a screen
-/// powering down, a lost event) and only its compose time counts, which is
-/// always a sample: a frame whose blur work alone took that long must reach
-/// the guard.
+/// The latency counts up to [`FLIP_SAMPLE_MAX`]: a long one may be a slow GPU
+/// as well as a stall (a lost event; the paths that complete a flip without a
+/// real one give no sample at all), and the guard's sustain rule and median
+/// keep a one-off stall from tripping it.
 pub fn flip_cost(latency: Duration, composed: Duration, refresh_mhz: i32) -> Duration {
-    if latency > FLIP_SAMPLE_MAX {
-        return composed;
-    }
     let interval = Duration::from_micros(1_000_000_000 / u64::from(refresh_mhz.clamp(1_000, 1_000_000).unsigned_abs()));
-    latency.saturating_sub(interval).max(composed)
+    latency.min(FLIP_SAMPLE_MAX).saturating_sub(interval).max(composed)
 }
 
-/// A flip slower than this says nothing about the blur's cost.
-const FLIP_SAMPLE_MAX: Duration = Duration::from_millis(250);
+/// The most one flip's latency counts for.
+const FLIP_SAMPLE_MAX: Duration = Duration::from_secs(1);
 
 /// Called by the winit backend after a live frame on `output` was presented:
 /// `took` is its cost as [`flip_cost`] gives it, `redrew` whether it did blur
@@ -1614,8 +1613,23 @@ where
         }
         return false;
     }
-    // Whether this screen's GPU can blur at all. Only blur that is on asks, so
-    // the shaders compile on first use.
+    // Only surfaces that can get a backdrop decide what is blurred and when.
+    // Surfaces left out (over the cap or the pixel budget) get no backdrop, so
+    // they count like refused ones: BlurActive must not promise them blur.
+    let (wanted, capped) = targets(state, view, cfg);
+    if wanted.is_empty() {
+        // No shell surface here wants blur: this screen has no say in BlurActive.
+        if live {
+            state.blur.capable.insert(name.clone(), None);
+            if let Some(o) = state.blur.outputs.get_mut(&name) {
+                o.in_use = false;
+            }
+            arm_expiry(state);
+        }
+        return false;
+    }
+    // Whether this screen's GPU can blur at all. Only blur that is on and
+    // wanted asks, so the shaders compile on first use.
     let programs = if renderer_is_software(renderer) { None } else { programs(renderer) };
     let Some(programs) = programs else {
         if live {
@@ -1626,11 +1640,6 @@ where
     };
     let Some(full) = output_full(view) else { return false };
     let scale = view.current_scale().fractional_scale();
-
-    // Only surfaces that can get a backdrop decide what is blurred and when.
-    // Surfaces left out (over the cap or the pixel budget) get no backdrop, so
-    // they count like refused ones: BlurActive must not promise them blur.
-    let (wanted, capped) = targets(state, view, cfg);
     let mut found: Vec<Found> = Vec::new();
     let mut refused = capped;
     if !wanted.is_empty() {
@@ -2236,11 +2245,10 @@ mod tests {
         assert!(flip_cost(Duration::from_micros(20_800), ms(1), 144_000) <= GUARD_BUDGET);
         assert!(flip_cost(ms(28), ms(1), 144_000) > GUARD_BUDGET);
         // A flip held up for seconds (a screen powering down) is no sample.
-        // A flip held up for seconds (a screen powering down) counts only its
-        // cheap compose time...
-        assert_eq!(flip_cost(Duration::from_secs(3), ms(2), 60_000), ms(2));
-        // ...but a compose that itself took 400 ms counts in full.
-        assert_eq!(flip_cost(ms(420), ms(400), 60_000), ms(400));
+        // A flip held up for seconds counts for at most a second.
+        assert!(flip_cost(Duration::from_secs(3), ms(2), 60_000) < Duration::from_secs(1));
+        // A compose that itself took 400 ms counts in full.
+        assert!(flip_cost(ms(420), ms(400), 60_000) >= ms(400));
         // A nonsense refresh rate does not divide by zero.
         let _ = flip_cost(ms(17), ms(1), 0);
         let _ = flip_cost(ms(17), ms(1), -5);
@@ -2425,6 +2433,31 @@ mod tests {
             stepped = stepped.or(g.record("DP-1", t, cost));
         }
         assert_eq!(stepped, Some(GuardLevel::Reduced));
+    }
+
+    #[test]
+    fn slow_gpu_flips_trip_the_guard_and_one_stall_does_not() {
+        // 300 ms from start to flip, 2 ms to compose: the GPU is the slow part.
+        let mut g = Guard::default();
+        let mut t = Instant::now();
+        let mut stepped = None;
+        for _ in 0..8 {
+            t += Duration::from_millis(300);
+            let cost = flip_cost(Duration::from_millis(300), Duration::from_millis(2), 60_000);
+            stepped = stepped.or(g.record("DP-1", t, cost));
+        }
+        assert_eq!(stepped, Some(GuardLevel::Reduced));
+        // A healthy screen with one 2 s stall among its frames does not.
+        let mut g = Guard::default();
+        let mut t = Instant::now();
+        for i in 0..240 {
+            t += Duration::from_millis(16);
+            let latency = if i == 100 { Duration::from_secs(2) } else { Duration::from_millis(16) };
+            assert_eq!(g.record("DP-1", t, flip_cost(latency, Duration::from_millis(2), 60_000)), None);
+        }
+        // Nor does a stall alone.
+        let mut g = Guard::default();
+        assert_eq!(g.record("DP-1", Instant::now(), flip_cost(Duration::from_secs(2), Duration::from_millis(2), 60_000)), None);
     }
 
     #[test]
