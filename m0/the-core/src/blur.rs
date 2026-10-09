@@ -257,7 +257,7 @@ pub fn surface_mask(cfg: &BlurCfg, namespace: &str, layer: Layer) -> Option<(f32
 /// Whether a `GL_RENDERER` string names a software rasteriser.
 pub fn is_software_renderer(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    n.is_empty() || ["llvmpipe", "softpipe", "swrast", "software"].iter().any(|s| n.contains(s))
+    n.is_empty() || ["llvmpipe", "softpipe", "swrast", "swiftshader", "software"].iter().any(|s| n.contains(s))
 }
 
 // ---------------------------------------------------------------------------
@@ -353,8 +353,11 @@ pub enum GuardLevel {
 const GUARD_WINDOW: Duration = Duration::from_secs(2);
 /// The guard steps down when the median frame that redrew the blur took longer.
 const GUARD_BUDGET: Duration = Duration::from_millis(14);
-/// Fewer frames than this in the window are not enough to judge.
-const GUARD_MIN_SAMPLES: usize = 12;
+/// Fewer frames than this in the window are not enough to judge. Kept low on
+/// purpose: a GPU so slow that blur frames come at a few per second must still
+/// trip the guard. What makes a judgement sustained is that the frames span
+/// most of the window.
+const GUARD_MIN_SAMPLES: usize = 3;
 
 /// Watches how long frames take that redraw the blur. When their median over
 /// [`GUARD_WINDOW`] stays above [`GUARD_BUDGET`] on any output, blur steps down
@@ -389,8 +392,8 @@ impl Guard {
         while window.front().is_some_and(|(t, _)| at.saturating_duration_since(*t) > GUARD_WINDOW) {
             window.pop_front();
         }
-        // Long enough to call sustained: the window holds frames from most of
-        // the last two seconds.
+        // Long enough to call sustained: the window holds at least a few frames,
+        // spread over most of the last two seconds.
         let span = window.front().map_or(Duration::ZERO, |(t, _)| at.saturating_duration_since(*t));
         if window.len() < GUARD_MIN_SAMPLES || span < GUARD_WINDOW.mul_f32(0.9) {
             return None;
@@ -956,6 +959,8 @@ pub struct BlurElement {
     mask_range: [f32; 2],
     /// The mask buffer is y-inverted (see the composite shader's `vflip`).
     y_inverted: bool,
+    /// See [`Slot::partial`].
+    partial: Option<(CommitCounter, Vec<Rectangle<i32, Physical>>)>,
 }
 
 impl Element for BlurElement {
@@ -976,10 +981,10 @@ impl Element for BlurElement {
     }
 
     fn damage_since(&self, _scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
-        if commit == Some(self.commit) {
-            DamageSet::default()
-        } else {
-            DamageSet::from_slice(&[Rectangle::from_size(self.geo.size)])
+        match &self.partial {
+            _ if commit == Some(self.commit) => DamageSet::default(),
+            Some((before, damage)) if commit == Some(*before) => DamageSet::from_slice(damage),
+            _ => DamageSet::from_slice(&[Rectangle::from_size(self.geo.size)]),
         }
     }
 
@@ -1057,6 +1062,9 @@ struct Slot {
     id: Id,
     commit: CommitCounter,
     sig: Sig,
+    /// What changed with the last commit step, as `(commit before it, damage)`,
+    /// so the output's tracker repaints only that. `None` means all of it.
+    partial: Option<(CommitCounter, Vec<Rectangle<i32, Physical>>)>,
 }
 
 /// Everything a backdrop's pixels depend on: the surface buffer's commit, the
@@ -1150,7 +1158,7 @@ pub struct BlurState {
     /// Per screen, whether its last live frame could blur: a renderer that is
     /// not software GL, shaders that compiled, and no failed blur draw since
     /// its key last changed. See [`blur_active`].
-    capable: HashMap<String, bool>,
+    capable: HashMap<String, Option<bool>>,
     /// The `BlurActive` value last published on the bus (false at start, like
     /// the bus).
     published: bool,
@@ -1235,15 +1243,19 @@ impl BlurState {
     }
 }
 
-/// What `BlurActive` says: blur is on in the config, the guard has not turned
-/// it off, and every screen that drew a live frame can draw blur. Any screen
-/// can show a shell surface, and a translucent one on a screen without blur
-/// would be hard to read, so one screen that cannot blur (software GL, failed
-/// shaders, a failed blur draw) keeps it false. Each screen's entry only
-/// changes when its GPU or its blur fails or recovers, so the property does
-/// not flip from frame to frame.
-fn blur_active(enabled: bool, level: GuardLevel, capable: &HashMap<String, bool>) -> bool {
-    enabled && level != GuardLevel::Off && !capable.is_empty() && capable.values().all(|c| *c)
+/// What `BlurActive` says. Per screen, `Some(true)` means its last live frame
+/// drew a blurred backdrop, `Some(false)` that it cannot blur (software GL,
+/// failed shaders, a failed blur draw, or shell surfaces whose buffers cannot
+/// be masked), and `None` that it shows no shell surface that wants blur. It
+/// is true when blur is on, the guard has not turned it off, some screen drew
+/// a backdrop and no screen cannot: a translucent shell surface on a screen
+/// without blur would be hard to read. Each entry changes only when a screen's
+/// blur starts, fails or recovers, so the property does not flip per frame.
+fn blur_active(enabled: bool, level: GuardLevel, capable: &HashMap<String, Option<bool>>) -> bool {
+    enabled
+        && level != GuardLevel::Off
+        && capable.values().any(|c| *c == Some(true))
+        && !capable.values().any(|c| *c == Some(false))
 }
 
 /// Log a reason a surface got no blur, once per reason for the session.
@@ -1366,6 +1378,7 @@ where
     let cfg = blur_config();
     let redrew = apply_inner(state, renderer, output, view, elements, pass, &wrap, &cfg);
     if pass == Pass::Live {
+        state.perf.blur_kib = (state.blur.texture_bytes() / 1024) as u64;
         let active = blur_active(cfg.enabled, state.blur.guard.level(), &state.blur.capable);
         publish(state, active);
     }
@@ -1381,51 +1394,137 @@ struct Found {
     mask: GlesTexture,
     src: Rectangle<f64, BufferCoords>,
     commit: CommitCounter,
+    /// The surface's own element, for its damage since an older commit.
+    inner: WaylandSurfaceRenderElement<GlesRenderer>,
     y_inverted: bool,
     /// The surface's size at scale 1 (its logical size), for a popup's clip.
     logical: Size<i32, Physical>,
 }
 
-/// Find `t` in `elements` and check it can be masked. `None`, with the reason
-/// logged once, when the surface is not in the frame or cannot get blur.
-fn find<E: Element>(renderer: &mut GlesRenderer, elements: &[E], t: Target, scale: f64) -> Option<Found> {
+/// What [`find`] made of a target.
+enum Lookup {
+    /// Not drawn this frame (no buffer yet, hidden, on another screen).
+    Absent,
+    /// Drawn, but it cannot get a backdrop (the reason is logged once).
+    Refused,
+    Found(Box<Found>),
+}
+
+/// Find `t` in the frame through `index` (element id to position) and check it
+/// can be masked.
+fn find<E: Element>(
+    renderer: &mut GlesRenderer,
+    elements: &[E],
+    index: &HashMap<&Id, usize>,
+    t: Target,
+    scale: f64,
+) -> Lookup {
     let id = Id::from_wayland_resource(&t.surface);
-    let index = elements.iter().position(|e| e.id() == &id)?;
-    let geo = elements[index].geometry(Scale::from(scale));
+    let Some(&at) = index.get(&id) else { return Lookup::Absent };
+    let geo = elements[at].geometry(Scale::from(scale));
     if geo.is_empty() || !t.surface.is_alive() {
-        return None;
+        return Lookup::Absent;
     }
     if !sane(geo) || t.clip.is_some_and(|c| !sane(c)) {
         log_skip_once("geometry out of range");
-        return None;
+        return Lookup::Refused;
     }
-    let inner = smithay::wayland::compositor::with_states(&t.surface, |states| {
+    let Some(inner) = smithay::wayland::compositor::with_states(&t.surface, |states| {
         WaylandSurfaceRenderElement::<GlesRenderer>::from_surface(renderer, &t.surface, states, (0.0, 0.0).into(), 1.0, Kind::Unspecified)
     })
     .ok()
-    .flatten()?;
+    .flatten() else {
+        return Lookup::Absent;
+    };
     // A solid-colour buffer has no texture to mask with, and a rotated buffer
     // would need the mask mapped another way; neither is how the shell draws.
     let WaylandSurfaceTexture::Texture(mask) = inner.texture() else {
         log_skip_once("single-colour buffer");
-        return None;
+        return Lookup::Refused;
     };
     if inner.transform() != Transform::Normal {
         log_skip_once("rotated or flipped buffer");
-        return None;
+        return Lookup::Refused;
     }
-    Some(Found {
-        index,
+    let mask = mask.clone();
+    Lookup::Found(Box::new(Found {
+        index: at,
         geo,
         // The surface's alpha in this frame (the overview fades some in).
-        alpha: elements[index].alpha(),
-        mask: mask.clone(),
+        alpha: elements[at].alpha(),
+        y_inverted: mask.is_y_inverted(),
+        mask,
         src: inner.src(),
         commit: inner.current_commit(),
-        y_inverted: mask.is_y_inverted(),
         logical: inner.geometry(Scale::from(1.0)).size,
+        inner,
         target: t,
-    })
+    }))
+}
+
+/// At most this many blurred surfaces per screen and frame. The shell shows a
+/// handful; a client that names its layer like a shell surface and opens
+/// popups without end gets no more than this.
+const MAX_TARGETS: usize = 32;
+
+/// An element by reference, so the scene behind the blurred surfaces can be a
+/// list of picks from the frame without moving anything out of it.
+struct Ref<'a, E>(&'a E);
+
+impl<E: Element> Element for Ref<'_, E> {
+    fn id(&self) -> &Id {
+        self.0.id()
+    }
+    fn current_commit(&self) -> CommitCounter {
+        self.0.current_commit()
+    }
+    fn location(&self, scale: Scale<f64>) -> smithay::utils::Point<i32, Physical> {
+        self.0.location(scale)
+    }
+    fn src(&self) -> Rectangle<f64, BufferCoords> {
+        self.0.src()
+    }
+    fn transform(&self) -> Transform {
+        self.0.transform()
+    }
+    fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.0.geometry(scale)
+    }
+    fn damage_since(&self, scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
+        self.0.damage_since(scale, commit)
+    }
+    fn opaque_regions(&self, scale: Scale<f64>) -> smithay::backend::renderer::utils::OpaqueRegions<i32, Physical> {
+        self.0.opaque_regions(scale)
+    }
+    fn alpha(&self) -> f32 {
+        self.0.alpha()
+    }
+    fn kind(&self) -> Kind {
+        self.0.kind()
+    }
+}
+
+impl<R: Renderer, E: RenderElement<R>> RenderElement<R> for Ref<'_, E> {
+    fn draw(
+        &self,
+        frame: &mut R::Frame<'_, '_>,
+        src: Rectangle<f64, BufferCoords>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+    ) -> Result<(), R::Error> {
+        self.0.draw(frame, src, dst, damage, opaque_regions)
+    }
+}
+
+/// `damage` (output-local) where it falls on `geo`, relative to `geo`.
+fn local_damage(damage: &[Rectangle<i32, Physical>], geo: Rectangle<i32, Physical>) -> Vec<Rectangle<i32, Physical>> {
+    damage
+        .iter()
+        .filter(|d| overlaps64(**d, geo))
+        .filter_map(|d| d.intersection(geo))
+        .map(|d| Rectangle::new(d.loc - geo.loc, d.size))
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1482,12 +1581,9 @@ where
     // Whether this screen's GPU can blur at all. Only blur that is on asks, so
     // the shaders compile on first use.
     let programs = if renderer_is_software(renderer) { None } else { programs(renderer) };
-    if live {
-        let failed = state.blur.outputs.get(&name).is_some_and(|o| o.failed.is_some());
-        state.blur.capable.insert(name.clone(), programs.is_some() && !failed);
-    }
     let Some(programs) = programs else {
         if live {
+            state.blur.capable.insert(name.clone(), Some(false));
             state.blur.outputs.remove(&name);
         }
         return false;
@@ -1496,10 +1592,32 @@ where
     let scale = view.current_scale().fractional_scale();
 
     // Only surfaces that can get a backdrop decide what is blurred and when.
-    let mut found: Vec<Found> =
-        targets(state, view, cfg).into_iter().filter_map(|t| find(renderer, elements, t, scale)).collect();
-    let Some(back) = found.iter().map(|f| f.index).max() else {
+    let mut wanted = targets(state, view, cfg);
+    if wanted.len() > MAX_TARGETS {
+        log_skip_once("more blurred surfaces than one screen takes");
+        wanted.truncate(MAX_TARGETS);
+    }
+    let mut found: Vec<Found> = Vec::new();
+    let mut refused = false;
+    if !wanted.is_empty() {
+        let mut index: HashMap<&Id, usize> = HashMap::with_capacity(elements.len());
+        for (i, e) in elements.iter().enumerate() {
+            index.entry(e.id()).or_insert(i);
+        }
+        let index = index;
+        let mut picked: Vec<Found> = Vec::new();
+        for t in wanted {
+            match find(renderer, elements, &index, t, scale) {
+                Lookup::Found(f) => picked.push(*f),
+                Lookup::Refused => refused = true,
+                Lookup::Absent => {}
+            }
+        }
+        found = picked;
+    }
+    let Some(front) = found.iter().map(|f| f.index).min() else {
         if live {
+            state.blur.capable.insert(name.clone(), refused.then_some(false));
             if let Some(o) = state.blur.outputs.get_mut(&name) {
                 o.in_use = false;
             }
@@ -1507,7 +1625,12 @@ where
         }
         return false;
     };
-    let split = back + 1;
+    // The scene behind: everything behind the front-most blurred surface but
+    // the blurred surfaces themselves, so a surface drawn between two of them
+    // shows in the front one's blur.
+    let skip: std::collections::HashSet<usize> = found.iter().map(|f| f.index).collect();
+    let below: Vec<Ref<'_, E>> =
+        elements[front + 1..].iter().enumerate().filter(|(i, _)| !skip.contains(&(front + 1 + i))).map(|(_, e)| Ref(e)).collect();
 
     let strength = guarded_strength(cfg.strength, level);
     let (iterations, offset) = strength_params(strength);
@@ -1517,6 +1640,11 @@ where
     let context = renderer.context_id();
 
     let mut redrew = false;
+    // What a redraw changed, output-local, when that is known: the damage that
+    // caused it, grown by the blur's reach. `None` when all of it changed.
+    let mut redraw_damage: Option<Vec<Rectangle<i32, Physical>>> = None;
+    // The generation the backdrops showed before this frame.
+    let mut generation_before = 0;
     let (blur_tex, full_size, generation) = if live {
         let entry = state
             .blur
@@ -1528,12 +1656,13 @@ where
         }
         entry.last_used = now;
         entry.in_use = true;
+        generation_before = entry.generation;
         if entry.tracker_for != (full, scale.to_bits()) {
             entry.tracker = OutputDamageTracker::new(full, scale, Transform::Normal);
             entry.tracker_for = (full, scale.to_bits());
             entry.key = None;
         }
-        match entry.tracker.damage_output(1, &elements[split..]) {
+        match entry.tracker.damage_output(1, &below) {
             Ok((Some(damage), _)) => entry.stale.add(damage),
             Ok((None, _)) => {}
             Err(_) => entry.key = None,
@@ -1542,12 +1671,16 @@ where
             entry.failed = None;
         }
         if entry.failed.is_some() {
-            state.blur.capable.insert(name.clone(), false);
+            state.blur.capable.insert(name.clone(), Some(false));
             return false;
         }
         if entry.tex.is_none() || must_redraw(entry.key, key, &entry.stale, &reach_area) {
-            match draw_blur(renderer, &programs, &elements[split..], scale, key, offset, entry.tex.take()) {
+            let partial = entry.tex.is_some() && entry.key == Some(key);
+            match draw_blur(renderer, &programs, &below, scale, key, offset, entry.tex.take()) {
                 Ok(tex) => {
+                    if partial {
+                        redraw_damage = Some(entry.stale.rects.iter().map(|r| expand(*r, reach)).collect());
+                    }
                     state.blur.generation += 1;
                     entry.tex = Some(tex);
                     entry.key = Some(key);
@@ -1560,7 +1693,7 @@ where
                     tracing::warn!(output = %name, error = ?e, "blur: drawing the blur failed; no blur on this screen until it changes");
                     entry.failed = Some(key);
                     entry.key = None;
-                    state.blur.capable.insert(name.clone(), false);
+                    state.blur.capable.insert(name.clone(), Some(false));
                     return false;
                 }
             }
@@ -1569,10 +1702,12 @@ where
                 tex.scene = None;
             }
         }
-        state.blur.capable.insert(name.clone(), true);
-        entry.behind = behind_sig(&elements[split..], &reach_area, scale);
+        entry.behind = behind_sig(&below, &reach_area, scale);
         let Some(tex) = entry.tex.as_ref() else { return false };
         let Some(level1) = tex.levels.first() else { return false };
+        // A surface that cannot be masked counts against BlurActive even when
+        // others on this screen get blur.
+        state.blur.capable.insert(name.clone(), Some(!refused));
         (level1.clone(), tex.full, entry.generation)
     } else {
         // A capture reads the live cache and changes nothing in it. A screen
@@ -1584,7 +1719,7 @@ where
             o.key == Some(key)
                 && o.tex.as_ref().is_some_and(|t| !t.levels.is_empty())
                 && !o.stale.hits(&reach_area)
-                && o.behind == behind_sig(&elements[split..], &reach_area, scale)
+                && o.behind == behind_sig(&below, &reach_area, scale)
         };
         match state.blur.outputs.get(&name).filter(|o| o.context == context) {
             Some(o) if o.failed.is_some() => return false,
@@ -1595,7 +1730,7 @@ where
             // Not drawn on this GPU yet (another GPU, or before the first live
             // blur frame), or the screen changed since: a throwaway blur, with a
             // generation no live frame uses.
-            _ => match draw_blur(renderer, &programs, &elements[split..], scale, key, offset, None) {
+            _ => match draw_blur(renderer, &programs, &below, scale, key, offset, None) {
                 Ok(tex) => {
                     let Some(level1) = tex.levels.first() else { return false };
                     (level1.clone(), tex.full, u64::MAX)
@@ -1607,11 +1742,12 @@ where
             },
         }
     };
+    drop(below);
 
     let l1 = blur_tex.size();
     let halfpixel = [0.5 / l1.w.max(1) as f32, 0.5 / l1.h.max(1) as f32];
     let (fw, fh) = (full_size.w.max(1) as f32, full_size.h.max(1) as f32);
-    let mut seen: Vec<ObjectId> = Vec::with_capacity(found.len());
+    let mut seen: std::collections::HashSet<ObjectId> = std::collections::HashSet::with_capacity(found.len());
     // From the back, so the indices of the ones still to come stay put.
     found.sort_by_key(|f| std::cmp::Reverse(f.index));
     for f in found {
@@ -1642,24 +1778,47 @@ where
             f.alpha.to_bits(),
         );
         let oid = f.target.surface.id();
-        let (id, commit) = if live {
+        let (id, commit, partial) = if live {
             let slot = state.blur.slots.entry((name.clone(), oid.clone())).or_insert_with(|| Slot {
                 id: Id::new(),
                 commit: CommitCounter::default(),
                 sig,
+                partial: None,
             });
             if slot.sig != sig {
+                // Only the client's pixels or the blur changed: repaint only
+                // what changed, as far as it is known.
+                let same_place = (slot.sig.2, slot.sig.3, slot.sig.4, slot.sig.5) == (sig.2, sig.3, sig.4, sig.5);
+                let mut damage: Option<Vec<Rectangle<i32, Physical>>> = same_place.then(Vec::new);
+                if let Some(d) = damage.as_mut() {
+                    if slot.sig.0 != sig.0 {
+                        let size = Rectangle::from_size(geo.size);
+                        d.extend(
+                            f.inner
+                                .damage_since(Scale::from(scale), Some(slot.sig.0))
+                                .iter()
+                                .filter_map(|r| r.intersection(size)),
+                        );
+                    }
+                }
+                if slot.sig.1 != sig.1 {
+                    match (&redraw_damage, damage.as_mut()) {
+                        (Some(r), Some(d)) if slot.sig.1 == generation_before => d.extend(local_damage(r, geo)),
+                        _ => damage = None,
+                    }
+                }
+                slot.partial = damage.map(|d| (slot.commit, d));
                 slot.sig = sig;
                 slot.commit.increment();
             }
-            seen.push(oid);
-            (slot.id.clone(), slot.commit)
+            seen.insert(oid);
+            (slot.id.clone(), slot.commit, slot.partial.clone())
         } else {
             // The live identity when the picture is the live one; else an
             // element of its own, which the capture's tracker draws in full.
             match state.blur.slots.get(&(name.clone(), oid)) {
-                Some(slot) if slot.sig == sig => (slot.id.clone(), slot.commit),
-                _ => (Id::new(), CommitCounter::default()),
+                Some(slot) if slot.sig == sig => (slot.id.clone(), slot.commit, slot.partial.clone()),
+                _ => (Id::new(), CommitCounter::default(), None),
             }
         };
         let element = BlurElement {
@@ -1677,13 +1836,13 @@ where
             offset,
             mask_range,
             y_inverted: f.y_inverted,
+            partial,
         };
         elements.insert(f.index + 1, wrap(element));
     }
     if live {
         state.blur.slots.retain(|(o, s), _| o != &name || seen.contains(s));
         state.perf.blur_redraws += u64::from(redrew);
-        state.perf.blur_kib = (state.blur.texture_bytes() / 1024) as u64;
         arm_expiry(state);
     }
     redrew
@@ -1862,6 +2021,7 @@ mod tests {
         assert!(is_software_renderer("softpipe"));
         assert!(is_software_renderer("Software Rasterizer"));
         assert!(is_software_renderer("Mesa swrast"));
+        assert!(is_software_renderer("ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver-5.0.0)"));
         assert!(is_software_renderer(""), "an unknown renderer counts as software");
         assert!(!is_software_renderer("SVGA3D; build: RELEASE; LLVM;"));
         assert!(!is_software_renderer("AMD Radeon RX 580 Series (radeonsi, polaris10, LLVM 17.0.6)"));
@@ -2070,6 +2230,7 @@ mod tests {
                 offset,
                 mask_range: [from, to],
                 y_inverted,
+                partial: None,
             };
             let mut out = texture(&mut renderer, 64, 64).unwrap();
             {
@@ -2103,13 +2264,15 @@ mod tests {
     fn blur_active_needs_every_screen_to_blur() {
         let mut capable = HashMap::new();
         assert!(!blur_active(true, GuardLevel::Full, &capable), "nothing drawn yet");
-        capable.insert("DP-1".to_string(), true);
-        assert!(blur_active(true, GuardLevel::Full, &capable));
+        capable.insert("DP-2".to_string(), None);
+        assert!(!blur_active(true, GuardLevel::Full, &capable), "no backdrop drawn anywhere yet");
+        capable.insert("DP-1".to_string(), Some(true));
+        assert!(blur_active(true, GuardLevel::Full, &capable), "a screen without shell surfaces does not count");
         assert!(blur_active(true, GuardLevel::Reduced, &capable));
         assert!(!blur_active(true, GuardLevel::Off, &capable));
         assert!(!blur_active(false, GuardLevel::Full, &capable));
         // One software and one hardware screen: a steady false, whichever drew last.
-        capable.insert("HDMI-1".to_string(), false);
+        capable.insert("HDMI-1".to_string(), Some(false));
         assert!(!blur_active(true, GuardLevel::Full, &capable));
         // The software screen unplugged: true again.
         capable.remove("HDMI-1");
@@ -2138,13 +2301,29 @@ mod tests {
     }
 
     #[test]
-    fn too_few_slow_frames_do_not_trip_the_guard() {
+    fn slow_frames_at_a_low_rate_still_trip_the_guard() {
+        // 200 ms blur frames come at five a second: they must still count.
         let mut g = Guard::default();
         let mut t = Instant::now();
-        // One slow frame every 250 ms: under the sample minimum in any window.
-        for _ in 0..40 {
-            t += Duration::from_millis(250);
-            assert_eq!(g.record("DP-1", t, Duration::from_millis(40)), None);
+        let mut stepped = None;
+        for _ in 0..20 {
+            t += Duration::from_millis(200);
+            stepped = stepped.or(g.record("DP-1", t, Duration::from_millis(200)));
+        }
+        assert_eq!(stepped, Some(GuardLevel::Reduced));
+    }
+
+    #[test]
+    fn a_couple_of_slow_frames_do_not_trip_the_guard() {
+        let mut g = Guard::default();
+        let t = Instant::now();
+        // Two slow frames, two seconds apart, and nothing else.
+        assert_eq!(g.record("DP-1", t, Duration::from_millis(40)), None);
+        assert_eq!(g.record("DP-1", t + Duration::from_millis(1900), Duration::from_millis(40)), None);
+        // A burst of slow frames in a short stretch is not sustained either.
+        let mut g = Guard::default();
+        for i in 0..10 {
+            assert_eq!(g.record("DP-1", t + Duration::from_millis(16 * i), Duration::from_millis(40)), None);
         }
     }
 }
