@@ -1209,6 +1209,19 @@ fn behind_sig<E: Element>(below: &[E], reach: &[Rectangle<i32, Physical>], scale
     h.finish()
 }
 
+/// The screen setup, to notice a change of it: each output's name, size, scale
+/// and rotation, and which outputs mirror which.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Screens {
+    outputs: Vec<(String, (i32, i32), u64, Transform)>,
+    mirrors: Vec<(String, String)>,
+}
+
+/// Whether the screens changed since `seen`. Nothing seen yet is no change.
+fn screens_changed(seen: &Screens, now: &Screens) -> bool {
+    !seen.outputs.is_empty() && seen != now
+}
+
 /// Everything the blur keeps between frames.
 #[derive(Default)]
 pub struct BlurState {
@@ -1228,7 +1241,7 @@ pub struct BlurState {
     /// The armed expiry timer: its deadline and its event-loop source (see
     /// [`arm_expiry`]).
     expiry_armed: Option<(Instant, smithay::reexports::calloop::RegistrationToken)>,
-    outputs_seen: Vec<(String, (i32, i32), u64, Transform)>,
+    outputs_seen: Screens,
     generation: u64,
 }
 
@@ -1631,19 +1644,25 @@ where
     let name = output.name();
     if live {
         // A config or screen change gives a stepped-down guard another chance.
-        let outputs_now: Vec<(String, (i32, i32), u64, Transform)> = state
-            .space
-            .outputs()
-            .map(|o| {
-                (o.name(), output_full(o).unwrap_or_default(), o.current_scale().fractional_scale().to_bits(), o.current_transform())
-            })
-            .collect();
+        let mut mirrors: Vec<(String, String)> =
+            state.displays.mirrors.iter().map(|(m, src)| (m.clone(), src.clone())).collect();
+        mirrors.sort();
+        let outputs_now = Screens {
+            outputs: state
+                .space
+                .outputs()
+                .map(|o| {
+                    (o.name(), output_full(o).unwrap_or_default(), o.current_scale().fractional_scale().to_bits(), o.current_transform())
+                })
+                .collect(),
+            mirrors,
+        };
         // Any save of config.json counts, not only one that changed a blur key.
         let generation = crate::cfgwatch::generation();
         let cfg_changed = state.blur.cfg_gen_seen.is_some_and(|g| g != generation)
             || state.blur.cfg_seen.as_ref().is_some_and(|c| **c != **cfg);
         state.blur.cfg_gen_seen = Some(generation);
-        let outputs_changed = !state.blur.outputs_seen.is_empty() && state.blur.outputs_seen != outputs_now;
+        let outputs_changed = screens_changed(&state.blur.outputs_seen, &outputs_now);
         if (cfg_changed || outputs_changed) && state.blur.guard.level() != GuardLevel::Full {
             tracing::info!("blur: config or screens changed; trying full blur again");
             state.blur.guard.reset();
@@ -2236,6 +2255,17 @@ mod tests {
         assert_eq!(within_budget([r(-5000, -5000, 10, 10), screen, screen].into_iter(), full), 3);
         // Absurd geometry cannot overflow the sum.
         assert_eq!(within_budget([r(i32::MIN, i32::MIN, i32::MAX, i32::MAX)].into_iter(), full), 1);
+    }
+
+    #[test]
+    fn mirroring_counts_as_a_screen_change() {
+        let one = |name: &str| (name.to_string(), (2560, 1440), 1.0f64.to_bits(), Transform::Normal);
+        let extended = Screens { outputs: vec![one("DP-1"), one("DP-2")], mirrors: vec![] };
+        let mirrored = Screens { mirrors: vec![("DP-2".into(), "DP-1".into())], ..extended.clone() };
+        assert!(!screens_changed(&Screens::default(), &extended), "the first look is no change");
+        assert!(!screens_changed(&extended, &extended.clone()));
+        assert!(screens_changed(&extended, &mirrored), "same modes, now mirrored");
+        assert!(screens_changed(&mirrored, &extended));
     }
 
     #[test]
