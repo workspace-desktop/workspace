@@ -51,7 +51,7 @@ There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **mode
 | `size` | int px (`0` = auto) | by mode | thickness across the bar |
 | `radius` | int px | `0` | corner radius of the bar surface (also settable in the right-click editor and on the Bars & Docks settings page) |
 | `transparency` | number `0`..`0.8` or `null` | `null` | how see-through this bar's background is; `null` or absent uses `shell.transparency` (below) |
-| `blur` | bool or `null` | `null` | blur behind this bar; `null` or absent uses `shell.blur` |
+| `blur` | bool or `null` | `null` | `false` turns blur off behind this bar; `null` or absent follows `shell.blur`, and `true` cannot turn it on while `shell.blur` is false (see [Shell surfaces](#shell-surfaces-shell-accent-transparency-and-blur)) |
 | `margin` | int or `{top,right,bottom,left}` | `0` | gap from the edge (floating) |
 | `x` / `y` | int px (`≥ 0`) | `0` | **`free` only**; offset from the top-left corner (drag the bar to set) |
 | `width` / `height` | int px (`0` = natural) | `0` | **`free` only**; fixed size |
@@ -59,7 +59,6 @@ There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **mode
 | `reveal` | `always` / `autohide` / `dodge` / `overview` | `always` | visibility behaviour (below) |
 | `stack` | int (`0` = outermost) | `0` | row order among bars sharing an edge |
 | `keyboard` | `none` / `on-demand` / `exclusive` | `none` | keyboard-interactivity |
-| `blur` | bool / `null` | `null` | `false` turns blur off behind this bar; `null` follows `shell.blur`, and `true` cannot turn it on while `shell.blur` is false (see [Shell](#shell-shell-blur)) |
 | `items` | array | (all extensions at default slots) | placed widgets |
 
 ### `mode` presets
