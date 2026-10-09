@@ -27,6 +27,5 @@
 .theshell-menu button.suggested-action { background: #d0674d; color: #fff4ee; }
 .theshell-menu button.destructive-action { background: rgba(200, 70, 90, 0.85); color: #fff4ee; }
 
-.ws-card.active { border: 2px solid #ff9e64; }
 .sort-bar button.suggested-action { background: #d0674d; }
 .grid-label { color: #f8ece5; }

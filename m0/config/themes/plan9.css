@@ -36,7 +36,6 @@
 
 .theshell-launcher { background: @theshell_surface_bg; color: #000000; }
 .theshell-grid { background: @theshell_backdrop_bg; color: #000000; }
-.ws-card.active { border: 2px solid #55aaaa; }
 .sort-bar button.suggested-action { background: #55aaaa; color: #000000; }
 .grid-label { color: #000000; }
 

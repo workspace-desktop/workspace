@@ -94,7 +94,8 @@ export function barHasOverride(bar) {
  * carries the alpha:
  *   theshell_surface_tint   bars and the launcher; follows the GTK theme (light or dark)
  *   theshell_panel_tint     popovers, quick settings, notification toasts (dark panels)
- *   theshell_backdrop_tint  the app grid's full-screen sheet
+ *   theshell_backdrop_tint  free for themes: the app grid sits over the overview's own
+ *                           dimmed backdrop, so nothing of the shell's paints with it
  * A theme.css (USER priority, above this provider) may redefine any tint to
  * recolor the surface and keep the transparency, or redefine a `_bg` to pin
  * its own alpha.

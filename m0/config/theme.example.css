@@ -17,11 +17,6 @@
   border-radius: 12px;
 }
 
-/* Workspace cards in the app grid: brighter active ring. */
-.ws-card.active {
-  border: 2px solid #7c9bff;
-}
-
 /* App grid labels a touch brighter. */
 .grid-label {
   color: #f0f1f5;
