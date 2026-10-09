@@ -160,14 +160,20 @@ function fetchLayout() {
                 }
                 // The row's cards. An answer without them (an older Core) keeps
                 // `null`: drops then launch as they would anywhere else.
+                // One malformed card drops them all: a half-known row would switch
+                // and launch on some workspaces and silently not on the rest.
+                next.cards = null;
                 if (okInt(m.cards) && m.cards <= 64) {
                     const cards = [];
                     for (let i = 0; i < m.cards; i++) {
                         const c = { x: m[`cardX${i}`], y: m[`cardY${i}`], w: m[`cardW${i}`], h: m[`cardH${i}`] };
-                        if (![c.x, c.y, c.w, c.h].every(Number.isInteger)) break;
+                        if (![c.x, c.y, c.w, c.h].every(Number.isInteger)) {
+                            cards.length = 0;
+                            break;
+                        }
                         cards.push(c);
                     }
-                    next.cards = cards;
+                    if (cards.length === m.cards) next.cards = cards;
                 }
                 grid = next;
                 applyLayout();

@@ -966,15 +966,17 @@ impl TheCore {
                     return;
                 }
 
-                // While the overview is shown or on its way in, PRESSES that don't
-                // land on the Top/Overlay chrome (the bar keeps working) are overview
-                // UI: a thumbnail switches workspaces (staying in the overview), the
-                // card or the backdrop leaves it. Nothing is forwarded, the windows on
-                // screen are miniatures. Once a leave starts the desktop takes input at
-                // once, as the windows are on their way to where a click would land:
-                // a click in the last frames of the motion is not lost.
+                // While the overview is on screen, its show and hide motions
+                // included, PRESSES that don't land on the Top/Overlay chrome (the
+                // bar keeps working) are overview UI: a thumbnail switches workspaces
+                // (staying in the overview), the card or the backdrop leaves it.
+                // Nothing is forwarded, the windows on screen are miniatures, and
+                // during the leave presses are swallowed and act on nothing, as
+                // GNOME's cover pane does (a double click must not land its second
+                // press on whatever window sits under the card drawn there). The
+                // keyboard moves to the window as soon as the leave starts.
                 // Releases never enter here.
-                if self.overview_showing()
+                if self.overview_render_active()
                     && button_state == ButtonState::Pressed
                     && self
                         .chrome_surface_under(pointer.current_location())

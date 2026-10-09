@@ -298,6 +298,13 @@ impl TheCore {
                 .map(|t| t.wl_surface().clone());
             keyboard.set_focus(self, focus, serial);
         }
+        // A keyboard-interactive layer (the app grid switching from its row, the
+        // launcher) keeps the keyboard through the switch: typing must not land in
+        // the window that just came up behind it. The window takes over when the
+        // layer goes (refresh_layer_keyboard_focus).
+        if self.focused_layer.is_some() {
+            self.refresh_layer_keyboard_focus();
+        }
 
         // The pointer may now be over a different surface (windows moved/hid);
         // re-evaluate at the current cursor so a stationary cursor's next

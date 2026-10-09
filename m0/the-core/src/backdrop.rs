@@ -22,9 +22,10 @@
 //! need their own picture in their card, but the wallpaper surface only ever
 //! shows the current workspace's. So while a workspace is current, a small copy
 //! of its wallpaper (at most 800 pixels wide, about 1.4 MB) is kept per screen
-//! and per distinct override, and the card of a workspace that is not current
-//! shows that copy ([`card_picture`]). Workspaces that share a picture use the
-//! live wallpaper, and without any override nothing is kept at all.
+//! and per distinct override, at most 16 per screen (least recently shown go
+//! first), and the card of a workspace that is not current shows that copy
+//! ([`card_picture`]). Workspaces that share a picture use the live wallpaper,
+//! and without any override nothing is kept at all.
 //!
 //! [`prepare`] returns `None` while blur is off (`Core1.BlurActive` false:
 //! `shell.blur` off, software GL, or the frame-time guard tripped) and while no
@@ -52,6 +53,12 @@ use crate::state::TheCore;
 /// The least time between two blurs of a screen's backdrop for new wallpaper
 /// content. A new size, scale or strength blurs at once.
 const REBLUR_EVERY: Duration = Duration::from_secs(1);
+
+/// How long after a failed blur the backdrop tries again, when nothing it
+/// depends on changed in the meantime.
+const RETRY_FAILED: Duration = Duration::from_secs(5);
+/// The most wallpaper copies a screen keeps; the least recently shown go first.
+const MAX_COPIES_PER_OUTPUT: usize = 16;
 
 /// How far a card's shadow reaches, in logical pixels.
 pub const SHADOW_REACH: i32 = 16;
@@ -310,9 +317,11 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
     let alive = |name: &String| space.outputs().any(|o| o.name() == *name);
     state.backdrop.outputs.retain(|name, _| alive(name));
     state.backdrop.slots.retain(|name, _| alive(name));
-    let Some(strength) = crate::blur::static_strength(state, renderer, output) else {
-        // Blur went off: free the textures, a later switch-on blurs again.
-        state.backdrop.outputs.clear();
+    let Some(strength) = crate::blur::static_strength(state, renderer) else {
+        // Blur is off for this renderer: free this screen's texture, a later
+        // switch-on blurs again. The other screens keep theirs; each is asked
+        // when it is drawn.
+        state.backdrop.outputs.remove(&output.name());
         return None;
     };
     let programs = programs(renderer)?;
@@ -329,7 +338,12 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
     // (same frame: size, scale, strength and context; same wallpaper content)
     let (same_frame, same_content, held_back) = match state.backdrop.outputs.get(&name) {
         Some(c) => (
-            c.context == context && c.full == full && c.scale == scale.to_bits() && c.strength == strength,
+            // A failed blur counts as stale again after RETRY_FAILED.
+            c.context == context
+                && c.full == full
+                && c.scale == scale.to_bits()
+                && c.strength == strength
+                && (c.tex.is_some() || now.saturating_duration_since(c.at) < RETRY_FAILED),
             same_wallpaper(&c.wallpaper, &wallpaper),
             now.saturating_duration_since(c.at) < REBLUR_EVERY,
         ),
@@ -479,7 +493,8 @@ impl Prepared {
     }
 
     /// The four corner patches of `card` (logical, output-local) with corner
-    /// radius `radius`, pushed into `out` front to back. `index` numbers the card
+    /// radius `radius`, at the backdrop's `dim` and `alpha`, pushed into `out`
+    /// front to back. `index` numbers the card
     /// within the frame so every patch keeps its identity.
     #[allow(clippy::too_many_arguments)]
     pub fn corners(
@@ -491,6 +506,7 @@ impl Prepared {
         radius: i32,
         oscale: f64,
         dim: f32,
+        alpha: f32,
         out: &mut Vec<BackdropElement>,
     ) {
         if radius <= 0 || card.size.w < 2 * radius || card.size.h < 2 * radius {
@@ -509,7 +525,7 @@ impl Prepared {
                 continue;
             }
             let geo = patch.to_physical_precise_round(oscale);
-            if let Some(e) = self.element(state, 1 + index * 8 + k, geo, dim, 1.0, Some(corner)) {
+            if let Some(e) = self.element(state, 1 + index * 8 + k, geo, dim, alpha, Some(corner)) {
                 out.push(e);
             }
         }
@@ -640,6 +656,8 @@ struct Snap {
     tex: GlesTexture,
     context: ContextId<GlesTexture>,
     generation: u64,
+    /// When a card last showed it (or it was taken), for dropping the oldest.
+    used: Instant,
 }
 
 /// What an output's wallpaper surface showed at the last frame.
@@ -765,9 +783,17 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
         let dark = state.overview.dark;
         // Copies for the other theme go too: the overrides can name a picture
         // per theme, and the next switch back takes fresh ones.
+        let before = state.backdrop.snaps.len();
         state.backdrop.snaps.retain(|(o, key, d), _| {
             *d == dark && space.outputs().any(|out| out.name() == *o) && (0..n).any(|i| cfg.key(i) == key)
         });
+        if state.backdrop.snaps.len() != before {
+            // What was dropped may be the picture showing now (a theme switch):
+            // take it again once it is steady.
+            for w in state.backdrop.watch.values_mut() {
+                w.kept = false;
+            }
+        }
         state.backdrop.watch.retain(|o, _| space.outputs().any(|out| out.name() == *o));
     }
     let name = output.name();
@@ -816,8 +842,18 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
     match render_snapshot(renderer, &wallpaper, full, scale) {
         Ok(tex) => {
             state.backdrop.generation += 1;
-            let snap = Snap { tex, context: renderer.context_id(), generation: state.backdrop.generation };
+            let snap = Snap { tex, context: renderer.context_id(), generation: state.backdrop.generation, used: now };
+            let output = key.0.clone();
             state.backdrop.snaps.insert(key, snap);
+            // Bounded per screen: the least recently shown copies go first.
+            loop {
+                let mine = state.backdrop.snaps.iter().filter(|((o, _, _), _)| *o == output);
+                if mine.clone().count() <= MAX_COPIES_PER_OUTPUT {
+                    break;
+                }
+                let Some(oldest) = mine.min_by_key(|(_, s)| s.used).map(|(k, _)| k.clone()) else { break };
+                state.backdrop.snaps.remove(&oldest);
+            }
         }
         Err(e) => tracing::warn!(output = %key.0, error = ?e, "backdrop: copying a workspace wallpaper failed"),
     }
@@ -850,9 +886,10 @@ pub fn card_picture(
     let name = output.name();
     let key = (name.clone(), cfg.key(ws).to_string(), state.overview.dark);
     let context = renderer.context_id();
-    let Some(snap) = state.backdrop.snaps.get(&key).filter(|s| s.context == context) else {
+    let Some(snap) = state.backdrop.snaps.get_mut(&key).filter(|s| s.context == context) else {
         return CardPicture::Unknown;
     };
+    snap.used = Instant::now();
     let geo = visible.to_physical_precise_round(oscale);
     let (tex, generation) = (snap.tex.clone(), snap.generation);
     // The part of the copy the visible part of the card shows.
@@ -863,7 +900,12 @@ pub fn card_picture(
         (f64::from(visible.size.w) * kx, f64::from(visible.size.h) * ky).into(),
     );
     let [gx, gy, gw, gh] = rect_bits(geo);
-    let (id, commit) = state.backdrop.slot(&name, SNAPSHOT_SLOT_BASE + ws, sig(&[generation, gx, gy, gw, gh, src.loc.y.to_bits()]));
+    let src_bits = [src.loc.x.to_bits(), src.loc.y.to_bits(), src.size.w.to_bits(), src.size.h.to_bits()];
+    let (id, commit) = state.backdrop.slot(
+        &name,
+        SNAPSHOT_SLOT_BASE + ws,
+        sig(&[generation, gx, gy, gw, gh, src_bits[0], src_bits[1], src_bits[2], src_bits[3]]),
+    );
     CardPicture::Copy(SnapshotElement { id, commit, geo, src, tex })
 }
 
@@ -1188,7 +1230,7 @@ mod tests {
         let card = Rectangle::<i32, Logical>::new((16, 16).into(), (32, 32).into());
         let mut patches = Vec::new();
         let screen = Rectangle::<i32, Logical>::from_size((64, 64).into());
-        prepared.corners(&mut state, 0, card, screen, 12, 1.0, 1.0, &mut patches);
+        prepared.corners(&mut state, 0, card, screen, 12, 1.0, 1.0, 1.0, &mut patches);
         assert_eq!(patches.len(), 4);
         let px = draw(&mut renderer, &patches);
         let at = |x: usize, y: usize| px[y * 64 + x];

@@ -198,7 +198,8 @@ and swaps the image live.
   neighbour in the window picker, the app grid's row) shows that workspace's own image
   once it has been the current workspace this session; until then the card shows a
   plain fill. The compositor keeps a copy at most 800 pixels wide per image and screen
-  (about 1.4 MB), only while some workspace has an override.
+  (about 1.4 MB each), only while some workspace has an override, and at most 16 per
+  screen (about 23 MB), dropping the least recently shown first.
 
 ### Folder source (slideshow / random)
 

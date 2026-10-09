@@ -1747,6 +1747,16 @@ impl TheCore {
         self.refresh_layer_keyboard_focus();
     }
 
+    /// Is `surface` a window stashed on a workspace that is not showing?
+    fn is_stashed_surface(&self, surface: &WlSurface) -> bool {
+        surface.alive()
+            && self.workspaces.iter().any(|ws| {
+                ws.stashed
+                    .iter()
+                    .any(|(w, _)| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+            })
+    }
+
     /// The toplevel surface of the topmost window on the active workspace, on the
     /// pointer's screen when that has one, else anywhere.
     fn top_window_surface(&self) -> Option<WlSurface> {
@@ -1906,21 +1916,24 @@ impl TheCore {
                             return;
                         }
                     }
-                    let restore = self
-                        .focus_before_layer
-                        .take()
-                        .filter(|s| {
-                            s.alive()
-                                && self
-                                    .space
-                                    .elements()
-                                    .any(|w| w.toplevel().is_some_and(|t| t.wl_surface() == s))
-                        })
-                        // The saved window is gone or on another workspace now (a
-                        // switch from inside the app grid): the top window of the
+                    let saved = self.focus_before_layer.take();
+                    let showing = |s: &WlSurface| {
+                        s.alive()
+                            && self
+                                .space
+                                .elements()
+                                .any(|w| w.toplevel().is_some_and(|t| t.wl_surface() == s))
+                    };
+                    let restore = match saved {
+                        Some(s) if showing(&s) => Some(s),
+                        // The saved window is now on another workspace (a switch
+                        // from inside the app grid): the top window of the
                         // workspace showing, on the pointer's screen first, as a
-                        // workspace switch would focus.
-                        .or_else(|| self.top_window_surface());
+                        // workspace switch would focus. Anything else (a closed
+                        // window, a layer that held the keyboard) keeps none.
+                        Some(s) if self.is_stashed_surface(&s) => self.top_window_surface(),
+                        _ => None,
+                    };
                     self.set_window_activation(restore.as_ref());
                     keyboard.set_focus(self, restore, SERIAL_COUNTER.next_serial());
                 } else {

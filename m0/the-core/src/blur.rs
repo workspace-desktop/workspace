@@ -896,18 +896,17 @@ fn draw_blur<E: RenderElement<GlesRenderer>>(
     Ok(BlurTextures { scene: Some(scene), levels, full: (hw * 2, hh * 2).into() })
 }
 
-/// The blur strength the static backdrop on `output` gets right now, or `None`
-/// while blur is off there: `shell.blur` is false, the renderer is software GL,
-/// the frame-time guard turned blur off, or this screen's GPU was found unable
-/// to blur. Shell surfaces follow the same rules, so the overview backdrop and
-/// they agree on whether a screen has blur.
-pub fn static_strength(state: &TheCore, renderer: &mut GlesRenderer, output: &Output) -> Option<u8> {
+/// The blur strength the static backdrop gets right now, or `None` while blur
+/// is off: `shell.blur` is false, the frame-time guard turned blur off, or this
+/// renderer is software GL. Deliberately not `capable`: that flag is what
+/// `BlurActive` promises for every shell surface, and it turns false when a
+/// screen has more blurred surfaces than its budget takes, while blur still works
+/// there. Whether the backdrop's own blur works on a screen is for
+/// [`crate::backdrop`] to find out, per screen.
+pub fn static_strength(state: &TheCore, renderer: &mut GlesRenderer) -> Option<u8> {
     let cfg = blur_config();
     let level = state.blur.guard.level();
     if !cfg.enabled || level == GuardLevel::Off || renderer_is_software(renderer) {
-        return None;
-    }
-    if state.blur.capable.get(&output.name()).is_some_and(|c| *c == Some(false)) {
         return None;
     }
     Some(guarded_strength(cfg.strength, level))

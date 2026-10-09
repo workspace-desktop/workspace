@@ -901,6 +901,20 @@ impl TheCore {
         let now = self.start_time.elapsed();
         let time = Duration::from_millis(self.stage_motion_ms().max(0) as u64);
         self.overview.anim.retarget(stage as usize, now, animate, time);
+        if !show && animate {
+            // Pointer input stays with the overview until its leave motion is over
+            // (presses there are swallowed). Hand the pointer to what is under it
+            // then, so a stationary cursor's first click reaches the desktop.
+            let _ = self.loop_handle.insert_source(
+                smithay::reexports::calloop::timer::Timer::from_duration(time + Duration::from_millis(20)),
+                |_, _, data| {
+                    if !data.state.overview_render_active() {
+                        data.state.refresh_pointer_focus();
+                    }
+                    smithay::reexports::calloop::timer::TimeoutAction::Drop
+                },
+            );
+        }
         // A state change from ANY source (bus, click, Esc) retires a half-done Super
         // tap: its release must not immediately re-toggle what just happened.
         self.pending_super_overview = false;
@@ -3017,7 +3031,7 @@ pub fn overview_elements(
             bd.shadow(&mut state.backdrop, ci, card, clip, radius, oscale, lay.rounding, &mut shadows);
             out.extend(shadows.drain(..).map(OverviewElement::Shadow));
             patches.clear();
-            bd.corners(&mut state.backdrop, ci, card, clip, radius, oscale, dim, &mut patches);
+            bd.corners(&mut state.backdrop, ci, card, clip, radius, oscale, dim, lay.visible, &mut patches);
             out.extend(patches.drain(..).map(OverviewElement::Backdrop));
         } else if radius > 0 {
             flat_corners(state, renderer, ci, card, clip, radius, bg, lay.visible, oscale, &mut out);
@@ -3076,10 +3090,10 @@ pub fn overview_elements(
     state.overview.thumb_ids.insert(own_name.clone(), ids);
 
     // 4. The backdrop, bottom-most: the blurred wallpaper dimmed by theme, or the
-    //    flat grey fading in with the overview.
+    //    flat grey, fading in with the overview either way (opaque once in).
     let blurred = backdrop
         .as_ref()
-        .and_then(|bd| bd.full(&mut state.backdrop, full, oscale, dim, 1.0));
+        .and_then(|bd| bd.full(&mut state.backdrop, full, oscale, dim, lay.visible));
     if let Some(e) = blurred {
         out.push(OverviewElement::Backdrop(e));
     } else {
