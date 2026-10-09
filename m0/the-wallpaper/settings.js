@@ -86,7 +86,11 @@ function update(mutator) {
         const before = fileMtime(target);
         const [ok, bytes] = GLib.file_get_contents(target);
         const raw = ok ? JSON.parse(new TextDecoder().decode(bytes)) : {};
-        if (typeof raw !== 'object' || raw === null) return;
+        // An array root would take the property and then lose it in stringify.
+        if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+            _status?.set_label('This change was not saved: config.json is not a JSON object.');
+            return false;
+        }
         const wp = typeof raw.wallpaper === 'object' && raw.wallpaper !== null ? raw.wallpaper : {};
         mutator(wp);
         raw.wallpaper = wp;

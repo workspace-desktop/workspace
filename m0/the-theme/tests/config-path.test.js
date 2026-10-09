@@ -4,6 +4,7 @@
 //
 //   dbus-run-session -- gjs -m m0/the-theme/tests/config-path.test.js
 import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
 import System from 'system';
 
 let failures = 0;
@@ -43,6 +44,20 @@ let lateWrote = -1;
 const lateHandle = watchPaths(() => [later], () => lateFired++, { delayMs: 50 });
 check('a missing directory is watched from its nearest existing ancestor',
     lateHandle.monitors.has(dir) && lateHandle.awaited.has(`${dir}/later`));
+// A watch that cannot be set up (the inotify limit) is retried, and each
+// retry reloads; the timer stops once the watch is up.
+const flaky = `${dir}/flaky`;
+GLib.mkdir_with_parents(flaky, 0o755);
+const realNewForPath = Gio.File.new_for_path;
+let refuse = true;
+Gio.File.new_for_path = (p) => {
+    const f = realNewForPath(p);
+    if (refuse && p === flaky) f.monitor_directory = () => { throw new Error('no inotify watches left'); };
+    return f;
+};
+let flakyRuns = 0;
+const flakyHandle = watchPaths(() => [`${flaky}/c.json`], () => flakyRuns++, { delayMs: 50, retrySeconds: 1 });
+check('a failed watch arms the retry', flakyHandle.retrying() && !flakyHandle.monitors.has(flaky));
 const loop = new GLib.MainLoop(null, false);
 const override = `${dir}/override/config.json`;
 const elsewhere = `${dir}/elsewhere`;
@@ -67,6 +82,15 @@ const steps = [
         GLib.file_set_contents(later, '{}');
     },
     () => { check('a file in a directory created later fires', lateFired > lateWrote); },
+    () => {
+        check('the retry reloads while the watch is down', flakyRuns >= 1);
+        refuse = false;
+    },
+    () => {},
+    () => {
+        Gio.File.new_for_path = realNewForPath;
+        check('the retry set the watch up and stopped', flakyHandle.monitors.has(flaky) && !flakyHandle.retrying());
+    },
 ];
 function move(from, to) {
     GLib.spawn_command_line_sync(`mv ${from} ${to}`);
@@ -79,7 +103,7 @@ GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
     return GLib.SOURCE_REMOVE;
 });
 loop.run();
-for (const m of [...handle.monitors.values(), ...lateHandle.monitors.values()]) m.cancel();
+for (const m of [...handle.monitors.values(), ...lateHandle.monitors.values(), ...flakyHandle.monitors.values()]) m.cancel();
 GLib.spawn_command_line_sync(`rm -rf ${dir}`);
 
 if (failures) {

@@ -23,7 +23,7 @@ GLib.setenv('THESHELL_CONFIG', userPath, true);
 GLib.setenv('XDG_CONFIG_HOME', `${dir}/xdg`, true);
 GLib.setenv('THESHELL_ROOT', `${dir}/root`, true);
 // The module reads both variables once, at import.
-const { activeConfig, defaultConfig, mutateConfig, shellConfig } = await import('../lib/widgets.js');
+const { activeConfig, defaultConfig, mutateConfig, patchShell, readConfig, shellConfig } = await import('../lib/widgets.js');
 
 if (GLib.file_test('/etc/xdg/theshell/config.json', GLib.FileTest.EXISTS)) {
     print('skip - /etc/xdg/theshell/config.json exists on this machine and comes first');
@@ -44,6 +44,16 @@ if (GLib.file_test('/etc/xdg/theshell/config.json', GLib.FileTest.EXISTS)) {
     const [, bytes] = GLib.file_get_contents(userPath);
     const written = JSON.parse(new TextDecoder().decode(bytes));
     check('the seeded copy keeps the fallback keys', written.shell.transparency === 0.5 && written.x === 1);
+
+    // A user config whose root is not a plain object is corrupt for reads and
+    // writes alike: a property set on an array root vanishes in JSON.stringify.
+    for (const root of ['[1, 2]', 'null', '7']) {
+        GLib.file_set_contents(userPath, root);
+        check(`a ${root} root reads as corrupt`, readConfig() === 'corrupt' && activeConfig() === 'corrupt');
+        check(`a ${root} root refuses a shell write`, patchShell({ transparency: 0.3 }) === false);
+        const [, b] = GLib.file_get_contents(userPath);
+        check(`a ${root} root is left as it was`, new TextDecoder().decode(b) === root);
+    }
     GLib.unlink(userPath);
     GLib.rmdir(`${dir}/user`);
 }

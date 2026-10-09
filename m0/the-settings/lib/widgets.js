@@ -367,14 +367,12 @@ export const configTarget = () => CONFIG_TARGET;
 
 // Parsed config, or the string 'corrupt' (callers must refuse to patch over it).
 export function readConfig() {
-    const raw = readFile(CONFIG_TARGET);
-    if (raw === null) return {};
-    try {
-        const parsed = JSON.parse(raw);
-        return parsed && typeof parsed === 'object' ? parsed : 'corrupt';
-    } catch (e) {
-        return 'corrupt';
-    }
+    // Missing is an empty document. Present but unreadable, unparsable, or a
+    // root that is not a plain object (an array, null, a number) is corrupt:
+    // a property patched onto an array would be dropped by JSON.stringify
+    // while the write reported success.
+    if (!GLib.file_test(CONFIG_TARGET, GLib.FileTest.EXISTS)) return {};
+    return parseConfigFile(CONFIG_TARGET);
 }
 
 // The document the bar would load when the user has no config.json yet: the

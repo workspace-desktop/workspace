@@ -1001,7 +1001,7 @@ function appendBar(edge) {
         const [ok, bytes] = GLib.file_get_contents(target);
         if (!ok) throw new Error(`cannot read ${target}`);
         const raw = JSON.parse(new TextDecoder().decode(bytes));
-        if (typeof raw !== 'object' || raw === null) throw new Error('config is not an object');
+        if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new Error('config is not an object');
         if (raw.bars === undefined) raw.bars = [];
         // A PRESENT-but-malformed bars[] means a corrupt config: bail loudly rather
         // than silently replacing the user's bars with just the new one.

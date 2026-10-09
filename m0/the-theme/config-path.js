@@ -75,10 +75,12 @@ const WATCHED_EVENTS = () => {
  * not exist (/etc/xdg/theshell on most systems) the nearest existing ancestor
  * is watched instead, for the one missing child on the way down; when that
  * child appears the watches move down, until the file's own directory is
- * watched. Returns an object holding the monitors; the caller must keep it
- * (GC would stop the watch).
+ * watched. When a watch cannot be set up (the inotify watch limit, for one),
+ * a single 30 s timer retries it and reloads, and stops once every watch is
+ * up. Returns an object holding the monitors; the caller must keep it (GC
+ * would stop the watch).
  */
-export function watchPaths(getPaths, onChange, { delayMs = 200, ensureDirs = [] } = {}) {
+export function watchPaths(getPaths, onChange, { delayMs = 200, ensureDirs = [], retrySeconds = 30 } = {}) {
     for (const d of ensureDirs) {
         try {
             GLib.mkdir_with_parents(d, 0o755);
@@ -86,8 +88,16 @@ export function watchPaths(getPaths, onChange, { delayMs = 200, ensureDirs = [] 
     }
     // `wanted`: files whose events matter. `awaited`: missing directories
     // whose creation (seen from their nearest existing ancestor) matters.
-    const handle = { monitors: new Map(), wanted: new Set(), awaited: new Set() };
+    const handle = { monitors: new Map(), wanted: new Set(), awaited: new Set(), retrying: () => retry !== 0 };
     let debounce = 0;
+    let retry = 0;
+    const run = () => {
+        try {
+            onChange();
+        } catch (e) {
+            logError(e, '[config-path] change handler failed');
+        }
+    };
     const onEvent = (_m, f, other, event) => {
         const hit = (g) => g && (handle.wanted.has(g.get_path()) || handle.awaited.has(g.get_path()));
         if (![f, other].some(hit)) return;
@@ -96,11 +106,7 @@ export function watchPaths(getPaths, onChange, { delayMs = 200, ensureDirs = [] 
         debounce = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delayMs, () => {
             debounce = 0;
             refresh();
-            try {
-                onChange();
-            } catch (e) {
-                logError(e, '[config-path] change handler failed');
-            }
+            run();
             return GLib.SOURCE_REMOVE;
         });
     };
@@ -131,6 +137,7 @@ export function watchPaths(getPaths, onChange, { delayMs = 200, ensureDirs = [] 
             m.cancel();
             handle.monitors.delete(d);
         }
+        let failed = false;
         for (const d of dirs) {
             if (handle.monitors.has(d)) continue;
             try {
@@ -138,9 +145,20 @@ export function watchPaths(getPaths, onChange, { delayMs = 200, ensureDirs = [] 
                 m.connect('changed', onEvent);
                 handle.monitors.set(d, m);
             } catch (e) {
-                log(`[config-path] cannot watch ${d}: ${e.message}`);
+                failed = true;
+                log(`[config-path] cannot watch ${d}: ${e.message}; retrying every ${retrySeconds} s`);
             }
         }
+        // A missed change cannot be seen without the watch, so each retry
+        // also reloads.
+        if (failed && !retry) {
+            retry = GLib.timeout_add_seconds(GLib.PRIORITY_LOW, retrySeconds, () => {
+                if (!refresh()) retry = 0;
+                run();
+                return retry ? GLib.SOURCE_CONTINUE : GLib.SOURCE_REMOVE;
+            });
+        }
+        return failed;
     };
     refresh();
     return handle;
