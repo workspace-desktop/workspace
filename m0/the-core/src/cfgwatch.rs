@@ -491,17 +491,18 @@ pub fn start(handle: &LoopHandle<'static, CalloopData>) {
     if !try_watch(handle) {
         arm_poll(handle);
     }
-    watch_system(handle);
+    follow_fallback(handle);
 }
 
-/// Follow the system-wide config too ([`crate::shellcfg::SYSTEM_CONFIG`]),
-/// which the Core reads while the user has no config of their own. A thread
-/// checks it every [`POLL`], and only while it is the one in use: no stat of it
-/// ever runs on the compositor thread, where a hung network or FUSE mount
-/// would stall input and rendering. A file that went away counts as gone only
-/// if it is still gone [`GRACE`] later, like the user config, so an editor's
-/// move-then-write does not apply the defaults in between.
-fn watch_system(handle: &LoopHandle<'static, CalloopData>) {
+/// Follow the config in use when the watch does not see it: the user config
+/// while `$THESHELL_CONFIG` names a file that does not exist, or the system
+/// config while neither of those exists. A thread checks it every [`POLL`], and
+/// only while that is the case: no stat of it ever runs on the compositor
+/// thread, where a hung network or FUSE mount would stall input and rendering.
+/// A file that went away counts as gone only if it is still gone [`GRACE`]
+/// later, like the watched config, so an editor's move-then-write does not
+/// apply the defaults in between.
+fn follow_fallback(handle: &LoopHandle<'static, CalloopData>) {
     use smithay::reexports::calloop::channel::{channel, Event};
     let (tx, rx) = channel::<()>();
     let token = match handle.insert_source(rx, |event, _, data| {
@@ -512,53 +513,55 @@ fn watch_system(handle: &LoopHandle<'static, CalloopData>) {
     }) {
         Ok(t) => t,
         Err(e) => {
-            tracing::warn!(error = %e, "system config poll: channel failed to register");
+            tracing::warn!(error = %e, "config fallback poll: channel failed to register");
             return;
         }
     };
-    let spawned = std::thread::Builder::new().name("system-config-poll".into()).spawn(move || {
-        let path = Path::new(crate::shellcfg::SYSTEM_CONFIG);
-        // The stamp at the last check while the system file was in use; `None`
-        // while it is not.
-        let mut last: Option<Stamp> = None;
+    let spawned = std::thread::Builder::new().name("config-fallback-poll".into()).spawn(move || {
+        // The followed file and its stamp at the last check; `None` while the
+        // watched config is the one in use.
+        let mut last: Option<(PathBuf, Stamp)> = None;
         loop {
-            if !system_config_active() {
-                // The user's file is in use; the system one is read again
-                // when the user's goes, through the user config's own watch.
+            let Some(active) = fallback_in_use() else {
                 last = None;
                 std::thread::sleep(POLL);
                 continue;
-            }
-            let mut now = stamp(Some(path));
-            let changed = match last {
+            };
+            let mut now = stamp(Some(&active));
+            let changed = match &last {
                 // Just became the one in use (or the Core just started): take
                 // the baseline now and reload once, so a change between the
                 // Core's last read and this baseline is not missed.
-                None => true,
-                Some(l) => {
+                Some((path, l)) if *path == active => {
                     if now.is_none() && l.is_some() {
                         std::thread::sleep(GRACE);
-                        now = stamp(Some(path));
+                        now = stamp(Some(&active));
                     }
-                    l != now
+                    *l != now
                 }
+                _ => true,
             };
             if changed && tx.send(()).is_err() {
                 return;
             }
-            last = Some(now);
+            last = Some((active, now));
             std::thread::sleep(POLL);
         }
     });
     if let Err(e) = spawned {
-        tracing::warn!(error = %e, "system config poll thread failed to start");
+        tracing::warn!(error = %e, "config fallback poll thread failed to start");
         handle.remove(token);
     }
 }
 
-/// Whether the system config is the one in use: the user has none.
-fn system_config_active() -> bool {
-    crate::shellcfg::config_path().is_none_or(|p| matches!(p.try_exists(), Ok(false)))
+/// The config in use when it is not the one [`try_watch`] watches
+/// ([`crate::shellcfg::config_path`]): the first of the chain that exists, if
+/// that is another file. A file whose existence cannot be told counts as
+/// there.
+fn fallback_in_use() -> Option<PathBuf> {
+    let watched = crate::shellcfg::config_path();
+    let active = crate::shellcfg::config_chain().into_iter().find(|p| !matches!(p.try_exists(), Ok(false)))?;
+    (Some(&active) != watched.as_ref()).then_some(active)
 }
 
 /// Set up the inotify watch and its event source. True on success.

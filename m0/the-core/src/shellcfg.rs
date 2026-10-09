@@ -65,23 +65,40 @@ pub enum ConfigDoc {
 /// "Where it lives"). [`crate::cfgwatch`] follows it as well.
 pub const SYSTEM_CONFIG: &str = "/etc/xdg/theshell/config.json";
 
-/// Read and parse `config.json`: the user's ([`config_path`]), or the system
-/// one when the user's does not exist.
-pub fn read_doc() -> ConfigDoc {
-    let system = || std::fs::read_to_string(SYSTEM_CONFIG);
-    match config_path() {
-        Some(path) => read_chain(std::fs::read_to_string(path), system),
-        None => parse_doc(system()),
-    }
+/// Every config the Core may read, first one that exists wins (CONFIG.md, "Where
+/// it lives"): `$THESHELL_CONFIG` when set, the user config, the system one.
+/// The in-tree default the bar falls back to last sets none of the Core's keys
+/// (only bars and wallpaper, with no per-bar blur), so the Core stops at the
+/// system config and uses its built-in defaults after it.
+pub fn config_chain() -> Vec<PathBuf> {
+    chain_of(
+        std::env::var_os("THESHELL_CONFIG"),
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
 }
 
-/// The first config that exists: `user`, else `system`. A user file that is
-/// there but does not parse stays a failure; it does not fall through.
-fn read_chain(user: std::io::Result<String>, system: impl FnOnce() -> std::io::Result<String>) -> ConfigDoc {
-    match parse_doc(user) {
-        ConfigDoc::Missing => parse_doc(system()),
-        doc => doc,
+fn chain_of(theshell: Option<OsString>, xdg: Option<OsString>, home: Option<OsString>) -> Vec<PathBuf> {
+    let explicit = theshell.filter(|s| !s.is_empty()).map(PathBuf::from);
+    let user = resolve(None, xdg, home);
+    explicit.into_iter().chain(user).chain([PathBuf::from(SYSTEM_CONFIG)]).collect()
+}
+
+/// Read and parse the first config of [`config_chain`] that exists.
+pub fn read_doc() -> ConfigDoc {
+    read_first(config_chain().iter().map(std::fs::read_to_string))
+}
+
+/// The first of `reads` that is not a missing file, parsed. One that is there
+/// but does not read or parse stays a failure; it does not fall through.
+fn read_first(reads: impl IntoIterator<Item = std::io::Result<String>>) -> ConfigDoc {
+    for read in reads {
+        match parse_doc(read) {
+            ConfigDoc::Missing => continue,
+            doc => return doc,
+        }
     }
+    ConfigDoc::Missing
 }
 
 /// A document whose root is not an object (`[]`, `3`, `null`) is not a config
@@ -123,14 +140,29 @@ mod tests {
     }
 
     #[test]
-    fn the_system_config_is_read_only_without_a_user_one() {
+    fn the_first_config_that_exists_wins() {
         use std::io::{Error, ErrorKind};
         let missing = || Err(Error::from(ErrorKind::NotFound));
         let system = || Ok(r#"{"shell":{"blur":false}}"#.to_string());
-        assert!(matches!(read_chain(missing(), system), ConfigDoc::Parsed(d) if d["shell"]["blur"] == false));
-        assert!(matches!(read_chain(Ok("{}".into()), system), ConfigDoc::Parsed(d) if d.get("shell").is_none()));
-        assert!(matches!(read_chain(Ok("{".into()), system), ConfigDoc::Failed), "a broken user file is not skipped");
-        assert!(matches!(read_chain(missing(), missing), ConfigDoc::Missing));
+        assert!(matches!(read_first([missing(), missing(), system()]), ConfigDoc::Parsed(d) if d["shell"]["blur"] == false));
+        assert!(matches!(read_first([missing(), Ok("{}".into()), system()]), ConfigDoc::Parsed(d) if d.get("shell").is_none()));
+        assert!(matches!(read_first([Ok("{".into()), system()]), ConfigDoc::Failed), "a broken file is not skipped");
+        assert!(matches!(read_first([missing(), missing()]), ConfigDoc::Missing));
+    }
+
+    #[test]
+    fn the_chain_is_override_user_system() {
+        let o = |s: &str| Some(OsString::from(s));
+        assert_eq!(
+            chain_of(o("/tmp/x.json"), o("/custom"), o("/home/u")),
+            [PathBuf::from("/tmp/x.json"), PathBuf::from("/custom/theshell/config.json"), PathBuf::from(SYSTEM_CONFIG)]
+        );
+        // A missing override still leaves the user config next, not the system one.
+        assert_eq!(
+            chain_of(None, None, o("/home/u")),
+            [PathBuf::from("/home/u/.config/theshell/config.json"), PathBuf::from(SYSTEM_CONFIG)]
+        );
+        assert_eq!(chain_of(o(""), None, None), [PathBuf::from(SYSTEM_CONFIG)]);
     }
 
     #[test]

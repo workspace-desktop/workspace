@@ -207,11 +207,10 @@ pub struct InputCfg {
 /// key repeat back to the Core's 200/25.
 pub fn read() -> Option<InputCfg> {
     // The same chain as every other Core setting (`shellcfg::read_doc`): the
-    // user's config, else the system-wide one. Neither there (or no HOME) is
-    // the same as no config: nothing is customized, not an "I don't know".
-    // The fallback follows the read itself, so a user file removed between a
-    // check and the read still falls back to the system file.
-    if let Some(path) = crate::shellcfg::config_path() {
+    // first config that exists. None of them there (or no HOME) is the same as
+    // no config: nothing is customized, not an "I don't know". Each read
+    // decides for itself, so a file removed between two reads falls through.
+    for path in crate::shellcfg::config_chain() {
         let shown = path.to_string_lossy();
         match std::fs::read_to_string(&path) {
             Ok(text) => return parse(&shown, &text),
@@ -222,7 +221,7 @@ pub fn read() -> Option<InputCfg> {
             }
         }
     }
-    read_from(crate::shellcfg::SYSTEM_CONFIG)
+    Some(InputCfg::default())
 }
 
 /// [`read`] against an explicit file (the seam the tests use).
