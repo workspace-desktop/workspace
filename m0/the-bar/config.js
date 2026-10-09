@@ -113,12 +113,17 @@ export function loadConfig(selfDir) {
         raw = JSON.parse(new TextDecoder().decode(bytes));
     } catch (e) {
         logError(e, `[config] could not read/parse ${path}; using the built-in default`);
-        return builtinFallback();
+        // `unreadable` tells consumers like the shell translucency to keep the
+        // last state that parsed rather than reset (the file may be mid-save).
+        return { ...builtinFallback(), unreadable: true };
     }
-    if (typeof raw !== 'object' || raw === null) {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
         log(`[config] ${path}: not an object; using the built-in default`);
-        return builtinFallback();
+        return { ...builtinFallback(), unreadable: true };
     }
+    // The file parsed: its `shell` holds even when its bars fall back below.
+    const shell = raw.shell && typeof raw.shell === 'object' ? raw.shell : undefined;
+    const fallback = () => ({ ...builtinFallback(), shell });
     // Version gate: a present-but-not-a-non-negative-integer version is suspect (a drifted
     // schema), and a version newer than we understand we must not risk mis-parsing — both
     // fall back rather than guess.
@@ -126,18 +131,18 @@ export function loadConfig(selfDir) {
     if (raw.version !== undefined) {
         if (!Number.isInteger(raw.version) || raw.version < 0) {
             log(`[config] ${path}: invalid version ${JSON.stringify(raw.version)}; using the built-in default`);
-            return builtinFallback();
+            return fallback();
         }
         version = raw.version;
     }
     if (version > CONFIG_VERSION) {
         log(`[config] ${path}: version ${version} > supported ${CONFIG_VERSION}; using the built-in default`);
-        return builtinFallback();
+        return fallback();
     }
 
     if (!Array.isArray(raw.bars)) {
         log(`[config] ${path}: bars is not an array; using the built-in default`);
-        return builtinFallback();
+        return fallback();
     }
     const rawBars = raw.bars;
     const seenIds = new Set();
@@ -156,12 +161,11 @@ export function loadConfig(selfDir) {
     // entries all failed validation is corrupt and still gets the boot-safe fallback.
     if (bars.length === 0 && rawBars.length !== 0) {
         log(`[config] ${path}: no valid bars; using the built-in default`);
-        return builtinFallback();
+        return fallback();
     }
     tracing(`[config] loaded ${bars.length} bar(s) from ${path}`);
     // `shell` rides along for consumers like applyAccent — dropping it here
     // silently disabled the accent everywhere (Sol review).
-    const shell = raw.shell && typeof raw.shell === 'object' ? raw.shell : undefined;
     return { version, bars, shell };
 }
 
