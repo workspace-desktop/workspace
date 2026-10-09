@@ -61,12 +61,28 @@ pub enum ConfigDoc {
     Failed,
 }
 
-/// Read and parse `config.json`.
+/// The optional system-wide config, read when the user has none (CONFIG.md,
+/// "Where it lives"). It is not watched: an edit there applies at the next
+/// reload of the user config or the next session.
+const SYSTEM_CONFIG: &str = "/etc/xdg/theshell/config.json";
+
+/// Read and parse `config.json`: the user's ([`config_path`]), or the system
+/// one when the user's does not exist.
 pub fn read_doc() -> ConfigDoc {
-    let Some(path) = config_path() else {
-        return ConfigDoc::Missing;
-    };
-    parse_doc(std::fs::read_to_string(path))
+    let system = || std::fs::read_to_string(SYSTEM_CONFIG);
+    match config_path() {
+        Some(path) => read_chain(std::fs::read_to_string(path), system),
+        None => parse_doc(system()),
+    }
+}
+
+/// The first config that exists: `user`, else `system`. A user file that is
+/// there but does not parse stays a failure; it does not fall through.
+fn read_chain(user: std::io::Result<String>, system: impl FnOnce() -> std::io::Result<String>) -> ConfigDoc {
+    match parse_doc(user) {
+        ConfigDoc::Missing => parse_doc(system()),
+        doc => doc,
+    }
 }
 
 fn parse_doc(read: std::io::Result<String>) -> ConfigDoc {
@@ -97,6 +113,17 @@ mod tests {
         assert!(matches!(parse_doc(Ok(String::new())), ConfigDoc::Failed), "an empty file is a write in progress");
         assert!(matches!(parse_doc(Ok("{\"layout\":".into())), ConfigDoc::Failed));
         assert!(matches!(parse_doc(Ok("{}".into())), ConfigDoc::Parsed(_)));
+    }
+
+    #[test]
+    fn the_system_config_is_read_only_without_a_user_one() {
+        use std::io::{Error, ErrorKind};
+        let missing = || Err(Error::from(ErrorKind::NotFound));
+        let system = || Ok(r#"{"shell":{"blur":false}}"#.to_string());
+        assert!(matches!(read_chain(missing(), system), ConfigDoc::Parsed(d) if d["shell"]["blur"] == false));
+        assert!(matches!(read_chain(Ok("{}".into()), system), ConfigDoc::Parsed(d) if d.get("shell").is_none()));
+        assert!(matches!(read_chain(Ok("{".into()), system), ConfigDoc::Failed), "a broken user file is not skipped");
+        assert!(matches!(read_chain(missing(), missing), ConfigDoc::Missing));
     }
 
     #[test]
