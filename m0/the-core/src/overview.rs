@@ -1295,6 +1295,11 @@ pub struct OverviewLayout {
     /// The current workspace's card in the settled window picker: the area the
     /// exposé spreads windows in.
     pub picker_card: Rectangle<i32, Logical>,
+    /// Where the cards other than the current one may show: with the strip on a
+    /// side, the neighbour above would otherwise reach up under the search
+    /// field, so the window picker cuts it off there (GNOME clips its
+    /// workspaces to their box). The whole screen elsewhere.
+    pub scene_clip: Rectangle<i32, Logical>,
 }
 
 impl OverviewLayout {
@@ -1336,6 +1341,8 @@ struct Geo {
     thumb_step: f32,
     strip_centre: (f32, f32),
     strip_depth: f32,
+    /// The window picker's clip for the neighbour cards.
+    picker_clip: RectF,
 }
 
 /// The largest `w`x`h` shape that fits `max_w`x`max_h`, as (w, h).
@@ -1369,6 +1376,7 @@ impl Geo {
         let on_left = chrome.strip == StripEdge::Left;
 
         let (picker, picker_step, thumb_first, thumb_step, strip_centre, strip_depth);
+        let mut picker_clip = RectF::new(0.0, 0.0, w, h);
         if !vertical {
             let strip_h = band(h);
             let strip_top = search_bottom + sp;
@@ -1400,6 +1408,7 @@ impl Geo {
             let col_x = if on_left { left + sp } else { w - right - sp - col_w };
             let box_top = search_bottom + sp;
             let box_h = (box_bottom - box_top).max(1.0);
+            picker_clip = RectF::new(0.0, box_top, w, (h - box_top).max(1.0));
             let share = if n > 0 { sp + col_w } else { 0.0 };
             let box_x = left + if on_left { share } else { 0.0 };
             let box_w = (inner_w - share).max(1.0);
@@ -1457,6 +1466,7 @@ impl Geo {
             thumb_step,
             strip_centre,
             strip_depth,
+            picker_clip,
         }
     }
 
@@ -1550,6 +1560,7 @@ pub fn layout(full: Size<i32, Logical>, chrome: Chrome, workspaces: usize, activ
         row: g.row.round(),
         body_top: g.body_top.round() as i32,
         picker_card: g.picker.round(),
+        scene_clip: blend_rect(w, [RectF::new(0.0, 0.0, g.w, g.h), g.picker_clip, RectF::new(0.0, 0.0, g.w, g.h)]).round(),
     }
 }
 
@@ -2990,24 +3001,26 @@ pub fn overview_elements(
     let mut patches = Vec::new();
     for ci in 0..lay.cards.len() {
         let card = lay.cards[ci];
-        if card.intersection(screen).is_none() {
-            continue;
-        }
-        let ws = if ws_count == 0 { state.active_workspace } else { ci };
         let is_active = ci == lay.active;
+        // The current card is never cut; the others show only inside the clip.
+        let clip = if is_active { screen } else { lay.scene_clip };
+        let Some(visible) = card.intersection(clip).and_then(|v| v.intersection(screen)) else {
+            continue;
+        };
+        let ws = if ws_count == 0 { state.active_workspace } else { ci };
         let radius = lay.radius(card, full);
 
         // Shadow and corner patches. With the blurred backdrop both come from its
         // texture and shader; the flat backdrop gets flat patches and no shadow.
         if let Some(bd) = backdrop.as_ref() {
             shadows.clear();
-            bd.shadow(&mut state.backdrop, ci, card, radius, oscale, lay.rounding, &mut shadows);
+            bd.shadow(&mut state.backdrop, ci, card, clip, radius, oscale, lay.rounding, &mut shadows);
             out.extend(shadows.drain(..).map(OverviewElement::Shadow));
             patches.clear();
-            bd.corners(&mut state.backdrop, ci, card, radius, oscale, dim, &mut patches);
+            bd.corners(&mut state.backdrop, ci, card, clip, radius, oscale, dim, &mut patches);
             out.extend(patches.drain(..).map(OverviewElement::Backdrop));
         } else if radius > 0 {
-            flat_corners(state, renderer, ci, card, radius, bg, lay.visible, oscale, &mut out);
+            flat_corners(state, renderer, ci, card, clip, radius, bg, lay.visible, oscale, &mut out);
         }
 
         if is_active {
@@ -3021,7 +3034,7 @@ pub fn overview_elements(
                 oscale,
                 &|w, loc| state.stash_belongs_to(w, loc, &own_name),
             );
-            wrap_into_reid(scene, full, card, Some(card), oscale, KEY_CARD | ws, &mut ids, &mut out);
+            wrap_into_reid(scene, full, card, Some(visible), oscale, KEY_CARD | ws, &mut ids, &mut out);
         }
 
         // The sharp wallpaper, scaled with the card. The current card uses the
@@ -3031,7 +3044,7 @@ pub fn overview_elements(
         let picture = if is_active {
             crate::backdrop::CardPicture::Live
         } else {
-            crate::backdrop::card_picture(state, renderer, output, ws, card, oscale)
+            crate::backdrop::card_picture(state, renderer, output, ws, card, visible, oscale)
         };
         match picture {
             crate::backdrop::CardPicture::Live => {
@@ -3040,7 +3053,7 @@ pub fn overview_elements(
                 if is_active {
                     wrap_into(wp, full, card, Some(card), oscale, &mut out);
                 } else {
-                    wrap_into_reid(wp, full, card, Some(card), oscale, KEY_CARD | ws, &mut ids, &mut out);
+                    wrap_into_reid(wp, full, card, Some(visible), oscale, KEY_CARD | ws, &mut ids, &mut out);
                 }
             }
             crate::backdrop::CardPicture::Copy(e) => out.push(OverviewElement::Snapshot(e)),
@@ -3049,10 +3062,10 @@ pub fn overview_elements(
 
         let fills = &mut state.overview.chrome.card_fills;
         let fbuf = ensure_scrim(fills, ci);
-        fbuf.update(card.size, fill);
+        fbuf.update(visible.size, fill);
         out.push(OverviewElement::Chrome(SolidColorRenderElement::from_buffer(
             fbuf,
-            card.loc.to_physical_precise_round(oscale),
+            visible.loc.to_physical_precise_round(oscale),
             oscale,
             1.0,
             Kind::Unspecified,
@@ -3205,6 +3218,7 @@ fn flat_corners(
     renderer: &mut GlesRenderer,
     index: usize,
     card: Rectangle<i32, Logical>,
+    clip: Rectangle<i32, Logical>,
     radius: i32,
     bg: [f32; 3],
     alpha: f32,
@@ -3247,6 +3261,10 @@ fn flat_corners(
     let (x0, y0) = (card.loc.x, card.loc.y);
     let (x1, y1) = (card.loc.x + card.size.w - radius, card.loc.y + card.size.h - radius);
     for (k, (buf, (x, y))) in bufs.iter().zip([(x0, y0), (x1, y0), (x0, y1), (x1, y1)]).enumerate() {
+        // A corner cut off by the clip is not drawn: the patch would show outside it.
+        if !clip.contains_rect(Rectangle::<i32, Logical>::new((x, y).into(), (radius, radius).into())) {
+            continue;
+        }
         if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
             renderer,
             Point::<i32, Logical>::from((x, y)).to_physical_precise_round(oscale),
@@ -3457,6 +3475,22 @@ mod tests {
         assert!(left.loc.x + left.size.w < card.loc.x);
         assert!(right.loc.x < 2560 && left.loc.x + left.size.w > 0, "both peek in");
         assert!(far.loc.x >= 2560, "the next one out is off screen");
+    }
+
+    /// With the strip on a side, the neighbour above is cut off under the search
+    /// field; with the strip on top nothing is cut, and neither on the desktop.
+    #[test]
+    fn the_upper_neighbour_stays_below_the_search() {
+        let full = size(1024, 768);
+        let lay = picker(full, Chrome { top: 32, strip: StripEdge::Left, ..Chrome::default() }, 3, 1);
+        let search_bottom = lay.search.loc.y + lay.search.size.h;
+        assert!(lay.scene_clip.loc.y > search_bottom, "clip {:?} under the search", lay.scene_clip);
+        let upper = lay.cards[0].intersection(lay.scene_clip);
+        assert!(upper.is_none_or(|u| u.loc.y > search_bottom));
+        let top = picker(full, Chrome { top: 32, ..Chrome::default() }, 3, 1);
+        assert_eq!(top.scene_clip, Rectangle::from_size(full));
+        let desk = layout(full, Chrome::on(StripEdge::Left), 3, 1, settled(HIDDEN));
+        assert_eq!(desk.scene_clip, Rectangle::from_size(full));
     }
 
     /// A vertical strip: the neighbours hang above and below, along the axis the

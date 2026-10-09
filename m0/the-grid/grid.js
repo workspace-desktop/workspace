@@ -42,6 +42,7 @@ import system from 'system';
 import Graphene from 'gi://Graphene';
 
 import { discoverApps } from '../the-launcher/apps.js';
+import { cellSize, gridShape, SPACING } from './shape.js';
 
 const LayerShell = await import('gi://Gtk4LayerShell')
     .then((m) => m.default)
@@ -109,11 +110,13 @@ const OverviewProxy = Gio.DBusProxy.makeProxyWrapper(`
   <signal name="StateChanged"><arg type="u"/><arg type="d"/></signal>
 </interface></node>`);
 
-// GNOME-ish density: fewer, BIGGER cells — the icons are the interface.
-const PER_PAGE = 24; // 8 × 3
-const COLS = 8;
-const ICON = 96; // app icon px — GNOME's grid size
-const FOLDER_MINI = Math.round(ICON * 0.41); // 2x2 folder preview icons, in proportion
+// GNOME-ish density: fewer, BIGGER cells, the icons are the interface. The page
+// shape and icon size follow the room the grid has (shape.js, applyLayout).
+let COLS = 8;
+let ROWS = 3;
+let PER_PAGE = COLS * ROWS;
+let ICON = 96; // app icon px, GNOME's grid size where it fits
+const folderMini = () => Math.round(ICON * 0.41); // 2x2 folder preview icons, in proportion
 
 // ---- Layout from the Core ------------------------------------------------------------
 //
@@ -122,12 +125,18 @@ const FOLDER_MINI = Math.round(ICON * 0.41); // 2x2 folder preview icons, in pro
 // draws, and how long a stage change takes. Fetched on every open and when the
 // workspaces change; until the first answer (or with an older Core) these defaults
 // stand in, with no cards known.
-const SCALARS = ['searchY', 'searchH', 'searchW', 'rowY', 'rowH', 'bodyY', 'left', 'right', 'bottom', 'animMs'];
+const SCALARS = [
+    'searchX', 'searchY', 'searchH', 'searchW', 'rowY', 'rowH', 'bodyY',
+    'left', 'right', 'bottom', 'width', 'height', 'animMs',
+];
 let grid = {
-    searchY: 56, searchH: 36, searchW: 360, rowY: 110, rowH: 160, bodyY: 300,
-    left: 0, right: 0, bottom: 0, animMs: 250, cards: null,
+    searchX: -1, searchY: 56, searchH: 36, searchW: 360, rowY: 110, rowH: 160, bodyY: 300,
+    left: 0, right: 0, bottom: 0, width: 1920, height: 1080, animMs: 250, cards: null,
 };
 let applyLayout = () => {}; // set once the widgets exist
+// What the sort bar and the page dots take, for the page area left between them.
+const SORT_BAR_H = 32;
+const DOTS_H = 12;
 
 const okInt = (v) => Number.isInteger(v) && v >= 0 && v < 100000;
 
@@ -404,6 +413,8 @@ app.connect('activate', () => {
            below the row through .theshell-grid. */
         window.theshell-grid-window { background: transparent; }
         .grid-cell { border-radius: 16px; padding: 12px; }
+        .row-drop { border: 3px solid rgba(64, 217, 115, 0.95); border-radius: 10px;
+                    background: rgba(64, 217, 115, 0.12); }
         .grid-cell:hover { background: rgba(255, 255, 255, 0.08); }
         .grid-cell.drop-hover { background: rgba(80, 110, 255, 0.25); }
         .page-dot { min-width: 10px; min-height: 10px; border-radius: 6px; padding: 0;
@@ -446,10 +457,12 @@ app.connect('activate', () => {
     // overview's pill, but THIS one is real: it captures typing anywhere on
     // the grid, filters live, Enter launches the top hit. Its box has the
     // field's exact height, so the rows below start where the Core expects.
-    const searchBox = new Gtk.Box({ halign: Gtk.Align.CENTER, valign: Gtk.Align.START });
+    // Placed at the Core's searchX, so it sits exactly on the picker's search
+    // field while the two cross-fade.
+    const searchBox = new Gtk.Box({ halign: Gtk.Align.START, valign: Gtk.Align.START });
     const search = new Gtk.SearchEntry({
         placeholder_text: 'Type to search',
-        halign: Gtk.Align.CENTER,
+        halign: Gtk.Align.START,
         valign: Gtk.Align.CENTER,
         width_request: 360,
     });
@@ -461,8 +474,12 @@ app.connect('activate', () => {
     // See-through: the Core draws the live workspaces here. As in GNOME, a click on
     // another workspace switches to it and stays, a click on the current one (or
     // between them) leaves; an app dropped on one launches there.
-    const rowZone = new Gtk.Box({ hexpand: true });
+    const rowZone = new Gtk.Fixed({ hexpand: true });
     root.append(rowZone);
+    // The card a dragged app would land on, outlined.
+    const dropRing = new Gtk.Box({ visible: false, can_target: false });
+    dropRing.add_css_class('row-drop');
+    rowZone.put(dropRing, 0, 0);
     // Row coordinates to window (= surface) coordinates. compute_point is GTK 4.10+;
     // older GTK has translate_coordinates.
     const toWindow = (x, y) => {
@@ -485,8 +502,33 @@ app.connect('activate', () => {
     // drop there is refused. Without the cards' places (an older Core) the row
     // takes the drop and launches the app where it would launch anyway.
     const rowDrop = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE);
-    rowDrop.connect('motion', (_t, x, y) => (cardAt(...toWindow(x, y)) === -1 ? 0 : Gdk.DragAction.MOVE));
+    // Window coordinates to the row's own, for placing the outline.
+    const rowOrigin = () => {
+        const [wx, wy] = toWindow(0, 0);
+        return [wx, wy];
+    };
+    let ringOn = -2;
+    const showRing = (i) => {
+        if (i === ringOn) return;
+        ringOn = i;
+        const c = i !== null && i >= 0 ? grid.cards[i] : null;
+        if (!c) {
+            dropRing.set_visible(false);
+            return;
+        }
+        const [ox, oy] = rowOrigin();
+        dropRing.set_size_request(c.w, c.h);
+        rowZone.move(dropRing, c.x - ox, c.y - oy);
+        dropRing.set_visible(true);
+    };
+    rowDrop.connect('motion', (_t, x, y) => {
+        const i = cardAt(...toWindow(x, y));
+        showRing(i);
+        return i === -1 ? 0 : Gdk.DragAction.MOVE;
+    });
+    rowDrop.connect('leave', () => showRing(null));
     rowDrop.connect('drop', (_t, value, x, y) => {
+        showRing(null);
         const a = byId.get(`${value}`);
         if (!a || !visible) return false; // folders don't launch onto workspaces
         const i = cardAt(...toWindow(x, y));
@@ -528,6 +570,8 @@ app.connect('activate', () => {
     applyLayout = () => {
         const side = 48 + Math.max(grid.left, grid.right);
         searchBox.set_margin_top(grid.searchY);
+        // Older Cores send no searchX: centre on the window like they do.
+        searchBox.set_margin_start(grid.searchX >= 0 ? grid.searchX : Math.max(0, Math.round((grid.width - grid.searchW) / 2)));
         searchBox.set_size_request(-1, grid.searchH);
         search.set_size_request(grid.searchW, -1);
         rowZone.set_margin_top(Math.max(0, grid.rowY - grid.searchY - grid.searchH));
@@ -540,6 +584,19 @@ app.connect('activate', () => {
         stack.set_margin_top(18);
         dots.set_margin_top(18);
         dots.set_margin_bottom(24 + grid.bottom);
+        // Page shape and icon size for the room left: the width between the side
+        // margins, the height under the sort bar and above the dots.
+        const room = gridShape(
+            grid.width - 2 * side,
+            grid.height - grid.bodyY - SORT_BAR_H - 18 - 18 - DOTS_H - 24 - grid.bottom
+        );
+        if (room.cols !== COLS || room.rows !== ROWS || room.icon !== ICON) {
+            COLS = room.cols;
+            ROWS = room.rows;
+            PER_PAGE = COLS * ROWS;
+            ICON = room.icon;
+            if (gridBuilt) rebuild();
+        }
     };
     applyLayout();
 
@@ -570,8 +627,8 @@ app.connect('activate', () => {
     // Search results live in a dedicated stack page: while a query is active
     // the sort bar and dots hide and the page shows the matches, GNOME-style.
     const searchGrid = new Gtk.Grid({
-        row_spacing: 22,
-        column_spacing: 22,
+        row_spacing: SPACING,
+        column_spacing: SPACING,
         halign: Gtk.Align.CENTER,
         valign: Gtk.Align.CENTER,
         vexpand: true,
@@ -653,7 +710,7 @@ app.connect('activate', () => {
             const mini = new Gtk.Grid({ row_spacing: 2, column_spacing: 2, halign: Gtk.Align.CENTER });
             const members = (layout.folders[fid].apps || []).map((id) => byId.get(id)).filter(Boolean);
             members.slice(0, 4).forEach((m, i) => {
-                mini.attach(appIcon(m, FOLDER_MINI), i % 2, Math.floor(i / 2), 1, 1);
+                mini.attach(appIcon(m, folderMini()), i % 2, Math.floor(i / 2), 1, 1);
             });
             if (!members.length) mini.attach(Gtk.Image.new_from_icon_name('folder'), 0, 0, 1, 1);
             v.append(mini);
@@ -663,12 +720,14 @@ app.connect('activate', () => {
         const label = new Gtk.Label({
             label: isFolder ? layout.folders[fid].name : a.name,
             ellipsize: 3, // Pango.EllipsizeMode.END
-            max_width_chars: 16,
+            max_width_chars: 12,
             justify: Gtk.Justification.CENTER,
         });
         label.add_css_class('grid-label');
         v.append(label);
         btn.set_child(v);
+        // Every cell the size shape.js counted with, so a page is as wide as planned.
+        btn.set_size_request(cellSize(ICON).w, -1);
         btn.set_tooltip_text(isFolder ? layout.folders[fid].name : a.name);
 
         btn.connect('clicked', () => {
@@ -818,8 +877,8 @@ app.connect('activate', () => {
         head.append(new Gtk.Label({ label: f.name, hexpand: true }));
         folderView.append(head);
         const g = new Gtk.Grid({
-            row_spacing: 22,
-            column_spacing: 22,
+            row_spacing: SPACING,
+            column_spacing: SPACING,
             halign: Gtk.Align.CENTER,
             valign: Gtk.Align.CENTER,
             vexpand: true,
@@ -879,8 +938,8 @@ app.connect('activate', () => {
             // start so the dots and the page count are right.
             const slice = entries.slice(p * PER_PAGE, (p + 1) * PER_PAGE);
             const g = new Gtk.Grid({
-                row_spacing: 22,
-                column_spacing: 22,
+                row_spacing: SPACING,
+                column_spacing: SPACING,
                 halign: Gtk.Align.CENTER,
                 valign: Gtk.Align.CENTER, // big screens: the block floats centred, GNOME-style
                 vexpand: true,

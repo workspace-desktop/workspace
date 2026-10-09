@@ -236,8 +236,10 @@ struct Slot {
 #[derive(Default)]
 pub struct BackdropState {
     outputs: HashMap<String, Cached>,
-    /// Element identities per output, by slot number (see [`Prepared`]).
-    slots: HashMap<String, Vec<Slot>>,
+    /// Element identities per output, by slot number (see [`Prepared`]). A map,
+    /// not a list: slot numbers are sparse (the copies start at
+    /// [`SNAPSHOT_SLOT_BASE`]), and a list grew to a million entries per screen.
+    slots: HashMap<String, HashMap<usize, Slot>>,
     generation: u64,
     /// A redraw timer is armed for a wallpaper change held back by [`REBLUR_EVERY`].
     timer_armed: bool,
@@ -262,15 +264,14 @@ impl BackdropState {
 
     fn slot(&mut self, output: &str, index: usize, sig: u64) -> (Id, CommitCounter) {
         if !self.slots.contains_key(output) {
-            self.slots.insert(output.to_string(), Vec::new());
+            self.slots.insert(output.to_string(), HashMap::new());
         }
-        let Some(list) = self.slots.get_mut(output) else {
+        let Some(map) = self.slots.get_mut(output) else {
             return (Id::new(), CommitCounter::default());
         };
-        while list.len() <= index {
-            list.push(Slot { id: Id::new(), commit: CommitCounter::default(), sig: 0 });
-        }
-        let slot = &mut list[index];
+        let slot = map
+            .entry(index)
+            .or_insert_with(|| Slot { id: Id::new(), commit: CommitCounter::default(), sig: 0 });
         if slot.sig != sig {
             slot.sig = sig;
             slot.commit.increment();
@@ -486,6 +487,7 @@ impl Prepared {
         state: &mut BackdropState,
         index: usize,
         card: Rectangle<i32, Logical>,
+        clip: Rectangle<i32, Logical>,
         radius: i32,
         oscale: f64,
         dim: f32,
@@ -501,7 +503,12 @@ impl Prepared {
                 Corner::BottomLeft => (card.loc.x, card.loc.y + card.size.h - radius),
                 Corner::BottomRight => (card.loc.x + card.size.w - radius, card.loc.y + card.size.h - radius),
             };
-            let geo = Rectangle::<i32, Logical>::new((x, y).into(), (radius, radius).into()).to_physical_precise_round(oscale);
+            let patch = Rectangle::<i32, Logical>::new((x, y).into(), (radius, radius).into());
+            // A corner cut off by the clip is not drawn: the patch would show outside it.
+            if !clip.contains_rect(patch) {
+                continue;
+            }
+            let geo = patch.to_physical_precise_round(oscale);
             if let Some(e) = self.element(state, 1 + index * 8 + k, geo, dim, 1.0, Some(corner)) {
                 out.push(e);
             }
@@ -509,13 +516,14 @@ impl Prepared {
     }
 
     /// The shadow around `card` (logical, output-local) with corner radius
-    /// `radius`, in four bands, pushed into `out`. `alpha` fades it.
+    /// `radius`, in four bands cut to `clip`, pushed into `out`. `alpha` fades it.
     #[allow(clippy::too_many_arguments)]
     pub fn shadow(
         &self,
         state: &mut BackdropState,
         index: usize,
         card: Rectangle<i32, Logical>,
+        clip: Rectangle<i32, Logical>,
         radius: i32,
         oscale: f64,
         alpha: f32,
@@ -528,9 +536,10 @@ impl Prepared {
         let b = ((SHADOW_REACH as f64) * oscale).round().max(1.0) as i32;
         let r = ((radius.max(0) as f64) * oscale).round() as i32;
         let r = r.min(c.size.w / 2).min(c.size.h / 2).max(0);
+        let clip = clip.to_physical_precise_round(oscale);
         let bands = shadow_bands(c, b, r);
         for (k, band) in bands.into_iter().enumerate() {
-            let Some(band) = band else { continue };
+            let Some(band) = band.and_then(|b| b.intersection(clip)) else { continue };
             let card_rel = [
                 (c.loc.x - band.loc.x) as f32,
                 (c.loc.y - band.loc.y) as f32,
@@ -753,8 +762,11 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
     {
         let space = &state.space;
         let n = state.workspaces.len();
-        state.backdrop.snaps.retain(|(o, key, _), _| {
-            space.outputs().any(|out| out.name() == *o) && (0..n).any(|i| cfg.key(i) == key)
+        let dark = state.overview.dark;
+        // Copies for the other theme go too: the overrides can name a picture
+        // per theme, and the next switch back takes fresh ones.
+        state.backdrop.snaps.retain(|(o, key, d), _| {
+            *d == dark && space.outputs().any(|out| out.name() == *o) && (0..n).any(|i| cfg.key(i) == key)
         });
         state.backdrop.watch.retain(|o, _| space.outputs().any(|out| out.name() == *o));
     }
@@ -828,6 +840,7 @@ pub fn card_picture(
     output: &Output,
     ws: usize,
     card: Rectangle<i32, Logical>,
+    visible: Rectangle<i32, Logical>,
     oscale: f64,
 ) -> CardPicture {
     let cfg = ws_wallpapers();
@@ -840,11 +853,18 @@ pub fn card_picture(
     let Some(snap) = state.backdrop.snaps.get(&key).filter(|s| s.context == context) else {
         return CardPicture::Unknown;
     };
-    let geo = card.to_physical_precise_round(oscale);
+    let geo = visible.to_physical_precise_round(oscale);
     let (tex, generation) = (snap.tex.clone(), snap.generation);
+    // The part of the copy the visible part of the card shows.
+    let ts = tex.size();
+    let (kx, ky) = (ts.w as f64 / card.size.w.max(1) as f64, ts.h as f64 / card.size.h.max(1) as f64);
+    let src = Rectangle::<f64, BufferCoords>::new(
+        (f64::from(visible.loc.x - card.loc.x) * kx, f64::from(visible.loc.y - card.loc.y) * ky).into(),
+        (f64::from(visible.size.w) * kx, f64::from(visible.size.h) * ky).into(),
+    );
     let [gx, gy, gw, gh] = rect_bits(geo);
-    let (id, commit) = state.backdrop.slot(&name, SNAPSHOT_SLOT_BASE + ws, sig(&[generation, gx, gy, gw, gh]));
-    CardPicture::Copy(SnapshotElement { id, commit, geo, tex })
+    let (id, commit) = state.backdrop.slot(&name, SNAPSHOT_SLOT_BASE + ws, sig(&[generation, gx, gy, gw, gh, src.loc.y.to_bits()]));
+    CardPicture::Copy(SnapshotElement { id, commit, geo, src, tex })
 }
 
 // ---------------------------------------------------------------------------
@@ -855,6 +875,8 @@ pub struct SnapshotElement {
     id: Id,
     commit: CommitCounter,
     geo: Rectangle<i32, Physical>,
+    /// The part of the copy shown, in its pixels.
+    src: Rectangle<f64, BufferCoords>,
     tex: GlesTexture,
 }
 
@@ -868,8 +890,7 @@ impl Element for SnapshotElement {
     }
 
     fn src(&self) -> Rectangle<f64, BufferCoords> {
-        let s = self.tex.size();
-        Rectangle::from_size((s.w as f64, s.h as f64).into())
+        self.src
     }
 
     fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
@@ -1166,7 +1187,8 @@ mod tests {
 
         let card = Rectangle::<i32, Logical>::new((16, 16).into(), (32, 32).into());
         let mut patches = Vec::new();
-        prepared.corners(&mut state, 0, card, 12, 1.0, 1.0, &mut patches);
+        let screen = Rectangle::<i32, Logical>::from_size((64, 64).into());
+        prepared.corners(&mut state, 0, card, screen, 12, 1.0, 1.0, &mut patches);
         assert_eq!(patches.len(), 4);
         let px = draw(&mut renderer, &patches);
         let at = |x: usize, y: usize| px[y * 64 + x];
@@ -1176,7 +1198,7 @@ mod tests {
         assert_eq!(at(47, 47)[3], 255, "bottom right too");
 
         let mut shadows = Vec::new();
-        prepared.shadow(&mut state, 0, card, 4, 1.0, 1.0, &mut shadows);
+        prepared.shadow(&mut state, 0, card, screen, 4, 1.0, 1.0, &mut shadows);
         let px = draw(&mut renderer, &shadows);
         let at = |x: usize, y: usize| px[y * 64 + x];
         let near = at(15, 32)[3];
@@ -1199,7 +1221,8 @@ mod tests {
         let blue = SolidColorRenderElement::new(Id::new(), r(0, 32, 64, 32), CommitCounter::default(), [0.0, 0.0, 1.0, 1.0], Kind::Unspecified);
         let tex = render_snapshot(&mut renderer, &[red, blue], (64, 64), 1.0).expect("the copy renders");
         assert_eq!(tex.size(), (64, 64).into(), "under the cap, full size");
-        let el = SnapshotElement { id: Id::new(), commit: CommitCounter::default(), geo: r(0, 0, 64, 64), tex };
+        let src = Rectangle::from_size((64.0, 64.0).into());
+        let el = SnapshotElement { id: Id::new(), commit: CommitCounter::default(), geo: r(0, 0, 64, 64), src, tex };
         let px = draw(&mut renderer, &[el]);
         let top = px[4 * 64 + 32];
         let bottom = px[60 * 64 + 32];
@@ -1240,6 +1263,56 @@ mod tests {
         assert_eq!(Corner::BottomRight.disc_centre(), (0.0, 0.0));
         assert_eq!(Corner::TopRight.disc_centre(), (0.0, 1.0));
         assert_eq!(Corner::BottomLeft.disc_centre(), (1.0, 0.0));
+    }
+
+    /// Sparse slot numbers cost one entry each, not a list up to the number.
+    #[test]
+    fn sparse_slots_stay_small() {
+        let mut s = BackdropState::default();
+        s.slot("DP-1", SNAPSHOT_SLOT_BASE + 3, 1);
+        s.slot("DP-1", 0, 1);
+        assert_eq!(s.slots["DP-1"].len(), 2);
+    }
+
+    /// Blurring the backdrop and copying a wallpaper over and over leaves the
+    /// process size where it was: every round's textures are freed. Run on the
+    /// GPU's render node; llvmpipe keeps textures in process memory, where a
+    /// leak shows the most.
+    #[test]
+    fn the_gl_reblur_and_copies_do_not_grow() {
+        use smithay::backend::renderer::element::solid::SolidColorRenderElement;
+        let Some(mut renderer) = headless_renderer() else {
+            eprintln!("no GPU render node; skipping the GL churn test");
+            return;
+        };
+        let rss_kib = || {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).map(str::to_string))
+                .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse::<i64>().ok()))
+                .unwrap_or(0)
+        };
+        let scene = [SolidColorRenderElement::new(Id::new(), r(0, 0, 1024, 768), CommitCounter::default(), [0.3, 0.5, 0.7, 1.0], Kind::Unspecified)];
+        let mut kept = None;
+        let mut round = |renderer: &mut GlesRenderer, strength: u8| {
+            let (tex, _, _, _) = crate::blur::blur_once(renderer, &scene, 1.0, (1024, 768), strength).expect("blurs");
+            let copy = render_snapshot(renderer, &scene, (1024, 768), 1.0).expect("copies");
+            // What the cache does: the new picture replaces the old one.
+            kept = Some((tex, copy));
+            // A frame's end, where smithay deletes dropped textures.
+            let _ = renderer.cleanup_texture_cache();
+        };
+        for i in 0..50 {
+            round(&mut renderer, 1 + (i % 10) as u8);
+        }
+        let before = rss_kib();
+        for i in 0..200 {
+            round(&mut renderer, 1 + (i % 10) as u8);
+        }
+        let grown = rss_kib() - before;
+        eprintln!("GL churn: {grown} KiB after 200 rounds");
+        assert!(kept.is_some());
+        assert!(grown < 16 * 1024, "200 re-blurs grew the process by {grown} KiB");
     }
 
     #[test]

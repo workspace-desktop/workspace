@@ -1525,11 +1525,11 @@ impl TheCore {
     }
 
     /// What the POINTER should focus at `pos`: everything normally, chrome only while
-    /// the overview owns the scene (windows are miniatures then — hovering the tile
-    /// must not deliver wl_pointer focus to the window that happens to sit under the
-    /// unscaled coordinates). Keyed on RENDER-active, not the target stage: during the
-    /// 220ms exit zoom the screen still shows miniatures, so input must still treat
-    /// them as such.
+    /// the overview is shown or coming in (windows are miniatures then; hovering a
+    /// card must not deliver wl_pointer focus to the window that happens to sit
+    /// under the unscaled coordinates). Keyed on the target stage: once a leave
+    /// starts the windows head for their places and the desktop takes the pointer,
+    /// so a click right after leaving is not lost.
     pub fn pointer_surface_under(
         &self,
         pos: Point<f64, Logical>,
@@ -1554,7 +1554,7 @@ impl TheCore {
                     .map(|(s, p)| (s, (p + layer_loc + output_geo.loc).to_f64()))
             });
         }
-        if self.overview_render_active() {
+        if self.overview_showing() {
             self.chrome_surface_under(pos)
         } else {
             self.surface_under(pos)

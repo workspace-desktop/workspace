@@ -1735,6 +1735,21 @@ impl TheCore {
         self.refresh_layer_keyboard_focus();
     }
 
+    /// The toplevel surface of the topmost window on the active workspace, on the
+    /// pointer's screen when that has one, else anywhere.
+    fn top_window_surface(&self) -> Option<WlSurface> {
+        let pointer_output = self.seat.get_pointer().map(|p| self.output_name_at(p.current_location()));
+        let on_pointer = self
+            .space
+            .elements()
+            .rev()
+            .find(|w| w.alive() && pointer_output.as_ref().is_some_and(|o| self.output_name_for_window(w) == *o));
+        on_pointer
+            .or_else(|| self.space.elements().rev().find(|w| w.alive()))
+            .and_then(|w| w.toplevel())
+            .map(|t| t.wl_surface().clone())
+    }
+
     /// Re-derive keyboard focus from the layer stack whenever it changes (map, unmap,
     /// destroy). The focus "owner" is the topmost layer that is **mapped, visible
     /// (has a committed buffer), and keyboard-interactive** — topmost-first so LIFO
@@ -1879,13 +1894,21 @@ impl TheCore {
                             return;
                         }
                     }
-                    let restore = self.focus_before_layer.take().filter(|s| {
-                        s.alive()
-                            && self
-                                .space
-                                .elements()
-                                .any(|w| w.toplevel().is_some_and(|t| t.wl_surface() == s))
-                    });
+                    let restore = self
+                        .focus_before_layer
+                        .take()
+                        .filter(|s| {
+                            s.alive()
+                                && self
+                                    .space
+                                    .elements()
+                                    .any(|w| w.toplevel().is_some_and(|t| t.wl_surface() == s))
+                        })
+                        // The saved window is gone or on another workspace now (a
+                        // switch from inside the app grid): the top window of the
+                        // workspace showing, on the pointer's screen first, as a
+                        // workspace switch would focus.
+                        .or_else(|| self.top_window_surface());
                     self.set_window_activation(restore.as_ref());
                     keyboard.set_focus(self, restore, SERIAL_COUNTER.next_serial());
                 } else {

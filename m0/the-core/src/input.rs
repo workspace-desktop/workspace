@@ -966,15 +966,15 @@ impl TheCore {
                     return;
                 }
 
-                // While the overview owns the SCREEN (including the 220ms zooms, when
-                // the scene is still miniatures), PRESSES that don't land on the
-                // Top/Overlay chrome (the bar keeps working) are overview UI: a
-                // thumbnail switches workspaces (staying in the overview), the tile or
-                // the backdrop leaves it. Nothing is forwarded — the windows on screen
-                // are miniatures, not real click targets. During the exit zoom presses
-                // are consumed but act on nothing (the user already chose to leave).
+                // While the overview is shown or on its way in, PRESSES that don't
+                // land on the Top/Overlay chrome (the bar keeps working) are overview
+                // UI: a thumbnail switches workspaces (staying in the overview), the
+                // card or the backdrop leaves it. Nothing is forwarded, the windows on
+                // screen are miniatures. Once a leave starts the desktop takes input at
+                // once, as the windows are on their way to where a click would land:
+                // a click in the last frames of the motion is not lost.
                 // Releases never enter here.
-                if self.overview_render_active()
+                if self.overview_showing()
                     && button_state == ButtonState::Pressed
                     && self
                         .chrome_surface_under(pointer.current_location())
