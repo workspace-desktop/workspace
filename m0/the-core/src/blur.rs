@@ -394,10 +394,16 @@ impl Guard {
         while window.front().is_some_and(|(t, _)| at.saturating_duration_since(*t) > GUARD_WINDOW) {
             window.pop_front();
         }
-        // Long enough to call sustained: the window holds at least a few frames,
-        // spread over most of the last two seconds.
+        // Long enough to call sustained: the window holds at least a few frames
+        // spread over at least half of it, or frames that together took half of
+        // it. Half, not most: frames that each take 400 ms or more come too far
+        // apart to span more than that with three, and two frames of a second
+        // each are slow enough on their own.
         let span = window.front().map_or(Duration::ZERO, |(t, _)| at.saturating_duration_since(*t));
-        if window.len() < GUARD_MIN_SAMPLES || span < GUARD_WINDOW.mul_f32(0.9) {
+        let busy: Duration = window.iter().map(|(_, d)| *d).sum();
+        let spread = window.len() >= GUARD_MIN_SAMPLES && span >= GUARD_WINDOW / 2;
+        let heavy = window.len() >= 2 && busy >= GUARD_WINDOW / 2;
+        if !(spread || heavy) {
             return None;
         }
         let mut times: Vec<Duration> = window.iter().map(|(_, d)| *d).collect();
@@ -1399,14 +1405,16 @@ fn targets(state: &TheCore, view: &Output, cfg: &BlurCfg) -> (Vec<Target>, bool)
 /// interval later and costs about nothing here; one that misses the vblank costs
 /// a whole interval more. So with fenced page flips this sees GPU time that the
 /// CPU never waits for. `refresh_mhz` as in `wl_output` (60000 for 60 Hz).
-/// `None` for a flip that took longer than [`FLIP_SAMPLE_MAX`]: that was a
-/// stall (a screen powering down, a lost event), not the blur.
-pub fn flip_cost(latency: Duration, composed: Duration, refresh_mhz: i32) -> Option<Duration> {
+/// A flip that took longer than [`FLIP_SAMPLE_MAX`] was a stall (a screen
+/// powering down, a lost event) and only its compose time counts, which is
+/// always a sample: a frame whose blur work alone took that long must reach
+/// the guard.
+pub fn flip_cost(latency: Duration, composed: Duration, refresh_mhz: i32) -> Duration {
     if latency > FLIP_SAMPLE_MAX {
-        return None;
+        return composed;
     }
     let interval = Duration::from_micros(1_000_000_000 / u64::from(refresh_mhz.clamp(1_000, 1_000_000).unsigned_abs()));
-    Some(latency.saturating_sub(interval).max(composed))
+    latency.saturating_sub(interval).max(composed)
 }
 
 /// A flip slower than this says nothing about the blur's cost.
@@ -2264,16 +2272,20 @@ mod tests {
     fn flip_cost_counts_missed_vblanks() {
         let ms = Duration::from_millis;
         // 60 Hz, started right after a vblank, flipped at the next one: on time.
-        assert_eq!(flip_cost(ms(17), ms(2), 60_000), Some(ms(2)));
+        assert_eq!(flip_cost(ms(17), ms(2), 60_000), ms(2));
         // Missed it: a whole interval more.
-        assert!(flip_cost(ms(34), ms(2), 60_000).unwrap() > GUARD_BUDGET);
+        assert!(flip_cost(ms(34), ms(2), 60_000) > GUARD_BUDGET);
         // Composing alone took long.
-        assert_eq!(flip_cost(ms(17), ms(15), 60_000), Some(ms(15)));
+        assert_eq!(flip_cost(ms(17), ms(15), 60_000), ms(15));
         // 144 Hz: two missed vblanks are still inside the budget, three are not.
-        assert!(flip_cost(Duration::from_micros(20_800), ms(1), 144_000).unwrap() <= GUARD_BUDGET);
-        assert!(flip_cost(ms(28), ms(1), 144_000).unwrap() > GUARD_BUDGET);
+        assert!(flip_cost(Duration::from_micros(20_800), ms(1), 144_000) <= GUARD_BUDGET);
+        assert!(flip_cost(ms(28), ms(1), 144_000) > GUARD_BUDGET);
         // A flip held up for seconds (a screen powering down) is no sample.
-        assert_eq!(flip_cost(Duration::from_secs(3), ms(2), 60_000), None);
+        // A flip held up for seconds (a screen powering down) counts only its
+        // cheap compose time...
+        assert_eq!(flip_cost(Duration::from_secs(3), ms(2), 60_000), ms(2));
+        // ...but a compose that itself took 400 ms counts in full.
+        assert_eq!(flip_cost(ms(420), ms(400), 60_000), ms(400));
         // A nonsense refresh rate does not divide by zero.
         let _ = flip_cost(ms(17), ms(1), 0);
         let _ = flip_cost(ms(17), ms(1), -5);
@@ -2445,6 +2457,27 @@ mod tests {
             stepped = stepped.or(g.record("DP-1", t, Duration::from_millis(200)));
         }
         assert_eq!(stepped, Some(GuardLevel::Reduced));
+    }
+
+    #[test]
+    fn a_400_ms_compose_trips_the_guard() {
+        let mut g = Guard::default();
+        let mut t = Instant::now();
+        let mut stepped = None;
+        for _ in 0..6 {
+            t += Duration::from_millis(420);
+            let cost = flip_cost(Duration::from_millis(420), Duration::from_millis(400), 60_000);
+            stepped = stepped.or(g.record("DP-1", t, cost));
+        }
+        assert_eq!(stepped, Some(GuardLevel::Reduced));
+    }
+
+    #[test]
+    fn two_frames_of_a_second_and_a_half_trip_the_guard() {
+        let mut g = Guard::default();
+        let t = Instant::now();
+        assert_eq!(g.record("DP-1", t, Duration::from_millis(1500)), None, "one frame alone does not");
+        assert_eq!(g.record("DP-1", t + Duration::from_millis(1500), Duration::from_millis(1500)), Some(GuardLevel::Reduced));
     }
 
     #[test]

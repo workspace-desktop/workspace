@@ -397,9 +397,8 @@ pub fn init_winit(
                             state.screencopy_output_damaged(&output);
                             state.perf.record_frame(frame_started.elapsed());
                             let refresh = output.current_mode().map_or(60_000, |m| m.refresh);
-                            if let Some(cost) = crate::blur::flip_cost(frame_started.elapsed(), composed, refresh) {
-                                crate::blur::note_frame(state, &output, cost, blur_redrew);
-                            }
+                            let cost = crate::blur::flip_cost(frame_started.elapsed(), composed, refresh);
+                            crate::blur::note_frame(state, &output, cost, blur_redrew);
                         } else {
                             state.perf.record_skip();
                         }

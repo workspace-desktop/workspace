@@ -2259,8 +2259,7 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
             surface.pending = false;
             if let Some((started, composed)) = surface.blur_flip.take() {
                 let refresh = surface.output.current_mode().map_or(60_000, |m| m.refresh);
-                blur_sample = crate::blur::flip_cost(started.elapsed(), composed, refresh)
-                    .map(|cost| (surface.output.name(), cost));
+                blur_sample = Some((surface.output.name(), crate::blur::flip_cost(started.elapsed(), composed, refresh)));
             }
         }
         surface.watchdog_streak = 0;
