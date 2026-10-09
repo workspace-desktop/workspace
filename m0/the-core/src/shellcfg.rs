@@ -62,9 +62,8 @@ pub enum ConfigDoc {
 }
 
 /// The optional system-wide config, read when the user has none (CONFIG.md,
-/// "Where it lives"). It is not watched: an edit there applies at the next
-/// reload of the user config or the next session.
-const SYSTEM_CONFIG: &str = "/etc/xdg/theshell/config.json";
+/// "Where it lives"). [`crate::cfgwatch`] watches it as well.
+pub const SYSTEM_CONFIG: &str = "/etc/xdg/theshell/config.json";
 
 /// Read and parse `config.json`: the user's ([`config_path`]), or the system
 /// one when the user's does not exist.
