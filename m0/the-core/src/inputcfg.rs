@@ -245,7 +245,11 @@ pub fn read_from(path: &str) -> Option<InputCfg> {
 /// Parses a config document's `input` section; `path` only labels the logs.
 fn parse(path: &str, text: &str) -> Option<InputCfg> {
     let v: serde_json::Value = match serde_json::from_str(text) {
-        Ok(v) => v,
+        Ok(v) if v.is_object() => v,
+        Ok(_) => {
+            tracing::warn!(path, "input: config is not a JSON object; leaving input untouched");
+            return None;
+        }
         Err(e) => {
             tracing::warn!(path, error = %e, "input: config is not valid JSON; leaving input untouched");
             return None;
@@ -487,6 +491,10 @@ mod tests {
         let bad = tmp("garbage", "{ this is not json");
         assert_eq!(read_from(&bad), None);
         let _ = std::fs::remove_file(&bad);
+        // Valid JSON that is not an object is no config either.
+        let list = tmp("list", "[]");
+        assert_eq!(read_from(&list), None);
+        let _ = std::fs::remove_file(&list);
     }
 
     /// The regression this return type exists for: a malformed section must not
