@@ -1265,6 +1265,9 @@ pub struct BlurState {
     cfg_seen: Option<Arc<BlurCfg>>,
     /// The [`crate::cfgwatch::generation`] at the last live frame.
     cfg_gen_seen: Option<u64>,
+    /// Screens that went to self-paced frames while drawing blur, with when
+    /// (see [`BlurState::flips_lost`]).
+    degraded: HashMap<String, Instant>,
     /// The armed expiry timer: its deadline and its event-loop source (see
     /// [`arm_expiry`]).
     expiry_armed: Option<(Instant, smithay::reexports::calloop::RegistrationToken)>,
@@ -1282,6 +1285,11 @@ impl BlurState {
     /// caller paints again at the new level.
     pub fn note_frame(&mut self, output: &str, took: Duration, work: Option<Work>) -> bool {
         let Some(work) = work else { return false };
+        let before = self.guard.level();
+        self.still_degraded(output, Instant::now());
+        if self.guard.level() != before {
+            return true;
+        }
         match self.guard.record(output, Instant::now(), took, work) {
             None => false,
             Some(level) => {
@@ -1305,8 +1313,41 @@ impl BlurState {
     /// `output`'s flips stopped arriving while it drew blur (see
     /// [`lost_flips_mean_slow_blur`]): step the guard down.
     pub fn flips_lost(&mut self, output: &str) {
+        self.flips_lost_at(output, Instant::now());
+    }
+
+    fn flips_lost_at(&mut self, output: &str, now: Instant) {
+        self.degraded.insert(output.to_string(), now);
         if let Some(level) = self.guard.force_step() {
             tracing::warn!(output, ?level, "blur: flips stopped arriving while drawing blur; turning blur down");
+        }
+    }
+
+    /// `output`'s flip events came back: a config or screen change may give
+    /// blur another try again.
+    pub fn flips_resumed(&mut self, output: &str) {
+        self.degraded.remove(output);
+    }
+
+    /// Whether a config or screen change may reset a stepped-down guard: not
+    /// while a screen that lost its flips to blur still self-paces, since its
+    /// frames time only the CPU and would not show the overload again.
+    fn may_retry(&self) -> bool {
+        self.degraded.is_empty()
+    }
+
+    /// Blur work on a screen that lost its flips to blur, a whole guard window
+    /// after that: the GPU is still overloaded as far as anyone can tell, so
+    /// blur goes off.
+    fn still_degraded(&mut self, output: &str, now: Instant) {
+        if self.degraded.get(output).is_some_and(|since| now.saturating_duration_since(*since) >= GUARD_WINDOW)
+            && self.guard.level() != GuardLevel::Off
+        {
+            self.guard.force_step();
+            if self.guard.level() != GuardLevel::Off {
+                self.guard.force_step();
+            }
+            tracing::warn!(output, "blur: still self-paced while drawing blur; blur is off until flips return");
         }
     }
 
@@ -1347,6 +1388,7 @@ impl BlurState {
         let outputs = &self.outputs;
         self.slots.retain(|(name, _), _| outputs.contains_key(name));
         self.capable.retain(|name, _| alive.contains(name));
+        self.degraded.retain(|name, _| alive.contains(name));
     }
 }
 
@@ -1713,7 +1755,7 @@ where
             || state.blur.cfg_seen.as_ref().is_some_and(|c| **c != **cfg);
         state.blur.cfg_gen_seen = Some(generation);
         let outputs_changed = screens_changed(&state.blur.outputs_seen, &outputs_now);
-        if (cfg_changed || outputs_changed) && state.blur.guard.level() != GuardLevel::Full {
+        if (cfg_changed || outputs_changed) && state.blur.guard.level() != GuardLevel::Full && state.blur.may_retry() {
             tracing::info!("blur: config or screens changed; trying full blur again");
             state.blur.guard.reset();
         }
@@ -2562,6 +2604,24 @@ mod tests {
         st.flips_lost("DP-1");
         assert_eq!(st.guard.level(), GuardLevel::Off);
         assert_eq!(st.guard.force_step(), None, "nothing below off");
+    }
+
+    #[test]
+    fn a_self_paced_screen_keeps_blur_down() {
+        let t0 = Instant::now();
+        let mut st = BlurState::default();
+        st.flips_lost_at("DP-1", t0);
+        assert_eq!(st.guard.level(), GuardLevel::Reduced);
+        assert!(!st.may_retry(), "no retry while the screen self-paces");
+        // Blur work on it within the window: no further step yet.
+        st.still_degraded("DP-1", t0 + Duration::from_millis(500));
+        assert_eq!(st.guard.level(), GuardLevel::Reduced);
+        // Still blurring a window later: off.
+        st.still_degraded("DP-1", t0 + GUARD_WINDOW);
+        assert_eq!(st.guard.level(), GuardLevel::Off);
+        // Other screens are not affected by it, and flips coming back allow a retry.
+        st.flips_resumed("DP-1");
+        assert!(st.may_retry());
     }
 
     #[test]

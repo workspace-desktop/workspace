@@ -2265,6 +2265,8 @@ fn paint_surface(
 /// surface to pick up any damage that arrived while the flip was outstanding.
 fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
     let mut blur_sample: Option<(String, Duration, crate::blur::Work)> = None;
+    // A screen whose flip events came back, for the blur guard.
+    let mut flips_back: Option<String> = None;
     {
         let Some(udev) = state.udev.as_mut() else {
             return;
@@ -2304,6 +2306,7 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
                 surface.vblankless = false;
                 surface.vblank_streak = 0;
                 tracing::info!("udev: flip events resumed — leaving vblank-less pacing");
+                flips_back = Some(surface.output.name());
             }
         } else {
             surface.vblank_streak = 0;
@@ -2313,6 +2316,9 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
         if let Some(token) = surface.watchdog.take() {
             state.loop_handle.remove(token);
         }
+    }
+    if let Some(name) = flips_back {
+        state.blur.flips_resumed(&name);
     }
     if let Some((name, cost, work)) = blur_sample {
         if state.blur.note_frame(&name, cost, Some(work)) {
