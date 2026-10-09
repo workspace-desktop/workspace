@@ -256,13 +256,30 @@ export function comboRow(title, subtitle, options, selectedIdx, onPick) {
     return r;
 }
 
-export function sliderRow(title, subtitle, value, onChange, { min = 0, max = 100, step = 5 } = {}) {
+// The nearest multiple of `step` above `min`. A click on a GtkScale trough
+// lands wherever the pointer is, step or not.
+export const snapToStep = (v, min, step) => min + Math.round((v - min) / step) * step;
+
+// `snap` moves every value to the nearest step before onChange sees it.
+export function sliderRow(title, subtitle, value, onChange, { min = 0, max = 100, step = 5, snap = false } = {}) {
     const scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, min, max, step);
     scale.set_value(value);
     scale.set_size_request(200, -1);
     scale.set_draw_value(false);
     let ready = false;
-    scale.connect('value-changed', () => { if (ready) onChange(scale.get_value(), scale); });
+    scale.connect('value-changed', () => {
+        if (!ready) return;
+        const v = scale.get_value();
+        if (snap) {
+            const s = snapToStep(v, min, step);
+            // Setting the snapped value emits value-changed again, which reports it.
+            if (Math.abs(s - v) > 1e-9) {
+                scale.set_value(s);
+                return;
+            }
+        }
+        onChange(v, scale);
+    });
     ready = true;
     const r = row(title, subtitle, scale);
     r._scale = scale;

@@ -401,7 +401,11 @@ function applyBarRadius(widget, radius) {
 // override wears `.bar-alpha-<percent>`: one provider carries a rule per
 // percent in use, tinted from the same @theshell_surface_tint as the shared
 // rule. A bar without an override keeps the shared @theshell_surface_bg that
-// the-theme generates, so both follow a theme that redefines the tint.
+// the-theme generates, so both follow a theme that redefines the tint. The
+// provider sits above the user theme: the user set this bar's value on
+// purpose, and every shipped theme sets `background` on `.bar-surface`. The
+// rule sets the whole `background`, so a theme gradient gives way to the
+// flat tint on that one bar.
 let _shellCfg = null; // `shell` from the last syncBars
 const _alphaRules = new Set();
 function applyBarAlpha(widget, cfg) {
@@ -420,10 +424,10 @@ function applyBarAlpha(widget, cfg) {
         if (!provider) {
             provider = new Gtk.CssProvider();
             display._theshellBarAlphaProvider = provider;
-            Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+            Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1);
         }
         provider.load_from_string([..._alphaRules]
-            .map((c) => `.bar-surface.${c} { background-color: alpha(@theshell_surface_tint, ${Number(c.slice(10)) / 100}); }`)
+            .map((c) => `.bar-surface.${c} { background: alpha(@theshell_surface_tint, ${Number(c.slice(10)) / 100}); }`)
             .join(' '));
     }
     widget.add_css_class(want);
