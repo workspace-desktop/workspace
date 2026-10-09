@@ -58,6 +58,15 @@ Gio.File.new_for_path = (p) => {
 let flakyRuns = 0;
 const flakyHandle = watchPaths(() => [`${flaky}/c.json`], () => flakyRuns++, { delayMs: 50, retrySeconds: 1 });
 check('a failed watch arms the retry', flakyHandle.retrying() && !flakyHandle.monitors.has(flaky));
+// A watched directory that is replaced or moved away keeps no dead watch,
+// and a file made readable by chmod reloads.
+const repl = `${dir}/replace`;
+GLib.mkdir_with_parents(repl, 0o755);
+GLib.file_set_contents(`${repl}/c.json`, '{}');
+let replFired = 0;
+let replMark = 0;
+let replOld = null;
+const replHandle = watchPaths(() => [`${repl}/c.json`], () => replFired++, { delayMs: 50 });
 const loop = new GLib.MainLoop(null, false);
 const override = `${dir}/override/config.json`;
 const elsewhere = `${dir}/elsewhere`;
@@ -90,6 +99,41 @@ const steps = [
     () => { refuse = false; },
     until('the retry set the watch up and stopped', () => flakyHandle.monitors.has(flaky) && !flakyHandle.retrying()),
     () => { Gio.File.new_for_path = realNewForPath; },
+    () => {
+        replOld = replHandle.monitors.get(repl);
+        GLib.spawn_command_line_sync(`sh -c 'rm -rf ${repl} && mkdir ${repl}'`);
+    },
+    until('a replaced directory gets a new watch', () => {
+        const m = replHandle.monitors.get(repl);
+        return m && m !== replOld;
+    }),
+    () => {
+        replMark = replFired;
+        GLib.file_set_contents(`${repl}/c.json`, '{"x":1}');
+    },
+    until('a file in the replaced directory fires', () => replFired > replMark),
+    () => {
+        replOld = replHandle.monitors.get(repl);
+        GLib.spawn_command_line_sync(`sh -c 'mv ${repl} ${repl}-old && mkdir ${repl}'`);
+    },
+    until('a moved directory gets a new watch at the old path', () => {
+        const m = replHandle.monitors.get(repl);
+        return m && m !== replOld;
+    }),
+    () => {
+        replMark = replFired;
+        GLib.file_set_contents(`${repl}/c.json`, '{"x":2}');
+    },
+    until('a file in the new directory fires', () => replFired > replMark),
+    () => {
+        GLib.spawn_command_line_sync(`chmod 000 ${repl}/c.json`);
+    },
+    until('making the file unreadable fires', () => replFired > replMark + 1),
+    () => {
+        replMark = replFired;
+        GLib.spawn_command_line_sync(`chmod 644 ${repl}/c.json`);
+    },
+    until('making it readable again fires', () => replFired > replMark),
 ];
 function move(from, to) {
     GLib.spawn_command_line_sync(`mv ${from} ${to}`);
@@ -122,7 +166,7 @@ GLib.timeout_add(GLib.PRIORITY_DEFAULT, TICK_MS, () => {
     return GLib.SOURCE_REMOVE;
 });
 loop.run();
-for (const m of [...handle.monitors.values(), ...lateHandle.monitors.values(), ...flakyHandle.monitors.values()]) m.cancel();
+for (const h of [handle, lateHandle, flakyHandle, replHandle]) for (const m of h.monitors.values()) m.cancel();
 GLib.spawn_command_line_sync(`rm -rf ${dir}`);
 
 if (failures) {

@@ -66,6 +66,9 @@ has a matching `_bg` color that carries the alpha:
 | `theshell_panel_tint` | `#1c1c22` | `.theshell-menu > contents` (popovers, quick settings), notification toasts (`.toast`) |
 | `theshell_backdrop_tint` | `#101216` | not by default: the app grid sits over the overview's own dimmed backdrop; a theme can still use it on `.theshell-grid` |
 
+`theshell_panel_fg` (default `#eceaf0`) is the text color on the panel tint. A
+theme with a light panel tint sets a dark one, as Plan 9 does.
+
 The generated colors load just below your theme, so a theme can redefine them.
 Redefine a tint to recolor a surface and keep the user's transparency:
 

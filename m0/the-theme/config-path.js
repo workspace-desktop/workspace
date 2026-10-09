@@ -57,9 +57,19 @@ function linkTarget(path) {
     return canonical(p);
 }
 
+// ATTRIBUTE_CHANGED: a config that was unreadable becomes readable by chmod.
 const WATCHED_EVENTS = () => {
     const E = Gio.FileMonitorEvent;
-    return [E.CHANGES_DONE_HINT, E.CREATED, E.DELETED, E.RENAMED, E.MOVED_IN, E.MOVED_OUT];
+    return [E.CHANGES_DONE_HINT, E.CREATED, E.DELETED, E.RENAMED, E.MOVED_IN, E.MOVED_OUT,
+        E.ATTRIBUTE_CHANGED];
+};
+
+// Events that mean a watched directory itself is gone (deleted, moved,
+// unmounted). Its inotify watch is dead even if a new directory appears at
+// the same path, so it is dropped and set up again.
+const GONE_EVENTS = () => {
+    const E = Gio.FileMonitorEvent;
+    return [E.DELETED, E.RENAMED, E.MOVED, E.MOVED_OUT, E.UNMOUNTED, E.PRE_UNMOUNT];
 };
 
 /**
@@ -98,10 +108,7 @@ export function watchPaths(getPaths, onChange, { delayMs = 200, ensureDirs = [],
             logError(e, '[config-path] change handler failed');
         }
     };
-    const onEvent = (_m, f, other, event) => {
-        const hit = (g) => g && (handle.wanted.has(g.get_path()) || handle.awaited.has(g.get_path()));
-        if (![f, other].some(hit)) return;
-        if (!WATCHED_EVENTS().includes(event)) return;
+    const schedule = () => {
         if (debounce) GLib.source_remove(debounce);
         debounce = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delayMs, () => {
             debounce = 0;
@@ -109,6 +116,22 @@ export function watchPaths(getPaths, onChange, { delayMs = 200, ensureDirs = [],
             run();
             return GLib.SOURCE_REMOVE;
         });
+    };
+    const onEvent = (_m, f, other, event) => {
+        // A watched directory went away (its own event, or its parent's
+        // event about it): drop its dead watch; refresh re-arms it, or the
+        // nearest existing ancestor until it is back.
+        const gone = f && handle.monitors.get(f.get_path());
+        if (gone && GONE_EVENTS().includes(event)) {
+            gone.cancel();
+            handle.monitors.delete(f.get_path());
+            schedule();
+            return;
+        }
+        const hit = (g) => g && (handle.wanted.has(g.get_path()) || handle.awaited.has(g.get_path()));
+        if (![f, other].some(hit)) return;
+        if (!WATCHED_EVENTS().includes(event)) return;
+        schedule();
     };
     const refresh = () => {
         const wanted = new Set();

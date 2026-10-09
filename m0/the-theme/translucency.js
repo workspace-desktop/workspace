@@ -102,7 +102,9 @@ export function barHasOverride(bar) {
  * The generated named colors. Three tints, each with a matching `_bg` that
  * carries the alpha:
  *   theshell_surface_tint   bars and the launcher; follows the GTK theme (light or dark)
- *   theshell_panel_tint     popovers, quick settings, notification toasts (dark panels)
+ *   theshell_panel_tint     popovers, quick settings, notification toasts (dark panels);
+ *                           theshell_panel_fg is the text on them, so a theme with a
+ *                           light panel tint sets a dark one
  *   theshell_backdrop_tint  free for themes: the app grid sits over the overview's own
  *                           dimmed backdrop, so nothing of the shell's paints with it
  * A theme.css (USER priority, above this provider) may redefine any tint to
@@ -114,6 +116,7 @@ export function tintCss(alpha) {
     return (
         '@define-color theshell_surface_tint @theme_bg_color;\n' +
         '@define-color theshell_panel_tint #1c1c22;\n' +
+        '@define-color theshell_panel_fg #eceaf0;\n' +
         '@define-color theshell_backdrop_tint #101216;\n' +
         `@define-color theshell_surface_bg alpha(@theshell_surface_tint, ${a});\n` +
         `@define-color theshell_panel_bg alpha(@theshell_panel_tint, ${a});\n` +

@@ -1109,7 +1109,7 @@ function installHandleCss() {
             // The shadow stays under 0.15 alpha: the compositor blurs behind any
             // part of a shell surface more opaque than that, and a dark halo
             // would get blurred along with the body.
-            '.theshell-menu > contents { background: @theshell_panel_bg; color: #eceaf0; border-radius: 14px; padding: 12px; border: 1px solid rgba(255,255,255,0.09); box-shadow: 0 6px 20px rgba(0,0,0,0.14); }' +
+            '.theshell-menu > contents { background: @theshell_panel_bg; color: @theshell_panel_fg; border-radius: 14px; padding: 12px; border: 1px solid rgba(255,255,255,0.09); box-shadow: 0 6px 20px rgba(0,0,0,0.14); }' +
             '.theshell-menu > arrow { background: @theshell_panel_bg; border-color: rgba(255,255,255,0.09); }' +
             '.theshell-menu label { color: inherit; }' +
             // ListBox rows re-assert the GTK theme's foreground (dark text on
