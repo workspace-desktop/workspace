@@ -2130,6 +2130,7 @@ fn paint_surface(
                                 }
                             }
                             surface.pending = false;
+                            surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                             surface.vblank_streak = 0; // the real event didn't come
                         } else {
                             surface.watchdog_streak += 1;
@@ -2151,6 +2152,7 @@ fn paint_surface(
                             // VT-resume path).
                             let _ = surface.compositor.frame_submitted();
                             surface.pending = false;
+                            surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                             surface.synthetic_flips = 0; // reset flips never get real events
                         }
                         true
@@ -2257,7 +2259,8 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
             surface.pending = false;
             if let Some((started, composed)) = surface.blur_flip.take() {
                 let refresh = surface.output.current_mode().map_or(60_000, |m| m.refresh);
-                blur_sample = Some((surface.output.name(), crate::blur::flip_cost(started.elapsed(), composed, refresh)));
+                blur_sample = crate::blur::flip_cost(started.elapsed(), composed, refresh)
+                    .map(|cost| (surface.output.name(), cost));
             }
         }
         surface.watchdog_streak = 0;
@@ -2307,6 +2310,7 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
                 // An in-flight flip won't complete while paused; clear so resume renders.
                 for surface in backend.surfaces.values_mut() {
                     surface.pending = false;
+                    surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                     surface.synthetic_flips = 0; // cancelled flips get no real events
                 }
             }
@@ -2344,6 +2348,7 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
                         // this, but the drain is needed regardless.)
                         let _ = surface.compositor.frame_submitted();
                         surface.pending = false;
+                        surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                         surface.synthetic_flips = 0; // cancelled flips get no real events
                     }
                 }

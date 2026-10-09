@@ -927,8 +927,10 @@ pub struct BlurState {
     outputs: HashMap<String, OutputBlur>,
     slots: HashMap<(String, ObjectId), Slot>,
     guard: Guard,
-    /// A software renderer drew a live frame.
-    software: bool,
+    /// Per screen, whether its last live frame could blur: a renderer that is
+    /// not software GL, shaders that compiled, and no failed blur draw since
+    /// its key last changed. See [`blur_active`].
+    capable: HashMap<String, bool>,
     /// The `BlurActive` value last published on the bus (false at start, like
     /// the bus).
     published: bool,
@@ -975,6 +977,26 @@ impl BlurState {
             .retain(|name, o| alive.contains(name) && now.saturating_duration_since(o.last_used) < IDLE_FREE);
         let outputs = &self.outputs;
         self.slots.retain(|(name, _), _| outputs.contains_key(name));
+        self.capable.retain(|name, _| alive.contains(name));
+    }
+}
+
+/// What `BlurActive` says: blur is on in the config, the guard has not turned
+/// it off, and at least one screen can draw it. One rule for every screen, so
+/// a machine with a hardware and a software GPU does not flip the property
+/// with every frame; the software screen just shows no blur.
+fn blur_active(enabled: bool, level: GuardLevel, capable: &HashMap<String, bool>) -> bool {
+    enabled && level != GuardLevel::Off && capable.values().any(|c| *c)
+}
+
+/// Log a reason a surface got no blur, once per reason for the session.
+fn log_skip_once(reason: &'static str) {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&reason) {
+        seen.push(reason);
+        tracing::info!(reason, "blur: a shell surface gets no blur");
     }
 }
 
@@ -1045,10 +1067,18 @@ fn targets(state: &TheCore, view: &Output, cfg: &BlurCfg) -> Vec<Target> {
 /// interval later and costs about nothing here; one that misses the vblank costs
 /// a whole interval more. So with fenced page flips this sees GPU time that the
 /// CPU never waits for. `refresh_mhz` as in `wl_output` (60000 for 60 Hz).
-pub fn flip_cost(latency: Duration, composed: Duration, refresh_mhz: i32) -> Duration {
+/// `None` for a flip that took longer than [`FLIP_SAMPLE_MAX`]: that was a
+/// stall (a screen powering down, a lost event), not the blur.
+pub fn flip_cost(latency: Duration, composed: Duration, refresh_mhz: i32) -> Option<Duration> {
+    if latency > FLIP_SAMPLE_MAX {
+        return None;
+    }
     let interval = Duration::from_micros(1_000_000_000 / u64::from(refresh_mhz.clamp(1_000, 1_000_000).unsigned_abs()));
-    latency.saturating_sub(interval).max(composed)
+    Some(latency.saturating_sub(interval).max(composed))
 }
+
+/// A flip slower than this says nothing about the blur's cost.
+const FLIP_SAMPLE_MAX: Duration = Duration::from_millis(250);
 
 /// Called by the winit backend after a live frame on `output` was composed:
 /// `took` is the frame's compose time, `redrew` whether it ran the blur chain.
@@ -1076,9 +1106,87 @@ pub fn apply<E>(
 where
     E: RenderElement<GlesRenderer>,
 {
-    let now = Instant::now();
     let cfg = blur_config();
+    let redrew = apply_inner(state, renderer, output, view, elements, pass, &wrap, &cfg);
+    if pass == Pass::Live {
+        let active = blur_active(cfg.enabled, state.blur.guard.level(), &state.blur.capable);
+        publish(state, active);
+    }
+    redrew
+}
+
+/// A blurred surface found in the frame, with what its backdrop needs.
+struct Found {
+    index: usize,
+    target: Target,
+    geo: Rectangle<i32, Physical>,
+    alpha: f32,
+    mask: GlesTexture,
+    src: Rectangle<f64, BufferCoords>,
+    commit: CommitCounter,
+    /// The surface's size at scale 1 (its logical size), for a popup's clip.
+    logical: Size<i32, Physical>,
+}
+
+/// Find `t` in `elements` and check it can be masked. `None`, with the reason
+/// logged once, when the surface is not in the frame or cannot get blur.
+fn find<E: Element>(renderer: &mut GlesRenderer, elements: &[E], t: Target, scale: f64) -> Option<Found> {
+    let id = Id::from_wayland_resource(&t.surface);
+    let index = elements.iter().position(|e| e.id() == &id)?;
+    let geo = elements[index].geometry(Scale::from(scale));
+    if geo.is_empty() || !t.surface.is_alive() {
+        return None;
+    }
+    let inner = smithay::wayland::compositor::with_states(&t.surface, |states| {
+        WaylandSurfaceRenderElement::<GlesRenderer>::from_surface(renderer, &t.surface, states, (0.0, 0.0).into(), 1.0, Kind::Unspecified)
+    })
+    .ok()
+    .flatten()?;
+    // A solid-colour buffer has no texture to mask with, and a rotated or
+    // y-inverted buffer would need the mask mapped another way; none of these
+    // is how the shell draws.
+    let WaylandSurfaceTexture::Texture(mask) = inner.texture() else {
+        log_skip_once("single-colour buffer");
+        return None;
+    };
+    if inner.transform() != Transform::Normal {
+        log_skip_once("rotated or flipped buffer");
+        return None;
+    }
+    if mask.is_y_inverted() {
+        log_skip_once("y-inverted buffer");
+        return None;
+    }
+    Some(Found {
+        index,
+        geo,
+        // The surface's alpha in this frame (the overview fades some in).
+        alpha: elements[index].alpha(),
+        mask: mask.clone(),
+        src: inner.src(),
+        commit: inner.current_commit(),
+        logical: inner.geometry(Scale::from(1.0)).size,
+        target: t,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_inner<E>(
+    state: &mut TheCore,
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    view: &Output,
+    elements: &mut Vec<E>,
+    pass: Pass,
+    wrap: &impl Fn(BlurElement) -> E,
+    cfg: &Arc<BlurCfg>,
+) -> bool
+where
+    E: RenderElement<GlesRenderer>,
+{
+    let now = Instant::now();
     let live = pass == Pass::Live;
+    let name = output.name();
     if live {
         // A config or screen change gives a stepped-down guard another chance.
         let outputs_now: Vec<(String, (i32, i32), u64, Transform)> = state
@@ -1088,25 +1196,20 @@ where
                 (o.name(), output_full(o).unwrap_or_default(), o.current_scale().fractional_scale().to_bits(), o.current_transform())
             })
             .collect();
-        let cfg_changed = state.blur.cfg_seen.as_ref().is_some_and(|c| **c != *cfg);
+        let cfg_changed = state.blur.cfg_seen.as_ref().is_some_and(|c| **c != **cfg);
         let outputs_changed = !state.blur.outputs_seen.is_empty() && state.blur.outputs_seen != outputs_now;
         if (cfg_changed || outputs_changed) && state.blur.guard.level() != GuardLevel::Full {
             tracing::info!("blur: config or screens changed; trying full blur again");
             state.blur.guard.reset();
         }
-        state.blur.cfg_seen = Some(Arc::clone(&cfg));
+        state.blur.cfg_seen = Some(Arc::clone(cfg));
         state.blur.outputs_seen = outputs_now;
         let alive: Vec<String> =
-            state.space.outputs().map(|o| o.name()).chain(state.displays.mirrors.keys().cloned()).collect();
+            state.space.outputs().map(|o| o.name()).chain(state.displays.mirrors.keys().cloned()).chain([name.clone()]).collect();
         state.blur.sweep(now, &alive);
-        state.blur.software = renderer_is_software(renderer);
     }
     let level = state.blur.guard.level();
-    let active = cfg.enabled && !state.blur.software && level != GuardLevel::Off;
-    if live {
-        publish(state, active);
-    }
-    if !active || (!live && renderer_is_software(renderer)) {
+    if !cfg.enabled || level == GuardLevel::Off {
         if live {
             state.blur.outputs.clear();
             state.blur.slots.clear();
@@ -1114,20 +1217,26 @@ where
         }
         return false;
     }
-    let Some(programs) = programs(renderer) else { return false };
+    // Whether this screen's GPU can blur at all. Only blur that is on asks, so
+    // the shaders compile on first use.
+    let programs = if renderer_is_software(renderer) { None } else { programs(renderer) };
+    if live {
+        let failed = state.blur.outputs.get(&name).is_some_and(|o| o.failed.is_some());
+        state.blur.capable.insert(name.clone(), programs.is_some() && !failed);
+    }
+    let Some(programs) = programs else {
+        if live {
+            state.blur.outputs.remove(&name);
+        }
+        return false;
+    };
     let Some(full) = output_full(view) else { return false };
     let scale = view.current_scale().fractional_scale();
-    let name = output.name();
 
-    let wanted = targets(state, view, &cfg);
-    let mut found: Vec<(usize, Target)> = Vec::new();
-    for t in wanted {
-        let id = Id::from_wayland_resource(&t.surface);
-        if let Some(i) = elements.iter().position(|e| e.id() == &id) {
-            found.push((i, t));
-        }
-    }
-    let Some(back) = found.iter().map(|(i, _)| *i).max() else {
+    // Only surfaces that can get a backdrop decide what is blurred and when.
+    let mut found: Vec<Found> =
+        targets(state, view, cfg).into_iter().filter_map(|t| find(renderer, elements, t, scale)).collect();
+    let Some(back) = found.iter().map(|f| f.index).max() else {
         return false;
     };
     let split = back + 1;
@@ -1136,8 +1245,7 @@ where
     let (iterations, offset) = strength_params(strength);
     let key = TexKey { full, scale: scale.to_bits(), iterations, offset: offset.to_bits() };
     let reach = reach_px(iterations, offset);
-    let reach_area: Vec<Rectangle<i32, Physical>> =
-        found.iter().map(|(i, _)| expand(elements[*i].geometry(Scale::from(scale)), reach)).collect();
+    let reach_area: Vec<Rectangle<i32, Physical>> = found.iter().map(|f| expand(f.geo, reach)).collect();
     let context = renderer.context_id();
 
     let mut redrew = false;
@@ -1165,6 +1273,7 @@ where
             entry.failed = None;
         }
         if entry.failed.is_some() {
+            state.blur.capable.insert(name.clone(), false);
             return false;
         }
         if entry.tex.is_none() || must_redraw(entry.key, key, &entry.stale, &reach_area) {
@@ -1182,6 +1291,7 @@ where
                     tracing::warn!(output = %name, error = ?e, "blur: drawing the blur failed; no blur on this screen until it changes");
                     entry.failed = Some(key);
                     entry.key = None;
+                    state.blur.capable.insert(name.clone(), false);
                     return false;
                 }
             }
@@ -1190,24 +1300,25 @@ where
                 tex.scene = None;
             }
         }
+        state.blur.capable.insert(name.clone(), true);
         let Some(tex) = entry.tex.as_ref() else { return false };
         let Some(level1) = tex.levels.first() else { return false };
         (level1.clone(), tex.full, entry.generation)
     } else {
-        let cached = state
-            .blur
-            .outputs
-            .get(&name)
-            .filter(|o| o.context == context && o.key == Some(key))
-            .and_then(|o| Some((o.tex.as_ref()?, o.generation)))
-            .and_then(|(t, g)| Some((t.levels.first()?.clone(), t.full, g)));
-        match cached {
-            Some(c) => c,
-            None => match draw_blur(renderer, &programs, &elements[split..], scale, key, offset, None) {
+        // A capture reads the live cache and changes nothing in it. A screen
+        // whose blur failed shows none, so its capture shows none either.
+        match state.blur.outputs.get(&name).filter(|o| o.context == context) {
+            Some(o) if o.failed.is_some() => return false,
+            Some(o) if o.key == Some(key) && o.tex.as_ref().is_some_and(|t| !t.levels.is_empty()) => {
+                let Some(tex) = o.tex.as_ref() else { return false };
+                (tex.levels[0].clone(), tex.full, o.generation)
+            }
+            // Not drawn on this GPU yet (another GPU, or before the first live
+            // blur frame): a throwaway blur, with a generation no live frame uses.
+            _ => match draw_blur(renderer, &programs, &elements[split..], scale, key, offset, None) {
                 Ok(tex) => {
-                    state.blur.generation += 1;
                     let Some(level1) = tex.levels.first() else { return false };
-                    (level1.clone(), tex.full, state.blur.generation)
+                    (level1.clone(), tex.full, u64::MAX)
                 }
                 Err(e) => {
                     tracing::warn!(output = %name, error = ?e, "blur: drawing the blur for a capture failed");
@@ -1222,39 +1333,12 @@ where
     let (fw, fh) = (full_size.w.max(1) as f32, full_size.h.max(1) as f32);
     let mut seen: Vec<ObjectId> = Vec::with_capacity(found.len());
     // From the back, so the indices of the ones still to come stay put.
-    found.sort_by_key(|(i, _)| std::cmp::Reverse(*i));
-    for (i, t) in found {
-        let geo = elements[i].geometry(Scale::from(scale));
-        // The surface's alpha in this frame (the overview fades some in).
-        let alpha = elements[i].alpha();
-        if geo.is_empty() || !t.surface.is_alive() {
-            continue;
-        }
-        let Some(inner) = smithay::wayland::compositor::with_states(&t.surface, |states| {
-            WaylandSurfaceRenderElement::<GlesRenderer>::from_surface(
-                renderer,
-                &t.surface,
-                states,
-                (0.0, 0.0).into(),
-                1.0,
-                Kind::Unspecified,
-            )
-        })
-        .ok()
-        .flatten() else {
-            continue;
-        };
-        // A solid-colour buffer has no texture to mask with, and a rotated or
-        // y-inverted buffer would need the mask mapped another way; none of these
-        // is how the shell draws.
-        let WaylandSurfaceTexture::Texture(mask) = inner.texture() else { continue };
-        if inner.transform() != Transform::Normal || mask.is_y_inverted() {
-            continue;
-        }
-        let clip = match t.clip {
+    found.sort_by_key(|f| std::cmp::Reverse(f.index));
+    for f in found {
+        let geo = f.geo;
+        let clip = match f.target.clip {
             Some(c) => {
-                let size = inner.geometry(Scale::from(1.0)).size;
-                let (w, h) = (size.w.max(1) as f32, size.h.max(1) as f32);
+                let (w, h) = (f.logical.w.max(1) as f32, f.logical.h.max(1) as f32);
                 [
                     (c.loc.x as f32 / w).clamp(0.0, 1.0),
                     (c.loc.y as f32 / h).clamp(0.0, 1.0),
@@ -1266,33 +1350,43 @@ where
         };
         let (x, y, w, h) = (geo.loc.x as f32 / fw, geo.loc.y as f32 / fh, geo.size.w as f32 / fw, geo.size.h as f32 / fh);
         let blur_rect = [x, y, w, h];
-        let mask_range = [t.mask.0, t.mask.1];
+        let mask_range = [f.target.mask.0, f.target.mask.1];
         let sig: Sig = (
-            inner.current_commit(),
+            f.commit,
             generation,
             [geo.loc.x, geo.loc.y, geo.size.w, geo.size.h],
             clip.map(f32::to_bits),
-            [t.mask.0.to_bits(), t.mask.1.to_bits()],
-            alpha.to_bits(),
+            [f.target.mask.0.to_bits(), f.target.mask.1.to_bits()],
+            f.alpha.to_bits(),
         );
-        let oid = t.surface.id();
-        let slot = state.blur.slots.entry((name.clone(), oid.clone())).or_insert_with(|| Slot {
-            id: Id::new(),
-            commit: CommitCounter::default(),
-            sig,
-        });
-        if slot.sig != sig {
-            slot.sig = sig;
-            slot.commit.increment();
-        }
-        seen.push(oid);
+        let oid = f.target.surface.id();
+        let (id, commit) = if live {
+            let slot = state.blur.slots.entry((name.clone(), oid.clone())).or_insert_with(|| Slot {
+                id: Id::new(),
+                commit: CommitCounter::default(),
+                sig,
+            });
+            if slot.sig != sig {
+                slot.sig = sig;
+                slot.commit.increment();
+            }
+            seen.push(oid);
+            (slot.id.clone(), slot.commit)
+        } else {
+            // The live identity when the picture is the live one; else an
+            // element of its own, which the capture's tracker draws in full.
+            match state.blur.slots.get(&(name.clone(), oid)) {
+                Some(slot) if slot.sig == sig => (slot.id.clone(), slot.commit),
+                _ => (Id::new(), CommitCounter::default()),
+            }
+        };
         let element = BlurElement {
-            id: slot.id.clone(),
-            commit: slot.commit,
+            id,
+            commit,
             geo,
-            mask: mask.clone(),
-            src: inner.src(),
-            alpha,
+            mask: f.mask,
+            src: f.src,
+            alpha: f.alpha,
             blur: blur_tex.clone(),
             program: programs.composite.clone(),
             blur_rect,
@@ -1301,7 +1395,7 @@ where
             offset,
             mask_range,
         };
-        elements.insert(i + 1, wrap(element));
+        elements.insert(f.index + 1, wrap(element));
     }
     if live {
         state.blur.slots.retain(|(o, s), _| o != &name || seen.contains(s));
@@ -1550,14 +1644,16 @@ mod tests {
     fn flip_cost_counts_missed_vblanks() {
         let ms = Duration::from_millis;
         // 60 Hz, started right after a vblank, flipped at the next one: on time.
-        assert_eq!(flip_cost(ms(17), ms(2), 60_000), ms(2));
+        assert_eq!(flip_cost(ms(17), ms(2), 60_000), Some(ms(2)));
         // Missed it: a whole interval more.
-        assert!(flip_cost(ms(34), ms(2), 60_000) > GUARD_BUDGET);
+        assert!(flip_cost(ms(34), ms(2), 60_000).unwrap() > GUARD_BUDGET);
         // Composing alone took long.
-        assert_eq!(flip_cost(ms(17), ms(15), 60_000), ms(15));
+        assert_eq!(flip_cost(ms(17), ms(15), 60_000), Some(ms(15)));
         // 144 Hz: two missed vblanks are still inside the budget, three are not.
-        assert!(flip_cost(Duration::from_micros(20_800), ms(1), 144_000) <= GUARD_BUDGET);
-        assert!(flip_cost(ms(28), ms(1), 144_000) > GUARD_BUDGET);
+        assert!(flip_cost(Duration::from_micros(20_800), ms(1), 144_000).unwrap() <= GUARD_BUDGET);
+        assert!(flip_cost(ms(28), ms(1), 144_000).unwrap() > GUARD_BUDGET);
+        // A flip held up for seconds (a screen powering down) is no sample.
+        assert_eq!(flip_cost(Duration::from_secs(3), ms(2), 60_000), None);
         // A nonsense refresh rate does not divide by zero.
         let _ = flip_cost(ms(17), ms(1), 0);
         let _ = flip_cost(ms(17), ms(1), -5);
@@ -1657,6 +1753,20 @@ mod tests {
         assert!(at(8, 61)[2] > 200 && at(8, 61)[3] == 255, "blurred blue bottom left: {:?}", at(8, 61));
         assert_eq!(at(48, 2)[3], 0, "no blur where the surface draws nothing");
         assert_eq!(at(48, 61)[3], 0);
+    }
+
+    #[test]
+    fn blur_active_takes_any_screen_that_can_blur() {
+        let mut capable = HashMap::new();
+        assert!(!blur_active(true, GuardLevel::Full, &capable), "nothing drawn yet");
+        capable.insert("HDMI-1".to_string(), false);
+        assert!(!blur_active(true, GuardLevel::Full, &capable), "only a screen that cannot blur");
+        capable.insert("DP-1".to_string(), true);
+        // One software and one hardware screen: a steady true, whichever drew last.
+        assert!(blur_active(true, GuardLevel::Full, &capable));
+        assert!(blur_active(true, GuardLevel::Reduced, &capable));
+        assert!(!blur_active(true, GuardLevel::Off, &capable));
+        assert!(!blur_active(false, GuardLevel::Full, &capable));
     }
 
     #[test]

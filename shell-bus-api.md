@@ -45,7 +45,7 @@ identified below. Do not assume every interface uses the same record format.
 | Member | Signature | Behavior |
 | --- | --- | --- |
 | property `ReducedAnimations` | `b` | Whether components should reduce animation |
-| property `BlurActive` | `b` | Whether the compositor blurs behind shell surfaces (`shell.blur` on, hardware GL, frame-time guard not tripped); emits `PropertiesChanged`. Clients that cannot read it treat it as false |
+| property `BlurActive` | `b` | Whether the compositor blurs behind shell surfaces: `shell.blur` is on, the frame-time guard has not turned blur off, and at least one screen's GPU drew it (not software GL, shaders compiled, no failed blur draw); emits `PropertiesChanged`. Clients that cannot read it treat it as false |
 | `GetSnapshot` | `() → a{sv}` | `active_workspace: u`, `workspaces: au` (current workspace indices) |
 | `GetInputState` | `() → s` | JSON input state; see `src/inputcfg.rs` and the settings consumers |
 | `ReloadInput` | `() → ()` | Authorized; reload configured input preferences |
