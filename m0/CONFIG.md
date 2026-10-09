@@ -49,7 +49,9 @@ There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **mode
 | `length` | `fill` / `fit` / `"<n>%"` / `"<n>px"` | by mode | span the edge, hug content, or fixed |
 | `align` | `start` / `center` / `end` | `center` | position along the edge when `length ≠ fill` |
 | `size` | int px (`0` = auto) | by mode | thickness across the bar |
-| `radius` | int px | `0` | corner radius of the bar surface (also settable in the right-click editor) |
+| `radius` | int px | `0` | corner radius of the bar surface (also settable in the right-click editor and on the Bars & Docks settings page) |
+| `transparency` | number `0`..`0.8` or `null` | `null` | how see-through this bar's background is; `null` or absent uses `shell.transparency` (below) |
+| `blur` | bool or `null` | `null` | blur behind this bar; `null` or absent uses `shell.blur` |
 | `margin` | int or `{top,right,bottom,left}` | `0` | gap from the edge (floating) |
 | `x` / `y` | int px (`≥ 0`) | `0` | **`free` only**; offset from the top-left corner (drag the bar to set) |
 | `width` / `height` | int px (`0` = natural) | `0` | **`free` only**; fixed size |
@@ -510,16 +512,35 @@ final rectangle. The session's reduced-animations flag (a virtual GPU, or
 ten times, for a screenshot or a closer look. The Appearance page has both settings
 under "Windows".
 
-## Shell (`shell`): blur
+## Shell surfaces (`shell`): accent, transparency and blur
 
 ```jsonc
 "shell": {
-  "blur": true,          // blur what is behind the shell's own surfaces
-  "blurStrength": 5,     // 1..10
-  "transparency": 0.25   // 0..0.8, how see-through shell surfaces are
-},
+  "accent": "#3584e4",   // accent color of switches, sliders and highlights
+  "blur": true,          // blur what is behind shell surfaces
+  "blurStrength": 5,     // 1..10, how strongly the compositor blurs
+  "transparency": 0.25   // 0..0.8, how see-through shell surface backgrounds are
+}
 "bars": [ { "id": "top", "blur": false } ]   // per bar; absent or null follows shell.blur
 ```
+
+Shell surfaces are the bars, their popovers and quick settings, notification
+toasts, the launcher and the app grid. Their backgrounds take an alpha of
+`1 - transparency`; text and icons stay opaque. The compositor reports on
+`org.theshell.Core1.BlurActive` whether it blurs right now: it is false when
+`blur` is off, on software rendering (llvmpipe, softpipe, swrast) and when the
+GPU cannot keep frame time under 16 ms. While it is false, or the Core is too
+old to have the property, every surface keeps an alpha of at least 0.92, so text
+over a busy window stays readable.
+
+A bar can override `transparency` and `blur` (see the bar table above). A bar
+with `"blur": false` is held at 0.92 or more, like any unblurred surface. A bar
+with `"blur": true` while `shell.blur` is false is held there too, because
+BlurActive is false then. Out-of-range numbers are clamped and wrong types fall
+back to the default. The Appearance page sets the global keys under
+"Transparency and blur"; the Bars & Docks page sets the per-bar ones. Every
+shell process watches `config.json`, so a change applies when the file is
+saved. THEMING.md explains how a theme picks the tint behind the transparency.
 
 The compositor blurs what is behind these layer surfaces on the top and overlay
 layers, and the popovers they open: bars and the overview dash (`theshell-bar:<id>`,

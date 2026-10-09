@@ -783,12 +783,13 @@ let _themeMonitor = null;
 let _holdOn = null;
 
 app.connect('startup', () => {
-    _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib });
-    // Built-in toast styling (theme.css overrides at USER priority).
+    _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent: true });
+    // Built-in toast styling (theme.css overrides at USER priority). The card
+    // takes the shared panel color and transparency from the-theme.
     const css = new Gtk.CssProvider();
     css.load_from_string(
         '.theshell-toasts { background: transparent; }' +
-        '.toast { background: rgba(28,28,34,0.97); color: #eceaf0; border-radius: 14px; padding: 12px 14px; border: 1px solid rgba(255,255,255,0.09); min-width: 300px; }' +
+        '.toast { background: @theshell_panel_bg; color: #eceaf0; border-radius: 14px; padding: 12px 14px; border: 1px solid rgba(255,255,255,0.09); min-width: 300px; }' +
         '.toast-critical { border-color: rgba(230,90,80,0.7); }' +
         '.toast-summary { font-weight: 700; }' +
         '.toast-body { opacity: 0.8; font-size: 0.92em; }' +

@@ -10,8 +10,10 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 import {
-    page, group, row, comboRow, switchRow, spinRow, dim, readFile, readConfig, writeConfigPatch, mutateConfig, ROOT,
+    page, group, row, comboRow, switchRow, spinRow, sliderRow, dim, readFile, readConfig, writeConfigPatch, mutateConfig, ROOT,
+    debounce, shellConfig, patchShell, watchBlurActive,
 } from '../lib/widgets.js';
+import { MAX_TRANSPARENCY, MIN_STRENGTH, MAX_STRENGTH, shellTranslucency } from '../../the-theme/translucency.js';
 import { trialApply } from '../lib/trial.js';
 import { resolveLink } from '../lib/snapshots.js';
 
@@ -256,6 +258,80 @@ function themeCard(t, isCurrent, onPick) {
     return btn;
 }
 
+/**
+ * "Transparency and blur": config.json `shell.blur`, `shell.blurStrength` and
+ * `shell.transparency`. Every shell process watches the file, so a write
+ * applies live. The sliders write through a debounce: one write when the
+ * value rests, not one per drag step.
+ */
+function translucencyGroup(ctx) {
+    const current = () => shellTranslucency(shellConfig());
+    const failed = 'Saving failed. The config may be corrupt, changed under you, or unwritable.';
+    let reverting = false;
+
+    let blurActive = false;
+    const note = dim('Blur is off right now. The compositor turns it off on software rendering '
+        + 'and when the GPU cannot keep up, so shell surfaces stay nearly opaque.');
+    const syncNote = () => note.set_visible(current().blur && !blurActive);
+
+    const strengthR = sliderRow('Blur strength', 'How strongly the background behind shell surfaces is blurred',
+        current().blurStrength, (v) => { if (!reverting) strengthWrite.call(Math.round(v)); },
+        { min: MIN_STRENGTH, max: MAX_STRENGTH, step: 1 });
+    strengthR._scale.set_round_digits(0);
+    const strengthWrite = debounce((v) => {
+        if (patchShell({ blurStrength: v })) return;
+        reverting = true;
+        strengthR._scale.set_value(current().blurStrength);
+        reverting = false;
+        ctx.oops(failed);
+    });
+
+    const blurR = switchRow('Blur', 'Blur what is behind bars, menus, notifications, the launcher and the app grid',
+        current().blur, (on, sw) => {
+            if (reverting) return;
+            if (!patchShell({ blur: on })) {
+                reverting = true;
+                sw.set_active(current().blur);
+                reverting = false;
+                ctx.oops(failed);
+            }
+            strengthR.set_sensitive(current().blur);
+            syncNote();
+        });
+    strengthR.set_sensitive(current().blur);
+
+    const pct = (v) => Math.round(v * 100);
+    const transR = sliderRow('Transparency', 'How much of what is behind shows through shell surfaces',
+        pct(current().transparency), (v) => { if (!reverting) transWrite.call(Math.round(v) / 100); },
+        { min: 0, max: pct(MAX_TRANSPARENCY), step: 5 });
+    transR._scale.set_round_digits(0);
+    transR._scale.set_draw_value(true);
+    transR._scale.set_value_pos(Gtk.PositionType.LEFT);
+    transR._scale.set_format_value_func((_s, v) => `${Math.round(v)}%`);
+    const transWrite = debounce((v) => {
+        if (patchShell({ transparency: v })) return;
+        reverting = true;
+        transR._scale.set_value(pct(current().transparency));
+        reverting = false;
+        ctx.oops(failed);
+    });
+
+    const stopWatch = watchBlurActive(Gio, (v) => {
+        blurActive = v;
+        syncNote();
+    });
+    syncNote();
+    ctx.onTeardown(() => {
+        strengthWrite.flush();
+        transWrite.flush();
+        stopWatch();
+    });
+
+    const g = group('Transparency and blur', [blurR, strengthR, transR]);
+    g.append(note);
+    return g;
+}
+
 function build(ctx) {
     const { widget, box } = page('Appearance',
         'A theme is one CSS file. Picking one restyles every shell surface live; see THEMING.md.');
@@ -350,11 +426,7 @@ function build(ctx) {
     // dot, running-app underline, notification badge). Portal-served accent for
     // third-party apps is tracked as follow-up work.
     const ACCENTS = loadAccents();
-    const shellCfg = () => {
-        const c = readConfig();
-        const s = c && typeof c === 'object' ? c.shell : null;
-        return s && typeof s === 'object' ? s : {};
-    };
+    const shellCfg = shellConfig;
     const accentRow = new Gtk.Box({ spacing: 10, margin_top: 8 });
     accentRow.append(new Gtk.Label({ label: 'Accent color', xalign: 0, hexpand: true }));
     {
@@ -377,7 +449,7 @@ function build(ctx) {
             b.add_css_class(`accent-sw-${i}`);
             b.add_css_class('flat');
             b.connect('clicked', () => {
-                if (!writeConfigPatch({ shell: { ...shellCfg(), accent: hex } }))
+                if (!patchShell({ accent: hex }))
                     ctx.oops('Writing config.json failed. Check permissions and disk space.');
                 syncAccent();
             });
@@ -388,6 +460,7 @@ function build(ctx) {
     }
     styleGroup.append(accentRow);
     box.append(styleGroup);
+    box.append(translucencyGroup(ctx));
 
     // --- Wallpaper ---
     const wp = () => {
@@ -938,9 +1011,11 @@ export default {
     title: 'Appearance',
     icon: 'applications-graphics-symbolic',
     group: 'Display & Shell',
-    keywords: ['theme', 'style', 'wallpaper', 'background', 'color', 'dark', 'css', 'desktop', 'icons', 'stacks'],
+    keywords: ['theme', 'style', 'wallpaper', 'background', 'color', 'dark', 'css', 'desktop', 'icons', 'stacks',
+        'blur', 'transparency', 'translucent', 'opacity', 'glass'],
     sections: [
         { title: "Theme", keywords: ["style", "dark", "css"] },
+        { title: "Transparency and blur", keywords: ["blur", "transparent", "translucent", "opacity", "glass", "frosted"] },
         { title: "Wallpaper", keywords: ["background", "image"] },
         { title: "Wallpaper scaling", keywords: ["zoom", "fit", "stretch", "tile"] },
         { title: "Desktop icons", keywords: ["desktop", "icons", "stacks", "files"] },
