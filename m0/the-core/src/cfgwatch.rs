@@ -523,6 +523,15 @@ fn follow_fallback(handle: &LoopHandle<'static, CalloopData>) {
         let mut last: Option<(PathBuf, Stamp)> = None;
         loop {
             let Some(active) = fallback_in_use() else {
+                if last.is_some() {
+                    // The followed file went. If nothing has taken its place
+                    // after the grace, no config is left: reload the defaults.
+                    // (The watched config appearing is its watch's to report.)
+                    std::thread::sleep(GRACE);
+                    if gone_means_defaults(true, fallback_in_use().is_some(), any_config_exists()) && tx.send(()).is_err() {
+                        return;
+                    }
+                }
                 last = None;
                 std::thread::sleep(POLL);
                 continue;
@@ -552,6 +561,17 @@ fn follow_fallback(handle: &LoopHandle<'static, CalloopData>) {
         tracing::warn!(error = %e, "config fallback poll thread failed to start");
         handle.remove(token);
     }
+}
+
+/// Whether the followed config going away leaves the Core on its defaults: it
+/// was being followed, no other fallback is in use now, and no config exists.
+fn gone_means_defaults(was_following: bool, fallback_now: bool, any_exists: bool) -> bool {
+    was_following && !fallback_now && !any_exists
+}
+
+/// Whether any config of the chain exists (or cannot be told not to).
+fn any_config_exists() -> bool {
+    crate::shellcfg::config_chain().iter().any(|p| !matches!(p.try_exists(), Ok(false)))
 }
 
 /// The config in use when it is not the one [`try_watch`] watches
@@ -812,6 +832,18 @@ mod tests {
         v.extend_from_slice(&(padded.len() as u32).to_ne_bytes());
         v.extend_from_slice(&padded);
         v
+    }
+
+    #[test]
+    fn a_removed_fallback_with_nothing_left_reloads_defaults() {
+        // The system config was followed and is gone, nothing else exists.
+        assert!(gone_means_defaults(true, false, false));
+        // The user config appeared: its own watch reports it.
+        assert!(!gone_means_defaults(true, false, true));
+        // Another fallback took over: the follower reports that one.
+        assert!(!gone_means_defaults(true, true, true));
+        // Nothing was followed: nothing to report.
+        assert!(!gone_means_defaults(false, false, false));
     }
 
     #[test]
