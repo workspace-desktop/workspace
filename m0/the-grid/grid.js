@@ -204,6 +204,7 @@ let overview = null; // Overview1 proxy
 let activeWs = 0; // the current workspace, followed through ActiveChanged
 let rebuild = () => {};
 let resetView = () => {}; // the per-open reset when the grid is already built (see show)
+let resetSearch = () => {}; // empties the search field and its results (set in activate)
 let gridBuilt = false; // pages exist (prewarm or a previous open) — show() resets, not rebuilds
 let weSetOverview = false;
 
@@ -232,6 +233,9 @@ function cancelUnmap() {
 
 function show(echo = true) {
     if (!win) return;
+    // Every open starts unfiltered, also one that comes back within the unmap
+    // delay while the window is still mapped with the last query.
+    resetSearch();
     fetchLayout();
     if (appsFresh === 0) {
         refreshApps(); // first open: nothing to show without it (even a legit empty
@@ -275,6 +279,7 @@ function show(echo = true) {
 function hide(echo = true) {
     if (!win) return;
     visible = false;
+    resetSearch();
     // The Core fades us out; unmap once that is over, unless a show() came first.
     cancelUnmap();
     unmapTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, grid.animMs + UNMAP_SLACK_MS, () => {
@@ -680,6 +685,13 @@ app.connect('activate', () => {
         stack.set_visible_child_name('search');
     };
     search.connect('search-changed', applySearch);
+    resetSearch = () => {
+        // search-changed comes after a delay; drop the results now so Enter
+        // cannot launch one from before.
+        searchMatches = [];
+        if (search.get_text()) search.set_text('');
+        applySearch();
+    };
     search.connect('activate', () => {
         const a = searchMatches[0];
         if (!a || !visible) return;

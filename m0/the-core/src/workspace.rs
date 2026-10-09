@@ -291,18 +291,23 @@ impl TheCore {
                 t.send_pending_configure();
             }
         }
+        let focus = top
+            .as_ref()
+            .and_then(|w| w.toplevel())
+            .map(|t| t.wl_surface().clone());
         if let Some(keyboard) = self.seat.get_keyboard() {
-            let focus = top
-                .as_ref()
-                .and_then(|w| w.toplevel())
-                .map(|t| t.wl_surface().clone());
-            keyboard.set_focus(self, focus, serial);
+            keyboard.set_focus(self, focus.clone(), serial);
         }
         // A keyboard-interactive layer (the app grid switching from its row, the
         // launcher) keeps the keyboard through the switch: typing must not land in
         // the window that just came up behind it. The window takes over when the
-        // layer goes (refresh_layer_keyboard_focus).
+        // layer goes (refresh_layer_keyboard_focus). A switch from inside the
+        // overview makes that window the one to restore, also when the workspace
+        // the grid opened on had none.
         if self.focused_layer.is_some() {
+            if self.overview.showing {
+                self.focus_before_layer = focus;
+            }
             self.refresh_layer_keyboard_focus();
         }
 

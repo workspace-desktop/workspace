@@ -607,6 +607,8 @@ const SNAPSHOT_SETTLE: Duration = Duration::from_millis(400);
 /// After a workspace switch that brought no new picture, how long until the one
 /// showing counts as the new workspace's.
 const SNAPSHOT_SWITCH_WAIT: Duration = Duration::from_millis(1500);
+/// How long after a failed copy the next try is.
+const SNAPSHOT_RETRY: Duration = Duration::from_secs(5);
 /// Element slots for the copies, after the backdrop's own.
 const SNAPSHOT_SLOT_BASE: usize = 1 << 20;
 
@@ -824,23 +826,15 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
     }
     let due = if watch.waiting { watch.switched_at + SNAPSHOT_SWITCH_WAIT } else { watch.changed_at + SNAPSHOT_SETTLE };
     if now < due {
-        if !state.backdrop.snap_timer_armed {
-            let armed = state.loop_handle.insert_source(
-                smithay::reexports::calloop::timer::Timer::from_duration(due - now),
-                |_, _, data| {
-                    data.state.backdrop.snap_timer_armed = false;
-                    data.state.queue_redraw();
-                    smithay::reexports::calloop::timer::TimeoutAction::Drop
-                },
-            );
-            state.backdrop.snap_timer_armed = armed.is_ok();
-        }
+        arm_snap_timer(state, due - now);
         return;
     }
-    watch.kept = true;
     let key = (name, cfg.key(active).to_string(), state.overview.dark);
     match render_snapshot(renderer, &wallpaper, full, scale) {
         Ok(tex) => {
+            if let Some(w) = state.backdrop.watch.get_mut(&key.0) {
+                w.kept = true;
+            }
             state.backdrop.generation += 1;
             let snap = Snap { tex, context: renderer.context_id(), generation: state.backdrop.generation, used: now };
             let output = key.0.clone();
@@ -855,8 +849,33 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
                 state.backdrop.snaps.remove(&oldest);
             }
         }
-        Err(e) => tracing::warn!(output = %key.0, error = ?e, "backdrop: copying a workspace wallpaper failed"),
+        Err(e) => {
+            // Not kept: try again after SNAPSHOT_RETRY (the timer brings a frame).
+            tracing::warn!(output = %key.0, error = ?e, "backdrop: copying a workspace wallpaper failed");
+            if let Some(w) = state.backdrop.watch.get_mut(&key.0) {
+                w.changed_at = now + SNAPSHOT_RETRY;
+                w.waiting = false;
+            }
+            arm_snap_timer(state, SNAPSHOT_RETRY + SNAPSHOT_SETTLE);
+        }
     }
+}
+
+/// Bring a frame in `wait`, when a copy is due, on a desktop that paints none.
+/// One timer at a time.
+fn arm_snap_timer(state: &mut TheCore, wait: Duration) {
+    if state.backdrop.snap_timer_armed {
+        return;
+    }
+    let armed = state.loop_handle.insert_source(
+        smithay::reexports::calloop::timer::Timer::from_duration(wait),
+        |_, _, data| {
+            data.state.backdrop.snap_timer_armed = false;
+            data.state.queue_redraw();
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        },
+    );
+    state.backdrop.snap_timer_armed = armed.is_ok();
 }
 
 /// What a workspace card that is not the current one shows as its wallpaper.
