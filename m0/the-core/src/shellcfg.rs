@@ -84,9 +84,14 @@ fn read_chain(user: std::io::Result<String>, system: impl FnOnce() -> std::io::R
     }
 }
 
+/// A document whose root is not an object (`[]`, `3`, `null`) is not a config
+/// at all: it fails like broken JSON, so callers keep what they had.
 fn parse_doc(read: std::io::Result<String>) -> ConfigDoc {
     match read {
-        Ok(text) => serde_json::from_str(&text).map_or(ConfigDoc::Failed, ConfigDoc::Parsed),
+        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(doc) if doc.is_object() => ConfigDoc::Parsed(doc),
+            _ => ConfigDoc::Failed,
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => ConfigDoc::Missing,
         Err(_) => ConfigDoc::Failed,
     }
@@ -112,6 +117,9 @@ mod tests {
         assert!(matches!(parse_doc(Ok(String::new())), ConfigDoc::Failed), "an empty file is a write in progress");
         assert!(matches!(parse_doc(Ok("{\"layout\":".into())), ConfigDoc::Failed));
         assert!(matches!(parse_doc(Ok("{}".into())), ConfigDoc::Parsed(_)));
+        for not_an_object in ["[]", "3", "null", "\"config\"", "true"] {
+            assert!(matches!(parse_doc(Ok(not_an_object.into())), ConfigDoc::Failed), "{not_an_object}");
+        }
     }
 
     #[test]
