@@ -13,7 +13,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import { page, group, row, dim, readFile, readConfig, replaceConfig, addRow, ROOT } from '../lib/widgets.js';
+import { page, group, row, dim, readFile, activeConfig, replaceConfig, addRow, ROOT } from '../lib/widgets.js';
 import { listSnapshots, applySnapshot, takeSnapshot, snapshotLabel } from '../lib/snapshots.js';
 import { trialApply } from '../lib/trial.js';
 
@@ -87,7 +87,9 @@ function listProfiles() {
 const PERSONAL_KEYS = ['input'];
 
 function saveProfile(name) {
-    const config = readConfig();
+    // The arrangement in use, which is the system or in-tree config until the
+    // user has one of their own.
+    const config = activeConfig();
     if (config === 'corrupt') return 'config.json is not valid JSON. Fix it before saving a profile.';
     try {
         GLib.mkdir_with_parents(PROFILES_DIR, 0o755);

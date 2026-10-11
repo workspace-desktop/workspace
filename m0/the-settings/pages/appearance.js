@@ -10,7 +10,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 import {
-    page, group, row, comboRow, switchRow, spinRow, sliderRow, dim, readFile, readConfig, writeConfigPatch, mutateConfig, ROOT,
+    page, group, row, comboRow, switchRow, spinRow, sliderRow, dim, readFile, writeConfigPatch, mutateConfig, ROOT,
     debounce, shellConfig, patchShell, watchBlurActive, activeConfig,
 } from '../lib/widgets.js';
 import { MAX_TRANSPARENCY, MIN_STRENGTH, MAX_STRENGTH, shellTranslucency } from '../../the-theme/translucency.js';
@@ -483,7 +483,7 @@ function build(ctx) {
 
     // --- Wallpaper ---
     const wp = () => {
-        const c = readConfig();
+        const c = activeConfig();
         const w = c && typeof c === 'object' ? c.wallpaper : null;
         return w && typeof w === 'object' ? w : {};
     };
@@ -964,7 +964,7 @@ function build(ctx) {
     // animations the compositor draws. Merged inside the config write's race
     // guard, since `windows` is written as one object.
     const windowsCfg = () => {
-        const c = readConfig();
+        const c = activeConfig();
         const w = c !== 'corrupt' && c.windows && typeof c.windows === 'object' && !Array.isArray(c.windows) ? c.windows : {};
         return {
             radius: Number.isInteger(w.radius) ? Math.max(0, Math.min(64, w.radius)) : 12,

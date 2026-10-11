@@ -23,7 +23,7 @@ GLib.setenv('THESHELL_CONFIG', userPath, true);
 GLib.setenv('XDG_CONFIG_HOME', `${dir}/xdg`, true);
 GLib.setenv('THESHELL_ROOT', `${dir}/root`, true);
 // The module reads both variables once, at import.
-const { activeConfig, defaultConfig, mutateConfig, patchShell, readConfig, shellConfig } = await import('../lib/widgets.js');
+const { activeConfig, defaultConfig, inputConfig, mutateConfig, patchShell, readConfig, shellConfig } = await import('../lib/widgets.js');
 
 if (GLib.file_test('/etc/xdg/theshell/config.json', GLib.FileTest.EXISTS)) {
     print('skip - /etc/xdg/theshell/config.json exists on this machine and comes first');
@@ -38,8 +38,9 @@ if (GLib.file_test('/etc/xdg/theshell/config.json', GLib.FileTest.EXISTS)) {
     GLib.file_set_contents(fallback, '[1, 2]');
     check('a fallback that is not an object is corrupt', defaultConfig() === 'corrupt');
 
-    GLib.file_set_contents(fallback, '{ "shell": { "transparency": 0.5 } }');
+    GLib.file_set_contents(fallback, '{ "shell": { "transparency": 0.5 }, "input": { "keyboard": { "repeatDelay": 300 } } }');
     check('a valid fallback is read', shellConfig().transparency === 0.5);
+    check('input settings come from the config in use', inputConfig().keyboard.repeatDelay === 300);
     check('a write seeds the user config from it', mutateConfig((cfg) => { cfg.x = 1; }) === true);
     const [, bytes] = GLib.file_get_contents(userPath);
     const written = JSON.parse(new TextDecoder().decode(bytes));

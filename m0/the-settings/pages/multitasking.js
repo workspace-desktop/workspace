@@ -7,7 +7,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import { page, group, comboRow, row, dim, plannedRow, spinRow, switchRow, readConfig, mutateConfig, patchShell, shellConfig } from '../lib/widgets.js';
+import { page, group, comboRow, row, dim, plannedRow, spinRow, switchRow, activeConfig, mutateConfig, patchShell, shellConfig } from '../lib/widgets.js';
 import { trialApply } from '../lib/trial.js';
 import { THEMES, applyTheme, currentThemeId } from './appearance.js';
 
@@ -105,7 +105,7 @@ function build(ctx) {
     policyControls.append(policyDd);
     policyControls.append(countSpin);
     // --- config `layout` (tiling defaults, strip edge) ------------------------------------
-    const cfg0 = readConfig();
+    const cfg0 = activeConfig();
     const layoutCfg = (cfg0 !== 'corrupt' && cfg0.layout && typeof cfg0.layout === 'object') ? cfg0.layout : {};
     // Merged inside mutateConfig's race guard: `layout` is written as a whole
     // object, so a read taken before the guard could drop a key another Settings
@@ -121,7 +121,7 @@ function build(ctx) {
     // keeps that restore from running the control's own callback.
     let reverting = false;
     const layoutNow = () => {
-        const c = readConfig();
+        const c = activeConfig();
         return c !== 'corrupt' ? layoutOf(c) : {};
     };
     const saved = (ok, restore) => {
@@ -176,12 +176,12 @@ function build(ctx) {
         });
     // The stored preference for WHICH tiling mode, independent of the on/off switch.
     const storedTilingMode = () => {
-        const c = readConfig();
+        const c = activeConfig();
         const l = (c !== 'corrupt' && c.layout) || {};
         return typeof l.tilingMode === 'string' && LAYOUTS.includes(l.tilingMode) ? l.tilingMode : 'mixed';
     };
     const tilingDefaultOn = () => {
-        const c = readConfig();
+        const c = activeConfig();
         const l = (c !== 'corrupt' && c.layout) || {};
         const m = typeof l.newWorkspaces === 'string' ? l.newWorkspaces : 'mixed';
         return m !== 'floating';
@@ -214,7 +214,7 @@ function build(ctx) {
     // and, behind "Choose per screen", one per connector. The main screen always
     // runs the workspace's own mode. Stored in `layout.outputs`.
     const outputModes = () => {
-        const c = readConfig();
+        const c = activeConfig();
         const l = (c !== 'corrupt' && c.layout) || {};
         return l.outputs && typeof l.outputs === 'object' && !Array.isArray(l.outputs) ? { ...l.outputs } : {};
     };

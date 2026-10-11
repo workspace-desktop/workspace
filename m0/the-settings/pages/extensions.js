@@ -8,7 +8,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 import {
-    page, group, row, dim, readFile, readConfig, defaultConfig, writeConfigPatch, runCmd, addRow, ROOT,
+    page, group, row, dim, readFile, readConfig, activeConfig, defaultConfig, writeConfigPatch, runCmd, addRow, ROOT,
     READ_TIMEOUT_MS, MUTATE_TIMEOUT_MS,
 } from '../lib/widgets.js';
 
@@ -152,7 +152,7 @@ function scanRoot(root, origin, { strict = false } = {}) {
 
 // Where each uuid is placed, from the live config (for the "where is it" note).
 function placements() {
-    const cfg = readConfig();
+    const cfg = activeConfig();
     const map = new Map(); // uuid -> [bar names]
     if (cfg === 'corrupt' || !Array.isArray(cfg.bars)) return map;
     for (const bar of cfg.bars) {
@@ -883,7 +883,7 @@ function build(ctx) {
                 // An opt-in bar (autoMount:false — every preset ships that way)
                 // only mounts EXPLICIT items: place the new extension on the
                 // first enabled bar so "create" always means "visible".
-                const cfg = readConfig();
+                const cfg = activeConfig();
                 let placedNote = 'it auto-mounts on your bar';
                 if (cfg !== 'corrupt' && Array.isArray(cfg.bars)) {
                     const real = cfg.bars.filter((b) => b && typeof b === 'object');

@@ -555,10 +555,11 @@ function normalizeInput(raw) {
     return { mouse: cls('mouse'), touchpad: cls('touchpad'), keyboard: cls('keyboard') };
 }
 
-// The `input` section as it currently stands on disk. A corrupt file reads as
-// empty (the caller's write will refuse anyway).
+// The `input` section of the config in use (activeConfig: the user file, or
+// the system or in-tree one until it exists, as the Core reads it). A
+// corrupt file reads as empty (the caller's write will refuse anyway).
 export function inputConfig() {
-    const cfg = readConfig();
+    const cfg = activeConfig();
     return normalizeInput(cfg === 'corrupt' ? {} : cfg.input);
 }
 

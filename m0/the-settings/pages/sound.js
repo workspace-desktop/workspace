@@ -7,7 +7,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 import {
-    page, group, row, dim, runCmd, placeholder, readConfig, writeConfigPatch,
+    page, group, row, dim, runCmd, placeholder, shellConfig, patchShell,
     READ_TIMEOUT_MS, MUTATE_TIMEOUT_MS,
 } from '../lib/widgets.js';
 
@@ -294,11 +294,7 @@ function build(ctx) {
                     GLib.build_filenamev([ALERT_DIR, n])]);
             }
         } catch (e) { /* theme not installed: None only */ }
-        const shellCfg = () => {
-            const c = readConfig();
-            const sh = c && typeof c === 'object' ? c.shell : null;
-            return sh && typeof sh === 'object' ? sh : {};
-        };
+        const shellCfg = shellConfig;
         const current = () => shellCfg().alertSound
             ?? GLib.build_filenamev([ALERT_DIR, 'click.ogg']);
         const rows = [];
@@ -318,7 +314,7 @@ function build(ctx) {
             check.connect('toggled', () => {
                 if (!check.get_active()) return;
                 if (current() !== value) {
-                    if (!writeConfigPatch({ shell: { ...shellCfg(), alertSound: value } })) {
+                    if (!patchShell({ alertSound: value })) {
                         ctx.oops('Writing config.json failed. Check permissions and disk space.');
                         // Restore the persisted selection so the UI doesn't show
                         // a value that was never written (bot review).
