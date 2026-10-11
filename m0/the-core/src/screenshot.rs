@@ -462,8 +462,8 @@ pub fn capture_offscreen(
 
         // Crop AFTER rendering the full scene. The region arrives LOGICAL and
         // output-local; `region_to_buffer_rect` scales it, maps it through the
-        // output's rotation and clamps it — the same mapping screencopy advertised
-        // its frame size from, so the two cannot disagree. `crop` is top-down.
+        // output's rotation and clamps it. Screencopy advertised its frame size
+        // from the same mapping, so the two cannot disagree. `crop` is top-down.
         let crop = match region {
             Some(r) => {
                 let mapped = if scene.upright {
