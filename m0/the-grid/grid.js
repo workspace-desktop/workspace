@@ -300,6 +300,38 @@ function toggle() {
     else show();
 }
 
+// Switch to workspace `i`, then `launch` once the Core says it is current.
+// Activate only queues the switch, so launching on its reply could still map the
+// window on the workspace being left. Waits for the ActiveChanged for `i` (at
+// once when `i` is already current), with a fallback after two seconds so a lost
+// signal never swallows the launch.
+const ACTIVATE_WAIT_MS = 2000;
+function launchOnWorkspace(i, launch) {
+    if (i === activeWs) {
+        launch();
+        return;
+    }
+    let done = false;
+    let timer = 0;
+    let sub = 0;
+    const finish = () => {
+        if (done) return;
+        done = true;
+        if (sub) ws.disconnectSignal(sub);
+        if (timer) GLib.source_remove(timer);
+        launch();
+    };
+    sub = ws.connectSignal('ActiveChanged', (_p, _s, [id]) => {
+        if (id === i) finish();
+    });
+    timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ACTIVATE_WAIT_MS, () => {
+        timer = 0;
+        finish();
+        return GLib.SOURCE_REMOVE;
+    });
+    ws.ActivateRemote(i, () => {});
+}
+
 // ---- UI building ----------------------------------------------------------------------
 
 function appIcon(a, size) {
@@ -593,7 +625,7 @@ app.connect('activate', () => {
         // GNOME semantics: switch there, then launch: the window maps on the
         // (now active) target workspace, and the user follows their app.
         if (i === null) launch();
-        else ws.ActivateRemote(i, launch);
+        else launchOnWorkspace(i, launch);
         hide();
         return true;
     });

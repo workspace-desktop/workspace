@@ -269,6 +269,12 @@ impl BackdropState {
             + self.snaps.values().map(|s| bytes(&s.tex)).sum::<usize>()
     }
 
+    /// Drop every screen's blurred backdrop: blur went off. The wallpaper
+    /// copies stay, they are not blur.
+    pub fn release_blurred(&mut self) {
+        self.outputs.clear();
+    }
+
     fn slot(&mut self, output: &str, index: usize, sig: u64) -> (Id, CommitCounter) {
         if !self.slots.contains_key(output) {
             self.slots.insert(output.to_string(), HashMap::new());
@@ -360,19 +366,7 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
             .get(&name)
             .map(|c| REBLUR_EVERY.saturating_sub(now.saturating_duration_since(c.at)))
             .unwrap_or(REBLUR_EVERY);
-        if !state.backdrop.timer_armed {
-            let armed = state.loop_handle.insert_source(
-                smithay::reexports::calloop::timer::Timer::from_duration(wait),
-                |_, _, data| {
-                    data.state.backdrop.timer_armed = false;
-                    if data.state.overview_render_active() {
-                        data.state.queue_redraw();
-                    }
-                    smithay::reexports::calloop::timer::TimeoutAction::Drop
-                },
-            );
-            state.backdrop.timer_armed = armed.is_ok();
-        }
+        arm_backdrop_timer(state, wait);
     }
     if !fresh {
         let tex = match crate::blur::blur_once(renderer, &wallpaper, scale, full, strength) {
@@ -381,7 +375,9 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
                 Some(Blurred { tex, full: tex_full, offset })
             }
             Err(e) => {
-                tracing::warn!(output = %name, error = ?e, "backdrop: blurring the wallpaper failed; flat backdrop until it changes");
+                tracing::warn!(output = %name, error = ?e, "backdrop: blurring the wallpaper failed; flat backdrop, trying again in a while");
+                // The overview may sit still by then: bring the frame that retries.
+                arm_backdrop_timer(state, RETRY_FAILED + Duration::from_millis(20));
                 None
             }
         };
@@ -401,6 +397,25 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
     let cached = state.backdrop.outputs.get(&name)?;
     let blurred = cached.tex.clone()?;
     Some(Prepared { output: name, blurred, programs, generation: cached.generation })
+}
+
+/// Bring an overview frame in `wait` (a held-back re-blur or a retry is due), on
+/// a screen that paints none meanwhile. One timer at a time.
+fn arm_backdrop_timer(state: &mut TheCore, wait: Duration) {
+    if state.backdrop.timer_armed {
+        return;
+    }
+    let armed = state.loop_handle.insert_source(
+        smithay::reexports::calloop::timer::Timer::from_duration(wait),
+        |_, _, data| {
+            data.state.backdrop.timer_armed = false;
+            if data.state.overview_render_active() {
+                data.state.queue_redraw();
+            }
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        },
+    );
+    state.backdrop.timer_armed = armed.is_ok();
 }
 
 /// Which corner of a card a patch rounds.

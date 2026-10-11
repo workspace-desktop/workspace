@@ -601,9 +601,25 @@ impl StageAnim {
     }
 }
 
-/// The app grid row as drawn: output name, workspace count, current workspace,
-/// and the cards.
-pub type DrawnRow = (String, usize, usize, Vec<Rectangle<i32, Logical>>);
+/// The app grid row as drawn, with everything its layout depends on: a new
+/// screen size, bar or dash inset, workspace count or current workspace makes
+/// it stale.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawnRow {
+    pub output: String,
+    pub size: Size<i32, Logical>,
+    pub chrome: Chrome,
+    pub count: usize,
+    pub active: usize,
+    pub cards: Vec<Rectangle<i32, Logical>>,
+}
+
+impl DrawnRow {
+    /// Whether this row was drawn for these inputs.
+    pub fn is_for(&self, output: &str, size: Size<i32, Logical>, chrome: Chrome, count: usize, active: usize) -> bool {
+        self.output == output && self.size == size && self.chrome == chrome && self.count == count && self.active == active
+    }
+}
 
 /// The overview state machine (HIDDEN, WINDOW_PICKER, APP_GRID).
 pub struct OverviewMode {
@@ -999,8 +1015,8 @@ impl TheCore {
             .overview
             .grid_cards_drawn
             .as_ref()
-            .filter(|(o, count, active, _)| *o == output.name() && *count == n && *active == self.active_workspace)
-            .map(|(_, _, _, cards)| cards);
+            .filter(|d| d.is_for(&output.name(), geo.size, chrome, n, self.active_workspace))
+            .map(|d| &d.cards);
         let cards = drawn.unwrap_or(&lay.cards);
         if n > 0 {
             for (i, c) in cards.iter().enumerate() {
@@ -2540,11 +2556,18 @@ pub fn overview_elements(
     let weights = state.overview_weights_for(output);
     let lay = layout(full, chrome, ws_count, state.active_workspace, weights);
     if weights == settled(APP_GRID) && ws_count > 0 {
-        let fresh = state.overview.grid_cards_drawn.as_ref().is_some_and(|(o, n, a, c)| {
-            *o == own_name && *n == ws_count && *a == state.active_workspace && *c == lay.cards
+        let fresh = state.overview.grid_cards_drawn.as_ref().is_some_and(|d| {
+            d.is_for(&own_name, full, chrome, ws_count, state.active_workspace) && d.cards == lay.cards
         });
         if !fresh {
-            state.overview.grid_cards_drawn = Some((own_name.clone(), ws_count, state.active_workspace, lay.cards.clone()));
+            state.overview.grid_cards_drawn = Some(DrawnRow {
+                output: own_name.clone(),
+                size: full,
+                chrome,
+                count: ws_count,
+                active: state.active_workspace,
+                cards: lay.cards.clone(),
+            });
         }
     }
     let picker_here = state.picker_target_on(Some(output));
@@ -3773,6 +3796,19 @@ mod tests {
     fn other_screens_stay_in_the_picker() {
         assert_eq!(without_grid([0.2, 0.3, 0.5]), [0.2, 0.8, 0.0]);
         assert_eq!(without_grid(settled(HIDDEN)), settled(HIDDEN));
+    }
+
+    /// The drawn app grid row is served only for the inputs it was drawn with.
+    #[test]
+    fn a_drawn_row_goes_stale_with_its_inputs() {
+        let chrome = Chrome { top: 32, ..Chrome::default() };
+        let row = DrawnRow { output: "DP-1".into(), size: size(1024, 768), chrome, count: 3, active: 1, cards: Vec::new() };
+        assert!(row.is_for("DP-1", size(1024, 768), chrome, 3, 1));
+        assert!(!row.is_for("DP-1", size(1280, 800), chrome, 3, 1), "a new mode");
+        assert!(!row.is_for("DP-1", size(1024, 768), Chrome { left: 64, ..chrome }, 3, 1), "a new bar inset");
+        assert!(!row.is_for("DP-1", size(1024, 768), chrome, 4, 1), "a new workspace");
+        assert!(!row.is_for("DP-1", size(1024, 768), chrome, 3, 0), "another current workspace");
+        assert!(!row.is_for("HDMI-A-1", size(1024, 768), chrome, 3, 1), "another screen");
     }
 
     /// Corner radius: GNOME's 30 px scaled with the card, at least 8 px, none on the desktop.

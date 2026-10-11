@@ -1820,7 +1820,10 @@ where
         if live {
             state.blur.outputs.clear();
             state.blur.slots.clear();
-            state.perf.blur_kib = 0;
+            // The overview's blurred backdrops go too: with the overview closed
+            // nothing else would ever free them.
+            state.backdrop.release_blurred();
+            state.perf.blur_kib = (state.backdrop.texture_bytes() / 1024) as u64;
         }
         return None;
     }
