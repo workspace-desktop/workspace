@@ -663,8 +663,11 @@ app.connect('activate', () => {
     const dots = new Gtk.Box({ spacing: 8, halign: Gtk.Align.CENTER });
     body.append(dots);
 
+    // Set once the folder view exists (below); applyLayout runs before that.
+    let syncFolderMargins = () => {};
     applyLayout = () => {
         const side = 48 + Math.max(grid.left, grid.right);
+        syncFolderMargins();
         searchBox.set_margin_top(grid.searchY);
         // Older Cores send no searchX: centre on the window like they do.
         searchBox.set_margin_start(grid.searchX >= 0 ? grid.searchX : Math.max(0, Math.round((grid.width - grid.searchW) / 2)));
@@ -691,7 +694,11 @@ app.connect('activate', () => {
             ROWS = room.rows;
             PER_PAGE = COLS * ROWS;
             ICON = room.icon;
-            if (gridBuilt) rebuild();
+            if (gridBuilt) {
+                rebuild();
+                // rebuild() turns to the first page; a live query keeps its results.
+                if (search.get_text()) applySearch();
+            }
         }
     };
     applyLayout();
@@ -946,6 +953,14 @@ app.connect('activate', () => {
 
     // A folder's contents as a modal page over the stack.
     let folderView = null;
+    // An open folder follows the side and bottom room as the rest does.
+    syncFolderMargins = () => {
+        if (!folderView) return;
+        const side = 48 + Math.max(grid.left, grid.right);
+        folderView.set_margin_start(side);
+        folderView.set_margin_end(side);
+        folderView.set_margin_bottom(24 + grid.bottom);
+    };
     function closeFolderView() {
         if (folderView) {
             body.remove(folderView);

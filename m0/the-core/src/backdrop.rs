@@ -907,6 +907,24 @@ impl WsWallpapers {
     /// (`dark`): its override for that screen and theme, else the global source
     /// (a folder, or the screen's image).
     pub fn key(&self, ws: usize, connector: &str, dark: bool) -> String {
+        // How the picture is laid on the screen is part of what it shows: a
+        // copy taken in `cover` is not the picture in `tile`.
+        format!("{}|mode:{}", self.source_key(ws, connector, dark), self.mode())
+    }
+
+    /// The scaling mode, as normalizeMode in wallpaper.js reads it.
+    fn mode(&self) -> &'static str {
+        match self.wp.get("mode").and_then(|m| m.as_str()) {
+            Some("contain" | "fit") => "contain",
+            Some("fill" | "stretch") => "fill",
+            Some("center" | "centered") => "center",
+            Some("tile" | "tiled") => "tile",
+            _ => "cover",
+        }
+    }
+
+    /// [`Self::key`] without the mode.
+    fn source_key(&self, ws: usize, connector: &str, dark: bool) -> String {
         let theme = self.theme(dark);
         let wss = self.wp.get("workspaces").and_then(|w| w.as_object());
         if let Some(path) = image_in_scope(wss.and_then(|w| w.get(&ws.to_string())), connector, theme) {
@@ -1671,8 +1689,8 @@ mod tests {
         let w = parse_ws_wallpapers(&doc);
         assert!(w.any());
         let key = |ws| w.key(ws, "DP-1", true);
-        assert_eq!(key(0), "img:/g.png", "no override shows the global wallpaper");
-        assert_eq!(key(1), "ws:/a.png");
+        assert_eq!(key(0), "img:/g.png|mode:cover", "no override shows the global wallpaper");
+        assert_eq!(key(1), "ws:/a.png|mode:cover");
         assert_eq!(key(1), key(2), "the same override is the same picture");
         assert_eq!(key(3), key(0), "null is no override");
         assert!(!parse_ws_wallpapers(&serde_json::json!({})).any());
@@ -1690,12 +1708,16 @@ mod tests {
         } }));
         assert!(w.same_picture(0, 1, "DP-1", true), "an override for another screen changes nothing here");
         assert!(!w.same_picture(0, 1, "HDMI-A-1", true));
-        assert_eq!(w.key(0, "DP-1", true), "img:/night.png");
-        assert_eq!(w.key(0, "DP-1", false), "img:/day.png");
+        assert_eq!(w.key(0, "DP-1", true), "img:/night.png|mode:cover");
+        assert_eq!(w.key(0, "DP-1", false), "img:/day.png|mode:cover");
         // An explicit wallpaper theme wins over the desktop's.
         let fixed = parse_ws_wallpapers(&serde_json::json!({ "wallpaper": {
             "theme": "light", "default": { "light": "/day.png", "dark": "/night.png" } } }));
-        assert_eq!(fixed.key(0, "DP-1", true), "img:/day.png");
+        assert_eq!(fixed.key(0, "DP-1", true), "img:/day.png|mode:cover");
+        // A new scaling mode is a new picture: the copies are taken again.
+        let tiled = parse_ws_wallpapers(&serde_json::json!({ "wallpaper": {
+            "theme": "light", "mode": "tiled", "default": { "light": "/day.png", "dark": "/night.png" } } }));
+        assert_eq!(tiled.key(0, "DP-1", true), "img:/day.png|mode:tile");
         // No image configured: the folder source.
         let folder = parse_ws_wallpapers(&serde_json::json!({ "wallpaper": { "folder": { "dark": "/walls" } } }));
         assert!(folder.key(0, "DP-1", true).starts_with("folder:dark:/walls"));
