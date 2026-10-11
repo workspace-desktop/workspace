@@ -1999,11 +1999,13 @@ fn paint_surface(
     let space = &state.space;
 
     let mut guard_stepped = false;
+    let mut skipped_blur = false;
     if frame_is_empty {
         state.perf.record_skip();
         // Nothing to flip, but blur work may still have run: it counts, by its
-        // compose time.
-        guard_stepped = state.blur.note_frame(&crate::blur::output_key(output), frame_started.elapsed(), blur_work);
+        // sync point when the chain ran, else by its compose time (below,
+        // once the frame callbacks are out).
+        skipped_blur = blur_work.is_some();
         // A skip changes the published stats too (winit publishes after either
         // outcome); a screen that stays damage-free would otherwise never report its skips.
         if let Some(json) = state.perf.stats_json_if_stale() {
@@ -2243,6 +2245,9 @@ fn paint_surface(
                 |_, _| Some(output.clone()),
             );
         }
+    }
+    if skipped_blur {
+        guard_stepped |= crate::blur::skipped_frame(state, output, frame_started, blur_work);
     }
     if guard_stepped {
         state.queue_redraw();
