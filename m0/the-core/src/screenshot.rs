@@ -427,9 +427,6 @@ pub fn capture_offscreen(
     }
     // The blur behind shell surfaces, as on screen. A capture that has to draw
     // its own blur is timed for the blur's frame-time guard.
-    // A capture before this one whose blur work was not read back is settled
-    // first (see crate::blur::note_capture).
-    crate::blur::capture_starting(state, output);
     let blur_started = std::time::Instant::now();
     let blur_work = crate::blur::apply(
         state,
@@ -513,7 +510,7 @@ pub fn capture_offscreen(
         true
     };
     // The blur work is timed through the read-back, which waits for the GPU;
-    // without one, by its render's sync point at the next capture.
+    // without one, by checking its render's sync point (never waiting on it).
     let waited = if read_back { None } else { sync };
     crate::blur::note_capture(state, output, blur_started, blur_work, drew, waited);
     if blur_work == Some(crate::blur::Work::Redraw) {

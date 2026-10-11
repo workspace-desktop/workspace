@@ -2154,8 +2154,8 @@ fn paint_surface(
                             if surface.watchdog_streak >= VBLANKLESS_AFTER {
                                 surface.vblankless = true;
                                 // Self-paced frames time only the CPU from here
-                                // on; flips lost while drawing blur on a real GPU
-                                // are the last sign of an overloaded one.
+                                // on; flips lost while drawing blur on a real GPU,
+                                // any of them, are the last sign of an overloaded one.
                                 if crate::blur::lost_flips_mean_slow_blur(surface.blur_lost_flips, VBLANKLESS_AFTER, virtual_gpu) {
                                     blur_overloaded = Some(crate::blur::output_key(&surface.output));
                                 }
