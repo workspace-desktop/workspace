@@ -490,8 +490,16 @@ impl AsFd for Watch {
 
 /// Start watching the config. Falls back to polling when no watch can be set up.
 pub fn start(handle: &LoopHandle<'static, CalloopData>) {
-    arm_watcher(handle);
-    follow_fallback(handle);
+    let primary = arm_watcher(handle);
+    follow_fallback(handle, fallback_may_track(primary, crate::shellcfg::config_path().is_some()));
+}
+
+/// Whether the fallback thread may call the config tracked: only when nothing
+/// else needs following, that is the primary config's thread runs or there is
+/// no primary config. With a primary config nobody follows, caches must stay
+/// time-limited, or its changes would never be seen.
+fn fallback_may_track(primary_started: bool, has_primary: bool) -> bool {
+    primary_started || !has_primary
 }
 
 /// Follow the config in use when the watch does not see it: the user config
@@ -502,7 +510,7 @@ pub fn start(handle: &LoopHandle<'static, CalloopData>) {
 /// A file that went away counts as gone only if it is still gone [`GRACE`]
 /// later, like the watched config, so an editor's move-then-write does not
 /// apply the defaults in between.
-fn follow_fallback(handle: &LoopHandle<'static, CalloopData>) {
+fn follow_fallback(handle: &LoopHandle<'static, CalloopData>, may_track: bool) {
     use smithay::reexports::calloop::channel::{channel, Event};
     let (tx, rx) = channel::<()>();
     let token = match handle.insert_source(rx, |event, _, data| {
@@ -572,7 +580,7 @@ fn follow_fallback(handle: &LoopHandle<'static, CalloopData>) {
             // This thread reports every change of the config in use when the
             // watch thread does not see it, and with no home or override it
             // is the only one: caches may hold until it reports.
-            if !TRACKING.swap(true, Ordering::AcqRel) {
+            if may_track && !TRACKING.swap(true, Ordering::AcqRel) {
                 bump();
             }
         }
@@ -706,13 +714,13 @@ enum Poll {
 /// that the path still suits a watch, and while none runs it stamps the file
 /// and reports changes instead. It stamps the file once at the start and
 /// reports in, so caches from before are dropped.
-fn arm_watcher(handle: &LoopHandle<'static, CalloopData>) {
+fn arm_watcher(handle: &LoopHandle<'static, CalloopData>) -> bool {
     use smithay::reexports::calloop::channel::{channel, Event};
     use smithay::reexports::calloop::RegistrationToken;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     let Some(path) = crate::shellcfg::config_path() else {
-        return;
+        return false;
     };
     let (tx, rx) = channel::<Poll>();
     // True while a watch source runs on the compositor thread.
@@ -755,7 +763,7 @@ fn arm_watcher(handle: &LoopHandle<'static, CalloopData>) {
             error = %e,
             "config watch and poll both failed: a config change re-arranges windows only on the next window or screen event"
         );
-        return;
+        return false;
     }
     let spawned = std::thread::Builder::new().name("config-watch".into()).spawn(move || {
         let mut last = stamp(Some(&path));
@@ -805,8 +813,12 @@ fn arm_watcher(handle: &LoopHandle<'static, CalloopData>) {
             // The thread reports every change, by watch or poll, from here on.
             TRACKING.store(true, Ordering::Release);
             tracing::info!("following config.json from its own thread");
+            true
         }
-        Err(e) => tracing::error!(error = %e, "config thread failed to start; config changes apply on the next read"),
+        Err(e) => {
+            tracing::error!(error = %e, "config thread failed to start; config changes apply on the next read");
+            false
+        }
     }
 }
 
@@ -878,6 +890,16 @@ mod tests {
         v.extend_from_slice(&(padded.len() as u32).to_ne_bytes());
         v.extend_from_slice(&padded);
         v
+    }
+
+    #[test]
+    fn the_fallback_thread_tracks_only_when_nothing_else_needs_following() {
+        // No home and no override: it is the only follower.
+        assert!(fallback_may_track(false, false));
+        // The primary config's thread runs: it follows that one.
+        assert!(fallback_may_track(true, true));
+        // A primary config whose thread failed: caches must stay time-limited.
+        assert!(!fallback_may_track(false, true));
     }
 
     #[test]
