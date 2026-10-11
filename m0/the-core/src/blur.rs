@@ -8,8 +8,9 @@
 //! `iterations` more times with a 5-tap filter, and grown back with an 8-tap tent
 //! filter. The last growing step runs in the composite shader, which draws the
 //! result behind each surface, masked by the surface's own alpha. Stacked blurred
-//! surfaces (a popover over its bar) share one blurred picture, so an output runs
-//! at most one blur chain per frame however many surfaces ask.
+//! surfaces (a popover over its bar) share one blurred picture; only surfaces
+//! behind a translucent one between them get a second (see `split_at`), so an
+//! output runs at most two blur chains per frame however many surfaces ask.
 //!
 //! The blurred texture is kept per output. A damage tracker watches what is drawn
 //! behind the blurred surfaces, and the chain runs again only when that changed
@@ -1414,6 +1415,11 @@ pub struct BlurState {
     /// Screens that went to self-paced frames while drawing blur, with when
     /// (see [`BlurState::flips_lost`]).
     degraded: HashMap<String, Instant>,
+    /// Captures whose pixels were not read back, waiting for their render's
+    /// sync point: the guard key, when they started, their work, the sync point.
+    capture_fences: VecDeque<(String, Instant, Work, smithay::backend::renderer::sync::SyncPoint)>,
+    /// Whether the timer that checks them runs.
+    fence_check_armed: bool,
     /// The armed expiry timer: its deadline and its event-loop source (see
     /// [`arm_expiry`]).
     expiry_armed: Option<(Instant, smithay::reexports::calloop::RegistrationToken)>,
@@ -1707,8 +1713,8 @@ const FLIP_SAMPLE_MAX: Duration = Duration::from_secs(1);
 ///
 /// `unread` is the render's sync point when the pixels were not read back (a
 /// regional copy whose region did not change): the GPU may still be at it, so
-/// a short timer checks the sync point, never waiting on it, and the sample is
-/// the time until it is reached (see [`fence_cost`]).
+/// the sample waits in a short queue that one timer checks without waiting on
+/// anything (see [`settle_fences`]).
 pub fn note_capture(
     state: &mut TheCore,
     output: &Output,
@@ -1717,7 +1723,6 @@ pub fn note_capture(
     drew: bool,
     unread: Option<smithay::backend::renderer::sync::SyncPoint>,
 ) {
-    use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
     let work = match work {
         Some(Work::Redraw) => Work::Redraw,
         Some(Work::Composite) if drew => Work::Composite,
@@ -1730,24 +1735,59 @@ pub fn note_capture(
         }
         return;
     };
-    let armed = state.loop_handle.insert_source(Timer::from_duration(FENCE_POLL), move |_, _, data| {
-        match fence_cost(sync.is_reached(), started.elapsed()) {
-            None => TimeoutAction::ToDuration(FENCE_POLL),
-            Some(took) => {
-                if data.state.blur.note_frame(&key, took, Some(work)) {
-                    data.state.queue_redraw();
-                }
-                TimeoutAction::Drop
+    state.blur.capture_fences.push_back((key, started, work, sync));
+    // More waiting than the GPU should ever have behind it: the oldest is
+    // charged the cap and dropped, which keeps the queue and its checks small.
+    while state.blur.capture_fences.len() > MAX_FENCES {
+        if let Some((key, _, work, _)) = state.blur.capture_fences.pop_front() {
+            if state.blur.note_frame(&key, FLIP_SAMPLE_MAX, Some(work)) {
+                state.queue_redraw();
             }
         }
+    }
+    arm_fence_check(state);
+}
+
+/// At most this many captures wait for their sync point.
+const MAX_FENCES: usize = 8;
+
+/// Arm the one timer that checks the waiting captures' sync points, unless it
+/// runs already. It runs only while captures wait.
+fn arm_fence_check(state: &mut TheCore) {
+    use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+    if state.blur.fence_check_armed || state.blur.capture_fences.is_empty() {
+        return;
+    }
+    let armed = state.loop_handle.insert_source(Timer::from_duration(FENCE_POLL), |_, _, data| {
+        settle_fences(&mut data.state);
+        if data.state.blur.capture_fences.is_empty() {
+            data.state.blur.fence_check_armed = false;
+            TimeoutAction::Drop
+        } else {
+            TimeoutAction::ToDuration(FENCE_POLL)
+        }
     });
-    if let Err(e) = armed {
-        tracing::debug!(error = %e, "blur: capture fence check failed to arm");
+    state.blur.fence_check_armed = armed.is_ok();
+}
+
+/// Record every waiting capture whose sync point is reached, or that waited
+/// too long (see [`fence_cost`]).
+fn settle_fences(state: &mut TheCore) {
+    let mut stepped = false;
+    let waiting = std::mem::take(&mut state.blur.capture_fences);
+    for (key, started, work, sync) in waiting {
+        match fence_cost(sync.is_reached(), started.elapsed()) {
+            Some(took) => stepped |= state.blur.note_frame(&key, took, Some(work)),
+            None => state.blur.capture_fences.push_back((key, started, work, sync)),
+        }
+    }
+    if stepped {
+        state.queue_redraw();
     }
 }
 
-/// How often the sync point of a capture that was not read back is checked.
-const FENCE_POLL: Duration = Duration::from_millis(2);
+/// How often the sync points of captures that were not read back are checked.
+const FENCE_POLL: Duration = Duration::from_millis(5);
 
 /// The cost of a capture that was not read back, at a check of its sync point
 /// `since_start` after it started: the time so far once the GPU is done (to
@@ -1794,6 +1834,13 @@ where
     // Whatever this frame dropped (replaced on a resize, swept, failed, blur
     // turned off), the renderers delete now.
     clean_dropped(state, Some(renderer));
+    if pass == Pass::Capture && redrew.is_some() {
+        // GetStats is published by live frames; a screencast of an idle screen
+        // has none, so its blur work is published here.
+        if let Some(json) = state.perf.stats_json_if_stale() {
+            state.shared.set_stats_json(json);
+        }
+    }
     if pass == Pass::Live {
         state.perf.blur_kib = (state.blur.texture_bytes() / 1024) as u64;
         let active = blur_active(cfg.enabled, state.blur.guard.level(), &state.blur.capable);
@@ -3303,7 +3350,7 @@ mod tests {
     #[test]
     fn an_unread_capture_costs_what_the_gpu_took() {
         let ms = Duration::from_millis;
-        // Checked every couple of milliseconds: done at 6 ms costs 6 ms, the
+        // Checked every few milliseconds: done at 6 ms costs 6 ms, the
         // GPU time included, not only the CPU's submission.
         assert_eq!(fence_cost(false, ms(4)), None, "still running");
         assert_eq!(fence_cost(true, ms(6)), Some(ms(6)));
