@@ -428,6 +428,9 @@ pub fn capture_offscreen(
     }
     // The blur behind shell surfaces, as on screen. A capture that has to draw
     // its own blur is timed for the blur's frame-time guard.
+    // A capture before this one whose blur work was not read back is settled
+    // first (see crate::blur::note_capture).
+    crate::blur::capture_starting(state, output);
     let blur_started = std::time::Instant::now();
     let blur_work = crate::blur::apply(
         state,
@@ -441,15 +444,18 @@ pub fn capture_offscreen(
     // Owned right away: the tracker lends its damage list only until its next use.
     let rendered = tracker
         .render_output(renderer, &mut fb, age, &elements, [0.1, 0.1, 0.1, 1.0])
-        .map(|r| r.damage.cloned().unwrap_or_default())
+        .map(|r| (r.damage.cloned().unwrap_or_default(), r.sync))
         .map_err(|e| format!("{e:?}"));
     drop(elements);
     // Whether the capture's own tracker painted anything (a reused blur costs
     // only then).
-    let drew = matches!(&rendered, Ok(d) if !d.is_empty());
+    let drew = matches!(&rendered, Ok((d, _)) if !d.is_empty());
+    let sync = rendered.as_ref().ok().map(|(_, s)| s.clone());
+    // Whether the pixels were read back, which waits for the GPU.
+    let mut read_back = false;
     let done = 'capture: {
         let damage = match rendered {
-            Ok(d) => d,
+            Ok((d, _)) => d,
             Err(e) => {
                 tracing::warn!(error = %e, "screenshot: offscreen render failed");
                 // The texture may hold a half-drawn frame now; the next capture
@@ -504,10 +510,13 @@ pub fn capture_offscreen(
             }
         };
         sink.pixels(bytes, copy_rect.size);
+        read_back = true;
         true
     };
-    // The blur work is timed through the read-back, which waits for the GPU.
-    crate::blur::note_capture(state, output, blur_started.elapsed(), blur_work, drew);
+    // The blur work is timed through the read-back, which waits for the GPU;
+    // without one, by its render's sync point at the next capture.
+    let waited = if read_back { None } else { sync };
+    crate::blur::note_capture(state, output, blur_started, blur_work, drew, waited);
     if blur_work == Some(crate::blur::Work::Redraw) {
         // The capture drew a throwaway blur: have its textures deleted now.
         let _ = renderer.cleanup_texture_cache();
