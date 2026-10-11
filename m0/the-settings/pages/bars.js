@@ -95,6 +95,24 @@ function transparencyRow(bar, globalValue, write, track) {
     return row('Transparency', 'How much shows through this bar', box);
 }
 
+/**
+ * How the bar would treat each entry of `bars`, matching its loader
+ * (the-bar/config.js): 'active', 'duplicate' (a later entry repeating an
+ * id, dropped), 'noid' (no string id, dropped) or 'invalid' (not an
+ * object). Settings shows the dropped ones greyed and edits none of them:
+ * an edit by id would land on the first entry with that id.
+ */
+export function barStatuses(all) {
+    const seen = new Set();
+    return (Array.isArray(all) ? all : []).map((b) => {
+        if (!b || typeof b !== 'object' || Array.isArray(b)) return 'invalid';
+        if (typeof b.id !== 'string' || b.id === '') return 'noid';
+        if (seen.has(b.id)) return 'duplicate';
+        seen.add(b.id);
+        return 'active';
+    });
+}
+
 // The entry "Add Bar" appends. autoMount:false makes it an opt-in bar, as every
 // preset's bars are. Without it the new bar mounted every installed extension, so
 // widgets already on the top bar showed up a second time. It starts empty and the
@@ -190,33 +208,37 @@ function build(ctx) {
         }
         if (!all.length) listBox.append(dim('No bars configured.'));
         const globalTransparency = () => shellTranslucency(shellConfig()).transparency;
+        const statuses = barStatuses(all);
         all.forEach((bar, idx) => {
-            if (!bar || typeof bar !== 'object') return;
+            if (statuses[idx] === 'invalid') return;
             const id = bar.id;
+            const active = statuses[idx] === 'active';
+            // A dropped entry never writes: by id it would edit the first bar.
+            const patchThis = active ? (p) => patchBar(id, p) : () => false;
             const title = bar.name || bar.id || `bar ${idx + 1}`;
             const itemCount = Array.isArray(bar.items) ? bar.items.filter((i) => i.enabled !== false).length : 0;
             const g = group(title, [
                 switchRow('Enabled', null, bar.enabled !== false, (on) => {
-                    patchBar(id, { enabled: on });
+                    patchThis({ enabled: on });
                 }),
                 comboRow('Edge', 'Which screen edge the bar lives on', EDGES.map((e) => e[0].toUpperCase() + e.slice(1)),
                     Math.max(0, EDGES.indexOf(bar.edge || 'top')),
-                    (i) => patchBar(id, { edge: EDGES[i] })),
+                    (i) => patchThis({ edge: EDGES[i] })),
                 comboRow('Mode', 'Preset: how it sizes and reserves space', MODE_LABELS,
                     Math.max(0, MODES.indexOf(bar.mode || 'bar')),
-                    (i) => { if (patchBar(id, { mode: MODES[i] })) rebuildSoon(); }),
+                    (i) => { if (patchThis({ mode: MODES[i] })) rebuildSoon(); }),
                 spinRow('Thickness', 'Pixels across the bar (0 = automatic)', bar.size ?? 32,
-                    (v) => patchBar(id, { size: v }), { min: 0, max: 256, step: 2 }),
+                    (v) => patchThis({ size: v }), { min: 0, max: 256, step: 2 }),
                 spinRow('Rounded corners', 'Corner radius in pixels; 0 keeps the corners square',
                     Number.isFinite(bar.radius) ? Math.max(0, Math.min(64, Math.round(bar.radius))) : modeRadius(bar),
-                    (v) => patchBar(id, { radius: v }), { min: 0, max: 64, step: 1 }),
-                transparencyRow(bar, globalTransparency, (p) => patchBar(id, (cur) => mergeBarTranslucency(cur, p)), track),
+                    (v) => patchThis({ radius: v }), { min: 0, max: 64, step: 1 }),
+                transparencyRow(bar, globalTransparency, (p) => patchThis((cur) => mergeBarTranslucency(cur, p)), track),
                 comboRow('Blur', 'Blur what is behind this bar', BLUR_LABELS,
                     Math.max(0, BLURS.indexOf(barTranslucency(bar).blur)),
-                    (i) => patchBar(id, (cur) => mergeBarTranslucency(cur, { blur: BLURS[i] }))),
+                    (i) => patchThis((cur) => mergeBarTranslucency(cur, { blur: BLURS[i] }))),
                 comboRow('Visibility', 'When the bar shows', REVEAL_LABELS,
                     Math.max(0, REVEALS.indexOf(bar.reveal || 'always')),
-                    (i) => patchBar(id, { reveal: REVEALS[i] })),
+                    (i) => patchThis({ reveal: REVEALS[i] })),
                 (() => {
                     // Which screen: the main screen, every screen, or a specific port.
                     // A port the bar names that is not plugged in right now is still
@@ -225,7 +247,7 @@ function build(ctx) {
                     return comboRow('Screen', 'The main screen follows the primary; every screen gets its own copy',
                         screens.map((c) => c.label),
                         Math.max(0, screens.findIndex((c) => c.value === (bar.output || 'primary'))),
-                        (i) => patchBar(id, { output: screens[i].value }));
+                        (i) => patchThis({ output: screens[i].value }));
                 })(),
                 row('Widgets', `${itemCount} placed. Right-click the bar itself to arrange them`, (() => {
                     const l = new Gtk.Label({ label: '' });
@@ -233,7 +255,14 @@ function build(ctx) {
                     return l;
                 })()),
             ]);
-            // Remove button, tucked at the end of the card.
+            if (!active) {
+                g._card.set_sensitive(false);
+                g.append(dim(statuses[idx] === 'duplicate'
+                    ? 'Duplicate id, ignored by the bar. Remove it, or give it its own id in config.json.'
+                    : 'No id, ignored by the bar. Remove it, or give it an id in config.json.'));
+            }
+            // Remove button, tucked at the end of the card. Outside the
+            // greyed card for an ignored entry, which can only be removed.
             const del = new Gtk.Button({ label: 'Remove This Bar' });
             del.add_css_class('destructive-action');
             del.halign = Gtk.Align.END;
@@ -250,11 +279,16 @@ function build(ctx) {
                     try {
                         if (d.choose_finish(res) !== 1) return;
                         flushPending();
-                        // By id inside the race guard, like every other bar write.
+                        // Inside the race guard, like every other bar write. An
+                        // active bar goes by id; an ignored entry by its position,
+                        // and only while that position still holds the same entry.
+                        const shown = JSON.stringify(bar);
                         const removed = mutateConfig((cfg) => {
                             const all2 = Array.isArray(cfg.bars) ? cfg.bars : null;
-                            const at = all2 && typeof id === 'string'
-                                ? all2.findIndex((b) => b && typeof b === 'object' && b.id === id) : -1;
+                            if (!all2) return false;
+                            const at = active
+                                ? all2.findIndex((b) => b && typeof b === 'object' && b.id === id)
+                                : (JSON.stringify(all2[idx]) === shown && barStatuses(all2)[idx] !== 'active' ? idx : -1);
                             if (at < 0) return false;
                             all2.splice(at, 1);
                             return true;
@@ -264,7 +298,8 @@ function build(ctx) {
                     } catch (e) { /* dismissed */ }
                 });
             });
-            addRow(g._card, delRow);
+            if (active) addRow(g._card, delRow);
+            else g.append(delRow);
             listBox.append(g);
         });
     };

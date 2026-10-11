@@ -4,7 +4,7 @@
 //
 //   dbus-run-session -- gjs -m m0/the-settings/tests/page-patches.test.js
 import System from 'system';
-import { newBar } from '../pages/bars.js';
+import { barStatuses, newBar } from '../pages/bars.js';
 import { folderWithPath } from '../pages/appearance.js';
 import { plan9LookInPlace } from '../pages/multitasking.js';
 
@@ -41,6 +41,14 @@ function check(name, cond) {
         && Object.keys(fromString).length === 2);
     check('a missing folder becomes an object', JSON.stringify(folderWithPath(undefined, '/p')) === '{"light":"/p","dark":"/p"}');
     check('an array is not spread into the object', JSON.stringify(folderWithPath(['x'], '/p')) === '{"light":"/p","dark":"/p"}');
+}
+
+// --- Bars the loader drops ---
+{
+    const st = barStatuses([{ id: 'top' }, { id: 'dock' }, { id: 'top' }, { name: 'x' }, null, [1], { id: '' }]);
+    check('later duplicate ids are marked, the first stays active',
+        JSON.stringify(st) === JSON.stringify(['active', 'active', 'duplicate', 'noid', 'invalid', 'invalid', 'noid']));
+    check('a junk bars value gives no statuses', barStatuses('x').length === 0);
 }
 
 // --- Plan 9 look trial revert ---

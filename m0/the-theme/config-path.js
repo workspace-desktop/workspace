@@ -74,17 +74,22 @@ function resolvePath(path) {
 }
 
 // ATTRIBUTE_CHANGED: a config that was unreadable becomes readable by chmod.
-// A signature (inode, mtime, size) of a regular file with more than one
-// hard link, else null (missing, one link, or not a regular file).
+// A signature of a regular file with more than one hard link, else null
+// (missing, one link, or not a regular file). ctime, mode and owner are in
+// it so a chmod or chown through another link counts as a change too.
 function linkSignature(path) {
     try {
         const info = Gio.File.new_for_path(path).query_info(
-            'unix::nlink,unix::inode,time::modified,time::modified-usec,standard::size,standard::type',
+            'unix::nlink,unix::inode,unix::mode,unix::uid,unix::gid,time::modified,time::modified-usec,'
+            + 'time::changed,time::changed-usec,standard::size,standard::type',
             Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
         if (info.get_file_type() !== Gio.FileType.REGULAR) return null;
         if (info.get_attribute_uint32('unix::nlink') < 2) return null;
         return [info.get_attribute_uint64('unix::inode'), info.get_attribute_uint64('time::modified'),
-            info.get_attribute_uint32('time::modified-usec'), info.get_size()].join(':');
+            info.get_attribute_uint32('time::modified-usec'), info.get_attribute_uint64('time::changed'),
+            info.get_attribute_uint32('time::changed-usec'), info.get_attribute_uint32('unix::mode'),
+            info.get_attribute_uint32('unix::uid'), info.get_attribute_uint32('unix::gid'),
+            info.get_size()].join(':');
     } catch (e) {
         return null;
     }
@@ -122,7 +127,8 @@ const GONE_EVENTS = () => {
  * watched. When a watch cannot be set up (the inotify watch limit, for one),
  * a single 30 s timer retries it and reloads, and stops once every watch is
  * up. A wanted file with more than one hard link is also compared by inode,
- * mtime and size every `pollMs` (2 s), only while such a file exists: an
+ * mtime, ctime, mode, owner and size every `pollMs` (2 s), only while such a
+ * file exists: an
  * edit through another link raises no event here. Returns an object holding
  * the monitors; the caller must keep it (GC would stop the watch).
  */
