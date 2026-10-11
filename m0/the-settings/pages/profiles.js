@@ -14,6 +14,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 import { page, group, row, dim, readFile, activeConfig, replaceConfig, addRow, ROOT } from '../lib/widgets.js';
+import { shellForProfile } from '../../the-theme/translucency.js';
 import { listSnapshots, applySnapshot, takeSnapshot, snapshotLabel } from '../lib/snapshots.js';
 import { trialApply } from '../lib/trial.js';
 
@@ -176,8 +177,14 @@ export function arrangementToApply(current, cfg, profileName) {
     }
     // Rule 4: `shell` merges per key. A preset may set one look setting (Plan 9
     // sets the transparency to 0) without taking the user's accent away; a
-    // saved profile carries its own `shell` keys, and those win.
-    if (isObj(cfg.shell) && isObj(current.shell)) applied.shell = { ...current.shell, ...cfg.shell };
+    // saved profile carries its own `shell` keys, and those win. A
+    // transparency a profile set is marked with the user's own value, which
+    // the next profile without one gives back (translucency.js).
+    if (isObj(cfg.shell) || isObj(current.shell)) {
+        const shell = shellForProfile(current.shell, cfg.shell, profileName);
+        if (Object.keys(shell).length) applied.shell = shell;
+        else delete applied.shell;
+    }
     return applied;
 }
 
