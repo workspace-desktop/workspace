@@ -193,6 +193,41 @@ function build(ctx) {
         rebuildQueued = 0;
     });
 
+    // A "Remove This Bar" row. `locate(bars)` finds the entry to delete in the
+    // config as it is inside the race guard, or -1 when it changed meanwhile.
+    const removeRow = (title, locate) => {
+        const del = new Gtk.Button({ label: 'Remove This Bar' });
+        del.add_css_class('destructive-action');
+        del.halign = Gtk.Align.END;
+        del.connect('clicked', () => {
+            const dialog = new Gtk.AlertDialog({
+                message: `Remove "${title}"?`,
+                detail: 'Its configuration (including placed widgets) is deleted from config.json.',
+                buttons: ['Cancel', 'Remove'],
+                cancel_button: 0,
+                default_button: 0,
+            });
+            dialog.choose(ctx.getWindow(), null, (d, res) => {
+                try {
+                    if (d.choose_finish(res) !== 1) return;
+                    flushPending();
+                    const removed = mutateConfig((cfg) => {
+                        const all2 = Array.isArray(cfg.bars) ? cfg.bars : null;
+                        const at = all2 ? locate(all2) : -1;
+                        if (at < 0) return false;
+                        all2.splice(at, 1);
+                        return true;
+                    });
+                    if (removed) rebuild();
+                    else ctx.oops('Removing failed. The bar may already be gone, or the file changed under you; reopen this page and retry.');
+                } catch (e) { /* dismissed */ }
+            });
+        });
+        const r = row('', null, del);
+        r._button = del;
+        return r;
+    };
+
     const rebuild = () => {
         flushPending();
         let child = listBox.get_first_child();
@@ -210,7 +245,18 @@ function build(ctx) {
         const globalTransparency = () => shellTranslucency(shellConfig()).transparency;
         const statuses = barStatuses(all);
         all.forEach((bar, idx) => {
-            if (statuses[idx] === 'invalid') return;
+            if (statuses[idx] === 'invalid') {
+                // Not an object (null, an array, a number): the bar skips it.
+                // Shown so it can be removed, at exactly this index.
+                const shown = JSON.stringify(bar);
+                const g = group(`Entry ${idx + 1}`, []);
+                g._card.set_visible(false);
+                g.append(dim('Invalid bar entry, ignored by the bar.'));
+                g.append(removeRow(`entry ${idx + 1}`, (all2) =>
+                    (JSON.stringify(all2[idx]) === shown && barStatuses(all2)[idx] === 'invalid' ? idx : -1)));
+                listBox.append(g);
+                return;
+            }
             const id = bar.id;
             const active = statuses[idx] === 'active';
             // A dropped entry never writes: by id it would edit the first bar.
@@ -262,42 +308,13 @@ function build(ctx) {
                     : 'No id, ignored by the bar. Remove it, or give it an id in config.json.'));
             }
             // Remove button, tucked at the end of the card. Outside the
-            // greyed card for an ignored entry, which can only be removed.
-            const del = new Gtk.Button({ label: 'Remove This Bar' });
-            del.add_css_class('destructive-action');
-            del.halign = Gtk.Align.END;
-            const delRow = row('', null, del);
-            del.connect('clicked', () => {
-                const dialog = new Gtk.AlertDialog({
-                    message: `Remove "${title}"?`,
-                    detail: 'Its configuration (including placed widgets) is deleted from config.json.',
-                    buttons: ['Cancel', 'Remove'],
-                    cancel_button: 0,
-                    default_button: 0,
-                });
-                dialog.choose(ctx.getWindow(), null, (d, res) => {
-                    try {
-                        if (d.choose_finish(res) !== 1) return;
-                        flushPending();
-                        // Inside the race guard, like every other bar write. An
-                        // active bar goes by id; an ignored entry by its position,
-                        // and only while that position still holds the same entry.
-                        const shown = JSON.stringify(bar);
-                        const removed = mutateConfig((cfg) => {
-                            const all2 = Array.isArray(cfg.bars) ? cfg.bars : null;
-                            if (!all2) return false;
-                            const at = active
-                                ? all2.findIndex((b) => b && typeof b === 'object' && b.id === id)
-                                : (JSON.stringify(all2[idx]) === shown && barStatuses(all2)[idx] !== 'active' ? idx : -1);
-                            if (at < 0) return false;
-                            all2.splice(at, 1);
-                            return true;
-                        });
-                        if (removed) rebuild();
-                        else ctx.oops('Removing failed. The bar may already be gone, or the file changed under you; reopen this page and retry.');
-                    } catch (e) { /* dismissed */ }
-                });
-            });
+            // greyed card for an ignored entry, which can only be removed. An
+            // active bar goes by id; an ignored entry by its position, and only
+            // while that position still holds the same entry.
+            const shown = JSON.stringify(bar);
+            const delRow = removeRow(title, (all2) => (active
+                ? all2.findIndex((b) => b && typeof b === 'object' && b.id === id)
+                : (JSON.stringify(all2[idx]) === shown && barStatuses(all2)[idx] !== 'active' ? idx : -1)));
             if (active) addRow(g._card, delRow);
             else g.append(delRow);
             listBox.append(g);
