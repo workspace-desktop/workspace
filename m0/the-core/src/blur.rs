@@ -1588,6 +1588,21 @@ fn blur_active(enabled: bool, level: GuardLevel, capable: &HashMap<String, Optio
         && !capable.values().any(|c| *c == Some(false))
 }
 
+/// What each screen says about blur, for `BlurActive`: the shell surfaces' say
+/// (`capable`), plus the overview backdrop's. A screen whose backdrop blurred
+/// can blur, also with no blurred shell surface on it; a screen found unable
+/// keeps its `false`.
+fn capability(state: &TheCore) -> HashMap<String, Option<bool>> {
+    let mut view = state.blur.capable.clone();
+    for name in state.backdrop.blurred_outputs() {
+        let entry = view.entry(name.to_string()).or_insert(None);
+        if entry.is_none() {
+            *entry = Some(true);
+        }
+    }
+    view
+}
+
 /// Log a reason a surface got no blur, once per reason for the session.
 fn log_skip_once(reason: &'static str) {
     use std::sync::Mutex;
@@ -1828,7 +1843,7 @@ where
     if pass == Pass::Live {
         // The overview's cached backdrop counts too (crate::backdrop).
         state.perf.blur_kib = ((state.blur.texture_bytes() + state.backdrop.texture_bytes()) / 1024) as u64;
-        let active = blur_active(cfg.enabled, state.blur.guard.level(), &state.blur.capable);
+        let active = blur_active(cfg.enabled, state.blur.guard.level(), &capability(state));
         publish(state, active);
     }
     redrew
@@ -2534,7 +2549,7 @@ pub fn outputs_changed(state: &mut TheCore) {
     crate::backdrop::sweep_outputs(state);
     state.perf.blur_kib = ((state.blur.texture_bytes() + state.backdrop.texture_bytes()) / 1024) as u64;
     clean_dropped(state, None);
-    let active = blur_active(blur_config().enabled, state.blur.guard.level(), &state.blur.capable);
+    let active = blur_active(blur_config().enabled, state.blur.guard.level(), &capability(state));
     publish(state, active);
 }
 

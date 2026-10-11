@@ -305,6 +305,11 @@ impl BackdropState {
         !self.outputs.is_empty()
     }
 
+    /// The screens (by `output_key`) with a blurred backdrop that worked.
+    pub fn blurred_outputs(&self) -> impl Iterator<Item = &str> {
+        self.outputs.iter().filter(|(_, c)| c.tex.is_some()).map(|((o, _), _)| o.as_str())
+    }
+
     fn slot(&mut self, output: &OutKey, index: usize, sig: u64) -> (Id, CommitCounter) {
         let slot = self
             .slots
@@ -360,13 +365,16 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
     let programs = programs(renderer)?;
     let full = output_full(output)?;
     let scale = output.current_scale().fractional_scale();
+    let name = crate::blur::output_key(output);
+    let context = renderer.context_id();
     let mut wallpaper = Vec::new();
     crate::overview::wallpaper_elements(renderer, output, 1.0, scale, &mut wallpaper);
     if wallpaper.is_empty() {
+        // No wallpaper (its client exited or shows nothing): its blur is of a
+        // picture that is gone. Drop it; the OwnedTex has it deleted.
+        state.backdrop.outputs.remove(&(name, context));
         return None;
     }
-    let name = crate::blur::output_key(output);
-    let context = renderer.context_id();
     let okey: OutKey = (name.clone(), context.clone());
     let now = Instant::now();
     // (same frame: size, scale, strength and context; same wallpaper content)
@@ -425,14 +433,8 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
             _owner: owner,
         };
         state.backdrop.outputs.insert(okey.clone(), cached);
-        // This output's contexts that stopped drawing go (their OwnedTex has the
-        // renderers delete the textures); the ones still drawing stay. Past the
-        // hard limit the least recently drawn goes too.
-        let idle = idle_contexts(state.backdrop.outputs.iter().map(|(k, e)| (k, e.used)), &okey, now);
-        for k in idle {
-            state.backdrop.slots.remove(&k);
-            state.backdrop.outputs.remove(&k);
-        }
+        // Past the hard limit the least recently drawn context goes. (Idle ones
+        // go in sweep_idle, on every frame and by timer.)
         loop {
             let mine = state.backdrop.outputs.iter().filter(|((o, _), _)| *o == name);
             if mine.clone().count() <= MAX_CONTEXTS_PER_OUTPUT {
@@ -443,8 +445,11 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
             state.backdrop.outputs.remove(&oldest);
         }
     }
-    let cached = state.backdrop.outputs.get_mut(&okey)?;
-    cached.used = now;
+    if let Some(cached) = state.backdrop.outputs.get_mut(&okey) {
+        cached.used = now;
+    }
+    sweep_idle(state, now);
+    let cached = state.backdrop.outputs.get(&okey)?;
     let blurred = cached.tex.clone()?;
     Some(Prepared { output: okey, blurred, programs, generation: cached.generation })
 }
@@ -456,6 +461,41 @@ fn idle_contexts<'a>(entries: impl Iterator<Item = (&'a OutKey, Instant)>, curre
         .filter(|((o, c), used)| *o == current.0 && *c != current.1 && now.saturating_duration_since(*used) > CONTEXT_IDLE)
         .map(|(k, _)| k.clone())
         .collect()
+}
+
+/// Drop every screen's backdrop contexts that no frame drew for [`CONTEXT_IDLE`],
+/// except the screen's most recently drawn one (its own renderer, which a
+/// later overview reuses), and arm a wake-up for the next such deadline.
+fn sweep_idle(state: &mut TheCore, now: Instant) {
+    let mut newest: HashMap<String, (OutKey, Instant)> = HashMap::new();
+    for (k, e) in &state.backdrop.outputs {
+        let slot = newest.entry(k.0.clone()).or_insert_with(|| (k.clone(), e.used));
+        if e.used > slot.1 {
+            *slot = (k.clone(), e.used);
+        }
+    }
+    let mut next_due: Vec<(String, Instant)> = Vec::new();
+    for (name, (current, _)) in &newest {
+        let entries = state.backdrop.outputs.iter().map(|(k, e)| (k, e.used));
+        for k in idle_contexts(entries, current, now) {
+            state.backdrop.slots.remove(&k);
+            state.backdrop.outputs.remove(&k);
+        }
+        // The next one to go idle on this screen, if any other context is left.
+        let due = state
+            .backdrop
+            .outputs
+            .iter()
+            .filter(|(k, _)| k.0 == *name && **k != *current)
+            .map(|(_, e)| e.used + CONTEXT_IDLE)
+            .min();
+        if let Some(due) = due {
+            next_due.push((name.clone(), due));
+        }
+    }
+    for (name, due) in next_due {
+        wake_in(state, &name, Wake::Idle, due.saturating_duration_since(now) + Duration::from_millis(50));
+    }
 }
 
 /// Drop what screens that are gone hold: blurred backdrops, wallpaper copies,
@@ -484,6 +524,8 @@ pub enum Wake {
     Retry,
     /// A wallpaper copy is due, or tried again.
     Copy,
+    /// A context of a screen may have gone idle (see [`sweep_idle`]).
+    Idle,
 }
 
 /// The frames the backdrop wants, at most one per screen and purpose: asking
@@ -545,6 +587,10 @@ fn arm_next_wake(state: &mut TheCore) {
     let armed = state.loop_handle.insert_source(Timer::from_deadline(next), |_, _, data| {
         data.state.backdrop.wake_armed = None;
         data.state.queue_redraw();
+        // Idle contexts go also with the overview closed, when no frame of it
+        // would run the sweep; their OwnedTex marks the renderers.
+        sweep_idle(&mut data.state, Instant::now());
+        crate::blur::clean_dropped(&mut data.state, None);
         arm_next_wake(&mut data.state);
         TimeoutAction::Drop
     });
