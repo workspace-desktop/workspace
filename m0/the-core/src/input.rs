@@ -990,7 +990,11 @@ impl TheCore {
                     // silently strands that popover on the seat's grab stack.
                     self.dismiss_popup_grab();
                     self.pending_overview_releases.insert(button);
-                    if button == BTN_LEFT && self.overview_showing() {
+                    // During the app grid's entry motion presses are swallowed and
+                    // act on nothing: the picker's targets are not on screen any more,
+                    // the grid's not yet (it takes the pointer once settled).
+                    let grid_entering = self.overview.app_grid && self.overview_anim_active();
+                    if button == BTN_LEFT && self.overview_showing() && !grid_entering {
                         // The overview rects are in the pointer's OUTPUT-local
                         // space; resolve that output and shift loc into it.
                         let gp = smithay::utils::Point::<i32, smithay::utils::Logical>::from((gloc.x as i32, gloc.y as i32));

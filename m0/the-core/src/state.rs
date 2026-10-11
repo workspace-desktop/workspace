@@ -1456,7 +1456,10 @@ impl TheCore {
         // click meant for the desktop is not swallowed by it.
         // In the app grid the grid client sits under the bars (Top), like the
         // overview draws it, so the bars keep their clicks.
-        let skip_grid = !self.overview.app_grid;
+        // It takes no pointer during its entry motion either: it is drawn faded
+        // and moving then, and a press could land on a different cell than the
+        // one shown (presses are swallowed, as in GNOME). The bars stay usable.
+        let skip_grid = !self.overview.app_grid || self.overview_anim_active();
         let local = pos - output_geo.loc.to_f64();
         let under = |kind: WlrLayer, grid: bool| {
             layers.layers_on(kind).rev().find(|l| {

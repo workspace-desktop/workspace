@@ -30,19 +30,26 @@ check('1024x768: fits the height', height(small) <= 443);
 check('1024x768: at least 6 x 3', small.cols >= 6 && small.rows >= 3);
 check('1024x768: icons shrank', small.icon < 96);
 
-// Every shape fits its area, for a range of screens.
+// Every shape fits its area, for a range of screens down to tiny and
+// high-scale ones, as long as one cell of the smallest icon does.
 let allFit = true;
-for (const [w, h] of [[2400, 950], [1824, 650], [1200, 500], [928, 443], [700, 400], [3300, 900]]) {
+for (const [w, h] of [[2400, 950], [1824, 650], [1200, 500], [928, 443], [700, 400], [3300, 900],
+    [500, 300], [300, 200], [240, 150], [130, 100], [96, 80]]) {
     const s = gridShape(w, h);
     if (width(s) > w || height(s) > h) {
-        if (!(s.cols === 3 || s.rows === 2)) allFit = false; // the floor may overflow a tiny screen
+        allFit = false;
+        say(`  ${w}x${h} -> ${s.cols}x${s.rows} at ${s.icon} overflows`);
     }
 }
 check('every shape fits its area', allFit);
 
-// Degenerate input never breaks the floor.
+// A small area keeps the icons as large as fit, then shrinks them.
+const narrow = gridShape(500, 300);
+check('a small area: icons shrink below 48', narrow.icon <= 48 && narrow.cols >= 1 && narrow.rows >= 1);
+
+// Degenerate input never goes below one cell.
 const tiny = gridShape(0, NaN);
-check('tiny or junk input: 3 x 2', tiny.cols === 3 && tiny.rows === 2 && tiny.icon === 48);
+check('tiny or junk input: 1 x 1 at the smallest icon', tiny.cols === 1 && tiny.rows === 1 && tiny.icon === 32);
 
 if (failures) {
     say(`${failures} failed`);

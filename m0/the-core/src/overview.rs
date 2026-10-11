@@ -935,10 +935,11 @@ impl TheCore {
         let now = self.start_time.elapsed();
         let time = Duration::from_millis(self.stage_motion_ms().max(0) as u64);
         self.overview.anim.retarget(stage as usize, now, animate, time);
-        if !show && animate {
-            // Pointer input stays with the overview until its leave motion is over
-            // (presses there are swallowed). Hand the pointer to what is under it
-            // then, so a stationary cursor's first click reaches the desktop.
+        if animate && (!show || stage == 2) {
+            // Pointer input stays with the overview until its leave motion is
+            // over, and the app grid takes it only once its entry has settled
+            // (presses in between are swallowed). Hand the pointer to what is
+            // under it then, so a stationary cursor's first click lands.
             let _ = self.loop_handle.insert_source(
                 // The motion's own length: a leave that turns a half-done entry
                 // around is shorter than a full one.
@@ -946,7 +947,7 @@ impl TheCore {
                     self.overview.anim.remaining(now) + Duration::from_millis(20),
                 ),
                 |_, _, data| {
-                    if !data.state.overview_render_active() {
+                    if !data.state.overview_anim_active() {
                         data.state.refresh_pointer_focus();
                     }
                     smithay::reexports::calloop::timer::TimeoutAction::Drop

@@ -823,7 +823,8 @@ app.connect('activate', () => {
         const label = new Gtk.Label({
             label: isFolder ? layout.folders[fid].name : a.name,
             ellipsize: 3, // Pango.EllipsizeMode.END
-            max_width_chars: 12,
+            // About the label width shape.js counts with for this icon size.
+            max_width_chars: ICON < 48 ? 9 : 12,
             justify: Gtk.Justification.CENTER,
         });
         label.add_css_class('grid-label');
