@@ -425,8 +425,10 @@ pub fn capture_offscreen(
                 .map(Into::into),
         );
     }
-    // The blur behind shell surfaces, as on screen.
-    crate::blur::apply(
+    // The blur behind shell surfaces, as on screen. A capture that has to draw
+    // its own blur is timed for the blur's frame-time guard.
+    let blur_started = std::time::Instant::now();
+    let blur_work = crate::blur::apply(
         state,
         renderer,
         output,
@@ -441,6 +443,7 @@ pub fn capture_offscreen(
         .map(|r| r.damage.cloned().unwrap_or_default())
         .map_err(|e| format!("{e:?}"));
     drop(elements);
+    crate::blur::note_capture(state, output, blur_started.elapsed(), blur_work);
     let damage = match rendered {
         Ok(d) => d,
         Err(e) => {
