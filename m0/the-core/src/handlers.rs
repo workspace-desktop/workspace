@@ -1392,6 +1392,7 @@ impl WlrLayerShellHandler for TheCore {
         // From here on this wl_surface's commits must dodge smithay's stale
         // layer validation (see `new_surface` for the full story).
         self.dead_layer_surfaces.insert(surface.wl_surface().id());
+        let mut was_grid = false;
         if let Some((mut map, layer)) = self.space.outputs().find_map(|o| {
             let map = layer_map_for_output(o);
             let layer = map
@@ -1401,6 +1402,14 @@ impl WlrLayerShellHandler for TheCore {
             layer.map(|layer| (map, layer))
         }) {
             map.unmap_layer(&layer);
+            was_grid = layer.namespace() == crate::overview::GRID_NAMESPACE;
+        }
+        // The app grid client went away (it crashed, or was killed) while the
+        // overview showed the app grid: a grid stage with no grid would hold the
+        // keyboard for nothing. Back to the window picker.
+        if was_grid && self.overview.app_grid {
+            tracing::warn!("the app grid's surface went away during the app grid; back to the window picker");
+            self.set_overview_stage(1, true);
         }
         // A GNOME-dash we'd stashed (unmapped because the overview was closed) can be
         // destroyed while stashed — drop it so we never try to re-map a dead surface.

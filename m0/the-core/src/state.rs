@@ -3018,6 +3018,13 @@ impl TheCore {
         };
         if grid_died {
             self.grid_guard.note_exit();
+            // A grid that died during the app grid stage leaves the core in a stage
+            // nobody draws; the respawn starts hidden and does not know it. Back to
+            // the window picker, which re-emits StateChanged.
+            if self.overview.app_grid {
+                tracing::warn!("the app grid died during the app grid; back to the window picker");
+                self.set_overview_stage(1, true);
+            }
             self.maybe_respawn_grid();
         }
     }

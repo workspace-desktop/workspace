@@ -239,10 +239,19 @@ struct Slot {
     sig: u64,
 }
 
+/// A cache key: the output and the renderer context drawing it. A mirror on
+/// another GPU draws its source output with its own context, and one key per
+/// output made the two replace each other's textures on every frame.
+type OutKey = (String, ContextId<GlesTexture>);
+
+/// How many renderer contexts may keep a backdrop for one output: its own and a
+/// mirror's. A renderer rebuilt leaves its old entry behind; the oldest goes.
+const MAX_CONTEXTS_PER_OUTPUT: usize = 2;
+
 /// Everything the backdrop keeps between frames.
 #[derive(Default)]
 pub struct BackdropState {
-    outputs: HashMap<String, Cached>,
+    outputs: HashMap<OutKey, Cached>,
     /// Element identities per output, by slot number (see [`Prepared`]). A map,
     /// not a list: slot numbers are sparse (the copies start at
     /// [`SNAPSHOT_SLOT_BASE`]), and a list grew to a million entries per screen.
@@ -253,10 +262,11 @@ pub struct BackdropState {
     /// re-arms for the next when it fires, so no deadline swallows a later one.
     wakeups: Wakeups,
     wake_armed: Option<(Instant, smithay::reexports::calloop::RegistrationToken)>,
-    /// Per-workspace wallpaper copies by (output, override text, dark theme).
-    snaps: HashMap<(String, String, bool), Snap>,
-    /// What each output's wallpaper showed last, for the copies.
-    watch: HashMap<String, SnapWatch>,
+    /// Per-workspace wallpaper copies by (output and context, override text,
+    /// dark theme).
+    snaps: HashMap<(OutKey, String, bool), Snap>,
+    /// What each output's wallpaper showed last, per drawing context, for the copies.
+    watch: HashMap<OutKey, SnapWatch>,
 }
 
 impl BackdropState {
@@ -327,13 +337,13 @@ pub struct Prepared {
 pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output) -> Option<Prepared> {
     let space = &state.space;
     let alive = |name: &String| space.outputs().any(|o| o.name() == *name);
-    state.backdrop.outputs.retain(|name, _| alive(name));
+    state.backdrop.outputs.retain(|(name, _), _| alive(name));
     state.backdrop.slots.retain(|name, _| alive(name));
     let Some(strength) = crate::blur::static_strength(state, renderer) else {
         // Blur is off for this renderer: free this screen's texture, a later
         // switch-on blurs again. The other screens keep theirs; each is asked
         // when it is drawn.
-        state.backdrop.outputs.remove(&output.name());
+        state.backdrop.outputs.remove(&(output.name(), renderer.context_id()));
         return None;
     };
     let programs = programs(renderer)?;
@@ -346,9 +356,10 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
     }
     let name = output.name();
     let context = renderer.context_id();
+    let okey: OutKey = (name.clone(), context.clone());
     let now = Instant::now();
     // (same frame: size, scale, strength and context; same wallpaper content)
-    let (same_frame, same_content, held_back) = match state.backdrop.outputs.get(&name) {
+    let (same_frame, same_content, held_back) = match state.backdrop.outputs.get(&okey) {
         Some(c) => (
             // A failed blur counts as stale again after RETRY_FAILED.
             c.context == context
@@ -369,7 +380,7 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
         let wait = state
             .backdrop
             .outputs
-            .get(&name)
+            .get(&okey)
             .map(|c| REBLUR_EVERY.saturating_sub(now.saturating_duration_since(c.at)))
             .unwrap_or(REBLUR_EVERY);
         wake_in(state, &name, Wake::Reblur, wait);
@@ -398,9 +409,24 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
             generation: state.backdrop.generation,
             at: now,
         };
-        state.backdrop.outputs.insert(name.clone(), cached);
+        state.backdrop.outputs.insert(okey.clone(), cached);
+        // Bounded per output: a mirror's context and its own; the oldest goes,
+        // and its renderer is told to delete it.
+        let mut evicted = false;
+        loop {
+            let mine = state.backdrop.outputs.iter().filter(|((o, _), _)| *o == name);
+            if mine.clone().count() <= MAX_CONTEXTS_PER_OUTPUT {
+                break;
+            }
+            let Some(oldest) = mine.min_by_key(|(_, c)| c.at).map(|(k, _)| k.clone()) else { break };
+            state.backdrop.outputs.remove(&oldest);
+            evicted = true;
+        }
+        if evicted {
+            crate::blur::clean_renderers(state, Some(renderer));
+        }
     }
-    let cached = state.backdrop.outputs.get(&name)?;
+    let cached = state.backdrop.outputs.get(&okey)?;
     let blurred = cached.tex.clone()?;
     Some(Prepared { output: name, blurred, programs, generation: cached.generation })
 }
@@ -848,6 +874,9 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
         if !state.backdrop.snaps.is_empty() || !state.backdrop.watch.is_empty() {
             state.backdrop.snaps.clear();
             state.backdrop.watch.clear();
+            // The copies may belong to other GPUs' renderers, which delete a
+            // dropped texture only at their next cleanup.
+            crate::blur::clean_renderers(state, Some(renderer));
         }
         return;
     }
@@ -859,36 +888,38 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
         return;
     }
     // Copies of screens that are gone, or of pictures no workspace uses any more, go.
-    {
+    let purged = {
         let space = &state.space;
         let n = state.workspaces.len();
         let dark = state.overview.dark;
-        let context = renderer.context_id();
-        let this_output = output.name();
         // Copies for the other theme go too: the overrides can name a picture
-        // per theme, and the next switch back takes fresh ones. So do this
-        // screen's copies made by another renderer (the screen moved to another
-        // GPU, or its renderer was rebuilt): they cannot be drawn here any more.
+        // per theme, and the next switch back takes fresh ones. Copies are kept
+        // per drawing context (a mirror on another GPU has its own), so one made
+        // by a renderer that is gone is never shown again and ages out of the
+        // per-screen limit below.
         let before = state.backdrop.snaps.len();
-        state.backdrop.snaps.retain(|(o, key, d), snap| {
-            *d == dark
-                && space.outputs().any(|out| out.name() == *o)
-                && (0..n).any(|i| cfg.key(i) == key)
-                && (*o != this_output || snap.context == context)
+        state.backdrop.snaps.retain(|((o, _), key, d), _| {
+            *d == dark && space.outputs().any(|out| out.name() == *o) && (0..n).any(|i| cfg.key(i) == key)
         });
-        if state.backdrop.snaps.len() != before {
+        let purged = state.backdrop.snaps.len() != before;
+        if purged {
             // What was dropped may be the picture showing now (a theme switch):
             // take it again once it is steady.
             for w in state.backdrop.watch.values_mut() {
                 w.kept = false;
             }
         }
-        state.backdrop.watch.retain(|o, _| space.outputs().any(|out| out.name() == *o));
+        state.backdrop.watch.retain(|(o, _), _| space.outputs().any(|out| out.name() == *o));
+        purged
+    };
+    if purged {
+        crate::blur::clean_renderers(state, Some(renderer));
     }
     let name = output.name();
+    let okey: OutKey = (name.clone(), renderer.context_id());
     let now = Instant::now();
     let active = state.active_workspace;
-    let watch = state.backdrop.watch.entry(name.clone()).or_insert_with(|| SnapWatch {
+    let watch = state.backdrop.watch.entry(okey.clone()).or_insert_with(|| SnapWatch {
         seen: Vec::new(),
         changed_at: now,
         active,
@@ -910,7 +941,7 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
     }
     // Kept means a copy of the picture showing now exists for this renderer; the
     // purge above may have dropped it.
-    let showing_key = (name.clone(), cfg.key(active).to_string(), state.overview.dark);
+    let showing_key = (okey.clone(), cfg.key(active).to_string(), state.overview.dark);
     if watch.kept && state.backdrop.snaps.contains_key(&showing_key) {
         return;
     }
@@ -920,34 +951,39 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
         wake_in(state, &name, Wake::Copy, due - now);
         return;
     }
-    let key = (name, cfg.key(active).to_string(), state.overview.dark);
+    let key = showing_key;
     match render_snapshot(renderer, &wallpaper, full, scale) {
         Ok(tex) => {
-            if let Some(w) = state.backdrop.watch.get_mut(&key.0) {
+            if let Some(w) = state.backdrop.watch.get_mut(&okey) {
                 w.kept = true;
             }
             state.backdrop.generation += 1;
             let snap = Snap { tex, context: renderer.context_id(), generation: state.backdrop.generation, used: now };
-            let output = key.0.clone();
             state.backdrop.snaps.insert(key, snap);
-            // Bounded per screen: the least recently shown copies go first.
+            // Bounded per screen, all contexts together: the least recently
+            // shown copies go first.
+            let mut evicted = false;
             loop {
-                let mine = state.backdrop.snaps.iter().filter(|((o, _, _), _)| *o == output);
+                let mine = state.backdrop.snaps.iter().filter(|(((o, _), _, _), _)| *o == name);
                 if mine.clone().count() <= MAX_COPIES_PER_OUTPUT {
                     break;
                 }
                 let Some(oldest) = mine.min_by_key(|(_, s)| s.used).map(|(k, _)| k.clone()) else { break };
                 state.backdrop.snaps.remove(&oldest);
+                evicted = true;
+            }
+            if evicted {
+                crate::blur::clean_renderers(state, Some(renderer));
             }
         }
         Err(e) => {
             // Not kept: try again after SNAPSHOT_RETRY (the timer brings a frame).
-            tracing::warn!(output = %key.0, error = ?e, "backdrop: copying a workspace wallpaper failed");
-            if let Some(w) = state.backdrop.watch.get_mut(&key.0) {
+            tracing::warn!(output = %name, error = ?e, "backdrop: copying a workspace wallpaper failed");
+            if let Some(w) = state.backdrop.watch.get_mut(&okey) {
                 w.changed_at = now + SNAPSHOT_RETRY;
                 w.waiting = false;
             }
-            wake_in(state, &key.0, Wake::Copy, SNAPSHOT_RETRY + SNAPSHOT_SETTLE);
+            wake_in(state, &name, Wake::Copy, SNAPSHOT_RETRY + SNAPSHOT_SETTLE);
         }
     }
 }
@@ -978,8 +1014,8 @@ pub fn card_picture(
         return CardPicture::Live;
     }
     let name = output.name();
-    let key = (name.clone(), cfg.key(ws).to_string(), state.overview.dark);
     let context = renderer.context_id();
+    let key = ((name.clone(), context.clone()), cfg.key(ws).to_string(), state.overview.dark);
     let Some(snap) = state.backdrop.snaps.get_mut(&key).filter(|s| s.context == context) else {
         return CardPicture::Unknown;
     };

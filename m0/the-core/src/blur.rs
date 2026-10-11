@@ -2459,7 +2459,7 @@ pub fn sweep_outputs(state: &mut TheCore) {
 /// one screen may belong to another GPU. `current` is the renderer checked out
 /// for the frame being drawn, which its backend does not hold right now; a
 /// winit backend borrowed for that frame is cleaned through it as well.
-fn clean_renderers(state: &mut TheCore, current: Option<&mut GlesRenderer>) {
+pub(crate) fn clean_renderers(state: &mut TheCore, current: Option<&mut GlesRenderer>) {
     if let Some(renderer) = current {
         let _ = renderer.cleanup_texture_cache();
     }
