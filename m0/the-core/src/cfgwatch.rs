@@ -567,9 +567,19 @@ fn follow_fallback(handle: &LoopHandle<'static, CalloopData>) {
             std::thread::sleep(POLL);
         }
     });
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "config fallback poll thread failed to start");
-        handle.remove(token);
+    match spawned {
+        Ok(_) => {
+            // This thread reports every change of the config in use when the
+            // watch thread does not see it, and with no home or override it
+            // is the only one: caches may hold until it reports.
+            if !TRACKING.swap(true, Ordering::AcqRel) {
+                bump();
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "config fallback poll thread failed to start");
+            handle.remove(token);
+        }
     }
 }
 
