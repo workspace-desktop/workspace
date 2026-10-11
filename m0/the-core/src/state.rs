@@ -3989,8 +3989,8 @@ exit 0"#;
         static SEEN: std::sync::Mutex<Option<SeenLayoutCfg>> = std::sync::Mutex::new(None);
         let cfg = layout_config();
         // Read now as well, so a failed read of any is retried below.
-        let _ = crate::scene::windows_config();
-        let _ = crate::blur::blur_config();
+        let windows = crate::scene::windows_config();
+        let blur = crate::blur::blur_config();
         let now = (cfg.gap, cfg.output_modes.as_ref().clone());
         let changed = {
             let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -3998,11 +3998,22 @@ exit 0"#;
             *seen = Some(now);
             changed
         };
+        // Corners and blur show only in the picture: a change of either repaints,
+        // also when the poll (not a watch event) found it and nothing else moves.
+        let looks_changed = {
+            static SEEN_LOOK: std::sync::Mutex<Option<(crate::scene::WindowsCfg, Arc<crate::blur::BlurCfg>)>> =
+                std::sync::Mutex::new(None);
+            let mut seen = SEEN_LOOK.lock().unwrap_or_else(|e| e.into_inner());
+            let look = (windows, blur);
+            let changed = seen.as_ref().is_some_and(|s| *s != look);
+            *seen = Some(look);
+            changed
+        };
         if changed {
             tracing::info!("layout: config changed on disk, re-arranging");
             self.arrange_all();
         }
-        if changed || observed {
+        if changed || looks_changed || observed {
             self.queue_redraw();
         }
         crate::cfgwatch::retry_failed_read(&self.loop_handle);
