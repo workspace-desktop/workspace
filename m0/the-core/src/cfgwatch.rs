@@ -76,6 +76,13 @@ static RETRY_ARMED: AtomicBool = AtomicBool::new(false);
 /// How many times a failed read is tried again before waiting for the next change.
 const RETRIES: u32 = 5;
 
+/// Whether the last read of the config failed (and the values from before it
+/// are still in use). A retry of such a read counts a new generation without
+/// any setting having changed.
+pub fn read_failed() -> bool {
+    READ_FAILED.load(Ordering::Acquire)
+}
+
 fn bump() {
     READ_FAILED.store(false, Ordering::Release);
     GENERATION.fetch_add(1, Ordering::AcqRel);

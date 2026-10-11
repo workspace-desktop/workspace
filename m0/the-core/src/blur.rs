@@ -1538,6 +1538,19 @@ pub enum Pass {
     Capture,
 }
 
+/// A unique id the blur gives each output, kept on the output.
+struct BlurOutputId(u64);
+
+/// The key the blur keeps an output's state under: its connector name and an
+/// id of its own, since connector names are unique only per GPU.
+pub fn output_key(output: &Output) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    output.user_data().insert_if_missing(|| BlurOutputId(NEXT.fetch_add(1, Ordering::Relaxed)));
+    let id = output.user_data().get::<BlurOutputId>().map_or(0, |i| i.0);
+    format!("{}/{}", output.name(), id)
+}
+
 /// Physical size of `output` in the orientation the scene is composed in.
 fn output_full(output: &Output) -> Option<(i32, i32)> {
     let mode = output.current_mode()?;
@@ -1651,16 +1664,23 @@ pub fn lost_flips_mean_slow_blur(blur_lost: u32, streak: u32, virtual_gpu: bool)
 /// The most one flip's latency counts for.
 const FLIP_SAMPLE_MAX: Duration = Duration::from_secs(1);
 
-/// Called after a capture (screenshot or screencopy frame) of `output` that
-/// drew its own blur: `took` is the time from its start until its render was
-/// submitted. Captures have their own sample stream per output, and count in
-/// the guard's all-screens share, so a screencast that keeps forcing blur
-/// redraws the screen itself never needs is still seen.
-pub fn note_capture(state: &mut TheCore, output: &Output, took: Duration, work: Option<Work>) {
-    if work != Some(Work::Redraw) {
+/// Called after a capture (screenshot or screencopy frame) of `output` with
+/// blur work: `took` is the time from its blur work through its render to the
+/// read-back of its pixels, which waits for the GPU. `drew` says whether the
+/// capture's own damage tracker painted anything; a capture that only reused
+/// the cached blur counts only then. Captures have their own sample stream per
+/// output, and count in the guard's all-screens share, so a screencast that
+/// keeps forcing blur work is seen.
+pub fn note_capture(state: &mut TheCore, output: &Output, took: Duration, work: Option<Work>, drew: bool) {
+    let counts = match work {
+        Some(Work::Redraw) => true,
+        Some(Work::Composite) => drew,
+        None => false,
+    };
+    if !counts {
         return;
     }
-    if state.blur.note_frame(&format!("capture:{}", output.name()), took, work) {
+    if state.blur.note_frame(&format!("capture:{}", output_key(output)), took, work) {
         state.queue_redraw();
     }
 }
@@ -1671,7 +1691,7 @@ pub fn note_capture(state: &mut TheCore, output: &Output, took: Duration, work: 
 /// Only those frames count for the guard. The DRM backend times frames at
 /// their flip instead ([`flip_cost`]).
 pub fn note_frame(state: &mut TheCore, output: &Output, took: Duration, work: Option<Work>) {
-    if state.blur.note_frame(&output.name(), took, work) {
+    if state.blur.note_frame(&output_key(output), took, work) {
         state.queue_redraw();
     }
 }
@@ -1864,7 +1884,9 @@ where
 {
     let now = Instant::now();
     let live = pass == Pass::Live;
-    let name = output.name();
+    // Keyed by the output itself, not its connector name: two GPUs can both
+    // have a DP-1.
+    let name = output_key(output);
     if live {
         // A config or screen change gives a stepped-down guard another chance.
         let mut mirrors: Vec<(String, String)> =
@@ -1882,11 +1904,20 @@ where
             primary: state.primary_output().map(|o| o.name()),
         };
         // Any save of config.json counts, not only one that changed a blur key.
+        // A retry of a failed read is no save: it counts only once a read worked.
         let generation = crate::cfgwatch::generation();
-        let cfg_changed = state.blur.cfg_gen_seen.is_some_and(|g| g != generation)
-            || state.blur.cfg_seen.as_ref().is_some_and(|c| **c != **cfg);
-        state.blur.cfg_gen_seen = Some(generation);
+        let read_ok = !crate::cfgwatch::read_failed();
+        let cfg_changed = read_ok
+            && (state.blur.cfg_gen_seen.is_some_and(|g| g != generation)
+                || state.blur.cfg_seen.as_ref().is_some_and(|c| **c != **cfg));
+        if read_ok {
+            state.blur.cfg_gen_seen = Some(generation);
+        }
         let outputs_changed = screens_changed(&state.blur.outputs_seen, &outputs_now);
+        // A self-paced screen that went away no longer holds blur down: forget it
+        // before deciding on a retry, or the retry would come too late.
+        let present: Vec<String> = state.space.outputs().map(output_key).collect();
+        state.blur.degraded.retain(|k, _| present.contains(k));
         if (cfg_changed || outputs_changed) && state.blur.guard.level() != GuardLevel::Full && state.blur.may_retry() {
             tracing::info!("blur: config or screens changed; trying full blur again");
             state.blur.guard.reset();
@@ -1899,8 +1930,8 @@ where
         }
         state.blur.cfg_seen = Some(Arc::clone(cfg));
         state.blur.outputs_seen = outputs_now;
-        let alive: Vec<String> =
-            state.space.outputs().map(|o| o.name()).chain(state.displays.mirrors.keys().cloned()).chain([name.clone()]).collect();
+        // Mirrors are mapped in the space too (at their source's place).
+        let alive: Vec<String> = state.space.outputs().map(output_key).chain([name.clone()]).collect();
         if state.blur.sweep(now, &alive) {
             // A screen that went away took its textures along: delete them now,
             // whichever GPU they were on.
@@ -2173,9 +2204,10 @@ where
     for (i, element) in backdrops {
         elements.insert(i + 1, wrap(element));
     }
+    // Every chain run counts, a capture's throwaway blur too.
+    state.perf.blur_redraws += chain_runs;
     if live {
         state.blur.slots.retain(|(o, s), _| o != &name || seen.contains(s));
-        state.perf.blur_redraws += chain_runs;
         arm_expiry(state);
     }
     if redrew {
@@ -2409,6 +2441,17 @@ fn within_budget(geos: impl Iterator<Item = Rectangle<i32, Physical>>, full: (i3
         kept += 1;
     }
     kept
+}
+
+/// Drop the blur state of screens that went away, from the output-change path:
+/// with the last screen gone no frame runs that would do it.
+pub fn sweep_outputs(state: &mut TheCore) {
+    let alive: Vec<String> = state.space.outputs().map(output_key).collect();
+    state.blur.degraded.retain(|k, _| alive.contains(k));
+    if state.blur.sweep(Instant::now(), &alive) {
+        state.perf.blur_kib = (state.blur.texture_bytes() / 1024) as u64;
+        clean_renderers(state, None);
+    }
 }
 
 /// Have every renderer delete the textures the blur dropped: smithay deletes
