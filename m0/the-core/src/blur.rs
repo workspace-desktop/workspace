@@ -1679,13 +1679,14 @@ pub fn flip_sample(flip: Option<(Instant, Duration, Work)>, now: Instant, refres
 }
 
 /// Whether a screen that just went to self-paced frames (its flip events stopped
-/// arriving) did so because of blur: on a real GPU, every one of the `streak`
-/// lost flips carried blur work. After that the DRM backend can only time the
-/// CPU side of a frame, so this is the guard's last chance to see a GPU that
-/// blur overloads. A virtual GPU loses its flip events by design and says
-/// nothing about blur.
+/// arriving) may have done so because of blur: on a real GPU, any of the
+/// `streak` lost flips carried blur work. That is taken as overload until the
+/// flip events come back: a client could keep the last lost flip blur-free on
+/// purpose. After this the DRM backend can only time the CPU side of a frame,
+/// so it is the guard's last chance to see a GPU that blur overloads. A
+/// virtual GPU loses its flip events by design and says nothing about blur.
 pub fn lost_flips_mean_slow_blur(blur_lost: u32, streak: u32, virtual_gpu: bool) -> bool {
-    !virtual_gpu && streak > 0 && blur_lost >= streak
+    !virtual_gpu && streak > 0 && blur_lost >= 1
 }
 
 /// The most one flip's latency counts for.
@@ -2838,8 +2839,11 @@ mod tests {
     fn lost_flips_while_blurring_step_the_guard_down() {
         // Three lost flips, all with blur, on a real GPU: overloaded.
         assert!(lost_flips_mean_slow_blur(3, 3, false));
-        // One of them without blur: something else lost them.
-        assert!(!lost_flips_mean_slow_blur(2, 3, false));
+        // Two of three with blur (the last kept blur-free): still taken as overload.
+        assert!(lost_flips_mean_slow_blur(2, 3, false));
+        assert!(lost_flips_mean_slow_blur(1, 3, false));
+        // None of them with blur: something else lost them.
+        assert!(!lost_flips_mean_slow_blur(0, 3, false));
         // A virtual GPU never delivers flip events, blur or not.
         assert!(!lost_flips_mean_slow_blur(3, 3, true));
         let mut st = BlurState::default();
