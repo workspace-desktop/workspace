@@ -273,6 +273,9 @@ type OutKey = (String, ContextId<GlesTexture>);
 /// A context that drew nothing of an output this long is taken as gone (a
 /// rebuilt renderer, a mirror switched off).
 const CONTEXT_IDLE: Duration = Duration::from_secs(30);
+/// The most contexts one output keeps, for renderers churning within
+/// [`CONTEXT_IDLE`]; the least recently seen go first.
+const MAX_CONTEXTS_PER_OUTPUT: usize = 8;
 
 /// Everything the backdrop keeps between frames.
 #[derive(Default)]
@@ -335,6 +338,11 @@ impl BackdropState {
         let before = self.redrew.len();
         self.redrew.retain(|o| o != output);
         self.redrew.len() != before
+    }
+
+    /// Whether any cache holds an entry.
+    pub fn holds_anything(&self) -> bool {
+        !(self.outputs.is_empty() && self.snaps.is_empty() && self.watch.is_empty() && self.slots.is_empty())
     }
 
     /// `key` drew something now.
@@ -490,19 +498,27 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
 }
 
 /// The keys that stay, from when each was last seen: per output, its most
-/// recently seen context, and every context seen within [`CONTEXT_IDLE`]. Pure.
+/// recently seen context, and every context seen within [`CONTEXT_IDLE`], at
+/// most [`MAX_CONTEXTS_PER_OUTPUT`] (the most recently seen). Pure.
 fn retained_keys(seen: &HashMap<OutKey, Instant>, now: Instant) -> Vec<OutKey> {
-    let mut newest: HashMap<&str, (&OutKey, Instant)> = HashMap::new();
+    let mut by_output: HashMap<&str, Vec<(&OutKey, Instant)>> = HashMap::new();
     for (k, at) in seen {
-        let e = newest.entry(k.0.as_str()).or_insert((k, *at));
-        if *at > e.1 {
-            *e = (k, *at);
+        by_output.entry(k.0.as_str()).or_default().push((k, *at));
+    }
+    let mut keep = Vec::new();
+    for (_, mut ks) in by_output {
+        // Newest first: the newest always stays, the rest while not idle, up to the cap.
+        ks.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
+        for (i, (k, at)) in ks.into_iter().enumerate() {
+            if i >= MAX_CONTEXTS_PER_OUTPUT {
+                break;
+            }
+            if i == 0 || now.saturating_duration_since(at) <= CONTEXT_IDLE {
+                keep.push(k.clone());
+            }
         }
     }
-    seen.iter()
-        .filter(|(k, at)| newest.get(k.0.as_str()).is_some_and(|(n, _)| *n == *k) || now.saturating_duration_since(**at) <= CONTEXT_IDLE)
-        .map(|(k, _)| k.clone())
-        .collect()
+    keep
 }
 
 /// When the next context that is not its output's newest goes idle. Pure.
@@ -1026,6 +1042,13 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
     }
     let name = crate::blur::output_key(output);
     let okey: OutKey = (name.clone(), renderer.context_id());
+    // The cache rules first, on every frame that holds anything: a renderer
+    // rebuilt while the overview is closed retires the old context's entries
+    // here, whatever this frame returns early for below.
+    if state.backdrop.holds_anything() {
+        state.backdrop.touch(&okey, Instant::now());
+        sweep(state);
+    }
     // Nothing held for this screen and nothing to copy: no work on this frame.
     if !cfg.any() && !state.backdrop.outputs.contains_key(&okey) {
         return;
@@ -1048,12 +1071,11 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
         return;
     }
     let now = Instant::now();
-    // Outputs and contexts by the cache rules; then copies of pictures no
-    // workspace shows any more (an override or the global wallpaper changed),
-    // and of the other theme (an override can name a picture per theme; the
-    // next switch back takes fresh ones).
+    // (Outputs and contexts went by the cache rules above.) Copies of pictures
+    // no workspace shows any more (an override or the global wallpaper
+    // changed), and of the other theme (an override can name a picture per
+    // theme; the next switch back takes fresh ones), go.
     state.backdrop.touch(&okey, now);
-    sweep(state);
     {
         let keys: Vec<String> = (0..state.workspaces.len()).map(|i| cfg.key(i)).collect();
         let dark = state.overview.dark;
@@ -1712,6 +1734,26 @@ mod tests {
         assert!(kept.contains(&key("HDMI-A-1/2", 0)), "an output's newest context is never retired");
         // The next idle deadline is the oldest non-newest context's.
         assert_eq!(next_idle(&seen), Some(now - Duration::from_secs(60) + CONTEXT_IDLE));
+    }
+
+    /// Cache rule: renderers churning faster than CONTEXT_IDLE still leave at
+    /// most MAX_CONTEXTS_PER_OUTPUT contexts per output, the most recent.
+    #[test]
+    fn contexts_are_capped_per_output() {
+        let now = Instant::now() + Duration::from_secs(600);
+        let mut seen = HashMap::new();
+        let mut keys = Vec::new();
+        for i in 0..20u64 {
+            let k: OutKey = ("DP-1/1".into(), ContextId::default());
+            seen.insert(k.clone(), now - Duration::from_millis(i * 100));
+            keys.push(k);
+        }
+        let kept = retained_keys(&seen, now);
+        assert_eq!(kept.len(), MAX_CONTEXTS_PER_OUTPUT);
+        for k in &keys[..MAX_CONTEXTS_PER_OUTPUT] {
+            assert!(kept.contains(k), "the most recently seen stay");
+        }
+        assert!(!kept.contains(&keys[MAX_CONTEXTS_PER_OUTPUT]));
     }
 
     /// Cache rule: a sweep drops every entry of an output that is gone and of a
