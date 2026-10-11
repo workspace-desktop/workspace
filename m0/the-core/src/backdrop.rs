@@ -251,7 +251,7 @@ pub struct BackdropState {
     /// When a frame is wanted: a held-back re-blur, a failed blur's or copy's
     /// retry, a copy that is due. One timer runs, for the earliest of them, and
     /// re-arms for the next when it fires, so no deadline swallows a later one.
-    wakeups: Vec<Instant>,
+    wakeups: Wakeups,
     wake_armed: Option<(Instant, smithay::reexports::calloop::RegistrationToken)>,
     /// Per-workspace wallpaper copies by (output, override text, dark theme).
     snaps: HashMap<(String, String, bool), Snap>,
@@ -372,7 +372,7 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
             .get(&name)
             .map(|c| REBLUR_EVERY.saturating_sub(now.saturating_duration_since(c.at)))
             .unwrap_or(REBLUR_EVERY);
-        wake_in(state, wait);
+        wake_in(state, &name, Wake::Reblur, wait);
     }
     if !fresh {
         let tex = match crate::blur::blur_once(renderer, &wallpaper, scale, full, strength) {
@@ -383,7 +383,7 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
             Err(e) => {
                 tracing::warn!(output = %name, error = ?e, "backdrop: blurring the wallpaper failed; flat backdrop, trying again in a while");
                 // The overview may sit still by then: bring the frame that retries.
-                wake_in(state, RETRY_FAILED + Duration::from_millis(20));
+                wake_in(state, &name, Wake::Retry, RETRY_FAILED + Duration::from_millis(20));
                 None
             }
         };
@@ -405,28 +405,66 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
     Some(Prepared { output: name, blurred, programs, generation: cached.generation })
 }
 
-/// Bring a frame in `wait`, on a screen that paints none meanwhile: a held-back
-/// re-blur, a retry or a wallpaper copy is due then.
-fn wake_in(state: &mut TheCore, wait: Duration) {
-    let due = Instant::now() + wait;
-    let w = &mut state.backdrop.wakeups;
-    if !w.contains(&due) {
-        w.push(due);
+/// Why the backdrop wants a frame later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Wake {
+    /// A re-blur held back by [`REBLUR_EVERY`] is due.
+    Reblur,
+    /// A failed blur is tried again.
+    Retry,
+    /// A wallpaper copy is due, or tried again.
+    Copy,
+}
+
+/// The frames the backdrop wants, at most one per screen and purpose: asking
+/// again for the same moves it to the earlier time while it is still to come.
+/// Each frame asks for the same deadline again, so a list grew with near
+/// copies and pushed the later ones out.
+#[derive(Debug, Default)]
+pub struct Wakeups {
+    due: HashMap<(String, Wake), Instant>,
+}
+
+impl Wakeups {
+    /// Want a frame for `output` and `kind` at `at`.
+    pub fn want(&mut self, output: &str, kind: Wake, at: Instant, now: Instant) {
+        match self.due.get_mut(&(output.to_string(), kind)) {
+            Some(d) if *d > now && *d <= at => {}
+            Some(d) => *d = at,
+            None => {
+                self.due.insert((output.to_string(), kind), at);
+            }
+        }
     }
+
+    /// Forget what is past at `now`; the earliest deadline still to come.
+    pub fn next(&mut self, now: Instant) -> Option<Instant> {
+        self.due.retain(|_, d| *d > now);
+        self.due.values().min().copied()
+    }
+
+    pub fn len(&self) -> usize {
+        self.due.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.due.is_empty()
+    }
+}
+
+/// Bring a frame in `wait` for `output`, on a screen that paints none
+/// meanwhile: a held-back re-blur, a retry or a wallpaper copy is due then.
+fn wake_in(state: &mut TheCore, output: &str, kind: Wake, wait: Duration) {
+    let now = Instant::now();
+    state.backdrop.wakeups.want(output, kind, now + wait, now);
     arm_next_wake(state);
 }
 
-/// Arm the one timer for the earliest wanted frame still to come.
+/// Arm the one timer for the earliest wanted frame still to come; it re-arms
+/// for the next after it fires.
 fn arm_next_wake(state: &mut TheCore) {
     use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-    let now = Instant::now();
-    state.backdrop.wakeups.retain(|d| *d > now);
-    // Bounded: a deadline per output and purpose at most, in practice.
-    if state.backdrop.wakeups.len() > 64 {
-        state.backdrop.wakeups.sort_unstable();
-        state.backdrop.wakeups.truncate(64);
-    }
-    let Some(next) = state.backdrop.wakeups.iter().min().copied() else { return };
+    let Some(next) = state.backdrop.wakeups.next(Instant::now()) else { return };
     if let Some((at, token)) = state.backdrop.wake_armed {
         if at <= next {
             return;
@@ -879,7 +917,7 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
     watch.kept = false;
     let due = if watch.waiting { watch.switched_at + SNAPSHOT_SWITCH_WAIT } else { watch.changed_at + SNAPSHOT_SETTLE };
     if now < due {
-        wake_in(state, due - now);
+        wake_in(state, &name, Wake::Copy, due - now);
         return;
     }
     let key = (name, cfg.key(active).to_string(), state.overview.dark);
@@ -909,7 +947,7 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
                 w.changed_at = now + SNAPSHOT_RETRY;
                 w.waiting = false;
             }
-            wake_in(state, SNAPSHOT_RETRY + SNAPSHOT_SETTLE);
+            wake_in(state, &key.0, Wake::Copy, SNAPSHOT_RETRY + SNAPSHOT_SETTLE);
         }
     }
 }
@@ -1411,6 +1449,30 @@ mod tests {
         eprintln!("GL churn: {grown} KiB after 200 rounds");
         assert!(kept.is_some());
         assert!(grown < 16 * 1024, "200 re-blurs grew the process by {grown} KiB");
+    }
+
+    /// A retry seconds away survives any number of short wake-ups for other
+    /// screens and purposes, and asking for the same frame every render keeps
+    /// one entry.
+    #[test]
+    fn a_retry_survives_many_short_wakes() {
+        let t0 = Instant::now();
+        let mut w = Wakeups::default();
+        w.want("DP-1", Wake::Retry, t0 + Duration::from_secs(5), t0);
+        for i in 0..500u64 {
+            let now = t0 + Duration::from_millis(i);
+            // Every render asks for the same copy deadline again.
+            w.want("DP-1", Wake::Copy, t0 + Duration::from_millis(400), now);
+            w.want(&format!("OUT-{}", i % 3), Wake::Reblur, now + Duration::from_millis(20), now);
+        }
+        assert!(w.len() <= 5, "one deadline per screen and purpose: {}", w.len());
+        let first = w.next(t0).expect("a short wake-up is pending");
+        assert!(first < t0 + Duration::from_secs(1), "the earliest comes first");
+        // Past the short ones, the retry is still there.
+        assert_eq!(w.next(t0 + Duration::from_secs(1)), Some(t0 + Duration::from_secs(5)));
+        assert_eq!(w.len(), 1);
+        assert_eq!(w.next(t0 + Duration::from_secs(6)), None);
+        assert!(w.is_empty());
     }
 
     #[test]
