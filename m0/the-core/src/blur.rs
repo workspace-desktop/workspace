@@ -1434,6 +1434,9 @@ pub struct BlurState {
     /// ones (see [`sync_blur_stats`]).
     stats_published: Option<(u64, u64)>,
     stats_timer_armed: bool,
+    /// The sync point after a capture's throwaway blur chain (see
+    /// [`take_capture_chain_sync`]).
+    capture_chain_sync: Option<smithay::backend::renderer::sync::SyncPoint>,
     /// The sync point after this frame's blur chain, with its output's key,
     /// for a frame that ends up with nothing to flip (see [`skipped_frame`]).
     chain_sync: Option<(String, smithay::backend::renderer::sync::SyncPoint)>,
@@ -1488,13 +1491,17 @@ impl BlurState {
     }
 
     /// `output`'s flips stopped arriving while it drew blur (see
-    /// [`lost_flips_mean_slow_blur`]): step the guard down.
-    pub fn flips_lost(&mut self, output: &str) {
-        self.flips_lost_at(output, Instant::now());
+    /// [`lost_flips_mean_slow_blur`]): hold blur down, and step the guard
+    /// down when `step` (not when the same lost flip's sample already did).
+    pub fn flips_lost(&mut self, output: &str, step: bool) {
+        self.flips_lost_at(output, Instant::now(), step);
     }
 
-    fn flips_lost_at(&mut self, output: &str, now: Instant) {
+    fn flips_lost_at(&mut self, output: &str, now: Instant, step: bool) {
         self.degraded.insert(output.to_string(), now);
+        if !step {
+            return;
+        }
         if let Some(level) = self.guard.force_step() {
             tracing::warn!(output, ?level, "blur: flips stopped arriving while drawing blur; turning blur down");
         }
@@ -1772,6 +1779,13 @@ pub fn note_capture(
     track_fence(state, key, started, work, sync);
 }
 
+/// The sync point after the throwaway blur chain the last capture drew, if it
+/// drew one: what times that work when the capture's own render drew nothing
+/// (its sync point is reached at once then).
+pub fn take_capture_chain_sync(state: &mut TheCore) -> Option<smithay::backend::renderer::sync::SyncPoint> {
+    state.blur.capture_chain_sync.take()
+}
+
 /// Time blur work by its sync point: the sample is the time from `started`
 /// until the sync point is reached, found by the shared fence check without
 /// waiting on anything.
@@ -1899,6 +1913,8 @@ where
     let cfg = blur_config();
     if pass == Pass::Live {
         state.blur.chain_sync = None;
+    } else {
+        state.blur.capture_chain_sync = None;
     }
     let redrew = apply_inner(state, renderer, output, view, elements, pass, &wrap, &cfg);
     // Whatever this frame dropped (replaced on a resize, swept, failed, blur
@@ -2283,6 +2299,9 @@ where
                 }
                 None => [0.0, 0.0, 1.0, 1.0],
             };
+            // `full` is twice the half-size copy (an odd width rounds up): the
+            // copy maps physical x to x / 2, so its texture coordinate is
+            // x / full, not x / the output width.
             let (x, y, w, h) = (geo.loc.x as f32 / fw, geo.loc.y as f32 / fh, geo.size.w as f32 / fw, geo.size.h as f32 / fh);
             let blur_rect = [x, y, w, h];
             let mask_range = [f.target.mask.0, f.target.mask.1];
@@ -2568,8 +2587,12 @@ fn chain<E: RenderElement<GlesRenderer>>(
             // blur frame), or the screen changed since: a throwaway blur, with a
             // generation no live frame uses.
             _ => match draw_blur(renderer, programs, below, scale, key, job.offset, None) {
-                // A throwaway blur is blur work like a live redraw.
-                Ok(tex) if !tex.levels.is_empty() => Some(Chain { redrew: true, ..cached(&tex, u64::MAX) }),
+                // A throwaway blur is blur work like a live redraw. Its sync
+                // point times it when the capture itself draws nothing.
+                Ok(tex) if !tex.levels.is_empty() => {
+                    state.blur.capture_chain_sync = chain_fence(renderer);
+                    Some(Chain { redrew: true, ..cached(&tex, u64::MAX) })
+                }
                 Ok(_) => None,
                 Err(e) => {
                     tracing::warn!(output = %job.name, error = ?e, "blur: drawing the blur for a capture failed");
@@ -3015,18 +3038,24 @@ mod tests {
         // A virtual GPU never delivers flip events, blur or not.
         assert!(!lost_flips_mean_slow_blur(3, 3, true));
         let mut st = BlurState::default();
-        st.flips_lost("DP-1");
+        st.flips_lost("DP-1", true);
         assert_eq!(st.guard.level(), GuardLevel::Reduced);
-        st.flips_lost("DP-1");
+        st.flips_lost("DP-1", true);
         assert_eq!(st.guard.level(), GuardLevel::Off);
         assert_eq!(st.guard.force_step(), None, "nothing below off");
+        // When the lost flip's own sample already stepped down, no second step.
+        let mut st = BlurState::default();
+        st.guard.force_step();
+        st.flips_lost("DP-1", false);
+        assert_eq!(st.guard.level(), GuardLevel::Reduced, "one step for one lost flip");
+        assert!(!st.may_retry(), "but blur is held down");
     }
 
     #[test]
     fn a_self_paced_screen_keeps_blur_down() {
         let t0 = Instant::now();
         let mut st = BlurState::default();
-        st.flips_lost_at("DP-1", t0);
+        st.flips_lost_at("DP-1", t0, true);
         assert_eq!(st.guard.level(), GuardLevel::Reduced);
         assert!(!st.may_retry(), "no retry while the screen self-paces");
         // Blur work on it within the window: no further step yet.
@@ -3108,6 +3137,24 @@ mod tests {
         st.chain_sync = Some(("DP-1/1".into(), SyncPoint::signaled()));
         st.drop_pending_work();
         assert!(st.capture_fences.is_empty() && st.chain_sync.is_none());
+    }
+
+    #[test]
+    fn an_odd_width_maps_the_backdrop_where_the_copy_drew_it() {
+        // 1365 px: the half-size copy is 683 texels and stands for 1366 px.
+        let width = 1365;
+        let half = (width + 1) / 2;
+        let full = (half * 2) as f64;
+        for x in [0, 1, 400, 1364, 1365] {
+            // Where the copy put physical x, in its own texture coordinates...
+            let in_copy = (x as f64 * 0.5) / half as f64;
+            // ...is where the composite reads it.
+            assert!((x as f64 / full - in_copy).abs() < 1e-12, "x = {x}");
+            // The output width would be off by up to a texel at the edge.
+            if x > 0 {
+                assert!((x as f64 / width as f64 - in_copy).abs() > 1e-9);
+            }
+        }
     }
 
     #[test]

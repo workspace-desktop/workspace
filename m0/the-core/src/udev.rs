@@ -2195,11 +2195,14 @@ fn paint_surface(
                         false
                     }
                 };
+                let mut stepped = false;
                 if let Some((name, cost, work)) = blur_sample {
-                    data.state.blur.note_frame(&name, cost, Some(work));
+                    stepped = data.state.blur.note_frame(&name, cost, Some(work));
                 }
                 if let Some(name) = blur_overloaded {
-                    data.state.blur.flips_lost(&name);
+                    // The same lost flip already stepped the guard down: hold it
+                    // there, without a second step.
+                    data.state.blur.flips_lost(&name, !stepped);
                 }
                 if force {
                     crate::udev::render(&mut data.state);
