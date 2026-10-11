@@ -835,17 +835,42 @@ fn renderer_is_software(renderer: &mut GlesRenderer) -> bool {
 /// output's size), which the composite reads.
 struct BlurTextures {
     /// The scene behind the blurred surfaces at half size. Dropped between redraws.
-    scene: Option<GlesTexture>,
-    levels: Vec<GlesTexture>,
+    scene: Option<OwnedTex>,
+    levels: Vec<OwnedTex>,
     /// The physical size the textures stand for: twice the half-size copy.
     /// Smithay draws the top of a frame into a texture's first row, so every
     /// level keeps the screen's orientation.
     full: Size<i32, Physical>,
 }
 
+/// Set whenever a texture the blur owned is dropped. Smithay deletes a dropped
+/// texture only at its renderer's next cleanup; [`clean_dropped`] runs that
+/// cleanup once something was dropped, wherever it happened.
+static TEXTURES_DROPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A texture the blur owns. Every way it can go (replaced by a resize,
+/// expired, swept with its screen, dropped by a failed draw or with blur
+/// turned off) marks the renderers for cleanup, so no path has to remember.
+struct OwnedTex(GlesTexture);
+
+impl Drop for OwnedTex {
+    fn drop(&mut self) {
+        TEXTURES_DROPPED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Have the renderers delete what the blur dropped, if it dropped anything
+/// since the last time. `current` is the renderer of the frame being drawn.
+fn clean_dropped(state: &mut TheCore, current: Option<&mut GlesRenderer>) {
+    if TEXTURES_DROPPED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        clean_renderers(state, current);
+    }
+}
+
 impl BlurTextures {
     fn bytes(&self) -> usize {
-        let area = |t: &GlesTexture| {
+        let area = |t: &OwnedTex| {
+            let t = &t.0;
             let s = t.size();
             s.w.max(0) as usize * s.h.max(0) as usize * 4
         };
@@ -868,10 +893,10 @@ fn texture(renderer: &mut GlesRenderer, w: i32, h: i32) -> Result<GlesTexture, G
 }
 
 /// A texture of `w`×`h`, reusing `old` when it already has that size.
-fn texture_sized(renderer: &mut GlesRenderer, old: Option<GlesTexture>, w: i32, h: i32) -> Result<GlesTexture, GlesError> {
+fn texture_sized(renderer: &mut GlesRenderer, old: Option<OwnedTex>, w: i32, h: i32) -> Result<OwnedTex, GlesError> {
     match old {
-        Some(t) if t.size() == Size::from((w.max(1), h.max(1))) => Ok(t),
-        _ => texture(renderer, w, h),
+        Some(t) if t.0.size() == Size::from((w.max(1), h.max(1))) => Ok(t),
+        _ => texture(renderer, w, h).map(OwnedTex),
     }
 }
 
@@ -995,7 +1020,7 @@ fn draw_blur<E: RenderElement<GlesRenderer>>(
     let mut scene = texture_sized(renderer, old_scene, hw, hh)?;
     {
         let halved: Vec<Halved<'_, E>> = below.iter().map(Halved).collect();
-        let mut target = renderer.bind(&mut scene)?;
+        let mut target = renderer.bind(&mut scene.0)?;
         let mut tracker = OutputDamageTracker::new((hw, hh), scale, Transform::Normal);
         tracker.render_output(renderer, &mut target, 0, &halved, CLEAR).map_err(|e| match e {
             smithay::backend::renderer::damage::Error::Rendering(e) => e,
@@ -1011,7 +1036,8 @@ fn draw_blur<E: RenderElement<GlesRenderer>>(
         h = ((h + 1) / 2).max(1);
         levels.push(texture_sized(renderer, old.next(), w, h)?);
     }
-    run_chain(renderer, programs, &scene, &levels, offset)?;
+    let level_textures: Vec<GlesTexture> = levels.iter().map(|l| l.0.clone()).collect();
+    run_chain(renderer, programs, &scene.0, &level_textures, offset)?;
     Ok(BlurTextures { scene: Some(scene), levels, full: (hw * 2, hh * 2).into() })
 }
 
@@ -1316,8 +1342,48 @@ struct Screens {
 }
 
 /// Whether the screens changed since `seen`. Nothing seen yet is no change.
-fn screens_changed(seen: &Screens, now: &Screens) -> bool {
-    !seen.outputs.is_empty() && seen != now
+fn screens_changed(seen: Option<&Screens>, now: &Screens) -> bool {
+    seen.is_some_and(|seen| seen != now)
+}
+
+/// The screens as they are now: each output by its blur key (connector name
+/// and identity, see [`output_key`]) with size, scale and rotation, the
+/// mirrors, and the primary.
+fn screens_now(state: &TheCore) -> Screens {
+    let mut mirrors: Vec<(String, String)> = state.displays.mirrors.iter().map(|(m, src)| (m.clone(), src.clone())).collect();
+    mirrors.sort();
+    Screens {
+        outputs: state
+            .space
+            .outputs()
+            .map(|o| (output_key(o), output_full(o).unwrap_or_default(), o.current_scale().fractional_scale().to_bits(), o.current_transform()))
+            .collect(),
+        mirrors,
+        primary: state.primary_output().map(|o| o.name()),
+    }
+}
+
+/// Take note of the screens; true when they changed since the last look.
+fn note_screens(state: &mut TheCore) -> bool {
+    let now = screens_now(state);
+    let changed = screens_changed(state.blur.outputs_seen.as_ref(), &now);
+    state.blur.outputs_seen = Some(now);
+    changed
+}
+
+/// A config save or a change of screens: a stepped-down guard and a failed
+/// blur draw get another try. A self-paced screen that went away is forgotten
+/// first, so it no longer holds the retry back.
+fn retry_after_change(state: &mut TheCore) {
+    let present: Vec<String> = state.space.outputs().map(output_key).collect();
+    state.blur.degraded.retain(|k, _| present.contains(k));
+    if state.blur.guard.level() != GuardLevel::Full && state.blur.may_retry() {
+        tracing::info!("blur: config or screens changed; trying full blur again");
+        state.blur.guard.reset();
+    }
+    for o in state.blur.outputs.values_mut() {
+        o.failed = None;
+    }
 }
 
 /// Everything the blur keeps between frames.
@@ -1339,10 +1405,13 @@ pub struct BlurState {
     /// Screens that went to self-paced frames while drawing blur, with when
     /// (see [`BlurState::flips_lost`]).
     degraded: HashMap<String, Instant>,
+    /// Per output, a capture whose blur work was not read back: when it
+    /// started, its CPU time, its work and its render's sync point.
+    capture_pending: HashMap<String, (Instant, Duration, Work, smithay::backend::renderer::sync::SyncPoint)>,
     /// The armed expiry timer: its deadline and its event-loop source (see
     /// [`arm_expiry`]).
     expiry_armed: Option<(Instant, smithay::reexports::calloop::RegistrationToken)>,
-    outputs_seen: Screens,
+    outputs_seen: Option<Screens>,
     generation: u64,
 }
 
@@ -1462,6 +1531,7 @@ impl BlurState {
         self.slots.retain(|(name, _), _| outputs.contains_key(name));
         self.capable.retain(|name, _| alive.contains(name));
         self.degraded.retain(|name, _| alive.contains(name));
+        self.capture_pending.retain(|k, _| k.strip_prefix("capture:").is_some_and(|o| alive.iter().any(|a| a == o)));
         self.texture_bytes() != before
     }
 }
@@ -1628,18 +1698,54 @@ const FLIP_SAMPLE_MAX: Duration = Duration::from_secs(1);
 /// the cached blur counts only then. Captures have their own sample stream per
 /// output, and count in the guard's all-screens share, so a screencast that
 /// keeps forcing blur work is seen.
-pub fn note_capture(state: &mut TheCore, output: &Output, took: Duration, work: Option<Work>, drew: bool) {
-    let counts = match work {
-        Some(Work::Redraw) => true,
-        Some(Work::Composite) => drew,
-        None => false,
+///
+/// `unread` is the render's sync point when the pixels were not read back (a
+/// regional copy whose region did not change): the GPU may still be at it. The
+/// sample then waits for the output's next capture, see [`capture_starting`].
+pub fn note_capture(
+    state: &mut TheCore,
+    output: &Output,
+    started: Instant,
+    work: Option<Work>,
+    drew: bool,
+    unread: Option<smithay::backend::renderer::sync::SyncPoint>,
+) {
+    let work = match work {
+        Some(Work::Redraw) => Work::Redraw,
+        Some(Work::Composite) if drew => Work::Composite,
+        _ => return,
     };
-    if !counts {
-        return;
+    let key = format!("capture:{}", output_key(output));
+    let took = started.elapsed();
+    match unread {
+        Some(sync) => {
+            state.blur.capture_pending.insert(key, (started, took, work, sync));
+        }
+        None => {
+            if state.blur.note_frame(&key, took, Some(work)) {
+                state.queue_redraw();
+            }
+        }
     }
-    if state.blur.note_frame(&format!("capture:{}", output_key(output)), took, work) {
+}
+
+/// Settle the sample of `output`'s last capture that was not read back: if its
+/// render's sync point is reached by now it cost its CPU time; if not, the GPU
+/// is still at it a whole capture interval later, and it costs all the time
+/// since it started. Never waits.
+pub fn capture_starting(state: &mut TheCore, output: &Output) {
+    let key = format!("capture:{}", output_key(output));
+    let Some((started, cpu, work, sync)) = state.blur.capture_pending.remove(&key) else { return };
+    let took = capture_cost(sync.is_reached(), cpu, started.elapsed());
+    if state.blur.note_frame(&key, took, Some(work)) {
         state.queue_redraw();
     }
+}
+
+/// What a capture that was not read back cost: its CPU time when the GPU
+/// finished it by the next capture, else all the time since it started.
+fn capture_cost(reached: bool, cpu: Duration, since_start: Duration) -> Duration {
+    if reached { cpu } else { since_start.min(FLIP_SAMPLE_MAX).max(cpu) }
 }
 
 /// Called by the winit backend after a live frame on `output` was presented:
@@ -1672,6 +1778,9 @@ where
 {
     let cfg = blur_config();
     let redrew = apply_inner(state, renderer, output, view, elements, pass, &wrap, &cfg);
+    // Whatever this frame dropped (replaced on a resize, swept, failed, blur
+    // turned off), the renderers delete now.
+    clean_dropped(state, Some(renderer));
     if pass == Pass::Live {
         state.perf.blur_kib = (state.blur.texture_bytes() / 1024) as u64;
         let active = blur_active(cfg.enabled, state.blur.guard.level(), &state.blur.capable);
@@ -1844,21 +1953,6 @@ where
     // have a DP-1.
     let name = output_key(output);
     if live {
-        // A config or screen change gives a stepped-down guard another chance.
-        let mut mirrors: Vec<(String, String)> =
-            state.displays.mirrors.iter().map(|(m, src)| (m.clone(), src.clone())).collect();
-        mirrors.sort();
-        let outputs_now = Screens {
-            outputs: state
-                .space
-                .outputs()
-                .map(|o| {
-                    (o.name(), output_full(o).unwrap_or_default(), o.current_scale().fractional_scale().to_bits(), o.current_transform())
-                })
-                .collect(),
-            mirrors,
-            primary: state.primary_output().map(|o| o.name()),
-        };
         // Any save of config.json counts, not only one that changed a blur key.
         // A retry of a failed read is no save: it counts only once a read worked.
         let generation = crate::cfgwatch::generation();
@@ -1869,30 +1963,16 @@ where
         if read_ok {
             state.blur.cfg_gen_seen = Some(generation);
         }
-        let outputs_changed = screens_changed(&state.blur.outputs_seen, &outputs_now);
-        // A self-paced screen that went away no longer holds blur down: forget it
-        // before deciding on a retry, or the retry would come too late.
-        let present: Vec<String> = state.space.outputs().map(output_key).collect();
-        state.blur.degraded.retain(|k, _| present.contains(k));
-        if (cfg_changed || outputs_changed) && state.blur.guard.level() != GuardLevel::Full && state.blur.may_retry() {
-            tracing::info!("blur: config or screens changed; trying full blur again");
-            state.blur.guard.reset();
-        }
-        // The same change gives a screen whose blur draw failed another try.
-        if cfg_changed || outputs_changed {
-            for o in state.blur.outputs.values_mut() {
-                o.failed = None;
-            }
-        }
         state.blur.cfg_seen = Some(Arc::clone(cfg));
-        state.blur.outputs_seen = outputs_now;
-        // Mirrors are mapped in the space too (at their source's place).
-        let alive: Vec<String> = state.space.outputs().map(output_key).chain([name.clone()]).collect();
-        if state.blur.sweep(now, &alive) {
-            // A screen that went away took its textures along: delete them now,
-            // whichever GPU they were on.
-            clean_renderers(state, Some(renderer));
+        let screens_changed = note_screens(state);
+        if cfg_changed || screens_changed {
+            retry_after_change(state);
         }
+        // Mirrors are mapped in the space too (at their source's place). A
+        // screen that went away takes its textures along; [`apply`] has the
+        // renderers delete them at the end of the frame.
+        let alive: Vec<String> = state.space.outputs().map(output_key).chain([name.clone()]).collect();
+        state.blur.sweep(now, &alive);
     }
     let level = state.blur.guard.level();
     if !cfg.enabled || level == GuardLevel::Off {
@@ -1900,8 +1980,6 @@ where
             state.blur.outputs.clear();
             state.blur.slots.clear();
             state.perf.blur_kib = 0;
-            // Blur off drops every screen's textures, on every GPU.
-            clean_renderers(state, Some(renderer));
         }
         return None;
     }
@@ -1929,10 +2007,8 @@ where
     let Some(programs) = programs else {
         if live {
             state.blur.capable.insert(name.clone(), Some(false));
-            let dropped = state.blur.outputs.remove(&name).is_some() | state.blur.outputs.remove(&back_key).is_some();
-            if dropped {
-                clean_renderers(state, Some(renderer));
-            }
+            state.blur.outputs.remove(&name);
+            state.blur.outputs.remove(&back_key);
         }
         return None;
     };
@@ -2312,8 +2388,6 @@ fn chain<E: RenderElement<GlesRenderer>>(
                     tracing::warn!(output = %job.name, error = ?e, "blur: drawing the blur failed; no blur on this screen until it changes");
                     entry.failed = Some(key);
                     entry.key = None;
-                    // The failed draw dropped this screen's textures.
-                    let _ = renderer.cleanup_texture_cache();
                     return None;
                 }
             }
@@ -2324,7 +2398,7 @@ fn chain<E: RenderElement<GlesRenderer>>(
         }
         entry.behind = behind_sig(below, reach_area, scale);
         let tex = entry.tex.as_ref()?;
-        let level1 = tex.levels.first()?;
+        let level1 = &tex.levels.first()?.0;
         Some(Chain {
             tex: level1.clone(),
             full: tex.full,
@@ -2345,7 +2419,7 @@ fn chain<E: RenderElement<GlesRenderer>>(
                 && o.behind == behind_sig(below, reach_area, scale)
         };
         let cached = |tex: &BlurTextures, generation: u64| Chain {
-            tex: tex.levels[0].clone(),
+            tex: tex.levels[0].0.clone(),
             full: tex.full,
             generation,
             generation_before: generation,
@@ -2364,7 +2438,6 @@ fn chain<E: RenderElement<GlesRenderer>>(
                 Ok(_) => None,
                 Err(e) => {
                     tracing::warn!(output = %job.name, error = ?e, "blur: drawing the blur for a capture failed");
-                    let _ = renderer.cleanup_texture_cache();
                     None
                 }
             },
@@ -2396,15 +2469,23 @@ fn within_budget(geos: impl Iterator<Item = Rectangle<i32, Physical>>, full: (i3
     kept
 }
 
-/// Drop the blur state of screens that went away, from the output-change path:
-/// with the last screen gone no frame runs that would do it.
-pub fn sweep_outputs(state: &mut TheCore) {
-    let alive: Vec<String> = state.space.outputs().map(output_key).collect();
-    state.blur.degraded.retain(|k, _| alive.contains(k));
-    if state.blur.sweep(Instant::now(), &alive) {
-        state.perf.blur_kib = (state.blur.texture_bytes() / 1024) as u64;
-        clean_renderers(state, None);
+/// The one place every output change (bring-up, hotplug, mode change, a
+/// display-settings apply, a nested window resize) reaches the blur, through
+/// `refresh_outputs_snapshot`: with the last screen gone no frame runs that
+/// would do any of this. A change of screens gives the guard another try,
+/// the state of screens that went away is dropped (textures deleted at once),
+/// and `BlurActive` is published again, since a screen that could not blur may
+/// just have gone.
+pub fn outputs_changed(state: &mut TheCore) {
+    if note_screens(state) {
+        retry_after_change(state);
     }
+    let alive: Vec<String> = state.space.outputs().map(output_key).collect();
+    state.blur.sweep(Instant::now(), &alive);
+    state.perf.blur_kib = (state.blur.texture_bytes() / 1024) as u64;
+    clean_dropped(state, None);
+    let active = blur_active(blur_config().enabled, state.blur.guard.level(), &state.blur.capable);
+    publish(state, active);
 }
 
 /// Have every renderer delete the textures the blur dropped: smithay deletes
@@ -2455,8 +2536,8 @@ fn arm_expiry(state: &mut TheCore) {
             // desktop paints none, so publish the new figure here.
             let json = state.perf.stats_json();
             state.shared.set_stats_json(json);
-            clean_renderers(state, None);
         }
+        clean_dropped(state, None);
         arm_expiry(state);
         TimeoutAction::Drop
     });
@@ -2678,12 +2759,19 @@ mod tests {
         let one = |name: &str| (name.to_string(), (2560, 1440), 1.0f64.to_bits(), Transform::Normal);
         let extended = Screens { outputs: vec![one("DP-1"), one("DP-2")], mirrors: vec![], primary: Some("DP-1".into()) };
         let mirrored = Screens { mirrors: vec![("DP-2".into(), "DP-1".into())], ..extended.clone() };
-        assert!(!screens_changed(&Screens::default(), &extended), "the first look is no change");
-        assert!(!screens_changed(&extended, &extended.clone()));
-        assert!(screens_changed(&extended, &mirrored), "same modes, now mirrored");
-        assert!(screens_changed(&mirrored, &extended));
+        assert!(!screens_changed(None, &extended), "the first look is no change");
+        // The last screen unplugged, then one like it plugged in: a change each time.
+        let none = Screens::default();
+        assert!(screens_changed(Some(&extended), &none));
+        assert!(screens_changed(Some(&none), &extended));
+        assert!(!screens_changed(Some(&extended), &extended.clone()));
+        assert!(screens_changed(Some(&extended), &mirrored), "same modes, now mirrored");
+        assert!(screens_changed(Some(&mirrored), &extended));
         let other_primary = Screens { primary: Some("DP-2".into()), ..extended.clone() };
-        assert!(screens_changed(&extended, &other_primary), "same screens, another primary");
+        assert!(screens_changed(Some(&extended), &other_primary), "same screens, another primary");
+        // Another monitor on the same port: another identity.
+        let swapped = Screens { outputs: vec![one("DP-1/7"), one("DP-2")], ..extended.clone() };
+        assert!(screens_changed(Some(&extended), &swapped));
     }
 
     #[test]
@@ -2936,7 +3024,7 @@ mod tests {
         let tex = draw_blur(&mut renderer, &programs, &scene, 1.0, key, offset, None).expect("the blur draws");
         assert_eq!(tex.full, (64, 64).into());
         assert_eq!(tex.levels.len(), n as usize);
-        let level1 = tex.levels[0].clone();
+        let level1 = tex.levels[0].0.clone();
         assert_eq!(level1.size(), (16, 16).into());
         let px = read(&mut renderer, &level1);
         let row = |y: usize| px[y * 16 + 8];
@@ -3190,6 +3278,14 @@ mod tests {
             let out = ["DP-1", "DP-2", "HDMI-1"][i % 3];
             assert_eq!(g.record(out, t, Duration::from_millis(3), Work::Composite), None);
         }
+    }
+
+    #[test]
+    fn an_unread_capture_costs_what_the_gpu_took() {
+        let ms = Duration::from_millis;
+        assert_eq!(capture_cost(true, ms(3), ms(33)), ms(3), "done by the next capture");
+        assert_eq!(capture_cost(false, ms(3), ms(33)), ms(33), "still running a capture later");
+        assert_eq!(capture_cost(false, ms(3), Duration::from_secs(5)), FLIP_SAMPLE_MAX);
     }
 
     #[test]
