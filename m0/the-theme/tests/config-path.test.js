@@ -179,6 +179,11 @@ const steps = [
         GLib.spawn_command_line_sync(`sh -c 'echo "{\\"x\\": 1}" > ${dir}/hl-other/link.json'`);
     },
     until('an edit through another hard link fires', () => hlFired > hlMark),
+    () => {
+        hlMark = hlFired;
+        GLib.spawn_command_line_sync(`chmod 600 ${dir}/hl-other/link.json`);
+    },
+    until('a chmod through another hard link fires', () => hlFired > hlMark),
     () => GLib.spawn_command_line_sync(`rm ${dir}/hl-other/link.json`),
     until('the poll stops once only one link is left', () => !hlHandle.polling()),
 ];
