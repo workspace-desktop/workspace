@@ -528,7 +528,7 @@ gets blur: not app windows, the wallpaper, the screenshot tool, the system
 prompt, the wallpaper's edit HUD, or the display identify badges. The compositor
 goes by the namespace a layer surface names itself with, so another program can
 claim one of these names and get blur too. It still gets no more than the
-shell does: one blur per screen per frame, blurred surfaces covering at most
+shell does: at most two blurs per screen per frame, blurred surfaces covering at most
 twice the screen's area (the front-most ones first), and the frame-time guard
 below turns blur down if that costs too much. A surface whose transparency is 0
 is opaque and gets no blur. The blur shows only where a surface draws its body:
