@@ -2294,6 +2294,11 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
             let refresh = surface.output.current_mode().map_or(60_000, |m| m.refresh);
             blur_sample = crate::blur::flip_sample(surface.blur_flip.take(), std::time::Instant::now(), refresh)
                 .map(|(cost, work)| (surface.output.name(), cost, work));
+            // A real flip on a screen that is not self-paced (one rebuilt in
+            // place starts that way) means its flip events work again.
+            if !surface.vblankless {
+                flips_back = Some(surface.output.name());
+            }
         }
         surface.watchdog_streak = 0;
         surface.blur_lost_flips = 0;

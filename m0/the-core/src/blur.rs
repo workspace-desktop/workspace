@@ -1008,8 +1008,8 @@ pub fn blur_once<E: RenderElement<GlesRenderer>>(
 
 /// An element drawn at half size around the origin, by reference: how the
 /// scene behind the blurred surfaces goes into the half-size copy without
-/// building it twice. It claims no opaque regions, since rounding may grow them
-/// past what is drawn.
+/// building it twice. Its opaque regions are halved and rounded inward (see
+/// [`halve_opaque`]), so what is fully covered is still skipped there.
 struct Halved<'a, E>(&'a E);
 
 impl<E: Element> Element for Halved<'_, E> {
@@ -1033,6 +1033,11 @@ impl<E: Element> Element for Halved<'_, E> {
         halve(self.0.geometry(scale))
     }
 
+    fn opaque_regions(&self, scale: Scale<f64>) -> smithay::backend::renderer::utils::OpaqueRegions<i32, Physical> {
+        let regions: Vec<Rectangle<i32, Physical>> = self.0.opaque_regions(scale).iter().copied().collect();
+        smithay::backend::renderer::utils::OpaqueRegions::from_slice(&halve_opaque(self.0.geometry(scale), &regions))
+    }
+
     fn alpha(&self) -> f32 {
         self.0.alpha()
     }
@@ -1040,6 +1045,27 @@ impl<E: Element> Element for Halved<'_, E> {
     fn kind(&self) -> Kind {
         self.0.kind()
     }
+}
+
+/// An element's opaque regions (relative to `geo`) at half size, relative to
+/// [`halve`]`(geo)`, rounded inward: each halved region stays inside what the
+/// halved element draws, so the offscreen pass can skip what is under it
+/// without leaving a pixel undrawn.
+fn halve_opaque(geo: Rectangle<i32, Physical>, regions: &[Rectangle<i32, Physical>]) -> Vec<Rectangle<i32, Physical>> {
+    let half = halve(geo);
+    let (gx, gy) = (i64::from(geo.loc.x), i64::from(geo.loc.y));
+    let (hx, hy) = (i64::from(half.loc.x), i64::from(half.loc.y));
+    let c = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    regions
+        .iter()
+        .filter_map(|r| {
+            let (x0, y0) = (gx + i64::from(r.loc.x), gy + i64::from(r.loc.y));
+            let (x1, y1) = (x0 + i64::from(r.size.w), y0 + i64::from(r.size.h));
+            let (x0, y0) = (x0.div_euclid(2) + i64::from(x0.rem_euclid(2) != 0), y0.div_euclid(2) + i64::from(y0.rem_euclid(2) != 0));
+            let (x1, y1) = (x1.div_euclid(2), y1.div_euclid(2));
+            (x1 > x0 && y1 > y0).then(|| Rectangle::new((c(x0 - hx), c(y0 - hy)).into(), (c(x1 - x0), c(y1 - y0)).into()))
+        })
+        .collect()
 }
 
 impl<R: Renderer, E: RenderElement<R>> RenderElement<R> for Halved<'_, E> {
@@ -2669,6 +2695,27 @@ mod tests {
         // Other screens are not affected by it, and flips coming back allow a retry.
         st.flips_resumed("DP-1");
         assert!(st.may_retry());
+    }
+
+    #[test]
+    fn halved_opaque_regions_stay_inside_what_is_drawn() {
+        // An opaque window at an odd place: its halved opaque area rounds in.
+        let geo = r(101, 51, 300, 200);
+        let half = halve(geo);
+        let opaque = halve_opaque(geo, &[Rectangle::from_size(geo.size)]);
+        assert_eq!(opaque.len(), 1);
+        let o = opaque[0];
+        // Absolute, the region lies inside the halved geometry.
+        assert!(half.loc.x + o.loc.x >= half.loc.x && half.loc.y + o.loc.y >= half.loc.y);
+        assert!(o.loc.x + o.size.w <= half.size.w && o.loc.y + o.size.h <= half.size.h);
+        assert_eq!((half.loc.x + o.loc.x, half.loc.y + o.loc.y), (51, 26), "ceil of 50.5 and 25.5");
+        assert_eq!((half.loc.x + o.loc.x + o.size.w, half.loc.y + o.loc.y + o.size.h), (200, 125), "floor of 200.5 and 125.5");
+        // A one-pixel strip vanishes rather than growing.
+        assert!(halve_opaque(r(1, 0, 10, 10), &[r(3, 0, 1, 10)]).is_empty());
+        // Negative positions round inward too.
+        let neg = halve_opaque(r(-7, -7, 10, 10), &[Rectangle::from_size((10, 10).into())]);
+        let nh = halve(r(-7, -7, 10, 10));
+        assert_eq!((nh.loc.x + neg[0].loc.x, nh.loc.x + neg[0].loc.x + neg[0].size.w), (-3, 1));
     }
 
     #[test]

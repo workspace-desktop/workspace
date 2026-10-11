@@ -536,6 +536,16 @@ fn follow_fallback(handle: &LoopHandle<'static, CalloopData>) {
                 std::thread::sleep(POLL);
                 continue;
             };
+            if last.as_ref().is_none_or(|(path, _)| *path != active) {
+                // A fallback just became the one in use. The watched config
+                // may only be between an editor's move and write: wait the
+                // same grace as for a removal, and go on only if it still is.
+                std::thread::sleep(GRACE);
+                if fallback_in_use().as_ref() != Some(&active) {
+                    last = None;
+                    continue;
+                }
+            }
             let mut now = stamp(Some(&active));
             let changed = match &last {
                 // Just became the one in use (or the Core just started): take
