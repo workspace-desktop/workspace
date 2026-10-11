@@ -1920,7 +1920,10 @@ where
     // Whatever this frame dropped (replaced on a resize, swept, failed, blur
     // turned off), the renderers delete now.
     clean_dropped(state, Some(renderer));
-    sync_blur_stats(state);
+    // A live frame's backend publishes the snapshot right after it records the
+    // frame; publishing here would take that 250 ms slot first. A capture has
+    // no such publication after it.
+    sync_blur_stats(state, pass == Pass::Capture);
     if pass == Pass::Live {
         let active = blur_active(cfg.enabled, state.blur.guard.level(), &state.blur.capable);
         publish(state, active);
@@ -2641,7 +2644,7 @@ pub fn outputs_changed(state: &mut TheCore) {
     let alive: Vec<String> = state.space.outputs().map(output_key).collect();
     state.blur.sweep(Instant::now(), &alive);
     clean_dropped(state, None);
-    sync_blur_stats(state);
+    sync_blur_stats(state, true);
     let active = blur_active(blur_config().enabled, state.blur.guard.level(), &state.blur.capable);
     publish(state, active);
 }
@@ -2651,20 +2654,23 @@ pub fn outputs_changed(state: &mut TheCore) {
 /// published snapshot is published. GetStats serves a snapshot that frames
 /// publish at most every 250 ms; the blur changes its figures also where no
 /// frame follows (blur turned off, textures expiring on an idle desktop, the
-/// last screen gone, a screencast of a still screen), so a change that comes
-/// too soon after the last snapshot is published by a timer once that time
-/// is up.
-fn sync_blur_stats(state: &mut TheCore) {
+/// last screen gone, a screencast of a still screen). With `now` the change is
+/// published at once when that limit allows; otherwise, or within a live
+/// frame (whose backend publishes right after recording the frame), a timer
+/// publishes it once the limit is up, in case nothing else does.
+fn sync_blur_stats(state: &mut TheCore, now: bool) {
     use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
     state.perf.blur_kib = (state.blur.texture_bytes() / 1024) as u64;
     let figures = (state.perf.blur_kib, state.perf.blur_redraws);
     if state.blur.stats_published == Some(figures) {
         return;
     }
-    if let Some(json) = state.perf.stats_json_if_stale() {
-        state.shared.set_stats_json(json);
-        state.blur.stats_published = Some(figures);
-        return;
+    if now {
+        if let Some(json) = state.perf.stats_json_if_stale() {
+            state.shared.set_stats_json(json);
+            state.blur.stats_published = Some(figures);
+            return;
+        }
     }
     if state.blur.stats_timer_armed {
         return;
@@ -2724,7 +2730,7 @@ fn arm_expiry(state: &mut TheCore) {
         state.blur.expiry_armed = None;
         state.blur.expire(Instant::now());
         clean_dropped(state, None);
-        sync_blur_stats(state);
+        sync_blur_stats(state, true);
         arm_expiry(state);
         TimeoutAction::Drop
     });
