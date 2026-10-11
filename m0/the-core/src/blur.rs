@@ -1834,6 +1834,13 @@ where
     // Whatever this frame dropped (replaced on a resize, swept, failed, blur
     // turned off), the renderers delete now.
     clean_dropped(state, Some(renderer));
+    if pass == Pass::Capture && redrew.is_some() {
+        // GetStats is published by live frames; a screencast of an idle screen
+        // has none, so its blur work is published here.
+        if let Some(json) = state.perf.stats_json_if_stale() {
+            state.shared.set_stats_json(json);
+        }
+    }
     if pass == Pass::Live {
         state.perf.blur_kib = (state.blur.texture_bytes() / 1024) as u64;
         let active = blur_active(cfg.enabled, state.blur.guard.level(), &state.blur.capable);
