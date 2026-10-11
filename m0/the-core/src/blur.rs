@@ -1554,9 +1554,13 @@ impl BlurState {
         self.slots.retain(|(name, _), _| outputs.contains_key(name));
         self.capable.retain(|name, _| alive.contains(name));
         self.degraded.retain(|name, _| alive.contains(name));
-        // A capture of a screen that went away waits for nothing that matters,
-        // and its cap would land on the screens that are left.
-        self.capture_fences.retain(|(k, _, _, _)| k.strip_prefix("capture:").is_some_and(|o| alive.iter().any(|a| a == o)));
+        // Blur work of a screen that went away (a live frame's or a capture's)
+        // waits for nothing that matters, and its cap would land on the screens
+        // that are left; the others' stays until the fence check records it.
+        self.capture_fences.retain(|(k, _, _, _)| {
+            let screen = k.strip_prefix("capture:").unwrap_or(k);
+            alive.iter().any(|a| a == screen)
+        });
         self.texture_bytes() != before
     }
 }
@@ -3044,6 +3048,25 @@ mod tests {
         assert!(fully_opaque(size, [r(0, 0, 400, 150), r(0, 150, 400, 150)].into_iter()), "in pieces");
         assert!(!fully_opaque(size, [r(0, 0, 400, 299)].into_iter()), "one row shows through");
         assert!(!fully_opaque(size, std::iter::empty()));
+    }
+
+    #[test]
+    fn waiting_fences_of_live_screens_survive_the_sweep() {
+        use smithay::backend::renderer::sync::SyncPoint;
+        let t0 = Instant::now();
+        let mut st = BlurState::default();
+        // A skipped live frame's blur (plain key), a capture's, and one of a
+        // screen that went away.
+        st.capture_fences.push_back(("DP-1/1".into(), t0, Work::Redraw, SyncPoint::signaled()));
+        st.capture_fences.push_back(("capture:DP-1/1".into(), t0, Work::Redraw, SyncPoint::signaled()));
+        st.capture_fences.push_back(("HDMI-1/2".into(), t0, Work::Redraw, SyncPoint::signaled()));
+        st.sweep(t0, &["DP-1/1".to_string()]);
+        let kept: Vec<&str> = st.capture_fences.iter().map(|(k, _, _, _)| k.as_str()).collect();
+        assert_eq!(kept, ["DP-1/1", "capture:DP-1/1"]);
+        // And once reached, each is charged its time.
+        for (_, started, _, sync) in &st.capture_fences {
+            assert!(fence_cost(sync.is_reached(), started.elapsed()).is_some());
+        }
     }
 
     #[test]
