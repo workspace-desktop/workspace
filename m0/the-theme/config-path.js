@@ -74,6 +74,22 @@ function resolvePath(path) {
 }
 
 // ATTRIBUTE_CHANGED: a config that was unreadable becomes readable by chmod.
+// A signature (inode, mtime, size) of a regular file with more than one
+// hard link, else null (missing, one link, or not a regular file).
+function linkSignature(path) {
+    try {
+        const info = Gio.File.new_for_path(path).query_info(
+            'unix::nlink,unix::inode,time::modified,time::modified-usec,standard::size,standard::type',
+            Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+        if (info.get_file_type() !== Gio.FileType.REGULAR) return null;
+        if (info.get_attribute_uint32('unix::nlink') < 2) return null;
+        return [info.get_attribute_uint64('unix::inode'), info.get_attribute_uint64('time::modified'),
+            info.get_attribute_uint32('time::modified-usec'), info.get_size()].join(':');
+    } catch (e) {
+        return null;
+    }
+}
+
 const WATCHED_EVENTS = () => {
     const E = Gio.FileMonitorEvent;
     return [E.CHANGES_DONE_HINT, E.CREATED, E.DELETED, E.RENAMED, E.MOVED_IN, E.MOVED_OUT,
@@ -105,10 +121,12 @@ const GONE_EVENTS = () => {
  * child appears the watches move down, until the file's own directory is
  * watched. When a watch cannot be set up (the inotify watch limit, for one),
  * a single 30 s timer retries it and reloads, and stops once every watch is
- * up. Returns an object holding the monitors; the caller must keep it (GC
- * would stop the watch).
+ * up. A wanted file with more than one hard link is also compared by inode,
+ * mtime and size every `pollMs` (2 s), only while such a file exists: an
+ * edit through another link raises no event here. Returns an object holding
+ * the monitors; the caller must keep it (GC would stop the watch).
  */
-export function watchPaths(getPaths, onChange, { delayMs = 200, ensureDirs = [], retrySeconds = 30 } = {}) {
+export function watchPaths(getPaths, onChange, { delayMs = 200, ensureDirs = [], retrySeconds = 30, pollMs = 2000 } = {}) {
     for (const d of ensureDirs) {
         try {
             GLib.mkdir_with_parents(d, 0o755);
@@ -116,9 +134,19 @@ export function watchPaths(getPaths, onChange, { delayMs = 200, ensureDirs = [],
     }
     // `wanted`: files whose events matter. `awaited`: missing directories
     // whose creation (seen from their nearest existing ancestor) matters.
-    const handle = { monitors: new Map(), wanted: new Set(), awaited: new Set(), retrying: () => retry !== 0 };
+    const handle = {
+        monitors: new Map(), wanted: new Set(), awaited: new Set(),
+        retrying: () => retry !== 0,
+        polling: () => poll !== 0,
+    };
     let debounce = 0;
     let retry = 0;
+    // Hard links: an edit through another link to the same file raises no
+    // event in the directory watched here, so while a wanted file has more
+    // than one link its metadata is compared every `pollMs`. One timer,
+    // armed only while such a file exists.
+    let poll = 0;
+    const linkedSigs = new Map(); // real path to its linkSignature()
     const run = () => {
         try {
             onChange();
@@ -193,6 +221,27 @@ export function watchPaths(getPaths, onChange, { delayMs = 200, ensureDirs = [],
                 failed = true;
                 log(`[config-path] cannot watch ${d}: ${e.message}; retrying every ${retrySeconds} s`);
             }
+        }
+        // Hard-linked wanted files: (re)seed their signatures and arm or stop
+        // the poll.
+        linkedSigs.clear();
+        for (const p of wanted) {
+            const s = linkSignature(p);
+            if (s) linkedSigs.set(p, s);
+        }
+        if (linkedSigs.size && !poll) {
+            poll = GLib.timeout_add(GLib.PRIORITY_LOW, pollMs, () => {
+                for (const [p, sig] of linkedSigs) {
+                    if (linkSignature(p) === sig) continue;
+                    schedule(); // refresh re-seeds, and stops the poll if no hard link is left
+                    break;
+                }
+                if (!linkedSigs.size) poll = 0;
+                return poll ? GLib.SOURCE_CONTINUE : GLib.SOURCE_REMOVE;
+            });
+        } else if (!linkedSigs.size && poll) {
+            GLib.source_remove(poll);
+            poll = 0;
         }
         // A missed change cannot be seen without the watch, so each retry
         // also reloads.

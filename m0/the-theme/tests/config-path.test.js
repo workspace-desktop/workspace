@@ -79,6 +79,16 @@ let dotMark = 0;
 const dotHandle = watchPaths(() => [`${dir}/cfg/theshell/c.json`], () => dotFired++, { delayMs: 50 });
 check('the real directory behind a symlinked one is watched', dotHandle.monitors.has(`${dir}/dotA/theshell`));
 check('the symlink itself is watched in its parent', dotHandle.wanted.has(`${dir}/cfg`) && dotHandle.monitors.has(dir));
+// A hard-linked config edited through its other link raises no event in the
+// watched directory: the metadata poll sees it, and stops with the last link.
+GLib.mkdir_with_parents(`${dir}/hl`, 0o755);
+GLib.mkdir_with_parents(`${dir}/hl-other`, 0o755);
+GLib.file_set_contents(`${dir}/hl/c.json`, '{}');
+GLib.spawn_command_line_sync(`ln ${dir}/hl/c.json ${dir}/hl-other/link.json`);
+let hlFired = 0;
+let hlMark = 0;
+const hlHandle = watchPaths(() => [`${dir}/hl/c.json`], () => hlFired++, { delayMs: 50, pollMs: 200 });
+check('a hard-linked file arms the poll', hlHandle.polling());
 const loop = new GLib.MainLoop(null, false);
 const override = `${dir}/override/config.json`;
 const elsewhere = `${dir}/elsewhere`;
@@ -163,6 +173,14 @@ const steps = [
         GLib.file_set_contents(`${dir}/dotB/theshell/c.json`, '{"b":1}');
     },
     until('a write in the new target fires', () => dotFired > dotMark),
+    () => {
+        hlMark = hlFired;
+        // In place through the other link: same inode, an event only there.
+        GLib.spawn_command_line_sync(`sh -c 'echo "{\\"x\\": 1}" > ${dir}/hl-other/link.json'`);
+    },
+    until('an edit through another hard link fires', () => hlFired > hlMark),
+    () => GLib.spawn_command_line_sync(`rm ${dir}/hl-other/link.json`),
+    until('the poll stops once only one link is left', () => !hlHandle.polling()),
 ];
 function move(from, to) {
     GLib.spawn_command_line_sync(`mv ${from} ${to}`);
@@ -195,7 +213,7 @@ GLib.timeout_add(GLib.PRIORITY_DEFAULT, TICK_MS, () => {
     return GLib.SOURCE_REMOVE;
 });
 loop.run();
-for (const h of [handle, lateHandle, flakyHandle, replHandle, dotHandle]) for (const m of h.monitors.values()) m.cancel();
+for (const h of [handle, lateHandle, flakyHandle, replHandle, dotHandle, hlHandle]) for (const m of h.monitors.values()) m.cancel();
 GLib.spawn_command_line_sync(`rm -rf ${dir}`);
 
 if (failures) {
