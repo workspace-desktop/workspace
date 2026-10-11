@@ -447,8 +447,10 @@ pub fn capture_offscreen(
     // only then).
     let drew = matches!(&rendered, Ok((d, _)) if !d.is_empty());
     let sync = rendered.as_ref().ok().map(|(_, s)| s.clone());
-    // Whether the pixels were read back, which waits for the GPU.
+    // Whether the pixels were read back, which waits for the GPU, and how long
+    // the blur work took up to then (not what the sink does with the pixels).
     let mut read_back = false;
+    let mut blur_took = None;
     let done = 'capture: {
         let damage = match rendered {
             Ok((d, _)) => d,
@@ -505,15 +507,17 @@ pub fn capture_offscreen(
                 break 'capture false;
             }
         };
-        sink.pixels(bytes, copy_rect.size);
         read_back = true;
+        blur_took = Some(blur_started.elapsed());
+        sink.pixels(bytes, copy_rect.size);
         true
     };
     // The blur work is timed through the read-back, which waits for the GPU;
     // without one, by checking its render's sync point on a timer, never
     // waiting on it.
     let waited = if read_back { None } else { sync };
-    crate::blur::note_capture(state, output, blur_started, blur_work, drew, waited);
+    let blur_took = blur_took.unwrap_or_else(|| blur_started.elapsed());
+    crate::blur::note_capture(state, output, blur_started, blur_took, blur_work, drew, waited);
     if blur_work == Some(crate::blur::Work::Redraw) {
         // The capture drew a throwaway blur: have its textures deleted now.
         let _ = renderer.cleanup_texture_cache();

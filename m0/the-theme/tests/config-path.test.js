@@ -148,9 +148,10 @@ const steps = [
     },
     until('a file in the new directory fires', () => replFired > replMark),
     () => {
+        replMark = replFired;
         GLib.spawn_command_line_sync(`chmod 000 ${repl}/c.json`);
     },
-    until('making the file unreadable fires', () => replFired > replMark + 1),
+    until('making the file unreadable fires', () => replFired > replMark),
     () => {
         replMark = replFired;
         GLib.spawn_command_line_sync(`chmod 644 ${repl}/c.json`);
