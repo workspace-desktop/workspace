@@ -1469,10 +1469,11 @@ pub struct BlurState {
     capture_fences: VecDeque<(String, Instant, Work, smithay::backend::renderer::sync::SyncPoint)>,
     /// Whether the timer that checks them runs.
     fence_check_armed: bool,
-    /// The blur figures (`blur_kib`, `blur_redraws`) in the last GetStats
+    /// The blur figures (`blur_kib`, `blur_redraws`, and the overview's
+    /// `backdrop_blurs`, which a re-blur can change alone) in the last GetStats
     /// snapshot the blur published, and whether a timer will publish newer
     /// ones (see [`sync_blur_stats`]).
-    stats_published: Option<(u64, u64)>,
+    stats_published: Option<(u64, u64, u64)>,
     stats_timer_armed: bool,
     /// The sync point after a capture's throwaway blur chain (see
     /// [`take_capture_chain_sync`]).
@@ -2735,7 +2736,7 @@ pub(crate) fn sync_blur_stats(state: &mut TheCore, now: bool) {
     use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
     // The overview's backdrops and wallpaper copies count too (crate::backdrop).
     state.perf.blur_kib = ((state.blur.texture_bytes() + state.backdrop.texture_bytes()) / 1024) as u64;
-    let figures = (state.perf.blur_kib, state.perf.blur_redraws);
+    let figures = (state.perf.blur_kib, state.perf.blur_redraws, state.perf.backdrop_blurs);
     if state.blur.stats_published == Some(figures) {
         return;
     }
@@ -2754,7 +2755,7 @@ pub(crate) fn sync_blur_stats(state: &mut TheCore, now: bool) {
         state.blur.stats_timer_armed = false;
         let json = state.perf.stats_json();
         state.shared.set_stats_json(json);
-        state.blur.stats_published = Some((state.perf.blur_kib, state.perf.blur_redraws));
+        state.blur.stats_published = Some((state.perf.blur_kib, state.perf.blur_redraws, state.perf.backdrop_blurs));
         TimeoutAction::Drop
     });
     state.blur.stats_timer_armed = armed.is_ok();

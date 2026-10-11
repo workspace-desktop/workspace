@@ -858,60 +858,105 @@ const SNAPSHOT_RETRY: Duration = Duration::from_secs(5);
 /// Element slots for the copies, after the backdrop's own.
 const SNAPSHOT_SLOT_BASE: usize = 1 << 20;
 
-/// Which workspaces have their own wallpaper: `wallpaper.workspaces` in
-/// config.json by workspace index, as the text of each override. Workspaces with
-/// the same text (or none) show the same picture on a screen.
+/// The `wallpaper` config, resolved the way the-wallpaper resolves it
+/// (`contentKey` in the-wallpaper/wallpaper.js): what a workspace shows on a
+/// screen in a theme. Two workspaces with the same [`WsWallpapers::key`] show the
+/// same picture there, and a copy keyed by it is stale once it is no one's.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WsWallpapers {
-    overrides: HashMap<usize, String>,
-    /// The rest of the `wallpaper` config: what a workspace without an
-    /// override shows. A copy of such a workspace is of this.
-    global: String,
+    /// The `wallpaper` object (`Null` without one).
+    wp: serde_json::Value,
+    /// Some workspace has an override (copies are needed at all).
+    any: bool,
+}
+
+/// One image entry for `theme`: a string for both themes, or `{ light, dark }`
+/// (the theme's, else light, else dark). As pickThemed in wallpaper.js.
+fn pick_themed(entry: Option<&serde_json::Value>, theme: &str) -> Option<String> {
+    match entry? {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Object(o) => [theme, "light", "dark"]
+            .iter()
+            .find_map(|k| o.get(*k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
+/// A `{ default, outputs }` scope for a screen and theme: the screen's entry,
+/// else the default. As imageInScope in wallpaper.js.
+fn image_in_scope(scope: Option<&serde_json::Value>, connector: &str, theme: &str) -> Option<String> {
+    let scope = scope?.as_object()?;
+    let outputs = scope.get("outputs").and_then(|o| o.as_object());
+    pick_themed(outputs.and_then(|o| o.get(connector)), theme).or_else(|| pick_themed(scope.get("default"), theme))
 }
 
 impl WsWallpapers {
-    /// What workspace `ws` shows, as a picture key: its override, or the global
-    /// wallpaper config. Workspaces with the same key show the same picture,
-    /// and a copy keyed by it is stale once the key is not anyone's.
-    pub fn key(&self, ws: usize) -> String {
-        match self.overrides.get(&ws) {
-            Some(text) => format!("ws:{text}"),
-            None => format!("global:{}", self.global),
+    /// The theme the wallpaper resolves in: its own `theme` when set, else the
+    /// desktop's.
+    fn theme(&self, dark: bool) -> &'static str {
+        match self.wp.get("theme").and_then(|t| t.as_str()) {
+            Some("dark") => "dark",
+            Some("light") => "light",
+            _ if dark => "dark",
+            _ => "light",
         }
+    }
+
+    /// What workspace `ws` shows on the screen `connector` in the desktop theme
+    /// (`dark`): its override for that screen and theme, else the global source
+    /// (a folder, or the screen's image).
+    pub fn key(&self, ws: usize, connector: &str, dark: bool) -> String {
+        let theme = self.theme(dark);
+        let wss = self.wp.get("workspaces").and_then(|w| w.as_object());
+        if let Some(path) = image_in_scope(wss.and_then(|w| w.get(&ws.to_string())), connector, theme) {
+            return format!("ws:{path}");
+        }
+        let source = match self.wp.get("source").and_then(|s| s.as_str()) {
+            Some("folder") => "folder",
+            Some("image") => "image",
+            _ => {
+                let any_image = pick_themed(self.wp.get("default"), "light").is_some()
+                    || self
+                        .wp
+                        .get("outputs")
+                        .and_then(|o| o.as_object())
+                        .is_some_and(|o| o.values().any(|v| pick_themed(Some(v), "light").is_some()));
+                if any_image {
+                    "image"
+                } else {
+                    "folder"
+                }
+            }
+        };
+        if source == "folder" {
+            let folder = self.wp.get("folder");
+            let dir = folder.and_then(|f| f.get(theme)).and_then(|d| d.as_str()).unwrap_or("");
+            let rotation = folder.and_then(|f| f.get("rotation")).and_then(|r| r.as_str()).unwrap_or("");
+            return format!("folder:{theme}:{dir}:{rotation}");
+        }
+        format!("img:{}", image_in_scope(Some(&self.wp), connector, theme).unwrap_or_default())
     }
 
     pub fn any(&self) -> bool {
-        !self.overrides.is_empty()
+        self.any
     }
 
-    /// Whether workspaces `a` and `b` show the same picture (no allocation, for
-    /// every card of every frame).
-    pub fn same_picture(&self, a: usize, b: usize) -> bool {
-        self.overrides.get(&a) == self.overrides.get(&b)
+    /// Whether workspaces `a` and `b` show the same picture on `connector`.
+    pub fn same_picture(&self, a: usize, b: usize, connector: &str, dark: bool) -> bool {
+        a == b || !self.any || self.key(a, connector, dark) == self.key(b, connector, dark)
     }
 }
 
-/// Read `wallpaper.workspaces` from a config document. Keys that are not
-/// workspace indices and null values are skipped; at most 64 overrides count.
+/// Read the `wallpaper` config. A workspace override counts when its key is a
+/// workspace index and its value not null; at most 64 are looked at.
 pub fn parse_ws_wallpapers(doc: &serde_json::Value) -> WsWallpapers {
-    let mut overrides = HashMap::new();
-    let map = doc.get("wallpaper").and_then(|w| w.get("workspaces")).and_then(|w| w.as_object());
-    for (k, v) in map.into_iter().flatten().take(64) {
-        let Ok(ws) = k.parse::<usize>() else { continue };
-        if !v.is_null() {
-            overrides.insert(ws, v.to_string());
-        }
-    }
-    let global = doc
-        .get("wallpaper")
+    let wp = doc.get("wallpaper").filter(|w| w.is_object()).cloned().unwrap_or(serde_json::Value::Null);
+    let any = wp
+        .get("workspaces")
         .and_then(|w| w.as_object())
-        .map(|w| {
-            let mut w = w.clone();
-            w.remove("workspaces");
-            serde_json::Value::Object(w).to_string()
-        })
-        .unwrap_or_default();
-    WsWallpapers { overrides, global }
+        .is_some_and(|m| m.iter().take(64).any(|(k, v)| k.parse::<usize>().is_ok() && !v.is_null()));
+    WsWallpapers { wp, any }
 }
 
 /// The per-workspace wallpaper overrides, re-read after a config change.
@@ -1079,8 +1124,9 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
     // theme; the next switch back takes fresh ones), go.
     state.backdrop.touch(&okey, now);
     {
-        let keys: Vec<String> = (0..state.workspaces.len()).map(|i| cfg.key(i)).collect();
+        let connector = output.name();
         let dark = state.overview.dark;
+        let keys: Vec<String> = (0..state.workspaces.len()).map(|i| cfg.key(i, &connector, dark)).collect();
         let before = state.backdrop.snaps.len();
         // This screen's copies of another size (a mode or rotation change) would
         // stretch: they go too, and are taken again at the new size.
@@ -1118,7 +1164,7 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
     }
     // Kept means a copy of the picture showing now exists for this renderer; the
     // purge above may have dropped it.
-    let showing_key = (okey.clone(), cfg.key(active), state.overview.dark);
+    let showing_key = (okey.clone(), cfg.key(active, &output.name(), state.overview.dark), state.overview.dark);
     if watch.kept && state.backdrop.snaps.contains_key(&showing_key) {
         return;
     }
@@ -1205,13 +1251,14 @@ pub fn card_picture(
     oscale: f64,
 ) -> CardPicture {
     let cfg = ws_wallpapers();
-    if cfg.same_picture(ws, state.active_workspace) {
+    let connector = output.name();
+    if cfg.same_picture(ws, state.active_workspace, &connector, state.overview.dark) {
         return CardPicture::Live;
     }
     let name = crate::blur::output_key(output);
     let context = renderer.context_id();
     state.backdrop.touch(&(name.clone(), context.clone()), Instant::now());
-    let key = ((name.clone(), context.clone()), cfg.key(ws), state.overview.dark);
+    let key = ((name.clone(), context.clone()), cfg.key(ws, &connector, state.overview.dark), state.overview.dark);
     let full = output_full(output);
     let Some(snap) = state
         .backdrop
@@ -1615,7 +1662,7 @@ mod tests {
 
     #[test]
     fn workspace_overrides_from_config() {
-        let doc = serde_json::json!({ "wallpaper": { "workspaces": {
+        let doc = serde_json::json!({ "wallpaper": { "default": "/g.png", "workspaces": {
             "1": { "default": "/a.png" },
             "2": { "default": "/a.png" },
             "x": { "default": "/b.png" },
@@ -1623,12 +1670,35 @@ mod tests {
         } } });
         let w = parse_ws_wallpapers(&doc);
         assert!(w.any());
-        assert!(w.key(0).starts_with("global:"), "no override shows the global wallpaper");
-        assert!(w.key(1).starts_with("ws:"));
-        assert_eq!(w.key(1), w.key(2), "the same override is the same picture");
-        assert_eq!(w.key(3), w.key(0), "null is no override");
+        let key = |ws| w.key(ws, "DP-1", true);
+        assert_eq!(key(0), "img:/g.png", "no override shows the global wallpaper");
+        assert_eq!(key(1), "ws:/a.png");
+        assert_eq!(key(1), key(2), "the same override is the same picture");
+        assert_eq!(key(3), key(0), "null is no override");
         assert!(!parse_ws_wallpapers(&serde_json::json!({})).any());
         assert!(!parse_ws_wallpapers(&serde_json::json!({ "wallpaper": { "workspaces": [1, 2] } })).any());
+    }
+
+    /// The picture is resolved per screen and theme, as the-wallpaper does: an
+    /// override for another screen leaves this one on the global wallpaper, and
+    /// a themed entry follows the theme.
+    #[test]
+    fn pictures_resolve_per_screen_and_theme() {
+        let w = parse_ws_wallpapers(&serde_json::json!({ "wallpaper": {
+            "default": { "light": "/day.png", "dark": "/night.png" },
+            "workspaces": { "1": { "outputs": { "HDMI-A-1": "/side.png" } } }
+        } }));
+        assert!(w.same_picture(0, 1, "DP-1", true), "an override for another screen changes nothing here");
+        assert!(!w.same_picture(0, 1, "HDMI-A-1", true));
+        assert_eq!(w.key(0, "DP-1", true), "img:/night.png");
+        assert_eq!(w.key(0, "DP-1", false), "img:/day.png");
+        // An explicit wallpaper theme wins over the desktop's.
+        let fixed = parse_ws_wallpapers(&serde_json::json!({ "wallpaper": {
+            "theme": "light", "default": { "light": "/day.png", "dark": "/night.png" } } }));
+        assert_eq!(fixed.key(0, "DP-1", true), "img:/day.png");
+        // No image configured: the folder source.
+        let folder = parse_ws_wallpapers(&serde_json::json!({ "wallpaper": { "folder": { "dark": "/walls" } } }));
+        assert!(folder.key(0, "DP-1", true).starts_with("folder:dark:/walls"));
     }
 
     #[test]
@@ -1825,9 +1895,9 @@ mod tests {
             "default": "/a.png", "workspaces": { "1": { "default": "/b.png" } } } }));
         let two = parse_ws_wallpapers(&serde_json::json!({ "wallpaper": {
             "default": "/c.png", "workspaces": { "1": { "default": "/b.png" } } } }));
-        assert_ne!(one.key(0), two.key(0), "a new global wallpaper is a new picture");
-        assert_eq!(one.key(1), two.key(1), "an override that stayed is the same picture");
-        assert!(one.same_picture(0, 2) && !one.same_picture(0, 1));
+        assert_ne!(one.key(0, "DP-1", true), two.key(0, "DP-1", true), "a new global wallpaper is a new picture");
+        assert_eq!(one.key(1, "DP-1", true), two.key(1, "DP-1", true), "an override that stayed is the same picture");
+        assert!(one.same_picture(0, 2, "DP-1", true) && !one.same_picture(0, 1, "DP-1", true));
     }
 
     #[test]

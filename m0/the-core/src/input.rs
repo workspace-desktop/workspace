@@ -990,11 +990,7 @@ impl TheCore {
                     // silently strands that popover on the seat's grab stack.
                     self.dismiss_popup_grab();
                     self.pending_overview_releases.insert(button);
-                    // During the app grid's entry motion presses are swallowed and
-                    // act on nothing: the picker's targets are not on screen any more,
-                    // the grid's not yet (it takes the pointer once settled).
-                    let grid_entering = self.overview.app_grid && self.overview_anim_active();
-                    if button == BTN_LEFT && self.overview_showing() && !grid_entering {
+                    if button == BTN_LEFT && self.overview_showing() {
                         // The overview rects are in the pointer's OUTPUT-local
                         // space; resolve that output and shift loc into it.
                         let gp = smithay::utils::Point::<i32, smithay::utils::Logical>::from((gloc.x as i32, gloc.y as i32));
@@ -1027,7 +1023,15 @@ impl TheCore {
                             .map(|g| smithay::utils::Point::<f64, smithay::utils::Logical>::from((gloc.x - g.loc.x as f64, gloc.y - g.loc.y as f64)))
                             .unwrap_or(gloc);
                         let size = out_geo.map(|g| g.size);
-                        if let Some(size) = size {
+                        // During the app grid's entry motion presses on the grid's
+                        // screen are swallowed and act on nothing: the picker's
+                        // targets are not on screen there any more, the grid's not
+                        // yet (it takes the pointer once settled). The other screens
+                        // stay in the picker and keep their clicks.
+                        let grid_entering = self.overview.app_grid
+                            && self.overview_anim_active()
+                            && hit_output.as_ref().is_some_and(|o| self.grid_output().is_some_and(|g| g == *o));
+                        if let Some(size) = size.filter(|_| !grid_entering) {
                             // Ask the SAME question the renderer asked for this screen:
                             // a strip that was not drawn must not be clickable.
                             let ws_count = hit_output
