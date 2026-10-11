@@ -1453,13 +1453,16 @@ impl BlurState {
     }
 
     /// Drop what outputs that are gone, or idle, hold.
-    fn sweep(&mut self, now: Instant, alive: &[String]) {
+    /// True when it dropped textures, which the renderers then have to delete.
+    fn sweep(&mut self, now: Instant, alive: &[String]) -> bool {
+        let before = self.texture_bytes();
         self.outputs
             .retain(|name, o| alive.iter().any(|a| a == screen_of(name)) && o.kept(now));
         let outputs = &self.outputs;
         self.slots.retain(|(name, _), _| outputs.contains_key(name));
         self.capable.retain(|name, _| alive.contains(name));
         self.degraded.retain(|name, _| alive.contains(name));
+        self.texture_bytes() != before
     }
 }
 
@@ -1604,6 +1607,20 @@ pub fn lost_flips_mean_slow_blur(blur_lost: u32, streak: u32, virtual_gpu: bool)
 
 /// The most one flip's latency counts for.
 const FLIP_SAMPLE_MAX: Duration = Duration::from_secs(1);
+
+/// Called after a capture (screenshot or screencopy frame) of `output` that
+/// drew its own blur: `took` is the time from its start until its render was
+/// submitted. Captures have their own sample stream per output, and count in
+/// the guard's all-screens share, so a screencast that keeps forcing blur
+/// redraws the screen itself never needs is still seen.
+pub fn note_capture(state: &mut TheCore, output: &Output, took: Duration, work: Option<Work>) {
+    if work != Some(Work::Redraw) {
+        return;
+    }
+    if state.blur.note_frame(&format!("capture:{}", output.name()), took, work) {
+        state.queue_redraw();
+    }
+}
 
 /// Called by the winit backend after a live frame on `output` was presented:
 /// `took` is its cost as [`flip_cost`] gives it, `work` the blur work it did
@@ -1840,7 +1857,11 @@ where
         state.blur.outputs_seen = outputs_now;
         let alive: Vec<String> =
             state.space.outputs().map(|o| o.name()).chain(state.displays.mirrors.keys().cloned()).chain([name.clone()]).collect();
-        state.blur.sweep(now, &alive);
+        if state.blur.sweep(now, &alive) {
+            // A screen that went away took its textures along: delete them now,
+            // whichever GPU they were on.
+            clean_renderers(state, Some(renderer));
+        }
     }
     let level = state.blur.guard.level();
     if !cfg.enabled || level == GuardLevel::Off {
@@ -2306,7 +2327,8 @@ fn chain<E: RenderElement<GlesRenderer>>(
             // blur frame), or the screen changed since: a throwaway blur, with a
             // generation no live frame uses.
             _ => match draw_blur(renderer, programs, below, scale, key, job.offset, None) {
-                Ok(tex) if !tex.levels.is_empty() => Some(cached(&tex, u64::MAX)),
+                // A throwaway blur is blur work like a live redraw.
+                Ok(tex) if !tex.levels.is_empty() => Some(Chain { redrew: true, ..cached(&tex, u64::MAX) }),
                 Ok(_) => None,
                 Err(e) => {
                     tracing::warn!(output = %job.name, error = ?e, "blur: drawing the blur for a capture failed");
@@ -2737,6 +2759,17 @@ mod tests {
     }
 
     #[test]
+    fn a_swept_screen_reports_its_dropped_textures() {
+        let t0 = Instant::now();
+        let mut st = BlurState::default();
+        st.outputs.insert("DP-1".into(), OutputBlur::new(ContextId::new(), (64, 64), 1.0, t0));
+        // Nothing held yet: nothing to clean.
+        assert!(!st.sweep(t0, &["DP-1".to_string()]));
+        assert!(!st.sweep(t0, &[]), "an entry without textures goes quietly");
+        assert!(st.outputs.is_empty());
+    }
+
+    #[test]
     fn halving_leaves_no_gaps() {
         let a = r(101, 0, 51, 10);
         let b = r(152, 0, 51, 10);
@@ -2912,6 +2945,16 @@ mod tests {
             assert_eq!(at(48, 2)[3], 0, "no blur where the surface draws nothing");
             assert_eq!(at(48, 61)[3], 0);
         }
+
+        // A screen that goes away reports its textures dropped, for cleanup.
+        let mut st = BlurState::default();
+        let mut entry = OutputBlur::new(renderer.context_id(), (64, 64), 1.0, Instant::now());
+        entry.tex = Some(tex);
+        st.outputs.insert("DP-1".into(), entry);
+        assert!(st.texture_bytes() > 0);
+        assert!(st.sweep(Instant::now(), &[]));
+        assert_eq!(st.texture_bytes(), 0);
+        renderer.cleanup_texture_cache().unwrap();
     }
 
     #[test]
@@ -3104,6 +3147,22 @@ mod tests {
             let out = ["DP-1", "DP-2", "HDMI-1"][i % 3];
             assert_eq!(g.record(out, t, Duration::from_millis(3), Work::Composite), None);
         }
+    }
+
+    #[test]
+    fn capture_blur_counts_toward_the_guard() {
+        // A screencast forcing 450 ms capture-only blur redraws every half
+        // second, on top of cheap live frames: the all-screens share sees it.
+        let mut st = BlurState::default();
+        let mut t = Instant::now();
+        let mut stepped = false;
+        for _ in 0..8 {
+            t += Duration::from_millis(500);
+            stepped |= st.guard.record("DP-1", t, Duration::from_millis(2), Work::Composite).is_some();
+            stepped |= st.guard.record("capture:DP-1", t, Duration::from_millis(450), Work::Redraw).is_some();
+        }
+        assert!(stepped);
+        assert_ne!(st.guard.level(), GuardLevel::Full);
     }
 
     #[test]
