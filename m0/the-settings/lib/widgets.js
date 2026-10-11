@@ -388,9 +388,14 @@ export function readConfig() {
 // state from that file, so showing the in-tree defaults would be wrong, and
 // mutateConfig must refuse to seed a user config over it.
 export function defaultConfig() {
-    const p = configChain().find((c) => c !== CONFIG_TARGET && GLib.file_test(c, GLib.FileTest.EXISTS));
+    const p = fallbackSource();
     return p ? parseConfigFile(p) : {};
 }
+
+// The file the shell runs on while the writable target is absent: the next
+// candidate that exists, or null.
+const fallbackSource = () =>
+    configChain().find((c) => c !== CONFIG_TARGET && GLib.file_test(c, GLib.FileTest.EXISTS)) ?? null;
 
 // The candidates in order (the-theme/config-path.js), with this tree's
 // in-tree default ($THESHELL_ROOT aware).
@@ -408,11 +413,15 @@ function parseConfigFile(p) {
     }
 }
 
-const configMtime = () => {
+// Which file is there at `path` and in what state: inode, mtime and size,
+// or null when it is absent. A rename over it (every atomic save) changes
+// the inode even within one mtime tick.
+const fileIdentity = (path) => {
     try {
-        const info = Gio.File.new_for_path(CONFIG_TARGET)
-            .query_info('time::modified,time::modified-usec', Gio.FileQueryInfoFlags.NONE, null);
-        return `${info.get_attribute_uint64('time::modified')}.${info.get_attribute_uint32('time::modified-usec')}`;
+        const info = Gio.File.new_for_path(path).query_info(
+            'unix::inode,time::modified,time::modified-usec,standard::size', Gio.FileQueryInfoFlags.NONE, null);
+        return [info.get_attribute_uint64('unix::inode'), info.get_attribute_uint64('time::modified'),
+            info.get_attribute_uint32('time::modified-usec'), info.get_size()].join(':');
     } catch (e) {
         return null; // absent file
     }
@@ -454,13 +463,21 @@ export function replaceConfig(build) {
 // `bars` or `input` means losing an unrelated edit entirely.
 export function mutateConfig(mutate, { replaceWith = null } = {}) {
     try {
-        const before = configMtime();
-        const existing = GLib.file_test(CONFIG_TARGET, GLib.FileTest.EXISTS)
+        // The file read is the target, or (until it exists) the fallback it is
+        // seeded from. Both are pinned by identity: an edit to either between
+        // this read and the write below would be lost, and with a fallback
+        // the new target would hide it for good.
+        const targetBefore = fileIdentity(CONFIG_TARGET);
+        const source = targetBefore === null ? fallbackSource() : CONFIG_TARGET;
+        const sourceBefore = source && source !== CONFIG_TARGET ? fileIdentity(source) : null;
+        const existing = targetBefore !== null
             ? readConfig()
-            : defaultConfig();
+            : (source ? parseConfigFile(source) : {});
         if (existing === 'corrupt') return false;
         if (mutate(existing) === false) return false;
-        if (configMtime() !== before) {
+        const sourceNow = source && source !== CONFIG_TARGET ? fileIdentity(source) : null;
+        if (fileIdentity(CONFIG_TARGET) !== targetBefore || sourceNow !== sourceBefore
+            || (targetBefore === null && fallbackSource() !== source)) {
             log('the-settings: config.json changed under us. Not overwriting, retrying.');
             return false;
         }

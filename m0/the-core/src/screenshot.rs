@@ -446,7 +446,12 @@ pub fn capture_offscreen(
     // Whether the capture's own tracker painted anything (a reused blur costs
     // only then).
     let drew = matches!(&rendered, Ok((d, _)) if !d.is_empty());
-    let sync = rendered.as_ref().ok().map(|(_, s)| s.clone());
+    // The render's sync point comes after any blur chain of this capture, so
+    // it times both; when the render drew nothing it is reached at once and
+    // the chain's own sync point times the blur instead.
+    let render_sync = rendered.as_ref().ok().map(|(_, s)| s.clone());
+    let chain_sync = crate::blur::take_capture_chain_sync(state);
+    let sync = if drew { render_sync } else { chain_sync.or(render_sync) };
     // Whether the pixels were read back, which waits for the GPU, and how long
     // the blur work took up to then (not what the sink does with the pixels).
     let mut read_back = false;

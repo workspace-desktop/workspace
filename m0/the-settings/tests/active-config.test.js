@@ -59,6 +59,32 @@ if (GLib.file_test('/etc/xdg/theshell/config.json', GLib.FileTest.EXISTS)) {
     GLib.rmdir(`${dir}/user`);
 }
 GLib.unlink(fallback);
+
+// $THESHELL_CONFIG names a missing file and the XDG user config is in use:
+// an edit to that file while a Settings write is in flight must not be lost
+// behind the new override. The write refuses; nothing is created.
+{
+    const xdgDir = `${dir}/xdg/theshell`;
+    const xdgPath = `${xdgDir}/config.json`;
+    GLib.mkdir_with_parents(xdgDir, 0o755);
+    GLib.file_set_contents(xdgPath, '{ "shell": { "transparency": 0.5 } }');
+    check('the XDG config is the one in use', shellConfig().transparency === 0.5);
+    const raced = mutateConfig((cfg) => {
+        cfg.x = 1;
+        GLib.file_set_contents(xdgPath, '{ "shell": { "transparency": 0.6 }, "edited": true }');
+    });
+    check('an edit to the fallback during a write refuses it', raced === false);
+    check('no override was created over the edit', !GLib.file_test(userPath, GLib.FileTest.EXISTS));
+    check('a write with no race goes through', mutateConfig((cfg) => { cfg.y = 1; }) === true);
+    const [, b] = GLib.file_get_contents(userPath);
+    const w = JSON.parse(new TextDecoder().decode(b));
+    check('it is seeded from the edited fallback', w.edited === true && w.y === 1);
+    GLib.unlink(userPath);
+    GLib.unlink(xdgPath);
+    GLib.rmdir(xdgDir);
+    GLib.rmdir(`${dir}/xdg`);
+    GLib.rmdir(`${dir}/user`);
+}
 GLib.rmdir(`${dir}/root/config`);
 GLib.rmdir(`${dir}/root`);
 GLib.rmdir(dir);
