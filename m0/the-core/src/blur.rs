@@ -1608,6 +1608,20 @@ pub fn lost_flips_mean_slow_blur(blur_lost: u32, streak: u32, virtual_gpu: bool)
 /// The most one flip's latency counts for.
 const FLIP_SAMPLE_MAX: Duration = Duration::from_secs(1);
 
+/// Called after a capture (screenshot or screencopy frame) of `output` that
+/// drew its own blur: `took` is the time from its start until its render was
+/// submitted. Captures have their own sample stream per output, and count in
+/// the guard's all-screens share, so a screencast that keeps forcing blur
+/// redraws the screen itself never needs is still seen.
+pub fn note_capture(state: &mut TheCore, output: &Output, took: Duration, work: Option<Work>) {
+    if work != Some(Work::Redraw) {
+        return;
+    }
+    if state.blur.note_frame(&format!("capture:{}", output.name()), took, work) {
+        state.queue_redraw();
+    }
+}
+
 /// Called by the winit backend after a live frame on `output` was presented:
 /// `took` is its cost as [`flip_cost`] gives it, `work` the blur work it did
 /// (see [`apply`]).
@@ -2313,7 +2327,8 @@ fn chain<E: RenderElement<GlesRenderer>>(
             // blur frame), or the screen changed since: a throwaway blur, with a
             // generation no live frame uses.
             _ => match draw_blur(renderer, programs, below, scale, key, job.offset, None) {
-                Ok(tex) if !tex.levels.is_empty() => Some(cached(&tex, u64::MAX)),
+                // A throwaway blur is blur work like a live redraw.
+                Ok(tex) if !tex.levels.is_empty() => Some(Chain { redrew: true, ..cached(&tex, u64::MAX) }),
                 Ok(_) => None,
                 Err(e) => {
                     tracing::warn!(output = %job.name, error = ?e, "blur: drawing the blur for a capture failed");
@@ -3132,6 +3147,22 @@ mod tests {
             let out = ["DP-1", "DP-2", "HDMI-1"][i % 3];
             assert_eq!(g.record(out, t, Duration::from_millis(3), Work::Composite), None);
         }
+    }
+
+    #[test]
+    fn capture_blur_counts_toward_the_guard() {
+        // A screencast forcing 450 ms capture-only blur redraws every half
+        // second, on top of cheap live frames: the all-screens share sees it.
+        let mut st = BlurState::default();
+        let mut t = Instant::now();
+        let mut stepped = false;
+        for _ in 0..8 {
+            t += Duration::from_millis(500);
+            stepped |= st.guard.record("DP-1", t, Duration::from_millis(2), Work::Composite).is_some();
+            stepped |= st.guard.record("capture:DP-1", t, Duration::from_millis(450), Work::Redraw).is_some();
+        }
+        assert!(stepped);
+        assert_eq!(st.guard.level(), GuardLevel::Reduced);
     }
 
     #[test]
