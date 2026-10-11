@@ -23,9 +23,9 @@
 //! a symlink its owner can repoint, a network or FUSE filesystem where writes
 //! from elsewhere send no event, inotify limits reached), the Core falls back
 //! to a two-second poll. The poll compares the file's inode, size and times and
-//! re-reads it only when they change, and it tries to set the watch up again on
-//! each tick. On a network or FUSE filesystem the poll runs on its own thread,
-//! so a server that stops answering does not stall the compositor.
+//! re-reads it only when they change, and it sets the watch up again once one
+//! can follow the file. The poll runs on its own thread, so a server that stops
+//! answering does not stall the compositor.
 //!
 //! A read that fails keeps the values from before and is tried again a few
 //! times (see [`retry_failed_read`]).
@@ -726,39 +726,94 @@ pub fn retry_failed_read(handle: &LoopHandle<'static, CalloopData>) {
     }
 }
 
-/// The poll for a config on a filesystem inotify cannot see (see
-/// [`inotify_blind`]), on its own thread: a network server that stops
-/// answering blocks `stat` there, not the compositor. The thread stamps the
-/// file once, reports in so caches from before the stamp are dropped, then
-/// reports each change. True when the thread and its channel are running.
-fn arm_thread_poll(handle: &LoopHandle<'static, CalloopData>, path: PathBuf) -> bool {
+/// Whether an inotify watch could follow `path`: what [`Watch::open`] asks,
+/// asked on the poll thread so the compositor thread never touches the path
+/// before it can expect an answer.
+fn watchable(path: &Path) -> bool {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    dir.is_dir() && !on_blind_fs(dir) && !on_blind_fs(path) && !has_repointable_symlink(path) && !has_other_links(path)
+}
+
+/// What the poll thread tells the compositor.
+enum Poll {
+    /// The config's stamp changed: reload.
+    Changed,
+    /// An inotify watch could take over now: try to set it up.
+    Watchable,
+}
+
+/// The fallback when no inotify watch runs, on its own thread: a network
+/// server that stops answering, or a FUSE mount that hangs, blocks `stat`
+/// there, never on the compositor thread, which does not touch the path at
+/// all here. Every [`POLL`] the thread stamps the config and reports a change,
+/// and when a watch could take over (see [`watchable`]) it asks the compositor
+/// to set one up; once that worked it stops. It stamps the file once at the
+/// start and reports in, so caches from before the stamp are dropped.
+fn arm_poll(handle: &LoopHandle<'static, CalloopData>) {
     use smithay::reexports::calloop::channel::{channel, Event};
-    let (tx, rx) = channel::<()>();
-    let token = match handle.insert_source(rx, |event, _, data| {
-        if let Event::Msg(()) = event {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    let Some(path) = crate::shellcfg::config_path() else {
+        return;
+    };
+    let (tx, rx) = channel::<Poll>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_loop = Arc::clone(&stop);
+    let loop_handle = handle.clone();
+    let token: Rc<Cell<Option<smithay::reexports::calloop::RegistrationToken>>> = Rc::new(Cell::new(None));
+    let token_loop = Rc::clone(&token);
+    let inserted = handle.insert_source(rx, move |event, _, data| match event {
+        Event::Msg(Poll::Changed) => {
             bump();
             data.state.config_file_changed(true);
         }
-    }) {
+        Event::Msg(Poll::Watchable) => {
+            if !stop_loop.load(Ordering::Acquire) && try_watch(&loop_handle) {
+                stop_loop.store(true, Ordering::Release);
+                data.state.config_file_changed(true);
+            }
+        }
+        Event::Closed => {
+            if let Some(t) = token_loop.take() {
+                loop_handle.remove(t);
+            }
+        }
+    });
+    let registered = match inserted {
         Ok(t) => t,
         Err(e) => {
-            tracing::warn!(error = %e, "config poll thread: channel failed to register");
-            return false;
+            // Neither watch nor poll: back to time-limited caches.
+            TRACKING.store(false, Ordering::Release);
+            tracing::error!(
+                error = %e,
+                "config watch and poll both failed: a config change re-arranges windows only on the next window or screen event"
+            );
+            return;
         }
     };
+    token.set(Some(registered));
     let polled = path.clone();
     let spawned = std::thread::Builder::new().name("config-poll".into()).spawn(move || {
         let path = polled;
         let mut last = stamp(Some(&path));
-        if tx.send(()).is_err() {
+        if tx.send(Poll::Changed).is_err() {
             return;
         }
         loop {
             std::thread::sleep(POLL);
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            if watchable(&path) && tx.send(Poll::Watchable).is_err() {
+                return;
+            }
             let now = stamp(Some(&path));
             if now != last {
                 last = now;
-                if tx.send(()).is_err() {
+                if tx.send(Poll::Changed).is_err() {
                     return;
                 }
             }
@@ -767,65 +822,15 @@ fn arm_thread_poll(handle: &LoopHandle<'static, CalloopData>, path: PathBuf) -> 
     match spawned {
         Ok(_) => {
             TRACKING.store(true, Ordering::Release);
-            tracing::info!(?path, "config is on a network or FUSE filesystem; polling it off the compositor thread");
-            true
+            tracing::info!(?path, "config not watched; polling it off the compositor thread");
         }
         Err(e) => {
             tracing::warn!(error = %e, "config poll thread failed to start");
-            handle.remove(token);
-            false
+            if let Some(t) = token.take() {
+                handle.remove(t);
+            }
+            TRACKING.store(false, Ordering::Release);
         }
-    }
-}
-
-/// Start [`arm_thread_poll`] when the config, or the directory it would be
-/// created in, is on a filesystem inotify cannot see. `statfs` on the file
-/// follows a symlinked config to where it points.
-fn try_thread_poll(handle: &LoopHandle<'static, CalloopData>) -> bool {
-    let Some(path) = crate::shellcfg::config_path() else {
-        return false;
-    };
-    let blind = on_blind_fs(&path) || path.parent().is_some_and(on_blind_fs);
-    blind && arm_thread_poll(handle, path)
-}
-
-/// The fallback: every [`POLL`], try to set the watch up again, and otherwise
-/// stat the config and reload only when the stat changed. No read, no parse
-/// while the file stays as it was.
-fn arm_poll(handle: &LoopHandle<'static, CalloopData>) {
-    if try_thread_poll(handle) {
-        return;
-    }
-    let loop_handle = handle.clone();
-    let mut last = stamp(crate::shellcfg::config_path().as_deref());
-    TRACKING.store(true, Ordering::Release);
-    // A value cached before the stamp may predate it: the file can have been
-    // replaced in between, and the poll compares only against the stamp.
-    bump();
-    if let Err(e) = handle.insert_source(Timer::from_duration(POLL), move |_, _, data| {
-        // The config may have moved onto a network filesystem since, or the
-        // check failed the last time.
-        if try_thread_poll(&loop_handle) {
-            return TimeoutAction::Drop;
-        }
-        if try_watch(&loop_handle) {
-            data.state.config_file_changed(true);
-            return TimeoutAction::Drop;
-        }
-        let now = stamp(crate::shellcfg::config_path().as_deref());
-        if now != last {
-            last = now;
-            bump();
-            data.state.config_file_changed(true);
-        }
-        TimeoutAction::ToDuration(POLL)
-    }) {
-        // Neither watch nor poll: back to time-limited caches.
-        TRACKING.store(false, Ordering::Release);
-        tracing::error!(
-            error = ?e,
-            "config watch and poll both failed: a config change re-arranges windows only on the next window or screen event"
-        );
     }
 }
 
