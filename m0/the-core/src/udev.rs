@@ -2366,6 +2366,7 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
                     surface.pending = false;
                     surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                     surface.synthetic_flips = 0; // cancelled flips get no real events
+                    forget_lost_flips(&mut surface.watchdog_streak, &mut surface.blur_lost_flips);
                 }
             }
         }
@@ -2404,6 +2405,7 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
                         surface.pending = false;
                         surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                         surface.synthetic_flips = 0; // cancelled flips get no real events
+                        forget_lost_flips(&mut surface.watchdog_streak, &mut surface.blur_lost_flips);
                     }
                 }
             }
@@ -3409,6 +3411,14 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     }
 }
 
+/// A VT switch (away or back) cancels the flips in flight: lost flips from
+/// before it say nothing about the ones after, for the switch to self-paced
+/// frames or for the blur guard. Both streaks start over.
+fn forget_lost_flips(watchdog_streak: &mut u32, blur_lost_flips: &mut u32) {
+    *watchdog_streak = 0;
+    *blur_lost_flips = 0;
+}
+
 /// Whether the DRM card at `path` (`/dev/dri/cardN`) runs a virtual driver,
 /// read from sysfs. Unknown counts as a real GPU.
 fn card_is_virtual(path: &std::path::Path) -> bool {
@@ -3428,6 +3438,18 @@ fn state_unmap(space: &mut smithay::desktop::Space<smithay::desktop::Window>, ou
 #[cfg(test)]
 mod tests {
     use super::rightmost_output_edge;
+
+    #[test]
+    fn a_vt_switch_forgets_lost_flips() {
+        // Two lost flips with blur before a VT switch, then one after: the
+        // switch starts the streak over, so it is a streak of one.
+        let (mut streak, mut blur) = (2, 2);
+        super::forget_lost_flips(&mut streak, &mut blur);
+        streak += 1;
+        blur += 1;
+        assert_eq!((streak, blur), (1, 1));
+        assert!(streak < super::VBLANKLESS_AFTER, "not enough for self-paced frames");
+    }
     use super::SCANOUT_RETRY_BACKOFF;
     use super::{largest_output_geometry, phantom_reason};
     use smithay::reexports::drm::control::connector::Interface;
