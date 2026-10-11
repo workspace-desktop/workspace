@@ -1402,6 +1402,7 @@ fn retry_after_change(state: &mut TheCore) {
     for o in state.blur.outputs.values_mut() {
         o.failed = None;
     }
+    state.blur.drop_pending_work();
 }
 
 /// Everything the blur keeps between frames.
@@ -1471,6 +1472,14 @@ impl BlurState {
                 true
             }
         }
+    }
+
+    /// Blur work from before a config or screen change still waiting for its
+    /// sync point would land on the freshly retried guard: drop it with the
+    /// rest of the history.
+    fn drop_pending_work(&mut self) {
+        self.capture_fences.clear();
+        self.chain_sync = None;
     }
 
     /// `output`'s flips stopped arriving while it drew blur (see
@@ -3067,6 +3076,16 @@ mod tests {
         for (_, started, _, sync) in &st.capture_fences {
             assert!(fence_cost(sync.is_reached(), started.elapsed()).is_some());
         }
+    }
+
+    #[test]
+    fn a_retry_drops_blur_work_still_waiting() {
+        use smithay::backend::renderer::sync::SyncPoint;
+        let mut st = BlurState::default();
+        st.capture_fences.push_back(("DP-1/1".into(), Instant::now(), Work::Redraw, SyncPoint::signaled()));
+        st.chain_sync = Some(("DP-1/1".into(), SyncPoint::signaled()));
+        st.drop_pending_work();
+        assert!(st.capture_fences.is_empty() && st.chain_sync.is_none());
     }
 
     #[test]
