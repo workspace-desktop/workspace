@@ -6,6 +6,7 @@
 import System from 'system';
 import { newBar } from '../pages/bars.js';
 import { folderWithPath } from '../pages/appearance.js';
+import { plan9LookInPlace } from '../pages/multitasking.js';
 
 let failures = 0;
 function check(name, cond) {
@@ -40,6 +41,21 @@ function check(name, cond) {
         && Object.keys(fromString).length === 2);
     check('a missing folder becomes an object', JSON.stringify(folderWithPath(undefined, '/p')) === '{"light":"/p","dark":"/p"}');
     check('an array is not spread into the object', JSON.stringify(folderWithPath(['x'], '/p')) === '{"light":"/p","dark":"/p"}');
+}
+
+// --- Plan 9 look trial revert ---
+{
+    const before = { accent: '#ed5b00', transparency: 0.4 };
+    const set = { accent: '#ed5b00', transparency: 0, transparencyFromProfile: { name: 'Plan 9 look', previous: 0.4 } };
+    check('the trial value is recognized', plan9LookInPlace(set, before));
+    check('a transparency changed meanwhile is not reverted', !plan9LookInPlace({ ...set, transparency: 0.3 }, before));
+    check('a Settings edit (no marker) is not reverted',
+        !plan9LookInPlace({ accent: '#ed5b00', transparency: 0 }, before));
+    check('a profile applied meanwhile is not reverted',
+        !plan9LookInPlace({ ...set, transparencyFromProfile: { name: 'Plan 9', previous: 0.4 } }, before));
+    check('no user value before: null matches',
+        plan9LookInPlace({ transparency: 0, transparencyFromProfile: { name: 'Plan 9 look', previous: null } }, {}));
+    check('junk shell is not ours', !plan9LookInPlace('junk', before) && !plan9LookInPlace([0], before));
 }
 
 if (failures) {

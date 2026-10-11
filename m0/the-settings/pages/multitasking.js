@@ -10,7 +10,7 @@ import Gio from 'gi://Gio';
 import { page, group, comboRow, row, dim, plannedRow, spinRow, switchRow, activeConfig, mutateConfig, patchShell, shellConfig } from '../lib/widgets.js';
 import { trialApply } from '../lib/trial.js';
 import { THEMES, applyTheme, currentThemeId } from './appearance.js';
-import { TRANSPARENCY_MARK, userTransparency } from '../../the-theme/translucency.js';
+import { TRANSPARENCY_MARK, mergeShell, userTransparency } from '../../the-theme/translucency.js';
 
 const LAYOUTS = ['mixed', 'tiled', 'rows', 'monocle', 'spiral', 'dwindle', 'smeary', 'smeary-vertical', 'rio', 'floating'];
 const LAYOUT_LABELS = [
@@ -25,6 +25,18 @@ const LAYOUT_LABELS = [
     'Rio (Plan 9: sweep windows into place)',
     'Floating',
 ];
+
+/**
+ * True when `shell` still holds what the Plan 9 look trial set over `before`
+ * (transparency 0, marked as the look's, remembering the same user value),
+ * so a revert may undo it. Exported for tests.
+ */
+export function plan9LookInPlace(shell, before) {
+    const s = shell && typeof shell === 'object' && !Array.isArray(shell) ? shell : null;
+    const mark = s ? s[TRANSPARENCY_MARK] : null;
+    return !!s && s.transparency === 0 && !!mark && typeof mark === 'object'
+        && mark.name === 'Plan 9 look' && (mark.previous ?? null) === userTransparency(before);
+}
 
 // Rio mode was just chosen: offer the Plan 9 look with it. The theme goes on
 // through the trial countdown, so a look that does not suit reverts on its own.
@@ -69,7 +81,14 @@ function offerPlan9Look(ctx) {
                     patchShell(undo); // nothing half-applied
                     return 'Writing the theme failed. Check permissions and disk space.';
                 },
-                onRevert: () => patchShell(undo),
+                // Only while the look's value is still in place: a transparency
+                // changed elsewhere during the countdown stays. Checked and
+                // written inside the race guard.
+                onRevert: () => mutateConfig((cfg) => {
+                    if (!plan9LookInPlace(cfg.shell, before)) return false;
+                    cfg.shell = mergeShell(cfg.shell, undo);
+                    return true;
+                }),
                 files: ['theme.css'],
             });
             if (err) ctx.oops(err);
