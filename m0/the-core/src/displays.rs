@@ -1089,6 +1089,8 @@ impl crate::state::TheCore {
         // Blur caches of a screen that went away, even with no screen left to
         // draw a frame that would sweep them.
         crate::blur::sweep_outputs(self);
+        // The overview's backdrops and wallpaper copies likewise.
+        crate::backdrop::sweep_outputs(self);
         let backend = if self.udev.is_some() { "drm" } else { "winit" };
         let first_name = self.space.outputs().next().map(|o| o.name());
         let primary = self

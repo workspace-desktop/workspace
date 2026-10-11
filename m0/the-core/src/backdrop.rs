@@ -221,6 +221,8 @@ struct Cached {
     generation: u64,
     /// When this was blurred.
     at: Instant,
+    /// When a frame last drew it.
+    used: Instant,
 }
 
 #[derive(Clone)]
@@ -244,9 +246,13 @@ struct Slot {
 /// output made the two replace each other's textures on every frame.
 type OutKey = (String, ContextId<GlesTexture>);
 
-/// How many renderer contexts may keep a backdrop for one output: its own and a
-/// mirror's. A renderer rebuilt leaves its old entry behind; the oldest goes.
-const MAX_CONTEXTS_PER_OUTPUT: usize = 2;
+/// A context that drew no backdrop for an output this long is taken as gone (a
+/// rebuilt renderer, a mirror switched off) and its entry is dropped when
+/// another context of that output blurs. Every context still drawing keeps its
+/// own, however many mirrors show the output.
+const CONTEXT_IDLE: Duration = Duration::from_secs(30);
+/// A hard limit on contexts per output, for a pathological churn of renderers.
+const MAX_CONTEXTS_PER_OUTPUT: usize = 8;
 
 /// Everything the backdrop keeps between frames.
 #[derive(Default)]
@@ -407,17 +413,25 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
             tex,
             generation: state.backdrop.generation,
             at: now,
+            used: now,
         };
         state.backdrop.outputs.insert(okey.clone(), cached);
-        // Bounded per output: a mirror's context and its own; the oldest goes,
-        // and its renderer is told to delete it.
+        // This output's contexts that stopped drawing go, and their renderers
+        // are told to delete the textures; the ones still drawing stay. Past the
+        // hard limit the least recently drawn goes too.
         let mut evicted = false;
+        let idle = idle_contexts(state.backdrop.outputs.iter().map(|(k, e)| (k, e.used)), &okey, now);
+        for k in idle {
+            state.backdrop.slots.remove(&k);
+            state.backdrop.outputs.remove(&k);
+            evicted = true;
+        }
         loop {
             let mine = state.backdrop.outputs.iter().filter(|((o, _), _)| *o == name);
             if mine.clone().count() <= MAX_CONTEXTS_PER_OUTPUT {
                 break;
             }
-            let Some(oldest) = mine.min_by_key(|(_, c)| c.at).map(|(k, _)| k.clone()) else { break };
+            let Some(oldest) = mine.min_by_key(|(_, c)| c.used).map(|(k, _)| k.clone()) else { break };
             state.backdrop.slots.remove(&oldest);
             state.backdrop.outputs.remove(&oldest);
             evicted = true;
@@ -426,9 +440,38 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
             crate::blur::clean_renderers(state, Some(renderer));
         }
     }
-    let cached = state.backdrop.outputs.get(&okey)?;
+    let cached = state.backdrop.outputs.get_mut(&okey)?;
+    cached.used = now;
     let blurred = cached.tex.clone()?;
     Some(Prepared { output: okey, blurred, programs, generation: cached.generation })
+}
+
+/// The entries of `current`'s output, other than `current` itself, that no
+/// frame drew for [`CONTEXT_IDLE`]: contexts gone or no longer drawing it.
+fn idle_contexts<'a>(entries: impl Iterator<Item = (&'a OutKey, Instant)>, current: &OutKey, now: Instant) -> Vec<OutKey> {
+    entries
+        .filter(|((o, c), used)| *o == current.0 && *c != current.1 && now.saturating_duration_since(*used) > CONTEXT_IDLE)
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+/// Drop what screens that are gone hold: blurred backdrops, wallpaper copies,
+/// element slots, watches and wake-ups. Called on every change of screens, so
+/// an unplug with the overview closed frees them too; the renderers that own
+/// the textures delete them.
+pub fn sweep_outputs(state: &mut TheCore) {
+    let live: Vec<String> = state.space.outputs().map(|o| o.name()).collect();
+    let alive = |name: &String| live.contains(name);
+    let b = &mut state.backdrop;
+    let before = (b.outputs.len(), b.snaps.len());
+    b.outputs.retain(|(o, _), _| alive(o));
+    b.slots.retain(|(o, _), _| alive(o));
+    b.snaps.retain(|((o, _), _, _), _| alive(o));
+    b.watch.retain(|(o, _), _| alive(o));
+    b.wakeups.due.retain(|(o, _), _| alive(o));
+    if (b.outputs.len(), b.snaps.len()) != before {
+        crate::blur::clean_renderers(state, None);
+    }
 }
 
 /// Why the backdrop wants a frame later.
@@ -1510,6 +1553,24 @@ mod tests {
         assert_eq!(w.len(), 1);
         assert_eq!(w.next(t0 + Duration::from_secs(6)), None);
         assert!(w.is_empty());
+    }
+
+    /// Three mirrors of one output, each drawing, keep their own backdrops; only
+    /// a context that stopped drawing goes.
+    #[test]
+    fn only_idle_contexts_are_evicted() {
+        let now = Instant::now() + Duration::from_secs(120);
+        let (a, b, c, gone) = (ContextId::default(), ContextId::default(), ContextId::default(), ContextId::default());
+        let keys: Vec<OutKey> = [&a, &b, &c, &gone].iter().map(|x| ("DP-1".to_string(), (*x).clone())).collect();
+        let other: OutKey = ("HDMI-A-1".into(), ContextId::default());
+        let used = [now, now - Duration::from_secs(1), now - Duration::from_secs(2), now - Duration::from_secs(60)];
+        let mut entries: Vec<(&OutKey, Instant)> = keys.iter().zip(used).collect();
+        entries.push((&other, now - Duration::from_secs(90)));
+        let idle = idle_contexts(entries.iter().copied(), &keys[0], now);
+        assert_eq!(idle, vec![keys[3].clone()], "only the context that stopped drawing DP-1");
+        // The current context is never its own victim, however old.
+        let idle = idle_contexts(entries.iter().copied(), &keys[3], now);
+        assert!(!idle.contains(&keys[3]));
     }
 
     #[test]
