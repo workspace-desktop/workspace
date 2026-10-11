@@ -10,6 +10,7 @@ import Gio from 'gi://Gio';
 import { page, group, comboRow, row, dim, plannedRow, spinRow, switchRow, activeConfig, mutateConfig, patchShell, shellConfig } from '../lib/widgets.js';
 import { trialApply } from '../lib/trial.js';
 import { THEMES, applyTheme, currentThemeId } from './appearance.js';
+import { TRANSPARENCY_MARK, userTransparency } from '../../the-theme/translucency.js';
 
 const LAYOUTS = ['mixed', 'tiled', 'rows', 'monocle', 'spiral', 'dwindle', 'smeary', 'smeary-vertical', 'rio', 'floating'];
 const LAYOUT_LABELS = [
@@ -48,17 +49,27 @@ function offerPlan9Look(ctx) {
             // which also tells the compositor to skip the blur. Revert puts the
             // user's own value back (or removes the key) rather than rolling
             // back all of config.json.
-            const before = shellConfig().transparency;
+            // The 0 is marked as the look's, with the user's own value, so a
+            // profile applied later without a transparency gives that back.
+            const before = shellConfig();
+            const undo = {
+                transparency: before.transparency ?? null,
+                [TRANSPARENCY_MARK]: before[TRANSPARENCY_MARK] ?? null,
+            };
             const err = trialApply(ctx, {
                 reason: 'pre-plan9',
                 what: 'The Plan 9 look',
                 apply: () => {
-                    if (!patchShell({ transparency: 0 })) return 'Writing config.json failed. Check permissions and disk space.';
+                    const set = patchShell({
+                        transparency: 0,
+                        [TRANSPARENCY_MARK]: { name: 'Plan 9 look', previous: userTransparency(before) },
+                    });
+                    if (!set) return 'Writing config.json failed. Check permissions and disk space.';
                     if (applyTheme(plan9)) return null;
-                    patchShell({ transparency: before ?? null }); // nothing half-applied
+                    patchShell(undo); // nothing half-applied
                     return 'Writing the theme failed. Check permissions and disk space.';
                 },
-                onRevert: () => patchShell({ transparency: before ?? null }),
+                onRevert: () => patchShell(undo),
                 files: ['theme.css'],
             });
             if (err) ctx.oops(err);

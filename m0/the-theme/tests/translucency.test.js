@@ -4,8 +4,8 @@ import assert from 'node:assert/strict';
 
 import {
     DEFAULTS, UNBLURRED_MIN_ALPHA, barAlpha, barAlphaClass, barHasOverride, barTranslucency,
-    clampTransparency, mergeBarTranslucency, mergeShell, sharedAlpha, shellTranslucency,
-    surfaceAlpha, tintCss,
+    clampTransparency, mergeBarTranslucency, mergeShell, sharedAlpha, shellForProfile, shellTranslucency,
+    surfaceAlpha, tintCss, TRANSPARENCY_MARK, userTransparency,
 } from '../translucency.js';
 
 {
@@ -114,6 +114,39 @@ import {
     assert.equal(mergeBarTranslucency(bar, { blur: true }).blur, true);
     assert.equal(mergeBarTranslucency(bar, {}).transparency, 0.4, 'untouched keys stay');
     assert.equal(bar.transparency, 0.4, 'input not mutated');
+}
+
+{
+    // A transparency a profile sets is marked; the next profile without one
+    // gives the user's own value back; the user's own choices are never undone.
+    const plan9 = { transparency: 0 };
+    const user = { accent: '#ed5b00', transparency: 0.4 };
+    const opaque = shellForProfile(user, plan9, 'Plan 9');
+    assert.equal(opaque.transparency, 0);
+    assert.equal(opaque.accent, '#ed5b00', 'the accent stays');
+    assert.deepEqual(opaque[TRANSPARENCY_MARK], { name: 'Plan 9', previous: 0.4 });
+    const back = shellForProfile(opaque, undefined, 'Asthma');
+    assert.deepEqual(back, { accent: '#ed5b00', transparency: 0.4 }, 'a preset without shell gives 0.4 back');
+    const backToo = shellForProfile(opaque, { accent: '#3584e4' }, 'Work');
+    assert.equal(backToo.transparency, 0.4, 'a profile with shell but no transparency gives it back too');
+
+    const twice = shellForProfile(opaque, plan9, 'Plan 9');
+    assert.equal(twice[TRANSPARENCY_MARK].previous, 0.4, 'a second profile value keeps the user value');
+
+    const none = shellForProfile(shellForProfile({}, plan9, 'Plan 9'), undefined, 'Asthma');
+    assert.deepEqual(none, {}, 'no user value: the key goes away, the default applies');
+
+    assert.deepEqual(shellForProfile({ transparency: 0 }, undefined, 'Asthma'), { transparency: 0 },
+        "the user's own 0 is kept");
+    const edited = mergeShell(opaque, { transparency: 0.3 });
+    assert.equal(TRANSPARENCY_MARK in edited, false, 'a Settings edit drops the marker');
+    assert.equal(shellForProfile(edited, undefined, 'Asthma').transparency, 0.3, 'and is kept by the next preset');
+    const imported = shellForProfile(user, { transparency: 0.1, [TRANSPARENCY_MARK]: { previous: 0.9 } }, 'Saved');
+    assert.equal(imported[TRANSPARENCY_MARK].previous, 0.4, "a saved profile's marker is ignored");
+    assert.equal(userTransparency(opaque), 0.4);
+    assert.equal(userTransparency({ transparency: 0.2 }), 0.2);
+    const undo = mergeShell(opaque, { transparency: null, [TRANSPARENCY_MARK]: null });
+    assert.deepEqual(undo, { accent: '#ed5b00' }, 'an undo can remove both keys');
 }
 
 console.log('translucency: all checks passed');

@@ -564,7 +564,10 @@ BlurActive is false then. Out-of-range numbers are clamped and wrong types fall
 back to the default. The Appearance page sets the global keys under
 "Transparency and blur"; the Bars & Docks page sets the per-bar ones. Every
 shell process watches `config.json`, so a change applies when the file is
-saved. THEMING.md explains how a theme picks the tint behind the transparency.
+saved. When a profile or the Plan 9 look sets `transparency` (Plan 9 sets 0),
+Settings records the value it replaced in `shell.transparencyFromProfile`, and
+the next profile without a transparency of its own puts that value back. A
+transparency set on the Appearance page clears the record. THEMING.md explains how a theme picks the tint behind the transparency.
 
 The compositor blurs what is behind these layer surfaces on the top and overlay
 layers, and the popovers they open: bars and the overview dash (`theshell-bar:<id>`,

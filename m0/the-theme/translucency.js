@@ -140,7 +140,10 @@ export function mergeShell(current, patch) {
     const next = isObject(current) ? { ...current } : {};
     const p = isObject(patch) ? patch : {};
     for (const [key, value] of Object.entries(p)) {
-        if (key === 'transparency') {
+        if (key === TRANSPARENCY_MARK) {
+            if (isObject(value)) next[key] = value;
+            else delete next[key];
+        } else if (key === 'transparency') {
             const t = clampTransparency(value);
             if (t === null) delete next.transparency;
             else next.transparency = Math.round(t * 100) / 100;
@@ -152,6 +155,48 @@ export function mergeShell(current, patch) {
         } else {
             next[key] = value;
         }
+    }
+    // A transparency set without a marker is the user's own choice: the value
+    // a profile put there (and the one it replaced) no longer matters.
+    if ('transparency' in p && !(TRANSPARENCY_MARK in p)) delete next[TRANSPARENCY_MARK];
+    return next;
+}
+
+/**
+ * `shell.transparencyFromProfile`: present while `shell.transparency` is a
+ * value a profile or the Plan 9 look set rather than the user. It holds
+ * `{ name, previous }`, where `previous` is the user's own value (null for
+ * none), so a later profile without a transparency of its own gives it back.
+ */
+export const TRANSPARENCY_MARK = 'transparencyFromProfile';
+
+/** The user's own transparency behind `shell`: the remembered one while a profile's value is in place. */
+export function userTransparency(shell) {
+    const s = isObject(shell) ? shell : {};
+    const mark = isObject(s[TRANSPARENCY_MARK]) ? s[TRANSPARENCY_MARK] : null;
+    if (mark) return clampTransparency(mark.previous);
+    return clampTransparency(s.transparency);
+}
+
+/**
+ * The `shell` a profile apply writes. Keys merge (the user's accent stays);
+ * a profile that carries `transparency` sets it and remembers the user's own
+ * value; a profile without one gives back the value a previous profile
+ * replaced. A transparency the user set themselves is left alone.
+ */
+export function shellForProfile(current, incoming, profileName) {
+    const cur = isObject(current) ? current : {};
+    const inc = isObject(incoming) ? { ...incoming } : {};
+    delete inc[TRANSPARENCY_MARK]; // a saved profile's marker describes another machine's past
+    const mark = isObject(cur[TRANSPARENCY_MARK]) ? cur[TRANSPARENCY_MARK] : null;
+    const next = { ...cur, ...inc };
+    delete next[TRANSPARENCY_MARK];
+    if ('transparency' in inc) {
+        next[TRANSPARENCY_MARK] = { name: profileName ?? null, previous: userTransparency(cur) };
+    } else if (mark) {
+        const prev = clampTransparency(mark.previous);
+        if (prev === null) delete next.transparency;
+        else next.transparency = prev;
     }
     return next;
 }
