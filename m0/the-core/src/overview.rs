@@ -581,6 +581,14 @@ impl StageAnim {
         [0, 1, 2].map(|i| self.from[i] + (goal[i] - self.from[i]) * e)
     }
 
+    /// How long until the motion is over (zero when settled).
+    pub fn remaining(&self, now: Duration) -> Duration {
+        match self.start {
+            Some(s) => (s + self.dur).saturating_sub(now),
+            None => Duration::ZERO,
+        }
+    }
+
     /// True while frames are still needed.
     pub fn running(&self, now: Duration) -> bool {
         self.start.is_some() && self.progress(now) < 1.0
@@ -932,7 +940,11 @@ impl TheCore {
             // (presses there are swallowed). Hand the pointer to what is under it
             // then, so a stationary cursor's first click reaches the desktop.
             let _ = self.loop_handle.insert_source(
-                smithay::reexports::calloop::timer::Timer::from_duration(time + Duration::from_millis(20)),
+                // The motion's own length: a leave that turns a half-done entry
+                // around is shorter than a full one.
+                smithay::reexports::calloop::timer::Timer::from_duration(
+                    self.overview.anim.remaining(now) + Duration::from_millis(20),
+                ),
                 |_, _, data| {
                     if !data.state.overview_render_active() {
                         data.state.refresh_pointer_focus();
@@ -3749,6 +3761,9 @@ mod tests {
         }
         assert!(a.running(ms(1101)));
         assert!(!a.running(ms(1100) + ANIM), "the way back is shorter than a full change");
+        let left = a.remaining(ms(1100));
+        assert!(left > Duration::ZERO && left < ANIM, "the pointer handoff waits only this long: {left:?}");
+        assert_eq!(a.remaining(ms(1100) + ANIM), Duration::ZERO);
         assert_eq!(a.weights(ms(1100) + ANIM), settled(WINDOW_PICKER));
         // Weights always sum to one.
         let w = a.weights(ms(1150));

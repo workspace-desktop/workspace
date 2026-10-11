@@ -908,6 +908,8 @@ pub fn ws_wallpapers() -> Arc<WsWallpapers> {
 struct Snap {
     /// Owned for the blur's cleanup, like the backdrop (crate::blur::OwnedTex).
     tex: crate::blur::OwnedTex,
+    /// The output's physical size (as composed) the copy was taken at.
+    full: (i32, i32),
     context: ContextId<GlesTexture>,
     generation: u64,
     /// When a card last showed it (or it was taken), for dropping the oldest.
@@ -1016,13 +1018,16 @@ fn render_snapshot<E: RenderElement<GlesRenderer>>(
 /// brought none; a timer brings that frame on an idle desktop.
 pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output) {
     let cfg = ws_wallpapers();
-    if !cfg.any() {
-        if !state.backdrop.snaps.is_empty() || !state.backdrop.watch.is_empty() {
-            // The copies' OwnedTex marks the renderers, which delete them at the
-            // end of this frame's blur pass.
-            state.backdrop.snaps.clear();
-            state.backdrop.watch.clear();
-        }
+    if !cfg.any() && (!state.backdrop.snaps.is_empty() || !state.backdrop.watch.is_empty()) {
+        // The copies' OwnedTex marks the renderers, which delete them at the
+        // end of this frame's blur pass.
+        state.backdrop.snaps.clear();
+        state.backdrop.watch.clear();
+    }
+    let name = crate::blur::output_key(output);
+    let okey: OutKey = (name.clone(), renderer.context_id());
+    // Nothing held for this screen and nothing to copy: no work on this frame.
+    if !cfg.any() && !state.backdrop.outputs.contains_key(&okey) {
         return;
     }
     let Some(full) = output_full(output) else { return };
@@ -1030,10 +1035,18 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
     let mut wallpaper = Vec::new();
     crate::overview::wallpaper_elements(renderer, output, 1.0, scale, &mut wallpaper);
     if wallpaper.is_empty() {
+        // The wallpaper went away (its client exited, or shows nothing), also
+        // with the overview closed: what was made from it goes, the blurred
+        // backdrop and this screen's copies, and the sweep runs.
+        state.backdrop.outputs.remove(&okey);
+        state.backdrop.snaps.retain(|(k, _, _), _| *k != okey);
+        state.backdrop.watch.remove(&okey);
+        sweep(state);
         return;
     }
-    let name = crate::blur::output_key(output);
-    let okey: OutKey = (name.clone(), renderer.context_id());
+    if !cfg.any() {
+        return;
+    }
     let now = Instant::now();
     // Outputs and contexts by the cache rules; then copies of pictures no
     // workspace shows any more (an override or the global wallpaper changed),
@@ -1045,7 +1058,11 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
         let keys: Vec<String> = (0..state.workspaces.len()).map(|i| cfg.key(i)).collect();
         let dark = state.overview.dark;
         let before = state.backdrop.snaps.len();
-        state.backdrop.snaps.retain(|(_, key, d), _| *d == dark && keys.contains(key));
+        // This screen's copies of another size (a mode or rotation change) would
+        // stretch: they go too, and are taken again at the new size.
+        state.backdrop.snaps.retain(|(k, key, d), snap| {
+            *d == dark && keys.contains(key) && (*k != okey || snap.full == full)
+        });
         if state.backdrop.snaps.len() != before {
             // What was dropped may be the picture showing now: take it again
             // once it is steady.
@@ -1096,6 +1113,7 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
             state.backdrop.generation += 1;
             let snap = Snap {
                 tex: crate::blur::OwnedTex(tex),
+                full,
                 context: renderer.context_id(),
                 generation: state.backdrop.generation,
                 used: now,
@@ -1170,7 +1188,13 @@ pub fn card_picture(
     let context = renderer.context_id();
     state.backdrop.touch(&(name.clone(), context.clone()), Instant::now());
     let key = ((name.clone(), context.clone()), cfg.key(ws), state.overview.dark);
-    let Some(snap) = state.backdrop.snaps.get_mut(&key).filter(|s| s.context == context) else {
+    let full = output_full(output);
+    let Some(snap) = state
+        .backdrop
+        .snaps
+        .get_mut(&key)
+        .filter(|s| s.context == context && Some(s.full) == full)
+    else {
         return CardPicture::Unknown;
     };
     snap.used = Instant::now();
