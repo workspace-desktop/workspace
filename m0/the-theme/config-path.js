@@ -41,20 +41,36 @@ export function resolveConfigPath(inTree = IN_TREE_DEFAULT) {
 
 const canonical = (p) => Gio.File.new_for_path(p).get_path();
 
-// The file a symlink chain ends at (stow and chezmoi link config files into
-// place), or the path itself. Bounded, so a link loop cannot hang a process.
-function linkTarget(path) {
-    let p = path;
-    for (let hops = 0; hops < 16 && GLib.file_test(p, GLib.FileTest.IS_SYMLINK); hops++) {
-        let t;
-        try {
-            t = GLib.file_read_link(p);
-        } catch (e) {
-            break;
+// Resolve every component of `path` (stow and chezmoi link config files and
+// whole directories, ~/.config included, into place). Returns the real path
+// and every symlink met on the way, by the path it was met at. A symlink is
+// repointed with an event in its parent directory only, so the caller
+// watches those too. Bounded: at most 40 links, so a loop cannot hang.
+function resolvePath(path) {
+    const links = [];
+    let parts = canonical(path).split('/').filter(Boolean);
+    let cur = '/';
+    let hops = 0;
+    while (parts.length) {
+        const name = parts.shift();
+        const next = cur === '/' ? `/${name}` : `${cur}/${name}`;
+        if (hops < 40 && GLib.file_test(next, GLib.FileTest.IS_SYMLINK)) {
+            let t = null;
+            try {
+                t = GLib.file_read_link(next);
+            } catch (e) { /* unreadable link: treat it as a plain entry */ }
+            if (t !== null) {
+                hops++;
+                links.push(next);
+                const target = GLib.path_is_absolute(t) ? t : GLib.build_filenamev([cur, t]);
+                parts = canonical(target).split('/').filter(Boolean).concat(parts);
+                cur = '/';
+                continue;
+            }
         }
-        p = GLib.path_is_absolute(t) ? t : GLib.build_filenamev([GLib.path_get_dirname(p), t]);
+        cur = next;
     }
-    return canonical(p);
+    return { real: cur, links };
 }
 
 // ATTRIBUTE_CHANGED: a config that was unreadable becomes readable by chmod.
@@ -77,7 +93,9 @@ const GONE_EVENTS = () => {
  * `getPaths()` names, or the file a symlink among them points at, is
  * written, created, deleted, renamed or moved in or out. Each named file's
  * directory is watched (a file may not exist yet, and editors replace by
- * rename), and so is each symlink target's directory. The set is worked out
+ * rename), the real directory behind every symlink on the path, and the
+ * directory holding each of those symlinks, so a repointed link (a file or
+ * a whole directory such as ~/.config) is followed. The set is worked out
  * again after every change, so a link pointed elsewhere or a newly created
  * file is followed. Only inotify watches: no polling.
  *
@@ -134,10 +152,14 @@ export function watchPaths(getPaths, onChange, { delayMs = 200, ensureDirs = [],
         schedule();
     };
     const refresh = () => {
+        // Watches sit on real directories: a watch taken through a symlinked
+        // directory would keep following the old target after a repoint.
+        // Each symlink on the way is wanted too, in its parent directory.
         const wanted = new Set();
         for (const p of getPaths().filter(Boolean)) {
-            wanted.add(canonical(p));
-            wanted.add(linkTarget(p));
+            const { real, links } = resolvePath(p);
+            wanted.add(real);
+            for (const l of links) wanted.add(l);
         }
         handle.wanted = wanted;
         const awaited = new Set();

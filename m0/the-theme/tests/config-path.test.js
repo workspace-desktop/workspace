@@ -67,6 +67,18 @@ let replFired = 0;
 let replMark = 0;
 let replOld = null;
 const replHandle = watchPaths(() => [`${repl}/c.json`], () => replFired++, { delayMs: 50 });
+// A symlinked directory on the path (~/.config linked into a dotfiles tree)
+// that is repointed: the watch follows the new target.
+for (const t of ['dotA', 'dotB']) {
+    GLib.mkdir_with_parents(`${dir}/${t}/theshell`, 0o755);
+    GLib.file_set_contents(`${dir}/${t}/theshell/c.json`, '{}');
+}
+GLib.spawn_command_line_sync(`ln -s ${dir}/dotA ${dir}/cfg`);
+let dotFired = 0;
+let dotMark = 0;
+const dotHandle = watchPaths(() => [`${dir}/cfg/theshell/c.json`], () => dotFired++, { delayMs: 50 });
+check('the real directory behind a symlinked one is watched', dotHandle.monitors.has(`${dir}/dotA/theshell`));
+check('the symlink itself is watched in its parent', dotHandle.wanted.has(`${dir}/cfg`) && dotHandle.monitors.has(dir));
 const loop = new GLib.MainLoop(null, false);
 const override = `${dir}/override/config.json`;
 const elsewhere = `${dir}/elsewhere`;
@@ -134,6 +146,23 @@ const steps = [
         GLib.spawn_command_line_sync(`chmod 644 ${repl}/c.json`);
     },
     until('making it readable again fires', () => replFired > replMark),
+    () => {
+        dotMark = dotFired;
+        GLib.file_set_contents(`${dir}/dotA/theshell/c.json`, '{"a":1}');
+    },
+    until('a write through a symlinked directory fires', () => dotFired > dotMark),
+    () => {
+        dotMark = dotFired;
+        GLib.spawn_command_line_sync(`ln -sfn ${dir}/dotB ${dir}/cfg`);
+    },
+    until('repointing the symlinked directory fires and moves the watch',
+        () => dotFired > dotMark && dotHandle.monitors.has(`${dir}/dotB/theshell`)
+            && !dotHandle.monitors.has(`${dir}/dotA/theshell`)),
+    () => {
+        dotMark = dotFired;
+        GLib.file_set_contents(`${dir}/dotB/theshell/c.json`, '{"b":1}');
+    },
+    until('a write in the new target fires', () => dotFired > dotMark),
 ];
 function move(from, to) {
     GLib.spawn_command_line_sync(`mv ${from} ${to}`);
@@ -166,7 +195,7 @@ GLib.timeout_add(GLib.PRIORITY_DEFAULT, TICK_MS, () => {
     return GLib.SOURCE_REMOVE;
 });
 loop.run();
-for (const h of [handle, lateHandle, flakyHandle, replHandle]) for (const m of h.monitors.values()) m.cancel();
+for (const h of [handle, lateHandle, flakyHandle, replHandle, dotHandle]) for (const m of h.monitors.values()) m.cancel();
 GLib.spawn_command_line_sync(`rm -rf ${dir}`);
 
 if (failures) {
