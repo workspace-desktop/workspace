@@ -752,13 +752,7 @@ impl TheCore {
         // cards must be virtual/software to qualify — a hybrid box with one
         // real GPU keeps full animations and plane offloads.
         let virtual_gpu_detected = {
-            let virt = |d: &str| {
-                matches!(
-                    d,
-                    "vmwgfx" | "virtio_gpu" | "virtio-gpu" | "vboxvideo" | "bochs-drm"
-                        | "bochs" | "cirrus" | "qxl" | "hyperv_drm" | "simpledrm"
-                )
-            };
+            let virt = is_virtual_driver;
             let mut drivers: Vec<String> = Vec::new();
             if let Ok(dir) = std::fs::read_dir("/sys/class/drm") {
                 for entry in dir.flatten() {
@@ -4247,6 +4241,15 @@ const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 /// bounds the map against entries whose key never speaks again, and only
 /// once the map exceeds any plausible live set (see input.rs).
 pub const VT_PENDING_TTL: Duration = Duration::from_secs(60);
+
+/// Whether a DRM driver is a virtual or software one (a VM's display adapter,
+/// or the firmware framebuffer).
+pub fn is_virtual_driver(driver: &str) -> bool {
+    matches!(
+        driver,
+        "vmwgfx" | "virtio_gpu" | "virtio-gpu" | "vboxvideo" | "bochs-drm" | "bochs" | "cirrus" | "qxl" | "hyperv_drm" | "simpledrm"
+    )
+}
 
 /// Per-client data. Smithay requires the compositor's per-client state to be
 /// reachable via [`ClientData`].

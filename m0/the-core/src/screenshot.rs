@@ -510,7 +510,8 @@ pub fn capture_offscreen(
         true
     };
     // The blur work is timed through the read-back, which waits for the GPU;
-    // without one, by checking its render's sync point (never waiting on it).
+    // without one, by checking its render's sync point on a timer, never
+    // waiting on it.
     let waited = if read_back { None } else { sync };
     crate::blur::note_capture(state, output, blur_started, blur_work, drew, waited);
     if blur_work == Some(crate::blur::Work::Redraw) {

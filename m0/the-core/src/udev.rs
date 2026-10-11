@@ -153,6 +153,10 @@ pub struct UdevData {
 /// Per-GPU render stack: the DRM device, its GBM allocator device, a GLES renderer on
 /// its EGL display, and one [`SurfaceData`] per connected output (CRTC).
 pub struct DeviceBackend {
+    /// This card's driver is a virtual one (see `state::is_virtual_driver`):
+    /// its outputs may never deliver flip events, which then says nothing
+    /// about the blur's cost.
+    pub virtual_gpu: bool,
     pub drm: DrmDevice,
     pub gbm: GbmDevice<DrmDeviceFd>,
     /// `Option` so the render loop / capture hooks can TAKE the renderer out while
@@ -554,6 +558,7 @@ fn device_added(
     udev.backends.insert(
         node,
         DeviceBackend {
+            virtual_gpu: card_is_virtual(&path),
             drm,
             gbm,
             renderer: Some(renderer),
@@ -2101,7 +2106,6 @@ fn paint_surface(
                 // A blur frame whose flip the watchdog gives up on still counts
                 // for the blur's frame-time guard, with the time so far.
                 let mut blur_sample: Option<(String, Duration, crate::blur::Work)> = None;
-                let virtual_gpu = data.state.virtual_gpu;
                 let mut blur_overloaded: Option<String> = None;
                 let force = {
                     let Some(udev) = data.state.udev.as_mut() else {
@@ -2110,6 +2114,9 @@ fn paint_surface(
                     let Some(backend) = udev.backends.get_mut(&node) else {
                         return smithay::reexports::calloop::timer::TimeoutAction::Drop;
                     };
+                    // Per card: a virtual one next to a real GPU loses its
+                    // flips by design, and that says nothing about blur.
+                    let virtual_gpu = backend.virtual_gpu;
                     let Some(surface) = backend.surfaces.get_mut(&crtc) else {
                         return smithay::reexports::calloop::timer::TimeoutAction::Drop;
                     };
@@ -3395,6 +3402,17 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     if lost_screens {
         state.start_hotplug_pulse();
     }
+}
+
+/// Whether the DRM card at `path` (`/dev/dri/cardN`) runs a virtual driver,
+/// read from sysfs. Unknown counts as a real GPU.
+fn card_is_virtual(path: &std::path::Path) -> bool {
+    let Some(card) = path.file_name() else { return false };
+    let link = std::path::Path::new("/sys/class/drm").join(card).join("device/driver");
+    std::fs::read_link(link)
+        .ok()
+        .and_then(|l| l.file_name().map(|d| crate::state::is_virtual_driver(&d.to_string_lossy())))
+        .unwrap_or(false)
 }
 
 /// Helper to unmap an output (kept separate so `device_removed`'s borrows stay simple).
