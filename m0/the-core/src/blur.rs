@@ -1848,8 +1848,8 @@ where
             state.blur.outputs.clear();
             state.blur.slots.clear();
             state.perf.blur_kib = 0;
-            // Smithay deletes a dropped texture at its renderer's next cleanup.
-            let _ = renderer.cleanup_texture_cache();
+            // Blur off drops every screen's textures, on every GPU.
+            clean_renderers(state, Some(renderer));
         }
         return None;
     }
@@ -1879,7 +1879,7 @@ where
             state.blur.capable.insert(name.clone(), Some(false));
             let dropped = state.blur.outputs.remove(&name).is_some() | state.blur.outputs.remove(&back_key).is_some();
             if dropped {
-                let _ = renderer.cleanup_texture_cache();
+                clean_renderers(state, Some(renderer));
             }
         }
         return None;
@@ -2259,6 +2259,8 @@ fn chain<E: RenderElement<GlesRenderer>>(
                     tracing::warn!(output = %job.name, error = ?e, "blur: drawing the blur failed; no blur on this screen until it changes");
                     entry.failed = Some(key);
                     entry.key = None;
+                    // The failed draw dropped this screen's textures.
+                    let _ = renderer.cleanup_texture_cache();
                     return None;
                 }
             }
@@ -2308,6 +2310,7 @@ fn chain<E: RenderElement<GlesRenderer>>(
                 Ok(_) => None,
                 Err(e) => {
                     tracing::warn!(output = %job.name, error = ?e, "blur: drawing the blur for a capture failed");
+                    let _ = renderer.cleanup_texture_cache();
                     None
                 }
             },
@@ -2339,6 +2342,29 @@ fn within_budget(geos: impl Iterator<Item = Rectangle<i32, Physical>>, full: (i3
     kept
 }
 
+/// Have every renderer delete the textures the blur dropped: smithay deletes
+/// a dropped texture only at its renderer's next cleanup, and the textures of
+/// one screen may belong to another GPU. `current` is the renderer checked out
+/// for the frame being drawn, which its backend does not hold right now; a
+/// winit backend borrowed for that frame is cleaned through it as well.
+fn clean_renderers(state: &mut TheCore, current: Option<&mut GlesRenderer>) {
+    if let Some(renderer) = current {
+        let _ = renderer.cleanup_texture_cache();
+    }
+    if let Some(backend) = state.winit_backend.as_ref() {
+        if let Ok(mut backend) = backend.try_borrow_mut() {
+            let _ = backend.renderer().cleanup_texture_cache();
+        }
+    }
+    if let Some(udev) = state.udev.as_mut() {
+        for backend in udev.backends.values_mut() {
+            if let Some(renderer) = backend.renderer.as_mut() {
+                let _ = renderer.cleanup_texture_cache();
+            }
+        }
+    }
+}
+
 /// Make sure a timer frees the blur textures when they expire, also on a
 /// desktop that paints no more frames. One timer at a time, for the earliest
 /// deadline; when it fires it drops what expired, has the renderers delete
@@ -2364,17 +2390,7 @@ fn arm_expiry(state: &mut TheCore) {
             // desktop paints none, so publish the new figure here.
             let json = state.perf.stats_json();
             state.shared.set_stats_json(json);
-            // Smithay deletes a dropped texture at its renderer's next cleanup.
-            if let Some(backend) = state.winit_backend.as_ref() {
-                let _ = backend.borrow_mut().renderer().cleanup_texture_cache();
-            }
-            if let Some(udev) = state.udev.as_mut() {
-                for backend in udev.backends.values_mut() {
-                    if let Some(renderer) = backend.renderer.as_mut() {
-                        let _ = renderer.cleanup_texture_cache();
-                    }
-                }
-            }
+            clean_renderers(state, None);
         }
         arm_expiry(state);
         TimeoutAction::Drop
