@@ -248,14 +248,15 @@ pub struct BackdropState {
     /// [`SNAPSHOT_SLOT_BASE`]), and a list grew to a million entries per screen.
     slots: HashMap<String, HashMap<usize, Slot>>,
     generation: u64,
-    /// A redraw timer is armed for a wallpaper change held back by [`REBLUR_EVERY`].
-    timer_armed: bool,
+    /// When a frame is wanted: a held-back re-blur, a failed blur's or copy's
+    /// retry, a copy that is due. One timer runs, for the earliest of them, and
+    /// re-arms for the next when it fires, so no deadline swallows a later one.
+    wakeups: Vec<Instant>,
+    wake_armed: Option<(Instant, smithay::reexports::calloop::RegistrationToken)>,
     /// Per-workspace wallpaper copies by (output, override text, dark theme).
     snaps: HashMap<(String, String, bool), Snap>,
     /// What each output's wallpaper showed last, for the copies.
     watch: HashMap<String, SnapWatch>,
-    /// A redraw timer is armed for a copy that is due.
-    snap_timer_armed: bool,
 }
 
 impl BackdropState {
@@ -371,7 +372,7 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
             .get(&name)
             .map(|c| REBLUR_EVERY.saturating_sub(now.saturating_duration_since(c.at)))
             .unwrap_or(REBLUR_EVERY);
-        arm_backdrop_timer(state, wait);
+        wake_in(state, wait);
     }
     if !fresh {
         let tex = match crate::blur::blur_once(renderer, &wallpaper, scale, full, strength) {
@@ -382,7 +383,7 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
             Err(e) => {
                 tracing::warn!(output = %name, error = ?e, "backdrop: blurring the wallpaper failed; flat backdrop, trying again in a while");
                 // The overview may sit still by then: bring the frame that retries.
-                arm_backdrop_timer(state, RETRY_FAILED + Duration::from_millis(20));
+                wake_in(state, RETRY_FAILED + Duration::from_millis(20));
                 None
             }
         };
@@ -404,23 +405,44 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
     Some(Prepared { output: name, blurred, programs, generation: cached.generation })
 }
 
-/// Bring an overview frame in `wait` (a held-back re-blur or a retry is due), on
-/// a screen that paints none meanwhile. One timer at a time.
-fn arm_backdrop_timer(state: &mut TheCore, wait: Duration) {
-    if state.backdrop.timer_armed {
-        return;
+/// Bring a frame in `wait`, on a screen that paints none meanwhile: a held-back
+/// re-blur, a retry or a wallpaper copy is due then.
+fn wake_in(state: &mut TheCore, wait: Duration) {
+    let due = Instant::now() + wait;
+    let w = &mut state.backdrop.wakeups;
+    if !w.contains(&due) {
+        w.push(due);
     }
-    let armed = state.loop_handle.insert_source(
-        smithay::reexports::calloop::timer::Timer::from_duration(wait),
-        |_, _, data| {
-            data.state.backdrop.timer_armed = false;
-            if data.state.overview_render_active() {
-                data.state.queue_redraw();
-            }
-            smithay::reexports::calloop::timer::TimeoutAction::Drop
-        },
-    );
-    state.backdrop.timer_armed = armed.is_ok();
+    arm_next_wake(state);
+}
+
+/// Arm the one timer for the earliest wanted frame still to come.
+fn arm_next_wake(state: &mut TheCore) {
+    use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+    let now = Instant::now();
+    state.backdrop.wakeups.retain(|d| *d > now);
+    // Bounded: a deadline per output and purpose at most, in practice.
+    if state.backdrop.wakeups.len() > 64 {
+        state.backdrop.wakeups.sort_unstable();
+        state.backdrop.wakeups.truncate(64);
+    }
+    let Some(next) = state.backdrop.wakeups.iter().min().copied() else { return };
+    if let Some((at, token)) = state.backdrop.wake_armed {
+        if at <= next {
+            return;
+        }
+        state.loop_handle.remove(token);
+        state.backdrop.wake_armed = None;
+    }
+    let armed = state.loop_handle.insert_source(Timer::from_deadline(next), |_, _, data| {
+        data.state.backdrop.wake_armed = None;
+        data.state.queue_redraw();
+        arm_next_wake(&mut data.state);
+        TimeoutAction::Drop
+    });
+    if let Ok(token) = armed {
+        state.backdrop.wake_armed = Some((next, token));
+    }
 }
 
 /// Which corner of a card a patch rounds.
@@ -803,11 +825,18 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
         let space = &state.space;
         let n = state.workspaces.len();
         let dark = state.overview.dark;
+        let context = renderer.context_id();
+        let this_output = output.name();
         // Copies for the other theme go too: the overrides can name a picture
-        // per theme, and the next switch back takes fresh ones.
+        // per theme, and the next switch back takes fresh ones. So do this
+        // screen's copies made by another renderer (the screen moved to another
+        // GPU, or its renderer was rebuilt): they cannot be drawn here any more.
         let before = state.backdrop.snaps.len();
-        state.backdrop.snaps.retain(|(o, key, d), _| {
-            *d == dark && space.outputs().any(|out| out.name() == *o) && (0..n).any(|i| cfg.key(i) == key)
+        state.backdrop.snaps.retain(|(o, key, d), snap| {
+            *d == dark
+                && space.outputs().any(|out| out.name() == *o)
+                && (0..n).any(|i| cfg.key(i) == key)
+                && (*o != this_output || snap.context == context)
         });
         if state.backdrop.snaps.len() != before {
             // What was dropped may be the picture showing now (a theme switch):
@@ -841,12 +870,16 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
         watch.waiting = false;
         watch.kept = false;
     }
-    if watch.kept {
+    // Kept means a copy of the picture showing now exists for this renderer; the
+    // purge above may have dropped it.
+    let showing_key = (name.clone(), cfg.key(active).to_string(), state.overview.dark);
+    if watch.kept && state.backdrop.snaps.contains_key(&showing_key) {
         return;
     }
+    watch.kept = false;
     let due = if watch.waiting { watch.switched_at + SNAPSHOT_SWITCH_WAIT } else { watch.changed_at + SNAPSHOT_SETTLE };
     if now < due {
-        arm_snap_timer(state, due - now);
+        wake_in(state, due - now);
         return;
     }
     let key = (name, cfg.key(active).to_string(), state.overview.dark);
@@ -876,27 +909,11 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
                 w.changed_at = now + SNAPSHOT_RETRY;
                 w.waiting = false;
             }
-            arm_snap_timer(state, SNAPSHOT_RETRY + SNAPSHOT_SETTLE);
+            wake_in(state, SNAPSHOT_RETRY + SNAPSHOT_SETTLE);
         }
     }
 }
 
-/// Bring a frame in `wait`, when a copy is due, on a desktop that paints none.
-/// One timer at a time.
-fn arm_snap_timer(state: &mut TheCore, wait: Duration) {
-    if state.backdrop.snap_timer_armed {
-        return;
-    }
-    let armed = state.loop_handle.insert_source(
-        smithay::reexports::calloop::timer::Timer::from_duration(wait),
-        |_, _, data| {
-            data.state.backdrop.snap_timer_armed = false;
-            data.state.queue_redraw();
-            smithay::reexports::calloop::timer::TimeoutAction::Drop
-        },
-    );
-    state.backdrop.snap_timer_armed = armed.is_ok();
-}
 
 /// What a workspace card that is not the current one shows as its wallpaper.
 pub enum CardPicture {
