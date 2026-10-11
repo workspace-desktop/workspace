@@ -1145,17 +1145,20 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
         let connector = output.name();
         let dark = state.overview.dark;
         let keys: Vec<String> = (0..state.workspaces.len()).map(|i| cfg.key(i, &connector, dark)).collect();
-        let before = state.backdrop.snaps.len();
-        // This screen's copies of another size (a mode or rotation change) would
-        // stretch: they go too, and are taken again at the new size.
-        state.backdrop.snaps.retain(|(k, key, d), snap| {
-            *d == dark && keys.contains(key) && (*k != okey || snap.full == full)
+        // Only this screen's copies are judged here: the keys are this screen's
+        // pictures, and another screen's copies (another wallpaper) are its own
+        // frame's business. This screen's copies of another size (a mode or
+        // rotation change) would stretch: they go too, and are taken again.
+        let dropped = purge_copies(&mut state.backdrop.snaps, &name, &keys, dark, |k, snap: &Snap| {
+            *k == okey && snap.full != full
         });
-        if state.backdrop.snaps.len() != before {
+        if dropped {
             // What was dropped may be the picture showing now: take it again
             // once it is steady.
-            for w in state.backdrop.watch.values_mut() {
-                w.kept = false;
+            for (k, w) in state.backdrop.watch.iter_mut() {
+                if k.0 == name {
+                    w.kept = false;
+                }
             }
         }
     }
@@ -1223,6 +1226,21 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
     }
 }
 
+
+/// Drop `output`'s copies whose picture key is not one of `keys` (no workspace
+/// shows it on that screen any more), of the other theme, or that `stale`
+/// rejects; other screens' copies stay. Returns whether anything went. Pure.
+fn purge_copies<T>(
+    snaps: &mut HashMap<(OutKey, String, bool), T>,
+    output: &str,
+    keys: &[String],
+    dark: bool,
+    stale: impl Fn(&OutKey, &T) -> bool,
+) -> bool {
+    let before = snaps.len();
+    snaps.retain(|(k, key, d), snap| k.0 != output || (*d == dark && keys.contains(key) && !stale(k, snap)));
+    snaps.len() != before
+}
 
 /// Keep at most `cap` copies for `key` (one output and context), dropping the
 /// least recently shown. Generic over the copy so the rule can be tested. Pure.
@@ -1906,6 +1924,29 @@ mod tests {
         assert_eq!(snaps.keys().filter(|(k, _, _)| *k == kb).count(), 16, "the other context keeps its own set");
         assert!(!snaps.contains_key(&(ka.clone(), "ws:0".into(), true)), "the least recently shown went");
         assert!(snaps.contains_key(&(ka, "ws:19".into(), true)));
+    }
+
+    /// Cache rule: two screens with different wallpapers keep each other's
+    /// copies; each screen's frame judges only its own.
+    #[test]
+    fn screens_keep_each_others_copies() {
+        let (a, b) = (ContextId::default(), ContextId::default());
+        let left: OutKey = ("DP-1/1".into(), a);
+        let right: OutKey = ("HDMI-A-1/2".into(), b);
+        let mut snaps: HashMap<(OutKey, String, bool), u8> = HashMap::new();
+        snaps.insert((left.clone(), "ws:/left.png".into(), true), 0);
+        snaps.insert((right.clone(), "ws:/right.png".into(), true), 0);
+        let never = |_: &OutKey, _: &u8| false;
+        for _ in 0..10 {
+            // Each screen's frame, with its own keys.
+            assert!(!purge_copies(&mut snaps, "DP-1/1", &["ws:/left.png".into()], true, never));
+            assert!(!purge_copies(&mut snaps, "HDMI-A-1/2", &["ws:/right.png".into()], true, never));
+        }
+        assert_eq!(snaps.len(), 2, "both screens keep their copies");
+        // A picture no workspace shows on that screen any more goes, there only.
+        assert!(purge_copies(&mut snaps, "DP-1/1", &["ws:/other.png".into()], true, never));
+        assert_eq!(snaps.len(), 1);
+        assert!(snaps.contains_key(&(right, "ws:/right.png".into(), true)));
     }
 
     /// Cache rule: a copy is keyed by what the workspace shows, so a change of

@@ -694,11 +694,7 @@ app.connect('activate', () => {
             ROWS = room.rows;
             PER_PAGE = COLS * ROWS;
             ICON = room.icon;
-            if (gridBuilt) {
-                rebuild();
-                // rebuild() turns to the first page; a live query keeps its results.
-                if (search.get_text()) applySearch();
-            }
+            if (gridBuilt) rebuild();
         }
     };
     applyLayout();
@@ -1085,6 +1081,9 @@ app.connect('activate', () => {
         stack.set_visible(true);
         dots.set_visible(true);
         syncDots();
+        // Every rebuild turns to the first page (a new shape, a folder made from
+        // a search result, a drop): a live query keeps its results instead.
+        if (search.get_text()) applySearch();
     };
 
     // Clicking the darkened BACKDROP dismisses, GNOME-style. Every interactive
