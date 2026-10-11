@@ -402,8 +402,11 @@ pub fn init_winit(
                             crate::blur::note_frame(state, &output, cost, blur_work);
                         } else {
                             state.perf.record_skip();
-                            // Blur work still ran for this frame: it counts.
-                            crate::blur::note_frame(state, &output, composed, blur_work);
+                            // Blur work still ran for this frame: it counts, by
+                            // its sync point when the chain ran.
+                            if crate::blur::skipped_frame(state, &output, frame_started, blur_work) {
+                                state.queue_redraw();
+                            }
                         }
                         if let Some(json) = state.perf.stats_json_if_stale() {
                             state.shared.set_stats_json(json);
