@@ -1428,6 +1428,9 @@ pub struct BlurState {
     capture_fences: VecDeque<(String, Instant, Work, smithay::backend::renderer::sync::SyncPoint)>,
     /// Whether the timer that checks them runs.
     fence_check_armed: bool,
+    /// The sync point after this frame's blur chain, with its output's key,
+    /// for a frame that ends up with nothing to flip (see [`skipped_frame`]).
+    chain_sync: Option<(String, smithay::backend::renderer::sync::SyncPoint)>,
     /// The armed expiry timer: its deadline and its event-loop source (see
     /// [`arm_expiry`]).
     expiry_armed: Option<(Instant, smithay::reexports::calloop::RegistrationToken)>,
@@ -1748,6 +1751,13 @@ pub fn note_capture(
         }
         return;
     };
+    track_fence(state, key, started, work, sync);
+}
+
+/// Time blur work by its sync point: the sample is the time from `started`
+/// until the sync point is reached, found by the shared fence check without
+/// waiting on anything.
+fn track_fence(state: &mut TheCore, key: String, started: Instant, work: Work, sync: smithay::backend::renderer::sync::SyncPoint) {
     state.blur.capture_fences.push_back((key, started, work, sync));
     // More waiting than the GPU should ever have behind it: the oldest is
     // charged the cap and dropped, which keeps the queue and its checks small.
@@ -1759,6 +1769,32 @@ pub fn note_capture(
         }
     }
     arm_fence_check(state);
+}
+
+/// A live frame on `output` that did blur work, `work`, but had nothing to
+/// paint or flip: the blur chain may still keep the GPU busy, so when it ran,
+/// the sample waits for its sync point (see [`track_fence`]); else, or when no
+/// sync point could be made, it is the compose time. True when the guard
+/// stepped down right away.
+pub fn skipped_frame(state: &mut TheCore, output: &Output, started: Instant, work: Option<Work>) -> bool {
+    let key = output_key(output);
+    let sync = state.blur.chain_sync.take().filter(|(k, _)| *k == key).map(|(_, s)| s);
+    match (work, sync) {
+        (Some(Work::Redraw), Some(sync)) => {
+            track_fence(state, key, started, Work::Redraw, sync);
+            false
+        }
+        _ => state.blur.note_frame(&key, started.elapsed(), work),
+    }
+}
+
+/// A sync point after the blur passes just submitted, when the GPU supports
+/// fences. Flushed so it signals without anyone waiting on it.
+fn chain_fence(renderer: &mut GlesRenderer) -> Option<smithay::backend::renderer::sync::SyncPoint> {
+    let fence = smithay::backend::egl::fence::EGLFence::create(renderer.egl_context().display()).ok()?;
+    // SAFETY: with_context makes the context current; Flush takes no pointers.
+    let _ = renderer.with_context(|gl| unsafe { gl.Flush() });
+    Some(smithay::backend::renderer::sync::SyncPoint::from(fence))
 }
 
 /// At most this many captures wait for their sync point.
@@ -1843,6 +1879,9 @@ where
     E: RenderElement<GlesRenderer>,
 {
     let cfg = blur_config();
+    if pass == Pass::Live {
+        state.blur.chain_sync = None;
+    }
     let redrew = apply_inner(state, renderer, output, view, elements, pass, &wrap, &cfg);
     // Whatever this frame dropped (replaced on a resize, swept, failed, blur
     // turned off), the renderers delete now.
@@ -1904,6 +1943,10 @@ fn find<E: Element>(
     if geo.is_empty() || !t.surface.is_alive() || !overlaps64(geo, Rectangle::from_size(full.into())) {
         return Lookup::Absent;
     }
+    // Opaque all over: its backdrop would never show, so no blur work either.
+    if fully_opaque(geo.size, elements[at].opaque_regions(Scale::from(scale)).iter().copied()) {
+        return Lookup::Absent;
+    }
     if !sane(geo) || t.clip.is_some_and(|c| !sane(c)) {
         log_skip_once("geometry out of range");
         return Lookup::Refused;
@@ -1939,6 +1982,12 @@ fn find<E: Element>(
         inner,
         target: t,
     }))
+}
+
+/// Whether opaque regions (relative to the surface) cover all of a surface of
+/// `size`.
+fn fully_opaque(size: Size<i32, Physical>, opaque: impl Iterator<Item = Rectangle<i32, Physical>>) -> bool {
+    !size.is_empty() && Rectangle::subtract_rects_many([Rectangle::from_size(size)], opaque).is_empty()
 }
 
 /// At most this many blurred surfaces per screen and frame. The shell shows a
@@ -2456,6 +2505,9 @@ fn chain<E: RenderElement<GlesRenderer>>(
                     entry.generation = state.blur.generation;
                     entry.last_redraw = now;
                     redrew = true;
+                    if let Some(sync) = chain_fence(renderer) {
+                        state.blur.chain_sync = Some((job.name.to_string(), sync));
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(output = %job.name, error = ?e, "blur: drawing the blur failed; no blur on this screen until it changes");
@@ -2983,6 +3035,15 @@ mod tests {
         assert!(!st.sweep(t0, &["DP-1".to_string()]));
         assert!(!st.sweep(t0, &[]), "an entry without textures goes quietly");
         assert!(st.outputs.is_empty());
+    }
+
+    #[test]
+    fn an_opaque_surface_needs_no_backdrop() {
+        let size = Size::<i32, Physical>::from((400, 300));
+        assert!(fully_opaque(size, [r(0, 0, 400, 300)].into_iter()));
+        assert!(fully_opaque(size, [r(0, 0, 400, 150), r(0, 150, 400, 150)].into_iter()), "in pieces");
+        assert!(!fully_opaque(size, [r(0, 0, 400, 299)].into_iter()), "one row shows through");
+        assert!(!fully_opaque(size, std::iter::empty()));
     }
 
     #[test]
