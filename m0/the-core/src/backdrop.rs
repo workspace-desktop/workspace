@@ -255,7 +255,9 @@ pub struct BackdropState {
     /// Element identities per output, by slot number (see [`Prepared`]). A map,
     /// not a list: slot numbers are sparse (the copies start at
     /// [`SNAPSHOT_SLOT_BASE`]), and a list grew to a million entries per screen.
-    slots: HashMap<String, HashMap<usize, Slot>>,
+    /// Keyed like the textures, per output and context: a mirror drawing the
+    /// same output on another GPU has its own damage tracker and elements.
+    slots: HashMap<OutKey, HashMap<usize, Slot>>,
     generation: u64,
     /// When a frame is wanted: a held-back re-blur, a failed blur's or copy's
     /// retry, a copy that is due. One timer runs, for the earliest of them, and
@@ -291,14 +293,11 @@ impl BackdropState {
         !self.outputs.is_empty()
     }
 
-    fn slot(&mut self, output: &str, index: usize, sig: u64) -> (Id, CommitCounter) {
-        if !self.slots.contains_key(output) {
-            self.slots.insert(output.to_string(), HashMap::new());
-        }
-        let Some(map) = self.slots.get_mut(output) else {
-            return (Id::new(), CommitCounter::default());
-        };
-        let slot = map
+    fn slot(&mut self, output: &OutKey, index: usize, sig: u64) -> (Id, CommitCounter) {
+        let slot = self
+            .slots
+            .entry(output.clone())
+            .or_default()
             .entry(index)
             .or_insert_with(|| Slot { id: Id::new(), commit: CommitCounter::default(), sig: 0 });
         if slot.sig != sig {
@@ -324,7 +323,7 @@ fn same_wallpaper(cached: &[(Id, CommitCounter)], now: &[WaylandSurfaceRenderEle
 
 /// What one overview frame on one output needs to draw the blurred backdrop.
 pub struct Prepared {
-    output: String,
+    output: OutKey,
     blurred: Blurred,
     programs: Programs,
     generation: u64,
@@ -338,7 +337,7 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
     let space = &state.space;
     let alive = |name: &String| space.outputs().any(|o| o.name() == *name);
     state.backdrop.outputs.retain(|(name, _), _| alive(name));
-    state.backdrop.slots.retain(|name, _| alive(name));
+    state.backdrop.slots.retain(|(name, _), _| alive(name));
     let Some(strength) = crate::blur::static_strength(state, renderer) else {
         // Blur is off for this renderer: free this screen's texture, a later
         // switch-on blurs again. The other screens keep theirs; each is asked
@@ -419,6 +418,7 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
                 break;
             }
             let Some(oldest) = mine.min_by_key(|(_, c)| c.at).map(|(k, _)| k.clone()) else { break };
+            state.backdrop.slots.remove(&oldest);
             state.backdrop.outputs.remove(&oldest);
             evicted = true;
         }
@@ -428,7 +428,7 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
     }
     let cached = state.backdrop.outputs.get(&okey)?;
     let blurred = cached.tex.clone()?;
-    Some(Prepared { output: name, blurred, programs, generation: cached.generation })
+    Some(Prepared { output: okey, blurred, programs, generation: cached.generation })
 }
 
 /// Why the backdrop wants a frame later.
@@ -1032,7 +1032,7 @@ pub fn card_picture(
     let [gx, gy, gw, gh] = rect_bits(geo);
     let src_bits = [src.loc.x.to_bits(), src.loc.y.to_bits(), src.size.w.to_bits(), src.size.h.to_bits()];
     let (id, commit) = state.backdrop.slot(
-        &name,
+        &(name, context),
         SNAPSHOT_SLOT_BASE + ws,
         sig(&[generation, gx, gy, gw, gh, src_bits[0], src_bits[1], src_bits[2], src_bits[3]]),
     );
@@ -1345,7 +1345,7 @@ mod tests {
         let red = SolidColorRenderElement::new(Id::new(), r(0, 0, 64, 64), CommitCounter::default(), [1.0, 0.0, 0.0, 1.0], Kind::Unspecified);
         let (tex, full, _, offset) = crate::blur::blur_once(&mut renderer, &[red], 1.0, (64, 64), 1).expect("the wallpaper blurs");
         let prepared = Prepared {
-            output: "T".into(),
+            output: ("T".into(), renderer.context_id()),
             blurred: Blurred { tex, full, offset },
             programs: programs(&mut renderer).expect("the backdrop shaders compile"),
             generation: 1,
@@ -1441,9 +1441,10 @@ mod tests {
     #[test]
     fn sparse_slots_stay_small() {
         let mut s = BackdropState::default();
-        s.slot("DP-1", SNAPSHOT_SLOT_BASE + 3, 1);
-        s.slot("DP-1", 0, 1);
-        assert_eq!(s.slots["DP-1"].len(), 2);
+        let dp1: OutKey = ("DP-1".into(), ContextId::default());
+        s.slot(&dp1, SNAPSHOT_SLOT_BASE + 3, 1);
+        s.slot(&dp1, 0, 1);
+        assert_eq!(s.slots[&dp1].len(), 2);
     }
 
     /// Blurring the backdrop and copying a wallpaper over and over leaves the
@@ -1514,14 +1515,23 @@ mod tests {
     #[test]
     fn slots_keep_their_id_and_bump_only_on_change() {
         let mut s = BackdropState::default();
-        let (a, c1) = s.slot("DP-1", 3, 7);
-        let (b, c2) = s.slot("DP-1", 3, 7);
+        let ctx = ContextId::default();
+        let dp1: OutKey = ("DP-1".into(), ctx.clone());
+        let (a, c1) = s.slot(&dp1, 3, 7);
+        let (b, c2) = s.slot(&dp1, 3, 7);
         assert_eq!(a, b);
         assert_eq!(c1, c2, "same signature, same commit");
-        let (b2, c3) = s.slot("DP-1", 3, 8);
+        let (b2, c3) = s.slot(&dp1, 3, 8);
         assert_eq!(a, b2);
         assert_ne!(c2, c3, "a new signature is new damage");
-        let (other, _) = s.slot("HDMI-A-1", 3, 7);
+        let (other, _) = s.slot(&("HDMI-A-1".into(), ctx), 3, 7);
         assert_ne!(a, other, "each screen has its own elements");
+        // A mirror drawing DP-1 with another context gets elements of its own,
+        // and drawing it leaves DP-1's alone.
+        let (mirror, _) = s.slot(&("DP-1".into(), ContextId::default()), 3, 9);
+        assert_ne!(a, mirror);
+        let (again, c4) = s.slot(&dp1, 3, 8);
+        assert_eq!(again, a);
+        assert_eq!(c4, c3, "the mirror's frame bumped no damage here");
     }
 }
