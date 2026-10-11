@@ -148,8 +148,10 @@ See [display configuration](m0/CONFIG.md) for persistence and validation details
 | `SetHud` | `(b enabled) → ()` | Authorized; toggle the compositor's performance HUD |
 
 Stats include `backend`, `fps`, `frame_ms_avg`, `frame_ms_max`, `frames_total`,
-`damage_skips`, `window_frames`, `blur_redraws` (times the blur chain ran), and
-`blur_kib` (GPU memory the blur textures hold). The render paths refresh the snapshot at
+`damage_skips`, `window_frames`, `blur_redraws` (times the blur chain ran),
+`backdrop_blurs` (times the overview backdrop was blurred from the wallpaper), and
+`blur_kib` (GPU memory held by the blur textures, the overview backdrops and the
+per-workspace wallpaper copies). The render paths refresh the snapshot at
 most every 250 ms while painting. It can remain unchanged while the screen is idle;
 an unchanged snapshot alone does not prove the compositor has stalled.
 
