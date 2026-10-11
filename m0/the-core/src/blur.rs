@@ -1704,8 +1704,9 @@ pub fn lost_flips_mean_slow_blur(blur_lost: u32, streak: u32, virtual_gpu: bool)
 const FLIP_SAMPLE_MAX: Duration = Duration::from_secs(1);
 
 /// Called after a capture (screenshot or screencopy frame) of `output` with
-/// blur work: `took` is the time from its blur work through its render to the
-/// read-back of its pixels, which waits for the GPU. `drew` says whether the
+/// blur work, which started at `started`: `took` is the time from its blur
+/// work through its render to the read-back of its pixels, which waits for the
+/// GPU, but not what is done with the pixels after. `drew` says whether the
 /// capture's own damage tracker painted anything; a capture that only reused
 /// the cached blur counts only then. Captures have their own sample stream per
 /// output, and count in the guard's all-screens share, so a screencast that
@@ -1719,6 +1720,7 @@ pub fn note_capture(
     state: &mut TheCore,
     output: &Output,
     started: Instant,
+    took: Duration,
     work: Option<Work>,
     drew: bool,
     unread: Option<smithay::backend::renderer::sync::SyncPoint>,
@@ -1730,7 +1732,7 @@ pub fn note_capture(
     };
     let key = format!("capture:{}", output_key(output));
     let Some(sync) = unread else {
-        if state.blur.note_frame(&key, started.elapsed(), Some(work)) {
+        if state.blur.note_frame(&key, took, Some(work)) {
             state.queue_redraw();
         }
         return;
