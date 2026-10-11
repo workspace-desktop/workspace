@@ -275,6 +275,11 @@ impl BackdropState {
         self.outputs.clear();
     }
 
+    /// Whether any screen holds a blurred backdrop.
+    pub fn has_blurred(&self) -> bool {
+        !self.outputs.is_empty()
+    }
+
     fn slot(&mut self, output: &str, index: usize, sig: u64) -> (Id, CommitCounter) {
         if !self.slots.contains_key(output) {
             self.slots.insert(output.to_string(), HashMap::new());

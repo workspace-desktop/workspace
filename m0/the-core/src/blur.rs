@@ -671,6 +671,12 @@ struct Programs {
     /// Smithay sets attribute divisors on GLES 3 (instanced draws); the passes
     /// reset theirs.
     divisors: bool,
+    /// Whether vertex array objects exist (GLES 3): the passes draw with the
+    /// default one and put back whatever was bound.
+    vaos: bool,
+    /// The passes' quad, in a buffer of its own: GLES 3 refuses client-side
+    /// vertex arrays while a vertex array object is bound.
+    quad: u32,
 }
 
 /// The compiled blur shaders, kept on the renderer's EGL context like the corner
@@ -759,12 +765,26 @@ fn programs(renderer: &mut GlesRenderer) -> Option<Programs> {
             let gles3 = version.split_whitespace().nth(2).is_some_and(|v| !v.starts_with('2'));
             let down = compile_pass(gl, DOWN_FRAG)?;
             let up = compile_pass(gl, UP_FRAG)?;
-            Some((down, up, gles3 && gl.VertexAttribDivisor.is_loaded()))
+            let mut quad = 0;
+            gl.GenBuffers(1, &mut quad);
+            let mut bound = 0;
+            gl.GetIntegerv(ffi::ARRAY_BUFFER_BINDING, &mut bound);
+            gl.BindBuffer(ffi::ARRAY_BUFFER, quad);
+            gl.BufferData(
+                ffi::ARRAY_BUFFER,
+                std::mem::size_of_val(&QUAD) as ffi::types::GLsizeiptr,
+                QUAD.as_ptr() as *const _,
+                ffi::STATIC_DRAW,
+            );
+            gl.BindBuffer(ffi::ARRAY_BUFFER, bound as u32);
+            let divisors = gles3 && gl.VertexAttribDivisor.is_loaded();
+            let vaos = gles3 && gl.BindVertexArray.is_loaded();
+            Some((down, up, divisors, vaos, quad))
         })
         .ok()
         .flatten();
     let compiled = match (composite, passes) {
-        (Some(composite), Some((down, up, divisors))) => Some(Programs { down, up, composite, divisors }),
+        (Some(composite), Some((down, up, divisors, vaos, quad))) => Some(Programs { down, up, composite, divisors, vaos, quad }),
         _ => {
             tracing::warn!("blur: the shaders failed to compile; blur stays off on this GPU");
             None
@@ -862,7 +882,9 @@ static QUAD: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
 /// nothing here waits for the GPU, and the composite later in the frame reads
 /// level 1 on the same context, which orders it after these passes. Leaves the
 /// GL state smithay relies on as it found it (framebuffer 0, no program, unit
-/// 0 active with nothing bound, attribute array off).
+/// 0 active with nothing bound, attribute array off, the array buffer and
+/// vertex array that were bound). A GL error in the passes fails the chain,
+/// which marks the screen as unable to blur.
 fn run_chain(renderer: &mut GlesRenderer, programs: &Programs, scene: &GlesTexture, levels: &[GlesTexture], offset: f32) -> Result<(), GlesError> {
     let size = |t: &GlesTexture| {
         let s = t.size();
@@ -870,16 +892,30 @@ fn run_chain(renderer: &mut GlesRenderer, programs: &Programs, scene: &GlesTextu
     };
     let scene = size(scene);
     let levels: Vec<(u32, i32, i32)> = levels.iter().map(size).collect();
-    let (down, up, divisors) = (programs.down, programs.up, programs.divisors);
+    let (down, up, divisors, vaos, quad) = (programs.down, programs.up, programs.divisors, programs.vaos, programs.quad);
     // SAFETY: with_context makes the context current; every pointer handed to
-    // GL outlives the call that reads it (QUAD is static).
+    // GL outlives the call that reads it.
     let complete = renderer.with_context(|gl| unsafe {
+        // Errors from before are not ours: clear them, so the check at the end
+        // sees only what the chain did (bounded, in case of a lost context).
+        for _ in 0..8 {
+            if gl.GetError() == ffi::NO_ERROR {
+                break;
+            }
+        }
+        let mut bound_buffer = 0;
+        gl.GetIntegerv(ffi::ARRAY_BUFFER_BINDING, &mut bound_buffer);
+        let mut bound_vao = 0;
+        if vaos {
+            gl.GetIntegerv(ffi::VERTEX_ARRAY_BINDING, &mut bound_vao);
+            gl.BindVertexArray(0);
+        }
         let mut fbo = 0;
         gl.GenFramebuffers(1, &mut fbo);
         gl.BindFramebuffer(ffi::FRAMEBUFFER, fbo);
         gl.Disable(ffi::SCISSOR_TEST);
         gl.Disable(ffi::BLEND);
-        gl.BindBuffer(ffi::ARRAY_BUFFER, 0);
+        gl.BindBuffer(ffi::ARRAY_BUFFER, quad);
         gl.ActiveTexture(ffi::TEXTURE0);
         let draw = |p: PassProgram, src: (u32, i32, i32), dst: (u32, i32, i32)| -> bool {
             gl.FramebufferTexture2D(ffi::FRAMEBUFFER, ffi::COLOR_ATTACHMENT0, ffi::TEXTURE_2D, dst.0, 0);
@@ -898,7 +934,7 @@ fn run_chain(renderer: &mut GlesRenderer, programs: &Programs, scene: &GlesTextu
             if divisors {
                 gl.VertexAttribDivisor(p.pos, 0);
             }
-            gl.VertexAttribPointer(p.pos, 2, ffi::FLOAT, ffi::FALSE, 0, QUAD.as_ptr() as *const _);
+            gl.VertexAttribPointer(p.pos, 2, ffi::FLOAT, ffi::FALSE, 0, std::ptr::null());
             gl.DrawArrays(ffi::TRIANGLE_STRIP, 0, 4);
             gl.DisableVertexAttribArray(p.pos);
             true
@@ -918,7 +954,16 @@ fn run_chain(renderer: &mut GlesRenderer, programs: &Programs, scene: &GlesTextu
         gl.BindTexture(ffi::TEXTURE_2D, 0);
         gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
         gl.DeleteFramebuffers(1, &fbo);
-        ok
+        gl.BindBuffer(ffi::ARRAY_BUFFER, bound_buffer as u32);
+        if vaos {
+            gl.BindVertexArray(bound_vao as u32);
+        }
+        // A draw GL refused leaves an error: the blur did not happen.
+        let error = gl.GetError();
+        if error != ffi::NO_ERROR {
+            tracing::warn!(error, "blur: GL reported an error in the blur passes");
+        }
+        ok && error == ffi::NO_ERROR
     })?;
     if complete {
         Ok(())
@@ -1843,13 +1888,15 @@ where
     }
     let level = state.blur.guard.level();
     if !cfg.enabled || level == GuardLevel::Off {
-        if live {
+        // The overview's blurred backdrops go too: with the overview closed
+        // nothing else would ever free them.
+        if live && (!state.blur.outputs.is_empty() || state.backdrop.has_blurred()) {
             state.blur.outputs.clear();
             state.blur.slots.clear();
-            // The overview's blurred backdrops go too: with the overview closed
-            // nothing else would ever free them.
             state.backdrop.release_blurred();
             state.perf.blur_kib = (state.backdrop.texture_bytes() / 1024) as u64;
+            // Smithay deletes a dropped texture at its renderer's next cleanup.
+            let _ = renderer.cleanup_texture_cache();
         }
         return None;
     }
@@ -1877,8 +1924,10 @@ where
     let Some(programs) = programs else {
         if live {
             state.blur.capable.insert(name.clone(), Some(false));
-            state.blur.outputs.remove(&name);
-            state.blur.outputs.remove(&back_key);
+            let dropped = state.blur.outputs.remove(&name).is_some() | state.blur.outputs.remove(&back_key).is_some();
+            if dropped {
+                let _ = renderer.cleanup_texture_cache();
+            }
         }
         return None;
     };
