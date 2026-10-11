@@ -1375,12 +1375,16 @@ fn behind_sig<E: Element>(below: &[E], reach: &[Rectangle<i32, Physical>], scale
     h.finish()
 }
 
+/// One output in [`Screens`]: key, size, scale, rotation, place in the layout,
+/// refresh rate.
+type ScreenOutput = (String, (i32, i32), u64, Transform, (i32, i32), i32);
+
 /// The screen setup, to notice a change of it: each output's name, size, scale
 /// and rotation, which outputs mirror which, and which one is primary (bars
 /// placed on the primary screen move with it).
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Screens {
-    outputs: Vec<(String, (i32, i32), u64, Transform)>,
+    outputs: Vec<ScreenOutput>,
     mirrors: Vec<(String, String)>,
     primary: Option<String>,
 }
@@ -1391,8 +1395,8 @@ fn screens_changed(seen: Option<&Screens>, now: &Screens) -> bool {
 }
 
 /// The screens as they are now: each output by its blur key (connector name
-/// and identity, see [`output_key`]) with size, scale and rotation, the
-/// mirrors, and the primary.
+/// and identity, see [`output_key`]) with size, scale, rotation, place and
+/// refresh rate, the mirrors, and the primary.
 fn screens_now(state: &TheCore) -> Screens {
     let mut mirrors: Vec<(String, String)> = state.displays.mirrors.iter().map(|(m, src)| (m.clone(), src.clone())).collect();
     mirrors.sort();
@@ -1400,7 +1404,11 @@ fn screens_now(state: &TheCore) -> Screens {
         outputs: state
             .space
             .outputs()
-            .map(|o| (output_key(o), output_full(o).unwrap_or_default(), o.current_scale().fractional_scale().to_bits(), o.current_transform()))
+            .map(|o| {
+                let at = state.space.output_geometry(o).map_or((0, 0), |g| (g.loc.x, g.loc.y));
+                let refresh = o.current_mode().map_or(0, |m| m.refresh);
+                (output_key(o), output_full(o).unwrap_or_default(), o.current_scale().fractional_scale().to_bits(), o.current_transform(), at, refresh)
+            })
             .collect(),
         mirrors,
         primary: state.primary_output().map(|o| o.name()),
@@ -1583,6 +1591,9 @@ impl BlurState {
         self.slots.retain(|(name, _), _| outputs.contains_key(name));
         self.capable.retain(|name, _| alive.contains(name));
         self.degraded.retain(|name, _| alive.contains(name));
+        // A capture of a screen that went away waits for nothing that matters,
+        // and its cap would land on the screens that are left.
+        self.capture_fences.retain(|(k, _, _, _)| k.strip_prefix("capture:").is_some_and(|o| alive.iter().any(|a| a == o)));
         self.texture_bytes() != before
     }
 }
@@ -2896,7 +2907,7 @@ mod tests {
 
     #[test]
     fn mirroring_counts_as_a_screen_change() {
-        let one = |name: &str| (name.to_string(), (2560, 1440), 1.0f64.to_bits(), Transform::Normal);
+        let one = |name: &str| (name.to_string(), (2560, 1440), 1.0f64.to_bits(), Transform::Normal, (0, 0), 60_000);
         let extended = Screens { outputs: vec![one("DP-1"), one("DP-2")], mirrors: vec![], primary: Some("DP-1".into()) };
         let mirrored = Screens { mirrors: vec![("DP-2".into(), "DP-1".into())], ..extended.clone() };
         assert!(!screens_changed(None, &extended), "the first look is no change");
@@ -2912,6 +2923,11 @@ mod tests {
         // Another monitor on the same port: another identity.
         let swapped = Screens { outputs: vec![one("DP-1/7"), one("DP-2")], ..extended.clone() };
         assert!(screens_changed(Some(&extended), &swapped));
+        // Moved in the layout, or another refresh rate at the same size.
+        let moved = Screens { outputs: vec![one("DP-1"), (String::from("DP-2"), (2560, 1440), 1.0f64.to_bits(), Transform::Normal, (2560, 0), 60_000)], ..extended.clone() };
+        assert!(screens_changed(Some(&extended), &moved));
+        let faster = Screens { outputs: vec![(String::from("DP-1"), (2560, 1440), 1.0f64.to_bits(), Transform::Normal, (0, 0), 144_000), one("DP-2")], ..extended.clone() };
+        assert!(screens_changed(Some(&extended), &faster));
     }
 
     #[test]

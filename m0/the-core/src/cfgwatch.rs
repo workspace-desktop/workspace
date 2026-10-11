@@ -735,6 +735,7 @@ fn arm_watcher(handle: &LoopHandle<'static, CalloopData>) {
             }
             watching_loop.store(false, Ordering::Release);
             tracing::info!("config path no longer suits a watch (symlink or hard link); polling");
+            bump();
             data.state.config_file_changed(true);
         }
         Event::Closed => {}
@@ -818,6 +819,9 @@ fn listen(
         if o.lost {
             tracing::info!("config watch lost (directory moved or queue overflow); polling");
             watching.store(false, Ordering::Release);
+            // Events may have gone missing: drop the caches now, not at the
+            // poll's first look.
+            bump();
             data.state.config_file_changed(true);
             return Ok(PostAction::Remove);
         }
