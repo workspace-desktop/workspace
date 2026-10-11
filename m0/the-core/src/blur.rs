@@ -1469,6 +1469,11 @@ pub struct BlurState {
     capture_fences: VecDeque<(String, Instant, Work, smithay::backend::renderer::sync::SyncPoint)>,
     /// Whether the timer that checks them runs.
     fence_check_armed: bool,
+    /// The blur figures (`blur_kib`, `blur_redraws`) in the last GetStats
+    /// snapshot the blur published, and whether a timer will publish newer
+    /// ones (see [`sync_blur_stats`]).
+    stats_published: Option<(u64, u64)>,
+    stats_timer_armed: bool,
     /// The sync point after this frame's blur chain, with its output's key,
     /// for a frame that ends up with nothing to flip (see [`skipped_frame`]).
     chain_sync: Option<(String, smithay::backend::renderer::sync::SyncPoint)>,
@@ -1967,16 +1972,8 @@ where
     // Whatever this frame dropped (replaced on a resize, swept, failed, blur
     // turned off), the renderers delete now.
     clean_dropped(state, Some(renderer));
-    if pass == Pass::Capture && redrew.is_some() {
-        // GetStats is published by live frames; a screencast of an idle screen
-        // has none, so its blur work is published here.
-        if let Some(json) = state.perf.stats_json_if_stale() {
-            state.shared.set_stats_json(json);
-        }
-    }
+    sync_blur_stats(state);
     if pass == Pass::Live {
-        // The overview's cached backdrop counts too (crate::backdrop).
-        state.perf.blur_kib = ((state.blur.texture_bytes() + state.backdrop.texture_bytes()) / 1024) as u64;
         let active = blur_active(cfg.enabled, state.blur.guard.level(), &capability(state));
         publish(state, active);
     }
@@ -2186,7 +2183,6 @@ where
             state.blur.outputs.clear();
             state.blur.slots.clear();
             state.backdrop.release_blurred();
-            state.perf.blur_kib = (state.backdrop.texture_bytes() / 1024) as u64;
         }
         return None;
     }
@@ -2694,14 +2690,45 @@ pub fn outputs_changed(state: &mut TheCore) {
     state.blur.sweep(Instant::now(), &alive);
     // The overview's backdrops and wallpaper copies of screens that went away.
     crate::backdrop::sweep_outputs(state);
-    state.perf.blur_kib = ((state.blur.texture_bytes() + state.backdrop.texture_bytes()) / 1024) as u64;
-    // GetStats serves a published snapshot; with no screen left no frame
-    // would publish the new figure.
-    let json = state.perf.stats_json();
-    state.shared.set_stats_json(json);
     clean_dropped(state, None);
+    sync_blur_stats(state);
     let active = blur_active(blur_config().enabled, state.blur.guard.level(), &capability(state));
     publish(state, active);
+}
+
+/// The one place the blur's GetStats figures change: `blur_kib` follows the
+/// textures held, and a change of it or of `blur_redraws` since the last
+/// published snapshot is published. GetStats serves a snapshot that frames
+/// publish at most every 250 ms; the blur changes its figures also where no
+/// frame follows (blur turned off, textures expiring on an idle desktop, the
+/// last screen gone, a screencast of a still screen), so a change that comes
+/// too soon after the last snapshot is published by a timer once that time
+/// is up.
+pub(crate) fn sync_blur_stats(state: &mut TheCore) {
+    use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+    // The overview's backdrops and wallpaper copies count too (crate::backdrop).
+    state.perf.blur_kib = ((state.blur.texture_bytes() + state.backdrop.texture_bytes()) / 1024) as u64;
+    let figures = (state.perf.blur_kib, state.perf.blur_redraws);
+    if state.blur.stats_published == Some(figures) {
+        return;
+    }
+    if let Some(json) = state.perf.stats_json_if_stale() {
+        state.shared.set_stats_json(json);
+        state.blur.stats_published = Some(figures);
+        return;
+    }
+    if state.blur.stats_timer_armed {
+        return;
+    }
+    let armed = state.loop_handle.insert_source(Timer::from_duration(Duration::from_millis(250)), |_, _, data| {
+        let state = &mut data.state;
+        state.blur.stats_timer_armed = false;
+        let json = state.perf.stats_json();
+        state.shared.set_stats_json(json);
+        state.blur.stats_published = Some((state.perf.blur_kib, state.perf.blur_redraws));
+        TimeoutAction::Drop
+    });
+    state.blur.stats_timer_armed = armed.is_ok();
 }
 
 /// Have every renderer delete the textures the blur dropped: smithay deletes
@@ -2746,14 +2773,9 @@ fn arm_expiry(state: &mut TheCore) {
     let armed = state.loop_handle.insert_source(Timer::from_deadline(due), |_, _, data| {
         let state = &mut data.state;
         state.blur.expiry_armed = None;
-        if state.blur.expire(Instant::now()) {
-            state.perf.blur_kib = ((state.blur.texture_bytes() + state.backdrop.texture_bytes()) / 1024) as u64;
-            // GetStats serves a published snapshot, refreshed by frames; an idle
-            // desktop paints none, so publish the new figure here.
-            let json = state.perf.stats_json();
-            state.shared.set_stats_json(json);
-        }
+        state.blur.expire(Instant::now());
         clean_dropped(state, None);
+        sync_blur_stats(state);
         arm_expiry(state);
         TimeoutAction::Drop
     });

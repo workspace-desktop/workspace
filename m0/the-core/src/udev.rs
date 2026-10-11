@@ -2366,7 +2366,7 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
                     surface.pending = false;
                     surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                     surface.synthetic_flips = 0; // cancelled flips get no real events
-                    forget_lost_flips(&mut surface.watchdog_streak, &mut surface.blur_lost_flips);
+                    forget_lost_flips(&mut surface.watchdog_streak, &mut surface.blur_lost_flips, &mut surface.vblank_streak);
                 }
             }
         }
@@ -2405,7 +2405,7 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
                         surface.pending = false;
                         surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                         surface.synthetic_flips = 0; // cancelled flips get no real events
-                        forget_lost_flips(&mut surface.watchdog_streak, &mut surface.blur_lost_flips);
+                        forget_lost_flips(&mut surface.watchdog_streak, &mut surface.blur_lost_flips, &mut surface.vblank_streak);
                     }
                 }
             }
@@ -3411,12 +3411,13 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     }
 }
 
-/// A VT switch (away or back) cancels the flips in flight: lost flips from
-/// before it say nothing about the ones after, for the switch to self-paced
-/// frames or for the blur guard. Both streaks start over.
-fn forget_lost_flips(watchdog_streak: &mut u32, blur_lost_flips: &mut u32) {
+/// A VT switch (away or back) cancels the flips in flight: lost or real
+/// flips from before it say nothing about the ones after, for switching to or
+/// from self-paced frames or for the blur guard. All three streaks start over.
+fn forget_lost_flips(watchdog_streak: &mut u32, blur_lost_flips: &mut u32, vblank_streak: &mut u32) {
     *watchdog_streak = 0;
     *blur_lost_flips = 0;
+    *vblank_streak = 0;
 }
 
 /// Whether the DRM card at `path` (`/dev/dri/cardN`) runs a virtual driver,
@@ -3443,11 +3444,11 @@ mod tests {
     fn a_vt_switch_forgets_lost_flips() {
         // Two lost flips with blur before a VT switch, then one after: the
         // switch starts the streak over, so it is a streak of one.
-        let (mut streak, mut blur) = (2, 2);
-        super::forget_lost_flips(&mut streak, &mut blur);
+        let (mut streak, mut blur, mut real) = (2, 2, 2);
+        super::forget_lost_flips(&mut streak, &mut blur, &mut real);
         streak += 1;
         blur += 1;
-        assert_eq!((streak, blur), (1, 1));
+        assert_eq!((streak, blur, real), (1, 1, 0), "real flips before the switch count for nothing either");
         assert!(streak < super::VBLANKLESS_AFTER, "not enough for self-paced frames");
     }
     use super::SCANOUT_RETRY_BACKOFF;

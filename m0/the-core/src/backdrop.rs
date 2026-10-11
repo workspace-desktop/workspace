@@ -639,6 +639,7 @@ fn arm_next_wake(state: &mut TheCore) {
         // would run the sweep; their OwnedTex marks the renderers.
         sweep(&mut data.state);
         crate::blur::clean_dropped(&mut data.state, None);
+        crate::blur::sync_blur_stats(&mut data.state);
         arm_next_wake(&mut data.state);
         TimeoutAction::Drop
     });
