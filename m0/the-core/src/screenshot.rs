@@ -444,64 +444,75 @@ pub fn capture_offscreen(
         .map(|r| r.damage.cloned().unwrap_or_default())
         .map_err(|e| format!("{e:?}"));
     drop(elements);
-    crate::blur::note_capture(state, output, blur_started.elapsed(), blur_work);
-    let damage = match rendered {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::warn!(error = %e, "screenshot: offscreen render failed");
-            // The texture may hold a half-drawn frame now; the next capture
-            // starts over.
-            drop(fb);
-            *slot = None;
-            return false;
-        }
-    };
+    // Whether the capture's own tracker painted anything (a reused blur costs
+    // only then).
+    let drew = matches!(&rendered, Ok(d) if !d.is_empty());
+    let done = 'capture: {
+        let damage = match rendered {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!(error = %e, "screenshot: offscreen render failed");
+                // The texture may hold a half-drawn frame now; the next capture
+                // starts over.
+                drop(fb);
+                *slot = None;
+                break 'capture false;
+            }
+        };
 
-    // Crop AFTER rendering the full scene. The region arrives LOGICAL and
-    // output-local; `region_to_buffer_rect` scales it, maps it through the
-    // output's rotation and clamps it — the same mapping screencopy advertised
-    // its frame size from, so the two cannot disagree. `crop` is top-down.
-    let crop = match region {
-        Some(r) => {
-            let mapped = if scene.upright {
-                region_to_upright_rect(output, visible, r)
-            } else {
-                region_to_buffer_rect(output, rotation, r)
-            };
-            let Some(clamped) = mapped else {
-                tracing::warn!(?r, "screenshot: region outside the output");
-                return false;
-            };
-            clamped
+        // Crop AFTER rendering the full scene. The region arrives LOGICAL and
+        // output-local; `region_to_buffer_rect` scales it, maps it through the
+        // output's rotation and clamps it. Screencopy advertised its frame size
+        // from the same mapping, so the two cannot disagree. `crop` is top-down.
+        let crop = match region {
+            Some(r) => {
+                let mapped = if scene.upright {
+                    region_to_upright_rect(output, visible, r)
+                } else {
+                    region_to_buffer_rect(output, rotation, r)
+                };
+                let Some(clamped) = mapped else {
+                    tracing::warn!(?r, "screenshot: region outside the output");
+                    break 'capture false;
+                };
+                clamped
+            }
+            None => Rectangle::new((0, 0).into(), size),
+        };
+        if !sink.damage(&damage_to_frame(&damage, rotation, size, crop), crop.size) {
+            break 'capture true; // nothing the caller serves changed: no read-back
         }
-        None => Rectangle::new((0, 0).into(), size),
+        // Framebuffer rows are stored bottom-up (see `capture_transform`), so the copy
+        // rect's Y is mirrored for an on-screen-top region to come out top.
+        let copy_rect = Rectangle::new(
+            (crop.loc.x, size.h - crop.loc.y - crop.size.h).into(),
+            crop.size,
+        );
+        let mapping = match renderer.copy_framebuffer(&fb, copy_rect, Fourcc::Abgr8888) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(error = ?e, "screenshot: copy_framebuffer failed");
+                break 'capture false;
+            }
+        };
+        drop(fb);
+        let bytes = match renderer.map_texture(&mapping) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(error = ?e, "screenshot: map_texture failed");
+                break 'capture false;
+            }
+        };
+        sink.pixels(bytes, copy_rect.size);
+        true
     };
-    if !sink.damage(&damage_to_frame(&damage, rotation, size, crop), crop.size) {
-        return true; // nothing the caller serves changed: no read-back
+    // The blur work is timed through the read-back, which waits for the GPU.
+    crate::blur::note_capture(state, output, blur_started.elapsed(), blur_work, drew);
+    if blur_work == Some(crate::blur::Work::Redraw) {
+        // The capture drew a throwaway blur: have its textures deleted now.
+        let _ = renderer.cleanup_texture_cache();
     }
-    // Framebuffer rows are stored bottom-up (see `capture_transform`), so the copy
-    // rect's Y is mirrored for an on-screen-top region to come out top.
-    let copy_rect = Rectangle::new(
-        (crop.loc.x, size.h - crop.loc.y - crop.size.h).into(),
-        crop.size,
-    );
-    let mapping = match renderer.copy_framebuffer(&fb, copy_rect, Fourcc::Abgr8888) {
-        Ok(m) => m,
-        Err(e) => {
-            tracing::warn!(error = ?e, "screenshot: copy_framebuffer failed");
-            return false;
-        }
-    };
-    drop(fb);
-    let bytes = match renderer.map_texture(&mapping) {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::warn!(error = ?e, "screenshot: map_texture failed");
-            return false;
-        }
-    };
-    sink.pixels(bytes, copy_rect.size);
-    true
+    done
 }
 
 /// Render the scene and write it as a PNG (the `Core1.Screenshot` path). Thin wrapper over

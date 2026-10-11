@@ -1998,7 +1998,7 @@ fn paint_surface(
         state.perf.record_skip();
         // Nothing to flip, but blur work may still have run: it counts, by its
         // compose time.
-        guard_stepped = state.blur.note_frame(&output.name(), frame_started.elapsed(), blur_work);
+        guard_stepped = state.blur.note_frame(&crate::blur::output_key(output), frame_started.elapsed(), blur_work);
         // A skip changes the published stats too (winit publishes after either
         // outcome); a screen that stays damage-free would otherwise never report its skips.
         if let Some(json) = state.perf.stats_json_if_stale() {
@@ -2061,7 +2061,7 @@ fn paint_surface(
         // is all the blur's frame-time guard can go by. The others are timed at
         // their flip (see `on_vblank`).
         if self_paced {
-            guard_stepped = state.blur.note_frame(&output.name(), frame_started.elapsed(), blur_work);
+            guard_stepped = state.blur.note_frame(&crate::blur::output_key(output), frame_started.elapsed(), blur_work);
         }
         if let Some(json) = state.perf.stats_json_if_stale() {
             state.shared.set_stats_json(json);
@@ -2157,7 +2157,7 @@ fn paint_surface(
                                 // on; flips lost while drawing blur on a real GPU
                                 // are the last sign of an overloaded one.
                                 if crate::blur::lost_flips_mean_slow_blur(surface.blur_lost_flips, VBLANKLESS_AFTER, virtual_gpu) {
-                                    blur_overloaded = Some(surface.output.name());
+                                    blur_overloaded = Some(crate::blur::output_key(&surface.output));
                                 }
                                 tracing::info!(
                                     ?node, ?crtc,
@@ -2178,7 +2178,7 @@ fn paint_surface(
                             let refresh = surface.output.current_mode().map_or(60_000, |m| m.refresh);
                             blur_sample =
                                 crate::blur::flip_sample(surface.blur_flip.take(), std::time::Instant::now(), refresh)
-                                    .map(|(cost, work)| (surface.output.name(), cost, work));
+                                    .map(|(cost, work)| (crate::blur::output_key(&surface.output), cost, work));
                             surface.synthetic_flips = 0; // reset flips never get real events
                         }
                         true
@@ -2293,11 +2293,11 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
             surface.pending = false;
             let refresh = surface.output.current_mode().map_or(60_000, |m| m.refresh);
             blur_sample = crate::blur::flip_sample(surface.blur_flip.take(), std::time::Instant::now(), refresh)
-                .map(|(cost, work)| (surface.output.name(), cost, work));
+                .map(|(cost, work)| (crate::blur::output_key(&surface.output), cost, work));
             // A real flip on a screen that is not self-paced (one rebuilt in
             // place starts that way) means its flip events work again.
             if !surface.vblankless {
-                flips_back = Some(surface.output.name());
+                flips_back = Some(crate::blur::output_key(&surface.output));
             }
         }
         surface.watchdog_streak = 0;
@@ -2311,7 +2311,7 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
                 surface.vblankless = false;
                 surface.vblank_streak = 0;
                 tracing::info!("udev: flip events resumed — leaving vblank-less pacing");
-                flips_back = Some(surface.output.name());
+                flips_back = Some(crate::blur::output_key(&surface.output));
             }
         } else {
             surface.vblank_streak = 0;
