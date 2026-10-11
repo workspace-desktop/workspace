@@ -223,6 +223,10 @@ struct Cached {
     at: Instant,
     /// When a frame last drew it.
     used: Instant,
+    /// Owns the texture for the blur's cleanup: whatever drops this entry (a
+    /// re-blur, an eviction, a sweep, blur off) marks the renderers to delete
+    /// it (crate::blur::OwnedTex).
+    _owner: Option<crate::blur::OwnedTex>,
 }
 
 #[derive(Clone)]
@@ -241,9 +245,11 @@ struct Slot {
     sig: u64,
 }
 
-/// A cache key: the output and the renderer context drawing it. A mirror on
-/// another GPU draws its source output with its own context, and one key per
-/// output made the two replace each other's textures on every frame.
+/// A cache key: the output (by [`crate::blur::output_key`], so a screen that
+/// went and came back under the same connector name is a new one) and the
+/// renderer context drawing it. A mirror on another GPU draws its source output
+/// with its own context, and one key per output made the two replace each
+/// other's textures on every frame.
 type OutKey = (String, ContextId<GlesTexture>);
 
 /// A context that drew no backdrop for an output this long is taken as gone (a
@@ -285,7 +291,7 @@ impl BackdropState {
             s.w.max(0) as usize * s.h.max(0) as usize * 4
         };
         self.outputs.values().filter_map(|c| c.tex.as_ref()).map(|b| bytes(&b.tex)).sum::<usize>()
-            + self.snaps.values().map(|s| bytes(&s.tex)).sum::<usize>()
+            + self.snaps.values().map(|s| bytes(&s.tex.0)).sum::<usize>()
     }
 
     /// Drop every screen's blurred backdrop: blur went off. The wallpaper
@@ -341,14 +347,14 @@ pub struct Prepared {
 /// the flat backdrop.
 pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output) -> Option<Prepared> {
     let space = &state.space;
-    let alive = |name: &String| space.outputs().any(|o| o.name() == *name);
+    let alive = |name: &String| space.outputs().any(|o| crate::blur::output_key(o) == *name);
     state.backdrop.outputs.retain(|(name, _), _| alive(name));
     state.backdrop.slots.retain(|(name, _), _| alive(name));
     let Some(strength) = crate::blur::static_strength(state, renderer) else {
         // Blur is off for this renderer: free this screen's texture, a later
         // switch-on blurs again. The other screens keep theirs; each is asked
         // when it is drawn.
-        state.backdrop.outputs.remove(&(output.name(), renderer.context_id()));
+        state.backdrop.outputs.remove(&(crate::blur::output_key(output), renderer.context_id()));
         return None;
     };
     let programs = programs(renderer)?;
@@ -359,7 +365,7 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
     if wallpaper.is_empty() {
         return None;
     }
-    let name = output.name();
+    let name = crate::blur::output_key(output);
     let context = renderer.context_id();
     let okey: OutKey = (name.clone(), context.clone());
     let now = Instant::now();
@@ -391,9 +397,11 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
         wake_in(state, &name, Wake::Reblur, wait);
     }
     if !fresh {
+        let mut owner = None;
         let tex = match crate::blur::blur_once(renderer, &wallpaper, scale, full, strength) {
             Ok((tex, tex_full, _, offset)) => {
                 state.perf.backdrop_blurs += 1;
+                owner = Some(crate::blur::OwnedTex(tex.clone()));
                 Some(Blurred { tex, full: tex_full, offset })
             }
             Err(e) => {
@@ -414,17 +422,16 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
             generation: state.backdrop.generation,
             at: now,
             used: now,
+            _owner: owner,
         };
         state.backdrop.outputs.insert(okey.clone(), cached);
-        // This output's contexts that stopped drawing go, and their renderers
-        // are told to delete the textures; the ones still drawing stay. Past the
+        // This output's contexts that stopped drawing go (their OwnedTex has the
+        // renderers delete the textures); the ones still drawing stay. Past the
         // hard limit the least recently drawn goes too.
-        let mut evicted = false;
         let idle = idle_contexts(state.backdrop.outputs.iter().map(|(k, e)| (k, e.used)), &okey, now);
         for k in idle {
             state.backdrop.slots.remove(&k);
             state.backdrop.outputs.remove(&k);
-            evicted = true;
         }
         loop {
             let mine = state.backdrop.outputs.iter().filter(|((o, _), _)| *o == name);
@@ -434,10 +441,6 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
             let Some(oldest) = mine.min_by_key(|(_, c)| c.used).map(|(k, _)| k.clone()) else { break };
             state.backdrop.slots.remove(&oldest);
             state.backdrop.outputs.remove(&oldest);
-            evicted = true;
-        }
-        if evicted {
-            crate::blur::clean_renderers(state, Some(renderer));
         }
     }
     let cached = state.backdrop.outputs.get_mut(&okey)?;
@@ -460,18 +463,16 @@ fn idle_contexts<'a>(entries: impl Iterator<Item = (&'a OutKey, Instant)>, curre
 /// an unplug with the overview closed frees them too; the renderers that own
 /// the textures delete them.
 pub fn sweep_outputs(state: &mut TheCore) {
-    let live: Vec<String> = state.space.outputs().map(|o| o.name()).collect();
+    let live: Vec<String> = state.space.outputs().map(crate::blur::output_key).collect();
     let alive = |name: &String| live.contains(name);
     let b = &mut state.backdrop;
-    let before = (b.outputs.len(), b.snaps.len());
     b.outputs.retain(|(o, _), _| alive(o));
     b.slots.retain(|(o, _), _| alive(o));
     b.snaps.retain(|((o, _), _, _), _| alive(o));
     b.watch.retain(|(o, _), _| alive(o));
     b.wakeups.due.retain(|(o, _), _| alive(o));
-    if (b.outputs.len(), b.snaps.len()) != before {
-        crate::blur::clean_renderers(state, None);
-    }
+    // What went marks the renderers through its OwnedTex; the caller
+    // (crate::blur::outputs_changed) runs the cleanup.
 }
 
 /// Why the backdrop wants a frame later.
@@ -804,7 +805,8 @@ pub fn ws_wallpapers() -> Arc<WsWallpapers> {
 
 /// A workspace's wallpaper, copied while it was current.
 struct Snap {
-    tex: GlesTexture,
+    /// Owned for the blur's cleanup, like the backdrop (crate::blur::OwnedTex).
+    tex: crate::blur::OwnedTex,
     context: ContextId<GlesTexture>,
     generation: u64,
     /// When a card last showed it (or it was taken), for dropping the oldest.
@@ -915,11 +917,10 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
     let cfg = ws_wallpapers();
     if !cfg.any() {
         if !state.backdrop.snaps.is_empty() || !state.backdrop.watch.is_empty() {
+            // The copies' OwnedTex marks the renderers, which delete them at the
+            // end of this frame's blur pass.
             state.backdrop.snaps.clear();
             state.backdrop.watch.clear();
-            // The copies may belong to other GPUs' renderers, which delete a
-            // dropped texture only at their next cleanup.
-            crate::blur::clean_renderers(state, Some(renderer));
         }
         return;
     }
@@ -931,7 +932,7 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
         return;
     }
     // Copies of screens that are gone, or of pictures no workspace uses any more, go.
-    let purged = {
+    {
         let space = &state.space;
         let n = state.workspaces.len();
         let dark = state.overview.dark;
@@ -942,23 +943,18 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
         // per-screen limit below.
         let before = state.backdrop.snaps.len();
         state.backdrop.snaps.retain(|((o, _), key, d), _| {
-            *d == dark && space.outputs().any(|out| out.name() == *o) && (0..n).any(|i| cfg.key(i) == key)
+            *d == dark && space.outputs().any(|out| crate::blur::output_key(out) == *o) && (0..n).any(|i| cfg.key(i) == key)
         });
-        let purged = state.backdrop.snaps.len() != before;
-        if purged {
+        if state.backdrop.snaps.len() != before {
             // What was dropped may be the picture showing now (a theme switch):
             // take it again once it is steady.
             for w in state.backdrop.watch.values_mut() {
                 w.kept = false;
             }
         }
-        state.backdrop.watch.retain(|(o, _), _| space.outputs().any(|out| out.name() == *o));
-        purged
-    };
-    if purged {
-        crate::blur::clean_renderers(state, Some(renderer));
+        state.backdrop.watch.retain(|(o, _), _| space.outputs().any(|out| crate::blur::output_key(out) == *o));
     }
-    let name = output.name();
+    let name = crate::blur::output_key(output);
     let okey: OutKey = (name.clone(), renderer.context_id());
     let now = Instant::now();
     let active = state.active_workspace;
@@ -1001,11 +997,15 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
                 w.kept = true;
             }
             state.backdrop.generation += 1;
-            let snap = Snap { tex, context: renderer.context_id(), generation: state.backdrop.generation, used: now };
+            let snap = Snap {
+                tex: crate::blur::OwnedTex(tex),
+                context: renderer.context_id(),
+                generation: state.backdrop.generation,
+                used: now,
+            };
             state.backdrop.snaps.insert(key, snap);
             // Bounded per screen, all contexts together: the least recently
             // shown copies go first.
-            let mut evicted = false;
             loop {
                 let mine = state.backdrop.snaps.iter().filter(|(((o, _), _, _), _)| *o == name);
                 if mine.clone().count() <= MAX_COPIES_PER_OUTPUT {
@@ -1013,10 +1013,6 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
                 }
                 let Some(oldest) = mine.min_by_key(|(_, s)| s.used).map(|(k, _)| k.clone()) else { break };
                 state.backdrop.snaps.remove(&oldest);
-                evicted = true;
-            }
-            if evicted {
-                crate::blur::clean_renderers(state, Some(renderer));
             }
         }
         Err(e) => {
@@ -1056,7 +1052,7 @@ pub fn card_picture(
     if cfg.key(ws) == cfg.key(state.active_workspace) {
         return CardPicture::Live;
     }
-    let name = output.name();
+    let name = crate::blur::output_key(output);
     let context = renderer.context_id();
     let key = ((name.clone(), context.clone()), cfg.key(ws).to_string(), state.overview.dark);
     let Some(snap) = state.backdrop.snaps.get_mut(&key).filter(|s| s.context == context) else {
@@ -1064,7 +1060,7 @@ pub fn card_picture(
     };
     snap.used = Instant::now();
     let geo = visible.to_physical_precise_round(oscale);
-    let (tex, generation) = (snap.tex.clone(), snap.generation);
+    let (tex, generation) = (snap.tex.0.clone(), snap.generation);
     // The part of the copy the visible part of the card shows.
     let ts = tex.size();
     let (kx, ky) = (ts.w as f64 / card.size.w.max(1) as f64, ts.h as f64 / card.size.h.max(1) as f64);
