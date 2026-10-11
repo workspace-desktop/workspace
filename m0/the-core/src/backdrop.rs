@@ -22,10 +22,10 @@
 //! need their own picture in their card, but the wallpaper surface only ever
 //! shows the current workspace's. So while a workspace is current, a small copy
 //! of its wallpaper (at most 800 pixels wide, about 1.4 MB) is kept per screen
-//! and per distinct override, at most 16 per screen (least recently shown go
-//! first), and the card of a workspace that is not current shows that copy
-//! ([`card_picture`]). Workspaces that share a picture use the live wallpaper,
-//! and without any override nothing is kept at all.
+//! and per distinct picture, at most 16 per screen and drawing context (least
+//! recently shown go first), and the card of a workspace that is not current
+//! shows that copy ([`card_picture`]). Workspaces that share a picture use the
+//! live wallpaper, and without any override nothing is kept at all.
 //!
 //! [`prepare`] returns `None` while blur is off (`Core1.BlurActive` false:
 //! `shell.blur` off, software GL, or the frame-time guard tripped) and while no
@@ -57,8 +57,9 @@ const REBLUR_EVERY: Duration = Duration::from_secs(1);
 /// How long after a failed blur the backdrop tries again, when nothing it
 /// depends on changed in the meantime.
 const RETRY_FAILED: Duration = Duration::from_secs(5);
-/// The most wallpaper copies a screen keeps; the least recently shown go first.
-const MAX_COPIES_PER_OUTPUT: usize = 16;
+/// The most wallpaper copies one screen keeps per drawing context; the least
+/// recently shown go first.
+const MAX_COPIES_PER_CONTEXT: usize = 16;
 
 /// How far a card's shadow reaches, in logical pixels.
 pub const SHADOW_REACH: i32 = 16;
@@ -221,8 +222,6 @@ struct Cached {
     generation: u64,
     /// When this was blurred.
     at: Instant,
-    /// When a frame last drew it.
-    used: Instant,
     /// Owns the texture for the blur's cleanup: whatever drops this entry (a
     /// re-blur, an eviction, a sweep, blur off) marks the renderers to delete
     /// it (crate::blur::OwnedTex).
@@ -252,13 +251,28 @@ struct Slot {
 /// other's textures on every frame.
 type OutKey = (String, ContextId<GlesTexture>);
 
-/// A context that drew no backdrop for an output this long is taken as gone (a
-/// rebuilt renderer, a mirror switched off) and its entry is dropped when
-/// another context of that output blurs. Every context still drawing keeps its
-/// own, however many mirrors show the output.
+// --- Cache rules --------------------------------------------------------------
+//
+// Every cache here (blurred backdrops, wallpaper copies, the watches that time
+// the copies, element slots, wake-ups) follows the same rules, in one place
+// ([`BackdropState::sweep`]):
+//  - it is keyed by `OutKey` (the output's `output_key` and the renderer context);
+//  - a context is live for an output while it draws anything of it; one that drew
+//    nothing for [`CONTEXT_IDLE`] is retired with all its entries, except the
+//    output's most recently seen context, which the next overview reuses;
+//  - an output that is gone takes all its entries (on the one output-change
+//    path, `crate::blur::outputs_changed`, and on every sweep);
+//  - entries are checked against what they show when used: a backdrop against
+//    the wallpaper surfaces, a copy against the picture key (the workspace's
+//    override, or the global wallpaper config for workspaces without one);
+//  - copies are capped per `OutKey` ([`MAX_COPIES_PER_CONTEXT`]), least recently
+//    shown first.
+// Textures are owned through `crate::blur::OwnedTex`, so every removal has the
+// renderers delete them.
+
+/// A context that drew nothing of an output this long is taken as gone (a
+/// rebuilt renderer, a mirror switched off).
 const CONTEXT_IDLE: Duration = Duration::from_secs(30);
-/// A hard limit on contexts per output, for a pathological churn of renderers.
-const MAX_CONTEXTS_PER_OUTPUT: usize = 8;
 
 /// Everything the backdrop keeps between frames.
 #[derive(Default)]
@@ -281,6 +295,12 @@ pub struct BackdropState {
     snaps: HashMap<(OutKey, String, bool), Snap>,
     /// What each output's wallpaper showed last, per drawing context, for the copies.
     watch: HashMap<OutKey, SnapWatch>,
+    /// When each output and context last drew anything of the backdrop: what
+    /// decides that a context is live (see the cache rules above).
+    seen: HashMap<OutKey, Instant>,
+    /// Outputs (by `output_key`) whose backdrop ran the blur chain in the frame
+    /// being composed, for the frame-time guard (`crate::blur::apply`).
+    redrew: Vec<String>,
 }
 
 impl BackdropState {
@@ -308,6 +328,35 @@ impl BackdropState {
     /// The screens (by `output_key`) with a blurred backdrop that worked.
     pub fn blurred_outputs(&self) -> impl Iterator<Item = &str> {
         self.outputs.iter().filter(|(_, c)| c.tex.is_some()).map(|((o, _), _)| o.as_str())
+    }
+
+    /// Whether `output`'s backdrop ran the blur chain in this frame; clears it.
+    pub fn take_redrew(&mut self, output: &str) -> bool {
+        let before = self.redrew.len();
+        self.redrew.retain(|o| o != output);
+        self.redrew.len() != before
+    }
+
+    /// `key` drew something now.
+    fn touch(&mut self, key: &OutKey, now: Instant) {
+        self.seen.insert(key.clone(), now);
+    }
+
+    /// Apply the cache rules (see above): keep only entries of `live` outputs
+    /// and of contexts that are live for them. Returns the next moment a context
+    /// may go idle, for a wake-up.
+    pub fn sweep(&mut self, live: &[String], now: Instant) -> Option<Instant> {
+        self.seen.retain(|(o, _), _| live.contains(o));
+        let keep = retained_keys(&self.seen, now);
+        let keep_key = |k: &OutKey| keep.contains(k);
+        self.outputs.retain(|k, _| keep_key(k));
+        self.slots.retain(|k, _| keep_key(k));
+        self.snaps.retain(|(k, _, _), _| keep_key(k));
+        self.watch.retain(|k, _| keep_key(k));
+        self.wakeups.due.retain(|(o, _), _| o == ALL_OUTPUTS || live.contains(o));
+        self.redrew.retain(|o| live.contains(o));
+        self.seen.retain(|k, _| keep_key(k));
+        next_idle(&self.seen)
     }
 
     fn slot(&mut self, output: &OutKey, index: usize, sig: u64) -> (Id, CommitCounter) {
@@ -351,10 +400,8 @@ pub struct Prepared {
 /// is not mapped, or when the GPU cannot run the shaders: the caller then draws
 /// the flat backdrop.
 pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output) -> Option<Prepared> {
-    let space = &state.space;
-    let alive = |name: &String| space.outputs().any(|o| crate::blur::output_key(o) == *name);
-    state.backdrop.outputs.retain(|(name, _), _| alive(name));
-    state.backdrop.slots.retain(|(name, _), _| alive(name));
+    state.backdrop.touch(&(crate::blur::output_key(output), renderer.context_id()), Instant::now());
+    sweep(state);
     let Some(strength) = crate::blur::static_strength(state, renderer) else {
         // Blur is off for this renderer: free this screen's texture, a later
         // switch-on blurs again. The other screens keep theirs; each is asked
@@ -406,6 +453,10 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
     }
     if !fresh {
         let mut owner = None;
+        // The chain runs now, whatever comes of it: frame-time guard work.
+        if !state.backdrop.redrew.contains(&name) {
+            state.backdrop.redrew.push(name.clone());
+        }
         let tex = match crate::blur::blur_once(renderer, &wallpaper, scale, full, strength) {
             Ok((tex, tex_full, _, offset)) => {
                 state.perf.backdrop_blurs += 1;
@@ -429,90 +480,61 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
             tex,
             generation: state.backdrop.generation,
             at: now,
-            used: now,
             _owner: owner,
         };
         state.backdrop.outputs.insert(okey.clone(), cached);
-        // Past the hard limit the least recently drawn context goes. (Idle ones
-        // go in sweep_idle, on every frame and by timer.)
-        loop {
-            let mine = state.backdrop.outputs.iter().filter(|((o, _), _)| *o == name);
-            if mine.clone().count() <= MAX_CONTEXTS_PER_OUTPUT {
-                break;
-            }
-            let Some(oldest) = mine.min_by_key(|(_, c)| c.used).map(|(k, _)| k.clone()) else { break };
-            state.backdrop.slots.remove(&oldest);
-            state.backdrop.outputs.remove(&oldest);
-        }
     }
-    if let Some(cached) = state.backdrop.outputs.get_mut(&okey) {
-        cached.used = now;
-    }
-    sweep_idle(state, now);
     let cached = state.backdrop.outputs.get(&okey)?;
     let blurred = cached.tex.clone()?;
     Some(Prepared { output: okey, blurred, programs, generation: cached.generation })
 }
 
-/// The entries of `current`'s output, other than `current` itself, that no
-/// frame drew for [`CONTEXT_IDLE`]: contexts gone or no longer drawing it.
-fn idle_contexts<'a>(entries: impl Iterator<Item = (&'a OutKey, Instant)>, current: &OutKey, now: Instant) -> Vec<OutKey> {
-    entries
-        .filter(|((o, c), used)| *o == current.0 && *c != current.1 && now.saturating_duration_since(*used) > CONTEXT_IDLE)
+/// The keys that stay, from when each was last seen: per output, its most
+/// recently seen context, and every context seen within [`CONTEXT_IDLE`]. Pure.
+fn retained_keys(seen: &HashMap<OutKey, Instant>, now: Instant) -> Vec<OutKey> {
+    let mut newest: HashMap<&str, (&OutKey, Instant)> = HashMap::new();
+    for (k, at) in seen {
+        let e = newest.entry(k.0.as_str()).or_insert((k, *at));
+        if *at > e.1 {
+            *e = (k, *at);
+        }
+    }
+    seen.iter()
+        .filter(|(k, at)| newest.get(k.0.as_str()).is_some_and(|(n, _)| *n == *k) || now.saturating_duration_since(**at) <= CONTEXT_IDLE)
         .map(|(k, _)| k.clone())
         .collect()
 }
 
-/// Drop every screen's backdrop contexts that no frame drew for [`CONTEXT_IDLE`],
-/// except the screen's most recently drawn one (its own renderer, which a
-/// later overview reuses), and arm a wake-up for the next such deadline.
-fn sweep_idle(state: &mut TheCore, now: Instant) {
-    let mut newest: HashMap<String, (OutKey, Instant)> = HashMap::new();
-    for (k, e) in &state.backdrop.outputs {
-        let slot = newest.entry(k.0.clone()).or_insert_with(|| (k.clone(), e.used));
-        if e.used > slot.1 {
-            *slot = (k.clone(), e.used);
+/// When the next context that is not its output's newest goes idle. Pure.
+fn next_idle(seen: &HashMap<OutKey, Instant>) -> Option<Instant> {
+    let mut newest: HashMap<&str, Instant> = HashMap::new();
+    for (k, at) in seen {
+        let e = newest.entry(k.0.as_str()).or_insert(*at);
+        if *at > *e {
+            *e = *at;
         }
     }
-    let mut next_due: Vec<(String, Instant)> = Vec::new();
-    for (name, (current, _)) in &newest {
-        let entries = state.backdrop.outputs.iter().map(|(k, e)| (k, e.used));
-        for k in idle_contexts(entries, current, now) {
-            state.backdrop.slots.remove(&k);
-            state.backdrop.outputs.remove(&k);
-        }
-        // The next one to go idle on this screen, if any other context is left.
-        let due = state
-            .backdrop
-            .outputs
-            .iter()
-            .filter(|(k, _)| k.0 == *name && **k != *current)
-            .map(|(_, e)| e.used + CONTEXT_IDLE)
-            .min();
-        if let Some(due) = due {
-            next_due.push((name.clone(), due));
-        }
-    }
-    for (name, due) in next_due {
-        wake_in(state, &name, Wake::Idle, due.saturating_duration_since(now) + Duration::from_millis(50));
+    seen.iter()
+        .filter(|(k, at)| newest.get(k.0.as_str()).is_some_and(|n| **at < *n))
+        .map(|(_, at)| *at + CONTEXT_IDLE)
+        .min()
+}
+
+/// Run the cache rules for the session: the live outputs from the space, a
+/// wake-up when the next context goes idle. Called on every backdrop frame, on
+/// the one output-change path, and by the wake-up timer.
+pub fn sweep(state: &mut TheCore) {
+    let live: Vec<String> = state.space.outputs().map(crate::blur::output_key).collect();
+    let now = Instant::now();
+    if let Some(due) = state.backdrop.sweep(&live, now) {
+        wake_in_at(state, Wake::Idle, due + Duration::from_millis(50));
     }
 }
 
-/// Drop what screens that are gone hold: blurred backdrops, wallpaper copies,
-/// element slots, watches and wake-ups. Called on every change of screens, so
-/// an unplug with the overview closed frees them too; the renderers that own
-/// the textures delete them.
+/// The sweep for a change of screens (`crate::blur::outputs_changed`, which runs
+/// the renderers' cleanup after it).
 pub fn sweep_outputs(state: &mut TheCore) {
-    let live: Vec<String> = state.space.outputs().map(crate::blur::output_key).collect();
-    let alive = |name: &String| live.contains(name);
-    let b = &mut state.backdrop;
-    b.outputs.retain(|(o, _), _| alive(o));
-    b.slots.retain(|(o, _), _| alive(o));
-    b.snaps.retain(|((o, _), _, _), _| alive(o));
-    b.watch.retain(|(o, _), _| alive(o));
-    b.wakeups.due.retain(|(o, _), _| alive(o));
-    // What went marks the renderers through its OwnedTex; the caller
-    // (crate::blur::outputs_changed) runs the cleanup.
+    sweep(state);
 }
 
 /// Why the backdrop wants a frame later.
@@ -572,6 +594,16 @@ fn wake_in(state: &mut TheCore, output: &str, kind: Wake, wait: Duration) {
     arm_next_wake(state);
 }
 
+/// The output name session-wide wake-ups (the idle sweep) are kept under.
+const ALL_OUTPUTS: &str = "*";
+
+/// Bring a frame at `at` for something that is not one screen's.
+fn wake_in_at(state: &mut TheCore, kind: Wake, at: Instant) {
+    let now = Instant::now();
+    state.backdrop.wakeups.want(ALL_OUTPUTS, kind, at, now);
+    arm_next_wake(state);
+}
+
 /// Arm the one timer for the earliest wanted frame still to come; it re-arms
 /// for the next after it fires.
 fn arm_next_wake(state: &mut TheCore) {
@@ -589,7 +621,7 @@ fn arm_next_wake(state: &mut TheCore) {
         data.state.queue_redraw();
         // Idle contexts go also with the overview closed, when no frame of it
         // would run the sweep; their OwnedTex marks the renderers.
-        sweep_idle(&mut data.state, Instant::now());
+        sweep(&mut data.state);
         crate::blur::clean_dropped(&mut data.state, None);
         arm_next_wake(&mut data.state);
         TimeoutAction::Drop
@@ -814,16 +846,30 @@ const SNAPSHOT_SLOT_BASE: usize = 1 << 20;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WsWallpapers {
     overrides: HashMap<usize, String>,
+    /// The rest of the `wallpaper` config: what a workspace without an
+    /// override shows. A copy of such a workspace is of this.
+    global: String,
 }
 
 impl WsWallpapers {
-    /// The override text of workspace `ws`, "" without one.
-    pub fn key(&self, ws: usize) -> &str {
-        self.overrides.get(&ws).map(String::as_str).unwrap_or("")
+    /// What workspace `ws` shows, as a picture key: its override, or the global
+    /// wallpaper config. Workspaces with the same key show the same picture,
+    /// and a copy keyed by it is stale once the key is not anyone's.
+    pub fn key(&self, ws: usize) -> String {
+        match self.overrides.get(&ws) {
+            Some(text) => format!("ws:{text}"),
+            None => format!("global:{}", self.global),
+        }
     }
 
     pub fn any(&self) -> bool {
         !self.overrides.is_empty()
+    }
+
+    /// Whether workspaces `a` and `b` show the same picture (no allocation, for
+    /// every card of every frame).
+    pub fn same_picture(&self, a: usize, b: usize) -> bool {
+        self.overrides.get(&a) == self.overrides.get(&b)
     }
 }
 
@@ -838,7 +884,16 @@ pub fn parse_ws_wallpapers(doc: &serde_json::Value) -> WsWallpapers {
             overrides.insert(ws, v.to_string());
         }
     }
-    WsWallpapers { overrides }
+    let global = doc
+        .get("wallpaper")
+        .and_then(|w| w.as_object())
+        .map(|w| {
+            let mut w = w.clone();
+            w.remove("workspaces");
+            serde_json::Value::Object(w).to_string()
+        })
+        .unwrap_or_default();
+    WsWallpapers { overrides, global }
 }
 
 /// The per-workspace wallpaper overrides, re-read after a config change.
@@ -977,32 +1032,28 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
     if wallpaper.is_empty() {
         return;
     }
-    // Copies of screens that are gone, or of pictures no workspace uses any more, go.
+    let name = crate::blur::output_key(output);
+    let okey: OutKey = (name.clone(), renderer.context_id());
+    let now = Instant::now();
+    // Outputs and contexts by the cache rules; then copies of pictures no
+    // workspace shows any more (an override or the global wallpaper changed),
+    // and of the other theme (an override can name a picture per theme; the
+    // next switch back takes fresh ones).
+    state.backdrop.touch(&okey, now);
+    sweep(state);
     {
-        let space = &state.space;
-        let n = state.workspaces.len();
+        let keys: Vec<String> = (0..state.workspaces.len()).map(|i| cfg.key(i)).collect();
         let dark = state.overview.dark;
-        // Copies for the other theme go too: the overrides can name a picture
-        // per theme, and the next switch back takes fresh ones. Copies are kept
-        // per drawing context (a mirror on another GPU has its own), so one made
-        // by a renderer that is gone is never shown again and ages out of the
-        // per-screen limit below.
         let before = state.backdrop.snaps.len();
-        state.backdrop.snaps.retain(|((o, _), key, d), _| {
-            *d == dark && space.outputs().any(|out| crate::blur::output_key(out) == *o) && (0..n).any(|i| cfg.key(i) == key)
-        });
+        state.backdrop.snaps.retain(|(_, key, d), _| *d == dark && keys.contains(key));
         if state.backdrop.snaps.len() != before {
-            // What was dropped may be the picture showing now (a theme switch):
-            // take it again once it is steady.
+            // What was dropped may be the picture showing now: take it again
+            // once it is steady.
             for w in state.backdrop.watch.values_mut() {
                 w.kept = false;
             }
         }
-        state.backdrop.watch.retain(|(o, _), _| space.outputs().any(|out| crate::blur::output_key(out) == *o));
     }
-    let name = crate::blur::output_key(output);
-    let okey: OutKey = (name.clone(), renderer.context_id());
-    let now = Instant::now();
     let active = state.active_workspace;
     let watch = state.backdrop.watch.entry(okey.clone()).or_insert_with(|| SnapWatch {
         seen: Vec::new(),
@@ -1026,7 +1077,7 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
     }
     // Kept means a copy of the picture showing now exists for this renderer; the
     // purge above may have dropped it.
-    let showing_key = (okey.clone(), cfg.key(active).to_string(), state.overview.dark);
+    let showing_key = (okey.clone(), cfg.key(active), state.overview.dark);
     if watch.kept && state.backdrop.snaps.contains_key(&showing_key) {
         return;
     }
@@ -1050,16 +1101,9 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
                 used: now,
             };
             state.backdrop.snaps.insert(key, snap);
-            // Bounded per screen, all contexts together: the least recently
-            // shown copies go first.
-            loop {
-                let mine = state.backdrop.snaps.iter().filter(|(((o, _), _, _), _)| *o == name);
-                if mine.clone().count() <= MAX_COPIES_PER_OUTPUT {
-                    break;
-                }
-                let Some(oldest) = mine.min_by_key(|(_, s)| s.used).map(|(k, _)| k.clone()) else { break };
-                state.backdrop.snaps.remove(&oldest);
-            }
+            // Bounded per screen and context (each context needs its own copy of
+            // every picture it shows): the least recently shown go first.
+            cap_copies(&mut state.backdrop.snaps, &okey, MAX_COPIES_PER_CONTEXT);
         }
         Err(e) => {
             // Not kept: try again after SNAPSHOT_RETRY (the timer brings a frame).
@@ -1073,6 +1117,30 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
     }
 }
 
+
+/// Keep at most `cap` copies for `key` (one output and context), dropping the
+/// least recently shown. Generic over the copy so the rule can be tested. Pure.
+fn cap_copies<T: HasUsed>(snaps: &mut HashMap<(OutKey, String, bool), T>, key: &OutKey, cap: usize) {
+    loop {
+        let mine = snaps.iter().filter(|((k, _, _), _)| k == key);
+        if mine.clone().count() <= cap {
+            break;
+        }
+        let Some(oldest) = mine.min_by_key(|(_, s)| s.used()).map(|(k, _)| k.clone()) else { break };
+        snaps.remove(&oldest);
+    }
+}
+
+/// Something with a last-shown time, for [`cap_copies`].
+trait HasUsed {
+    fn used(&self) -> Instant;
+}
+
+impl HasUsed for Snap {
+    fn used(&self) -> Instant {
+        self.used
+    }
+}
 
 /// What a workspace card that is not the current one shows as its wallpaper.
 pub enum CardPicture {
@@ -1095,12 +1163,13 @@ pub fn card_picture(
     oscale: f64,
 ) -> CardPicture {
     let cfg = ws_wallpapers();
-    if cfg.key(ws) == cfg.key(state.active_workspace) {
+    if cfg.same_picture(ws, state.active_workspace) {
         return CardPicture::Live;
     }
     let name = crate::blur::output_key(output);
     let context = renderer.context_id();
-    let key = ((name.clone(), context.clone()), cfg.key(ws).to_string(), state.overview.dark);
+    state.backdrop.touch(&(name.clone(), context.clone()), Instant::now());
+    let key = ((name.clone(), context.clone()), cfg.key(ws), state.overview.dark);
     let Some(snap) = state.backdrop.snaps.get_mut(&key).filter(|s| s.context == context) else {
         return CardPicture::Unknown;
     };
@@ -1506,10 +1575,10 @@ mod tests {
         } } });
         let w = parse_ws_wallpapers(&doc);
         assert!(w.any());
-        assert_eq!(w.key(0), "", "no override");
-        assert_ne!(w.key(1), "");
+        assert!(w.key(0).starts_with("global:"), "no override shows the global wallpaper");
+        assert!(w.key(1).starts_with("ws:"));
         assert_eq!(w.key(1), w.key(2), "the same override is the same picture");
-        assert_eq!(w.key(3), "", "null is no override");
+        assert_eq!(w.key(3), w.key(0), "null is no override");
         assert!(!parse_ws_wallpapers(&serde_json::json!({})).any());
         assert!(!parse_ws_wallpapers(&serde_json::json!({ "wallpaper": { "workspaces": [1, 2] } })).any());
     }
@@ -1597,22 +1666,100 @@ mod tests {
         assert!(w.is_empty());
     }
 
-    /// Three mirrors of one output, each drawing, keep their own backdrops; only
-    /// a context that stopped drawing goes.
+    /// Cache rule: every context still drawing an output stays (three mirrors
+    /// on three GPUs keep theirs); one idle past CONTEXT_IDLE goes, unless it is
+    /// the output's most recently seen one.
     #[test]
-    fn only_idle_contexts_are_evicted() {
-        let now = Instant::now() + Duration::from_secs(120);
-        let (a, b, c, gone) = (ContextId::default(), ContextId::default(), ContextId::default(), ContextId::default());
-        let keys: Vec<OutKey> = [&a, &b, &c, &gone].iter().map(|x| ("DP-1".to_string(), (*x).clone())).collect();
-        let other: OutKey = ("HDMI-A-1".into(), ContextId::default());
-        let used = [now, now - Duration::from_secs(1), now - Duration::from_secs(2), now - Duration::from_secs(60)];
-        let mut entries: Vec<(&OutKey, Instant)> = keys.iter().zip(used).collect();
-        entries.push((&other, now - Duration::from_secs(90)));
-        let idle = idle_contexts(entries.iter().copied(), &keys[0], now);
-        assert_eq!(idle, vec![keys[3].clone()], "only the context that stopped drawing DP-1");
-        // The current context is never its own victim, however old.
-        let idle = idle_contexts(entries.iter().copied(), &keys[3], now);
-        assert!(!idle.contains(&keys[3]));
+    fn live_contexts_stay_idle_ones_go() {
+        let now = Instant::now() + Duration::from_secs(600);
+        let ctx: Vec<ContextId<GlesTexture>> = (0..4).map(|_| ContextId::default()).collect();
+        let key = |o: &str, i: usize| -> OutKey { (o.to_string(), ctx[i].clone()) };
+        let mut seen = HashMap::new();
+        seen.insert(key("DP-1/1", 0), now);
+        seen.insert(key("DP-1/1", 1), now - Duration::from_secs(1));
+        seen.insert(key("DP-1/1", 2), now - Duration::from_secs(2));
+        seen.insert(key("DP-1/1", 3), now - Duration::from_secs(60));
+        // A screen whose only context has been idle for long (the overview was
+        // closed): its newest stays, the next overview reuses it.
+        seen.insert(key("HDMI-A-1/2", 0), now - Duration::from_secs(500));
+        let kept = retained_keys(&seen, now);
+        assert!(kept.contains(&key("DP-1/1", 0)) && kept.contains(&key("DP-1/1", 1)) && kept.contains(&key("DP-1/1", 2)));
+        assert!(!kept.contains(&key("DP-1/1", 3)), "the context that stopped drawing goes");
+        assert!(kept.contains(&key("HDMI-A-1/2", 0)), "an output's newest context is never retired");
+        // The next idle deadline is the oldest non-newest context's.
+        assert_eq!(next_idle(&seen), Some(now - Duration::from_secs(60) + CONTEXT_IDLE));
+    }
+
+    /// Cache rule: a sweep drops every entry of an output that is gone and of a
+    /// retired context, in every cache that holds no texture (slots, watches,
+    /// wake-ups) the same way as in the texture caches.
+    #[test]
+    fn a_sweep_applies_to_every_cache() {
+        let now = Instant::now() + Duration::from_secs(600);
+        let (a, b) = (ContextId::default(), ContextId::default());
+        let mut st = BackdropState::default();
+        let live_key: OutKey = ("DP-1/1".into(), a.clone());
+        let retired: OutKey = ("DP-1/1".into(), b.clone());
+        let gone: OutKey = ("DP-2/3".into(), a.clone());
+        st.touch(&live_key, now);
+        st.touch(&retired, now - Duration::from_secs(90));
+        st.touch(&gone, now);
+        for k in [&live_key, &retired, &gone] {
+            st.slot(k, 1, 1);
+        }
+        st.wakeups.want("DP-2/3", Wake::Copy, now + Duration::from_secs(1), now);
+        st.wakeups.want(ALL_OUTPUTS, Wake::Idle, now + Duration::from_secs(1), now);
+        st.redrew.push("DP-2/3".into());
+        let next = st.sweep(&["DP-1/1".to_string()], now);
+        assert!(st.slots.contains_key(&live_key));
+        assert!(!st.slots.contains_key(&retired), "a retired context's slots go");
+        assert!(!st.slots.contains_key(&gone), "a gone output's slots go");
+        assert_eq!(st.seen.len(), 1);
+        assert!(st.wakeups.due.keys().all(|(o, _)| o != "DP-2/3"));
+        assert!(st.wakeups.due.contains_key(&(ALL_OUTPUTS.to_string(), Wake::Idle)));
+        assert!(st.redrew.is_empty());
+        assert_eq!(next, None, "one context left: nothing to go idle");
+    }
+
+    /// Cache rule: copies are capped per output and context, so two mirrors of
+    /// one output each keep a full set.
+    #[test]
+    fn copies_are_capped_per_context() {
+        struct T(Instant);
+        impl HasUsed for T {
+            fn used(&self) -> Instant {
+                self.0
+            }
+        }
+        let t0 = Instant::now();
+        let (a, b) = (ContextId::default(), ContextId::default());
+        let ka: OutKey = ("DP-1/1".into(), a);
+        let kb: OutKey = ("DP-1/1".into(), b);
+        let mut snaps: HashMap<(OutKey, String, bool), T> = HashMap::new();
+        for i in 0..20u64 {
+            snaps.insert((ka.clone(), format!("ws:{i}"), true), T(t0 + Duration::from_secs(i)));
+            snaps.insert((kb.clone(), format!("ws:{i}"), true), T(t0 + Duration::from_secs(i)));
+        }
+        cap_copies(&mut snaps, &ka, 16);
+        cap_copies(&mut snaps, &kb, 16);
+        assert_eq!(snaps.keys().filter(|(k, _, _)| *k == ka).count(), 16);
+        assert_eq!(snaps.keys().filter(|(k, _, _)| *k == kb).count(), 16, "the other context keeps its own set");
+        assert!(!snaps.contains_key(&(ka.clone(), "ws:0".into(), true)), "the least recently shown went");
+        assert!(snaps.contains_key(&(ka, "ws:19".into(), true)));
+    }
+
+    /// Cache rule: a copy is keyed by what the workspace shows, so a change of
+    /// the global wallpaper makes the copies of workspaces without an override
+    /// stale (their key is no one's any more).
+    #[test]
+    fn picture_keys_follow_the_global_wallpaper() {
+        let one = parse_ws_wallpapers(&serde_json::json!({ "wallpaper": {
+            "default": "/a.png", "workspaces": { "1": { "default": "/b.png" } } } }));
+        let two = parse_ws_wallpapers(&serde_json::json!({ "wallpaper": {
+            "default": "/c.png", "workspaces": { "1": { "default": "/b.png" } } } }));
+        assert_ne!(one.key(0), two.key(0), "a new global wallpaper is a new picture");
+        assert_eq!(one.key(1), two.key(1), "an override that stayed is the same picture");
+        assert!(one.same_picture(0, 2) && !one.same_picture(0, 1));
     }
 
     #[test]

@@ -1424,6 +1424,9 @@ fn retry_after_change(state: &mut TheCore) {
     if state.blur.guard.level() != GuardLevel::Full && state.blur.may_retry() {
         tracing::info!("blur: config or screens changed; trying full blur again");
         state.blur.guard.reset();
+        // A settled overview drew this frame with blur still off (its backdrop
+        // flat): bring the frame that blurs it.
+        state.queue_redraw();
     } else if state.blur.guard.level() == GuardLevel::Full {
         // Frames from before the change say nothing about the new setup.
         state.blur.guard.clear_samples();
@@ -1889,7 +1892,13 @@ where
     E: RenderElement<GlesRenderer>,
 {
     let cfg = blur_config();
-    let redrew = apply_inner(state, renderer, output, view, elements, pass, &wrap, &cfg);
+    let mut redrew = apply_inner(state, renderer, output, view, elements, pass, &wrap, &cfg);
+    // The overview backdrop's blur chain, run while this frame was composed,
+    // is this frame's blur work too: the guard must see it also when no shell
+    // surface on this screen wants blur.
+    if state.backdrop.take_redrew(&output_key(view)) {
+        redrew = Some(Work::Redraw);
+    }
     // Whatever this frame dropped (replaced on a resize, swept, failed, blur
     // turned off), the renderers delete now.
     clean_dropped(state, Some(renderer));

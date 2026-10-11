@@ -199,7 +199,9 @@ and swaps the image live.
   once it has been the current workspace this session; until then the card shows a
   plain fill. The compositor keeps a copy at most 800 pixels wide per image and screen
   (about 1.4 MB each), only while some workspace has an override, and at most 16 per
-  screen (about 23 MB), dropping the least recently shown first.
+  screen (about 23 MB; a mirror on another GPU keeps its own set), dropping the
+  least recently shown first. A change of the global wallpaper makes the copies of
+  workspaces without an override stale, and they are taken again.
 
 ### Folder source (slideshow / random)
 

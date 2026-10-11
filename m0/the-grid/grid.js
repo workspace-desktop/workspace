@@ -418,6 +418,20 @@ app.connect('activate', () => {
     ws.connectSignal('WorkspacesChanged', () => {
         if (visible) fetchLayout();
     });
+    // A new mode, scale, rotation or primary screen moves the row and resizes
+    // this window: ask again while open, so clicks and drops land where the Core
+    // draws. Kept for the process's life, like the other subscriptions.
+    Gio.DBus.session.signal_subscribe(
+        'org.theshell.Core',
+        'org.theshell.Outputs1',
+        'Changed',
+        '/org/theshell/Outputs',
+        null,
+        Gio.DBusSignalFlags.NONE,
+        () => {
+            if (visible) fetchLayout();
+        }
+    );
     // Double-Super (TTY sessions) / other clients drive the stage remotely: FOLLOW
     // every transition without echoing it back (the stage is already where it
     // should be — an echo would ping-pong).
