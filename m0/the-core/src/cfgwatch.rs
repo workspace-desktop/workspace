@@ -490,16 +490,25 @@ impl AsFd for Watch {
 
 /// Start watching the config. Falls back to polling when no watch can be set up.
 pub fn start(handle: &LoopHandle<'static, CalloopData>) {
+    let has_primary = crate::shellcfg::config_path().is_some();
     let primary = arm_watcher(handle);
-    follow_fallback(handle, fallback_may_track(primary, crate::shellcfg::config_path().is_some()));
+    let fallback = follow_fallback(handle);
+    if tracked(primary, has_primary, fallback) {
+        TRACKING.store(true, Ordering::Release);
+        // Anything cached before the threads started may predate a change.
+        bump();
+    } else {
+        tracing::warn!("config.json is not fully followed; settings are re-read every two seconds");
+    }
 }
 
-/// Whether the fallback thread may call the config tracked: only when nothing
-/// else needs following, that is the primary config's thread runs or there is
-/// no primary config. With a primary config nobody follows, caches must stay
-/// time-limited, or its changes would never be seen.
-fn fallback_may_track(primary_started: bool, has_primary: bool) -> bool {
-    primary_started || !has_primary
+/// The one decision whether config caches may hold until a reported change:
+/// only when every config that may be in use has a thread following it, the
+/// primary one (when there is one) and the fallback one (the system config,
+/// or the user config under a missing override). Otherwise caches stay
+/// time-limited, or changes nobody follows would never be seen.
+fn tracked(primary_started: bool, has_primary: bool, fallback_started: bool) -> bool {
+    (primary_started || !has_primary) && fallback_started
 }
 
 /// Follow the config in use when the watch does not see it: the user config
@@ -510,7 +519,7 @@ fn fallback_may_track(primary_started: bool, has_primary: bool) -> bool {
 /// A file that went away counts as gone only if it is still gone [`GRACE`]
 /// later, like the watched config, so an editor's move-then-write does not
 /// apply the defaults in between.
-fn follow_fallback(handle: &LoopHandle<'static, CalloopData>, may_track: bool) {
+fn follow_fallback(handle: &LoopHandle<'static, CalloopData>) -> bool {
     use smithay::reexports::calloop::channel::{channel, Event};
     let (tx, rx) = channel::<()>();
     let token = match handle.insert_source(rx, |event, _, data| {
@@ -522,7 +531,7 @@ fn follow_fallback(handle: &LoopHandle<'static, CalloopData>, may_track: bool) {
         Ok(t) => t,
         Err(e) => {
             tracing::warn!(error = %e, "config fallback poll: channel failed to register");
-            return;
+            return false;
         }
     };
     let spawned = std::thread::Builder::new().name("config-fallback-poll".into()).spawn(move || {
@@ -576,17 +585,11 @@ fn follow_fallback(handle: &LoopHandle<'static, CalloopData>, may_track: bool) {
         }
     });
     match spawned {
-        Ok(_) => {
-            // This thread reports every change of the config in use when the
-            // watch thread does not see it, and with no home or override it
-            // is the only one: caches may hold until it reports.
-            if may_track && !TRACKING.swap(true, Ordering::AcqRel) {
-                bump();
-            }
-        }
+        Ok(_) => true,
         Err(e) => {
             tracing::warn!(error = %e, "config fallback poll thread failed to start");
             handle.remove(token);
+            false
         }
     }
 }
@@ -739,7 +742,6 @@ fn arm_watcher(handle: &LoopHandle<'static, CalloopData>) -> bool {
                     loop_handle.remove(old);
                 }
                 watching_loop.store(true, Ordering::Release);
-                TRACKING.store(true, Ordering::Release);
                 // Anything cached before the watch existed may predate a change.
                 bump();
                 data.state.config_file_changed(true);
@@ -811,7 +813,6 @@ fn arm_watcher(handle: &LoopHandle<'static, CalloopData>) -> bool {
     match spawned {
         Ok(_) => {
             // The thread reports every change, by watch or poll, from here on.
-            TRACKING.store(true, Ordering::Release);
             tracing::info!("following config.json from its own thread");
             true
         }
@@ -893,13 +894,16 @@ mod tests {
     }
 
     #[test]
-    fn the_fallback_thread_tracks_only_when_nothing_else_needs_following() {
-        // No home and no override: it is the only follower.
-        assert!(fallback_may_track(false, false));
-        // The primary config's thread runs: it follows that one.
-        assert!(fallback_may_track(true, true));
+    fn caches_hold_only_when_every_config_is_followed() {
+        // No home and no override: the fallback thread is the only follower.
+        assert!(tracked(false, false, true));
+        // Both threads run.
+        assert!(tracked(true, true, true));
         // A primary config whose thread failed: caches must stay time-limited.
-        assert!(!fallback_may_track(false, true));
+        assert!(!tracked(false, true, true));
+        // The fallback thread failed: the system config would go unfollowed.
+        assert!(!tracked(true, true, false));
+        assert!(!tracked(false, false, false));
     }
 
     #[test]
