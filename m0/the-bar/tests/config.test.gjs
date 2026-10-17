@@ -46,6 +46,34 @@ try {
     GLib.file_set_contents(path, '{"version":1}\n');
     assert(loadConfig(null).bars.length === 1, 'a missing bars array uses the fallback');
 
+    // Per-bar translucency overrides: valid values pass (clamped), absent,
+    // null and wrong types become null (inherit), and `shell` rides along.
+    GLib.file_set_contents(path, JSON.stringify({
+        version: 1,
+        shell: { transparency: 0.4 },
+        bars: [
+            { id: 'a', transparency: 0.3, blur: false },
+            { id: 'b' },
+            { id: 'c', transparency: 9, blur: 'no' },
+            { id: 'd', transparency: null, blur: null },
+        ],
+    }));
+    const tl = loadConfig(null);
+    const [a, b, c, d] = tl.bars;
+    assert(a.transparency === 0.3 && a.blur === false, 'valid overrides are kept');
+    assert(b.transparency === null && b.blur === null, 'absent overrides inherit');
+    assert(c.transparency === 0.8 && c.blur === null, 'out-of-range clamps, a wrong type inherits');
+    assert(d.transparency === null && d.blur === null, 'null inherits');
+    assert(tl.shell && tl.shell.transparency === 0.4, 'shell is passed through');
+
+    // A half-written file is flagged so the translucency keeps its last state;
+    // a parsed file whose bars fall back still carries its `shell`.
+    GLib.file_set_contents(path, '{ "shell": { "transparency": 0.4 }, "bars": [');
+    assert(loadConfig(null).unreadable === true, 'a file that does not parse is flagged unreadable');
+    GLib.file_set_contents(path, '{"version":1,"shell":{"transparency":0.4},"bars":"oops"}');
+    const fb = loadConfig(null);
+    assert(!fb.unreadable && fb.shell && fb.shell.transparency === 0.4, 'a bars fallback keeps shell');
+
     // The write guards compare this before and after; a helper that always
     // answers null (it did once, for want of an import) makes them blind.
     const stamp = fileMtime(path);

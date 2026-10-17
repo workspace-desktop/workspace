@@ -11,6 +11,8 @@
 
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import { barTranslucency } from '../the-theme/translucency.js';
+import { resolveConfigPath as resolveShared, userConfigPath } from '../the-theme/config-path.js';
 
 export const CONFIG_VERSION = 1;
 
@@ -83,19 +85,11 @@ export function builtinFallback() {
     };
 }
 
-// First existing of: $THESHELL_CONFIG, XDG user config, system config, in-tree default.
-// `selfDir` is the-bar's own dir (so the in-tree default resolves regardless of CWD).
+// First existing of: $THESHELL_CONFIG, XDG user config, system config, in-tree default
+// (the-theme/config-path.js, shared by every GJS process). `selfDir` is the-bar's own
+// dir (so the in-tree default resolves regardless of CWD); null leaves it out.
 export function resolveConfigPath(selfDir) {
-    const candidates = [
-        GLib.getenv('THESHELL_CONFIG'),
-        GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']),
-        '/etc/xdg/theshell/config.json',
-        selfDir ? GLib.build_filenamev([selfDir, '..', 'config', 'config.default.json']) : null,
-    ];
-    for (const path of candidates) {
-        if (path && GLib.file_test(path, GLib.FileTest.EXISTS)) return path;
-    }
-    return null;
+    return resolveShared(selfDir ? GLib.build_filenamev([selfDir, '..', 'config', 'config.default.json']) : null);
 }
 
 // Load + resolve the config. Returns { version, bars: [resolvedBar...] }, NEVER throws.
@@ -112,12 +106,17 @@ export function loadConfig(selfDir) {
         raw = JSON.parse(new TextDecoder().decode(bytes));
     } catch (e) {
         logError(e, `[config] could not read/parse ${path}; using the built-in default`);
-        return builtinFallback();
+        // `unreadable` tells consumers like the shell translucency to keep the
+        // last state that parsed rather than reset (the file may be mid-save).
+        return { ...builtinFallback(), unreadable: true };
     }
-    if (typeof raw !== 'object' || raw === null) {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
         log(`[config] ${path}: not an object; using the built-in default`);
-        return builtinFallback();
+        return { ...builtinFallback(), unreadable: true };
     }
+    // The file parsed: its `shell` holds even when its bars fall back below.
+    const shell = raw.shell && typeof raw.shell === 'object' ? raw.shell : undefined;
+    const fallback = () => ({ ...builtinFallback(), shell });
     // Version gate: a present-but-not-a-non-negative-integer version is suspect (a drifted
     // schema), and a version newer than we understand we must not risk mis-parsing — both
     // fall back rather than guess.
@@ -125,18 +124,18 @@ export function loadConfig(selfDir) {
     if (raw.version !== undefined) {
         if (!Number.isInteger(raw.version) || raw.version < 0) {
             log(`[config] ${path}: invalid version ${JSON.stringify(raw.version)}; using the built-in default`);
-            return builtinFallback();
+            return fallback();
         }
         version = raw.version;
     }
     if (version > CONFIG_VERSION) {
         log(`[config] ${path}: version ${version} > supported ${CONFIG_VERSION}; using the built-in default`);
-        return builtinFallback();
+        return fallback();
     }
 
     if (!Array.isArray(raw.bars)) {
         log(`[config] ${path}: bars is not an array; using the built-in default`);
-        return builtinFallback();
+        return fallback();
     }
     const rawBars = raw.bars;
     const seenIds = new Set();
@@ -155,12 +154,11 @@ export function loadConfig(selfDir) {
     // entries all failed validation is corrupt and still gets the boot-safe fallback.
     if (bars.length === 0 && rawBars.length !== 0) {
         log(`[config] ${path}: no valid bars; using the built-in default`);
-        return builtinFallback();
+        return fallback();
     }
     tracing(`[config] loaded ${bars.length} bar(s) from ${path}`);
     // `shell` rides along for consumers like applyAccent — dropping it here
     // silently disabled the accent everywhere (Sol review).
-    const shell = raw.shell && typeof raw.shell === 'object' ? raw.shell : undefined;
     return { version, bars, shell };
 }
 
@@ -210,6 +208,11 @@ export function resolveBar(rb) {
     bar.width = geom(bar.width);
     bar.height = geom(bar.height);
     bar.reveal = REVEALS.includes(bar.reveal) ? bar.reveal : 'always';
+    // Translucency overrides: a number 0..0.8 and a boolean, or null to follow
+    // `shell.transparency` / `shell.blur`.
+    const tl = barTranslucency(rb);
+    bar.transparency = tl.transparency;
+    bar.blur = tl.blur;
     bar.length = resolveLength(bar.length);
     bar.margin = resolveMargin(bar.margin);
     bar.exclusive = resolveExclusive(bar, mode);
@@ -222,9 +225,7 @@ export function resolveBar(rb) {
 // writes to the read-only in-tree default or a system config. Returns null if it can't be
 // created (editor edits then no-op + log). `selfDir` is the-bar's dir (for the default).
 export function ensureUserConfig(selfDir) {
-    const target =
-        GLib.getenv('THESHELL_CONFIG') ||
-        GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
+    const target = userConfigPath();
     if (GLib.file_test(target, GLib.FileTest.EXISTS)) return target;
     try {
         GLib.mkdir_with_parents(GLib.path_get_dirname(target), 0o755);

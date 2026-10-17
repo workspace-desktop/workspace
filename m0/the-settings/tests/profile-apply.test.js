@@ -59,6 +59,21 @@ check('carried layout wins whole, no deep merge',
     out2.layout.maximize === 'plain' && out2.layout.workspacesOnlyOnPrimary === undefined);
 check('input is never taken from a profile', out2.input.mouse.speed === 0.4);
 
+// A preset that sets one `shell` key (Plan 9: transparency 0) keeps the accent.
+const opaque = { ...clone(preset), shell: { transparency: 0 } };
+const out2b = arrangementToApply(current, opaque, 'Plan 9');
+check('a preset shell key applies', out2b.shell.transparency === 0);
+check('the accent survives a preset shell key', out2b.shell.accent === '#ed5b00');
+check('the preset shell object is not mutated', JSON.stringify(opaque.shell) === '{"transparency":0}');
+// After Plan 9, a preset with no `shell` gives the user's own transparency back.
+const withOwn = { ...clone(current), shell: { accent: '#ed5b00', transparency: 0.4 } };
+const afterPlan9 = arrangementToApply(withOwn, opaque, 'Plan 9');
+const afterNext = arrangementToApply(afterPlan9, preset, 'Asthma');
+check('the next preset restores the user transparency', afterNext.shell.transparency === 0.4
+    && afterNext.shell.transparencyFromProfile === undefined && afterNext.shell.accent === '#ed5b00');
+const ownZero = { ...clone(current), shell: { accent: '#ed5b00', transparency: 0 } };
+check("a user's own 0 survives a preset", arrangementToApply(ownZero, preset, 'Asthma').shell.transparency === 0);
+
 // A profile with no `wallpaper` at all: a user-owned picture survives, with how it
 // was shown and the icon settings.
 const noWp = { version: 1, bars: [] };

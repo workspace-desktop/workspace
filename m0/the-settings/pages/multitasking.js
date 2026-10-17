@@ -7,9 +7,10 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import { page, group, comboRow, row, dim, plannedRow, spinRow, switchRow, readConfig, mutateConfig } from '../lib/widgets.js';
+import { page, group, comboRow, row, dim, plannedRow, spinRow, switchRow, activeConfig, mutateConfig, patchShell, shellConfig } from '../lib/widgets.js';
 import { trialApply } from '../lib/trial.js';
 import { THEMES, applyTheme, currentThemeId } from './appearance.js';
+import { TRANSPARENCY_MARK, mergeShell, userTransparency } from '../../the-theme/translucency.js';
 
 const LAYOUTS = ['mixed', 'tiled', 'rows', 'monocle', 'spiral', 'dwindle', 'smeary', 'smeary-vertical', 'rio', 'floating'];
 const LAYOUT_LABELS = [
@@ -24,6 +25,18 @@ const LAYOUT_LABELS = [
     'Rio (Plan 9: sweep windows into place)',
     'Floating',
 ];
+
+/**
+ * True when `shell` still holds what the Plan 9 look trial set over `before`
+ * (transparency 0, marked as the look's, remembering the same user value),
+ * so a revert may undo it. Exported for tests.
+ */
+export function plan9LookInPlace(shell, before) {
+    const s = shell && typeof shell === 'object' && !Array.isArray(shell) ? shell : null;
+    const mark = s ? s[TRANSPARENCY_MARK] : null;
+    return !!s && s.transparency === 0 && !!mark && typeof mark === 'object'
+        && mark.name === 'Plan 9 look' && (mark.previous ?? null) === userTransparency(before);
+}
 
 // Rio mode was just chosen: offer the Plan 9 look with it. The theme goes on
 // through the trial countdown, so a look that does not suit reverts on its own.
@@ -44,10 +57,38 @@ function offerPlan9Look(ctx) {
                 plan9Declined = true;
                 return;
             }
+            // rio draws opaque surfaces, so the look sets the transparency to 0,
+            // which also tells the compositor to skip the blur. Revert puts the
+            // user's own value back (or removes the key) rather than rolling
+            // back all of config.json.
+            // The 0 is marked as the look's, with the user's own value, so a
+            // profile applied later without a transparency gives that back.
+            const before = shellConfig();
+            const undo = {
+                transparency: before.transparency ?? null,
+                [TRANSPARENCY_MARK]: before[TRANSPARENCY_MARK] ?? null,
+            };
             const err = trialApply(ctx, {
                 reason: 'pre-plan9',
                 what: 'The Plan 9 look',
-                apply: () => (applyTheme(plan9) ? null : 'Writing the theme failed. Check permissions and disk space.'),
+                apply: () => {
+                    const set = patchShell({
+                        transparency: 0,
+                        [TRANSPARENCY_MARK]: { name: 'Plan 9 look', previous: userTransparency(before) },
+                    });
+                    if (!set) return 'Writing config.json failed. Check permissions and disk space.';
+                    if (applyTheme(plan9)) return null;
+                    patchShell(undo); // nothing half-applied
+                    return 'Writing the theme failed. Check permissions and disk space.';
+                },
+                // Only while the look's value is still in place: a transparency
+                // changed elsewhere during the countdown stays. Checked and
+                // written inside the race guard.
+                onRevert: () => mutateConfig((cfg) => {
+                    if (!plan9LookInPlace(cfg.shell, before)) return false;
+                    cfg.shell = mergeShell(cfg.shell, undo);
+                    return true;
+                }),
                 files: ['theme.css'],
             });
             if (err) ctx.oops(err);
@@ -94,7 +135,7 @@ function build(ctx) {
     policyControls.append(policyDd);
     policyControls.append(countSpin);
     // --- config `layout` (tiling defaults, strip edge) ------------------------------------
-    const cfg0 = readConfig();
+    const cfg0 = activeConfig();
     const layoutCfg = (cfg0 !== 'corrupt' && cfg0.layout && typeof cfg0.layout === 'object') ? cfg0.layout : {};
     // Merged inside mutateConfig's race guard: `layout` is written as a whole
     // object, so a read taken before the guard could drop a key another Settings
@@ -110,7 +151,7 @@ function build(ctx) {
     // keeps that restore from running the control's own callback.
     let reverting = false;
     const layoutNow = () => {
-        const c = readConfig();
+        const c = activeConfig();
         return c !== 'corrupt' ? layoutOf(c) : {};
     };
     const saved = (ok, restore) => {
@@ -165,12 +206,12 @@ function build(ctx) {
         });
     // The stored preference for WHICH tiling mode, independent of the on/off switch.
     const storedTilingMode = () => {
-        const c = readConfig();
+        const c = activeConfig();
         const l = (c !== 'corrupt' && c.layout) || {};
         return typeof l.tilingMode === 'string' && LAYOUTS.includes(l.tilingMode) ? l.tilingMode : 'mixed';
     };
     const tilingDefaultOn = () => {
-        const c = readConfig();
+        const c = activeConfig();
         const l = (c !== 'corrupt' && c.layout) || {};
         const m = typeof l.newWorkspaces === 'string' ? l.newWorkspaces : 'mixed';
         return m !== 'floating';
@@ -203,7 +244,7 @@ function build(ctx) {
     // and, behind "Choose per screen", one per connector. The main screen always
     // runs the workspace's own mode. Stored in `layout.outputs`.
     const outputModes = () => {
-        const c = readConfig();
+        const c = activeConfig();
         const l = (c !== 'corrupt' && c.layout) || {};
         return l.outputs && typeof l.outputs === 'object' && !Array.isArray(l.outputs) ? { ...l.outputs } : {};
     };

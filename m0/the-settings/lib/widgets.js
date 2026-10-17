@@ -7,6 +7,10 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
+import { mergeShell } from '../../the-theme/translucency.js';
+import { configCandidates, userConfigPath } from '../../the-theme/config-path.js';
+export { watchBlurActive } from '../../the-theme/theme.js';
+
 export const readFile = (path) => {
     try {
         const [ok, bytes] = GLib.file_get_contents(path);
@@ -253,13 +257,30 @@ export function comboRow(title, subtitle, options, selectedIdx, onPick) {
     return r;
 }
 
-export function sliderRow(title, subtitle, value, onChange, { min = 0, max = 100, step = 5 } = {}) {
+// The nearest multiple of `step` above `min`. A click on a GtkScale trough
+// lands wherever the pointer is, step or not.
+export const snapToStep = (v, min, step) => min + Math.round((v - min) / step) * step;
+
+// `snap` moves every value to the nearest step before onChange sees it.
+export function sliderRow(title, subtitle, value, onChange, { min = 0, max = 100, step = 5, snap = false } = {}) {
     const scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, min, max, step);
     scale.set_value(value);
     scale.set_size_request(200, -1);
     scale.set_draw_value(false);
     let ready = false;
-    scale.connect('value-changed', () => { if (ready) onChange(scale.get_value(), scale); });
+    scale.connect('value-changed', () => {
+        if (!ready) return;
+        const v = scale.get_value();
+        if (snap) {
+            const s = snapToStep(v, min, step);
+            // Setting the snapped value emits value-changed again, which reports it.
+            if (Math.abs(s - v) > 1e-9) {
+                scale.set_value(s);
+                return;
+            }
+        }
+        onChange(v, scale);
+    });
     ready = true;
     const r = row(title, subtitle, scale);
     r._scale = scale;
@@ -338,9 +359,7 @@ export function plannedRow(title, subtitle, control) {
 
 // --- shared config plumbing (config.json, same contract as the-bar) ---------------------
 
-const CONFIG_TARGET =
-    GLib.getenv('THESHELL_CONFIG') ||
-    GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
+const CONFIG_TARGET = userConfigPath();
 
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
 export const ROOT = GLib.getenv('THESHELL_ROOT') || GLib.build_filenamev([SELF_DIR, '..', '..']);
@@ -348,42 +367,61 @@ export const configTarget = () => CONFIG_TARGET;
 
 // Parsed config, or the string 'corrupt' (callers must refuse to patch over it).
 export function readConfig() {
-    const raw = readFile(CONFIG_TARGET);
-    if (raw === null) return {};
+    // Missing is an empty document. Present but unreadable, unparsable, or a
+    // root that is not a plain object (an array, null, a number) is corrupt:
+    // a property patched onto an array would be dropped by JSON.stringify
+    // while the write reported success.
+    if (!GLib.file_test(CONFIG_TARGET, GLib.FileTest.EXISTS)) return {};
+    return parseConfigFile(CONFIG_TARGET);
+}
+
+// The document the bar would load when the user has no config.json yet: the
+// next candidate that exists (the XDG user config when $THESHELL_CONFIG names
+// a missing file, the system-wide file, the in-tree default). Exported because a settings page
+// that asks "what is on the bar right now" and only reads the (absent) user
+// config gets a WRONG answer — the bar is running the defaults, which do place
+// a clock.
+//
+// The first file that EXISTS is the one in use, as in the bar's
+// resolveConfigPath. When it does not read or parse, the answer is 'corrupt'
+// (like readConfig), not the next file down: the shell keeps its last good
+// state from that file, so showing the in-tree defaults would be wrong, and
+// mutateConfig must refuse to seed a user config over it.
+export function defaultConfig() {
+    const p = fallbackSource();
+    return p ? parseConfigFile(p) : {};
+}
+
+// The file the shell runs on while the writable target is absent: the next
+// candidate that exists, or null.
+const fallbackSource = () =>
+    configChain().find((c) => c !== CONFIG_TARGET && GLib.file_test(c, GLib.FileTest.EXISTS)) ?? null;
+
+// The candidates in order (the-theme/config-path.js), with this tree's
+// in-tree default ($THESHELL_ROOT aware).
+const configChain = () => configCandidates(GLib.build_filenamev([ROOT, 'config', 'config.default.json']));
+
+// A config file parsed, or 'corrupt' when it does not read or is not an object.
+function parseConfigFile(p) {
+    const raw = readFile(p);
+    if (raw === null) return 'corrupt';
     try {
         const parsed = JSON.parse(raw);
-        return parsed && typeof parsed === 'object' ? parsed : 'corrupt';
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : 'corrupt';
     } catch (e) {
         return 'corrupt';
     }
 }
 
-// The document the bar would load when the user has no config.json yet: the
-// system-wide file, else the in-tree default. Exported because a settings page
-// that asks "what is on the bar right now" and only reads the (absent) user
-// config gets a WRONG answer — the bar is running the defaults, which do place
-// a clock.
-export function defaultConfig() {
-    for (const p of [
-        '/etc/xdg/theshell/config.json',
-        GLib.build_filenamev([ROOT, 'config', 'config.default.json']),
-    ]) {
-        const raw = readFile(p);
-        if (raw) {
-            try {
-                const parsed = JSON.parse(raw);
-                if (parsed && typeof parsed === 'object') return parsed;
-            } catch (e) { /* next candidate */ }
-        }
-    }
-    return {};
-}
-
-const configMtime = () => {
+// Which file is there at `path` and in what state: inode, mtime and size,
+// or null when it is absent. A rename over it (every atomic save) changes
+// the inode even within one mtime tick.
+const fileIdentity = (path) => {
     try {
-        const info = Gio.File.new_for_path(CONFIG_TARGET)
-            .query_info('time::modified,time::modified-usec', Gio.FileQueryInfoFlags.NONE, null);
-        return `${info.get_attribute_uint64('time::modified')}.${info.get_attribute_uint32('time::modified-usec')}`;
+        const info = Gio.File.new_for_path(path).query_info(
+            'unix::inode,time::modified,time::modified-usec,standard::size', Gio.FileQueryInfoFlags.NONE, null);
+        return [info.get_attribute_uint64('unix::inode'), info.get_attribute_uint64('time::modified'),
+            info.get_attribute_uint32('time::modified-usec'), info.get_size()].join(':');
     } catch (e) {
         return null; // absent file
     }
@@ -425,13 +463,21 @@ export function replaceConfig(build) {
 // `bars` or `input` means losing an unrelated edit entirely.
 export function mutateConfig(mutate, { replaceWith = null } = {}) {
     try {
-        const before = configMtime();
-        const existing = GLib.file_test(CONFIG_TARGET, GLib.FileTest.EXISTS)
+        // The file read is the target, or (until it exists) the fallback it is
+        // seeded from. Both are pinned by identity: an edit to either between
+        // this read and the write below would be lost, and with a fallback
+        // the new target would hide it for good.
+        const targetBefore = fileIdentity(CONFIG_TARGET);
+        const source = targetBefore === null ? fallbackSource() : CONFIG_TARGET;
+        const sourceBefore = source && source !== CONFIG_TARGET ? fileIdentity(source) : null;
+        const existing = targetBefore !== null
             ? readConfig()
-            : defaultConfig();
+            : (source ? parseConfigFile(source) : {});
         if (existing === 'corrupt') return false;
         if (mutate(existing) === false) return false;
-        if (configMtime() !== before) {
+        const sourceNow = source && source !== CONFIG_TARGET ? fileIdentity(source) : null;
+        if (fileIdentity(CONFIG_TARGET) !== targetBefore || sourceNow !== sourceBefore
+            || (targetBefore === null && fallbackSource() !== source)) {
             log('the-settings: config.json changed under us. Not overwriting, retrying.');
             return false;
         }
@@ -453,6 +499,68 @@ export function writeConfigPatch(patch) {
     });
 }
 
+// A slider fires value-changed for every step of a drag. Writing config.json
+// on each one makes every shell process reload dozens of times a second, so
+// slider rows hand their value to this and it calls `fn` once the value has
+// rested for `ms`. flush() runs a pending call at once (window close).
+export function debounce(fn, ms = 250) {
+    let timer = 0;
+    let pending = null;
+    let has = false;
+    const run = () => {
+        if (!has) return;
+        has = false;
+        const v = pending;
+        pending = null;
+        fn(v);
+    };
+    return {
+        call(v) {
+            pending = v;
+            has = true;
+            if (timer) GLib.source_remove(timer);
+            timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+                timer = 0;
+                run();
+                return GLib.SOURCE_REMOVE;
+            });
+        },
+        flush() {
+            if (timer) GLib.source_remove(timer);
+            timer = 0;
+            run();
+        },
+    };
+}
+
+// --- shell settings (config.json `shell`) -----------------------------------------------
+
+// The document the shell runs on: the first config candidate that exists,
+// the same file the bar and the theme read. Until the user config exists that
+// is the fallback mutateConfig starts a first write from. Corrupt reads as
+// 'corrupt', like readConfig.
+export function activeConfig() {
+    const p = configChain().find((c) => GLib.file_test(c, GLib.FileTest.EXISTS));
+    if (!p) return {};
+    return p === CONFIG_TARGET ? readConfig() : parseConfigFile(p);
+}
+
+// The `shell` object the session runs on ({} when absent or corrupt).
+export function shellConfig() {
+    const c = activeConfig();
+    const s = c !== 'corrupt' ? c.shell : null;
+    return s && typeof s === 'object' && !Array.isArray(s) ? s : {};
+}
+
+// Merge keys into `shell` inside the race guard. `shell` also holds the accent
+// and other pages' keys, so a write must never replace the whole object from
+// an earlier read.
+export function patchShell(patch) {
+    return mutateConfig((cfg) => {
+        cfg.shell = mergeShell(cfg.shell, patch);
+    });
+}
+
 // --- input settings (config.json `input`) -----------------------------------------------
 
 // Normalize a raw `input` value into the three device classes, so callers can
@@ -464,10 +572,11 @@ function normalizeInput(raw) {
     return { mouse: cls('mouse'), touchpad: cls('touchpad'), keyboard: cls('keyboard') };
 }
 
-// The `input` section as it currently stands on disk. A corrupt file reads as
-// empty (the caller's write will refuse anyway).
+// The `input` section of the config in use (activeConfig: the user file, or
+// the system or in-tree one until it exists, as the Core reads it). A
+// corrupt file reads as empty (the caller's write will refuse anyway).
 export function inputConfig() {
-    const cfg = readConfig();
+    const cfg = activeConfig();
     return normalizeInput(cfg === 'corrupt' ? {} : cfg.input);
 }
 

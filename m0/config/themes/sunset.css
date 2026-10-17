@@ -1,7 +1,13 @@
 /* Sunset — warm gradients, soft rose accents. Copy to ~/.config/theshell/theme.css. */
 
+/* Tints keep the transparency from Settings (see THEMING.md). The bar's warm
+   end is a glow over the tint, so it is a little more opaque than the rest. */
+@define-color theshell_surface_tint #2b1d33;
+@define-color theshell_panel_tint #2f2030;
+
 .bar-surface {
-  background: linear-gradient(to right, #2b1d33, #45222e, #5c2b28);
+  background-color: @theshell_surface_bg;
+  background-image: linear-gradient(to right, transparent, alpha(#6a2a2c, 0.35), alpha(#8a3a2c, 0.5));
   color: #f5e3da;
 }
 .taskbar-item:hover { background-color: rgba(255, 158, 100, 0.2); border-radius: 12px; }
@@ -11,7 +17,7 @@
 .bar-insert-point:hover { background-color: #d0674d; color: #fff4ee; }
 
 .theshell-menu > contents {
-  background: linear-gradient(to bottom, #2f2030, #241a26);
+  background: linear-gradient(to bottom, @theshell_panel_bg, shade(@theshell_panel_bg, 0.8));
   color: #f5e3da;
   border: 1px solid rgba(255, 200, 170, 0.14);
   border-radius: 14px;

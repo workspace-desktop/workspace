@@ -17,7 +17,7 @@ import GLib from 'gi://GLib';
 
 import {
     page, group, comboRow, infoRow, dim, runCmd, row,
-    readConfig, defaultConfig, mutateConfig,
+    activeConfig, mutateConfig,
     READ_TIMEOUT_MS, PRIVILEGED_TIMEOUT_MS,
 } from '../lib/widgets.js';
 
@@ -252,9 +252,7 @@ function build(ctx) {
     // place a clock — reading only the (absent) user file would disable a
     // control that has something to act on. mutateConfig seeds from the same
     // defaults when it writes, so the two agree.
-    const onDisk = readConfig();
-    const config = onDisk === 'corrupt' ? 'corrupt'
-        : (Object.keys(onDisk).length ? onDisk : defaultConfig());
+    const config = activeConfig();
     const targets = config === 'corrupt' ? [] : clockTargets(config);
     const fmtRow = comboRow('Clock format',
         targets.length

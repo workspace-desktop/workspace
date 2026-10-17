@@ -80,5 +80,5 @@
       "theme": "auto"
     }
   },
-  "theme_css": ".bar-surface { background: rgba(42, 46, 50, 0.96); color: #eef0f2; }\n"
+  "theme_css": "@define-color theshell_surface_tint #2a2e32;\n.bar-surface { color: #eef0f2; }\n"
 }

@@ -11,6 +11,9 @@
 // This file is shared source (imported cross-component like the-launcher's
 // apps.js), NOT a separate process.
 
+import { sharedAlpha, shellTranslucency, tintCss } from './translucency.js';
+import { resolveConfigPath, watchConfig, watchPaths } from './config-path.js';
+
 // The accent color every shell surface shares (`shell.accent` in config.json,
 // set from Settings → Appearance). GNOME's blue when unset — the accent should
 // ALWAYS drive switches/checks/sliders, not fall back to the GTK theme's.
@@ -27,7 +30,119 @@ function accentCss(hex) {
     );
 }
 
-export function installUserTheme({ Gtk, Gdk, Gio, GLib }) {
+// Translucent surfaces (`shell.transparency`, `shell.blur`, Core1.BlurActive).
+// Components with shell surfaces opt in with `translucent: true`; they get the
+// named colors from translucency.js tintCss() and a watch on BlurActive. The
+// state lives on the display, like the accent provider, so a second call (a
+// hot reload) reuses the provider and the D-Bus proxy instead of stacking them.
+function translucency(display) {
+    return display._theshellTranslucency || null;
+}
+
+/**
+ * `{ shell, blurActive }` as the translucency provider last saw them, or null
+ * when this process did not opt in. `shell` is the normalized object from
+ * translucency.js shellTranslucency().
+ */
+export function translucencyState(Gdk) {
+    const display = Gdk.Display.get_default();
+    const t = display ? translucency(display) : null;
+    return t ? { shell: t.shell, blurActive: t.blurActive } : null;
+}
+
+function installTranslucency({ Gtk, Gio }, display, onTranslucency) {
+    let t = translucency(display);
+    if (!t) {
+        t = {
+            provider: new Gtk.CssProvider(),
+            css: null,
+            shell: shellTranslucency(null),
+            rawShell: null,
+            blurActive: false,
+            listeners: new Set(),
+            stopBlurWatch: null,
+        };
+        display._theshellTranslucency = t;
+        // Same level as the accent: theme.css (USER) can still redefine the tints.
+        Gtk.StyleContext.add_provider_for_display(
+            display, t.provider, Gtk.STYLE_PROVIDER_PRIORITY_USER - 1);
+        t.update = () => {
+            const css = tintCss(sharedAlpha(t.rawShell, t.blurActive));
+            if (css !== t.css) {
+                t.css = css;
+                try {
+                    t.provider.load_from_string(css);
+                } catch (e) { /* never break the component on CSS trouble */ }
+            }
+            for (const cb of t.listeners) {
+                try {
+                    cb({ shell: t.shell, blurActive: t.blurActive });
+                } catch (e) {
+                    logError(e, '[theme] translucency listener failed');
+                }
+            }
+        };
+        t.update();
+        // Only a real flip touches the CSS.
+        t.stopBlurWatch = watchBlurActive(Gio, (v) => {
+            if (v === t.blurActive) return;
+            t.blurActive = v;
+            t.update();
+        });
+    }
+    if (typeof onTranslucency === 'function') t.listeners.add(onTranslucency);
+    return t;
+}
+
+// Follow Core1.BlurActive through one cached proxy: the value arrives with the
+// proxy's GetAll and every PropertiesChanged after it, and the proxy reloads it
+// when the Core restarts. `onChange(active)` runs once the proxy is up and on
+// every property or owner change after (callers compare). An older Core
+// without the property, or no Core, reads false. Returns a stop function.
+export function watchBlurActive(Gio, onChange) {
+    let proxy = null;
+    let sigs = [];
+    let stopped = false;
+    const read = () => {
+        if (stopped) return;
+        let v = false;
+        try {
+            const c = proxy?.get_cached_property('BlurActive');
+            v = c ? c.unpack() === true : false;
+        } catch (e) { v = false; }
+        onChange(v);
+    };
+    try {
+        Gio.DBusProxy.new_for_bus(
+            Gio.BusType.SESSION,
+            Gio.DBusProxyFlags.DO_NOT_AUTO_START | Gio.DBusProxyFlags.GET_INVALIDATED_PROPERTIES,
+            null, 'org.theshell.Core', '/org/theshell/Core', 'org.theshell.Core1', null,
+            (_src, res) => {
+                try {
+                    proxy = Gio.DBusProxy.new_for_bus_finish(res);
+                } catch (e) {
+                    if (!stopped) onChange(false);
+                    return;
+                }
+                if (stopped) {
+                    proxy = null;
+                    return;
+                }
+                sigs = [proxy.connect('g-properties-changed', read), proxy.connect('notify::g-name-owner', read)];
+                read();
+            });
+    } catch (e) {
+        onChange(false);
+    }
+    return () => {
+        stopped = true;
+        if (proxy) for (const id of sigs) proxy.disconnect(id);
+        sigs = [];
+        proxy = null;
+    };
+}
+
+export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false, onTranslucency = null } = {}) {
     const display = Gdk.Display.get_default();
     if (!display) return null;
 
@@ -52,11 +167,8 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }) {
     load();
 
     // Accent: its own provider just BELOW the user theme (a theme.css can still
-    // override), fed from config.json in the same directory, hot-reloaded with
-    // the same monitor.
-    const configPath =
-        GLib.getenv('THESHELL_CONFIG') ||
-        GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
+    // override), fed from config.json and hot-reloaded. The file read is the
+    // one in use, resolved like every other process does (config-path.js).
     let accentProvider = display._theshellAccentProvider;
     if (!accentProvider) {
         accentProvider = new Gtk.CssProvider();
@@ -64,50 +176,63 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }) {
         Gtk.StyleContext.add_provider_for_display(
             display, accentProvider, Gtk.STYLE_PROVIDER_PRIORITY_USER - 1);
     }
-    const loadAccent = () => {
+    const tl = translucent ? installTranslucency({ Gtk, Gio }, display, onTranslucency) : null;
+    // One parse of config.json feeds both the accent and the translucency.
+    // Each provider reloads only when its CSS text changed, so the bar's
+    // frequent config writes do not restyle every surface.
+    let accentLoaded = null;
+    // Defaults only when no config exists. An unreadable or half-written file
+    // (an editor mid-save) keeps the last state that parsed, as the Core does
+    // with its blur settings, so the surfaces do not flash to the defaults.
+    let parsedOnce = false;
+    const loadConfigCss = () => {
         let hex = DEFAULT_ACCENT;
-        try {
-            const [ok, bytes] = GLib.file_get_contents(configPath);
-            if (ok) {
-                const cfg = JSON.parse(new TextDecoder().decode(bytes));
-                const a = cfg?.shell?.accent;
-                if (typeof a === 'string' && /^#[0-9a-fA-F]{6}$/.test(a.trim())) hex = a.trim();
+        let shell = null;
+        const active = resolveConfigPath();
+        if (active) {
+            let cfg;
+            try {
+                const [ok, bytes] = GLib.file_get_contents(active);
+                cfg = ok ? JSON.parse(new TextDecoder().decode(bytes)) : undefined;
+            } catch (e) {
+                cfg = undefined;
             }
-        } catch (e) { /* unreadable/invalid config -> default accent */ }
-        try {
-            accentProvider.load_from_string(accentCss(hex));
-        } catch (e) { /* never break the component on CSS trouble */ }
+            if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+                if (parsedOnce) return;
+                cfg = {}; // nothing good seen yet: the defaults
+            } else {
+                parsedOnce = true;
+            }
+            shell = cfg.shell && typeof cfg.shell === 'object' ? cfg.shell : null;
+            const a = shell?.accent;
+            if (typeof a === 'string' && /^#[0-9a-fA-F]{6}$/.test(a.trim())) hex = a.trim();
+        }
+        if (hex !== accentLoaded) {
+            accentLoaded = hex;
+            try {
+                accentProvider.load_from_string(accentCss(hex));
+            } catch (e) { /* never break the component on CSS trouble */ }
+        }
+        if (tl) {
+            tl.rawShell = shell;
+            tl.shell = shellTranslucency(shell);
+            tl.update();
+        }
     };
-    loadAccent();
+    loadConfigCss();
 
-    // Watch the FILE's directory (the file may not exist yet; editors replace via
-    // rename). One debounced reload per edit burst.
-    try {
-        // First run: ~/.config/theshell may not exist yet — monitoring a missing
-        // directory fails silently and hot-reload would never arm.
-        GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755);
-        const dir = Gio.File.new_for_path(GLib.path_get_dirname(path));
-        const monitor = dir.monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null);
-        let debounce = 0;
-        monitor.connect('changed', (_m, f, otherFile) => {
-            // Atomic-save editors write a temp file and RENAME it over the target: the
-            // destination arrives as `otherFile`, so match either side.
-            const base = GLib.path_get_basename(path);
-            const cfgBase = GLib.path_get_basename(configPath);
-            const match = (name) => (g) => g && g.get_basename() === name;
-            const themeHit = match(base)(f) || match(base)(otherFile);
-            const accentHit = match(cfgBase)(f) || match(cfgBase)(otherFile);
-            if (!themeHit && !accentHit) return;
-            if (debounce) GLib.source_remove(debounce);
-            debounce = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
-                debounce = 0;
-                if (themeHit) load();
-                if (accentHit) loadAccent();
-                return GLib.SOURCE_REMOVE;
-            });
-        });
-        return monitor; // caller keeps it alive (GC would silently stop the reloads)
-    } catch (e) {
-        return null; // watch failed: the theme still applied once
-    }
+    // Hot reload: theme.css and the config each through config-path.js, which
+    // watches the files' directories (editors replace by rename), every config
+    // candidate, and the target of a symlinked file. Each has its own
+    // debounce, so a theme save and a config save in one burst both reload.
+    const watches = [
+        watchPaths(() => [path], load, {
+            delayMs: 150,
+            // First run: ~/.config/theshell may not exist yet, and a watch on a
+            // missing directory would never arm.
+            ensureDirs: [GLib.path_get_dirname(path)],
+        }),
+        watchConfig(loadConfigCss, { delayMs: 150 }),
+    ];
+    return watches; // caller keeps it alive (GC would silently stop the reloads)
 }
