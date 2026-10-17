@@ -1,10 +1,11 @@
 # Runs on pull requests, integration branches, and release source commits.
 #
-# Runner: GitHub's hosted Ubuntu by default. Blacksmith only serves organisation
-# accounts, so this repository cannot use it while it lives under a personal account.
-# The label is read from a repository variable so that switching is one setting, not
-# a workflow edit: set CI_RUNNER to e.g. "blacksmith-4vcpu-ubuntu-2404" once the
-# repository moves into an organisation and Blacksmith is installed there.
+# Runner: the maintainer's self-hosted machine, which is also a desktop in daily use.
+# Every job that runs repository code does so in an Ubuntu 24.04 container. The
+# container cannot reach the host's Wayland display, session bus, home directory or
+# Rust toolchains, and its low CPU weight keeps the desktop responsive during builds.
+# Named Docker volumes keep rustup, the cargo registry and build output between runs.
+# Only these CI jobs use the volumes; release builds start from a clean container.
 name: CI
 
 on:
@@ -43,23 +44,27 @@ env:
 jobs:
   release-tools:
     name: release workflow tests
-    runs-on: ubuntu-24.04
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
+      options: --cpu-shares=128
     timeout-minutes: 5
     steps:
+      - name: Python YAML parser for workflow command fixtures
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git python3 python3-yaml
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
-      - name: Python YAML parser for workflow command fixtures
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-yaml
       - run: /usr/bin/python3 -B -m unittest discover -s .github/scripts/tests -p 'test_release_flow.py' -v
 
+  # Reads only the event payload, so it runs on the host without a container.
   pr-target:
     name: PR target
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
+    runs-on: self-hosted
     timeout-minutes: 5
     steps:
       - name: Check integration and promotion branches
@@ -83,30 +88,35 @@ jobs:
 
   core:
     name: the-core · test + clippy
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
+      options: --cpu-shares=128
+      volumes:
+        - ws-ci-cargo:/github/home/.cargo
+        - ws-ci-rustup:/github/home/.rustup
+        - ws-ci-target:/ci-target
+    env:
+      CARGO_TARGET_DIR: /ci-target
     timeout-minutes: 45
     steps:
+      - name: System libraries the compositor links
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config \
+            libwayland-dev libxkbcommon-dev libpixman-1-dev \
+            libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev
+
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
 
-      - name: System libraries the compositor links
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config \
-            libwayland-dev libxkbcommon-dev libpixman-1-dev \
-            libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev
-
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master, 2026-09
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: m0/the-core
 
       - name: Tests
         working-directory: m0/the-core
@@ -118,9 +128,23 @@ jobs:
 
   resolver:
     name: the-resolver · test + clippy
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
+      options: --cpu-shares=128
+      volumes:
+        - ws-ci-cargo:/github/home/.cargo
+        - ws-ci-rustup:/github/home/.rustup
+        - ws-ci-target:/ci-target
+    env:
+      CARGO_TARGET_DIR: /ci-target
     timeout-minutes: 30
     steps:
+      - name: Tools rustup and the build need
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential
+
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.source_sha || github.sha }}
@@ -130,10 +154,6 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: m0/the-resolver
 
       - name: Tests
         working-directory: m0/the-resolver
@@ -145,19 +165,22 @@ jobs:
 
   components:
     name: GJS components · headless tests
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
+      options: --cpu-shares=128
     timeout-minutes: 15
     steps:
+      - name: GJS and the GObject introspection data the tests import
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates git gjs gir1.2-glib-2.0 gir1.2-gtk-4.0 dbus
+
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
-
-      - name: GJS and the GObject introspection data the tests import
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            gjs gir1.2-glib-2.0 gir1.2-gtk-4.0 dbus
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -182,9 +205,20 @@ jobs:
 
   install-package:
     name: Installer and nightly packaging fixtures
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
+      options: --cpu-shares=128
+      volumes:
+        - ws-ci-cargo:/github/home/.cargo
+        - ws-ci-rustup:/github/home/.rustup
     timeout-minutes: 10
     steps:
+      - name: Fixture dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl python3 git zstd
+
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.source_sha || github.sha }}
@@ -194,23 +228,29 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Fixture dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3 git zstd
-
       - name: Isolated installer and packaging tests
         run: python3 m0/session/tests/install-update.test.py
 
+  # cargo-deny-action is a Docker action and starts a second container next to this
+  # one. This job still needs its own container, because the jobs before it leave
+  # root-owned files in the shared checkout that the host user cannot clean.
   deny:
     name: cargo-deny · ${{ matrix.crate }}
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
+      options: --cpu-shares=128
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         crate: [the-core, the-resolver]
     steps:
+      - name: Git for the checkout
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git
+
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.source_sha || github.sha }}

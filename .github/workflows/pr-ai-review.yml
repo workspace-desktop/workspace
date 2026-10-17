@@ -33,7 +33,12 @@ jobs:
   review:
     name: ${{ matrix.label }}
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    # The self-hosted runner is a desktop in daily use, so the job runs in a
+    # container that cannot see the host user's files, display or session bus.
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
+      options: --cpu-shares=128
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -76,6 +81,12 @@ jobs:
             echo "::notice title=${{ matrix.label }} skipped::No credential for this reviewer is configured (expected on pull requests from forks)."
           fi
 
+      - name: Tools the checkout and the sign-in proxy need
+        if: steps.creds.outputs.mode != 'skip'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git jq
+
       # The script and prompt run from the BASE BRANCH of the pull request, never
       # from the pull request itself: a change to .github/scripts in the PR must not
       # be what reads the credentials. The PR's changes reach the model as data only.
@@ -111,8 +122,9 @@ jobs:
       # running as a different user, which holds it in memory and adds the
       # credential headers on the way to the ChatGPT backend. Codex talks to
       # 127.0.0.1 through a custom provider with no auth of its own, from an empty
-      # CODEX_HOME. Commands the model runs are sandboxed read-only under the
-      # runner user; the proxy's memory and /proc entries belong to another user.
+      # CODEX_HOME. Commands the model runs are sandboxed read-only as the
+      # container's root user, and Docker withholds the ptrace capability, so they
+      # cannot read the memory of the proxy, which runs as nobody.
       # Same shape as the proxy OpenAI's codex-action starts for API keys.
       - name: Sign-in proxy for Codex
         if: steps.creds.outputs.mode == 'codex'
@@ -124,14 +136,14 @@ jobs:
             echo "::add-mask::$v"
           done
           # The log is opened by this shell and inherited by the proxy as descriptors,
-          # so it stays owned by the runner user and readable at the end of the job.
-          # nobody cannot traverse the runner's home directory, so the proxy runs
-          # from a world-readable copy under /tmp.
+          # so it stays owned by root and readable at the end of the job. nobody
+          # cannot traverse the runner's work directory, so the proxy runs from a
+          # world-readable copy under /tmp.
           proxy="$(mktemp -d /tmp/codex-proxy.XXXXXXXX)"
           chmod 755 "$proxy"
           install -m 644 .github/scripts/codex-proxy.mjs "$proxy/codex-proxy.mjs"
           log="$RUNNER_TEMP/codex-proxy.log"
-          printf '%s' "$CODEX_AUTH_JSON" | sudo -u nobody -- setsid nohup "$(command -v node)" "$proxy/codex-proxy.mjs" 8791 >"$log" 2>&1 &
+          printf '%s' "$CODEX_AUTH_JSON" | setpriv --reuid=nobody --regid=nogroup --clear-groups -- setsid nohup "$(command -v node)" "$proxy/codex-proxy.mjs" 8791 >"$log" 2>&1 &
           for i in $(seq 1 50); do grep -q listening "$log" && break; sleep 0.2; done
           grep -q listening "$log" || { echo "codex-proxy did not start:"; cat "$log"; exit 1; }
           home="$(mktemp -d "$RUNNER_TEMP/codex-XXXXXXXXXXXX")"

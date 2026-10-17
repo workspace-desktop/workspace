@@ -1,4 +1,8 @@
 # Nightlies follow develop. Preview pushes and stable tags publish separate releases.
+#
+# Every job runs on the self-hosted runner in a fresh Ubuntu 24.04 container. That
+# keeps the binaries on Ubuntu 24.04's glibc, and the build shares no volume with the
+# pull request CI jobs, so nothing a pull request built can reach a release.
 name: Release builds
 
 on:
@@ -29,7 +33,10 @@ env:
 
 jobs:
   source:
-    runs-on: ubuntu-24.04
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
+      options: --cpu-shares=128
     timeout-minutes: 5
     outputs:
       sha: ${{ steps.source.outputs.sha }}
@@ -39,6 +46,10 @@ jobs:
       version: ${{ steps.source.outputs.version }}
       build: ${{ steps.source.outputs.build }}
     steps:
+      - name: Git and Python for source selection
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git python3
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.sha }}
@@ -59,20 +70,23 @@ jobs:
 
   build:
     needs: [source, checks]
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
+      options: --cpu-shares=128
     timeout-minutes: 90
     steps:
+      - name: System libraries the compositor links
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config zstd \
+            libwayland-dev libxkbcommon-dev libpixman-1-dev \
+            libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ needs.source.outputs.sha }}
           persist-credentials: false
-      - name: System libraries the compositor links
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config zstd \
-            libwayland-dev libxkbcommon-dev libpixman-1-dev \
-            libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master, 2026-09
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -107,14 +121,20 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-  # Publication has its own hosted runner and never checks out or runs build code.
+  # Publication gets its own container and never checks out or runs build code.
   publish:
     needs: [source, build]
-    runs-on: ubuntu-24.04
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      - name: GitHub CLI
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates gh
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-${{ needs.source.outputs.sha }}
