@@ -240,6 +240,8 @@ pub struct TheCore {
     pub reduced_animations: bool,
     /// Rounded corners and the open, close and move animations (see `scene`).
     pub polish: crate::scene::Polish,
+    /// Blur behind shell surfaces (see `blur`).
+    pub blur: crate::blur::BlurState,
     /// True when the primary GPU is a virtual one (vmwgfx & friends). Beyond
     /// reduced animations, this disables DRM plane offloads: virtual cursor/
     /// overlay planes are notoriously broken (the classic "black squares
@@ -744,13 +746,7 @@ impl TheCore {
         // cards must be virtual/software to qualify — a hybrid box with one
         // real GPU keeps full animations and plane offloads.
         let virtual_gpu_detected = {
-            let virt = |d: &str| {
-                matches!(
-                    d,
-                    "vmwgfx" | "virtio_gpu" | "virtio-gpu" | "vboxvideo" | "bochs-drm"
-                        | "bochs" | "cirrus" | "qxl" | "hyperv_drm" | "simpledrm"
-                )
-            };
+            let virt = is_virtual_driver;
             let mut drivers: Vec<String> = Vec::new();
             if let Ok(dir) = std::fs::read_dir("/sys/class/drm") {
                 for entry in dir.flatten() {
@@ -856,6 +852,7 @@ impl TheCore {
                 Err(_) => virtual_gpu_detected,
             },
             polish: crate::scene::Polish::default(),
+            blur: crate::blur::BlurState::default(),
             virtual_gpu: virtual_gpu_detected,
             vmwgfx: vmwgfx_detected,
             hot_corner_inside: false,
@@ -1132,6 +1129,7 @@ impl TheCore {
                         BusSignal::LayoutsChanged(json) => {
                             bus::emit_layouts_changed(&conn, json)
                         }
+                        BusSignal::BlurActiveChanged => bus::emit_blur_active_changed(&conn),
                     };
                     if let Err(e) = res {
                         tracing::warn!(error = %e, ?sig, "failed to emit a bus signal");
@@ -3990,8 +3988,9 @@ exit 0"#;
     pub fn config_file_changed(&mut self, observed: bool) {
         static SEEN: std::sync::Mutex<Option<SeenLayoutCfg>> = std::sync::Mutex::new(None);
         let cfg = layout_config();
-        // Read now as well, so a failed read of either is retried below.
-        let _ = crate::scene::windows_config();
+        // Read now as well, so a failed read of any is retried below.
+        let windows = crate::scene::windows_config();
+        let blur = crate::blur::blur_config();
         let now = (cfg.gap, cfg.output_modes.as_ref().clone());
         let changed = {
             let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -3999,11 +3998,22 @@ exit 0"#;
             *seen = Some(now);
             changed
         };
+        // Corners and blur show only in the picture: a change of either repaints,
+        // also when the poll (not a watch event) found it and nothing else moves.
+        let looks_changed = {
+            static SEEN_LOOK: std::sync::Mutex<Option<(crate::scene::WindowsCfg, Arc<crate::blur::BlurCfg>)>> =
+                std::sync::Mutex::new(None);
+            let mut seen = SEEN_LOOK.lock().unwrap_or_else(|e| e.into_inner());
+            let look = (windows, blur);
+            let changed = seen.as_ref().is_some_and(|s| *s != look);
+            *seen = Some(look);
+            changed
+        };
         if changed {
             tracing::info!("layout: config changed on disk, re-arranging");
             self.arrange_all();
         }
-        if changed || observed {
+        if changed || looks_changed || observed {
             self.queue_redraw();
         }
         crate::cfgwatch::retry_failed_read(&self.loop_handle);
@@ -4205,6 +4215,15 @@ const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 /// bounds the map against entries whose key never speaks again, and only
 /// once the map exceeds any plausible live set (see input.rs).
 pub const VT_PENDING_TTL: Duration = Duration::from_secs(60);
+
+/// Whether a DRM driver is a virtual or software one (a VM's display adapter,
+/// or the firmware framebuffer).
+pub fn is_virtual_driver(driver: &str) -> bool {
+    matches!(
+        driver,
+        "vmwgfx" | "virtio_gpu" | "virtio-gpu" | "vboxvideo" | "bochs-drm" | "bochs" | "cirrus" | "qxl" | "hyperv_drm" | "simpledrm"
+    )
+}
 
 /// Per-client data. Smithay requires the compositor's per-client state to be
 /// reachable via [`ClientData`].

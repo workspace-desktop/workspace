@@ -23,9 +23,10 @@
 //! a symlink its owner can repoint, a network or FUSE filesystem where writes
 //! from elsewhere send no event, inotify limits reached), the Core falls back
 //! to a two-second poll. The poll compares the file's inode, size and times and
-//! re-reads it only when they change, and it tries to set the watch up again on
-//! each tick. On a network or FUSE filesystem the poll runs on its own thread,
-//! so a server that stops answering does not stall the compositor.
+//! re-reads it only when they change, and it sets the watch up again once one
+//! can follow the file. A thread of its own sets the watch up and polls, so the
+//! compositor thread never touches the path to find out, and a server that
+//! stops answering does not stall it.
 //!
 //! A read that fails keeps the values from before and is tried again a few
 //! times (see [`retry_failed_read`]).
@@ -75,6 +76,13 @@ static READ_FAILED: AtomicBool = AtomicBool::new(false);
 static RETRY_ARMED: AtomicBool = AtomicBool::new(false);
 /// How many times a failed read is tried again before waiting for the next change.
 const RETRIES: u32 = 5;
+
+/// Whether the last read of the config failed (and the values from before it
+/// are still in use). A retry of such a read counts a new generation without
+/// any setting having changed.
+pub fn read_failed() -> bool {
+    READ_FAILED.load(Ordering::Acquire)
+}
 
 fn bump() {
     READ_FAILED.store(false, Ordering::Release);
@@ -372,7 +380,6 @@ fn on_blind_fs(path: &Path) -> bool {
 /// watches on the parents a user can change.
 pub struct Watch {
     fd: OwnedFd,
-    path: PathBuf,
     file_name: Vec<u8>,
     dir_wd: i32,
     /// (watch descriptor of a user-changeable parent, name of the directory
@@ -439,7 +446,7 @@ impl Watch {
             }
             guards.push((add(parent, GUARD_MASK)?, name.as_bytes().to_vec()));
         }
-        Ok(Self { fd, path: config.to_path_buf(), file_name, dir_wd, guards })
+        Ok(Self { fd, file_name, dir_wd, guards })
     }
 
     /// Read every queued event and fold them. Bounded per call: the source is
@@ -468,14 +475,9 @@ impl Watch {
             out.removed |= o.removed;
             out.lost |= o.lost;
         }
-        // A symlink or a second hard link put in the config's place: changes
-        // through the other name would go unseen, so hand over to the poll.
-        if out.changed
-            && (std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_symlink())
-                || has_other_links(&self.path))
-        {
-            out.lost = true;
-        }
+        // A symlink or a second hard link put in the config's place is the
+        // config thread's to notice (see `arm_watcher`): checking the path here
+        // would touch it on the compositor thread.
         out
     }
 }
@@ -488,62 +490,129 @@ impl AsFd for Watch {
 
 /// Start watching the config. Falls back to polling when no watch can be set up.
 pub fn start(handle: &LoopHandle<'static, CalloopData>) {
-    if !try_watch(handle) {
-        arm_poll(handle);
+    let has_primary = crate::shellcfg::config_path().is_some();
+    let primary = arm_watcher(handle);
+    let fallback = follow_fallback(handle);
+    if tracked(primary, has_primary, fallback) {
+        TRACKING.store(true, Ordering::Release);
+        // Anything cached before the threads started may predate a change.
+        bump();
+    } else {
+        tracing::warn!("config.json is not fully followed; settings are re-read every two seconds");
     }
 }
 
-/// Set up the inotify watch and its event source. True on success.
-fn try_watch(handle: &LoopHandle<'static, CalloopData>) -> bool {
-    let Some(path) = crate::shellcfg::config_path() else {
-        return false;
-    };
-    let watch = match Watch::open(&path) {
-        Ok(w) => w,
+/// The one decision whether config caches may hold until a reported change:
+/// only when every config that may be in use has a thread following it, the
+/// primary one (when there is one) and the fallback one (the system config,
+/// or the user config under a missing override). Otherwise caches stay
+/// time-limited, or changes nobody follows would never be seen.
+fn tracked(primary_started: bool, has_primary: bool, fallback_started: bool) -> bool {
+    (primary_started || !has_primary) && fallback_started
+}
+
+/// Follow the config in use when the watch does not see it: the user config
+/// while `$THESHELL_CONFIG` names a file that does not exist, or the system
+/// config while neither of those exists. A thread checks it every [`POLL`], and
+/// only while that is the case: no stat of it ever runs on the compositor
+/// thread, where a hung network or FUSE mount would stall input and rendering.
+/// A file that went away counts as gone only if it is still gone [`GRACE`]
+/// later, like the watched config, so an editor's move-then-write does not
+/// apply the defaults in between.
+fn follow_fallback(handle: &LoopHandle<'static, CalloopData>) -> bool {
+    use smithay::reexports::calloop::channel::{channel, Event};
+    let (tx, rx) = channel::<()>();
+    let token = match handle.insert_source(rx, |event, _, data| {
+        if let Event::Msg(()) = event {
+            bump();
+            data.state.config_file_changed(true);
+        }
+    }) {
+        Ok(t) => t,
         Err(e) => {
-            tracing::debug!(?path, error = %e, "config watch unavailable; polling");
+            tracing::warn!(error = %e, "config fallback poll: channel failed to register");
             return false;
         }
     };
-    let debounce = Rc::new(Cell::new(Debounce::default()));
-    let grace = Rc::new(Cell::new(Debounce::default()));
-    let loop_handle = handle.clone();
-    let source = Generic::new(watch, Interest::READ, Mode::Level);
-    let inserted = handle.insert_source(source, move |_, watch, data| {
-        let o = watch.drain();
-        if o.lost {
-            tracing::info!("config watch lost (directory moved, symlink, or queue overflow); polling");
-            // The poll counts a new generation after taking its stamp; read
-            // after that, so a save that lands in between is not missed and a
-            // failed read here still gets its retry.
-            arm_poll(&loop_handle);
-            data.state.config_file_changed(true);
-            return Ok(PostAction::Remove);
+    let spawned = std::thread::Builder::new().name("config-fallback-poll".into()).spawn(move || {
+        // The followed file and its stamp at the last check; `None` while the
+        // watched config is the one in use.
+        let mut last: Option<(PathBuf, Stamp)> = None;
+        loop {
+            let Some(active) = fallback_in_use() else {
+                if last.is_some() {
+                    // The followed file went. If nothing has taken its place
+                    // after the grace, no config is left: reload the defaults.
+                    // (The watched config appearing is its watch's to report.)
+                    std::thread::sleep(GRACE);
+                    if gone_means_defaults(true, fallback_in_use().is_some(), any_config_exists()) && tx.send(()).is_err() {
+                        return;
+                    }
+                }
+                last = None;
+                std::thread::sleep(POLL);
+                continue;
+            };
+            if last.as_ref().is_none_or(|(path, _)| *path != active) {
+                // A fallback just became the one in use. The watched config
+                // may only be between an editor's move and write: wait the
+                // same grace as for a removal, and go on only if it still is.
+                std::thread::sleep(GRACE);
+                if fallback_in_use().as_ref() != Some(&active) {
+                    last = None;
+                    continue;
+                }
+            }
+            let mut now = stamp(Some(&active));
+            let changed = match &last {
+                // Just became the one in use (or the Core just started): take
+                // the baseline now and reload once, so a change between the
+                // Core's last read and this baseline is not missed.
+                Some((path, l)) if *path == active => {
+                    if now.is_none() && l.is_some() {
+                        std::thread::sleep(GRACE);
+                        now = stamp(Some(&active));
+                    }
+                    *l != now
+                }
+                _ => true,
+            };
+            if changed && tx.send(()).is_err() {
+                return;
+            }
+            last = Some((active, now));
+            std::thread::sleep(POLL);
         }
-        if o.changed {
-            schedule(&loop_handle, &debounce, DEBOUNCE, data);
-        }
-        if o.removed {
-            // Reloads whatever is there after the grace: defaults if the file
-            // is still gone, the new file if one arrived (then a second, cheap
-            // reload of the same content).
-            schedule(&loop_handle, &grace, GRACE, data);
-        }
-        Ok(PostAction::Continue)
     });
-    match inserted {
-        Ok(_) => {
-            TRACKING.store(true, Ordering::Release);
-            // Anything cached before the watch existed may predate a change.
-            bump();
-            tracing::info!(?path, "watching config.json for changes");
-            true
-        }
+    match spawned {
+        Ok(_) => true,
         Err(e) => {
-            tracing::warn!(error = %e, "config watch failed to register; polling");
+            tracing::warn!(error = %e, "config fallback poll thread failed to start");
+            handle.remove(token);
             false
         }
     }
+}
+
+/// Whether the followed config going away leaves the Core on its defaults: it
+/// was being followed, no other fallback is in use now, and no config exists.
+fn gone_means_defaults(was_following: bool, fallback_now: bool, any_exists: bool) -> bool {
+    was_following && !fallback_now && !any_exists
+}
+
+/// Whether any config of the chain exists (or cannot be told not to).
+fn any_config_exists() -> bool {
+    crate::shellcfg::config_chain().iter().any(|p| !matches!(p.try_exists(), Ok(false)))
+}
+
+/// The config in use when it is not the one [`try_watch`] watches
+/// ([`crate::shellcfg::config_path`]): the first of the chain that exists, if
+/// that is another file. A file whose existence cannot be told counts as
+/// there.
+fn fallback_in_use() -> Option<PathBuf> {
+    let watched = crate::shellcfg::config_path();
+    let active = crate::shellcfg::config_chain().into_iter().find(|p| !matches!(p.try_exists(), Ok(false)))?;
+    (Some(&active) != watched.as_ref()).then_some(active)
 }
 
 /// Arm a reload `delay` from now unless `pending` already has one armed. With
@@ -618,39 +687,124 @@ pub fn retry_failed_read(handle: &LoopHandle<'static, CalloopData>) {
     }
 }
 
-/// The poll for a config on a filesystem inotify cannot see (see
-/// [`inotify_blind`]), on its own thread: a network server that stops
-/// answering blocks `stat` there, not the compositor. The thread stamps the
-/// file once, reports in so caches from before the stamp are dropped, then
-/// reports each change. True when the thread and its channel are running.
-fn arm_thread_poll(handle: &LoopHandle<'static, CalloopData>, path: PathBuf) -> bool {
+/// Whether an inotify watch could follow `path`: what [`Watch::open`] asks,
+/// asked on the poll thread so the compositor thread never touches the path
+/// before it can expect an answer.
+fn watchable(path: &Path) -> bool {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    dir.is_dir() && !on_blind_fs(dir) && !on_blind_fs(path) && !has_repointable_symlink(path) && !has_other_links(path)
+}
+
+/// What the config thread hands the compositor.
+enum Poll {
+    /// The config's stamp changed while polling: reload.
+    Changed,
+    /// An inotify watch, set up on the config thread, ready to be listened to.
+    Ready(Watch),
+    /// The path no longer suits the watch (a symlink or a second hard link put
+    /// in the config's place): drop it, the thread polls again.
+    Unwatchable,
+}
+
+/// Follow the user's config (or `$THESHELL_CONFIG`) from a thread of its own,
+/// so the compositor thread never touches its path: a hung NFS or FUSE mount
+/// blocks that thread, not login, input or rendering. While an inotify watch
+/// can follow the file the thread sets it up and hands the ready descriptor
+/// over; the compositor only reads its events. Every [`POLL`] the thread checks
+/// that the path still suits a watch, and while none runs it stamps the file
+/// and reports changes instead. It stamps the file once at the start and
+/// reports in, so caches from before are dropped.
+fn arm_watcher(handle: &LoopHandle<'static, CalloopData>) -> bool {
     use smithay::reexports::calloop::channel::{channel, Event};
-    let (tx, rx) = channel::<()>();
-    let token = match handle.insert_source(rx, |event, _, data| {
-        if let Event::Msg(()) = event {
+    use smithay::reexports::calloop::RegistrationToken;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    let Some(path) = crate::shellcfg::config_path() else {
+        return false;
+    };
+    let (tx, rx) = channel::<Poll>();
+    // True while a watch source runs on the compositor thread.
+    let watching = Arc::new(AtomicBool::new(false));
+    let watching_loop = Arc::clone(&watching);
+    let loop_handle = handle.clone();
+    let watch_token: Rc<Cell<Option<RegistrationToken>>> = Rc::new(Cell::new(None));
+    let inserted = handle.insert_source(rx, move |event, _, data| match event {
+        Event::Msg(Poll::Changed) => {
             bump();
             data.state.config_file_changed(true);
         }
-    }) {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::warn!(error = %e, "config poll thread: channel failed to register");
-            return false;
+        Event::Msg(Poll::Ready(watch)) => match listen(&loop_handle, watch, &watching_loop) {
+            Some(token) => {
+                if let Some(old) = watch_token.replace(Some(token)) {
+                    loop_handle.remove(old);
+                }
+                watching_loop.store(true, Ordering::Release);
+                // Anything cached before the watch existed may predate a change.
+                bump();
+                data.state.config_file_changed(true);
+            }
+            // Not listened to: the thread goes on polling and tries again.
+            None => watching_loop.store(false, Ordering::Release),
+        },
+        Event::Msg(Poll::Unwatchable) => {
+            if let Some(token) = watch_token.take() {
+                loop_handle.remove(token);
+            }
+            watching_loop.store(false, Ordering::Release);
+            tracing::info!("config path no longer suits a watch (symlink or hard link); polling");
+            bump();
+            data.state.config_file_changed(true);
         }
-    };
-    let polled = path.clone();
-    let spawned = std::thread::Builder::new().name("config-poll".into()).spawn(move || {
-        let path = polled;
+        Event::Closed => {}
+    });
+    if let Err(e) = inserted {
+        tracing::error!(
+            error = %e,
+            "config watch and poll both failed: a config change re-arranges windows only on the next window or screen event"
+        );
+        return false;
+    }
+    let spawned = std::thread::Builder::new().name("config-watch".into()).spawn(move || {
         let mut last = stamp(Some(&path));
-        if tx.send(()).is_err() {
+        if tx.send(Poll::Changed).is_err() {
             return;
         }
+        let mut first = true;
         loop {
-            std::thread::sleep(POLL);
+            if !std::mem::take(&mut first) {
+                std::thread::sleep(POLL);
+            }
+            let suits = watchable(&path);
+            if watching.load(Ordering::Acquire) {
+                if !suits {
+                    watching.store(false, Ordering::Release);
+                    if tx.send(Poll::Unwatchable).is_err() {
+                        return;
+                    }
+                }
+                continue;
+            }
+            if suits {
+                match Watch::open(&path) {
+                    Ok(watch) => {
+                        // Marked here so the next tick does not open a second
+                        // one before the compositor takes this one.
+                        watching.store(true, Ordering::Release);
+                        if tx.send(Poll::Ready(watch)).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    Err(e) => tracing::debug!(error = %e, "config watch unavailable; polling"),
+                }
+            }
             let now = stamp(Some(&path));
             if now != last {
                 last = now;
-                if tx.send(()).is_err() {
+                if tx.send(Poll::Changed).is_err() {
                     return;
                 }
             }
@@ -658,66 +812,62 @@ fn arm_thread_poll(handle: &LoopHandle<'static, CalloopData>, path: PathBuf) -> 
     });
     match spawned {
         Ok(_) => {
-            TRACKING.store(true, Ordering::Release);
-            tracing::info!(?path, "config is on a network or FUSE filesystem; polling it off the compositor thread");
+            // The thread reports every change, by watch or poll, from here on.
+            tracing::info!("following config.json from its own thread");
             true
         }
         Err(e) => {
-            tracing::warn!(error = %e, "config poll thread failed to start");
-            handle.remove(token);
+            tracing::error!(error = %e, "config thread failed to start; config changes apply on the next read");
             false
         }
     }
 }
 
-/// Start [`arm_thread_poll`] when the config, or the directory it would be
-/// created in, is on a filesystem inotify cannot see. `statfs` on the file
-/// follows a symlinked config to where it points.
-fn try_thread_poll(handle: &LoopHandle<'static, CalloopData>) -> bool {
-    let Some(path) = crate::shellcfg::config_path() else {
-        return false;
-    };
-    let blind = on_blind_fs(&path) || path.parent().is_some_and(on_blind_fs);
-    blind && arm_thread_poll(handle, path)
-}
-
-/// The fallback: every [`POLL`], try to set the watch up again, and otherwise
-/// stat the config and reload only when the stat changed. No read, no parse
-/// while the file stays as it was.
-fn arm_poll(handle: &LoopHandle<'static, CalloopData>) {
-    if try_thread_poll(handle) {
-        return;
-    }
+/// Listen to a watch the config thread set up. On a lost watch (its directory
+/// moved or gone, the event queue overflowed) the source goes and `watching`
+/// drops, which sends the thread back to polling. The token of the source, or
+/// `None` when it could not be registered.
+fn listen(
+    handle: &LoopHandle<'static, CalloopData>,
+    watch: Watch,
+    watching: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Option<smithay::reexports::calloop::RegistrationToken> {
+    let debounce = Rc::new(Cell::new(Debounce::default()));
+    let grace = Rc::new(Cell::new(Debounce::default()));
     let loop_handle = handle.clone();
-    let mut last = stamp(crate::shellcfg::config_path().as_deref());
-    TRACKING.store(true, Ordering::Release);
-    // A value cached before the stamp may predate it: the file can have been
-    // replaced in between, and the poll compares only against the stamp.
-    bump();
-    if let Err(e) = handle.insert_source(Timer::from_duration(POLL), move |_, _, data| {
-        // The config may have moved onto a network filesystem since, or the
-        // check failed the last time.
-        if try_thread_poll(&loop_handle) {
-            return TimeoutAction::Drop;
-        }
-        if try_watch(&loop_handle) {
-            data.state.config_file_changed(true);
-            return TimeoutAction::Drop;
-        }
-        let now = stamp(crate::shellcfg::config_path().as_deref());
-        if now != last {
-            last = now;
+    let watching = std::sync::Arc::clone(watching);
+    let source = Generic::new(watch, Interest::READ, Mode::Level);
+    let inserted = handle.insert_source(source, move |_, watch, data| {
+        let o = watch.drain();
+        if o.lost {
+            tracing::info!("config watch lost (directory moved or queue overflow); polling");
+            watching.store(false, Ordering::Release);
+            // Events may have gone missing: drop the caches now, not at the
+            // poll's first look.
             bump();
             data.state.config_file_changed(true);
+            return Ok(PostAction::Remove);
         }
-        TimeoutAction::ToDuration(POLL)
-    }) {
-        // Neither watch nor poll: back to time-limited caches.
-        TRACKING.store(false, Ordering::Release);
-        tracing::error!(
-            error = ?e,
-            "config watch and poll both failed: a config change re-arranges windows only on the next window or screen event"
-        );
+        if o.changed {
+            schedule(&loop_handle, &debounce, DEBOUNCE, data);
+        }
+        if o.removed {
+            // Reloads whatever is there after the grace: defaults if the file
+            // is still gone, the new file if one arrived (then a second, cheap
+            // reload of the same content).
+            schedule(&loop_handle, &grace, GRACE, data);
+        }
+        Ok(PostAction::Continue)
+    });
+    match inserted {
+        Ok(token) => {
+            tracing::info!("watching config.json for changes");
+            Some(token)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "config watch failed to register; polling");
+            None
+        }
     }
 }
 
@@ -741,6 +891,31 @@ mod tests {
         v.extend_from_slice(&(padded.len() as u32).to_ne_bytes());
         v.extend_from_slice(&padded);
         v
+    }
+
+    #[test]
+    fn caches_hold_only_when_every_config_is_followed() {
+        // No home and no override: the fallback thread is the only follower.
+        assert!(tracked(false, false, true));
+        // Both threads run.
+        assert!(tracked(true, true, true));
+        // A primary config whose thread failed: caches must stay time-limited.
+        assert!(!tracked(false, true, true));
+        // The fallback thread failed: the system config would go unfollowed.
+        assert!(!tracked(true, true, false));
+        assert!(!tracked(false, false, false));
+    }
+
+    #[test]
+    fn a_removed_fallback_with_nothing_left_reloads_defaults() {
+        // The system config was followed and is gone, nothing else exists.
+        assert!(gone_means_defaults(true, false, false));
+        // The user config appeared: its own watch reports it.
+        assert!(!gone_means_defaults(true, false, true));
+        // Another fallback took over: the follower reports that one.
+        assert!(!gone_means_defaults(true, true, true));
+        // Nothing was followed: nothing to report.
+        assert!(!gone_means_defaults(false, false, false));
     }
 
     #[test]
@@ -839,15 +1014,18 @@ mod tests {
         assert!(watch.drain().changed);
         std::fs::remove_file(&config).unwrap();
         assert!(watch.drain().removed, "deleting the config is seen");
-        // A symlink put in its place hands over to the poll.
+        // A symlink put in its place hands over to the poll: the config thread
+        // finds the path no longer suits a watch.
+        assert!(watchable(&config), "a plain config suits a watch");
         std::fs::write(&tmp, b"{}").unwrap();
         std::os::unix::fs::symlink(&tmp, &config).unwrap();
-        assert!(watch.drain().lost, "a symlinked config drops the watch");
+        assert!(watch.drain().changed, "the symlink arriving is seen");
+        assert!(!watchable(&config), "a symlinked config drops the watch");
         // So does a hard link put in its place.
         std::fs::remove_file(&config).unwrap();
         let _ = watch.drain();
         std::fs::hard_link(&tmp, &config).unwrap();
-        assert!(watch.drain().lost, "a hard-linked config drops the watch");
+        assert!(!watchable(&config), "a hard-linked config drops the watch");
         assert!(Watch::open(&config).is_err(), "a hard-linked config is polled");
         std::fs::remove_file(&tmp).unwrap();
         // A chmod can make an unreadable config readable again.

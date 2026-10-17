@@ -35,6 +35,10 @@ pub struct PerfStats {
     pub backend: &'static str,
     /// True while the 500 ms HUD-refresh redraw timer is registered.
     pub hud_timer_armed: bool,
+    /// Times the blur chain ran, on any screen (see `crate::blur`).
+    pub blur_redraws: u64,
+    /// GPU memory the blur textures hold, in KiB.
+    pub blur_kib: u64,
 }
 
 impl Default for PerfStats {
@@ -55,6 +59,8 @@ impl PerfStats {
             stats_stamp: None,
             backend: "unknown",
             hud_timer_armed: false,
+            blur_redraws: 0,
+            blur_kib: 0,
         }
     }
 
@@ -120,7 +126,7 @@ impl PerfStats {
             concat!(
                 "{{\"backend\":\"{}\",\"fps\":{:.1},\"frame_ms_avg\":{:.2},",
                 "\"frame_ms_max\":{:.2},\"frames_total\":{},\"damage_skips\":{},",
-                "\"window_frames\":{}}}"
+                "\"window_frames\":{},\"blur_redraws\":{},\"blur_kib\":{}}}"
             ),
             self.backend,
             self.fps(),
@@ -129,6 +135,8 @@ impl PerfStats {
             self.total_frames,
             self.damage_skips,
             self.frames.len(),
+            self.blur_redraws,
+            self.blur_kib,
         )
     }
 

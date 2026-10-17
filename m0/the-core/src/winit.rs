@@ -26,6 +26,8 @@ smithay::backend::renderer::element::render_elements! {
     WinitSceneElements<=GlesRenderer>;
     Chrome=crate::overlay::OverlayElement<GlesRenderer>,
     Scene=crate::scene::SceneElement,
+    /// The overview or the workspace slide, which replace the 1:1 scene.
+    Overview=crate::overview::OverviewElement<GlesRenderer>,
 }
 
 pub fn init_winit(
@@ -253,6 +255,7 @@ pub fn init_winit(
                     // FRAME — None — never unwind the calloop thread and kill the session.
                     // We still fall through to the cleanup below (refresh / popups /
                     // flush_clients) so a dropped frame doesn't stall clients.
+                    let mut blur_work = None;
                     let render_result = match backend.bind() {
                         Err(e) => {
                             tracing::error!(?e, "winit: bind failed; skipping frame");
@@ -261,14 +264,42 @@ pub fn init_winit(
                         }
                         Ok((renderer, mut framebuffer)) => {
                         bound_once = true;
-                        let res = if state.overview_render_active() || { if state.ws_slide.is_some() && !state.ws_slide_anim_active() { state.ws_slide = None; /* ws_slide settled */ } state.ws_slide_active_for(&output) } {
+                        let recomposed = state.overview_render_active() || { if state.ws_slide.is_some() && !state.ws_slide_anim_active() { state.ws_slide = None; /* ws_slide settled */ } state.ws_slide_active_for(&output) };
+                        // The system modal goes in front of everything.
+                        let mut elements: Vec<WinitSceneElements> =
+                            crate::overview::modal_elements(state, renderer, &output)
+                                .into_iter()
+                                .map(|e| WinitSceneElements::Scene(crate::scene::SceneElement::Surface(e)))
+                                .collect();
+                        if recomposed {
                             // Overview mode: the scene is recomposed (backdrop, the
                             // shrunken rounded tile, the workspace strip, the bar on
-                            // top) — hand the damage tracker the overview's element
-                            // list instead of space::render_output's 1:1 composition.
+                            // top) instead of space::render_output's 1:1 composition.
                             // The normal overlays (drop pill, tab chrome) belong to
                             // the 1:1 scene and are skipped with it.
-                            let mut elements = if state.overview_render_active() {
+                            // The exit fade must cover the overview too (logout
+                            // from the power menu while it's open).
+                            if let Some(alpha) = state.shutdown_fade_alpha() {
+                                let geo =
+                                    state.space.output_geometry(&output).unwrap_or_default();
+                                // Alpha in the buffer color: full damage per fade
+                                // frame (see overlay.rs for the dirty-rect story).
+                                state
+                                    .shutdown_fade_buffer
+                                    .update(geo.size, [0.0, 0.0, 0.0, alpha]);
+                                elements.push(WinitSceneElements::Overview(
+                                    crate::overview::OverviewElement::Chrome(
+                                        smithay::backend::renderer::element::solid::SolidColorRenderElement::from_buffer(
+                                            &state.shutdown_fade_buffer,
+                                            (0, 0),
+                                            output.current_scale().fractional_scale(),
+                                            1.0,
+                                            smithay::backend::renderer::element::Kind::Unspecified,
+                                        ),
+                                    ),
+                                ));
+                            }
+                            let scene = if state.overview_render_active() {
                                 let t = state.overview_t();
                                 crate::overview::overview_elements::<GlesRenderer>(
                                     state, renderer, &output, t, false,
@@ -280,66 +311,31 @@ pub fn init_winit(
                                     state, renderer, &output,
                                 )
                             };
-                            // The exit fade must cover the overview too (logout
-                            // from the power menu while it's open).
-                            if let Some(alpha) = state.shutdown_fade_alpha() {
-                                let geo =
-                                    state.space.output_geometry(&output).unwrap_or_default();
-                                // Alpha in the buffer color: full damage per fade
-                                // frame (see overlay.rs for the dirty-rect story).
-                                state
-                                    .shutdown_fade_buffer
-                                    .update(geo.size, [0.0, 0.0, 0.0, alpha]);
-                                elements.insert(
-                                    0,
-                                    crate::overview::OverviewElement::Chrome(
-                                        smithay::backend::renderer::element::solid::SolidColorRenderElement::from_buffer(
-                                            &state.shutdown_fade_buffer,
-                                            (0, 0),
-                                            output.current_scale().fractional_scale(),
-                                            1.0,
-                                            smithay::backend::renderer::element::Kind::Unspecified,
-                                        ),
-                                    ),
-                                );
-                            }
-                            // The system modal goes in front of everything.
-                            let modal = crate::overview::modal_elements(state, renderer, &output);
-                            elements.splice(0..0, modal.into_iter().map(crate::overview::OverviewElement::Layer));
-                            match damage_tracker.render_output(
-                                renderer,
-                                &mut framebuffer,
-                                age,
-                                &elements,
-                                [0.1, 0.1, 0.1, 1.0],
-                            ) {
-                                Ok(r) => Some(r),
-                                Err(e) => {
-                                    tracing::error!(?e, "winit: overview render failed; skipping frame");
-                                    state.queue_redraw();
-                                    None
-                                }
-                            }
+                            elements.extend(scene.into_iter().map(WinitSceneElements::Overview));
                         } else {
-                        // The 1:1 scene + the shell chrome on top (shared with the
-                        // udev render path — see crate::overlay::chrome_elements and
-                        // crate::scene::scene_elements).
-                        let oscale = output.current_scale().fractional_scale();
-                        // The system modal goes in front of everything.
-                        let mut elements: Vec<WinitSceneElements> =
-                            crate::overview::modal_elements(state, renderer, &output)
-                                .into_iter()
-                                .map(|e| WinitSceneElements::Scene(crate::scene::SceneElement::Surface(e)))
-                                .collect();
-                        elements.extend(
-                            crate::overlay::chrome_elements(state, renderer, oscale)
-                                .into_iter()
-                                .map(WinitSceneElements::Chrome),
-                        );
-                        elements.extend(
-                            crate::scene::scene_elements(state, renderer, &output, true)
-                                .into_iter()
-                                .map(WinitSceneElements::Scene),
+                            // The 1:1 scene with the shell chrome on top, shared with the
+                            // udev render path. See crate::overlay::chrome_elements and
+                            // crate::scene::scene_elements.
+                            let oscale = output.current_scale().fractional_scale();
+                            elements.extend(
+                                crate::overlay::chrome_elements(state, renderer, oscale)
+                                    .into_iter()
+                                    .map(WinitSceneElements::Chrome),
+                            );
+                            elements.extend(
+                                crate::scene::scene_elements(state, renderer, &output, true)
+                                    .into_iter()
+                                    .map(WinitSceneElements::Scene),
+                            );
+                        }
+                        blur_work = crate::blur::apply(
+                            state,
+                            renderer,
+                            &output,
+                            &output,
+                            &mut elements,
+                            crate::blur::Pass::Live,
+                            |b| WinitSceneElements::Scene(crate::scene::SceneElement::Blur(b)),
                         );
                         match damage_tracker.render_output(
                             renderer,
@@ -355,8 +351,6 @@ pub fn init_winit(
                                 None
                             }
                         }
-                        };
-                        res
                         }
                     };
 
@@ -367,6 +361,11 @@ pub fn init_winit(
                     // `render_result == None` means bind/render failed: skip the swap,
                     // but STILL run the cleanup below.
                     let rendered = render_result.is_some();
+                    // For the blur's frame-time guard: compose time here, and
+                    // after the swap the whole time less one refresh interval,
+                    // since a swap with vsync blocks until the host takes the
+                    // buffer (see crate::blur::flip_cost).
+                    let composed = frame_started.elapsed();
                     let had_damage = render_result.as_ref().is_some_and(|r| r.damage.is_some());
                     let mut submit_failed = false;
                     if let Some(damage) = render_result.and_then(|r| r.damage) {
@@ -398,8 +397,16 @@ pub fn init_winit(
                             // Never inline: the capture borrows this backend.
                             state.screencopy_output_damaged(&output);
                             state.perf.record_frame(frame_started.elapsed());
+                            let refresh = output.current_mode().map_or(60_000, |m| m.refresh);
+                            let cost = crate::blur::flip_cost(frame_started.elapsed(), composed, refresh);
+                            crate::blur::note_frame(state, &output, cost, blur_work);
                         } else {
                             state.perf.record_skip();
+                            // Blur work still ran for this frame: it counts, by
+                            // its sync point when the chain ran.
+                            if crate::blur::skipped_frame(state, &output, frame_started, blur_work) {
+                                state.queue_redraw();
+                            }
                         }
                         if let Some(json) = state.perf.stats_json_if_stale() {
                             state.shared.set_stats_json(json);

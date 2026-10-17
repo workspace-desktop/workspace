@@ -57,6 +57,7 @@ There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **mode
 | `reveal` | `always` / `autohide` / `dodge` / `overview` | `always` | visibility behaviour (below) |
 | `stack` | int (`0` = outermost) | `0` | row order among bars sharing an edge |
 | `keyboard` | `none` / `on-demand` / `exclusive` | `none` | keyboard-interactivity |
+| `blur` | bool / `null` | `null` | `false` turns blur off behind this bar; `null` follows `shell.blur`, and `true` cannot turn it on while `shell.blur` is false (see [Shell](#shell-shell-blur)) |
 | `items` | array | (all extensions at default slots) | placed widgets |
 
 ### `mode` presets
@@ -508,6 +509,51 @@ final rectangle. The session's reduced-animations flag (a virtual GPU, or
 `THESHELL_ANIMATION_SCALE=10` in the compositor's environment slows every one of them
 ten times, for a screenshot or a closer look. The Appearance page has both settings
 under "Windows".
+
+## Shell (`shell`): blur
+
+```jsonc
+"shell": {
+  "blur": true,          // blur what is behind the shell's own surfaces
+  "blurStrength": 5,     // 1..10
+  "transparency": 0.25   // 0..0.8, how see-through shell surfaces are
+},
+"bars": [ { "id": "top", "blur": false } ]   // per bar; absent or null follows shell.blur
+```
+
+The compositor blurs what is behind these layer surfaces on the top and overlay
+layers, and the popovers they open: bars and the overview dash (`theshell-bar:<id>`,
+`theshell-dash:<id>`), the app grid, the launcher and notifications. Nothing else
+gets blur: not app windows, the wallpaper, the screenshot tool, the system
+prompt, the wallpaper's edit HUD, or the display identify badges. The compositor
+goes by the namespace a layer surface names itself with, so another program can
+claim one of these names and get blur too. It still gets no more than the
+shell does: at most two blurs per screen per frame, blurred surfaces covering at most
+twice the screen's area (the front-most ones first), and the frame-time guard
+below turns blur down if that costs too much. A surface whose transparency is 0
+is opaque and gets no blur. The blur shows only where a surface draws its body:
+it fades in between about 0.3 and 0.5 of the body's alpha (`1 - transparency`),
+never starting below 0.15 alpha, so rounded corners, the gaps between
+notifications and popover shadows stay sharp. `transparency` is also what the
+shell's GTK surfaces use for their own backgrounds, and a bar's `transparency`
+overrides it for that bar.
+
+`blurStrength` is clamped to 1..10 and sets how far the blur reaches, in physical
+pixels, so screens of different scales get the same blur per pixel. Each screen
+redraws its blur only when something behind a blurred surface changes close
+enough to show in it; a still desktop costs no blur work. Blur stays off on
+software rendering (llvmpipe, softpipe, swrast, SwiftShader). When frames with
+blur work take longer than 14 ms for two seconds (or the frames that redraw the
+blur do, or together they take more than 80% of the time on one screen or on
+all screens together, or one takes over a
+second), the compositor halves the strength,
+and turns blur off if that is still too slow. It tries full blur again after
+the next save of `config.json`, whatever it changes, or a change of screens. `org.theshell.Core1.BlurActive`
+says whether blur is on: it turns on once a blurred backdrop is drawn, and one
+screen that cannot blur (software rendering, for one) keeps it off; the shell keeps its surfaces close
+to opaque while it is not. `THESHELL_BLUR_SOFTWARE=1` in the compositor's environment allows blur
+on software rendering, for testing in a virtual machine. Wrong types fall back to
+the defaults above, and all of it applies as soon as the file is saved.
 
 ## Layout (`layout`) — maximise
 
