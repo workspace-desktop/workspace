@@ -420,6 +420,13 @@ over right; any other arrangement keeps the strip on top. The bar's own workspac
 switcher extension follows the same rule on its own: a row on a top or bottom bar, a
 column on a side bar. Super + wheel walks workspaces either way.
 
+The switch moves on a critically damped spring: one step settles in about 250 ms and
+never overshoots. A switch while one is still moving carries on from the current
+position and speed, so a fast run of Super + wheel steps glides past the workspaces in
+between. A direct jump, such as a click from workspace 1 to 5, shows only those two.
+The wallpaper and bars stay still. Reduced animations switch at once, and
+`THESHELL_ANIMATION_SCALE` slows the spring like the window animations below.
+
 ## Layout (`layout`): Smeary
 
 `"newWorkspaces": "smeary"` (or `"smeary-vertical"`), also per workspace through

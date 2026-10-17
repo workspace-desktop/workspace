@@ -268,7 +268,7 @@ pub struct TheCore {
     pub pending_vt_release: std::collections::HashMap<(String, u32), std::time::Instant>,
     /// In-flight workspace-switch slide (purely visual; the logical switch is
     /// instant). `None` when settled. See workspace.rs / overview.rs.
-    pub ws_slide: Option<crate::workspace::WsSlide>,
+    pub ws_slide: Option<crate::ws_slide::WsSlide>,
     /// wl_surfaces whose zwlr_layer_surface role object the client has destroyed.
     /// smithay 0.7.0 resets their cached layer state to size 0×0 / no anchors but
     /// leaves its validating pre-commit hook installed, so the client's perfectly
@@ -372,6 +372,10 @@ pub struct TheCore {
     /// Where a macOS-style fullscreened window returns to: window id → the
     /// ORIGIN workspace's stable id (indexes shift; identities don't).
     pub fullscreen_origins: std::collections::HashMap<crate::layout::WinId, u64>,
+    /// Windows whose workspace of their own came from a maximise (not from
+    /// fullscreen). Fullscreen and maximise share that one home; this says which
+    /// state brought it, so clearing the other one does not take it away.
+    pub maximize_homes: std::collections::HashSet<crate::layout::WinId>,
     /// Windows the user minimised (see [`crate::layout::Minimized`]). The taskbar
     /// lists them from the Windows1 snapshot with state `minimized`; `Activate`
     /// or `SetState(id, "minimized", false)` puts one back.
@@ -882,6 +886,7 @@ impl TheCore {
             active_workspace: 0,
             workspace_policy,
             fullscreen_origins: std::collections::HashMap::new(),
+            maximize_homes: std::collections::HashSet::new(),
             minimized: Vec::new(),
             touchpad_ids: std::collections::HashSet::new(),
             swallowed_buttons: std::collections::HashSet::new(),

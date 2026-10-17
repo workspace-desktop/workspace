@@ -66,28 +66,20 @@ impl WorkspacePolicy {
     }
 }
 
-/// An in-flight workspace-switch slide: the OLD workspace's (stashed) windows
-/// glide out while the new ones glide in, GNOME-style. Purely visual — input,
-/// focus and the bus all see the switch instantly; this only affects how the
-/// next ~quarter second is painted.
-pub struct WsSlide {
-    /// The workspace we switched away from (its `stashed` windows are drawn).
-    pub from: usize,
-    /// +1 = moved to a higher index (new content enters from the right, or from
-    /// below on a screen whose strip is vertical; the renderer asks per output).
-    pub dir: i32,
-    pub since: std::time::Instant,
-    /// When set, only this output slides. Under `layout.workspacesOnlyOnPrimary` a
-    /// switch changes the primary's window set and nothing else, so animating the
-    /// other screens shows motion that corresponds to no change: their own windows
-    /// were yanked off-screen and glided back over a still wallpaper. `None` means
-    /// every output slides, which is right when every output changed.
-    pub only_output: Option<String>,
+/// Whether an unfullscreen sends a window back from the workspace of its own.
+/// Fullscreen and maximise share one home (a repeated request keeps the home it
+/// has). It stays only when the window is still maximised and that maximise is
+/// what made the home; a home fullscreen made goes away with fullscreen, even
+/// for a window maximised in place before.
+pub fn unfullscreen_leaves_home(still_maximized: bool, maximize_owns_home: bool) -> bool {
+    !(still_maximized && maximize_owns_home)
 }
 
-/// Slide duration. Matches the overview zoom's feel; long enough to read the
-/// motion, short enough to never gate input (which is not blocked anyway).
-pub const WS_SLIDE_MS: u64 = 220;
+/// Whether an unmaximise sends a window back from the workspace of its own: not
+/// while it is still fullscreen, which then holds the home.
+pub fn unmaximize_leaves_home(still_fullscreen: bool) -> bool {
+    !still_fullscreen
+}
 
 impl TheCore {
     /// How many workspaces THIS output participates in, for the overview's strip.
@@ -109,30 +101,33 @@ impl TheCore {
     ///
     /// The slide is one piece of global state consumed by a per-output render loop, so
     /// without asking per output every screen animates a change that happened on one.
+    /// Workspaces are global, so every output that follows them reads the same
+    /// position; each converts it with its own axis and size.
     pub fn ws_slide_active_for(&self, output: &smithay::output::Output) -> bool {
-        if !self.ws_slide_anim_active() {
-            return false;
-        }
-        match self.ws_slide.as_ref().and_then(|s| s.only_output.as_deref()) {
-            Some(name) => output.name() == name,
-            None => true,
-        }
-    }
-
-    /// Raw slide progress in `[0, 1]`; 1.0 = settled (or no slide at all).
-    pub fn ws_slide_progress(&self) -> f32 {
         self.ws_slide
             .as_ref()
-            .map(|s| {
-                (s.since.elapsed().as_millis() as f32 / WS_SLIDE_MS as f32).clamp(0.0, 1.0)
-            })
-            .unwrap_or(1.0)
+            .is_some_and(|s| s.shows_on(&output.name(), std::time::Instant::now()))
     }
 
-    /// True while slide frames still need painting (drives the bounded
-    /// keep-painting burst in both backends, like the overview zoom).
+    /// True while a slide exists. Both backends keep requesting frames while it
+    /// does; the frame that finds it settled clears it ([`Self::ws_slide_tick`]) and
+    /// paints the normal scene, after which the redraws stop.
     pub fn ws_slide_anim_active(&self) -> bool {
-        self.ws_slide.is_some() && self.ws_slide_progress() < 1.0
+        self.ws_slide.is_some()
+    }
+
+    /// Drop a slide that has come to rest or sits under the overview. Called at the
+    /// top of each output render, before the scene is chosen, so the settled frame
+    /// is the normal 1:1 one.
+    pub fn ws_slide_tick(&mut self) {
+        let showing = self.overview.showing;
+        if self
+            .ws_slide
+            .as_ref()
+            .is_some_and(|s| s.should_clear(std::time::Instant::now(), showing))
+        {
+            self.ws_slide = None;
+        }
     }
 
     /// Switch to workspace `requested` (wrapped into `0..WORKSPACE_COUNT`).
@@ -163,15 +158,25 @@ impl TheCore {
         let only_primary = crate::state::layout_config().workspaces_only_on_primary;
         let primary = self.layout_output_name();
 
-        // Arm the visual slide (desktop only: the overview recomposition has its
-        // own presentation, and mixing the two scenes would double-animate).
-        if !self.overview.showing && !self.shared.reduced_animations() {
-            self.ws_slide = Some(WsSlide {
-                from: self.active_workspace,
-                dir: if target > self.active_workspace { 1 } else { -1 },
-                since: std::time::Instant::now(),
-                only_output: only_primary.then(|| primary.clone()),
-            });
+        // Arm or retarget the visual slide (desktop only: the overview recomposition
+        // has its own presentation, and mixing the two scenes would double-animate).
+        // A switch during a running slide carries on from its position and speed.
+        // The row is captured before the dynamic-workspace cleanup below can drop
+        // the workspace being left; the slide keeps that one as an empty gap.
+        if let (Some(from), Some(to)) = (
+            self.workspaces.get(self.active_workspace).map(|w| w.stable_id),
+            self.workspaces.get(target).map(|w| w.stable_id),
+        ) {
+            crate::ws_slide::arm(
+                &mut self.ws_slide,
+                !self.overview.showing && !self.shared.reduced_animations(),
+                self.workspaces.iter().map(|w| w.stable_id).collect(),
+                from,
+                to,
+                std::time::Instant::now(),
+                crate::ws_slide::slide_omega(),
+                only_primary.then(|| primary.clone()),
+            );
         } else {
             self.ws_slide = None;
         }
@@ -1259,6 +1264,15 @@ impl TheCore {
         let Some(st) = layout::window_state(window) else {
             return false;
         };
+        // Already on a home of its own (a repeated set_fullscreen, or fullscreen
+        // after a maximise that moved it): keep that home. Building another each
+        // time let a client mint a workspace per request, and it overwrote the
+        // recorded origin with the old home, so the return leg lost its way.
+        if self.workspaces[self.active_workspace].fullscreen_home
+            && self.fullscreen_origins.contains_key(&st.id)
+        {
+            return false;
+        }
         // `home_output`: the screen the home fills — the CALLER resolves it from the
         // window's centre (`TheCore::home_output_for`) BEFORE this move, since the
         // remap below leaves the window at the home's origin with its old size and
@@ -1306,6 +1320,7 @@ impl TheCore {
         let Some(st) = layout::window_state(window) else {
             return;
         };
+        self.maximize_homes.remove(&st.id);
         let Some(origin_id) = self.fullscreen_origins.remove(&st.id) else {
             return;
         };
@@ -1321,5 +1336,32 @@ impl TheCore {
         self.move_window_to_workspace(window, target);
         self.activate_workspace(target as u32);
         self.ensure_workspace_invariant();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{unfullscreen_leaves_home, unmaximize_leaves_home};
+
+    #[test]
+    fn maximised_in_place_then_fullscreen() {
+        // No home from the maximise; fullscreen made one. Unfullscreen returns
+        // even though the window is still maximised.
+        assert!(unfullscreen_leaves_home(true, false));
+        // Other order: unmaximise while fullscreen keeps the home, the later
+        // unfullscreen returns.
+        assert!(!unmaximize_leaves_home(true));
+        assert!(unfullscreen_leaves_home(false, false));
+    }
+
+    #[test]
+    fn maximised_to_own_home_then_fullscreen() {
+        // Unfullscreen first: the maximise's home stays; unmaximise returns.
+        assert!(!unfullscreen_leaves_home(true, true));
+        assert!(unmaximize_leaves_home(false));
+        // Unmaximise first: fullscreen holds the home (and the handler drops the
+        // maximise's claim), then unfullscreen returns.
+        assert!(!unmaximize_leaves_home(true));
+        assert!(unfullscreen_leaves_home(false, false));
     }
 }

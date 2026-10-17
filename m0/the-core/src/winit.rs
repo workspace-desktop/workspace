@@ -264,7 +264,8 @@ pub fn init_winit(
                         }
                         Ok((renderer, mut framebuffer)) => {
                         bound_once = true;
-                        let recomposed = state.overview_render_active() || { if state.ws_slide.is_some() && !state.ws_slide_anim_active() { state.ws_slide = None; /* ws_slide settled */ } state.ws_slide_active_for(&output) };
+                        state.ws_slide_tick();
+                        let recomposed = state.overview_render_active() || state.ws_slide_active_for(&output);
                         // The system modal goes in front of everything.
                         let mut elements: Vec<WinitSceneElements> =
                             crate::overview::modal_elements(state, renderer, &output)
@@ -305,8 +306,8 @@ pub fn init_winit(
                                     state, renderer, &output, t, false,
                                 )
                             } else {
-                                // Workspace-switch slide: both workspaces glide over
-                                // a static wallpaper (clears state.ws_slide when done).
+                                // Workspace-switch slide: the workspaces on screen glide
+                                // over a static wallpaper.
                                 crate::overview::slide_elements::<GlesRenderer>(
                                     state, renderer, &output,
                                 )

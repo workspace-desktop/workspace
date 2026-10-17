@@ -466,6 +466,7 @@ impl XdgShellHandler for TheCore {
             .collect();
         for id in &dead_minimised {
             self.fullscreen_origins.remove(id);
+            self.maximize_homes.remove(id);
         }
         self.minimized.retain(|m| {
             m.window
@@ -499,6 +500,7 @@ impl XdgShellHandler for TheCore {
         if let Some(w) = dead.as_ref() {
             if let Some(st) = crate::layout::window_state(w) {
                 self.fullscreen_origins.remove(&st.id);
+                self.maximize_homes.remove(&st.id);
             }
         }
         // Reap the window from the active space AND every inactive-workspace
@@ -682,7 +684,11 @@ impl XdgShellHandler for TheCore {
             };
         if let (true, Some(home)) = (own_workspace, &home) {
             // Records the origin workspace and collapses the home on the way back.
-            self.fullscreen_to_new_workspace(&window, home);
+            if self.fullscreen_to_new_workspace(&window, home) {
+                if let Some(st) = crate::layout::window_state(&window) {
+                    self.maximize_homes.insert(st.id);
+                }
+            }
         }
 
         // The work area of the screen it is ON — maximise fills the screen minus the
@@ -740,18 +746,25 @@ impl XdgShellHandler for TheCore {
         if prev.is_none() && !maximized {
             return;
         }
-        surface.with_pending_state(|st| {
+        let still_fullscreen = surface.with_pending_state(|st| {
             st.states.unset(XdgState::Maximized);
             // The remembered size — or, with none recorded, 0×0: "choose your own
             // size", the xdg meaning, right for a float; a tile is re-laid by the
             // arrange that follows (review).
             st.size = prev.map(|r| r.size);
+            st.states.contains(XdgState::Fullscreen)
         });
         surface.send_configure();
         if let Some(window) = window {
             crate::layout::set_premaximize_geometry(&window, None);
-            // No-op unless maximising actually moved it.
-            self.return_from_fullscreen_workspace(&window);
+            // No-op unless maximising actually moved it. A window still fullscreen
+            // keeps the home, which from here on is fullscreen's.
+            if let Some(st) = crate::layout::window_state(&window) {
+                self.maximize_homes.remove(&st.id);
+            }
+            if crate::workspace::unmaximize_leaves_home(still_fullscreen) {
+                self.return_from_fullscreen_workspace(&window);
+            }
             if let Some(prev) = prev {
                 if self.space.elements().any(|w| w == &window) {
                     self.space.map_element(window.clone(), prev.loc, true);
@@ -794,15 +807,21 @@ impl XdgShellHandler for TheCore {
         if prev.is_none() && !fullscreen {
             return;
         }
-        surface.with_pending_state(|st| {
+        let still_maximized = surface.with_pending_state(|st| {
             st.states.unset(XdgState::Fullscreen);
             st.size = prev.map(|r| r.size); // none recorded: the client chooses
+            st.states.contains(XdgState::Maximized)
         });
         surface.send_configure();
         if let Some(window) = window {
             crate::layout::set_prefullscreen_geometry(&window, None);
-            // Return leg (no-op if it never moved).
-            self.return_from_fullscreen_workspace(&window);
+            // Return leg (no-op if it never moved). A window still maximised on a
+            // home its maximise made keeps it.
+            let maximize_owns = crate::layout::window_state(&window)
+                .is_some_and(|st| self.maximize_homes.contains(&st.id));
+            if crate::workspace::unfullscreen_leaves_home(still_maximized, maximize_owns) {
+                self.return_from_fullscreen_workspace(&window);
+            }
             if let Some(prev) = prev {
                 if self.space.elements().any(|w| w == &window) {
                     self.space.map_element(window.clone(), prev.loc, true);
@@ -1481,6 +1500,7 @@ impl TheCore {
                 // would switch workspaces under the drag — so the pin goes, and the
                 // home stops being a temporary one: it is an ordinary workspace now,
                 // collapsing when it empties like any other.
+                self.maximize_homes.remove(&id);
                 if self.fullscreen_origins.remove(&id).is_some() {
                     let idx = self.active_workspace;
                     self.workspaces[idx].fullscreen_home = false;
