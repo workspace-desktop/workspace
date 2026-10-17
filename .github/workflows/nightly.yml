@@ -36,7 +36,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128
+      options: --cpu-shares=128 --dns-opt attempts:5
     timeout-minutes: 5
     outputs:
       sha: ${{ steps.source.outputs.sha }}
@@ -73,7 +73,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128
+      options: --cpu-shares=128 --dns-opt attempts:5
     timeout-minutes: 90
     steps:
       - name: System libraries the compositor links
@@ -127,6 +127,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
+      options: --dns-opt attempts:5
     timeout-minutes: 10
     permissions:
       contents: write

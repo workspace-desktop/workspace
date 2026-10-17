@@ -9,6 +9,9 @@
 # only trusted branches may run here. Named Docker volumes keep rustup, the cargo
 # registry and build output between runs. Only these CI jobs use the volumes;
 # release builds start from a clean container.
+#
+# The runner is on a home network whose DNS drops lookups now and then, so every
+# container retries each lookup five times and apt retries each download.
 name: CI
 
 on:
@@ -50,7 +53,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128
+      options: --cpu-shares=128 --dns-opt attempts:5
     timeout-minutes: 5
     steps:
       - name: Python YAML parser for workflow command fixtures
@@ -94,7 +97,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128
+      options: --cpu-shares=128 --dns-opt attempts:5
       volumes:
         - ws-ci-cargo:/github/home/.cargo
         - ws-ci-rustup:/github/home/.rustup
@@ -134,7 +137,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128
+      options: --cpu-shares=128 --dns-opt attempts:5
       volumes:
         - ws-ci-cargo:/github/home/.cargo
         - ws-ci-rustup:/github/home/.rustup
@@ -171,7 +174,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128
+      options: --cpu-shares=128 --dns-opt attempts:5
     timeout-minutes: 15
     steps:
       - name: GJS and the GObject introspection data the tests import
@@ -211,7 +214,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128
+      options: --cpu-shares=128 --dns-opt attempts:5
       volumes:
         - ws-ci-cargo:/github/home/.cargo
         - ws-ci-rustup:/github/home/.rustup
@@ -242,7 +245,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128
+      options: --cpu-shares=128 --dns-opt attempts:5
     timeout-minutes: 15
     strategy:
       fail-fast: false

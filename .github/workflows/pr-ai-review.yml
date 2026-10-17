@@ -39,7 +39,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128
+      options: --cpu-shares=128 --dns-opt attempts:5
     timeout-minutes: 40
     strategy:
       fail-fast: false
