@@ -105,7 +105,8 @@ export function barHasOverride(bar) {
  *   theshell_panel_tint     popovers, quick settings, notification toasts (dark panels);
  *                           theshell_panel_fg is the text on them, so a theme with a
  *                           light panel tint sets a dark one
- *   theshell_backdrop_tint  the app grid's full-screen sheet
+ *   theshell_backdrop_tint  free for themes: the app grid sits over the overview's own
+ *                           dimmed backdrop, so nothing of the shell's paints with it
  * A theme.css (USER priority, above this provider) may redefine any tint to
  * recolor the surface and keep the transparency, or redefine a `_bg` to pin
  * its own alpha.

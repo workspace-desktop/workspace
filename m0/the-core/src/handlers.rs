@@ -1392,6 +1392,7 @@ impl WlrLayerShellHandler for TheCore {
         // From here on this wl_surface's commits must dodge smithay's stale
         // layer validation (see `new_surface` for the full story).
         self.dead_layer_surfaces.insert(surface.wl_surface().id());
+        let mut was_grid = false;
         if let Some((mut map, layer)) = self.space.outputs().find_map(|o| {
             let map = layer_map_for_output(o);
             let layer = map
@@ -1401,6 +1402,14 @@ impl WlrLayerShellHandler for TheCore {
             layer.map(|layer| (map, layer))
         }) {
             map.unmap_layer(&layer);
+            was_grid = layer.namespace() == crate::overview::GRID_NAMESPACE;
+        }
+        // The app grid client went away (it crashed, or was killed) while the
+        // overview showed the app grid: a grid stage with no grid would hold the
+        // keyboard for nothing. Back to the window picker.
+        if was_grid && self.overview.app_grid {
+            tracing::warn!("the app grid's surface went away during the app grid; back to the window picker");
+            self.set_overview_stage(1, true);
         }
         // A GNOME-dash we'd stashed (unmapped because the overview was closed) can be
         // destroyed while stashed — drop it so we never try to re-map a dead surface.
@@ -1747,6 +1756,31 @@ impl TheCore {
         self.refresh_layer_keyboard_focus();
     }
 
+    /// Is `surface` a window stashed on a workspace that is not showing?
+    fn is_stashed_surface(&self, surface: &WlSurface) -> bool {
+        surface.alive()
+            && self.workspaces.iter().any(|ws| {
+                ws.stashed
+                    .iter()
+                    .any(|(w, _)| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+            })
+    }
+
+    /// The toplevel surface of the topmost window on the active workspace, on the
+    /// pointer's screen when that has one, else anywhere.
+    fn top_window_surface(&self) -> Option<WlSurface> {
+        let pointer_output = self.seat.get_pointer().map(|p| self.output_name_at(p.current_location()));
+        let on_pointer = self
+            .space
+            .elements()
+            .rev()
+            .find(|w| w.alive() && pointer_output.as_ref().is_some_and(|o| self.output_name_for_window(w) == *o));
+        on_pointer
+            .or_else(|| self.space.elements().rev().find(|w| w.alive()))
+            .and_then(|w| w.toplevel())
+            .map(|t| t.wl_surface().clone())
+    }
+
     /// Re-derive keyboard focus from the layer stack whenever it changes (map, unmap,
     /// destroy). The focus "owner" is the topmost layer that is **mapped, visible
     /// (has a committed buffer), and keyboard-interactive** — topmost-first so LIFO
@@ -1793,7 +1827,11 @@ impl TheCore {
                 if !has_buffer {
                     continue;
                 }
+                // The app grid client keeps the keyboard only while the overview
+                // shows the app grid: it stays mapped through its fade-out.
+                let grid_away = !self.overview.app_grid && l.namespace() == crate::overview::GRID_NAMESPACE;
                 match layer_keyboard_interactivity(l) {
+                    KeyboardInteractivity::Exclusive if grid_away => {}
                     KeyboardInteractivity::Exclusive => {
                         target.get_or_insert_with(|| l.wl_surface().clone());
                     }
@@ -1887,13 +1925,24 @@ impl TheCore {
                             return;
                         }
                     }
-                    let restore = self.focus_before_layer.take().filter(|s| {
+                    let saved = self.focus_before_layer.take();
+                    let showing = |s: &WlSurface| {
                         s.alive()
                             && self
                                 .space
                                 .elements()
                                 .any(|w| w.toplevel().is_some_and(|t| t.wl_surface() == s))
-                    });
+                    };
+                    let restore = match saved {
+                        Some(s) if showing(&s) => Some(s),
+                        // The saved window is now on another workspace (a switch
+                        // from inside the app grid): the top window of the
+                        // workspace showing, on the pointer's screen first, as a
+                        // workspace switch would focus. Anything else (a closed
+                        // window, a layer that held the keyboard) keeps none.
+                        Some(s) if self.is_stashed_surface(&s) => self.top_window_surface(),
+                        _ => None,
+                    };
                     self.set_window_activation(restore.as_ref());
                     keyboard.set_focus(self, restore, SERIAL_COUNTER.next_serial());
                 } else {

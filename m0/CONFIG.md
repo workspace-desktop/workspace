@@ -194,7 +194,14 @@ and swaps the image live.
 - A per-workspace entry is always a **single image** (it overrides even folder/slideshow
   mode); workspaces with no override keep the global source (folder slideshow or image).
 - Omit `workspaces` entirely for the classic one-wallpaper-everywhere behavior, fully
-  back-compatible. The app-grid workspace thumbnails preview each workspace's resolved image.
+  back-compatible. In the overview, the card of a workspace that is not current (a
+  neighbour in the window picker, the app grid's row) shows that workspace's own image
+  once it has been the current workspace this session; until then the card shows a
+  plain fill. The compositor keeps a copy at most 800 pixels wide per image and screen
+  (about 1.4 MB each), only while some workspace has an override, and at most 16 per
+  screen (about 23 MB; a mirror on another GPU keeps its own set), dropping the
+  least recently shown first. A change of the global wallpaper makes the copies of
+  workspaces without an override stale, and they are taken again.
 
 ### Folder source (slideshow / random)
 
@@ -412,13 +419,25 @@ config writer), and a hand-edited file is picked up at the next boot/hotplug.
 ```
 
 Where the overview's workspace strip sits, and so which way workspaces move. `top` is
-the GNOME row of thumbnails; a workspace switch slides sideways. `left` and `right`
-stack the thumbnails into a column on that side, the neighbour peeks hang above and
-below the scene, and a switch slides up and down. `auto` (the default) follows the bar:
+the GNOME row of thumbnails; the neighbouring workspaces peek in beside the current
+one and a workspace switch slides sideways. `left` and `right` stack the thumbnails
+into a column on that side, the neighbours hang above and below the current
+workspace, and a switch slides up and down. `auto` (the default) follows the bar:
 a bar on a side edge, reserving space or not, puts the strip beside it, left winning
 over right; any other arrangement keeps the strip on top. The bar's own workspace
 switcher extension follows the same rule on its own: a row on a top or bottom bar, a
 column on a side bar. Super + wheel walks workspaces either way.
+
+The overview follows GNOME's proportions. In the window picker the current workspace
+is a rounded card under the thumbnail strip, with the room GNOME's dash would take
+kept free below it (8% of the screen, or the dash or bottom bar if that is taller),
+and its neighbours peek in at 94% size. In the app grid all workspaces shrink into a
+row under the search field, 15% of the work area tall, and the strip fades out. The
+picker, the app grid and the desktop move into each other in 250 ms with ease-out,
+and a change half way turns around from where it is. Only the screen the app grid
+is on shows the app grid; the others stay in the picker. Behind the cards the
+overview shows the wallpaper blurred and dimmed (see `shell.blur` below), or a flat
+grey while blur is off.
 
 The switch moves on a critically damped spring: one step settles in about 250 ms and
 never overshoots. A switch while one is still moving carries on from the current
@@ -555,14 +574,26 @@ transparency set on the Appearance page clears the record. THEMING.md explains h
 The compositor blurs what is behind these layer surfaces on the top and overlay
 layers, and the popovers they open: bars and the overview dash (`theshell-bar:<id>`,
 `theshell-dash:<id>`), the app grid, the launcher and notifications. Nothing else
-gets blur: not app windows, the wallpaper, the screenshot tool, the system
-prompt, the wallpaper's edit HUD, or the display identify badges. The compositor
-goes by the namespace a layer surface names itself with, so another program can
-claim one of these names and get blur too. It still gets no more than the
-shell does: at most two blurs per screen per frame, blurred surfaces covering at most
-twice the screen's area (the front-most ones first), and the frame-time guard
-below turns blur down if that costs too much. A surface whose transparency is 0
-is opaque and gets no blur. The blur shows only where a surface draws its body:
+gets blur: not app windows, the screenshot tool, the system prompt, the
+wallpaper's edit HUD, or the display identify badges. The compositor goes by the
+namespace a layer surface names itself with, so another program can claim one of
+these names and get blur too. It still gets no more than the shell does: at most two blurs
+per screen per frame, blurred surfaces covering at most twice the screen's area
+(the front-most ones first), and the frame-time guard below turns blur down if
+that costs too much. A surface whose transparency is 0 is opaque and gets no blur.
+In the overview the app grid gets no blur of its own: it sits over the overview's
+backdrop.
+
+The overview's backdrop is the wallpaper blurred at the same strength and dimmed
+(to 55% brightness with a dark theme, 72% with a light one). Each screen blurs it
+once and keeps it, about 1 MB for a 2560x1440 screen, and blurs again only when the
+wallpaper changes (at most once a second, for an animated wallpaper), the screen's
+mode or scale changes, or `blurStrength` changes; opening the overview costs no
+blur work. It does not count against the area limit above. The workspace cards
+keep the sharp wallpaper. While BlurActive is false the backdrop is a flat grey
+that follows the theme, and the cards get no shadow.
+
+The blur shows only where a surface draws its body:
 it fades in between about 0.3 and 0.5 of the body's alpha (`1 - transparency`),
 never starting below 0.15 alpha, so rounded corners, the gaps between
 notifications and popover shadows stay sharp.

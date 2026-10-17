@@ -912,6 +912,11 @@ impl TheCore {
                                         .find(|o| o.name() == drag.output)
                                         .map(|o| self.workspaces_for_output(o))
                                         .unwrap_or_else(|| self.workspaces.len());
+                                    let drag_output = self
+                                        .space
+                                        .outputs()
+                                        .find(|o| o.name() == drag.output)
+                                        .cloned();
                                     if let crate::overview::OverviewHit::Thumb(i) =
                                         crate::overview::hit(
                                             size,
@@ -919,7 +924,7 @@ impl TheCore {
                                             drop_ws_count,
                                             self.active_workspace,
                                             self.overview_chrome(),
-                                            !self.overview.app_grid && !self.overview.exit_from_grid,
+                                            self.picker_target_on(drag_output.as_ref()),
                                         )
                                     {
                                         self.move_window_to_workspace(&drag.window, i);
@@ -961,13 +966,15 @@ impl TheCore {
                     return;
                 }
 
-                // While the overview owns the SCREEN (including the 220ms zooms, when
-                // the scene is still miniatures), PRESSES that don't land on the
-                // Top/Overlay chrome (the bar keeps working) are overview UI: a
-                // thumbnail switches workspaces (staying in the overview), the tile or
-                // the backdrop leaves it. Nothing is forwarded — the windows on screen
-                // are miniatures, not real click targets. During the exit zoom presses
-                // are consumed but act on nothing (the user already chose to leave).
+                // While the overview is on screen, its show and hide motions
+                // included, PRESSES that don't land on the Top/Overlay chrome (the
+                // bar keeps working) are overview UI: a thumbnail switches workspaces
+                // (staying in the overview), the card or the backdrop leaves it.
+                // Nothing is forwarded, the windows on screen are miniatures, and
+                // during the leave presses are swallowed and act on nothing, as
+                // GNOME's cover pane does (a double click must not land its second
+                // press on whatever window sits under the card drawn there). The
+                // keyboard moves to the window as soon as the leave starts.
                 // Releases never enter here.
                 if self.overview_render_active()
                     && button_state == ButtonState::Pressed
@@ -1016,7 +1023,15 @@ impl TheCore {
                             .map(|g| smithay::utils::Point::<f64, smithay::utils::Logical>::from((gloc.x - g.loc.x as f64, gloc.y - g.loc.y as f64)))
                             .unwrap_or(gloc);
                         let size = out_geo.map(|g| g.size);
-                        if let Some(size) = size {
+                        // During the app grid's entry motion presses on the grid's
+                        // screen are swallowed and act on nothing: the picker's
+                        // targets are not on screen there any more, the grid's not
+                        // yet (it takes the pointer once settled). The other screens
+                        // stay in the picker and keep their clicks.
+                        let grid_entering = self.overview.app_grid
+                            && self.overview_anim_active()
+                            && hit_output.as_ref().is_some_and(|o| self.grid_output().is_some_and(|g| g == *o));
+                        if let Some(size) = size.filter(|_| !grid_entering) {
                             // Ask the SAME question the renderer asked for this screen:
                             // a strip that was not drawn must not be clickable.
                             let ws_count = hit_output
@@ -1029,7 +1044,7 @@ impl TheCore {
                                 ws_count,
                                 self.active_workspace,
                                 self.overview_chrome(),
-                                !self.overview.app_grid && !self.overview.exit_from_grid,
+                                self.picker_target_on(hit_output.as_ref()),
                             );
                             // A press ON a window miniature arms a potential drag; the
                             // action (click-to-activate vs drop-to-move) resolves at
@@ -1043,7 +1058,6 @@ impl TheCore {
                                     size,
                                     btn_origin,
                                     loc,
-                                    self.overview_t(),
                                     hit_output.as_ref(),
                                 )
                             {
@@ -1063,7 +1077,8 @@ impl TheCore {
                                     crate::appsearch::launch(&app, self.socket_name.as_os_str());
                                 }
                                 self.set_overview(false, true);
-                            } else if let Some((window, _ws)) = (!self.overview.app_grid)
+                            } else if let Some((window, _ws)) = self
+                                .picker_target_on(hit_output.as_ref())
                                 .then(|| {
                                     let origin = out_geo.map(|g| g.loc).unwrap_or_default();
                                     crate::overview::window_at(self, size, origin, loc, hit_output.as_ref())

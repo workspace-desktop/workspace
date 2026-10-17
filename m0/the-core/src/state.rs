@@ -242,6 +242,8 @@ pub struct TheCore {
     pub polish: crate::scene::Polish,
     /// Blur behind shell surfaces (see `blur`).
     pub blur: crate::blur::BlurState,
+    /// The overview's blurred wallpaper per output (see `crate::backdrop`).
+    pub backdrop: crate::backdrop::BackdropState,
     /// True when the primary GPU is a virtual one (vmwgfx & friends). Beyond
     /// reduced animations, this disables DRM plane offloads: virtual cursor/
     /// overlay planes are notoriously broken (the classic "black squares
@@ -857,6 +859,7 @@ impl TheCore {
             },
             polish: crate::scene::Polish::default(),
             blur: crate::blur::BlurState::default(),
+            backdrop: crate::backdrop::BackdropState::default(),
             virtual_gpu: virtual_gpu_detected,
             vmwgfx: vmwgfx_detected,
             hot_corner_inside: false,
@@ -1008,6 +1011,10 @@ impl TheCore {
                         DbusCmd::PromptGone(token) => data.state.prompt_gone(token),
                         DbusCmd::OverviewSet { state, animate } => {
                             data.state.set_overview_stage(state, animate)
+                        }
+                        DbusCmd::GridLayout { reply } => {
+                            // Bounded(1) with the caller parked on recv(): cannot block.
+                            let _ = reply.send_blocking(data.state.grid_layout_info());
                         }
                         DbusCmd::ThemeDetected(dark) => {
                             data.state.overview.dark = dark;
@@ -1444,9 +1451,30 @@ impl TheCore {
                 )
                 .map(|(s, p)| (s, (p + layer_loc + output_geo.loc).to_f64()))
         };
-        layers
-            .layer_under(WlrLayer::Overlay, pos - output_geo.loc.to_f64())
-            .or_else(|| layers.layer_under(WlrLayer::Top, pos - output_geo.loc.to_f64()))
+        // The app grid client stays mapped for its fade-out after a hide; until the
+        // overview heads for the app grid again it is a picture, not a target, so a
+        // click meant for the desktop is not swallowed by it.
+        // In the app grid the grid client sits under the bars (Top), like the
+        // overview draws it, so the bars keep their clicks.
+        // It takes no pointer during its entry motion either: it is drawn faded
+        // and moving then, and a press could land on a different cell than the
+        // one shown (presses are swallowed, as in GNOME). The bars stay usable.
+        let skip_grid = !self.overview.app_grid || self.overview_anim_active();
+        let local = pos - output_geo.loc.to_f64();
+        let under = |kind: WlrLayer, grid: bool| {
+            layers.layers_on(kind).rev().find(|l| {
+                if (l.namespace() == crate::overview::GRID_NAMESPACE) != grid {
+                    return false;
+                }
+                let Some(geo) = layers.layer_geometry(l) else { return false };
+                let mut bbox = l.bbox_with_popups();
+                bbox.loc += geo.loc;
+                bbox.to_f64().contains(local)
+            })
+        };
+        under(WlrLayer::Overlay, false)
+            .or_else(|| under(WlrLayer::Top, false))
+            .or_else(|| if skip_grid { None } else { under(WlrLayer::Overlay, true) })
             .and_then(&layer_surface_under)
     }
 
@@ -1499,11 +1527,11 @@ impl TheCore {
     }
 
     /// What the POINTER should focus at `pos`: everything normally, chrome only while
-    /// the overview owns the scene (windows are miniatures then — hovering the tile
-    /// must not deliver wl_pointer focus to the window that happens to sit under the
-    /// unscaled coordinates). Keyed on RENDER-active, not the target stage: during the
-    /// 220ms exit zoom the screen still shows miniatures, so input must still treat
-    /// them as such.
+    /// the overview is on screen (windows are miniatures then; hovering a card must
+    /// not deliver wl_pointer focus to the window that happens to sit under the
+    /// unscaled coordinates). Keyed on RENDER-active, not the target stage: during
+    /// the leave motion the screen still shows miniatures, and presses there are
+    /// swallowed (see the button handler).
     pub fn pointer_surface_under(
         &self,
         pos: Point<f64, Logical>,
@@ -2987,6 +3015,13 @@ impl TheCore {
         };
         if grid_died {
             self.grid_guard.note_exit();
+            // A grid that died during the app grid stage leaves the core in a stage
+            // nobody draws; the respawn starts hidden and does not know it. Back to
+            // the window picker, which re-emits StateChanged.
+            if self.overview.app_grid {
+                tracing::warn!("the app grid died during the app grid; back to the window picker");
+                self.set_overview_stage(1, true);
+            }
             self.maybe_respawn_grid();
         }
     }

@@ -3,10 +3,13 @@
 // the-grid — the paginated APP GRID (M4), GNOME-style.
 //
 // A fullscreen overlay layer surface showing:
-//   - a WORKSPACE STRIP along the top (one card per workspace, active highlighted):
-//     drag an app onto a card to launch it THERE (the drop activates that workspace
-//     first, so the new window maps onto it — GNOME's drag-to-workspace), or click a
-//     card to just switch;
+//   - the search field, where the window picker draws its own;
+//   - a see-through band over the WORKSPACE ROW the Core draws under the search
+//     field (the live workspaces, shrunk, GNOME's app grid): drag an app onto a
+//     workspace to launch it THERE (the drop activates that workspace first, so the
+//     new window maps onto it, GNOME's drag-to-workspace), or click one to switch to
+//     it and leave. Overview1.GridLayout says where the band and each workspace
+//     card are;
 //   - a PAGINATED grid of every app the shell knows (native / Flatpak / Snap via
 //     .desktop, AppImages from ~/Applications — the launcher's shared discovery),
 //     sortable A→Z / newest / oldest / CUSTOM. Custom mode is drag-to-arrange:
@@ -18,9 +21,11 @@
 // grid; every later spawn (the bar's app-grid button) lands as an `activate` on the
 // resident instance, which TOGGLES visibility — reload-safe with zero pid tracking.
 // The overview coordinates through org.theshell.Overview1: showing the grid asks the
-// Core for the APP_GRID stage (backdrop + shrunken tile behind us; the Core cedes its
-// own thumbnail strip in that stage), hiding returns to HIDDEN; a StateChanged from
-// elsewhere (double-Super on a real TTY session) shows/hides us remotely.
+// Core for the APP_GRID stage (blurred backdrop and the workspace row behind us),
+// hiding returns to HIDDEN; a StateChanged from elsewhere (double-Super) shows/hides
+// us remotely. The Core draws our fade and slide in step with its own motion, so
+// the window itself stays opaque and still; after a hide it stays mapped until the
+// Core's fade-out is over.
 //
 // Run inside the Core's session:  ./run-grid.sh   (or spawn org.theshell.Grid twice)
 
@@ -34,8 +39,13 @@ let _themeMonitor = null; // keeps the theme file watch alive
 import GObject from 'gi://GObject';
 import system from 'system';
 
+import Graphene from 'gi://Graphene';
+// Loaded for its side effect: GJS hands a draw func a cairo context only once
+// the cairo module is in.
+import 'cairo';
+
 import { discoverApps } from '../the-launcher/apps.js';
-import { createWallThumbs } from './wallthumbs.js';
+import { cellSize, gridShape, SPACING } from './shape.js';
 
 const LayerShell = await import('gi://Gtk4LayerShell')
     .then((m) => m.default)
@@ -95,6 +105,7 @@ const WorkspacesProxy = Gio.DBusProxy.makeProxyWrapper(`
   <method name="Activate"><arg type="u" direction="in"/></method>
   <property name="ActiveWorkspace" type="u" access="read"/>
   <signal name="ActiveChanged"><arg type="u"/></signal>
+  <signal name="WorkspacesChanged"><arg type="u"/></signal>
 </interface></node>`);
 const OverviewProxy = Gio.DBusProxy.makeProxyWrapper(`
 <node><interface name="org.theshell.Overview1">
@@ -102,124 +113,85 @@ const OverviewProxy = Gio.DBusProxy.makeProxyWrapper(`
   <signal name="StateChanged"><arg type="u"/><arg type="d"/></signal>
 </interface></node>`);
 
-const WORKSPACES = 4; // mirrors the Core's fixed set (Core1.GetSnapshot would confirm)
-// GNOME-ish density: fewer, BIGGER cells — the icons are the interface.
-const PER_PAGE = 24; // 8 × 3
-const COLS = 8;
-const ICON = 96; // app icon px — GNOME's grid size
-const FOLDER_MINI = Math.round(ICON * 0.41); // 2x2 folder preview icons, in proportion
+// GNOME-ish density: fewer, BIGGER cells, the icons are the interface. The page
+// shape and icon size follow the room the grid has (shape.js, applyLayout).
+let COLS = 8;
+let ROWS = 3;
+let PER_PAGE = COLS * ROWS;
+let ICON = 96; // app icon px, GNOME's grid size where it fits
+const folderMini = () => Math.round(ICON * 0.41); // 2x2 folder preview icons, in proportion
 
-// ---- Wallpaper + window minis for the workspace strip ---------------------------------
+// ---- Layout from the Core ------------------------------------------------------------
 //
-// The strip shows each workspace as a CARD: the actual wallpaper (read from the shell
-// config, same resolution rules as the-wallpaper's imageFor) with rudimentary window
-// minis from Windows1's geometry field. Real thumbnails stay a wlr-screencopy job.
-
-// Parse the `wallpaper` config once per open; null on any error → flat cards.
-function loadWpConfig() {
-    try {
-        const path =
-            GLib.getenv('THESHELL_CONFIG') ||
-            GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
-        const [ok, bytes] = GLib.file_get_contents(path);
-        if (!ok) return null;
-        const wp = JSON.parse(new TextDecoder().decode(bytes)).wallpaper;
-        return wp && typeof wp === 'object' ? wp : null;
-    } catch (e) {
-        return null;
-    }
-}
-
-const pickImg = (entry) => {
-    if (typeof entry === 'string') return entry;
-    if (entry && typeof entry === 'object') {
-        const v = entry.light || entry.dark;
-        return typeof v === 'string' ? v : null;
-    }
-    return null;
+// Overview1.GridLayout says where the search field, the workspace row, each workspace
+// card in it and the icons go on our screen, so they line up with what the Core
+// draws, and how long a stage change takes. Fetched on every open and when the
+// workspaces change; until the first answer (or with an older Core) these defaults
+// stand in, with no cards known.
+const SCALARS = [
+    'searchX', 'searchY', 'searchH', 'searchW', 'rowY', 'rowH', 'bodyY',
+    'left', 'right', 'bottom', 'width', 'height', 'animMs',
+];
+let grid = {
+    searchX: -1, searchY: 56, searchH: 36, searchW: 360, rowY: 110, rowH: 160, bodyY: 300,
+    left: 0, right: 0, bottom: 0, width: 1920, height: 1080, animMs: 250, cards: null,
 };
+let applyLayout = () => {}; // set once the widgets exist
+// What the sort bar and the page dots take, for the page area left between them.
+const SORT_BAR_H = 32;
+const DOTS_H = 12;
 
-// A { default, outputs } scope → a path for this monitor: per-output override → default.
-function imgInScope(scope, connector) {
-    if (!scope || typeof scope !== 'object') return null;
-    const outputs = scope.outputs && typeof scope.outputs === 'object' ? scope.outputs : {};
-    return pickImg(connector ? outputs[connector] : null) || pickImg(scope.default);
-}
+const okInt = (v) => Number.isInteger(v) && v >= 0 && v < 100000;
 
-// The representative image (first sorted file) in a folder, or null — the strip is a
-// preview, not a slideshow follower.
-function folderFirstImage(dir) {
-    if (!dir) return null;
-    try {
-        const en = Gio.File.new_for_path(dir).enumerate_children(
-            'standard::name', Gio.FileQueryInfoFlags.NONE, null);
-        const names = [];
-        try {
-            let info;
-            while ((info = en.next_file(null))) {
-                const n = info.get_name();
-                if (/[.](png|jpe?g|webp|avif|bmp|gif|svg)$/i.test(n)) names.push(n);
-            }
-        } finally {
-            en.close(null); // enumerators hold a kernel fd — never wait for GC
-        }
-        names.sort();
-        return names.length ? GLib.build_filenamev([dir, names[0]]) : null;
-    } catch (e) {
-        return null;
-    }
-}
-
-// The wallpaper path a (monitor, workspace) resolves to — the same precedence as
-// the-wallpaper: per-workspace override → global per-output/default → folder preview.
-// This is why each strip card can show ITS OWN workspace's wallpaper.
-function resolveWallpaperPath(wp, connector, ws) {
-    if (!wp) return null;
-    const wss = wp.workspaces && typeof wp.workspaces === 'object' ? wp.workspaces : {};
-    const wsPath = imgInScope(wss[String(ws)], connector);
-    if (wsPath) return wsPath;
-    if (wp.source === 'folder') return folderFirstImage(pickImg(wp.folder));
-    return imgInScope(wp, connector);
-}
-
-const WindowsProxy = Gio.DBusProxy.makeProxyWrapper(`
-<node><interface name="org.theshell.Windows1">
-  <signal name="Changed"/>
-</interface></node>`);
-
-let winList = []; // [{ workspace, geometry: [x,y,w,h] }] — refreshed on show + Changed
-let winProxy = null; // module-level: a block-local proxy would be GC'd with its signal
-// Re-read per OPEN (one small sync config read; a wallpaper change lands on the
-// next open).
-let wpConfigCached = null; // parsed `wallpaper` config for this open
-
-// Strip-card wallpaper thumbnails, kept across opens (see wallthumbs.js).
-const wallThumbs = createWallThumbs();
-
-function refreshWindows(done) {
+function fetchLayout() {
     Gio.DBus.session.call(
         'org.theshell.Core',
-        '/org/theshell/Windows',
-        'org.freedesktop.DBus.Properties',
-        'Get',
-        new GLib.Variant('(ss)', ['org.theshell.Windows1', 'Windows']),
+        '/org/theshell/Overview',
+        'org.theshell.Overview1',
+        'GridLayout',
         null,
+        new GLib.VariantType('(a{si})'),
         Gio.DBusCallFlags.NONE,
-        -1,
+        2000,
         null,
         (conn, res) => {
             try {
-                const [value] = conn.call_finish(res).deepUnpack();
-                winList = value.deepUnpack().map((entry) => {
-                    const get = (k) => (entry[k] !== undefined ? entry[k].deepUnpack() : undefined);
-                    return { workspace: get('workspace'), geometry: get('geometry') };
-                });
+                const [m] = conn.call_finish(res).deepUnpack();
+                const next = { ...grid };
+                for (const k of SCALARS) {
+                    if (okInt(m[k])) next[k] = m[k];
+                }
+                // The row's cards. An answer without them (an older Core) keeps
+                // `null`: drops then launch as they would anywhere else.
+                // One malformed card drops them all: a half-known row would switch
+                // and launch on some workspaces and silently not on the rest.
+                next.cards = null;
+                if (okInt(m.cards) && m.cards <= 64) {
+                    const cards = [];
+                    for (let i = 0; i < m.cards; i++) {
+                        const c = { x: m[`cardX${i}`], y: m[`cardY${i}`], w: m[`cardW${i}`], h: m[`cardH${i}`] };
+                        if (![c.x, c.y, c.w, c.h].every(Number.isInteger)) {
+                            cards.length = 0;
+                            break;
+                        }
+                        cards.push(c);
+                    }
+                    if (cards.length === m.cards) next.cards = cards;
+                }
+                grid = next;
+                applyLayout();
             } catch (e) {
-                winList = []; // older Core / bus down -> plain wallpaper cards
+                // Older Core or bus trouble: keep the last layout.
             }
-            if (done) done();
         }
     );
+}
+
+// The workspace whose card in the Core's row is under (x, y) in our window: its
+// index, -1 for none, or null while the Core has not said where the cards are.
+function cardAt(x, y) {
+    if (!grid.cards) return null;
+    return grid.cards.findIndex((c) => x >= c.x && x < c.x + c.w && y >= c.y && y < c.y + c.h);
 }
 
 const app = new Gtk.Application({ application_id: 'org.theshell.Grid' });
@@ -232,11 +204,11 @@ let byId = new Map();
 let appsFresh = 0; // monotonic µs of the last discovery (cache window below)
 let ws = null; // Workspaces1 proxy
 let overview = null; // Overview1 proxy
-let activeWs = 0;
+let activeWs = 0; // the current workspace, followed through ActiveChanged
 let rebuild = () => {};
 let resetView = () => {}; // the per-open reset when the grid is already built (see show)
+let resetSearch = () => {}; // empties the search field and its results (set in activate)
 let gridBuilt = false; // pages exist (prewarm or a previous open) — show() resets, not rebuilds
-let rebuildStrip = () => {}; // reassigned in activate — show()'s async refresh calls it
 let weSetOverview = false;
 
 // `echo` = also drive the Core's Overview1 stage (false when we're FOLLOWING a
@@ -250,40 +222,24 @@ function refreshApps() {
     appsFresh = GLib.get_monotonic_time();
 }
 
-// A short opacity tween so the grid fades in/out instead of hard-popping — it appears
-// over the Core's overview zoom, so a crossfade reads far better than a snap. One tick
-// source at a time; `done` runs at the end (guarded against a hide→show race).
-let fadeTick = 0;
-function fadeTo(target, done) {
-    if (!win) return;
-    if (fadeTick) {
-        GLib.source_remove(fadeTick);
-        fadeTick = 0;
+// After a hide the window stays mapped while the Core fades it out: the stage
+// motion's length (GridLayout's animMs, which follows THESHELL_ANIMATION_SCALE)
+// plus room for a late frame. A show in the meantime cancels the unmap.
+const UNMAP_SLACK_MS = 350;
+let unmapTimer = 0;
+function cancelUnmap() {
+    if (unmapTimer) {
+        GLib.source_remove(unmapTimer);
+        unmapTimer = 0;
     }
-    const DUR = 180, STEP = 16;
-    const start = win.get_opacity();
-    let elapsed = 0;
-    fadeTick = GLib.timeout_add(GLib.PRIORITY_DEFAULT, STEP, () => {
-        elapsed += STEP;
-        const p = Math.min(1, elapsed / DUR);
-        win.set_opacity(start + (target - start) * p);
-        if (p >= 1) {
-            fadeTick = 0;
-            if (done) done();
-            return GLib.SOURCE_REMOVE;
-        }
-        return GLib.SOURCE_CONTINUE;
-    });
 }
 
 function show(echo = true) {
     if (!win) return;
-    wpConfigCached = loadWpConfig(); // one sync config read per open, not per rebuild
-    wallThumbs.beginOpen(); // re-check the cached thumbnails' files once this open
-    refreshWindows(() => {
-        if (visible) rebuildStrip(); // strip only — a full rebuild would stomp folder
-        // navigation the user may already be inside (this callback is async)
-    });
+    // Every open starts unfiltered, also one that comes back within the unmap
+    // delay while the window is still mapped with the last query.
+    resetSearch();
+    fetchLayout();
     if (appsFresh === 0) {
         refreshApps(); // first open: nothing to show without it (even a legit empty
         // result counts as done — zero-app sessions must not rescan every open)
@@ -301,8 +257,8 @@ function show(echo = true) {
     // The pre-warm (and every earlier open) already built the pages: hundreds of
     // icon cells. Rebuilding them on every open threw that work away and held the
     // click for seconds with the overview sitting blank behind (report: "took
-    // really long, hung the system a second"). Reset the VIEW — folder closed,
-    // first page, fresh workspace strip — and keep the cells. `gridBuilt`, not the
+    // really long, hung the system a second"). Reset the VIEW (folder closed,
+    // first page) and keep the cells. `gridBuilt`, not the
     // page list: that lives inside activate's scope, and reaching for it from here
     // threw at open time and no grid appeared at all (report).
     if (gridBuilt) {
@@ -311,13 +267,14 @@ function show(echo = true) {
         rebuild();
     }
     visible = true;
-    win.set_opacity(0); // fade in from transparent (fadeTo below) — no hard pop
+    cancelUnmap();
+    // Opaque and in place: the Core fades and slides us in with its stage motion.
+    win.set_opacity(1);
     win.set_visible(true);
     win.present();
-    fadeTo(1);
     if (echo) {
-        // Ask the Core for the APP_GRID stage (backdrop + tile behind us). Fire-and-
-        // forget; an older Core rejects state 2 and the grid still works standalone.
+        // Ask the Core for the APP_GRID stage (backdrop and workspace row behind us).
+        // Fire-and-forget; an older Core rejects state 2 and the grid still works.
         weSetOverview = true;
         overview?.SetStateRemote(2, true, () => {});
     }
@@ -325,10 +282,13 @@ function show(echo = true) {
 function hide(echo = true) {
     if (!win) return;
     visible = false;
-    // Fade out, then unmap — but only if we're still meant to be hidden (a show()
-    // during the fade re-maps and cancels this tick, so don't stomp it).
-    fadeTo(0, () => {
+    resetSearch();
+    // The Core fades us out; unmap once that is over, unless a show() came first.
+    cancelUnmap();
+    unmapTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, grid.animMs + UNMAP_SLACK_MS, () => {
+        unmapTimer = 0;
         if (!visible) win.set_visible(false);
+        return GLib.SOURCE_REMOVE;
     });
     if (echo && weSetOverview) {
         overview?.SetStateRemote(0, true, () => {});
@@ -338,6 +298,38 @@ function hide(echo = true) {
 function toggle() {
     if (visible) hide();
     else show();
+}
+
+// Switch to workspace `i`, then `launch` once the Core says it is current.
+// Activate only queues the switch, so launching on its reply could still map the
+// window on the workspace being left. Waits for the ActiveChanged for `i` (at
+// once when `i` is already current), with a fallback after two seconds so a lost
+// signal never swallows the launch.
+const ACTIVATE_WAIT_MS = 2000;
+function launchOnWorkspace(i, launch) {
+    if (i === activeWs) {
+        launch();
+        return;
+    }
+    let done = false;
+    let timer = 0;
+    let sub = 0;
+    const finish = () => {
+        if (done) return;
+        done = true;
+        if (sub) ws.disconnectSignal(sub);
+        if (timer) GLib.source_remove(timer);
+        launch();
+    };
+    sub = ws.connectSignal('ActiveChanged', (_p, _s, [id]) => {
+        if (id === i) finish();
+    });
+    timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ACTIVATE_WAIT_MS, () => {
+        timer = 0;
+        finish();
+        return GLib.SOURCE_REMOVE;
+    });
+    ws.ActivateRemote(i, () => {});
 }
 
 // ---- UI building ----------------------------------------------------------------------
@@ -416,32 +408,30 @@ app.connect('activate', () => {
 
     ws = WorkspacesProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Workspaces');
     overview = OverviewProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Overview');
-    try {
-        activeWs = ws.ActiveWorkspace ?? 0;
-        try {
-            winProxy = WindowsProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Windows');
-            // Debounce: a window drag emits a burst of Changed signals; coalesce so the
-            // strip refreshes once per settle, not once per event.
-            let changedDebounce = 0;
-            winProxy.connectSignal('Changed', () => {
-                if (!visible) return;
-                if (changedDebounce) GLib.source_remove(changedDebounce);
-                changedDebounce = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
-                    changedDebounce = 0;
-                    if (visible) refreshWindows(() => visible && rebuildStrip());
-                    return GLib.SOURCE_REMOVE;
-                });
-            });
-        } catch (e) {
-            // older Core: minis just stay as-of-open
-        }
-    } catch (e) {
-        activeWs = 0;
-    }
+    activeWs = ws.ActiveWorkspace ?? 0;
+    // The cards are drawn smaller for the workspaces that are not current, and
+    // the row changes with the count: ask for the layout again.
     ws.connectSignal('ActiveChanged', (_p, _s, [id]) => {
         activeWs = id;
-        if (visible) rebuild();
+        if (visible) fetchLayout();
     });
+    ws.connectSignal('WorkspacesChanged', () => {
+        if (visible) fetchLayout();
+    });
+    // A new mode, scale, rotation or primary screen moves the row and resizes
+    // this window: ask again while open, so clicks and drops land where the Core
+    // draws. Kept for the process's life, like the other subscriptions.
+    Gio.DBus.session.signal_subscribe(
+        'org.theshell.Core',
+        'org.theshell.Outputs1',
+        'Changed',
+        '/org/theshell/Outputs',
+        null,
+        Gio.DBusSignalFlags.NONE,
+        () => {
+            if (visible) fetchLayout();
+        }
+    );
     // Double-Super (TTY sessions) / other clients drive the stage remotely: FOLLOW
     // every transition without echoing it back (the stage is already where it
     // should be — an echo would ping-pong).
@@ -449,6 +439,10 @@ app.connect('activate', () => {
         if (state === 2 && !visible) {
             show(false);
             weSetOverview = true; // OUR Esc/hide must still return the stage to HIDDEN
+        } else if (state === 2) {
+            // Our own SetState landed. The Core maps the overview dash with the stage
+            // change, which can move the row, so ask again now.
+            fetchLayout();
         } else if (state !== 2 && visible) {
             hide(false);
         }
@@ -474,22 +468,23 @@ app.connect('activate', () => {
     const css = new Gtk.CssProvider();
     css.load_from_string(`
         /* The shared backdrop color at the configured transparency (the-theme). */
-        window.theshell-grid { background: @theshell_backdrop_bg; }
+        /* See-through: the Core draws the blurred, dimmed backdrop and the
+           workspace row behind the window. A theme can tint the icon area
+           below the row through .theshell-grid. */
+        window.theshell-grid-window { background: transparent; }
         .grid-cell { border-radius: 16px; padding: 12px; }
+        /* The row outlines only the card under a dragged app, in its CSS color,
+           not itself: no stock drop-target highlight around the whole band. */
+        .row-zone { color: rgba(64, 217, 115, 0.95); }
+        .row-zone:drop(active) { box-shadow: none; outline: none; border: none; background: none; }
         .grid-cell:hover { background: rgba(255, 255, 255, 0.08); }
         .grid-cell.drop-hover { background: rgba(80, 110, 255, 0.25); }
-        .ws-mini { background-color: rgba(245, 246, 250, 0.85);
-            border: 1px solid rgba(20, 22, 28, 0.55); border-radius: 2px; }
-        .ws-card { padding: 0; border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 12px;
-                   min-width: 130px; min-height: 76px; color: #dddddd; }
-        .ws-card.active { border: 2px solid rgba(80, 110, 255, 0.95); }
-        .ws-card.drop-hover { border: 2px solid rgba(64, 217, 115, 0.95); }
         .page-dot { min-width: 10px; min-height: 10px; border-radius: 6px; padding: 0;
                     background: rgba(255, 255, 255, 0.25); }
         .page-dot.current { background: rgba(255, 255, 255, 0.85); }
         .grid-label { color: #e4e4e8; font-size: 12px; }
         entry.grid-search { background: rgba(255, 255, 255, 0.10); border: none;
-                            border-radius: 999px; min-height: 34px; color: #e6e8ee;
+                            border-radius: 999px; min-height: 32px; color: #e6e8ee;
                             padding: 2px 14px; box-shadow: none; }
         entry.grid-search image { color: #aab0bb; }
         entry.grid-search placeholder { color: #9aa0ab; }
@@ -500,61 +495,209 @@ app.connect('activate', () => {
                            color: #e6e8ee; }
         .sort-bar button:hover { background: rgba(255, 255, 255, 0.16); }
         .sort-bar button.suggested-action { background: rgba(80, 110, 255, 0.92); color: #ffffff; }
-        window.theshell-grid .folder-head button { border: none; box-shadow: none;
+        .theshell-grid .folder-head button { border: none; box-shadow: none;
                            border-radius: 999px; background: rgba(255, 255, 255, 0.08); color: #e6e8ee; }
-        window.theshell-grid .folder-head button:hover { background: rgba(255, 255, 255, 0.16); }
-        window.theshell-grid .folder-head label { color: #e6e8ee; }
+        .theshell-grid .folder-head button:hover { background: rgba(255, 255, 255, 0.16); }
+        .theshell-grid .folder-head label { color: #e6e8ee; }
     `);
     const display = Gdk.Display.get_default();
     if (display) {
         Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
         _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent: true });
     }
-    win.add_css_class('theshell-grid');
+    win.add_css_class('theshell-grid-window');
 
-    // The grid surface fills the whole output (exclusive_zone -1) so its dark backdrop
-    // covers everything, but a top bar (a Top-layer chrome, ~32px) is composited OVER
-    // it — so the workspace strip needs enough top clearance to sit BELOW the bar
-    // instead of being clipped under it (GNOME insets the app grid below the top bar).
-    const root = new Gtk.Box({
-        orientation: Gtk.Orientation.VERTICAL,
-        spacing: 18,
-        margin_top: 56,
-        margin_bottom: 24,
-        margin_start: 48,
-        margin_end: 48,
-    });
+    // The grid surface fills the whole output (exclusive_zone -1); the Core draws
+    // the bars over it and gives them their clicks. Everything is placed from Overview1.GridLayout (applyLayout below) so the
+    // search field sits where the window picker draws its own and the band over
+    // the Core's workspace row lines up with the row.
+    const root = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 0 });
     win.set_child(root);
 
     // --- search ------------------------------------------------------------------
     // GNOME keeps the search field on the app grid too — same spot as the
     // overview's pill, but THIS one is real: it captures typing anywhere on
-    // the grid, filters live, Enter launches the top hit.
+    // the grid, filters live, Enter launches the top hit. Its box has the
+    // field's exact height, so the rows below start where the Core expects.
+    // Placed at the Core's searchX, so it sits exactly on the picker's search
+    // field while the two cross-fade.
+    const searchBox = new Gtk.Box({ halign: Gtk.Align.START, valign: Gtk.Align.START });
     const search = new Gtk.SearchEntry({
         placeholder_text: 'Type to search',
-        halign: Gtk.Align.CENTER,
+        halign: Gtk.Align.START,
+        valign: Gtk.Align.CENTER,
         width_request: 360,
     });
     search.add_css_class('grid-search');
-    root.append(search);
+    searchBox.append(search);
+    root.append(searchBox);
 
-    // --- workspace strip ---------------------------------------------------------
-    const strip = new Gtk.Box({ spacing: 14, halign: Gtk.Align.CENTER });
-    root.append(strip);
+    // --- workspace row -----------------------------------------------------------
+    // See-through: the Core draws the live workspaces here. As in GNOME, a click on
+    // another workspace switches to it and stays, a click on the current one (or
+    // between them) leaves; an app dropped on one launches there.
+    // A drawing area: the outline around the card a dragged app would land on is
+    // painted in it, so no widget is moved or resized for it (a resized child
+    // kept an earlier, larger size request now and then).
+    const rowZone = new Gtk.DrawingArea({ hexpand: true });
+    rowZone.add_css_class('row-zone');
+    root.append(rowZone);
+    let ring = null; // { x, y, w, h } in the row's coordinates, or null
+    rowZone.set_draw_func((area, cr) => {
+        if (!ring) return;
+        const rgba = typeof area.get_color === 'function' ? area.get_color() : null;
+        const [r, g, b, a] = rgba ? [rgba.red, rgba.green, rgba.blue, rgba.alpha] : [0.25, 0.85, 0.45, 0.95];
+        const line = 3;
+        const rad = 10;
+        const x = ring.x + line / 2;
+        const y = ring.y + line / 2;
+        const w = Math.max(0, ring.w - line);
+        const h = Math.max(0, ring.h - line);
+        cr.newSubPath();
+        cr.arc(x + w - rad, y + rad, rad, -Math.PI / 2, 0);
+        cr.arc(x + w - rad, y + h - rad, rad, 0, Math.PI / 2);
+        cr.arc(x + rad, y + h - rad, rad, Math.PI / 2, Math.PI);
+        cr.arc(x + rad, y + rad, rad, Math.PI, 1.5 * Math.PI);
+        cr.closePath();
+        cr.setSourceRGBA(r, g, b, a * 0.13);
+        cr.fillPreserve();
+        cr.setSourceRGBA(r, g, b, a);
+        cr.setLineWidth(line);
+        cr.stroke();
+        cr.$dispose();
+    });
+    // Row coordinates to window (= surface) coordinates. compute_point is GTK 4.10+;
+    // older GTK has translate_coordinates.
+    const toWindow = (x, y) => {
+        if (typeof rowZone.compute_point === 'function') {
+            const [ok, p] = rowZone.compute_point(win, new Graphene.Point({ x, y }));
+            if (ok) return [p.x, p.y];
+        }
+        const [ok, tx, ty] = rowZone.translate_coordinates(win, x, y);
+        return ok ? [tx, ty] : [x, y];
+    };
+    const rowClick = new Gtk.GestureClick();
+    rowClick.connect('released', (_g, nPress, x, y) => {
+        if (nPress !== 1 || !visible) return;
+        const i = cardAt(...toWindow(x, y));
+        if (i !== null && i >= 0 && i !== activeWs) ws.ActivateRemote(i, () => {});
+        else hide();
+    });
+    rowZone.add_controller(rowClick);
+    // Only a card takes a drop: the pointer shows no drop over the gaps, and a
+    // drop there is refused. Without the cards' places (an older Core) the row
+    // takes the drop and launches the app where it would launch anyway.
+    const rowDrop = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE);
+    // Window coordinates to the row's own, for placing the outline.
+    const rowOrigin = () => {
+        const [wx, wy] = toWindow(0, 0);
+        return [wx, wy];
+    };
+    // What the outline shows now, so pointer motion over one card changes nothing
+    // until the card or its place (a fresh GridLayout) changes.
+    let ringOn = '';
+    const showRing = (i) => {
+        const c = i !== null && i >= 0 && grid.cards ? grid.cards[i] : null;
+        const key = c ? `${c.x},${c.y},${c.w},${c.h}` : '';
+        if (key === ringOn) return;
+        ringOn = key;
+        if (c) {
+            const [ox, oy] = rowOrigin();
+            ring = { x: c.x - ox, y: c.y - oy, w: c.w, h: c.h };
+        } else {
+            ring = null;
+        }
+        rowZone.queue_draw();
+    };
+    rowDrop.connect('motion', (_t, x, y) => {
+        const i = cardAt(...toWindow(x, y));
+        showRing(i);
+        return i === -1 ? 0 : Gdk.DragAction.MOVE;
+    });
+    rowDrop.connect('leave', () => showRing(null));
+    // Ask for the cards' places again as a drag comes in: the Core answers with
+    // the row exactly as it is drawn now.
+    rowDrop.connect('enter', (_t, x, y) => {
+        fetchLayout();
+        const i = cardAt(...toWindow(x, y));
+        showRing(i);
+        return i === -1 ? 0 : Gdk.DragAction.MOVE;
+    });
+    rowDrop.connect('drop', (_t, value, x, y) => {
+        showRing(null);
+        const a = byId.get(`${value}`);
+        if (!a || !visible) return false; // folders don't launch onto workspaces
+        const i = cardAt(...toWindow(x, y));
+        if (i === -1) return false;
+        const launch = () => {
+            try {
+                a.launch();
+            } catch (e) {
+                logError(e, `the-grid: failed to launch ${a.name}`);
+            }
+        };
+        // GNOME semantics: switch there, then launch: the window maps on the
+        // (now active) target workspace, and the user follows their app.
+        if (i === null) launch();
+        else launchOnWorkspace(i, launch);
+        hide();
+        return true;
+    });
+    rowZone.add_controller(rowDrop);
 
     // --- sort bar ------------------------------------------------------------------
+    // Everything below the row: the part a theme may tint (`.theshell-grid`).
+    const body = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, vexpand: true });
+    body.add_css_class('theshell-grid');
+    root.append(body);
     const sortBar = new Gtk.Box({ spacing: 6, halign: Gtk.Align.CENTER });
     sortBar.add_css_class('sort-bar');
-    root.append(sortBar);
+    body.append(sortBar);
 
     // --- pages ----------------------------------------------------------------------
     const stack = new Gtk.Stack({
         vexpand: true,
         transition_type: Gtk.StackTransitionType.SLIDE_LEFT_RIGHT,
     });
-    root.append(stack);
+    body.append(stack);
     const dots = new Gtk.Box({ spacing: 8, halign: Gtk.Align.CENTER });
-    root.append(dots);
+    body.append(dots);
+
+    // Set once the folder view exists (below); applyLayout runs before that.
+    let syncFolderMargins = () => {};
+    applyLayout = () => {
+        const side = 48 + Math.max(grid.left, grid.right);
+        syncFolderMargins();
+        searchBox.set_margin_top(grid.searchY);
+        // Older Cores send no searchX: centre on the window like they do.
+        searchBox.set_margin_start(grid.searchX >= 0 ? grid.searchX : Math.max(0, Math.round((grid.width - grid.searchW) / 2)));
+        searchBox.set_size_request(-1, grid.searchH);
+        search.set_size_request(grid.searchW, -1);
+        rowZone.set_margin_top(Math.max(0, grid.rowY - grid.searchY - grid.searchH));
+        rowZone.set_size_request(-1, grid.rowH);
+        body.set_margin_top(Math.max(0, grid.bodyY - grid.rowY - grid.rowH));
+        for (const w of [sortBar, stack, dots]) {
+            w.set_margin_start(side);
+            w.set_margin_end(side);
+        }
+        stack.set_margin_top(18);
+        dots.set_margin_top(18);
+        dots.set_margin_bottom(24 + grid.bottom);
+        // Page shape and icon size for the room left: the width between the side
+        // margins, the height under the sort bar and above the dots.
+        const room = gridShape(
+            grid.width - 2 * side,
+            grid.height - grid.bodyY - SORT_BAR_H - 18 - 18 - DOTS_H - 24 - grid.bottom
+        );
+        if (room.cols !== COLS || room.rows !== ROWS || room.icon !== ICON) {
+            COLS = room.cols;
+            ROWS = room.rows;
+            PER_PAGE = COLS * ROWS;
+            ICON = room.icon;
+            if (gridBuilt) rebuild();
+        }
+    };
+    applyLayout();
 
     let pageNames = [];
     // A page's cells (24 buttons, boxes, images, labels, two drag controllers each)
@@ -581,10 +724,10 @@ app.connect('activate', () => {
         }
     };
     // Search results live in a dedicated stack page: while a query is active
-    // the strip/sort/dots hide and the page shows the matches, GNOME-style.
+    // the sort bar and dots hide and the page shows the matches, GNOME-style.
     const searchGrid = new Gtk.Grid({
-        row_spacing: 22,
-        column_spacing: 22,
+        row_spacing: SPACING,
+        column_spacing: SPACING,
         halign: Gtk.Align.CENTER,
         valign: Gtk.Align.CENTER,
         vexpand: true,
@@ -595,7 +738,6 @@ app.connect('activate', () => {
     const applySearch = () => {
         const q = search.get_text().trim().toLowerCase();
         const searching = q.length > 0;
-        strip.set_visible(!searching);
         sortBar.set_visible(!searching);
         dots.set_visible(!searching);
         for (let c = searchGrid.get_first_child(); c; c = searchGrid.get_first_child()) {
@@ -616,9 +758,16 @@ app.connect('activate', () => {
         stack.set_visible_child_name('search');
     };
     search.connect('search-changed', applySearch);
+    resetSearch = () => {
+        // search-changed comes after a delay; drop the results now so Enter
+        // cannot launch one from before.
+        searchMatches = [];
+        if (search.get_text()) search.set_text('');
+        applySearch();
+    };
     search.connect('activate', () => {
         const a = searchMatches[0];
-        if (!a) return;
+        if (!a || !visible) return;
         try {
             a.launch();
             hide();
@@ -667,7 +816,7 @@ app.connect('activate', () => {
             const mini = new Gtk.Grid({ row_spacing: 2, column_spacing: 2, halign: Gtk.Align.CENTER });
             const members = (layout.folders[fid].apps || []).map((id) => byId.get(id)).filter(Boolean);
             members.slice(0, 4).forEach((m, i) => {
-                mini.attach(appIcon(m, FOLDER_MINI), i % 2, Math.floor(i / 2), 1, 1);
+                mini.attach(appIcon(m, folderMini()), i % 2, Math.floor(i / 2), 1, 1);
             });
             if (!members.length) mini.attach(Gtk.Image.new_from_icon_name('folder'), 0, 0, 1, 1);
             v.append(mini);
@@ -677,15 +826,20 @@ app.connect('activate', () => {
         const label = new Gtk.Label({
             label: isFolder ? layout.folders[fid].name : a.name,
             ellipsize: 3, // Pango.EllipsizeMode.END
-            max_width_chars: 16,
+            // About the label width shape.js counts with for this icon size.
+            max_width_chars: ICON < 48 ? 9 : 12,
             justify: Gtk.Justification.CENTER,
         });
         label.add_css_class('grid-label');
         v.append(label);
         btn.set_child(v);
+        // Every cell the size shape.js counted with, so a page is as wide as planned.
+        btn.set_size_request(cellSize(ICON).w, -1);
         btn.set_tooltip_text(isFolder ? layout.folders[fid].name : a.name);
 
         btn.connect('clicked', () => {
+            // Mapped but fading out after a hide: not a target any more.
+            if (!visible) return;
             if (isFolder) {
                 openFolderView(fid);
                 return;
@@ -795,9 +949,17 @@ app.connect('activate', () => {
 
     // A folder's contents as a modal page over the stack.
     let folderView = null;
+    // An open folder follows the side and bottom room as the rest does.
+    syncFolderMargins = () => {
+        if (!folderView) return;
+        const side = 48 + Math.max(grid.left, grid.right);
+        folderView.set_margin_start(side);
+        folderView.set_margin_end(side);
+        folderView.set_margin_bottom(24 + grid.bottom);
+    };
     function closeFolderView() {
         if (folderView) {
-            root.remove(folderView);
+            body.remove(folderView);
             folderView = null;
             stack.set_visible(true);
             dots.set_visible(true);
@@ -809,7 +971,16 @@ app.connect('activate', () => {
         if (!f) return;
         stack.set_visible(false);
         dots.set_visible(false);
-        folderView = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 12, vexpand: true });
+        const side = 48 + Math.max(grid.left, grid.right);
+        folderView = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 12,
+            vexpand: true,
+            margin_start: side,
+            margin_end: side,
+            margin_top: 18,
+            margin_bottom: 24 + grid.bottom,
+        });
         const head = new Gtk.Box({ spacing: 8 });
         const back = new Gtk.Button({ icon_name: 'go-previous-symbolic' });
         back.connect('clicked', () => {
@@ -821,8 +992,8 @@ app.connect('activate', () => {
         head.append(new Gtk.Label({ label: f.name, hexpand: true }));
         folderView.append(head);
         const g = new Gtk.Grid({
-            row_spacing: 22,
-            column_spacing: 22,
+            row_spacing: SPACING,
+            column_spacing: SPACING,
             halign: Gtk.Align.CENTER,
             valign: Gtk.Align.CENTER,
             vexpand: true,
@@ -832,89 +1003,17 @@ app.connect('activate', () => {
             if (cell) g.attach(cell, i % COLS, Math.floor(i / COLS), 1, 1);
         });
         folderView.append(g);
-        root.append(folderView);
+        body.append(folderView);
     }
 
-    // --- rebuild everything (strip, sort bar, pages) -----------------------------------
-    // Workspace strip: wallpaper cards (GNOME's app-grid row) with rudimentary
-    // window minis from Windows1 geometry; drop targets (launch there) and
-    // click-to-switch. Card keeps the monitor's aspect at a fixed height.
-    // Separate from rebuild() so async refreshes (show, Windows1.Changed) can
-    // re-render the strip without stomping page/folder navigation.
-    rebuildStrip = function rebuildStripImpl() {
-        for (let c = strip.get_first_child(); c; c = strip.get_first_child()) strip.remove(c);
-        wallThumbs.beginStrip();
-        const mon = Gdk.Display.get_default()?.get_monitors()?.get_item(0);
-        const mg = mon ? mon.get_geometry() : { width: 1920, height: 1080 };
-        const connector = mon ? mon.get_connector() : null; // per-monitor wallpaper key
-        const CARD_H = 96;
-        const cardW = Math.max(64, Math.round((CARD_H * mg.width) / Math.max(1, mg.height)));
-        for (let i = 0; i < WORKSPACES; i++) {
-            const card = new Gtk.Button();
-            card.set_size_request(cardW, CARD_H);
-            card.set_overflow(Gtk.Overflow.HIDDEN); // clip the wallpaper to the rounded card
-            card.set_tooltip_text(`Workspace ${i + 1}`);
-            const over = new Gtk.Overlay();
-            // Each card shows ITS OWN workspace's wallpaper (per-monitor + per-workspace
-            // resolution). The thumbnail cache is keyed by path, so cards that share an
-            // image decode it once; until it is ready the empty Picture lets the
-            // card's CSS fill show.
-            const wsPath = resolveWallpaperPath(wpConfigCached, connector, i);
-            const pic = new Gtk.Picture({ content_fit: Gtk.ContentFit.COVER });
-            pic.set_size_request(cardW, CARD_H);
-            over.set_child(pic);
-            wallThumbs.request(wsPath, CARD_H, (tex) => pic.set_paintable(tex));
-            // Window minis: workspace-local rects scaled into the card.
-            const minis = new Gtk.Fixed();
-            const sx = cardW / Math.max(1, mg.width);
-            const sy = CARD_H / Math.max(1, mg.height);
-            for (const w of winList) {
-                if (w.workspace !== i || !Array.isArray(w.geometry)) continue;
-                const [x, y, ww, wh] = w.geometry;
-                const box = new Gtk.Box();
-                box.add_css_class('ws-mini');
-                box.set_size_request(Math.max(4, Math.round(ww * sx)), Math.max(3, Math.round(wh * sy)));
-                minis.put(box, Math.round(x * sx), Math.round(y * sy));
-            }
-            over.add_overlay(minis);
-            card.set_child(over);
-            card.add_css_class('flat');
-            card.add_css_class('ws-card');
-            if (i === activeWs) card.add_css_class('active');
-            card.connect('clicked', () => ws.ActivateRemote(i, () => {}));
-            const drop = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE);
-            drop.connect('enter', () => (card.add_css_class('drop-hover'), Gdk.DragAction.MOVE));
-            drop.connect('leave', () => card.remove_css_class('drop-hover'));
-            drop.connect('drop', (_t, value) => {
-                card.remove_css_class('drop-hover');
-                const a = byId.get(`${value}`);
-                if (!a) return false; // folders don't launch onto workspaces
-                // GNOME semantics: switch there, then launch — the window maps on
-                // the (now-active) target workspace, and the user follows their app.
-                ws.ActivateRemote(i, () => {
-                    try {
-                        a.launch();
-                    } catch (e) {
-                        logError(e, `the-grid: failed to launch ${a.name} on ws ${i}`);
-                    }
-                });
-                hide();
-                return true;
-            });
-            card.add_controller(drop);
-            strip.append(card);
-        }
-    };
-
+    // --- rebuild everything (sort bar, pages) ------------------------------------------
     resetView = () => {
         closeFolderView();
-        rebuildStrip();
         if (pageNames.length) stack.set_visible_child_name(pageNames[0]);
         syncDots();
     };
     rebuild = () => {
         closeFolderView();
-        rebuildStrip();
 
         // Sort bar.
         for (let c = sortBar.get_first_child(); c; c = sortBar.get_first_child()) sortBar.remove(c);
@@ -954,8 +1053,8 @@ app.connect('activate', () => {
             // start so the dots and the page count are right.
             const slice = entries.slice(p * PER_PAGE, (p + 1) * PER_PAGE);
             const g = new Gtk.Grid({
-                row_spacing: 22,
-                column_spacing: 22,
+                row_spacing: SPACING,
+                column_spacing: SPACING,
                 halign: Gtk.Align.CENTER,
                 valign: Gtk.Align.CENTER, // big screens: the block floats centred, GNOME-style
                 vexpand: true,
@@ -982,20 +1081,26 @@ app.connect('activate', () => {
         stack.set_visible(true);
         dots.set_visible(true);
         syncDots();
+        // Every rebuild turns to the first page (a new shape, a folder made from
+        // a search result, a drop): a live query keeps its results instead.
+        if (search.get_text()) applySearch();
     };
 
     // Clicking the darkened BACKDROP dismisses, GNOME-style. Every interactive
-    // element in the grid is a Gtk.Button (app icons, folder cards, dots, strip
-    // tiles) or lives in a Popover (context menus) — so a released click whose
-    // picked widget chain contains neither is empty space. Capture phase: the
+    // element in the grid is a Gtk.Button (app icons, folder cards, dots) or lives
+    // in a Popover (context menus), and the workspace row handles its own clicks,
+    // so a released click whose picked widget chain contains none of these is
+    // empty space. Capture phase: the
     // gesture must see clicks that no child claims, without stealing the ones
     // they do.
     const bgClick = new Gtk.GestureClick();
     bgClick.set_propagation_phase(Gtk.PropagationPhase.CAPTURE);
     bgClick.connect('released', (_g, nPress, x, y) => {
         if (nPress !== 1) return;
+        if (!visible) return;
         let w = win.pick(x, y, Gtk.PickFlags.DEFAULT);
         for (; w && w !== win; w = w.get_parent()) {
+            if (w === rowZone) return;
             if (w instanceof Gtk.Button || w instanceof Gtk.Popover
                 || w instanceof Gtk.SearchEntry || w instanceof Gtk.Entry) return;
         }
@@ -1034,6 +1139,7 @@ app.connect('activate', () => {
         // discoverApps() (~400-700ms). show() then finds the cache warm.
         refreshApps();
         rebuild();
+        fetchLayout();
     }
 });
 

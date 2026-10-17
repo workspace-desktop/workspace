@@ -1087,7 +1087,8 @@ impl crate::state::TheCore {
         // Screencopy requests and targets for a screen that went away or moved.
         self.screencopy_sweep_outputs();
         // Blur state of screens that came or went, even with no screen left to
-        // draw a frame.
+        // draw a frame. This also sweeps the overview's backdrops and wallpaper
+        // copies (crate::backdrop).
         crate::blur::outputs_changed(self);
         let backend = if self.udev.is_some() { "drm" } else { "winit" };
         let first_name = self.space.outputs().next().map(|o| o.name());

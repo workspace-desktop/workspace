@@ -90,10 +90,14 @@ and `rio`.
 | `Toggle` | `() → ()` | Authorized; toggle overview |
 | `SetState` | `(u state, b animate) → ()` | Authorized; state must be 0–2 |
 | `ShowAppGrid` | `() → ()` | Authorized; request state 2 with animation |
-| signal `StateChanged` | `(u state, d progress)` | Stage update; progress is currently 1.0 |
+| `GridLayout` | `() → a{si}` | Authorized; where the app grid client places its parts on its screen, in its surface coordinates: `searchX`, `searchY`, `searchW`, `searchH`, `rowY`, `rowH`, `bodyY`, `left`, `right`, `bottom`, `width`, `height`; `cards` and `cardX<i>`, `cardY<i>`, `cardW<i>`, `cardH<i>` for each workspace card in the row; `animMs`, the length of a stage change |
+| signal `StateChanged` | `(u state, d progress)` | Stage update, one per change; progress is always 1.0 |
 
 The compositor owns this state. `the-grid` is a separate UI client coordinated
-through this interface, not a second owner of the service name.
+through this interface, not a second owner of the service name. In the app grid
+the compositor draws the workspace row and the backdrop behind the grid's
+see-through window, and draws the grid's fade and slide itself in step with the
+stage motion, so the client needs no animation progress.
 
 ## Windows1
 
@@ -144,8 +148,10 @@ See [display configuration](m0/CONFIG.md) for persistence and validation details
 | `SetHud` | `(b enabled) → ()` | Authorized; toggle the compositor's performance HUD |
 
 Stats include `backend`, `fps`, `frame_ms_avg`, `frame_ms_max`, `frames_total`,
-`damage_skips`, `window_frames`, `blur_redraws` (times the blur chain ran), and
-`blur_kib` (GPU memory the blur textures hold). The render paths refresh the snapshot at
+`damage_skips`, `window_frames`, `blur_redraws` (times the blur chain ran),
+`backdrop_blurs` (times the overview backdrop was blurred from the wallpaper), and
+`blur_kib` (GPU memory held by the blur textures, the overview backdrops and the
+per-workspace wallpaper copies). The render paths refresh the snapshot at
 most every 250 ms while painting. It can remain unchanged while the screen is idle;
 an unchanged snapshot alone does not prove the compositor has stalled.
 

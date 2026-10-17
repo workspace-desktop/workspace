@@ -819,7 +819,7 @@ struct GlInfo {
     software: bool,
 }
 
-fn renderer_is_software(renderer: &mut GlesRenderer) -> bool {
+pub(crate) fn renderer_is_software(renderer: &mut GlesRenderer) -> bool {
     if let Some(info) = renderer.egl_context().user_data().get::<GlInfo>() {
         return info.software;
     }
@@ -858,7 +858,7 @@ static TEXTURES_DROPPED: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// A texture the blur owns. Every way it can go (replaced by a resize,
 /// expired, swept with its screen, dropped by a failed draw or with blur
 /// turned off) marks the renderers for cleanup, so no path has to remember.
-struct OwnedTex(GlesTexture);
+pub(crate) struct OwnedTex(pub(crate) GlesTexture);
 
 impl Drop for OwnedTex {
     fn drop(&mut self) {
@@ -868,7 +868,7 @@ impl Drop for OwnedTex {
 
 /// Have the renderers delete what the blur dropped, if it dropped anything
 /// since the last time. `current` is the renderer of the frame being drawn.
-fn clean_dropped(state: &mut TheCore, current: Option<&mut GlesRenderer>) {
+pub(crate) fn clean_dropped(state: &mut TheCore, current: Option<&mut GlesRenderer>) {
     if TEXTURES_DROPPED.swap(false, std::sync::atomic::Ordering::Relaxed) {
         clean_renderers(state, current);
     }
@@ -1046,6 +1046,43 @@ fn draw_blur<E: RenderElement<GlesRenderer>>(
     let level_textures: Vec<GlesTexture> = levels.iter().map(|l| l.0.clone()).collect();
     run_chain(renderer, programs, &scene.0, &level_textures, offset)?;
     Ok(BlurTextures { scene: Some(scene), levels, full: (hw * 2, hh * 2).into() })
+}
+
+/// The blur strength the static backdrop gets right now, or `None` while blur
+/// is off: `shell.blur` is false, the frame-time guard turned blur off, or this
+/// renderer is software GL. Deliberately not `capable`: that flag is what
+/// `BlurActive` promises for every shell surface, and it turns false when a
+/// screen has more blurred surfaces than its budget takes, while blur still works
+/// there. Whether the backdrop's own blur works on a screen is for
+/// [`crate::backdrop`] to find out, per screen.
+pub fn static_strength(state: &TheCore, renderer: &mut GlesRenderer) -> Option<u8> {
+    let cfg = blur_config();
+    let level = state.blur.guard.level();
+    if !cfg.enabled || level == GuardLevel::Off || renderer_is_software(renderer) {
+        return None;
+    }
+    Some(guarded_strength(cfg.strength, level))
+}
+
+/// One blur of `below` (front to back, physical coordinates at `scale`) for a
+/// picture that does not move, like the overview backdrop. Runs the same chain as
+/// the live blur, then keeps only the blurred level 1 and drops the half-size copy
+/// and the deeper levels. Returns that texture, the full physical size it stands
+/// for, and the `(iterations, offset)` the composite step needs.
+pub fn blur_once<E: RenderElement<GlesRenderer>>(
+    renderer: &mut GlesRenderer,
+    below: &[E],
+    scale: f64,
+    full: (i32, i32),
+    strength: u8,
+) -> Result<(GlesTexture, Size<i32, Physical>, u32, f32), GlesError> {
+    let programs = programs(renderer).ok_or(GlesError::ShaderCompileError)?;
+    let (iterations, offset) = strength_params(strength);
+    let key = TexKey { full, scale: scale.to_bits(), iterations, offset: offset.to_bits() };
+    let tex = draw_blur(renderer, &programs, below, scale, key, offset, None)?;
+    // The rest of the chain is dropped here and marks the renderers for cleanup.
+    let level1 = tex.levels.first().map(|t| t.0.clone()).ok_or(GlesError::FramebufferBindingError)?;
+    Ok((level1, tex.full, iterations, offset))
 }
 
 /// An element drawn at half size around the origin, by reference: how the
@@ -1395,6 +1432,9 @@ fn retry_after_change(state: &mut TheCore) {
     if state.blur.guard.level() != GuardLevel::Full && state.blur.may_retry() {
         tracing::info!("blur: config or screens changed; trying full blur again");
         state.blur.guard.reset();
+        // A settled overview drew this frame with blur still off (its backdrop
+        // flat): bring the frame that blurs it.
+        state.queue_redraw();
     } else if state.blur.guard.level() == GuardLevel::Full {
         // Frames from before the change say nothing about the new setup.
         state.blur.guard.clear_samples();
@@ -1429,10 +1469,11 @@ pub struct BlurState {
     capture_fences: VecDeque<(String, Instant, Work, smithay::backend::renderer::sync::SyncPoint)>,
     /// Whether the timer that checks them runs.
     fence_check_armed: bool,
-    /// The blur figures (`blur_kib`, `blur_redraws`) in the last GetStats
+    /// The blur figures (`blur_kib`, `blur_redraws`, and the overview's
+    /// `backdrop_blurs`, which a re-blur can change alone) in the last GetStats
     /// snapshot the blur published, and whether a timer will publish newer
     /// ones (see [`sync_blur_stats`]).
-    stats_published: Option<(u64, u64)>,
+    stats_published: Option<(u64, u64, u64)>,
     stats_timer_armed: bool,
     /// The sync point after a capture's throwaway blur chain (see
     /// [`take_capture_chain_sync`]).
@@ -1601,6 +1642,21 @@ fn blur_active(enabled: bool, level: GuardLevel, capable: &HashMap<String, Optio
         && !capable.values().any(|c| *c == Some(false))
 }
 
+/// What each screen says about blur, for `BlurActive`: the shell surfaces' say
+/// (`capable`), plus the overview backdrop's. A screen whose backdrop blurred
+/// can blur, also with no blurred shell surface on it; a screen found unable
+/// keeps its `false`.
+fn capability(state: &TheCore) -> HashMap<String, Option<bool>> {
+    let mut view = state.blur.capable.clone();
+    for name in state.backdrop.blurred_outputs() {
+        let entry = view.entry(name.to_string()).or_insert(None);
+        if entry.is_none() {
+            *entry = Some(true);
+        }
+    }
+    view
+}
+
 /// Log a reason a surface got no blur, once per reason for the session.
 fn log_skip_once(reason: &'static str) {
     use std::sync::Mutex;
@@ -1669,12 +1725,19 @@ struct Target {
 /// cannot crowd out what is on top, then their popups. Both walks stop one past the cap; the flag says whether anything
 /// was left out.
 fn targets(state: &TheCore, view: &Output, cfg: &BlurCfg) -> (Vec<Target>, bool) {
+    // In the overview the app grid sits over the blurred backdrop the overview
+    // draws itself (crate::backdrop), and is see-through over the workspace row
+    // the compositor draws there. Blurring behind it again would only redo the
+    // backdrop, and the live windows in the row would rerun the chain on every
+    // frame they change.
+    let overview = state.overview_render_active();
     let mut layers: Vec<(WlSurface, (f32, f32))> = {
         let map = layer_map_for_output(view);
         // `layers()` runs back to front: reversed, the cap keeps the front-most.
         map.layers()
             .rev()
             .filter(|l| !crate::overview::is_live_modal(state, l.wl_surface()))
+            .filter(|l| !(overview && l.namespace() == crate::overview::GRID_NAMESPACE))
             .filter_map(|l| Some((l.wl_surface().clone(), surface_mask(cfg, l.namespace(), l.layer())?)))
             .filter(|(s, _)| s.is_alive())
             .take(MAX_TARGETS + 1)
@@ -1916,7 +1979,13 @@ where
     } else {
         state.blur.capture_chain_sync = None;
     }
-    let redrew = apply_inner(state, renderer, output, view, elements, pass, &wrap, &cfg);
+    let mut redrew = apply_inner(state, renderer, output, view, elements, pass, &wrap, &cfg);
+    // The overview backdrop's blur chain, run while this frame was composed,
+    // is this frame's blur work too: the guard must see it also when no shell
+    // surface on this screen wants blur.
+    if state.backdrop.take_redrew(&output_key(view)) {
+        redrew = Some(Work::Redraw);
+    }
     // Whatever this frame dropped (replaced on a resize, swept, failed, blur
     // turned off), the renderers delete now.
     clean_dropped(state, Some(renderer));
@@ -1925,7 +1994,7 @@ where
     // no such publication after it.
     sync_blur_stats(state, pass == Pass::Capture);
     if pass == Pass::Live {
-        let active = blur_active(cfg.enabled, state.blur.guard.level(), &state.blur.capable);
+        let active = blur_active(cfg.enabled, state.blur.guard.level(), &capability(state));
         publish(state, active);
     }
     redrew
@@ -2128,9 +2197,12 @@ where
     }
     let level = state.blur.guard.level();
     if !cfg.enabled || level == GuardLevel::Off {
-        if live && !state.blur.outputs.is_empty() {
+        // The overview's blurred backdrops go too: with the overview closed
+        // nothing else would ever free them.
+        if live && (!state.blur.outputs.is_empty() || state.backdrop.has_blurred()) {
             state.blur.outputs.clear();
             state.blur.slots.clear();
+            state.backdrop.release_blurred();
         }
         return None;
     }
@@ -2643,9 +2715,11 @@ pub fn outputs_changed(state: &mut TheCore) {
     }
     let alive: Vec<String> = state.space.outputs().map(output_key).collect();
     state.blur.sweep(Instant::now(), &alive);
+    // The overview's backdrops and wallpaper copies of screens that went away.
+    crate::backdrop::sweep_outputs(state);
     clean_dropped(state, None);
     sync_blur_stats(state, true);
-    let active = blur_active(blur_config().enabled, state.blur.guard.level(), &state.blur.capable);
+    let active = blur_active(blur_config().enabled, state.blur.guard.level(), &capability(state));
     publish(state, active);
 }
 
@@ -2658,10 +2732,11 @@ pub fn outputs_changed(state: &mut TheCore) {
 /// published at once when that limit allows; otherwise, or within a live
 /// frame (whose backend publishes right after recording the frame), a timer
 /// publishes it once the limit is up, in case nothing else does.
-fn sync_blur_stats(state: &mut TheCore, now: bool) {
+pub(crate) fn sync_blur_stats(state: &mut TheCore, now: bool) {
     use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-    state.perf.blur_kib = (state.blur.texture_bytes() / 1024) as u64;
-    let figures = (state.perf.blur_kib, state.perf.blur_redraws);
+    // The overview's backdrops and wallpaper copies count too (crate::backdrop).
+    state.perf.blur_kib = ((state.blur.texture_bytes() + state.backdrop.texture_bytes()) / 1024) as u64;
+    let figures = (state.perf.blur_kib, state.perf.blur_redraws, state.perf.backdrop_blurs);
     if state.blur.stats_published == Some(figures) {
         return;
     }
@@ -2680,7 +2755,7 @@ fn sync_blur_stats(state: &mut TheCore, now: bool) {
         state.blur.stats_timer_armed = false;
         let json = state.perf.stats_json();
         state.shared.set_stats_json(json);
-        state.blur.stats_published = Some((state.perf.blur_kib, state.perf.blur_redraws));
+        state.blur.stats_published = Some((state.perf.blur_kib, state.perf.blur_redraws, state.perf.backdrop_blurs));
         TimeoutAction::Drop
     });
     state.blur.stats_timer_armed = armed.is_ok();
@@ -2691,7 +2766,7 @@ fn sync_blur_stats(state: &mut TheCore, now: bool) {
 /// one screen may belong to another GPU. `current` is the renderer checked out
 /// for the frame being drawn, which its backend does not hold right now; a
 /// winit backend borrowed for that frame is cleaned through it as well.
-fn clean_renderers(state: &mut TheCore, current: Option<&mut GlesRenderer>) {
+pub(crate) fn clean_renderers(state: &mut TheCore, current: Option<&mut GlesRenderer>) {
     if let Some(renderer) = current {
         let _ = renderer.cleanup_texture_cache();
     }
