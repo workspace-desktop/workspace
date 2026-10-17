@@ -112,7 +112,10 @@ jobs:
           apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
             ca-certificates curl git build-essential pkg-config \
             libwayland-dev libxkbcommon-dev libpixman-1-dev \
-            libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev
+            libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev \
+            fonts-dejavu-core
+          # rustup from an earlier run is in the volume; on PATH, the next step reuses it.
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -124,13 +127,22 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
 
+      # The config watcher trusts root-owned directories, so its tests need a normal
+      # user. They run as the uid that owns the runner's work directory on the host,
+      # which also leaves the checkout and caches owned by that user, not root.
+      - name: Hand the checkout and caches to the runner's user
+        run: |
+          owner="$(stat -c %u:%g /__w)"
+          chown -R "$owner" "$GITHUB_WORKSPACE" "$HOME/.cargo" "$HOME/.rustup" "$CARGO_TARGET_DIR"
+          echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups --" >> "$GITHUB_ENV"
+
       - name: Tests
         working-directory: m0/the-core
-        run: cargo test --locked
+        run: $AS_RUNNER cargo test --locked
 
       - name: Clippy
         working-directory: m0/the-core
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: $AS_RUNNER cargo clippy --all-targets --locked -- -D warnings
 
   resolver:
     name: the-resolver · test + clippy
@@ -150,6 +162,8 @@ jobs:
         run: |
           apt-get -o Acquire::Retries=5 update
           apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates curl git build-essential
+          # rustup from an earlier run is in the volume; on PATH, the next step reuses it.
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -224,6 +238,8 @@ jobs:
         run: |
           apt-get -o Acquire::Retries=5 update
           apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates curl python3 git zstd
+          # rustup from an earlier run is in the volume; on PATH, the next step reuses it.
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
