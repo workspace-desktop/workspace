@@ -48,8 +48,8 @@ jobs:
     steps:
       - name: Git and Python for source selection
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates git python3
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates git python3
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.sha }}
@@ -78,8 +78,8 @@ jobs:
     steps:
       - name: System libraries the compositor links
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends \
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
             ca-certificates curl git build-essential pkg-config zstd \
             libwayland-dev libxkbcommon-dev libpixman-1-dev \
             libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev
@@ -133,8 +133,8 @@ jobs:
     steps:
       - name: GitHub CLI
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates gh
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates gh
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-${{ needs.source.outputs.sha }}

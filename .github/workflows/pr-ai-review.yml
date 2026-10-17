@@ -34,7 +34,8 @@ jobs:
     name: ${{ matrix.label }}
     if: ${{ !github.event.pull_request.draft }}
     # The self-hosted runner is a desktop in daily use, so the job runs in a
-    # container that cannot see the host user's files, display or session bus.
+    # container without the host user's files, display or session bus. See the
+    # runner note at the top of ci.yml for what the container does not protect.
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
@@ -84,8 +85,8 @@ jobs:
       - name: Tools the checkout and the sign-in proxy need
         if: steps.creds.outputs.mode != 'skip'
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates git jq
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates git jq
 
       # The script and prompt run from the BASE BRANCH of the pull request, never
       # from the pull request itself: a change to .github/scripts in the PR must not
@@ -123,8 +124,8 @@ jobs:
       # credential headers on the way to the ChatGPT backend. Codex talks to
       # 127.0.0.1 through a custom provider with no auth of its own, from an empty
       # CODEX_HOME. Commands the model runs are sandboxed read-only as the
-      # container's root user, and Docker withholds the ptrace capability, so they
-      # cannot read the memory of the proxy, which runs as nobody.
+      # container's root user. Docker withholds the ptrace capability, so root in
+      # the container cannot read the memory of the proxy, which runs as nobody.
       # Same shape as the proxy OpenAI's codex-action starts for API keys.
       - name: Sign-in proxy for Codex
         if: steps.creds.outputs.mode == 'codex'
@@ -147,6 +148,11 @@ jobs:
           for i in $(seq 1 50); do grep -q listening "$log" && break; sleep 0.2; done
           grep -q listening "$log" || { echo "codex-proxy did not start:"; cat "$log"; exit 1; }
           home="$(mktemp -d "$RUNNER_TEMP/codex-XXXXXXXXXXXX")"
+          # The container runs as root with the host's Docker socket mounted, so the
+          # CLI gets a user of its own that can reach neither (see ai-review.mjs).
+          useradd --system --no-create-home --shell /usr/sbin/nologin codex-review
+          chown codex-review: "$home"
+          echo "CODEX_RUN_AS=$(id -u codex-review):$(id -g codex-review)" >> "$GITHUB_ENV"
           echo "CODEX_HOME=$home" >> "$GITHUB_ENV"
           echo "CODEX_PROXY_LOG=$log" >> "$GITHUB_ENV"
 
