@@ -1,7 +1,11 @@
 /* Nord — arctic blues, cool greys. Copy to ~/.config/theshell/theme.css (or merge). */
 
+/* Tints keep the transparency from Settings (see THEMING.md). */
+@define-color theshell_surface_tint #2e3440;
+@define-color theshell_panel_tint #2e3440;
+
 .bar-surface {
-  background: linear-gradient(to bottom, #2e3440, #272c36);
+  background: linear-gradient(to bottom, @theshell_surface_bg, shade(@theshell_surface_bg, 0.85));
   color: #d8dee9;
 }
 .taskbar-item:hover { background-color: rgba(136, 192, 208, 0.18); border-radius: 12px; }
@@ -11,7 +15,7 @@
 .bar-insert-point:hover { background-color: #5e81ac; color: #eceff4; }
 
 .theshell-menu > contents {
-  background: #2e3440;
+  background: @theshell_panel_bg;
   color: #d8dee9;
   border: 1px solid rgba(216, 222, 233, 0.12);
   border-radius: 14px;

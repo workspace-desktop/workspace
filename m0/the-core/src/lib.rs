@@ -19,6 +19,7 @@
 
 pub mod appsearch;
 pub mod authz;
+pub mod blur;
 pub mod bus;
 pub mod cfgwatch;
 pub mod control;

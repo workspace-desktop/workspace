@@ -16,6 +16,7 @@ import Gio from 'gi://Gio';
 import GObject from 'gi://GObject';
 import Graphene from 'gi://Graphene';
 import { installUserTheme } from '../the-theme/theme.js';
+import { resolveConfigPath as resolveSharedConfigPath, watchConfig as watchSharedConfig } from '../the-theme/config-path.js';
 
 let _themeMonitor = null; // keeps the theme file watch alive
 let _colorScheme = null; // GSettings handle for the system light/dark preference
@@ -36,16 +37,7 @@ const SETTINGS_PATH = GLib.build_filenamev([SELF_DIR, 'settings.js']);
 
 // First existing of: $THESHELL_CONFIG, XDG user config, system config, in-tree default.
 function resolveConfigPath() {
-    const candidates = [
-        GLib.getenv('THESHELL_CONFIG'),
-        GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']),
-        '/etc/xdg/theshell/config.json',
-        GLib.build_filenamev([SELF_DIR, '..', 'config', 'config.default.json']),
-    ];
-    for (const p of candidates) {
-        if (p && GLib.file_test(p, GLib.FileTest.EXISTS)) return p;
-    }
-    return null;
+    return resolveSharedConfigPath(GLib.build_filenamev([SELF_DIR, '..', 'config', 'config.default.json']));
 }
 
 // Returns the `wallpaper` object (or {} if absent/unreadable). Never throws.
@@ -1009,7 +1001,7 @@ function appendBar(edge) {
         const [ok, bytes] = GLib.file_get_contents(target);
         if (!ok) throw new Error(`cannot read ${target}`);
         const raw = JSON.parse(new TextDecoder().decode(bytes));
-        if (typeof raw !== 'object' || raw === null) throw new Error('config is not an object');
+        if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new Error('config is not an object');
         if (raw.bars === undefined) raw.bars = [];
         // A PRESENT-but-malformed bars[] means a corrupt config: bail loudly rather
         // than silently replacing the user's bars with just the new one.
@@ -1038,32 +1030,11 @@ function appendBar(edge) {
 // Watch the config file (debounced; handles atomic temp+rename saves). Module-level ref so
 // the monitor isn't GC'd.
 function watchConfig(onChange) {
-    const path = resolveConfigPath();
-    if (!path) return;
-    try {
-        const file = Gio.File.new_for_path(path);
-        const dir = file.get_parent();
-        const base = file.get_basename();
-        if (!dir) return;
-        _configMonitor = dir.monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null);
-        let debounce = 0;
-        _configMonitor.connect('changed', (_m, f, other, event) => {
-            const names = [f && f.get_basename(), other && other.get_basename()];
-            if (!names.includes(base)) return;
-            const E = Gio.FileMonitorEvent;
-            if (![E.CHANGES_DONE_HINT, E.CREATED, E.RENAMED, E.MOVED_IN, E.DELETED].includes(event)) {
-                return;
-            }
-            if (debounce) GLib.Source.remove(debounce);
-            debounce = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
-                debounce = 0;
-                onChange();
-                return GLib.SOURCE_REMOVE;
-            });
-        });
-    } catch (e) {
-        logError(e, 'the-wallpaper: could not watch the config file');
-    }
+    // Every config candidate, the target of a symlinked config, and the
+    // writable user file, through the shared watcher (the-theme/config-path.js).
+    _configMonitor = watchSharedConfig(onChange, {
+        inTree: GLib.build_filenamev([SELF_DIR, '..', 'config', 'config.default.json']),
+    });
 }
 
 app.run([system.programInvocationName, ...system.programArgs]);

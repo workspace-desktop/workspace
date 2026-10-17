@@ -206,12 +206,22 @@ pub struct InputCfg {
 /// answer: "no customizations" — reset every device to its own default and put
 /// key repeat back to the Core's 200/25.
 pub fn read() -> Option<InputCfg> {
-    // No resolvable config path (no HOME) is the same as no config: nothing is
-    // customized. It is not an "I don't know".
-    let Some(path) = crate::shellcfg::config_path() else {
-        return Some(InputCfg::default());
-    };
-    read_from(&path.to_string_lossy())
+    // The same chain as every other Core setting (`shellcfg::read_doc`): the
+    // first config that exists. None of them there (or no HOME) is the same as
+    // no config: nothing is customized, not an "I don't know". Each read
+    // decides for itself, so a file removed between two reads falls through.
+    for path in crate::shellcfg::config_chain() {
+        let shown = path.to_string_lossy();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => return parse(&shown, &text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(path = %shown, error = %e, "input: config unreadable; leaving input untouched");
+                return None;
+            }
+        }
+    }
+    Some(InputCfg::default())
 }
 
 /// [`read`] against an explicit file (the seam the tests use).
@@ -228,8 +238,17 @@ pub fn read_from(path: &str) -> Option<InputCfg> {
             return None;
         }
     };
-    let v: serde_json::Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
+    parse(path, &text)
+}
+
+/// Parses a config document's `input` section; `path` only labels the logs.
+fn parse(path: &str, text: &str) -> Option<InputCfg> {
+    let v: serde_json::Value = match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(v) if v.is_object() => v,
+        Ok(_) => {
+            tracing::warn!(path, "input: config is not a JSON object; leaving input untouched");
+            return None;
+        }
         Err(e) => {
             tracing::warn!(path, error = %e, "input: config is not valid JSON; leaving input untouched");
             return None;
@@ -471,6 +490,10 @@ mod tests {
         let bad = tmp("garbage", "{ this is not json");
         assert_eq!(read_from(&bad), None);
         let _ = std::fs::remove_file(&bad);
+        // Valid JSON that is not an object is no config either.
+        let list = tmp("list", "[]");
+        assert_eq!(read_from(&list), None);
+        let _ = std::fs::remove_file(&list);
     }
 
     /// The regression this return type exists for: a malformed section must not

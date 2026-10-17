@@ -2,8 +2,18 @@
    rio's current window, grey ground. Copy to ~/.config/theshell/theme.css (or
    merge), or accept it when Rio mode offers it. */
 
+/* Tints keep the transparency from Settings (see THEMING.md). rio draws flat,
+   opaque surfaces: the Plan 9 look offered with Rio mode and the Plan 9
+   preset set the transparency to 0 for that, which also spares the
+   compositor a blur nobody would see. */
+@define-color theshell_surface_tint #ffffea;
+@define-color theshell_panel_tint #eaffff;
+/* Dark text on the pale panels: popovers and notification toasts. */
+@define-color theshell_panel_fg #000000;
+@define-color theshell_backdrop_tint #ffffea;
+
 .bar-surface {
-  background: #ffffea;
+  background: @theshell_surface_bg;
   color: #000000;
 }
 .taskbar-item:hover { background-color: rgba(85, 170, 170, 0.25); border-radius: 0; }
@@ -13,7 +23,7 @@
 .bar-insert-point:hover { background-color: #55aaaa; color: #000000; }
 
 .theshell-menu > contents {
-  background: #eaffff;
+  background: @theshell_panel_bg;
   color: #000000;
   border: 2px solid #55aaaa;
   border-radius: 0;
@@ -23,7 +33,8 @@
 .theshell-menu button.suggested-action { background: #55aaaa; color: #000000; }
 .theshell-menu button.destructive-action { background: #ffaaaa; color: #000000; }
 
-.theshell-launcher, .theshell-grid { background: #ffffea; color: #000000; }
+.theshell-launcher { background: @theshell_surface_bg; color: #000000; }
+.theshell-grid { background: @theshell_backdrop_bg; color: #000000; }
 .ws-card.active { border: 2px solid #55aaaa; }
 .sort-bar button.suggested-action { background: #55aaaa; color: #000000; }
 .grid-label { color: #000000; }

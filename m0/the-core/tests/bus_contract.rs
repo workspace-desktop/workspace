@@ -229,6 +229,28 @@ fn shell_bus_contract_roundtrip() {
         std::thread::sleep(Duration::from_millis(20));
     }
 
+    // Core1.BlurActive: false until the compositor says otherwise, and a flip
+    // reaches clients as PropertiesChanged.
+    let blur0: bool = core.get_property("BlurActive").unwrap();
+    assert!(!blur0, "BlurActive starts false");
+    let watcher = Proxy::new(&client, test_name.clone(), CORE_PATH, "org.theshell.Core1").unwrap();
+    let changes = watcher.receive_property_changed::<bool>("BlurActive");
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // The stream may start with the value the proxy already had.
+        for c in changes {
+            if c.get().unwrap_or(false) {
+                let _ = seen_tx.send(());
+                return;
+            }
+        }
+    });
+    shared.set_blur_active(true);
+    bus::emit_blur_active_changed(&conn).expect("emit BlurActive change");
+    seen_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("BlurActive PropertiesChanged to true");
+
     // Teardown.
     running.store(false, Ordering::SeqCst);
     driver.join().unwrap();

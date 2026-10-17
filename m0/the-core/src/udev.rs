@@ -153,6 +153,10 @@ pub struct UdevData {
 /// Per-GPU render stack: the DRM device, its GBM allocator device, a GLES renderer on
 /// its EGL display, and one [`SurfaceData`] per connected output (CRTC).
 pub struct DeviceBackend {
+    /// This card's driver is a virtual one (see `state::is_virtual_driver`):
+    /// its outputs may never deliver flip events, which then says nothing
+    /// about the blur's cost.
+    pub virtual_gpu: bool,
     pub drm: DrmDevice,
     pub gbm: GbmDevice<DrmDeviceFd>,
     /// `Option` so the render loop / capture hooks can TAKE the renderer out while
@@ -218,6 +222,10 @@ pub struct SurfaceData {
     /// Consecutive watchdog recoveries with no real flip event in between. At
     /// [`VBLANKLESS_AFTER`] the surface flips to vblank-less pacing.
     pub watchdog_streak: u32,
+    /// How many of the flips in the current watchdog streak carried blur work.
+    /// A real GPU whose flips stop arriving while it draws blur is overloaded:
+    /// see `crate::blur::lost_flips_mean_slow_blur`.
+    pub blur_lost_flips: u32,
     /// Consecutive REAL vblank events while in vblank-less mode — the exit
     /// threshold mirrors the entry one, so intermittent event delivery can't
     /// flap the surface between pacing modes every frame.
@@ -236,6 +244,10 @@ pub struct SurfaceData {
     /// What the planes other than the cursor showed at the last non-empty frame,
     /// see [`PlaneCommits`].
     pub last_planes: Option<PlaneCommits>,
+    /// For the queued flip, when its frame started and how long composing took,
+    /// if that frame did blur work. Its flip completion tells the blur's
+    /// frame-time guard whether the GPU kept up (see `crate::blur::flip_cost`).
+    pub blur_flip: Option<(std::time::Instant, Duration, crate::blur::Work)>,
     global: GlobalId,
 }
 
@@ -546,6 +558,7 @@ fn device_added(
     udev.backends.insert(
         node,
         DeviceBackend {
+            virtual_gpu: card_is_virtual(&path),
             drm,
             gbm,
             renderer: Some(renderer),
@@ -1418,10 +1431,12 @@ fn create_connector_surface(
             frame_gen: 0,
             watchdog: None,
             watchdog_streak: 0,
+            blur_lost_flips: 0,
             vblank_streak: 0,
             vblankless: false,
             synthetic_flips: 0,
             last_planes: None,
+            blur_flip: None,
             global,
         },
     ))
@@ -1795,6 +1810,18 @@ fn paint_surface(
         );
     }
 
+    // Blur behind the shell's surfaces, before anything that is not part of the
+    // picture (the vmwgfx damage filler below) joins the list.
+    let blur_work = crate::blur::apply(
+        state,
+        renderer,
+        output,
+        mirror_src.as_ref().unwrap_or(output),
+        &mut elements,
+        crate::blur::Pass::Live,
+        |b| UdevOutputElements::Scene(crate::scene::SceneElement::Blur(b)),
+    );
+
     // vmwgfx ONLY: force FULL-FRAME damage. VirtualBox's emulated VMSVGA
     // wedges the whole display engine on partial-damage uploads (kernel spams
     // `vmwgfx ... Failed to open channel`, the screen dies with black squares
@@ -1972,8 +1999,14 @@ fn paint_surface(
     let throttle = Some(Duration::from_millis(16));
     let space = &state.space;
 
+    let mut guard_stepped = false;
+    let mut skipped_blur = false;
     if frame_is_empty {
         state.perf.record_skip();
+        // Nothing to flip, but blur work may still have run: it counts, by its
+        // sync point when the chain ran, else by its compose time (below,
+        // once the frame callbacks are out).
+        skipped_blur = blur_work.is_some();
         // A skip changes the published stats too (winit publishes after either
         // outcome); a screen that stays damage-free would otherwise never report its skips.
         if let Some(json) = state.perf.stats_json_if_stale() {
@@ -2002,6 +2035,7 @@ fn paint_surface(
             );
         }
     } else {
+        // Some(self-paced) once the flip is queued.
         let queued = {
             let Some(udev) = state.udev.as_mut() else {
                 return;
@@ -2016,18 +2050,27 @@ fn paint_surface(
                 Ok(()) => {
                     surface.pending = true;
                     surface.frame_gen += 1;
-                    true
+                    surface.blur_flip = blur_work
+                        .filter(|_| !surface.vblankless)
+                        .map(|work| (frame_started, frame_started.elapsed(), work));
+                    Some(surface.vblankless)
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "udev: queue_frame failed");
-                    false
+                    None
                 }
             }
         };
-        if !queued {
+        let Some(self_paced) = queued else {
             return;
-        }
+        };
         state.perf.record_frame(frame_started.elapsed());
+        // A self-paced surface gets no real flip events to time; its compose time
+        // is all the blur's frame-time guard can go by. The others are timed at
+        // their flip (see `on_vblank`).
+        if self_paced {
+            guard_stepped = state.blur.note_frame(&crate::blur::output_key(output), frame_started.elapsed(), blur_work);
+        }
         if let Some(json) = state.perf.stats_json_if_stale() {
             state.shared.set_stats_json(json);
         }
@@ -2063,6 +2106,10 @@ fn paint_surface(
                 Duration::from_millis(if vblankless { 16 } else { 170 }),
             );
             let registered = state.loop_handle.insert_source(timer, move |_, _, data| {
+                // A blur frame whose flip the watchdog gives up on still counts
+                // for the blur's frame-time guard, with the time so far.
+                let mut blur_sample: Option<(String, Duration, crate::blur::Work)> = None;
+                let mut blur_overloaded: Option<String> = None;
                 let force = {
                     let Some(udev) = data.state.udev.as_mut() else {
                         return smithay::reexports::calloop::timer::TimeoutAction::Drop;
@@ -2070,6 +2117,9 @@ fn paint_surface(
                     let Some(backend) = udev.backends.get_mut(&node) else {
                         return smithay::reexports::calloop::timer::TimeoutAction::Drop;
                     };
+                    // Per card: a virtual one next to a real GPU loses its
+                    // flips by design, and that says nothing about blur.
+                    let virtual_gpu = backend.virtual_gpu;
                     let Some(surface) = backend.surfaces.get_mut(&crtc) else {
                         return smithay::reexports::calloop::timer::TimeoutAction::Drop;
                     };
@@ -2104,11 +2154,21 @@ fn paint_surface(
                                 }
                             }
                             surface.pending = false;
+                            surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                             surface.vblank_streak = 0; // the real event didn't come
                         } else {
                             surface.watchdog_streak += 1;
+                            if surface.blur_flip.is_some() {
+                                surface.blur_lost_flips += 1;
+                            }
                             if surface.watchdog_streak >= VBLANKLESS_AFTER {
                                 surface.vblankless = true;
+                                // Self-paced frames time only the CPU from here
+                                // on; flips lost while drawing blur on a real GPU,
+                                // any of them, are the last sign of an overloaded one.
+                                if crate::blur::lost_flips_mean_slow_blur(surface.blur_lost_flips, VBLANKLESS_AFTER, virtual_gpu) {
+                                    blur_overloaded = Some(crate::blur::output_key(&surface.output));
+                                }
                                 tracing::info!(
                                     ?node, ?crtc,
                                     "udev: flip events never arrive (VM?) — switching to vblank-less pacing (~60 fps timer)"
@@ -2125,6 +2185,10 @@ fn paint_surface(
                             // VT-resume path).
                             let _ = surface.compositor.frame_submitted();
                             surface.pending = false;
+                            let refresh = surface.output.current_mode().map_or(60_000, |m| m.refresh);
+                            blur_sample =
+                                crate::blur::flip_sample(surface.blur_flip.take(), std::time::Instant::now(), refresh)
+                                    .map(|(cost, work)| (crate::blur::output_key(&surface.output), cost, work));
                             surface.synthetic_flips = 0; // reset flips never get real events
                         }
                         true
@@ -2132,6 +2196,15 @@ fn paint_surface(
                         false
                     }
                 };
+                let mut stepped = false;
+                if let Some((name, cost, work)) = blur_sample {
+                    stepped = data.state.blur.note_frame(&name, cost, Some(work));
+                }
+                if let Some(name) = blur_overloaded {
+                    // The same lost flip already stepped the guard down: hold it
+                    // there, without a second step.
+                    data.state.blur.flips_lost(&name, !stepped);
+                }
                 if force {
                     crate::udev::render(&mut data.state);
                 }
@@ -2177,6 +2250,12 @@ fn paint_surface(
             );
         }
     }
+    if skipped_blur {
+        guard_stepped |= crate::blur::skipped_frame(state, output, frame_started, blur_work);
+    }
+    if guard_stepped {
+        state.queue_redraw();
+    }
 
     // Animations keep painting until they settle (bounded bursts, not a busy loop):
     // the overview's entry/exit zoom and the drop pill's 120ms appear. Mirrors the
@@ -2201,6 +2280,9 @@ fn paint_surface(
 /// A page-flip completed: account for it, clear the in-flight flag, and re-render the
 /// surface to pick up any damage that arrived while the flip was outstanding.
 fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
+    let mut blur_sample: Option<(String, Duration, crate::blur::Work)> = None;
+    // A screen whose flip events came back, for the blur guard.
+    let mut flips_back: Option<String> = None;
     {
         let Some(udev) = state.udev.as_mut() else {
             return;
@@ -2225,8 +2307,17 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
                 tracing::warn!(error = %e, "udev: frame_submitted failed");
             }
             surface.pending = false;
+            let refresh = surface.output.current_mode().map_or(60_000, |m| m.refresh);
+            blur_sample = crate::blur::flip_sample(surface.blur_flip.take(), std::time::Instant::now(), refresh)
+                .map(|(cost, work)| (crate::blur::output_key(&surface.output), cost, work));
+            // A real flip on a screen that is not self-paced (one rebuilt in
+            // place starts that way) means its flip events work again.
+            if !surface.vblankless {
+                flips_back = Some(crate::blur::output_key(&surface.output));
+            }
         }
         surface.watchdog_streak = 0;
+        surface.blur_lost_flips = 0;
         // Leaving vblank-less pacing mirrors the ENTRY threshold: several
         // consecutive real events, not one — intermittent delivery must not
         // flap the surface between pacing modes every frame.
@@ -2236,6 +2327,7 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
                 surface.vblankless = false;
                 surface.vblank_streak = 0;
                 tracing::info!("udev: flip events resumed — leaving vblank-less pacing");
+                flips_back = Some(crate::blur::output_key(&surface.output));
             }
         } else {
             surface.vblank_streak = 0;
@@ -2244,6 +2336,14 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
         // stale timer fire (and be slab-checked) once per healthy frame.
         if let Some(token) = surface.watchdog.take() {
             state.loop_handle.remove(token);
+        }
+    }
+    if let Some(name) = flips_back {
+        state.blur.flips_resumed(&name);
+    }
+    if let Some((name, cost, work)) = blur_sample {
+        if state.blur.note_frame(&name, cost, Some(work)) {
+            state.queue_redraw();
         }
     }
     // Per-frame Space housekeeping before the continuation render (see `render`).
@@ -2268,7 +2368,9 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
                 // An in-flight flip won't complete while paused; clear so resume renders.
                 for surface in backend.surfaces.values_mut() {
                     surface.pending = false;
+                    surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                     surface.synthetic_flips = 0; // cancelled flips get no real events
+                    forget_lost_flips(&mut surface.watchdog_streak, &mut surface.blur_lost_flips, &mut surface.vblank_streak);
                 }
             }
         }
@@ -2305,7 +2407,9 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
                         // this, but the drain is needed regardless.)
                         let _ = surface.compositor.frame_submitted();
                         surface.pending = false;
+                        surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                         surface.synthetic_flips = 0; // cancelled flips get no real events
+                        forget_lost_flips(&mut surface.watchdog_streak, &mut surface.blur_lost_flips, &mut surface.vblank_streak);
                     }
                 }
             }
@@ -3311,6 +3415,26 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     }
 }
 
+/// A VT switch (away or back) cancels the flips in flight: lost or real
+/// flips from before it say nothing about the ones after, for switching to or
+/// from self-paced frames or for the blur guard. All three streaks start over.
+fn forget_lost_flips(watchdog_streak: &mut u32, blur_lost_flips: &mut u32, vblank_streak: &mut u32) {
+    *watchdog_streak = 0;
+    *blur_lost_flips = 0;
+    *vblank_streak = 0;
+}
+
+/// Whether the DRM card at `path` (`/dev/dri/cardN`) runs a virtual driver,
+/// read from sysfs. Unknown counts as a real GPU.
+fn card_is_virtual(path: &std::path::Path) -> bool {
+    let Some(card) = path.file_name() else { return false };
+    let link = std::path::Path::new("/sys/class/drm").join(card).join("device/driver");
+    std::fs::read_link(link)
+        .ok()
+        .and_then(|l| l.file_name().map(|d| crate::state::is_virtual_driver(&d.to_string_lossy())))
+        .unwrap_or(false)
+}
+
 /// Helper to unmap an output (kept separate so `device_removed`'s borrows stay simple).
 fn state_unmap(space: &mut smithay::desktop::Space<smithay::desktop::Window>, output: &Output) {
     space.unmap_output(output);
@@ -3319,6 +3443,18 @@ fn state_unmap(space: &mut smithay::desktop::Space<smithay::desktop::Window>, ou
 #[cfg(test)]
 mod tests {
     use super::rightmost_output_edge;
+
+    #[test]
+    fn a_vt_switch_forgets_lost_flips() {
+        // Two lost flips with blur before a VT switch, then one after: the
+        // switch starts the streak over, so it is a streak of one.
+        let (mut streak, mut blur, mut real) = (2, 2, 2);
+        super::forget_lost_flips(&mut streak, &mut blur, &mut real);
+        streak += 1;
+        blur += 1;
+        assert_eq!((streak, blur, real), (1, 1, 0), "real flips before the switch count for nothing either");
+        assert!(streak < super::VBLANKLESS_AFTER, "not enough for self-paced frames");
+    }
     use super::SCANOUT_RETRY_BACKOFF;
     use super::{largest_output_geometry, phantom_reason};
     use smithay::reexports::drm::control::connector::Interface;
