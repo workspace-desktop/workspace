@@ -8,10 +8,14 @@
 # The runner mounts the host's Docker socket into every job container, and Docker
 # access is root on the host. Root in a job is therefore kept to the steps written
 # in this file: apt, the pinned actions, and the toolchain install. Repository code
-# and everything it builds (dependency build scripts, proc macros, tests) runs as the
-# uid that owns the runner's work directory, without the docker group, so it cannot
-# open the socket. The rustup volume is written only by root, so that code cannot
-# replace a binary a later root step runs. The cargo registry and build output it
+# and everything it builds (dependency build scripts, proc macros, tests) runs as uid
+# 65532 with no supplementary groups. That uid cannot open the socket, and it owns
+# nothing on the host, so it cannot rewrite the runner's cached actions or tools,
+# or the runner's command files (GITHUB_ENV, GITHUB_PATH), which a later root step
+# would read. Its HOME is /tmp inside the container. It can write the checkout,
+# where root runs git, so every job clears the work directory before its checkout
+# and again before the post-job steps. The rustup volume is written only by root,
+# so that code cannot replace a binary a later root step runs. The cargo registry and build output it
 # does write come in two sets: one for develop, preview, main and tags, one for
 # every other ref, pull requests included. A branch cannot leave files behind that
 # a develop run then builds with. Release builds share none of these volumes.
@@ -54,8 +58,13 @@ env:
   RUST_TOOLCHAIN: "1.96.0"
 
 # Every job that runs repository code has a step named "Drop root for repository
-# code". It gives the checkout to the runner's uid and sets AS_RUNNER, the prefix
-# that later steps put in front of every command that runs repository code.
+# code". It gives the checkout to uid 65532 and sets AS_RUNNER, the prefix that
+# later steps put in front of every command that runs repository code.
+
+# Container jobs would otherwise fall back to sh.
+defaults:
+  run:
+    shell: bash
 
 jobs:
   release-tools:
@@ -66,6 +75,11 @@ jobs:
       options: --cpu-shares=128 --memory=16g --memory-swap=16g --dns-opt attempts:5
     timeout-minutes: 5
     steps:
+      # Repository code from an earlier job may have written here, and the checkout
+      # below runs git in this directory as root.
+      - name: Start from an empty work directory
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
       - name: Python YAML parser for workflow command fixtures
         run: |
           apt-get -o Acquire::Retries=5 update
@@ -76,12 +90,24 @@ jobs:
           persist-credentials: false
       - name: Drop root for repository code
         run: |
-          owner="$(stat -c %u:%g /__w)"
+          owner=65532:65532
+          # The runner creates its command files as the host user, mode 644. Stop if
+          # that ever changes and repository code could write them.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
+            echo "::error::uid 65532 can write the runner's command files"; exit 1
+          fi
           chown -R "$owner" "$GITHUB_WORKSPACE"
-          echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups --" >> "$GITHUB_ENV"
+          echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup" >> "$GITHUB_ENV"
       - run: $AS_RUNNER /usr/bin/python3 -B -m unittest discover -s .github/scripts/tests -p 'test_release_flow.py' -v
 
   # Reads only the event payload, so it runs on the host without a container.
+
+      # Post-job steps run git as root in this directory. Leave them nothing that
+      # repository code could have written.
+      - name: Remove the checkout
+        if: always()
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
   pr-target:
     name: PR target
     if: github.event_name == 'pull_request'
@@ -122,6 +148,11 @@ jobs:
       CARGO_TARGET_DIR: /ci-target
     timeout-minutes: 45
     steps:
+      # Repository code from an earlier job may have written here, and the checkout
+      # below runs git in this directory as root.
+      - name: Start from an empty work directory
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
       - name: System libraries the compositor links
         run: |
           apt-get -o Acquire::Retries=5 update
@@ -147,10 +178,15 @@ jobs:
       # directories as trusted, so as root they fail.
       - name: Drop root for repository code
         run: |
-          owner="$(stat -c %u:%g /__w)"
+          owner=65532:65532
+          # The runner creates its command files as the host user, mode 644. Stop if
+          # that ever changes and repository code could write them.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
+            echo "::error::uid 65532 can write the runner's command files"; exit 1
+          fi
           chown -R "$owner" "$GITHUB_WORKSPACE"
           chown "$owner" /ci-cargo /ci-target
-          echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env CARGO_HOME=/ci-cargo" >> "$GITHUB_ENV"
+          echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup CARGO_HOME=/ci-cargo" >> "$GITHUB_ENV"
 
       - name: Tests
         working-directory: m0/the-core
@@ -159,6 +195,13 @@ jobs:
       - name: Clippy
         working-directory: m0/the-core
         run: $AS_RUNNER cargo clippy --all-targets --locked -- -D warnings
+
+      # Post-job steps run git as root in this directory. Leave them nothing that
+      # repository code could have written.
+      - name: Remove the checkout
+        if: always()
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
 
   resolver:
     name: the-resolver · test + clippy
@@ -175,6 +218,11 @@ jobs:
       CARGO_TARGET_DIR: /ci-target
     timeout-minutes: 30
     steps:
+      # Repository code from an earlier job may have written here, and the checkout
+      # below runs git in this directory as root.
+      - name: Start from an empty work directory
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
       - name: Tools rustup and the build need
         run: |
           apt-get -o Acquire::Retries=5 update
@@ -194,10 +242,15 @@ jobs:
 
       - name: Drop root for repository code
         run: |
-          owner="$(stat -c %u:%g /__w)"
+          owner=65532:65532
+          # The runner creates its command files as the host user, mode 644. Stop if
+          # that ever changes and repository code could write them.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
+            echo "::error::uid 65532 can write the runner's command files"; exit 1
+          fi
           chown -R "$owner" "$GITHUB_WORKSPACE"
           chown "$owner" /ci-cargo /ci-target
-          echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env CARGO_HOME=/ci-cargo" >> "$GITHUB_ENV"
+          echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup CARGO_HOME=/ci-cargo" >> "$GITHUB_ENV"
 
       - name: Tests
         working-directory: m0/the-resolver
@@ -207,6 +260,13 @@ jobs:
         working-directory: m0/the-resolver
         run: $AS_RUNNER cargo clippy --all-targets --locked -- -D warnings
 
+      # Post-job steps run git as root in this directory. Leave them nothing that
+      # repository code could have written.
+      - name: Remove the checkout
+        if: always()
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
+
   components:
     name: GJS components · headless tests
     runs-on: self-hosted
@@ -215,6 +275,11 @@ jobs:
       options: --cpu-shares=128 --memory=16g --memory-swap=16g --dns-opt attempts:5
     timeout-minutes: 15
     steps:
+      # Repository code from an earlier job may have written here, and the checkout
+      # below runs git in this directory as root.
+      - name: Start from an empty work directory
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
       - name: GJS and the GObject introspection data the tests import
         run: |
           apt-get -o Acquire::Retries=5 update
@@ -229,12 +294,19 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 22
+          # Its post-job step would run npm as root in the checkout.
+          package-manager-cache: false
 
       - name: Drop root for repository code
         run: |
-          owner="$(stat -c %u:%g /__w)"
+          owner=65532:65532
+          # The runner creates its command files as the host user, mode 644. Stop if
+          # that ever changes and repository code could write them.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
+            echo "::error::uid 65532 can write the runner's command files"; exit 1
+          fi
           chown -R "$owner" "$GITHUB_WORKSPACE"
-          echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups --" >> "$GITHUB_ENV"
+          echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup" >> "$GITHUB_ENV"
 
       - name: Pure logic under node
         run: |
@@ -253,6 +325,13 @@ jobs:
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
           $AS_RUNNER dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
 
+      # Post-job steps run git as root in this directory. Leave them nothing that
+      # repository code could have written.
+      - name: Remove the checkout
+        if: always()
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
+
   install-package:
     name: Installer and nightly packaging fixtures
     runs-on: self-hosted
@@ -264,6 +343,11 @@ jobs:
         - ws-ci-toolchain-rustup:/github/home/.rustup
     timeout-minutes: 10
     steps:
+      # Repository code from an earlier job may have written here, and the checkout
+      # below runs git in this directory as root.
+      - name: Start from an empty work directory
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
       - name: Fixture dependencies
         run: |
           apt-get -o Acquire::Retries=5 update
@@ -282,9 +366,14 @@ jobs:
 
       - name: Drop root for repository code
         run: |
-          owner="$(stat -c %u:%g /__w)"
+          owner=65532:65532
+          # The runner creates its command files as the host user, mode 644. Stop if
+          # that ever changes and repository code could write them.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
+            echo "::error::uid 65532 can write the runner's command files"; exit 1
+          fi
           chown -R "$owner" "$GITHUB_WORKSPACE"
-          echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups --" >> "$GITHUB_ENV"
+          echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup" >> "$GITHUB_ENV"
 
       - name: Isolated installer and packaging tests
         run: $AS_RUNNER python3 m0/session/tests/install-update.test.py
@@ -293,6 +382,13 @@ jobs:
   # one. cargo-deny reads the manifests and lockfiles and runs no build scripts.
   # The job still runs in a container like the others, so the checkout it shares
   # with them is handled the same way.
+
+      # Post-job steps run git as root in this directory. Leave them nothing that
+      # repository code could have written.
+      - name: Remove the checkout
+        if: always()
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
   deny:
     name: cargo-deny · ${{ matrix.crate }}
     runs-on: self-hosted
@@ -305,6 +401,11 @@ jobs:
       matrix:
         crate: [the-core, the-resolver]
     steps:
+      # Repository code from an earlier job may have written here, and the checkout
+      # below runs git in this directory as root.
+      - name: Start from an empty work directory
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
       - name: Git for the checkout
         run: |
           apt-get -o Acquire::Retries=5 update

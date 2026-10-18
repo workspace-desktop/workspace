@@ -29,6 +29,11 @@ concurrency:
   group: ai-review-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
+# Container jobs would otherwise fall back to sh.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   review:
     name: ${{ matrix.label }}
@@ -63,6 +68,11 @@ jobs:
             api_base: https://api.z.ai/api/paas/v4
             extra: '{"thinking":{"type":"enabled"}}'
     steps:
+      # Repository code from an earlier job may have written here, and the checkout
+      # below runs git in this directory as root.
+      - name: Start from an empty work directory
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
       # Secrets cannot be read in a job-level `if`, so the decision is made here and
       # every later step keys off it.
       - name: Which credential is available?
@@ -112,6 +122,8 @@ jobs:
         if: steps.creds.outputs.mode != 'skip'
         with:
           node-version: 22
+          # Its post-job step would run npm as root in the checkout.
+          package-manager-cache: false
 
       # Pinned, and installed in a step that holds no secret: an npm package can run
       # scripts at install time, and nothing of ours should be in reach when it does.
