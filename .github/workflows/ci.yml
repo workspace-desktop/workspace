@@ -12,9 +12,9 @@
 # uid that owns the runner's work directory, without the docker group, so it cannot
 # open the socket. The rustup volume is written only by root, so that code cannot
 # replace a binary a later root step runs. The cargo registry and build output it
-# does write are split between pull requests and pushes, so a pull request cannot
-# leave files behind that a develop run then builds with. Release builds share none
-# of these volumes.
+# does write come in two sets: one for develop, preview, main and tags, one for
+# every other ref, pull requests included. A branch cannot leave files behind that
+# a develop run then builds with. Release builds share none of these volumes.
 #
 # The runner is on a home network whose DNS drops lookups now and then, so every
 # container retries each lookup five times and apt retries each download.
@@ -116,8 +116,8 @@ jobs:
       volumes:
         - ws-ci-toolchain-cargo:/github/home/.cargo
         - ws-ci-toolchain-rustup:/github/home/.rustup
-        - ws-ci-registry-${{ github.event_name == 'pull_request' && 'pr' || 'push' }}:/ci-cargo
-        - ws-ci-target-${{ github.event_name == 'pull_request' && 'pr' || 'push' }}:/ci-target
+        - ws-ci-registry-${{ (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/preview' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && 'trusted' || 'branch' }}:/ci-cargo
+        - ws-ci-target-${{ (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/preview' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && 'trusted' || 'branch' }}:/ci-target
     env:
       CARGO_TARGET_DIR: /ci-target
     timeout-minutes: 45
@@ -169,8 +169,8 @@ jobs:
       volumes:
         - ws-ci-toolchain-cargo:/github/home/.cargo
         - ws-ci-toolchain-rustup:/github/home/.rustup
-        - ws-ci-registry-${{ github.event_name == 'pull_request' && 'pr' || 'push' }}:/ci-cargo
-        - ws-ci-target-${{ github.event_name == 'pull_request' && 'pr' || 'push' }}:/ci-target
+        - ws-ci-registry-${{ (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/preview' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && 'trusted' || 'branch' }}:/ci-cargo
+        - ws-ci-target-${{ (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/preview' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && 'trusted' || 'branch' }}:/ci-target
     env:
       CARGO_TARGET_DIR: /ci-target
     timeout-minutes: 30
