@@ -39,7 +39,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128 --dns-opt attempts:5
+      options: --cpu-shares=128 --memory=4g --memory-swap=4g --dns-opt attempts:5
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -123,9 +123,10 @@ jobs:
       # running as a different user, which holds it in memory and adds the
       # credential headers on the way to the ChatGPT backend. Codex talks to
       # 127.0.0.1 through a custom provider with no auth of its own, from an empty
-      # CODEX_HOME. Commands the model runs are sandboxed read-only as the
-      # container's root user. Docker withholds the ptrace capability, so root in
-      # the container cannot read the memory of the proxy, which runs as nobody.
+      # CODEX_HOME. The CLI runs as codex-review, a user of its own, and the
+      # commands the model runs are sandboxed read-only on top of that. That user
+      # cannot open the Docker socket, read this job's environment, or read the
+      # memory of the proxy, which runs as nobody.
       # Same shape as the proxy OpenAI's codex-action starts for API keys.
       - name: Sign-in proxy for Codex
         if: steps.creds.outputs.mode == 'codex'

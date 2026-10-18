@@ -1,8 +1,10 @@
 # Nightlies follow develop. Preview pushes and stable tags publish separate releases.
 #
 # Every job runs on the self-hosted runner in a fresh Ubuntu 24.04 container. That
-# keeps the binaries on Ubuntu 24.04's glibc, and the build shares no volume with the
-# pull request CI jobs, so nothing a pull request built can reach a release.
+# keeps the binaries on Ubuntu 24.04's glibc, and the build shares no volume or cache
+# with the pull request CI jobs, so nothing a pull request built can reach a release.
+# As in ci.yml, the build itself runs as the runner's uid, not as root; the header of
+# ci.yml says why.
 name: Release builds
 
 on:
@@ -73,7 +75,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128 --dns-opt attempts:5
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --dns-opt attempts:5
     timeout-minutes: 90
     steps:
       - name: System libraries the compositor links
@@ -90,23 +92,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master, 2026-09
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: |
-            m0/the-core
-            m0/the-resolver
-          key: release
+      - name: Drop root for repository code
+        run: |
+          owner="$(stat -c %u:%g /__w)"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+          install -d -o "${owner%:*}" -g "${owner#*:}" "$RUNNER_TEMP/cargo-home"
+          echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env CARGO_HOME=$RUNNER_TEMP/cargo-home" >> "$GITHUB_ENV"
       - name: Build release binaries
         run: |
-          cargo build --release --locked --manifest-path m0/the-core/Cargo.toml
-          cargo build --release --locked --manifest-path m0/the-resolver/Cargo.toml
+          $AS_RUNNER cargo build --release --locked --manifest-path m0/the-core/Cargo.toml
+          $AS_RUNNER cargo build --release --locked --manifest-path m0/the-resolver/Cargo.toml
       - name: Assemble the tarball and notes
         env:
           VERSION: ${{ needs.source.outputs.version }}
           CHANNEL: ${{ needs.source.outputs.channel }}
         run: |
           set -eu
-          bash .github/scripts/package-nightly.sh "$VERSION" dist
+          $AS_RUNNER bash .github/scripts/package-nightly.sh "$VERSION" dist
           {
             echo "Workspace $CHANNEL build at $(git rev-parse HEAD)."
             echo
