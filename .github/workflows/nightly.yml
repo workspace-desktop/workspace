@@ -110,6 +110,9 @@ jobs:
       - name: Drop root for repository code
         run: |
           owner=65532:65532
+          # dbus-daemon, and anything else that asks, needs a passwd entry for it.
+          groupadd --gid 65532 ci
+          useradd --uid 65532 --gid 65532 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin ci 2>/dev/null
           # The runner creates its command files as the host user, mode 644. Stop if
           # that ever changes and repository code could write them.
           if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
