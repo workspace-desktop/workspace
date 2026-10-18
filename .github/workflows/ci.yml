@@ -103,14 +103,19 @@ jobs:
           echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup" >> "$GITHUB_ENV"
       - run: $AS_RUNNER /usr/bin/python3 -B -m unittest discover -s .github/scripts/tests -p 'test_release_flow.py' -v
 
-  # Reads only the event payload, so it runs on the host without a container.
-
-      # Post-job steps run git as root in this directory. Leave them nothing that
-      # repository code could have written.
-      - name: Remove the checkout
+      # Post-job steps run git as root in this directory. A build script or test can
+      # leave a detached process behind, so stop every uid 65532 process, give the
+      # directory back to root, and only then empty it.
+      - name: Stop repository code and remove the checkout
         if: always()
-        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+        run: |
+          for _ in 1 2 3; do
+            setpriv --reuid=65532 --regid=65532 --clear-groups -- bash -c 'kill -KILL -1' 2>/dev/null || true
+          done
+          chown -R 0:0 "$GITHUB_WORKSPACE"
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
 
+  # Reads only the event payload, so it runs on the host without a container.
   pr-target:
     name: PR target
     if: github.event_name == 'pull_request'
@@ -202,11 +207,17 @@ jobs:
         working-directory: m0/the-core
         run: $AS_RUNNER cargo clippy --all-targets --locked -- -D warnings
 
-      # Post-job steps run git as root in this directory. Leave them nothing that
-      # repository code could have written.
-      - name: Remove the checkout
+      # Post-job steps run git as root in this directory. A build script or test can
+      # leave a detached process behind, so stop every uid 65532 process, give the
+      # directory back to root, and only then empty it.
+      - name: Stop repository code and remove the checkout
         if: always()
-        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+        run: |
+          for _ in 1 2 3; do
+            setpriv --reuid=65532 --regid=65532 --clear-groups -- bash -c 'kill -KILL -1' 2>/dev/null || true
+          done
+          chown -R 0:0 "$GITHUB_WORKSPACE"
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
 
 
   resolver:
@@ -269,11 +280,17 @@ jobs:
         working-directory: m0/the-resolver
         run: $AS_RUNNER cargo clippy --all-targets --locked -- -D warnings
 
-      # Post-job steps run git as root in this directory. Leave them nothing that
-      # repository code could have written.
-      - name: Remove the checkout
+      # Post-job steps run git as root in this directory. A build script or test can
+      # leave a detached process behind, so stop every uid 65532 process, give the
+      # directory back to root, and only then empty it.
+      - name: Stop repository code and remove the checkout
         if: always()
-        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+        run: |
+          for _ in 1 2 3; do
+            setpriv --reuid=65532 --regid=65532 --clear-groups -- bash -c 'kill -KILL -1' 2>/dev/null || true
+          done
+          chown -R 0:0 "$GITHUB_WORKSPACE"
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
 
 
   components:
@@ -337,11 +354,17 @@ jobs:
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
           $AS_RUNNER dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
 
-      # Post-job steps run git as root in this directory. Leave them nothing that
-      # repository code could have written.
-      - name: Remove the checkout
+      # Post-job steps run git as root in this directory. A build script or test can
+      # leave a detached process behind, so stop every uid 65532 process, give the
+      # directory back to root, and only then empty it.
+      - name: Stop repository code and remove the checkout
         if: always()
-        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+        run: |
+          for _ in 1 2 3; do
+            setpriv --reuid=65532 --regid=65532 --clear-groups -- bash -c 'kill -KILL -1' 2>/dev/null || true
+          done
+          chown -R 0:0 "$GITHUB_WORKSPACE"
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
 
 
   install-package:
@@ -393,17 +416,22 @@ jobs:
       - name: Isolated installer and packaging tests
         run: $AS_RUNNER python3 m0/session/tests/install-update.test.py
 
+      # Post-job steps run git as root in this directory. A build script or test can
+      # leave a detached process behind, so stop every uid 65532 process, give the
+      # directory back to root, and only then empty it.
+      - name: Stop repository code and remove the checkout
+        if: always()
+        run: |
+          for _ in 1 2 3; do
+            setpriv --reuid=65532 --regid=65532 --clear-groups -- bash -c 'kill -KILL -1' 2>/dev/null || true
+          done
+          chown -R 0:0 "$GITHUB_WORKSPACE"
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
   # cargo-deny-action is a Docker action that starts a second container next to this
   # one. cargo-deny reads the manifests and lockfiles and runs no build scripts.
   # The job still runs in a container like the others, so the checkout it shares
   # with them is handled the same way.
-
-      # Post-job steps run git as root in this directory. Leave them nothing that
-      # repository code could have written.
-      - name: Remove the checkout
-        if: always()
-        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
-
   deny:
     name: cargo-deny · ${{ matrix.crate }}
     runs-on: self-hosted
