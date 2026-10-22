@@ -187,8 +187,8 @@ Applications with their own non-robust contexts, including most GTK apps, can
 still be ended by Mesa during the shortage.
 
 To test the recovery path on hardware that can't be made to reset, set
-`THESHELL_FAKE_GPU_RESET=<seconds>[:<failing rebuilds>]` in the compositor's
-environment, for example `120:3` in a file under `~/.config/environment.d/`.
+`THESHELL_FAKE_GPU_RESET=<seconds>[:<failing rebuilds>]` in the environment of an
+installed session (the nested winit backend ignores it), for example `120:3` in a file under `~/.config/environment.d/`.
 After that many seconds the-core treats its context as lost and fails the given
 number of rebuilds before it recovers. Remove the line afterwards.
 

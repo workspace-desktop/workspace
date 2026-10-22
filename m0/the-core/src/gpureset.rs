@@ -82,10 +82,13 @@ pub struct GpuContext {
     /// Set by the `THESHELL_FAKE_GPU_RESET` test hook: the next status check
     /// reports a loss, so VMs without reset support can test the recovery path.
     fake_lost: bool,
-    /// The display the renderers are made on. The `from_raw` wrapper never
-    /// terminates its display, so this original keeps EGL initialized. Declared
-    /// last so it drops after the raw context.
-    display: EGLDisplay,
+    /// The display the renderer is made on, and its only owning handle: the
+    /// `from_raw` wrapper never terminates its display. Declared last so it drops
+    /// after the raw context. Each rebuild gets a fresh display (see
+    /// [`new_display`]), and dropping this one runs eglTerminate, which frees the
+    /// EGLImages of imported client buffers. `GlesRenderer`'s drop leaves those
+    /// queued, so on a shared display every rebuild would pin client buffers.
+    display: Option<EGLDisplay>,
 }
 
 /// The parts of a [`GpuContext`] needed to check the status while the renderer
@@ -103,10 +106,6 @@ impl GpuContext {
         self.status.is_some()
     }
 
-    pub fn display(&self) -> &EGLDisplay {
-        &self.display
-    }
-
     pub fn probe(&self) -> Probe {
         Probe { status: self.status, fake_lost: self.fake_lost }
     }
@@ -115,11 +114,12 @@ impl GpuContext {
         self.fake_lost = true;
     }
 
-    /// Destroy the lost context once its renderer is gone, so its VRAM is free
-    /// before the replacement asks for any. The display stays.
+    /// Destroy the lost context and terminate its display once the renderer is
+    /// gone, so the-core's VRAM is free before the replacement asks for any.
     pub fn release(&mut self) {
         self.raw = None;
         self.status = None;
+        self.display = None;
     }
 }
 
@@ -131,8 +131,14 @@ impl Probe {
             return Some(LossCause::Unknown);
         }
         let status = self.status?;
-        // SAFETY: the pointer came from eglGetProcAddress for an entry point the
-        // context advertised, and `with_context` makes that context current.
+        // After a frame the context is still current, so skip the extra
+        // eglMakeCurrent that `with_context` would do.
+        if renderer.egl_context().is_current() {
+            // SAFETY: the pointer came from eglGetProcAddress for an entry point
+            // this context advertised, and the context is current.
+            return LossCause::from_gl(unsafe { status() });
+        }
+        // SAFETY: as above; `with_context` makes the context current.
         match renderer.with_context(|_| unsafe { status() }) {
             Ok(s) => LossCause::from_gl(s),
             Err(e) => {
@@ -158,7 +164,7 @@ pub fn create_renderer(display: &EGLDisplay) -> Result<(GlesRenderer, GpuContext
     // SAFETY: the-core is single-threaded; this context is created and used only
     // on the calloop thread.
     let renderer = unsafe { GlesRenderer::new(context) }.map_err(|e| format!("GlesRenderer::new: {e}"))?;
-    Ok((renderer, GpuContext { raw: None, status: None, fake_lost: false, display: display.clone() }))
+    Ok((renderer, GpuContext { raw: None, status: None, fake_lost: false, display: Some(display.clone()) }))
 }
 
 /// Any config at all. The renderer draws into dmabufs, so the config's own
@@ -195,7 +201,9 @@ fn robust_renderer(display: &EGLDisplay) -> Result<(GlesRenderer, GpuContext), S
     // SAFETY: `dpy` is the initialized display Smithay owns, `config` came from
     // it, and the attribute list is NONE-terminated.
     let context = unsafe {
-        egl::BindAPI(egl::OPENGL_ES_API);
+        if egl::BindAPI(egl::OPENGL_ES_API) != egl::TRUE {
+            return Err(format!("eglBindAPI failed: {:#x}", egl::GetError()));
+        }
         egl::CreateContext(dpy, config, egl::NO_CONTEXT, attribs.as_ptr())
     };
     if context.is_null() {
@@ -206,6 +214,11 @@ fn robust_renderer(display: &EGLDisplay) -> Result<(GlesRenderer, GpuContext), S
     // SAFETY: the context and config come from the system libEGL Smithay loaded,
     // and `GpuContext` keeps the display initialized and destroys the context
     // only after the renderer is dropped.
+    //
+    // A `from_raw` context counts as shared (`is_shared()` is true). On a driver
+    // without fence sync, Smithay then calls glFinish after texture uploads and
+    // texture draws, which stalls the CPU until the GPU is done. Drivers with
+    // fence sync, which covers current Mesa and NVIDIA, use fences instead.
     let wrapped = unsafe { EGLContext::from_raw(dpy, config, context) }.map_err(|e| format!("EGLContext::from_raw: {e}"))?;
     // SAFETY: single calloop thread, as above.
     let mut renderer = unsafe { GlesRenderer::new(wrapped) }.map_err(|e| format!("GlesRenderer::new: {e}"))?;
@@ -213,7 +226,28 @@ fn robust_renderer(display: &EGLDisplay) -> Result<(GlesRenderer, GpuContext), S
         .with_context(|gl| unsafe { reset_status_fn(gl) })
         .map_err(|e| format!("make current: {e}"))?
         .ok_or("the GL context has no reset status query")?;
-    Ok((renderer, GpuContext { raw: Some(raw), status: Some(status), fake_lost: false, display: display.clone() }))
+    Ok((renderer, GpuContext { raw: Some(raw), status: Some(status), fake_lost: false, display: Some(display.clone()) }))
+}
+
+/// A new EGL display on a new GBM device for `fd`. Smithay shares one display
+/// per native device, so a fresh GBM device is what makes it separate.
+pub fn new_display<T>(fd: T) -> Result<EGLDisplay, String>
+where
+    T: std::os::fd::AsFd + Send + 'static,
+{
+    let gbm = smithay::backend::allocator::gbm::GbmDevice::new(fd).map_err(|e| format!("GbmDevice::new: {e}"))?;
+    // SAFETY: the-core is the only EGL user and Smithay owns this display; the
+    // GBM device moves into it, so it lives as long as the display.
+    unsafe { EGLDisplay::new(gbm) }.map_err(|e| format!("EGLDisplay::new: {e}"))
+}
+
+/// An EGL display on the GBM device the backend already has, for drivers that
+/// refuse a second GBM device on one fd. Smithay hands back the old display if
+/// anything still holds it, and then eglTerminate does not run, so client
+/// buffer imports stay allocated. That is a leak, not a crash.
+pub fn display_on(gbm: smithay::backend::allocator::gbm::GbmDevice<smithay::backend::drm::DrmDeviceFd>) -> Result<EGLDisplay, String> {
+    // SAFETY: as in `new_display`.
+    unsafe { EGLDisplay::new(gbm) }.map_err(|e| format!("EGLDisplay::new: {e}"))
 }
 
 /// The reset status entry point the current context advertises.
@@ -357,6 +391,7 @@ const CULPRIT_MIN_BYTES: u64 = 256 << 20;
 /// Caps on the scan, so a process with a huge fd table can't stall it.
 const MAX_PROCS: usize = 32_768;
 const MAX_FDS_PER_PROC: usize = 4096;
+const MAX_FDS_TOTAL: usize = 262_144;
 
 /// The process holding the most VRAM: `(name, bytes)`.
 ///
@@ -413,7 +448,11 @@ fn drm_fdinfo_vram() -> Vec<(u32, u64)> {
     };
     // One DRM client can sit behind several fds (dup, fork); count it once.
     let mut seen: HashSet<(String, u64)> = HashSet::new();
+    let mut budget = MAX_FDS_TOTAL;
     for entry in proc_dir.flatten().take(MAX_PROCS) {
+        if budget == 0 {
+            break;
+        }
         let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
             continue;
         };
@@ -421,7 +460,8 @@ fn drm_fdinfo_vram() -> Vec<(u32, u64)> {
             continue; // another user's process
         };
         let mut total = 0u64;
-        for fd in fds.flatten().take(MAX_FDS_PER_PROC) {
+        for fd in fds.flatten().take(MAX_FDS_PER_PROC.min(budget)) {
+            budget -= 1;
             let is_drm = std::fs::read_link(fd.path()).is_ok_and(|t| t.starts_with("/dev/dri/"));
             if !is_drm {
                 continue;
@@ -534,7 +574,7 @@ mod tests {
         }) else {
             return;
         };
-        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(node) else {
+        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&node) else {
             return;
         };
         let Ok(gbm) = GbmDevice::new(file) else {
@@ -550,11 +590,33 @@ mod tests {
         assert_eq!(gpu.probe().lost(&mut renderer), None);
         gpu.fake_loss();
         assert_eq!(gpu.probe().lost(&mut renderer), Some(LossCause::Unknown));
-        // A second renderer on the same display, as a rebuild makes, then
-        // dropping the first: the display must stay usable.
-        let (mut second, gpu2) = create_renderer(gpu.display()).expect("a second renderer");
+        // A rebuild: drop the first renderer, release its context and display,
+        // then build a second on a fresh display for the same device.
         drop(renderer);
+        gpu.release();
         drop(gpu);
+        let file2 = std::fs::OpenOptions::new().read(true).write(true).open(&node).expect("reopen");
+        let display2 = new_display(file2).expect("a fresh display");
+        let (mut second, gpu2) = create_renderer(&display2).expect("a second renderer");
+        drop(display2);
+        assert_eq!(gpu2.probe().lost(&mut second), None);
+        // The replacement draws: clear a texture red and read it back.
+        use smithay::backend::allocator::Fourcc;
+        use smithay::backend::renderer::damage::OutputDamageTracker;
+        use smithay::backend::renderer::element::solid::SolidColorRenderElement;
+        use smithay::backend::renderer::gles::GlesTexture;
+        use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
+        use smithay::utils::{Rectangle, Transform};
+        let mut tex: GlesTexture = second.create_buffer(Fourcc::Abgr8888, (8, 8).into()).expect("texture");
+        {
+            let mut target = second.bind(&mut tex).expect("bind");
+            let mut tracker = OutputDamageTracker::new((8, 8), 1.0, Transform::Normal);
+            let none: &[SolidColorRenderElement] = &[];
+            tracker.render_output(&mut second, &mut target, 0, none, [1.0, 0.0, 0.0, 1.0]).expect("render");
+        }
+        let mapping = second.copy_texture(&tex, Rectangle::from_size((8, 8).into()), Fourcc::Abgr8888).expect("copy");
+        let pixels = second.map_texture(&mapping).expect("map");
+        assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
         assert_eq!(gpu2.probe().lost(&mut second), None);
     }
 }

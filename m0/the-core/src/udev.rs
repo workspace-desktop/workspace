@@ -148,9 +148,6 @@ pub struct UdevData {
     /// while VT-switched away therefore dropped the chain for good, and the compositor
     /// could come back from the switch with no output at all and nothing left trying.
     pub deferred_device_open: Option<DeferredDeviceOpen>,
-    /// Rebuilds the `THESHELL_FAKE_GPU_RESET` test hook still makes fail, to
-    /// exercise the backoff.
-    pub fake_failing_rebuilds: u32,
 }
 
 /// Per-GPU render stack: the DRM device, its GBM allocator device, a GLES renderer on
@@ -173,6 +170,9 @@ pub struct DeviceBackend {
     pub gpu: crate::gpureset::GpuContext,
     /// Set while this GPU's context is lost and the display is paused.
     pub loss: Option<GpuLoss>,
+    /// Rebuilds of this GPU that the `THESHELL_FAKE_GPU_RESET` test hook still
+    /// makes fail, to exercise the backoff.
+    pub fake_failing_rebuilds: u32,
     pub render_node: DrmNode,
     pub drm_token: RegistrationToken,
     /// The pending scanout retry for this GPU, if one is armed (see
@@ -201,9 +201,13 @@ pub struct GpuLoss {
     pub since: std::time::Instant,
     /// Rebuilds tried so far, for the backoff.
     pub attempts: u32,
-    /// The armed rebuild timer. While it is set, nothing renders on this GPU,
-    /// so the screen keeps the last good frame.
-    pub timer: Option<RegistrationToken>,
+    /// A rebuild is scheduled and no new renderer has come up yet. While this
+    /// is set, nothing renders on this GPU, so the screen keeps the last good
+    /// frame. Only a successful rebuild clears it.
+    pub rebuild_due: bool,
+    /// A hotplug or config apply skipped this GPU while it was waiting for a
+    /// rebuild. The rebuild replays it once the new renderer is up.
+    pub reconcile_due: bool,
     /// Gets the pause length once the display is back (see
     /// `crate::gpureset::spawn_notice`).
     pub notice: Option<std::sync::mpsc::Sender<Duration>>,
@@ -348,7 +352,6 @@ pub fn init_udev(
         libinput: libinput_handle,
         pending_device_changed: Vec::new(),
         deferred_device_open: None,
-        fake_failing_rebuilds: 0,
     });
     arm_fake_gpu_reset(&mut data.state);
     for (device_id, path) in initial.clone() {
@@ -580,6 +583,7 @@ fn device_added(
             renderer: Some(renderer),
             gpu,
             loss: None,
+            fake_failing_rebuilds: 0,
             render_node,
             drm_token,
             scanout_retry: None,
@@ -1547,7 +1551,7 @@ pub(crate) fn capture_with<T>(
         })?
     };
     let backend = state.udev.as_mut()?.backends.get_mut(&node)?;
-    if backend.loss.as_ref().is_some_and(|loss| loss.timer.is_some()) {
+    if backend.loss.as_ref().is_some_and(|loss| loss.rebuild_due) {
         tracing::warn!("capture: the GPU context is lost; nothing captured");
         return None;
     }
@@ -1658,7 +1662,7 @@ fn render_surface(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
         let Some(backend) = udev.backends.get_mut(&node) else {
             return;
         };
-        if backend.loss.as_ref().is_some_and(|loss| loss.timer.is_some()) {
+        if backend.loss.as_ref().is_some_and(|loss| loss.rebuild_due) {
             return; // context lost: the screen keeps its last frame until the rebuild
         }
         let Some(surface) = backend.surfaces.get_mut(&crtc) else {
@@ -2318,7 +2322,7 @@ fn gpu_lost(state: &mut TheCore, node: DrmNode, cause: crate::gpureset::LossCaus
         return;
     };
     match &backend.loss {
-        Some(loss) if loss.timer.is_some() => return,
+        Some(loss) if loss.rebuild_due => return,
         Some(loss) => {
             if loss.attempts < 5 || loss.attempts % 30 == 0 {
                 tracing::warn!(?node, ?cause, attempts = loss.attempts, "gpu: the rebuilt context was lost too");
@@ -2334,7 +2338,8 @@ fn gpu_lost(state: &mut TheCore, node: DrmNode, cause: crate::gpureset::LossCaus
                 cause,
                 since: std::time::Instant::now(),
                 attempts: 0,
-                timer: None,
+                rebuild_due: false,
+                reconcile_due: false,
                 notice: crate::gpureset::spawn_notice(cause),
             });
         }
@@ -2344,34 +2349,26 @@ fn gpu_lost(state: &mut TheCore, node: DrmNode, cause: crate::gpureset::LossCaus
 
 /// Arm the next rebuild for a lost GPU after the backoff delay.
 fn arm_gpu_rebuild(state: &mut TheCore, node: DrmNode) {
-    let Some(attempts) = state
+    let Some(loss) = state
         .udev
-        .as_ref()
-        .and_then(|u| u.backends.get(&node))
-        .and_then(|b| b.loss.as_ref())
-        .map(|loss| loss.attempts)
+        .as_mut()
+        .and_then(|u| u.backends.get_mut(&node))
+        .and_then(|b| b.loss.as_mut())
     else {
         return;
     };
-    let timer = smithay::reexports::calloop::timer::Timer::from_duration(crate::gpureset::backoff(attempts));
+    loss.rebuild_due = true;
+    let delay = crate::gpureset::backoff(loss.attempts);
+    let timer = smithay::reexports::calloop::timer::Timer::from_duration(delay);
     let registered = state.loop_handle.insert_source(timer, move |_, _, data| {
         rebuild_gpu(&mut data.state, node);
         smithay::reexports::calloop::timer::TimeoutAction::Drop
     });
-    match registered {
-        Ok(token) => {
-            if let Some(loss) = state
-                .udev
-                .as_mut()
-                .and_then(|u| u.backends.get_mut(&node))
-                .and_then(|b| b.loss.as_mut())
-            {
-                loss.timer = Some(token);
-            }
-        }
-        // Without the timer the next frame finds the context lost again and
-        // retries arming, so this degrades to a retry per frame.
-        Err(e) => tracing::warn!(error = %e, ?node, "gpu: could not arm the renderer rebuild"),
+    if let Err(e) = registered {
+        // Rebuild on the next idle pass instead. Rendering stays paused until a
+        // rebuild succeeds, so a missing timer must not leave it paused for good.
+        tracing::warn!(error = %e, ?node, "gpu: could not arm the rebuild timer; rebuilding now");
+        state.loop_handle.insert_idle(move |data| rebuild_gpu(&mut data.state, node));
     }
 }
 
@@ -2379,29 +2376,34 @@ fn arm_gpu_rebuild(state: &mut TheCore, node: DrmNode) {
 /// outputs and client surfaces stay; only GL state is rebuilt. Every GPU cache
 /// in the-core is keyed by the renderer's context id, so they refill on use.
 fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
-    let Some(udev) = state.udev.as_mut() else {
-        return;
-    };
-    let fake_fail = udev.fake_failing_rebuilds > 0;
-    let Some(backend) = udev.backends.get_mut(&node) else {
+    let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) else {
         return;
     };
     let Some(loss) = backend.loss.as_mut() else {
         return;
     };
-    loss.timer = None; // this firing spent it
+    if !loss.rebuild_due {
+        return; // a rebuild already succeeded
+    }
     loss.attempts = loss.attempts.saturating_add(1);
     let attempt = loss.attempts;
-    // Old renderer first, then its context, so the-core's own VRAM is free
-    // before the new context asks for any.
+    // Old renderer first, then its context and display, so the-core's own VRAM
+    // and the client buffers it imported are free before the new context asks
+    // for any.
     backend.renderer = None;
     backend.gpu.release();
-    let display = backend.gpu.display().clone();
-    match crate::gpureset::create_renderer(&display) {
+    let mut replay_reconcile = false;
+    let built = crate::gpureset::new_display(backend.drm.device_fd().clone())
+        .or_else(|e| {
+            tracing::warn!(?node, error = %e, "gpu: no second GBM device on this card; reusing the first");
+            crate::gpureset::display_on(backend.gbm.clone())
+        })
+        .and_then(|display| crate::gpureset::create_renderer(&display));
+    match built {
         Ok((renderer, mut gpu)) => {
-            if fake_fail {
+            if backend.fake_failing_rebuilds > 0 {
                 gpu.fake_loss();
-                udev.fake_failing_rebuilds -= 1;
+                backend.fake_failing_rebuilds -= 1;
             }
             backend.gpu = gpu;
             backend.renderer = Some(renderer);
@@ -2409,6 +2411,10 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
                 // Buffer age 0: the next frame repaints everything.
                 surface.compositor.reset_buffers();
                 surface.last_planes = None;
+            }
+            if let Some(loss) = backend.loss.as_mut() {
+                loss.rebuild_due = false;
+                replay_reconcile = std::mem::take(&mut loss.reconcile_due);
             }
             tracing::info!(?node, attempt, "gpu: renderer rebuilt; drawing again");
         }
@@ -2420,7 +2426,21 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
             return;
         }
     }
+    if replay_reconcile {
+        // Repaints too.
+        device_changed(state, node.dev_id());
+    }
     render(state);
+}
+
+/// Some GPU lost its context and has no new renderer yet. Output changes that
+/// need a reconcile can't be checked until it has one.
+pub(crate) fn gpu_recovering(state: &TheCore) -> bool {
+    state.udev.as_ref().is_some_and(|udev| {
+        udev.backends
+            .values()
+            .any(|backend| backend.loss.as_ref().is_some_and(|loss| loss.rebuild_due))
+    })
 }
 
 /// A frame reached the screen after a loss: report how long the display was
@@ -2456,8 +2476,8 @@ fn arm_fake_gpu_reset(state: &mut TheCore) {
     let timer = smithay::reexports::calloop::timer::Timer::from_duration(after);
     let registered = state.loop_handle.insert_source(timer, move |_, _, data| {
         if let Some(udev) = data.state.udev.as_mut() {
-            udev.fake_failing_rebuilds = fails;
             for backend in udev.backends.values_mut() {
+                backend.fake_failing_rebuilds = fails;
                 backend.gpu.fake_loss();
             }
         }
@@ -2683,6 +2703,11 @@ fn device_changed(state: &mut TheCore, device_id: u64) {
         let Some(backend) = udev.backends.get_mut(&node) else {
             return;
         };
+        if let Some(loss) = backend.loss.as_mut().filter(|loss| loss.rebuild_due) {
+            loss.reconcile_due = true;
+            tracing::info!(?node, "udev: GPU context lost; replaying the hotplug after the rebuild");
+            return;
+        }
         let Some(renderer) = backend.renderer.take() else {
             tracing::warn!("udev: renderer checked out during hotplug; skipping reconcile");
             return;
@@ -3015,12 +3040,15 @@ pub(crate) fn realize_output_config(state: &mut TheCore) {
         .map(|u| u.backends.keys().copied().collect())
         .unwrap_or_default();
     for node in nodes {
-        let Some(mut renderer) = state
-            .udev
-            .as_mut()
-            .and_then(|u| u.backends.get_mut(&node))
-            .and_then(|b| b.renderer.take())
-        else {
+        let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) else {
+            continue;
+        };
+        if let Some(loss) = backend.loss.as_mut().filter(|loss| loss.rebuild_due) {
+            loss.reconcile_due = true;
+            tracing::info!(?node, "udev: GPU context lost; applying the config after the rebuild");
+            continue;
+        }
+        let Some(mut renderer) = backend.renderer.take() else {
             tracing::warn!("udev: renderer checked out during config apply; skipping GPU");
             continue;
         };
