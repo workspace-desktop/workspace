@@ -156,9 +156,14 @@ impl Probe {
 /// Build a renderer on `display`, preferring a context that survives a reset.
 /// Falls back to Smithay's own context when the driver lacks
 /// `EGL_EXT_create_context_robustness`, which keeps today's behaviour there.
-pub fn create_renderer(display: &EGLDisplay) -> Result<(GlesRenderer, GpuContext), String> {
+/// A rebuild passes `require_robust`: only a robust context can report a loss,
+/// so the card supports one, and a failure now is the shortage itself. The
+/// rebuild then retries instead of settling for a context the next rejected
+/// submission would end the process with.
+pub fn create_renderer(display: &EGLDisplay, require_robust: bool) -> Result<(GlesRenderer, GpuContext), String> {
     match robust_renderer(display) {
         Ok(pair) => return Ok(pair),
+        Err(e) if require_robust => return Err(e),
         Err(e) => tracing::warn!(
             error = %e,
             "gpu: no robust GL context; a GPU reset or full VRAM will end the session"
@@ -285,11 +290,12 @@ pub fn backoff(attempt: u32) -> Duration {
     Duration::from_millis(100u64.saturating_mul(1u64 << attempt.min(5)).min(2000))
 }
 
+static LAST_NOTICE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
 /// At most one notice a minute, so a GPU that keeps losing its context does not
-/// bury the screen in toasts.
+/// bury the screen in toasts. Takes the slot.
 pub fn notice_allowed(now: std::time::Instant) -> bool {
-    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    let Ok(mut last) = LAST.lock() else {
+    let Ok(mut last) = LAST_NOTICE.lock() else {
         return false;
     };
     if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(60)) {
@@ -297,6 +303,16 @@ pub fn notice_allowed(now: std::time::Instant) -> bool {
     }
     *last = Some(now);
     true
+}
+
+/// Whether a notice could still be shown, without taking the slot. A loss
+/// checks this before starting the notice thread, whose culprit scan reads
+/// every process's fdinfo, so a context that keeps getting lost does not
+/// start a scan whose result would be thrown away.
+pub fn notice_due(now: std::time::Instant) -> bool {
+    LAST_NOTICE
+        .lock()
+        .is_ok_and(|last| last.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60)))
 }
 
 /// Parse `THESHELL_FAKE_GPU_RESET=<seconds>[:<failing rebuilds>]`.
@@ -588,7 +604,7 @@ mod tests {
         let Ok(display) = (unsafe { EGLDisplay::new(gbm) }) else {
             return;
         };
-        let (mut renderer, mut gpu) = create_renderer(&display).expect("a renderer");
+        let (mut renderer, mut gpu) = create_renderer(&display, false).expect("a renderer");
         let advertised = display.extensions().iter().any(|e| e == "EGL_EXT_create_context_robustness");
         eprintln!("robust: {} (EGL extension advertised: {advertised})", gpu.robust());
         assert_eq!(gpu.probe().lost(&mut renderer), None);
@@ -601,7 +617,7 @@ mod tests {
         drop(gpu);
         let file2 = std::fs::OpenOptions::new().read(true).write(true).open(&node).expect("reopen");
         let display2 = new_display(file2).expect("a fresh display");
-        let (mut second, gpu2) = create_renderer(&display2).expect("a second renderer");
+        let (mut second, gpu2) = create_renderer(&display2, false).expect("a second renderer");
         drop(display2);
         assert_eq!(gpu2.probe().lost(&mut second), None);
         // The replacement draws: clear a texture red and read it back.

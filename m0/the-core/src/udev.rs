@@ -523,7 +523,7 @@ fn device_added(
         }
     };
     // A context that survives a GPU reset or full VRAM, where the driver allows it.
-    let (mut renderer, gpu) = match crate::gpureset::create_renderer(&egl_display) {
+    let (mut renderer, gpu) = match crate::gpureset::create_renderer(&egl_display, false) {
         Ok(pair) => pair,
         Err(e) => {
             tracing::warn!(path = %path.display(), error = %e, "udev: renderer creation failed");
@@ -1563,14 +1563,22 @@ pub(crate) fn capture_with<T>(
         tracing::warn!("capture: the GPU context is lost; nothing captured");
         return None;
     }
+    let probe = backend.gpu.probe();
     let mut renderer = backend.renderer.take()?;
     let out = f(state, &mut renderer, &output, local_region);
+    // The capture may be the first GPU work since the loss, on an idle screen.
+    let lost = probe.lost(&mut renderer);
     if let Some(backend) = state
         .udev
         .as_mut()
         .and_then(|udev| udev.backends.get_mut(&node))
     {
         backend.renderer = Some(renderer);
+    }
+    if let Some(cause) = lost {
+        tracing::warn!("capture: the GPU context was lost during the capture; nothing captured");
+        gpu_lost(state, node, cause);
+        return None;
     }
     Some(out)
 }
@@ -2349,7 +2357,9 @@ fn gpu_lost(state: &mut TheCore, node: DrmNode, cause: crate::gpureset::LossCaus
                 rebuild_due: false,
                 hotplug_due: false,
                 config_due: false,
-                notice: crate::gpureset::spawn_notice(cause),
+                notice: crate::gpureset::notice_due(std::time::Instant::now())
+                    .then(|| crate::gpureset::spawn_notice(cause))
+                    .flatten(),
             });
         }
     }
@@ -2407,7 +2417,7 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
             tracing::warn!(?node, error = %e, "gpu: no second GBM device on this card; reusing the first");
             crate::gpureset::display_on(backend.gbm.clone())
         })
-        .and_then(|display| crate::gpureset::create_renderer(&display));
+        .and_then(|display| crate::gpureset::create_renderer(&display, true));
     match built {
         Ok((renderer, mut gpu)) => {
             if backend.fake_failing_rebuilds > 0 {

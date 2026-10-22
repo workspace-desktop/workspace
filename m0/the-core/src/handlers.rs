@@ -334,6 +334,12 @@ impl smithay::wayland::dmabuf::DmabufHandler for TheCore {
                     _ => udev.backends.values_mut().next(),
                 };
                 match backend {
+                    // While the context is lost, a test import would fail, or go to
+                    // a context about to be dropped, and a failed create_immed
+                    // kills the client. Accept the buffer: the import after the
+                    // rebuild validates it, and a bad one only leaves its surface
+                    // undrawn.
+                    Some(b) if b.loss.as_ref().is_some_and(|loss| loss.rebuild_due) => true,
                     Some(b) => b
                         .renderer
                         .as_mut()
