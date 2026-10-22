@@ -201,6 +201,9 @@ pub struct GpuLoss {
     pub since: std::time::Instant,
     /// Rebuilds tried so far, for the backoff.
     pub attempts: u32,
+    /// The lost context was robust, so its rebuilds must be too. Only the
+    /// `THESHELL_FAKE_GPU_RESET` hook can mark a non-robust context lost.
+    pub robust: bool,
     /// A rebuild is scheduled and no new renderer has come up yet. While this
     /// is set, nothing renders on this GPU, so the screen keeps the last good
     /// frame. Only a successful rebuild clears it.
@@ -2354,6 +2357,7 @@ fn gpu_lost(state: &mut TheCore, node: DrmNode, cause: crate::gpureset::LossCaus
                 cause,
                 since: std::time::Instant::now(),
                 attempts: 0,
+                robust: backend.gpu.robust(),
                 rebuild_due: false,
                 hotplug_due: false,
                 config_due: false,
@@ -2406,6 +2410,7 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
     }
     loss.attempts = loss.attempts.saturating_add(1);
     let attempt = loss.attempts;
+    let was_robust = loss.robust;
     // Old renderer first, then its context and display, so the-core's own VRAM
     // and the client buffers it imported are free before the new context asks
     // for any.
@@ -2417,7 +2422,7 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
             tracing::warn!(?node, error = %e, "gpu: no second GBM device on this card; reusing the first");
             crate::gpureset::display_on(backend.gbm.clone())
         })
-        .and_then(|display| crate::gpureset::create_renderer(&display, true));
+        .and_then(|display| crate::gpureset::create_renderer(&display, was_robust));
     match built {
         Ok((renderer, mut gpu)) => {
             if backend.fake_failing_rebuilds > 0 {

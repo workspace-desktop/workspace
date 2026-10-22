@@ -156,8 +156,8 @@ impl Probe {
 /// Build a renderer on `display`, preferring a context that survives a reset.
 /// Falls back to Smithay's own context when the driver lacks
 /// `EGL_EXT_create_context_robustness`, which keeps today's behaviour there.
-/// A rebuild passes `require_robust`: only a robust context can report a loss,
-/// so the card supports one, and a failure now is the shortage itself. The
+/// A rebuild of a robust context passes `require_robust`: the card supports
+/// one, so a failure now is the shortage itself. The
 /// rebuild then retries instead of settling for a context the next rejected
 /// submission would end the process with.
 pub fn create_renderer(display: &EGLDisplay, require_robust: bool) -> Result<(GlesRenderer, GpuContext), String> {
