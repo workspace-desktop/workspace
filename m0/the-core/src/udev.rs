@@ -2469,6 +2469,21 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
             return;
         }
     }
+    // A GPU removed while this one was rebuilding found no renderer to hand
+    // the dmabuf global to, so new clients would have none. Publish it here.
+    if state.dmabuf_global.is_none() {
+        use smithay::backend::renderer::ImportDma;
+        let found = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)).and_then(|b| {
+            let render_node = b.render_node;
+            b.renderer.as_mut().map(|r| (r.dmabuf_formats(), render_node))
+        });
+        if let Some((formats, render_node)) = found {
+            if state.init_dmabuf_global(Some(render_node.dev_id()), formats) {
+                state.dmabuf_main_node = Some(node);
+                tracing::info!(?node, "gpu: dmabuf global published on the rebuilt GPU");
+            }
+        }
+    }
     // Both repaint.
     if replay.0 {
         device_changed(state, node.dev_id());
