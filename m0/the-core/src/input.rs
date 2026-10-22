@@ -403,6 +403,13 @@ impl TheCore {
                                 return FilterResult::Intercept(());
                             }
                         }
+                        // A frozen screen shows windows as they were before a GPU
+                        // loss, not as they are: a window mapped since then could
+                        // have the focus. Presses reach no one until a new frame is
+                        // up. Releases still go out, so no key sticks.
+                        if pressed && crate::udev::display_frozen(state) {
+                            return FilterResult::Intercept(());
+                        }
                         // While the system modal is up it owns the keyboard exclusively:
                         // no compositor chord (Super+Space/F/T/M/G, Print, the Super-tap
                         // overview) may fire — every key goes to the modal so it can't be
@@ -772,6 +779,11 @@ impl TheCore {
                 }
             }
             InputEvent::PointerButton { event, .. } => {
+                // A frozen screen: the click would land on what is there now,
+                // not on what the user sees (see the keyboard path).
+                if event.state() == ButtonState::Pressed && crate::udev::display_frozen(self) {
+                    return;
+                }
                 let pointer = self.seat.get_pointer().unwrap();
                 let keyboard = self.seat.get_keyboard().unwrap();
                 let serial = SERIAL_COUNTER.next_serial();
@@ -1371,6 +1383,9 @@ impl TheCore {
                 }
             }
             InputEvent::PointerAxis { event, .. } => {
+                if crate::udev::display_frozen(self) {
+                    return;
+                }
                 let source = event.source();
                 // A wheel notch (or a swipe) while Super is down makes it a chord —
                 // Super+scroll walks workspaces below — not a tap: releasing Super

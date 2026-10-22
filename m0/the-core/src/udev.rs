@@ -2460,6 +2460,12 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
                 replay = (std::mem::take(&mut loss.hotplug_due), std::mem::take(&mut loss.config_due));
             }
             tracing::info!(?node, attempt, "gpu: renderer rebuilt; drawing again");
+            // No screen to wait for: recovered now.
+            if backend.surfaces.is_empty() {
+                if let Some(loss) = backend.loss.take() {
+                    gpu_recovered(loss);
+                }
+            }
         }
         Err(e) => {
             if attempt < 5 || attempt % 30 == 0 {
@@ -2549,6 +2555,23 @@ fn retry_recovery(state: &mut TheCore, node: DrmNode) {
     if let Some(cause) = cause {
         gpu_lost(state, node, cause);
     }
+}
+
+/// Some screen still shows a frame from before a GPU loss, and what the user
+/// sees no longer matches where input would go. Input handling holds presses
+/// back until then. Ends once every screen of the GPU queued a new frame.
+pub(crate) fn display_frozen(state: &TheCore) -> bool {
+    state
+        .udev
+        .as_ref()
+        .is_some_and(|udev| {
+            udev.backends.values().any(|backend| {
+                backend.loss.as_ref().is_some_and(|loss| {
+                    // Screens unplugged since the rebuild never present again.
+                    loss.rebuild_due || loss.unpresented.iter().any(|crtc| backend.surfaces.contains_key(crtc))
+                })
+            })
+        })
 }
 
 /// Some GPU lost its context and has no new renderer yet. Output changes that
