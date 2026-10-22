@@ -1531,6 +1531,14 @@ impl BlurState {
         self.chain_sync = None;
     }
 
+    /// Drop every sync point blur holds. A GPU rebuild calls this: each one
+    /// keeps the lost context's EGL display alive, and with it the client
+    /// buffers that display imported.
+    pub fn drop_gpu_fences(&mut self) {
+        self.drop_pending_work();
+        self.capture_chain_sync = None;
+    }
+
     /// `output`'s flips stopped arriving while it drew blur (see
     /// [`lost_flips_mean_slow_blur`]): hold blur down, and step the guard
     /// down when `step` (not when the same lost flip's sample already did).

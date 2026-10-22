@@ -2005,6 +2005,7 @@ fn paint_surface(
         Ok(f) => f,
         Err(e) => {
             tracing::warn!(error = %e, "udev: render_frame failed");
+            retry_recovery(state, node);
             return;
         }
     };
@@ -2118,6 +2119,7 @@ fn paint_surface(
             }
         };
         let Some(self_paced) = queued else {
+            retry_recovery(state, node);
             return;
         };
         state.perf.record_frame(frame_started.elapsed());
@@ -2413,7 +2415,11 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
     let was_robust = loss.robust;
     // Old renderer first, then its context and display, so the-core's own VRAM
     // and the client buffers it imported are free before the new context asks
-    // for any.
+    // for any. Each fence blur still holds keeps the old display alive too.
+    state.blur.drop_gpu_fences();
+    let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) else {
+        return;
+    };
     backend.renderer = None;
     backend.gpu.release();
     let mut replay = (false, false);
@@ -2500,6 +2506,21 @@ pub(crate) fn test_import_dmabuf(state: &mut TheCore, dmabuf: &smithay::backend:
     };
     gpu_lost(state, node, cause);
     true
+}
+
+/// A rebuilt GPU's first frame failed, for example because VRAM is still too
+/// full to draw. Nothing else would try again on an idle screen, so treat it
+/// as another loss and rebuild after the backoff. A healthy GPU is left alone.
+fn retry_recovery(state: &mut TheCore, node: DrmNode) {
+    let cause = state
+        .udev
+        .as_ref()
+        .and_then(|u| u.backends.get(&node))
+        .and_then(|b| b.loss.as_ref())
+        .map(|loss| loss.cause);
+    if let Some(cause) = cause {
+        gpu_lost(state, node, cause);
+    }
 }
 
 /// Some GPU lost its context and has no new renderer yet. Output changes that
