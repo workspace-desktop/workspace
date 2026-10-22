@@ -201,6 +201,9 @@ pub struct GpuLoss {
     pub since: std::time::Instant,
     /// Rebuilds tried so far, for the backoff.
     pub attempts: u32,
+    /// Screens on this GPU that have not queued a frame since the last
+    /// successful rebuild. Recovery ends when this is empty.
+    pub unpresented: HashSet<crtc::Handle>,
     /// The lost context was robust, so its rebuilds must be too. Only the
     /// `THESHELL_FAKE_GPU_RESET` hook can mark a non-robust context lost.
     pub robust: bool,
@@ -2107,8 +2110,16 @@ fn paint_surface(
                         .filter(|_| !surface.vblankless)
                         .map(|work| (frame_started, frame_started.elapsed(), work));
                     let vblankless = surface.vblankless;
-                    if let Some(loss) = backend.loss.take() {
-                        gpu_recovered(loss);
+                    // Recovered once every screen on this GPU queued a frame,
+                    // so a screen whose first frame fails still gets a retry.
+                    if let Some(loss) = backend.loss.as_mut() {
+                        loss.unpresented.remove(&crtc);
+                        loss.unpresented.retain(|c| backend.surfaces.contains_key(c));
+                        if loss.unpresented.is_empty() && !loss.rebuild_due {
+                            if let Some(loss) = backend.loss.take() {
+                                gpu_recovered(loss);
+                            }
+                        }
                     }
                     Some(vblankless)
                 }
@@ -2359,6 +2370,7 @@ fn gpu_lost(state: &mut TheCore, node: DrmNode, cause: crate::gpureset::LossCaus
                 cause,
                 since: std::time::Instant::now(),
                 attempts: 0,
+                unpresented: HashSet::new(),
                 robust: backend.gpu.robust(),
                 rebuild_due: false,
                 hotplug_due: false,
@@ -2443,6 +2455,7 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
                 surface.last_planes = None;
             }
             if let Some(loss) = backend.loss.as_mut() {
+                loss.unpresented = backend.surfaces.keys().copied().collect();
                 loss.rebuild_due = false;
                 replay = (std::mem::take(&mut loss.hotplug_due), std::mem::take(&mut loss.config_due));
             }

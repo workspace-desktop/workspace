@@ -641,5 +641,10 @@ mod tests {
         let pixels = second.map_texture(&mapping).expect("map");
         assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
         assert_eq!(gpu2.probe().lost(&mut second), None);
+        // The renderer and its GL objects go before the context they live in.
+        drop(mapping);
+        drop(tex);
+        drop(second);
+        drop(gpu2);
     }
 }
