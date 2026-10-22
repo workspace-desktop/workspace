@@ -2546,6 +2546,12 @@ pub(crate) fn test_import_dmabuf(state: &mut TheCore, dmabuf: &smithay::backend:
 /// full to draw. Nothing else would try again on an idle screen, so treat it
 /// as another loss and rebuild after the backoff. A healthy GPU is left alone.
 fn retry_recovery(state: &mut TheCore, node: DrmNode) {
+    use smithay::backend::session::Session;
+    // A paused session (VT switched away) rejects every frame, and that says
+    // nothing about the GPU. ActivateSession repaints when the VT returns.
+    if state.udev.as_ref().is_some_and(|u| !u.session.is_active()) {
+        return;
+    }
     let cause = state
         .udev
         .as_ref()
