@@ -360,11 +360,14 @@ fn notice_text(cause: LossCause, paused: Duration, culprit: Option<&(String, u64
     let secs = format!("{:.1} s", paused.as_secs_f64());
     match cause {
         LossCause::Unknown => {
-            let mut body = format!("The GPU ran out of memory and the display froze for {secs}.");
+            // The driver gives no cause. A rejected submission, the usual one,
+            // most often means video memory ran out, so name the biggest user
+            // as a lead, not as proof.
+            let mut body = format!("The display froze for {secs}. This usually means video memory ran out.");
             if let Some((name, bytes)) = culprit {
-                body.push_str(&format!(" {} was using {}.", escape_markup(name), gib(*bytes)));
+                body.push_str(&format!(" {} was using {} of it.", escape_markup(name), gib(*bytes)));
             }
-            ("Display recovered from a GPU memory shortage".into(), body)
+            ("Display recovered from a GPU error".into(), body)
         }
         LossCause::Guilty | LossCause::Innocent => (
             "Display recovered from a GPU reset".into(),
@@ -572,10 +575,10 @@ mod tests {
     fn notice_escapes_process_names() {
         let culprit = ("<b>x&y</b>\u{7}".to_string(), 22u64 << 30);
         let (summary, body) = notice_text(LossCause::Unknown, Duration::from_millis(4200), Some(&culprit));
-        assert_eq!(summary, "Display recovered from a GPU memory shortage");
+        assert_eq!(summary, "Display recovered from a GPU error");
         assert_eq!(
             body,
-            "The GPU ran out of memory and the display froze for 4.2 s. &lt;b&gt;x&amp;y&lt;/b&gt; was using 22.0 GiB."
+            "The display froze for 4.2 s. This usually means video memory ran out. &lt;b&gt;x&amp;y&lt;/b&gt; was using 22.0 GiB of it."
         );
         let (_, body) = notice_text(LossCause::Innocent, Duration::from_secs(1), Some(&culprit));
         assert_eq!(body, "The GPU reset and the display froze for 1.0 s.");

@@ -327,30 +327,8 @@ impl smithay::wayland::dmabuf::DmabufHandler for TheCore {
         // one after a hot-remove. winit: the nested renderer, kept reachable in state.
         // No live renderer at all → FAIL the import: with every GPU gone there is no
         // render path left to validate later, so accepting would strand the buffer.
-        let importable = match &mut self.udev {
-            Some(udev) => {
-                let backend = match self.dmabuf_main_node {
-                    Some(node) if udev.backends.contains_key(&node) => udev.backends.get_mut(&node),
-                    _ => udev.backends.values_mut().next(),
-                };
-                match backend {
-                    // While the context is lost, a test import would fail, or go to
-                    // a context about to be dropped, and a failed create_immed
-                    // kills the client. Accept the buffer: the import after the
-                    // rebuild validates it, and a bad one only leaves its surface
-                    // undrawn.
-                    Some(b) if b.loss.as_ref().is_some_and(|loss| loss.rebuild_due) => true,
-                    Some(b) => b
-                        .renderer
-                        .as_mut()
-                        .map(|r| r.import_dmabuf(&dmabuf, None).is_ok())
-                        // Unreachable in practice: imports are dispatched on the same
-                        // single thread that checks the renderer out, never nested.
-                        // Fail closed anyway — a blind accept strands the buffer.
-                        .unwrap_or(false),
-                    None => false,
-                }
-            }
+        let importable = match self.udev {
+            Some(_) => crate::udev::test_import_dmabuf(self, &dmabuf),
             None => match &self.winit_backend {
                 Some(b) => b
                     .borrow_mut()

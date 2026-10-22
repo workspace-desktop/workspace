@@ -179,7 +179,8 @@ robust context where the driver supports it (radeonsi, iris and most other Mesa
 drivers do). On a rejected frame it keeps the last good image on screen, keeps
 taking input, and builds a new renderer every 0.1 to 2 seconds until the GPU
 accepts work again. Then a notification says how long the display was frozen
-and, for a memory shortage, which process held the most VRAM.
+and, when the driver gives no cause (usually a memory shortage), which process
+held the most VRAM.
 
 The session log shows `renderer ready ... robust=true` at startup when this
 protection is active. With `robust=false` a full VRAM still ends the session.

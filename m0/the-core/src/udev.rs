@@ -2460,6 +2460,48 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
     render(state);
 }
 
+/// Test-import a client dmabuf into the GPU that created the dmabuf global
+/// (the primary, or any live one after a hot-remove). A failed import means
+/// the client falls back, and for `create_immed` the client is killed.
+pub(crate) fn test_import_dmabuf(state: &mut TheCore, dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf) -> bool {
+    use smithay::backend::renderer::ImportDma;
+    let main = state.dmabuf_main_node;
+    let Some(udev) = state.udev.as_mut() else {
+        return false;
+    };
+    let Some(node) = main
+        .filter(|node| udev.backends.contains_key(node))
+        .or_else(|| udev.backends.keys().next().copied())
+    else {
+        return false;
+    };
+    let Some(backend) = udev.backends.get_mut(&node) else {
+        return false;
+    };
+    // While the context is lost, a test import would fail, or go to a context
+    // about to be dropped. Accept the buffer: the import after the rebuild
+    // validates it, and a bad one only leaves its surface undrawn.
+    if backend.loss.as_ref().is_some_and(|loss| loss.rebuild_due) {
+        return true;
+    }
+    let probe = backend.gpu.probe();
+    // Unreachable in practice: imports are dispatched on the same single thread
+    // that checks the renderer out, never nested. Fail closed anyway, since a
+    // blind accept strands the buffer.
+    let Some(renderer) = backend.renderer.as_mut() else {
+        return false;
+    };
+    if renderer.import_dmabuf(dmabuf, None).is_ok() {
+        return true;
+    }
+    // The import may be the first GPU work since a reset on an idle screen.
+    let Some(cause) = probe.lost(renderer) else {
+        return false;
+    };
+    gpu_lost(state, node, cause);
+    true
+}
+
 /// Some GPU lost its context and has no new renderer yet. Output changes that
 /// need a reconcile can't be checked until it has one.
 pub(crate) fn gpu_recovering(state: &TheCore) -> bool {
@@ -2502,11 +2544,13 @@ fn arm_fake_gpu_reset(state: &mut TheCore) {
     tracing::warn!(after_s = after.as_secs(), fails, "gpu: THESHELL_FAKE_GPU_RESET armed");
     let timer = smithay::reexports::calloop::timer::Timer::from_duration(after);
     let registered = state.loop_handle.insert_source(timer, move |_, _, data| {
-        if let Some(udev) = data.state.udev.as_mut() {
-            for backend in udev.backends.values_mut() {
-                backend.fake_failing_rebuilds = fails;
-                backend.gpu.fake_loss();
-            }
+        let Some(udev) = data.state.udev.as_mut().filter(|udev| !udev.backends.is_empty()) else {
+            // No GPU is open yet. Wait for one, or the test exercises nothing.
+            return smithay::reexports::calloop::timer::TimeoutAction::ToDuration(Duration::from_secs(1));
+        };
+        for backend in udev.backends.values_mut() {
+            backend.fake_failing_rebuilds = fails;
+            backend.gpu.fake_loss();
         }
         data.state.queue_redraw();
         smithay::reexports::calloop::timer::TimeoutAction::Drop
