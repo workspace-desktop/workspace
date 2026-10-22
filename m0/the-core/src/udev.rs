@@ -205,9 +205,11 @@ pub struct GpuLoss {
     /// is set, nothing renders on this GPU, so the screen keeps the last good
     /// frame. Only a successful rebuild clears it.
     pub rebuild_due: bool,
-    /// A hotplug or config apply skipped this GPU while it was waiting for a
-    /// rebuild. The rebuild replays it once the new renderer is up.
-    pub reconcile_due: bool,
+    /// A hotplug skipped this GPU while it was waiting for a rebuild. The
+    /// rebuild replays it once the new renderer is up.
+    pub hotplug_due: bool,
+    /// The same for an output config apply.
+    pub config_due: bool,
     /// Gets the pause length once the display is back (see
     /// `crate::gpureset::spawn_notice`).
     pub notice: Option<std::sync::mpsc::Sender<Duration>>,
@@ -528,7 +530,13 @@ fn device_added(
             return;
         }
     };
-    tracing::info!(path = %path.display(), robust = gpu.robust(), "udev: renderer ready");
+    tracing::info!(
+        path = %path.display(),
+        robust = gpu.robust(),
+        // Without fencing, a robust context costs a glFinish per texture upload.
+        fencing = renderer.capabilities().contains(&smithay::backend::renderer::gles::Capability::Fencing),
+        "udev: renderer ready"
+    );
 
     let render_node = node
         .node_with_type(NodeType::Render)
@@ -2339,7 +2347,8 @@ fn gpu_lost(state: &mut TheCore, node: DrmNode, cause: crate::gpureset::LossCaus
                 since: std::time::Instant::now(),
                 attempts: 0,
                 rebuild_due: false,
-                reconcile_due: false,
+                hotplug_due: false,
+                config_due: false,
                 notice: crate::gpureset::spawn_notice(cause),
             });
         }
@@ -2392,7 +2401,7 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
     // for any.
     backend.renderer = None;
     backend.gpu.release();
-    let mut replay_reconcile = false;
+    let mut replay = (false, false);
     let built = crate::gpureset::new_display(backend.drm.device_fd().clone())
         .or_else(|e| {
             tracing::warn!(?node, error = %e, "gpu: no second GBM device on this card; reusing the first");
@@ -2414,7 +2423,7 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
             }
             if let Some(loss) = backend.loss.as_mut() {
                 loss.rebuild_due = false;
-                replay_reconcile = std::mem::take(&mut loss.reconcile_due);
+                replay = (std::mem::take(&mut loss.hotplug_due), std::mem::take(&mut loss.config_due));
             }
             tracing::info!(?node, attempt, "gpu: renderer rebuilt; drawing again");
         }
@@ -2426,9 +2435,12 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
             return;
         }
     }
-    if replay_reconcile {
-        // Repaints too.
+    // Both repaint.
+    if replay.0 {
         device_changed(state, node.dev_id());
+    }
+    if replay.1 {
+        realize_output_config(state);
     }
     render(state);
 }
@@ -2704,7 +2716,7 @@ fn device_changed(state: &mut TheCore, device_id: u64) {
             return;
         };
         if let Some(loss) = backend.loss.as_mut().filter(|loss| loss.rebuild_due) {
-            loss.reconcile_due = true;
+            loss.hotplug_due = true;
             tracing::info!(?node, "udev: GPU context lost; replaying the hotplug after the rebuild");
             return;
         }
@@ -3044,7 +3056,7 @@ pub(crate) fn realize_output_config(state: &mut TheCore) {
             continue;
         };
         if let Some(loss) = backend.loss.as_mut().filter(|loss| loss.rebuild_due) {
-            loss.reconcile_due = true;
+            loss.config_due = true;
             tracing::info!(?node, "udev: GPU context lost; applying the config after the rebuild");
             continue;
         }

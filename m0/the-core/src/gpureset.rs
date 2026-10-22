@@ -141,9 +141,13 @@ impl Probe {
         // SAFETY: as above; `with_context` makes the context current.
         match renderer.with_context(|_| unsafe { status() }) {
             Ok(s) => LossCause::from_gl(s),
+            // A reset can make eglMakeCurrent fail with EGL_CONTEXT_LOST before
+            // the GL query gets a chance. On the-core's one thread, its own
+            // context can't fail to become current for any other lasting
+            // reason, so this counts as a loss and the rebuild sorts it out.
             Err(e) => {
-                tracing::debug!(error = %e, "gpu: could not make the context current to check for a reset");
-                None
+                tracing::debug!(error = %e, "gpu: the context can't be made current; treating it as lost");
+                Some(LossCause::Unknown)
             }
         }
     }
@@ -215,10 +219,10 @@ fn robust_renderer(display: &EGLDisplay) -> Result<(GlesRenderer, GpuContext), S
     // and `GpuContext` keeps the display initialized and destroys the context
     // only after the renderer is dropped.
     //
-    // A `from_raw` context counts as shared (`is_shared()` is true). On a driver
-    // without fence sync, Smithay then calls glFinish after texture uploads and
-    // texture draws, which stalls the CPU until the GPU is done. Drivers with
-    // fence sync, which covers current Mesa and NVIDIA, use fences instead.
+    // A `from_raw` context counts as shared (`is_shared()` is true). Without
+    // GLES 3.0, Smithay then calls glFinish after texture uploads and texture
+    // draws, which stalls the CPU until the GPU is done. With GLES 3.0, which
+    // covers current Mesa (llvmpipe included) and NVIDIA, it uses fences.
     let wrapped = unsafe { EGLContext::from_raw(dpy, config, context) }.map_err(|e| format!("EGLContext::from_raw: {e}"))?;
     // SAFETY: single calloop thread, as above.
     let mut renderer = unsafe { GlesRenderer::new(wrapped) }.map_err(|e| format!("GlesRenderer::new: {e}"))?;
