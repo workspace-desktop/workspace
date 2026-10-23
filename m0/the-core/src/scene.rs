@@ -665,7 +665,9 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
     let out_name = output.name();
     let mut out: Vec<SceneElement> = Vec::new();
 
-    // A fullscreen window on this screen covers its bars (`crate::barhide`).
+    // A fullscreen window on this screen covers its bars (`crate::barhide`). This
+    // scene only draws with no overview and no workspace slide, where the bars
+    // are all the way in or all the way out, so there is no position to slide.
     let bars_hidden = crate::barhide::hidden(state, output) > 0.0;
     let map = layer_map_for_output(output);
     // The system modal is left out: the frame builder draws it above everything

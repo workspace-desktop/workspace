@@ -1805,9 +1805,15 @@ impl TheCore {
         let mut target: Option<WlSurface> = None;
         let mut on_demand_mapped: Vec<WlSurface> = Vec::new();
         for output in &outputs {
+            // Bars a fullscreen window hides count as unmapped: the keyboard must not
+            // stay on, or go to, a surface the user cannot see (`crate::barhide`).
+            let bars_hidden = crate::barhide::hidden(self, output) >= 1.0;
             let map = layer_map_for_output(output);
             // `layers()` is bottom-to-top; walk it top-down.
             for l in map.layers().rev() {
+                if bars_hidden && l.layer() == smithay::wayland::shell::wlr_layer::Layer::Top {
+                    continue;
+                }
                 let has_buffer =
                     with_renderer_surface_state(l.wl_surface(), |s| s.buffer().is_some())
                         .unwrap_or(false);

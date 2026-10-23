@@ -100,11 +100,12 @@ pub fn hidden(state: &TheCore, output: &Output) -> f64 {
     (cover * (1.0 - shown.clamp(0.0, 1.0))).clamp(0.0, 1.0)
 }
 
-/// Re-check which screens have their bars fully hidden, and move the pointer
-/// focus if that changed: a pointer resting over a bar that just went away would
-/// otherwise keep sending its clicks to it, and one over a bar that came back
-/// would keep sending them to the window. Called after anything that can start
-/// or end a fullscreen window: its commits, the requests, its unmap.
+/// Re-check which screens have their bars fully hidden, and if that changed, move
+/// the input focus and repaint. A pointer resting over a bar that just went away
+/// would otherwise keep sending its clicks to it, and one over a bar that came
+/// back would keep sending them to the window. A bar that holds the keyboard
+/// gives it back as if it had unmapped. Called after anything that can start or
+/// end a fullscreen window: its commits, the requests, its unmap.
 pub fn note_change(state: &mut TheCore) {
     let covered: Vec<String> = state
         .space
@@ -115,6 +116,8 @@ pub fn note_change(state: &mut TheCore) {
     if covered != state.bars_covered {
         state.bars_covered = covered;
         state.refresh_pointer_focus();
+        state.refresh_layer_keyboard_focus();
+        state.queue_redraw();
     }
 }
 
