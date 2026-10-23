@@ -130,10 +130,11 @@ fn popup_grab_on_bar(state: &TheCore, outputs: &[Output]) -> bool {
 }
 
 /// While the overview or a workspace slide moves the bars of a screen with a
-/// fullscreen window, and on the frame it settles, move the pointer focus to
-/// whatever the moving bars have put under a resting pointer: a bar sliding in
-/// under it, or the window a bar slid off. [`note_change`] only sees fullscreen
-/// start and end. Called once per output frame, before the scene is built.
+/// fullscreen window, and on the frame it settles, re-send the pointer position:
+/// the moving bars put a different surface, or a different spot of the same bar,
+/// under a resting pointer. [`note_change`] acts only when a screen's bars become
+/// fully hidden or stop being so. Called once per output frame, before the scene
+/// is built.
 pub fn track_pointer(state: &mut TheCore) {
     note_change(state);
     let moving = state.overview_anim_active() || state.ws_slide.is_some();
@@ -147,13 +148,10 @@ pub fn track_pointer(state: &mut TheCore) {
     if moving && !state.space.outputs().any(|o| cover(state, o) > 0.0) {
         return;
     }
-    let Some(pointer) = state.seat.get_pointer() else {
-        return;
-    };
-    let under = state.pointer_surface_under(pointer.current_location()).map(|(s, _)| s);
-    if under != pointer.current_focus() {
-        state.refresh_pointer_focus();
-    }
+    // A motion every frame, not only when the surface under the pointer changes:
+    // a bar sliding under a resting pointer moves the pointer's position within
+    // it, and wl_pointer.button carries no coordinates of its own.
+    state.refresh_pointer_focus();
 }
 
 /// Re-check which screens have their bars fully hidden, and if that changed, move
