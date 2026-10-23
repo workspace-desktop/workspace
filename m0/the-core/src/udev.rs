@@ -208,6 +208,9 @@ pub struct GpuLoss {
     pub unpresented: HashMap<crtc::Handle, u64>,
     /// Client dmabuf imports waiting for a renderer to test them against.
     pub held_imports: Vec<(smithay::backend::allocator::dmabuf::Dmabuf, smithay::wayland::dmabuf::ImportNotifier)>,
+    /// The GPU drove screens when the loss began, so the loss froze input
+    /// and its end must record the thaw.
+    pub froze: bool,
     /// The lost context was robust, so its rebuilds must be too. Only the
     /// `THESHELL_FAKE_GPU_RESET` hook can mark a non-robust context lost.
     pub robust: bool,
@@ -2375,7 +2378,10 @@ fn gpu_lost(state: &mut TheCore, node: DrmNode, cause: crate::gpureset::LossCaus
             // A key held now keeps repeating in its client, which repeats on
             // its own, while rebuilds block this thread and its release waits.
             // Release held keys now, and swallow their physical releases.
-            state.loop_handle.insert_idle(|data| data.state.release_held_keys());
+            let froze = !backend.surfaces.is_empty();
+            if froze {
+                state.loop_handle.insert_idle(|data| data.state.release_held_keys());
+            }
             let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) else {
                 return;
             };
@@ -2385,6 +2391,7 @@ fn gpu_lost(state: &mut TheCore, node: DrmNode, cause: crate::gpureset::LossCaus
                 attempts: 0,
                 unpresented: HashMap::new(),
                 held_imports: Vec::new(),
+                froze,
                 robust: backend.gpu.robust(),
                 rebuild_due: false,
                 hotplug_due: false,
@@ -2458,6 +2465,7 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
     backend.renderer = None;
     backend.gpu.release();
     let mut replay = (false, false);
+    let lost_again;
     let built = crate::gpureset::new_display(backend.drm.device_fd().clone())
         .or_else(|e| {
             tracing::warn!(?node, error = %e, "gpu: no second GBM device on this card; reusing the first");
@@ -2483,9 +2491,9 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
                 replay = (std::mem::take(&mut loss.hotplug_due), std::mem::take(&mut loss.config_due));
             }
             tracing::info!(?node, attempt, "gpu: renderer rebuilt; drawing again");
-            answer_held_imports(backend);
+            lost_again = answer_held_imports(backend);
             // No screen to wait for: recovered now.
-            if backend.surfaces.is_empty() {
+            if lost_again.is_none() && backend.surfaces.is_empty() {
                 if let Some(loss) = backend.loss.take() {
                     gpu_recovered(loss, &state.loop_handle);
                 }
@@ -2498,6 +2506,16 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
             arm_gpu_rebuild(state, node);
             return;
         }
+    }
+    // A held import lost the new context: rebuild again, and keep what this
+    // rebuild would have replayed for the next one.
+    if let Some(cause) = lost_again {
+        if let Some(loss) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)).and_then(|b| b.loss.as_mut()) {
+            loss.hotplug_due |= replay.0;
+            loss.config_due |= replay.1;
+        }
+        gpu_lost(state, node, cause);
+        return;
     }
     // A GPU removed while this one was rebuilding found no renderer to hand
     // the dmabuf global to, so new clients would have none. Publish it here.
@@ -2612,20 +2630,32 @@ fn hold_import(
 }
 
 /// Answer the imports held during a loss, now that `backend` has a renderer
-/// to test them against.
-fn answer_held_imports(backend: &mut DeviceBackend) {
+/// to test them against. A failure that turns out to be the new context
+/// lost again answers nobody: that import and the rest stay held, and the
+/// cause comes back for the caller to start another rebuild.
+fn answer_held_imports(backend: &mut DeviceBackend) -> Option<crate::gpureset::LossCause> {
     use smithay::backend::renderer::ImportDma;
-    let Some(held) = backend.loss.as_mut().map(|loss| std::mem::take(&mut loss.held_imports)) else {
-        return;
-    };
-    for (dmabuf, notifier) in held {
-        match backend.renderer.as_mut().map(|r| r.import_dmabuf(&dmabuf, None).is_ok()) {
-            Some(true) => {
-                let _ = notifier.successful::<TheCore>();
-            }
-            _ => notifier.failed(),
+    let mut held = std::mem::take(&mut backend.loss.as_mut()?.held_imports).into_iter();
+    let probe = backend.gpu.probe();
+    while let Some((dmabuf, notifier)) = held.next() {
+        let Some(renderer) = backend.renderer.as_mut() else {
+            notifier.failed();
+            continue;
+        };
+        if renderer.import_dmabuf(&dmabuf, None).is_ok() {
+            let _ = notifier.successful::<TheCore>();
+            continue;
         }
+        if let Some(cause) = probe.lost(renderer) {
+            if let Some(loss) = backend.loss.as_mut() {
+                loss.held_imports.push((dmabuf, notifier));
+                loss.held_imports.extend(held);
+            }
+            return Some(cause);
+        }
+        notifier.failed();
     }
+    None
 }
 
 /// A rebuilt GPU's first frame failed, for example because VRAM is still too
@@ -2680,8 +2710,9 @@ pub(crate) fn frozen_now(state: &TheCore) -> bool {
         .as_ref()
         .is_some_and(|udev| {
             // A loss stays recorded until `gpu_recovered`, which also notes
-            // when input became safe again (see `settle_loss`).
-            udev.backends.values().any(|backend| backend.loss.is_some())
+            // when input became safe again (see `settle_loss`). A GPU without
+            // screens shows nothing stale, so its loss freezes nothing.
+            udev.backends.values().any(|backend| backend.loss.is_some() && !backend.surfaces.is_empty())
         })
 }
 
@@ -2748,7 +2779,9 @@ fn thaw(handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>) 
 /// A frame reached the screen after a loss: report how long the display was
 /// paused.
 fn gpu_recovered(loss: GpuLoss, handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>) {
-    thaw(handle);
+    if loss.froze {
+        thaw(handle);
+    }
     let paused = loss.since.elapsed();
     tracing::warn!(
         cause = ?loss.cause,
@@ -3874,7 +3907,9 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
             for (_, notifier) in loss.held_imports {
                 notifier.failed();
             }
-            thaw(&loop_handle);
+            if loss.froze {
+                thaw(&loop_handle);
+            }
         }
         // Don't leave a retry armed against a GPU that is gone.
         if let Some(token) = backend.scanout_retry {

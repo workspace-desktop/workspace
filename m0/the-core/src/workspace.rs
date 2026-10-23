@@ -964,10 +964,11 @@ impl TheCore {
     }
 
     /// A GPU loss froze the screens: send the focused client a release for
-    /// every held key that repeats, so client-side key repeat stops, and
-    /// remember them so their physical releases later go nowhere. Modifiers
-    /// do not repeat and keep their real release, which also clears them in
-    /// the client's modifier state.
+    /// every held key that repeats, so client-side key repeat stops while
+    /// rebuilds block this thread. The physical release still goes out later:
+    /// a client that got this one sees a second release, which it ignores,
+    /// and a client focused since then gets the release it needs. Modifiers
+    /// do not repeat and are left alone.
     pub(crate) fn release_held_keys(&mut self) {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
@@ -985,7 +986,6 @@ impl TheCore {
         let time = self.start_time.elapsed().as_millis() as u32;
         for key in repeating {
             keyboard.input_forward(self, key, smithay::backend::input::KeyState::Released, serial, time, false);
-            self.released_at_loss.insert(key.raw());
         }
     }
 
