@@ -2591,6 +2591,8 @@ pub(crate) fn surface_drawable(
     let Some(udev) = state.udev.as_mut() else {
         return true;
     };
+    let mut lost = None;
+    let mut drawable = true;
     for (node, backend) in udev.backends.iter_mut() {
         if !backend.surfaces.values().any(|s| screens.contains(&s.output)) {
             continue;
@@ -2602,15 +2604,21 @@ pub(crate) fn surface_drawable(
         if smithay::backend::renderer::utils::import_surface_tree(renderer, surface).is_ok() {
             continue;
         }
-        // A failure that lost the context is a loss: the next frame's probe
-        // starts another rebuild and freezes input again.
-        if probe.lost(renderer).is_some() {
-            continue;
+        // The import itself can lose the new context, say with VRAM still
+        // full. No frame may follow to notice, so start the next rebuild
+        // now. That freezes input again, which the caller checks.
+        if let Some(cause) = probe.lost(renderer) {
+            lost = Some((*node, cause));
+            break;
         }
         tracing::warn!(?node, "gpu: the focused window does not import into the rebuilt renderer; dropping keyboard focus");
-        return false;
+        drawable = false;
+        break;
     }
-    true
+    if let Some((node, cause)) = lost {
+        gpu_lost(state, node, cause);
+    }
+    drawable
 }
 
 /// The screens a toplevel or layer surface shows on, as of the last space

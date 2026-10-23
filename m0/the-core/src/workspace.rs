@@ -997,14 +997,20 @@ impl TheCore {
         // A system modal opened during the freeze replaces FreezeGrab and owns
         // focus, but the modifier update below is still owed.
         if self.freeze_grab {
-            keyboard.unset_grab(self);
-            self.freeze_grab = false;
-            let asked = self.focus_after_freeze.take();
             // Keys must not go to a window the rebuilt renderer cannot draw:
             // the user would type into something they can't see. They click
             // a window to focus one again.
-            let target = asked.clone().unwrap_or_else(|| keyboard.current_focus());
-            if target.is_some_and(|surface| !crate::udev::surface_drawable(self, &surface)) {
+            let target = self.focus_after_freeze.clone().unwrap_or_else(|| keyboard.current_focus());
+            let drawable = target.is_none_or(|surface| crate::udev::surface_drawable(self, &surface));
+            // The check lost a context again: the freeze holds until that
+            // GPU rebuilds.
+            if crate::udev::frozen_now(self) {
+                return;
+            }
+            keyboard.unset_grab(self);
+            self.freeze_grab = false;
+            let asked = self.focus_after_freeze.take();
+            if !drawable {
                 keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
             } else if let Some(focus) = asked {
                 keyboard.set_focus(self, focus, SERIAL_COUNTER.next_serial());
